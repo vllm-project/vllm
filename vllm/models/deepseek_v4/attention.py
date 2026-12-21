@@ -134,6 +134,11 @@ def _resolve_dsv4_kv_cache_dtype(
     return kv_cache_dtype, torch.bfloat16
 
 
+IndexInputs = tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+"""Index queries, their scales (None with an FP8 index cache) and head weights. All None
+if there is nothing to score."""
+
+
 class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
     """Attention over a sliding window and the compressed history before it.
 
@@ -275,6 +280,8 @@ class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
             )
 
         self.aux_stream_list = aux_stream_list
+        # What `compress` hands to `attend`
+        self._index_inputs: IndexInputs = (None, None, None)
 
         assert cache_config is not None, "DeepseekV4 attention requires cache_config"
         # ---- Attention / KV-cache setup ----
@@ -434,14 +441,29 @@ class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
         # (see _alloc_attn_out).
         self.forward_mqa(q, kv, positions, out)
 
-    def compress(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> None:
-        """Cache the compressed entries of the new tokens, before `attend` reads them.
+    def compress(
+        self, hidden_states: torch.Tensor, qr: torch.Tensor, positions: torch.Tensor
+    ) -> None:
+        """Cache the compressed entries of the new tokens and score the selectable ones,
+        before `attend` selects and reads them.
 
         For models that apply the norms and RoPE themselves (CUDA only).
+
+        Args:
+            hidden_states: Input of the layer, [num_tokens, hidden_size].
+            qr: Normed low-rank queries, [num_tokens, q_lora_rank].
+            positions: Token positions, [num_tokens].
+
         """
         assert self.compressor is not None
         kv_score = self.compressor.fused_wkv_wgate(hidden_states)
         self.compressor(kv_score, positions, self.rotary_emb)
+        if (indexer := self.indexer) is not None:
+            kv_score = indexer.compressor.fused_wkv_wgate(hidden_states)
+            weights, _ = indexer.weights_proj(hidden_states)
+            self._index_inputs = indexer(
+                hidden_states, qr, kv_score, weights, positions, self.rotary_emb
+            )
 
     def attend(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
         """Cache `kv` in the window and attend to the window and compressed history.
@@ -484,7 +506,10 @@ class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
             fp8_max = torch.finfo(torch.float8_e4m3fn).max
             q = q.clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
         out = kv.new_empty(kv.shape[0], self.padded_heads, self.head_dim)
-        self._sparse_indexer_and_attn(kv, None, None, None, q, kv, positions, out)
+        # Not kept, a CUDA graph's memory pool owns them
+        index_inputs, self._index_inputs = self._index_inputs, (None, None, None)
+        # The indexer reads only the length and device of its first input
+        self._sparse_indexer_and_attn(kv, *index_inputs, q, kv, positions, out)
         return out[:, : self.n_local_heads]
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
@@ -1158,7 +1183,7 @@ class DeepseekV4Indexer(nn.Module):
         rotary_emb: nn.Module,
         qr_scale: torch.Tensor | None = None,
         skip_compressor: bool = False,
-    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    ) -> IndexInputs:
         compressor = self.compressor
 
         attn_metadata = get_forward_context().attn_metadata

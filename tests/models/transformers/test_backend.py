@@ -1167,13 +1167,10 @@ def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
         backend._create_attention_instances()
 
 
-@pytest.mark.parametrize(
-    "layer_type,is_cuda",
-    [("compressed_sparse_attention", True), ("heavily_compressed_attention", False)],
-)
-def test_unsupported_compressed_attention_is_rejected(monkeypatch, layer_type, is_cuda):
+def test_unsupported_compressed_attention_is_rejected(monkeypatch):
     """Full attention over a compressed layer's window would be silently wrong."""
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    layer_type = "heavily_compressed_attention"
     model = SimpleNamespace(
         text_config=SimpleNamespace(
             layer_types=[layer_type], compress_rates={layer_type: 4}
@@ -1201,6 +1198,24 @@ class RecordedCompressor(nn.Module):
         self.num_tokens = len(kv_score), len(positions)
 
 
+class RecordedIndexer(nn.Module):
+    """Stands in for `DeepseekV4Indexer`."""
+
+    def __init__(self, config, ratio):
+        super().__init__()
+        self.compressor = RecordedCompressor(config, ratio)
+        self.wq_b = nn.Linear(config.q_lora_rank, 1)
+        self.weights_proj = nn.Linear(config.hidden_size, 1)
+        # vLLM's linear layers return their bias as well
+        self.weights_proj.register_forward_hook(lambda module, args, out: (out, None))
+
+    def forward(self, hidden_states, qr, kv_score, weights, positions, rotary_emb):
+        self.compressor(kv_score, positions, rotary_emb)
+        self.wq_b(qr)
+        assert len(weights) == len(hidden_states)
+        return qr, None, weights
+
+
 class RecordedCompressedAttention(CompressedAttention):
     """Records what the backend builds and calls it with."""
 
@@ -1212,13 +1227,17 @@ class RecordedCompressedAttention(CompressedAttention):
         self.scale, self.head_dim = scale, config.head_dim
         self.n_local_heads = config.num_attention_heads
         self.attn_sink = nn.Parameter(torch.empty(self.n_local_heads))
-        self.rotary_emb = self.compressor = None
+        self.rotary_emb = self.compressor = self.indexer = None
+        self._index_inputs = None, None, None
         layer_type = config.layer_types[extract_layer_index(prefix)]
         if ratio := config.compress_rates.get(layer_type):
             self.compressor = RecordedCompressor(config, ratio)
+        if layer_type == "compressed_sparse_attention":
+            self.indexer = RecordedIndexer(config, ratio)
 
     def attend(self, q, kv):
         self.num_tokens = len(q), len(kv)
+        assert (self._index_inputs[0] is None) == (self.indexer is None)
         return q
 
 
@@ -1226,7 +1245,14 @@ class RecordedCompressedAttention(CompressedAttention):
 def compressed_backend(monkeypatch) -> Base:
     """A backend on DeepSeek-V4 with its attention built, whose weights are mapped by
     `hf_to_vllm_mapper`."""
-    layer_types = ["sliding_attention", "heavily_compressed_attention"] * 2
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptFp8Config
+
+    layer_types = [
+        "sliding_attention",
+        "heavily_compressed_attention",
+        "compressed_sparse_attention",
+        "compressed_sparse_attention",
+    ]
     hf_model = build_model("deepseek_v4", layer_types=layer_types)
     config = hf_model.config
     config._attn_implementation = VLLM_ATTN_IMPL
@@ -1254,11 +1280,20 @@ def compressed_backend(monkeypatch) -> Base:
         model_config=backend.model_config,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
     )
-    backend.parallel_config = backend.cache_config = backend.quant_config = None
+    backend.parallel_config = backend.cache_config = None
+    unquantized = [
+        "model.layers.2.self_attn.compressor.indexer.q_b_proj",
+        "model.layers.3.self_attn.compressor*",
+    ]
+    backend.quant_config = ModelOptFp8Config("FP8", True, None, unquantized)
     backend._is_bidirectional = False
     backend._pp_indices = lambda: (0, NUM_LAYERS)
     backend.attention_fusers, stacked = {}, {}
-    names = [f"model.{name}" for name, _ in hf_model.named_parameters()]
+    names = [
+        # Older Transformers versions call it `scorer`
+        f"model.{name}".replace(".scorer.", ".selector.")
+        for name, _ in hf_model.named_parameters()
+    ]
     backend.compressor_weights = [name for name in names if ".compressor." in name]
     for i, layer in enumerate(hf_model.layers):
         prefix, attention = f"model.layers.{i}.self_attn", layer.self_attn
@@ -1298,6 +1333,8 @@ def test_compressed_attention_gets_the_new_tokens_only(compressed_backend):
         if attention.compressor is not None:
             compressor = attention.attn.compressor
             assert compressor.num_tokens == (num_tokens, num_tokens)
+        if (indexer := attention.attn.indexer) is not None:
+            assert indexer.compressor.num_tokens == (num_tokens, num_tokens)
 
     attention.attn.n_local_heads //= 2  # As with 2 tensor parallel ranks
     with pytest.raises(ValueError, match="tensor parallel plan"):
@@ -1312,6 +1349,11 @@ def test_compressed_attention_loads_the_compressor_weights(compressed_backend):
         "kv_proj.weight": ("compressor.fused_wkv_wgate.weight", 0),
         "gate_proj.weight": ("compressor.fused_wkv_wgate.weight", 1),
     }
+    weights |= {f"indexer.{k}": (f"indexer.{v}", i) for k, (v, i) in weights.items()}
+    weights |= {
+        "indexer.q_b_proj.weight": ("indexer.wq_b.weight", None),
+        "indexer.selector.weights_proj.weight": ("indexer.weights_proj.weight", None),
+    }
     for name in compressed_backend.compressor_weights:
         attention, _, weight = name.partition(".compressor.")
         native, shard_id = weights[weight]
@@ -1319,6 +1361,10 @@ def test_compressed_attention_loads_the_compressor_weights(compressed_backend):
         assert mapped is not None and mapped[1] == shard_id
         param = compressed_backend.get_parameter(mapped[0])
         assert param is compressed_backend.get_parameter(f"{attention}.attn.{native}")
+
+    for i in (2, 3):
+        name = f"model.layers.{i}.self_attn.attn.indexer.wq_b"
+        assert compressed_backend.quant_config.is_layer_excluded(name)
 
 
 class EchoCompressedAttention(CompressedAttention):
@@ -1328,7 +1374,9 @@ class EchoCompressedAttention(CompressedAttention):
         nn.Module.__init__(self)
         self.n_local_heads, self.padded_heads, self.head_dim = 2, padded_heads, 8
         self.kv_cache_torch_dtype = kv_cache_dtype
-        self.indexer = None
+        self.scored = []
+        self.indexer = SimpleNamespace(indexer_op=lambda _, *q: self.scored.append(q))
+        self._index_inputs = "index_q", "scale", "weights"
         self.rotary_emb = SimpleNamespace(cos_sin_cache="cos_sin")
         self.swa_cache_layer = SimpleNamespace(prefix="swa", kv_cache="window")
 
@@ -1368,6 +1416,7 @@ def test_attend_caches_the_kv_and_pads_the_queries(
     out = attn.attend(q, kv)
 
     torch.testing.assert_close(out, q)
+    assert attn.scored == [(("index_q", "scale"), None, "weights")]
     is_fp8_row = kv_cache_dtype == torch.float8_e4m3fn
     assert attn.q_dtype == (kv_cache_dtype if is_fp8_row else q.dtype)
     ((insert_kv, cache, slots, positions, cos_sin, block_size, *_),) = inserts

@@ -21,7 +21,7 @@ Currently, the Transformers modeling backend works for the following:
 
 - Modalities: embedding models, language models, vision-language models, audio-language models and omni models
 - Architectures: encoder-only, decoder-only, mixture-of-experts
-- Attention types: full attention, sliding attention and heavily compressed attention (the latter on CUDA only, with Transformers >= 5.28)
+- Attention types: full, sliding window, heavily compressed and compressed sparse attention (the latter two on CUDA only, with Transformers >= 5.28)
 - [Speculative decoding](../features/speculative_decoding/README.md) methods: EAGLE-3, DFlash, DFlash2, DSpark, XPress and MTP (for models following the Transformers MTP standard)
 
 If the Transformers model implementation follows all the steps in [writing a custom model](#writing-custom-models) then, when used with the Transformers modeling backend, it will be compatible with the following features of vLLM:

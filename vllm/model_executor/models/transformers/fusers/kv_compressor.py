@@ -22,8 +22,8 @@ class KVCompressor(nn.Module):
     replaces the Transformers module with the kernel layer name `KVCompressor`, whose
     parameter names and first three arguments are those of `DeepseekV4Compressor`.
 
-    That attention reads the compressed entries from its cache, so this returns none
-    for Transformers to append to the KV states."""
+    That attention selects the compressed entries and reads them from its cache, so
+    this returns none for Transformers to append to the KV states."""
 
     attn: "CompressedAttention"
 
@@ -33,9 +33,18 @@ class KVCompressor(nn.Module):
         assert attn.compressor is not None
         # Not a submodule here, the Transformers attention module holds it
         object.__setattr__(self, "attn", attn)
-        self.register_parameter("position_bias", attn.compressor.ape)
-        self.register_module("kv_gate_proj", attn.compressor.fused_wkv_wgate)
-        self.register_module("kv_norm", attn.compressor.norm)
+        compressors = [(self, attn.compressor)]
+        if attn.indexer is not None:
+            indexer, selector = nn.Module(), nn.Module()
+            selector.register_module("weights_proj", attn.indexer.weights_proj)
+            indexer.register_module("selector", selector)
+            indexer.register_module("q_b_proj", attn.indexer.wq_b)
+            self.register_module("indexer", indexer)
+            compressors.append((indexer, attn.indexer.compressor))
+        for module, compressor in compressors:
+            module.register_parameter("position_bias", compressor.ape)
+            module.register_module("kv_gate_proj", compressor.fused_wkv_wgate)
+            module.register_module("kv_norm", compressor.norm)
 
     def forward(
         self,
@@ -45,7 +54,10 @@ class KVCompressor(nn.Module):
         *args,
         **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        self.attn.compress(hidden_states.flatten(0, 1), position_ids.flatten())
+        # [batch=1, num_tokens, ...] -> [num_tokens, ...]
+        self.attn.compress(
+            *(x.flatten(0, 1) for x in (hidden_states, q_residual, position_ids))
+        )
         batch_size, num_tokens = hidden_states.shape[:2]
         compressed_kv = hidden_states.new_empty(batch_size, 1, 0, self.attn.head_dim)
         block_mask = position_ids.new_empty(batch_size, num_tokens, 0, dtype=torch.bool)
@@ -85,7 +97,8 @@ class KVCompressorFuser(BaseFuser):
 
     def orig_to_new_stacked(self, prefix: str) -> dict[str, tuple[str, ShardId]]:
         return {
-            maybe_prefix(prefix, name): (maybe_prefix(prefix, merged_name), shard_id)
+            maybe_prefix(owner, name): (maybe_prefix(owner, merged_name), shard_id)
+            for owner in (prefix, maybe_prefix(prefix, "indexer"))
             for merged_name, names in self.packed_modules_mapping.items()
             for shard_id, name in enumerate(names)
         }

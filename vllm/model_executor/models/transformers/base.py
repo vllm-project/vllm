@@ -904,6 +904,17 @@ class Base(
             )
 
             if issubclass(attn_cls, CompressedAttention):
+                if self.quant_config is not None:
+                    # It lists the indexer under its Transformers names
+                    new, renames = f"{kwargs['prefix']}.", {}
+                    for name, child in attn_module.named_children():
+                        if isinstance(child, KVCompressor):
+                            old = maybe_prefix(prefix, f"{attn_prefix}.{name}.")
+                            renames[f"{old}indexer.q_b_proj"] = f"{new}indexer.wq_b"
+                            renames[old] = new
+                    self.quant_config.apply_vllm_mapper(
+                        WeightsMapper(orig_to_new_prefix=renames)
+                    )
                 # Reads the rest from the config, like native DeepSeek-V4
                 kwargs = dict(
                     vllm_config=self.vllm_config,
@@ -1010,11 +1021,6 @@ class Base(
         compress_rates = getattr(self.text_config, "compress_rates", None)
         # The sliding window layers of these models share the KV states as well
         if compress_rates and layer_type in {*compress_rates, "sliding_attention"}:
-            if layer_type == "compressed_sparse_attention":
-                raise NotImplementedError(
-                    f"Layer {layer_idx} uses `{layer_type}`, which the Transformers "
-                    "modeling backend does not support yet."
-                )
             if not current_platform.is_cuda():
                 raise NotImplementedError(
                     f"Layer {layer_idx} uses `{layer_type}` with compressed KV states, "
