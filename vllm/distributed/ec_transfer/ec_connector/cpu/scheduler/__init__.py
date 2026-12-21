@@ -22,6 +22,10 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUWorkerMetadata,
     create_ec_shared_region,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.metrics import (
+    ECCPUConnectorStats,
+    ECCPUMetricName,
+)
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
 )
@@ -61,6 +65,8 @@ class ECCPUScheduler:
     def __init__(
         self, vllm_config: "VllmConfig", *, enable_admission_reservations: bool = True
     ) -> None:
+        self._stats = ECCPUConnectorStats()
+        self._fallback_inputs: dict[str, set[str]] = {}
         self._vllm_config = vllm_config
         self._encoder_cache_query: Callable[[Request, int], int | None] | None = None
         ec_config = vllm_config.ec_transfer_config
@@ -176,6 +182,18 @@ class ECCPUScheduler:
             except Exception:
                 self.shutdown()
                 raise
+
+    def get_ec_connector_stats(self) -> ECCPUConnectorStats | None:
+        if self._stats.is_empty():
+            return None
+        stats, self._stats = self._stats, ECCPUConnectorStats()
+        return stats
+
+    def _record_fallback(self, request: "Request", mm_hash: str) -> None:
+        pending = self._fallback_inputs.setdefault(request.request_id, set())
+        if mm_hash not in pending:
+            pending.add(mm_hash)
+            self._stats.increase_counter(ECCPUMetricName.LOCAL_FALLBACKS)
 
     def _create_data_transport(self, engine_id: str) -> "DataTransport":
         """Build the P2P data plane named by `ec_transport` (default nixl)."""
@@ -518,7 +536,7 @@ class ECCPUScheduler:
                             request.request_id, mm_hash, since, now
                         )
                     if mm_hash not in self._in_flight:
-                        self._check_read_quarantine(mm_hash)
+                        self._check_read_quarantine(mm_hash, remote)
                 if entry is not None:
                     required[mm_hash] = len(entry.block_ids)
                 else:
@@ -567,6 +585,7 @@ class ECCPUScheduler:
                     # processed. A rewind before a prior occurrence also
                     # makes the hash eligible for remote admission again.
                     pos = feature.mm_position
+                    self._record_fallback(request, mm_hash)
                     self._capacity_fallbacks.setdefault(request, {})[mm_hash] = (
                         prior_ends.get(mm_hash, 0),
                         pos.offset + pos.length,
@@ -798,7 +817,7 @@ class ECCPUScheduler:
         if mm_hash in self._step_completed:
             return False
 
-        self._check_read_quarantine(mm_hash)
+        self._check_read_quarantine(mm_hash, remote)
         if entry is not None:
             # Present but not ready and not being fetched: its blocks are
             # held by a quarantined/settling DMA and cannot be reused.
@@ -810,6 +829,8 @@ class ECCPUScheduler:
         except _RemoteUnavailable:
             raise
         except Exception as error:
+            # Failed starts never reach the session results poll.
+            self._stats.increase_counter(ECCPUMetricName.REMOTE_FAILURES)
             logger.exception(
                 "EC consumer: failed to start NIXL xfer mm_hash=%s", mm_hash
             )
@@ -819,7 +840,18 @@ class ECCPUScheduler:
             self._in_flight_readers.setdefault(mm_hash, set()).add(request.request_id)
         return False
 
-    def _check_read_quarantine(self, mm_hash: str) -> None:
+    def _check_read_quarantine(self, mm_hash: str, remote: dict[str, Any]) -> None:
+        if self._data is not None:
+            try:
+                peer = (remote["peer_host"], int(remote["peer_port"]))
+            except (KeyError, TypeError, ValueError, OverflowError) as error:
+                raise _RemoteUnavailable(
+                    "the announced peer address was unusable"
+                ) from error
+            if not self._data.can_submit_read(peer):
+                raise _RemoteUnavailable(
+                    "the peer has READs whose release is unconfirmed"
+                )
         if mm_hash in self._quarantined_blocks:
             raise _RemoteUnavailable("the previous remote read is still quarantined")
         quarantined_blocks = sum(self._quarantined_blocks.values())
@@ -897,6 +929,7 @@ class ECCPUScheduler:
         mm_hash = feature.identifier
         self._clear_remote_wait(request.request_id, mm_hash)
         if self._metadata_resolver.has_encoder_input(feature):
+            self._record_fallback(request, mm_hash)
             # Passthrough embeddings bypass the processor cache. SHM address
             # items therefore refer to media that the worker can encode.
             request.ec_transfer_params = dict(request.ec_transfer_params or {})
@@ -908,6 +941,8 @@ class ECCPUScheduler:
                 why,
             )
             return True
+        if request.request_id not in self._unrecoverable:
+            self._stats.increase_counter(ECCPUMetricName.UNAVAILABLE_REQUESTS)
         self._unrecoverable.add(request.request_id)
         logger.error(
             "EC consumer: request %s needs remote encoding mm_hash=%s but %s. "
@@ -1005,6 +1040,14 @@ class ECCPUScheduler:
 
     def _process_session_results(self, session: Any) -> None:
         r = session.take_results()
+        # Count shared reads once, even when several requests wait on a hash.
+        for metric, total in (
+            (ECCPUMetricName.REMOTE_HITS, len(r.completed)),
+            (ECCPUMetricName.REMOTE_FAILURES, len(r.tombstoned) + len(r.quarantined)),
+            (ECCPUMetricName.REMOTE_RETRIES, len(r.retryable)),
+        ):
+            if total:
+                self._stats.increase_counter(metric, total)
         for mm_hash in r.completed:
             self._in_flight.discard(mm_hash)
             self._in_flight_readers.pop(mm_hash, None)
@@ -1096,6 +1139,10 @@ class ECCPUScheduler:
         return (size_bytes + block_size - 1) // block_size
 
     def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
+        # Prompt embeddings bypass the encoder and have no encoder output width.
+        if feature.modality == "prompt_embeds":
+            return
+
         mm_hash = feature.identifier
         if self._is_producer and self._cache.get(mm_hash) is None:
             shape = (
@@ -1128,6 +1175,13 @@ class ECCPUScheduler:
         self.reserve_load(request, index)
 
     def prepare_local_save(self, request: "Request", index: int) -> None:
+        pending = self._fallback_inputs.get(request.request_id)
+        if pending and request.mm_features[index].identifier in pending:
+            pending.remove(request.mm_features[index].identifier)
+            # Passthrough embeddings use the same scheduling path as media.
+            feature = request.mm_features[index]
+            if not feature.data or f"{feature.modality}_embeds" not in feature.data:
+                self._stats.increase_counter(ECCPUMetricName.LOCAL_RECOMPUTES)
         self._prepare_save(request.mm_features[index])
 
     def reserve_load(self, request: "Request", index: int) -> None:
@@ -1255,9 +1309,14 @@ class ECCPUScheduler:
         once shutdown is requested.
         """
         keep_alive = self._nixl_enabled and not self._shutdown_requested
+        # Teardown retains the mapping for quarantined READs that cannot settle.
+        # Keep draining ordinary saves, loads, and transfers.
+        quarantined = (
+            self._quarantined_blocks.keys() if self._shutdown_requested else None
+        )
         return (
             keep_alive
-            or self._cache.has_unready_entries()
+            or self._cache.has_unready_entries(excluding=quarantined)
             or bool(self._load_acks)
             or (
                 self._producer_session is not None
@@ -1274,6 +1333,7 @@ class ECCPUScheduler:
         self, request: "Request"
     ) -> tuple[bool, "dict[str, Any] | None"]:
         self._release_admission(request)
+        self._fallback_inputs.pop(request.request_id, None)
         self._capacity_fallbacks.pop(request, None)
         self._waiting_kv_lookup_blocked.discard(request.request_id)
         for feature in request.mm_features:
@@ -1364,6 +1424,7 @@ class ECCPUScheduler:
         for request in list(self._admission_claims):
             self._release_admission(request)
         self._capacity_waiters.clear()
+        self._fallback_inputs.clear()
         self._capacity_fallbacks.clear()
         self._waiting_kv_lookup_blocked.clear()
         self.set_waiting_lora_blocked(None)
