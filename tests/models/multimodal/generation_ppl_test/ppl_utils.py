@@ -165,11 +165,10 @@ def vqa_ppl_test(
     if vllm_reference:
         # Transformers cannot load the checkpoint, so use the flag-off vLLM
         # PPL on the same inputs as the reference.
-        if vllm_extra_kwargs.get("mm_device_do_normalize") is False:
-            hf_ppl = vllm_ppl
-        else:
-            off_kwargs = {**vllm_extra_kwargs, "mm_device_do_normalize": False}
-            hf_ppl, _, _, _ = score_vllm(off_kwargs)
+        if not mm_device_do_normalize:
+            raise ValueError("vllm_reference requires device normalization enabled")
+        off_kwargs = {**vllm_extra_kwargs, "mm_device_do_normalize": False}
+        hf_ppl, _, _, _ = score_vllm(off_kwargs)
         hf_dtype = "vLLM (mm_device_do_normalize=False)"
     # Accelerate the PPL test by setting the Transformers PPL score to a
     # constant, if provided in model_info.
@@ -221,7 +220,7 @@ def vqa_ppl_test(
     print("Model:", model_info.name)
     print("mm_device_do_normalize:", mm_device_do_normalize)
     print("VLLM:", f"dtype:{vllm_dtype}", f"head_dtype:{head_dtype}", vllm_ppl)
-    print("Transformers:", hf_dtype, hf_ppl)
+    print("Reference:", hf_dtype, hf_ppl)
     print("Difference (%):", differ * 100)
 
     assert abs(differ) < tol
