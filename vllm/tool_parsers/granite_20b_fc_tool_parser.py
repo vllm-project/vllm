@@ -174,7 +174,7 @@ class Granite20bFCToolParser(ToolParser):
                 # haven't missed anything in the previous one that was
                 # auto-generated due to JSON completions, but wasn't
                 # streamed to the client yet.
-                if self.current_tool_id >= 0:
+                if self.current_tool_id >= 0 and self.current_tool_name_sent:
                     cur_arguments = current_tool_call.get("arguments")
                     if cur_arguments is not None:
                         cur_args_json = json.dumps(cur_arguments, ensure_ascii=False)

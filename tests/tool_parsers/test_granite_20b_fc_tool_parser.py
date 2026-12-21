@@ -8,6 +8,7 @@ from tests.tool_parsers.common_tests import (
     ToolParserTests,
 )
 from tests.tool_parsers.utils import run_tool_extraction_streaming
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 
 
 class TestGranite20bFcToolParser(ToolParserTests):
@@ -90,3 +91,25 @@ class TestGranite20bFcToolParser(ToolParserTests):
         )
         assert result.tool_calls[0].function.name == "refresh"
         assert result.tool_calls[0].function.arguments == "{}"
+
+    def test_streaming_skips_arguments_for_unnamed_call(self, tool_parser):
+        """Never stream arguments for a call whose name was not sent."""
+        request = ChatCompletionRequest(model="test", messages=[])
+        chunks = [
+            '<function_call> {"na',
+            (
+                'me": "refresh", "arguments": {}} '
+                '<function_call> {"name": "get_weather", '
+            ),
+            '"arguments": {"city": "Tokyo"}}',
+        ]
+        named, text = set(), ""
+        for chunk in chunks:
+            delta = tool_parser.extract_tool_calls_streaming(
+                text, text + chunk, chunk, [], [], [], request
+            )
+            text += chunk
+            for call in delta.tool_calls if delta else []:
+                if call.function and call.function.name:
+                    named.add(call.index)
+                assert call.index in named
