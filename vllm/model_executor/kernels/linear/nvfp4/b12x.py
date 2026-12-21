@@ -38,16 +38,9 @@ def _b12x_disagg_mm(
     # Keep the precision decision inside the op across torch.compile traces.
     from b12x.gemm.blockscaled._ops import _functional
 
+    mode = "quantized" if is_prefill_only() == prefill_a4 else "a16"
     return _functional(
-        x,
-        values,
-        scales,
-        global_scale,
-        input_scale,
-        scale_kind,
-        None,
-        handle,
-        "quantized" if is_prefill_only() == prefill_a4 else "a16",
+        x, values, scales, global_scale, input_scale, scale_kind, None, handle, mode
     )
 
 
@@ -77,23 +70,21 @@ def b12x_linear_warmup(packed, plan, input_scale, token_counts, output_dtype):
     def compile() -> None:
         api = _import_b12x_blockscaled()
         assert api is not None
+        modes = ("a16",) if input_scale is None else ("a16", "quantized")
         for tokens in sorted(set(token_counts) | set(plan.token_counts)):
             x = torch.zeros(
                 (tokens, packed.in_features),
                 dtype=output_dtype,
                 device=packed.values.device,
             )
-            if input_scale is None:
-                api.mm(x, packed, plan=plan)
-            else:
-                for mode in ("a16", "quantized"):
-                    api.mm(
-                        x,
-                        packed,
-                        plan=plan,
-                        activation_global_scale=input_scale,
-                        required_mode=mode,
-                    )
+            for mode in modes:
+                api.mm(
+                    x,
+                    packed,
+                    plan=plan,
+                    activation_global_scale=input_scale,
+                    required_mode=mode,
+                )
 
     return B12xWarmupUnit(
         name="B12X linear",

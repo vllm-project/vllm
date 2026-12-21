@@ -685,7 +685,6 @@ class ModelCudaGraphManager(CudaGraphManager):
         )
         if vllm_config.model_config.allow_disaggregated_quantization:
             # Pair general graphs so memory profiling samples both precisions.
-            # Capture A4 first to include its quantization buffers in the pool.
             for mode, descs in self._capture_descs.items():
                 captures = []
                 for desc in descs:
