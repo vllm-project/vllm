@@ -34,10 +34,12 @@ _REMOVED_GUIDED_FIELDS = frozenset(
 )
 
 
-class OpenAIBaseModel(BaseModel):
+class OpenAIResponseModel(BaseModel):
     # OpenAI API does allow extra fields
     model_config = ConfigDict(extra="allow")
 
+
+class OpenAIBaseModel(OpenAIResponseModel):
     # Cache class field names
     field_names: ClassVar[set[str] | None] = None
 

@@ -28,7 +28,11 @@ from vllm.entrypoints.generate.base.protocol import (
     validate_structured_outputs_structural_tag,
 )
 from vllm.entrypoints.openai.utils import validate_integer_input
-from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
+from vllm.entrypoints.serve.engine.protocol import (
+    OpenAIBaseModel,
+    OpenAIResponseModel,
+    UsageInfo,
+)
 from vllm.exceptions import VLLMValidationError
 from vllm.logprobs import Logprob
 from vllm.outputs import WeightVersionSpan
@@ -734,7 +738,7 @@ class CompletionResponse(OpenAIBaseModel):
     metrics: PerRequestMetrics | None = None
 
 
-class CompletionResponseStreamChoice(OpenAIBaseModel):
+class CompletionResponseStreamChoice(OpenAIResponseModel):
     index: int
     text: str
     logprobs: CompletionLogProbs | None = None
@@ -755,7 +759,7 @@ class CompletionResponseStreamChoice(OpenAIBaseModel):
     weight_versions: list[WeightVersionSpan] | None = None
 
 
-class CompletionStreamResponse(OpenAIBaseModel):
+class CompletionStreamResponse(OpenAIResponseModel):
     id: str = Field(default_factory=lambda: f"cmpl-{random_uuid()}")
     object: str = "text_completion"
     created: int = Field(default_factory=lambda: int(time.time()))
