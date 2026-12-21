@@ -75,7 +75,7 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `store_max_put_pool_bytes` | unset | Optional positive byte limit per Encoder on aligned shared-send-pool regions retained by PUT. Excess objects use the original-tensor PUT fallback without waiting for quota. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
 | `store_max_pending_items` | unset (`None`) | Optional positive limit on pending publications per Encoder. Omitted or `null` means no item-count limit; the byte budget still applies. |
-| `store_cpu_buffer_bytes` | `134217728` (128 MiB) | Registered shared CPU read capacity per Encoder. Must be positive. `store_read_buffer_bytes` is an alias. |
+| `store_read_buffer_bytes` | `134217728` (128 MiB) | Registered shared CPU read capacity per Encoder. Must be positive. |
 | `store_prefetch` | `false` | Enable bounded payload read-ahead at Scheduler enqueue. |
 | `store_prefetch_workers` | `4` | Positive number of background prefetch read threads. |
 | `store_prefetch_buffer_bytes` | Three-quarters of the read capacity when prefetch is enabled; otherwise `0` | Prefetch quota within the CPU read pool. |
@@ -100,7 +100,7 @@ must consistently identify the same input; see [cached inputs](multimodal_inputs
   but not preprocessing, P2P delivery or the scheduler's Encoder budget reservation.
 - Each admitted image uses its own GET through one registered
   CPU staging pool (eagerly initialized when prefetch is enabled). Outputs are copied to independent tensors before their
-  staging ranges are reused. Admission is bounded by `store_cpu_buffer_bytes`;
+  staging ranges are reused. Admission is bounded by `store_read_buffer_bytes`;
   an individual object larger than this capacity (including its 24-byte header)
   falls back to encoding.
   Staging memory is additional to the Store's `local_buffer_size` and is released
@@ -129,9 +129,8 @@ background payload GETs when requests enter the Scheduler. Prefetch defaults
 to disabled, including when `cross_encoder_cache` is enabled. Payload prefetch
 always uses the Scheduler-owned memfd pool. `store_prefetch_workers` defaults to 4. The optional
 `store_prefetch_buffer_bytes` quota defaults to three-quarters of
-`store_cpu_buffer_bytes`, and must be positive and strictly smaller than that
-shared read capacity. `store_read_buffer_bytes` remains a compatible alias;
-setting both capacities to different values is rejected.
+`store_read_buffer_bytes`, and must be positive and strictly smaller than that
+shared read capacity.
 
 GETs run in the Scheduler process using a registered CPU region mapped by
 the Worker. Configure Mooncake with an explicit
