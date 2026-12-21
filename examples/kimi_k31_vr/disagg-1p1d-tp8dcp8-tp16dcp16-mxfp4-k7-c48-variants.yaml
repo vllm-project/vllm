@@ -1,23 +1,23 @@
-# Kimi-K3.1-Pro AgentX C48-1P1D (6 nodes / 24 GPUs) on VR NVL72: 1P1D: 1 x TP8 = DCP8 prefill (2 nodes) -> 1 x TP16 = DCP16 decode (4 nodes).
-# v4 rebase recipe. Image: <IMAGE built from branch k31-agentx-rebase-v4> plus the extra components listed in README.md.
-# Adapted from the submission recipe disagg-1p1d-tp8dcp8-tp16dcp16-mxfp4-k7-c48-variants.yaml on branch k31-agentx-submission
-# (differences: README.md, 'v4 recipes').
-# MEASURED on the v4 line at interleave 64 (before the interleave-aware top-k cap fix): 15,777 tok/s/GPU @ 355.7 tok/s/user, 1 h (the submission branch reference hour: 16,033 @ 395.3).
+# Kimi-K3.1-Pro AgentX C48-1P1D (6 nodes / 24 GPUs) on VR NVL72: 1P1D: 1 x TP8 = DCP8, EP8 prefill (2 nodes) -> 1 x TP16 = DCP16 decode (4 nodes).
+# Cleanup-branch recipe. Image: <IMAGE built from branch k31-vr-agentx-cleanup> plus the extra components listed in README.md.
+# Adapted from examples/kimi_k31_vr/disagg-1p1d-tp8dcp8-tp16dcp16-mxfp4-k7-c48-variants.yaml on branch k31-vr-agentx-submission (differences: README.md, 'Differences').
+# NOT RUN on the cleanup branch. Only an earlier version of this C48 1P1D shape was measured on an earlier cleanup commit, before the interleave-aware top-k cap fix (1 h, interleave 64: 15,777 tok/s/GPU @ 355.7 tok/s/user).
+# The submission recipe's public result (InferenceX AgentX, VR NVL72, 2026-12-07): 16,110 tok/s/GPU, P90 interactivity 386.2 tok/s/user, P90 TTFT 0.63 s, P90 E2EL 5.46 s.
 # Checkpoint: moonshotai/Kimi-K3.1-Pro (MXFP4) at <MODEL_ROOT>/kimi-k3.1-pro; drafter Inferact/Kimi-K3.1-Pro-DSpark at <MODEL_ROOT>/kimi-k3.1-pro-dspark.
 # AL: none here (rejection_sample_method block); the srt driver injects synthetic acceptance at the golden AL from
 # infx/golden_al_distribution/kimi-k3.1-pro__dspark__kimi-k3.1-pro-dspark__probabilistic-block.yaml (k7 3.957).
 # Transport as submitted: NIXL P->D over NVLink (UCX cuda_ipc + MNNVL) and a Mooncake 0.3.14 store whose global
-# segments are EGM-backed host memory reached over NVLink (per-socket egm-* providers, 475 GiB per socket, 950 GiB
-# per node; no RDMA). See README.md for the RDMA alternative.
+# segments are EGM-backed host memory reached over NVLink, no RDMA (per-socket egm-* providers):
+#   500 GiB/socket on prefill nodes; 475 GiB/socket on decode nodes.
 schema: 2
 base:
   name: kimik3.1-fp4-vrnvl72-dynamo-vllm-agentx-mooncake-tp8dcp8-tp16dcp16-1p1d-mxfp4-k7-c48
   identity:
     model: {}
-    container: {}  # image: <IMAGE built from branch k31-agentx-rebase-v4>
+    container: {}  # image: <IMAGE built from branch k31-vr-agentx-cleanup>
     frameworks:
-      vllm: k31-agentx-rebase-v4 (vLLM branch)
-      dynamo: 1.5.0 (ai-dynamo/dynamo dab7d493a) + Kimi K3.1 frontend core under /opt/k3 (see README.md)
+      vllm: k31-vr-agentx-cleanup (vLLM branch)
+      dynamo: 1.5.0 (wzhao18/dynamo dab7d493a: release/1.5.0 + upstream cherry-picks) + Kimi K3.1 frontend core under /opt/k3 (see the README)
   dynamo:
     install: false
   slurm:
@@ -87,7 +87,7 @@ base:
     - --hostname
     - '{node_ip}'
     - --size-gib
-    - '475'
+    - '500'
     - --numa-node
     - '0'
     env:
@@ -123,7 +123,7 @@ base:
     - --hostname
     - '{node_ip}'
     - --size-gib
-    - '475'
+    - '500'
     - --numa-node
     - '1'
     env:
@@ -297,12 +297,13 @@ base:
         mamba-conversation-max-turns: 5
         mamba-conversation-max-turns-mode: demote
         mamba-low-priority-snapshot-prompt-len: 16384
-        kv-transfer-config: '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"cache_prefix":"k3-p8dcp8-ilv64-bs1024-fp8kv-fp32ssm-sg3-dl7","connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_buffer_device":"cuda","kv_connector_extra_config":{"enforce_handshake_compat":true,"enable_cross_layers_blocks":false,"kv_lease_duration":60,"pull_retry_remote_disconnect":true,"kv_lease_pin_s":600,"ucx_rndv_pipeline_error_handling":false,"nic_check":"strict"}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"store_op_failover":true,"store_op_timeout_s":30,"load_async":true,"lookup_async":true,"lookup_from_local_hit":true,"prune_superseded_checkpoints":true,"prune_delay_s":6,"prune_policy":"lag1","prune_lag_ttl_s":0,"enable_cross_layers_blocks":false,"cache_prefix":"k3-p8dcp8-ilv64-bs1024-fp8kv-fp32ssm-sg3-dl7","load_at_bind":true,"lookup_at_arrival":true,"store_window_tails_at_states":true,"lookup_timeout_s":10,"lookup_store_timeout_s":5,"early_load":true,"store_tail_rows":true,"lookup_prefetch_ttl_s":1000000000}}]}}'
+        kv-transfer-config: '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"cache_prefix":"k3-p8dcp8-ilv64-bs1024-fp8kv-fp32ssm-sg3-dl7","connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_buffer_device":"cuda","kv_connector_extra_config":{"enforce_handshake_compat":true,"enable_cross_layers_blocks":false,"kv_lease_duration":60,"pull_retry_remote_disconnect":true,"kv_lease_pin_s":600,"ucx_rndv_pipeline_error_handling":false,"nic_check":"strict"}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"store_op_failover":true,"store_op_timeout_s":30,"load_async":true,"lookup_async":true,"lookup_from_local_hit":true,"prune_superseded_checkpoints":true,"prune_delay_s":6,"prune_policy":"lag1","prune_lag_ttl_s":0,"enable_cross_layers_blocks":false,"cache_prefix":"k3-p8dcp8-ilv64-bs1024-fp8kv-fp32ssm-sg3-dl7","lookup_rep_keys":true,"store_tail_rows":true,"load_at_bind":true,"lookup_at_arrival":true,"store_window_tails_at_states":true,"lookup_timeout_s":10,"lookup_store_timeout_s":5,"early_load":true,"lookup_prefetch_ttl_s":1000000000}}]}}'
         served-model-name: moonshotai/Kimi-K3.1-Pro
         load-format: fastsafetensors
         kv-cache-dtype: fp8
         mamba-ssm-cache-dtype: float32
-        mamba-cache-dtype: float32
+        mamba-cache-dtype: bfloat16
+        no-enable-extensible-kv-cache: true
         gpu-memory-utilization: 0.9117
         tensor-parallel-size: 8
         decode-context-parallel-size: 8
@@ -326,8 +327,8 @@ base:
         max-model-len: 1048576
         max-num-batched-tokens: 16384
         max-num-seqs: 32
-        max-cudagraph-capture-size: 3840
-        compilation-config: '{"cudagraph_capture_sizes":[7,8,14,16,28,32,56,64,112,128,168,192,224,256,384,512,640,768,896,1024,1280,1536,1792,2048,2304,2560,2816,3072,3328,3584,3840]}'
+        max-cudagraph-capture-size: 6144
+        compilation-config: '{"cudagraph_capture_sizes":[7,8,14,16,28,32,56,64,112,128,168,192,224,256,384,512,640,768,896,1024,1280,1536,1792,2048,2304,2560,2816,3072,3328,3584,3840,4096,4352,4608,4864,5120,5376,5632,5888,6144]}'
         stream-interval: 20
         numa-bind: true
         numa-bind-nodes:
@@ -377,8 +378,9 @@ base:
         load-format: fastsafetensors
         kv-cache-dtype: fp8
         mamba-ssm-cache-dtype: float32
-        mamba-cache-dtype: float32
-        gpu-memory-utilization: 0.882
+        mamba-cache-dtype: bfloat16
+        enable-extensible-kv-cache: true
+        gpu-memory-utilization: 1.0
         tensor-parallel-size: 16
         decode-context-parallel-size: 16
         cp-kv-cache-interleave-size: 64

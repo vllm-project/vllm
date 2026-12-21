@@ -1,8 +1,8 @@
 # Kimi-K3.1-Pro AgentX C1 (4 nodes / 16 GPUs) on VR NVL72: aggregated, 1 x TP16 = DCP16 (4 nodes).
-# v4 rebase recipe. Image: <IMAGE built from branch k31-agentx-rebase-v4> plus the extra components listed in README.md.
-# Adapted from the submission recipe agg-tp16dcp16-mxfp4-k7-c1-variants.yaml on branch k31-agentx-submission
-# (differences: README.md, 'v4 recipes').
-# MEASURED on the v4 line (before the interleave-aware top-k cap fix, which is bit-identical at interleave 1): C1 aggregated TP16 = DCP16, 1 h, interleave 1: 2,058 tok/s/GPU @ 861.5 tok/s/user; interleave 64: 2,041 @ 694.0. The measured renders came from a C1 aggregated configuration of the same topology translated with the same rules; small settings may differ from this recipe.
+# Cleanup-branch recipe. Image: <IMAGE built from branch k31-vr-agentx-cleanup> plus the extra components listed in README.md.
+# Adapted from examples/kimi_k31_vr/agg-tp16dcp16-mxfp4-k7-c1-variants.yaml on branch k31-vr-agentx-submission (differences: README.md, 'Differences').
+# NOT RUN on the cleanup branch. Only an earlier C1 aggregated TP16 = DCP16 configuration was measured on an earlier cleanup commit, before the interleave-aware top-k cap fix (1 h, interleave 1: 2,058 tok/s/GPU @ 861.5 tok/s/user).
+# The submission recipe's public result (InferenceX AgentX, VR NVL72, 2026-12-07): 2,049 tok/s/GPU, P90 interactivity 882.9 tok/s/user, P90 TTFT 0.31 s, P90 E2EL 5.24 s.
 # Checkpoint: moonshotai/Kimi-K3.1-Pro (MXFP4) at <MODEL_ROOT>/kimi-k3.1-pro; drafter Inferact/Kimi-K3.1-Pro-DSpark at <MODEL_ROOT>/kimi-k3.1-pro-dspark.
 # AL: none here (rejection_sample_method block); the srt driver injects synthetic acceptance at the golden AL from
 # infx/golden_al_distribution/kimi-k3.1-pro__dspark__kimi-k3.1-pro-dspark__probabilistic-block.yaml (k7 3.957).
@@ -11,10 +11,10 @@ base:
   name: kimik3.1-fp4-vrnvl72-dynamo-vllm-agentx-mxfp4-tp16dcp16-k7-c1
   identity:
     model: {}
-    container: {}  # image: <IMAGE built from branch k31-agentx-rebase-v4>
+    container: {}  # image: <IMAGE built from branch k31-vr-agentx-cleanup>
     frameworks:
-      vllm: k31-agentx-rebase-v4 (vLLM branch)
-      dynamo: 1.5.0 (ai-dynamo/dynamo dab7d493a) + Kimi K3.1 frontend core under /opt/k3 (see README.md)
+      vllm: k31-vr-agentx-cleanup (vLLM branch)
+      dynamo: 1.5.0 (wzhao18/dynamo dab7d493a: release/1.5.0 + upstream cherry-picks) + Kimi K3.1 frontend core under /opt/k3 (see the README)
   dynamo:
     install: false
   slurm:
@@ -144,7 +144,8 @@ base:
         max-cudagraph-capture-size: 2048
         compilation-config: '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[7,8,14,16,21,24,28,32,64,128,256,512,768,1024,1536,2048]}'
         attention-config: '{"indexer_kv_dtype":"mxfp4","dcp_prefill_layout":"shardq_v2","dcp_startup_guard":true,"indexer_logits_dtype":"bfloat16","shard_q_own_stream":true,"shard_q_prefetch":true,"shard_q_split":"request_local"}'
-        mamba-cache-dtype: float32
+        mamba-cache-dtype: bfloat16
+        no-enable-extensible-kv-cache: true
         prefix-cache-policy: v2
         enable-mamba-shared-prefix-checkpoint: true
         mamba-conversation-max-turns: 5
@@ -164,7 +165,6 @@ base:
         prompt-suffix-shipment: true
         prefill-admission-invariant: true
         kv-holding-liveness: true
-        no-enable-extensible-kv-cache: true
       env:
         HF_HUB_OFFLINE: '1'
         PYTHONPATH: /opt/k3/cudnnfe133/site:/opt/k3/pydeps:/opt/k3/dynamo:/opt/k3/pinhook
@@ -172,6 +172,8 @@ base:
         VLLM_USE_NCCL_SYMM_MEM: '0'
         NCCL_ALGO: allgather:nvls
         K31_SHARDQ_UV_LATENT: '1'
+      srun_options:
+        mem: 1350000M
   extra_mount:
   - <MODEL_ROOT>:<MODEL_ROOT>:ro
   sbatch_directives:
@@ -190,6 +192,9 @@ base:
     nodes: all
     ignore_failure: false
     timeout_seconds: 300
+  observability:
+    tachometer:
+      enabled: false
   benchmark:
     placement:
       node: head
@@ -203,9 +208,6 @@ base:
     type: custom
     command: bash /infmax-workspace/benchmarks/srt_agentic.sh
     stream_output: true
-  observability:
-    tachometer:
-      enabled: false
 override_eval:
   roles:
     agg:
