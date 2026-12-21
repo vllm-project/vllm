@@ -411,9 +411,7 @@ class StructuredOutputManager:
                 try:
                     for i, token in enumerate(tokens_to_mask):
                         if padding_or_grammar_invalid:
-                            self._fill_bitmasks(
-                                ((grammar, base_index + i, False, ()),)
-                            )
+                            self._fill_bitmasks(((grammar, base_index + i, False, ()),))
                             continue
 
                         apply_bitmask = i >= constraint_start
