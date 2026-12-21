@@ -387,9 +387,11 @@ def fused_indexer_q_rope_quant(
 
 
 @triton.jit
-def _upcast_logits_kernel(src_ptr, dst_ptr, row_ends_ptr, stride, BLOCK: tl.constexpr):
+def _upcast_logits_kernel(
+    src_ptr, dst_ptr, row_ends_ptr, stride, width, BLOCK: tl.constexpr
+):
     row = tl.program_id(0)
-    end = tl.load(row_ends_ptr + row)
+    end = tl.minimum(tl.load(row_ends_ptr + row), width)
     src_ptr += row.to(tl.int64) * stride
     dst_ptr += row.to(tl.int64) * stride
     for start in range(tl.program_id(1) * BLOCK, end, tl.num_programs(1) * BLOCK):
@@ -410,6 +412,11 @@ def as_fp32_logits(logits: torch.Tensor, row_ends: torch.Tensor) -> torch.Tensor
         return logits
     num_rows, width = logits.shape
     assert logits.stride(1) == 1
+    # The kernel reuses one stride for source and destination, so rows must not
+    # overlap or the destination stride would disagree with the row width.
+    assert num_rows <= 1 or logits.stride(0) >= width, (
+        f"row stride {logits.stride(0)} must cover width {width}"
+    )
     out = torch.empty(
         (num_rows, max(logits.stride(0), width)),
         dtype=torch.float32,
@@ -423,7 +430,13 @@ def as_fp32_logits(logits: torch.Tensor, row_ends: torch.Tensor) -> torch.Tensor
     ctas = 2 * num_compute_units(logits.device.index)
     splits = min(triton.cdiv(width, block), max(1, ctas // num_rows))
     _upcast_logits_kernel[(num_rows, splits)](
-        logits, out, row_ends.contiguous(), logits.stride(0), BLOCK=block, num_warps=8
+        logits,
+        out,
+        row_ends.contiguous(),
+        logits.stride(0),
+        width,
+        BLOCK=block,
+        num_warps=8,
     )
     return out
 
