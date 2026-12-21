@@ -9,7 +9,10 @@ import functools
 import torch
 
 from vllm.model_executor.warmup.jit_warmup_triton_helper import TritonWarmupTensor
-from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_merge_splitk_kernel
+from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+    _qsa_merge_splitk_kernel,
+    alloc_qsa_splitk_partials,
+)
 from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
     qsa_selected_tokens,
     qsa_selection_count,
@@ -312,6 +315,21 @@ def _launch_config(
     )
 
 
+def max_nvfp4_splitk_partial_rows(
+    max_rows: int, *, num_kv_heads: int, block_topk: int, compress_ratio: int
+) -> int:
+    """Largest num_splits * num_rows that qsa_nvfp4_triton allocates partials
+    for, over batches of 1..max_rows rows (logical or physical indices)."""
+    selection_width = qsa_selection_width(block_topk, compress_ratio)
+    max_partial_rows = 0
+    for num_rows in range(1, max_rows + 1):
+        num_splits = _launch_config(num_rows, num_kv_heads, selection_width)[1]
+        # A single split writes the output directly, without partials.
+        if num_splits > 1:
+            max_partial_rows = max(max_partial_rows, num_rows * num_splits)
+    return max_partial_rows
+
+
 def _launch(
     q,
     k,
@@ -335,15 +353,15 @@ def _launch(
     GROUP_SIZE = NUM_QUERY_HEADS // num_kv_heads
     partial_output = partial_lse = out
     if NUM_SPLITS > 1:
-        partial_output, partial_lse = (
-            TritonWarmupTensor(torch.float32, shape=shape)
-            if warmup
-            else torch.empty(shape, dtype=torch.float32, device=q.device)
-            for shape in (
-                (NUM_SPLITS, *q.shape),
-                (NUM_SPLITS, num_rows, NUM_QUERY_HEADS),
+        if warmup:
+            partial_output = TritonWarmupTensor(
+                torch.float32, shape=(NUM_SPLITS, *q.shape)
             )
-        )
+            partial_lse = TritonWarmupTensor(
+                torch.float32, shape=(NUM_SPLITS, num_rows, NUM_QUERY_HEADS)
+            )
+        else:
+            partial_output, partial_lse = alloc_qsa_splitk_partials(NUM_SPLITS, q)
 
     def launcher(kernel, grid):
         return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
@@ -518,6 +536,7 @@ def warmup_qsa_nvfp4_triton(
 
 
 __all__ = [
+    "max_nvfp4_splitk_partial_rows",
     "qsa_nvfp4_triton",
     "warmup_qsa_nvfp4_triton",
 ]
