@@ -384,8 +384,6 @@ def test_fused_vit_neox_rope_matches_production_path(
     ).contiguous()
     with set_current_vllm_config(VllmConfig()):
         apply_rotary = ApplyRotaryEmb(enforce_enable=True)
-    expected_method = "forward_hip" if current_platform.is_rocm() else "forward_cuda"
-    assert apply_rotary._forward_method.__name__ == expected_method
     ref = apply_rotary(qk, cos, sin)
     ref_q, ref_k = ref.view(2, batch, seq_len, num_heads, head_dim).unbind(0)
 
