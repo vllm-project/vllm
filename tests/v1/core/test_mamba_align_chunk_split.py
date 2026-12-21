@@ -40,7 +40,7 @@ from vllm.v1.kv_cache_interface import (
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.outputs import ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
 from .utils import create_requests, create_scheduler, mamba_layer, new_kv_cache_group
@@ -1074,6 +1074,121 @@ def test_cache_hit_leaves_more_than_one_token(num_tokens, expected):
     )
     assert _prefill_chunks(scheduler, cold) == [[(0, 150)]]
     assert _prefill_chunks(scheduler, warm) == [expected]
+
+
+def _unchunked_mamba_scheduler(
+    block_size=64,
+    num_prefill_checkpoint_blocks=0,
+    prefill_checkpoint_alignment=None,
+    **kwargs,
+):
+    spec = MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,))
+    return create_scheduler(
+        **{"max_num_batched_tokens": 2048, "max_model_len": 2048, **kwargs},
+        block_size=block_size,
+        enable_prefix_caching=True,
+        enable_chunked_prefill=False,
+        mamba_layer_config=mamba_layer(
+            spec,
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=num_prefill_checkpoint_blocks,
+            prefill_checkpoint_alignment=prefill_checkpoint_alignment,
+            prefill_chunk_alignment=1,
+        ),
+    )
+
+
+def test_unchunked_mm_mamba_no_livelock_without_checkpoints():
+    """Unchunked MM Mamba prefills complete in one step without poisoning cache."""
+    scheduler = _unchunked_mamba_scheduler(model="llava-hf/llava-1.5-7b-hf")
+    image = [PlaceholderRange(offset=4, length=32)]
+
+    def run(req_id: str, num_tokens: int):
+        (request,) = create_requests(
+            1,
+            num_tokens=num_tokens,
+            block_size=64,
+            req_ids=[req_id],
+            max_tokens=1,
+            mm_positions=[image],
+            mm_hashes_list=[["image-a"]],
+        )
+        return _prefill_chunks(scheduler, request)[0]
+
+    assert run("cold", 80) == [(0, 80)]
+    assert run("repeat", 80) == [(0, 80)]
+    assert run("exact", 64) == [(0, 64)]
+    assert run("warm", 80) == [(64, 80)]
+
+
+def test_unchunked_text_mamba_does_not_split_prefill():
+    """Disabling chunked prefill keeps a non-block-multiple prompt in one step."""
+    scheduler = _unchunked_mamba_scheduler()
+    (request,) = create_requests(1, num_tokens=80, block_size=64, max_tokens=1)
+    assert _prefill_chunks(scheduler, request) == [[(0, 80)]]
+
+
+def test_unchunked_mm_mamba_encoder_pressure_defers_whole_prompt():
+    """Encoder cache pressure defers the prompt, then runs it whole."""
+    scheduler = _unchunked_mamba_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        encoder_cache_size=700,
+    )
+    first, second = (
+        create_requests(
+            1,
+            num_tokens=num_tokens,
+            block_size=64,
+            req_ids=[req_id],
+            max_tokens=1,
+            mm_positions=[[PlaceholderRange(offset=10, length=400)]],
+            mm_hashes_list=[[mm_hash]],
+        )[0]
+        for req_id, num_tokens, mm_hash in (
+            ("first", 420, "img-1"),
+            ("second", 420, "img-2"),
+        )
+    )
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+
+    out1 = scheduler.schedule()
+    assert out1.num_scheduled_tokens == {first.request_id: 420}
+    assert second.status == RequestStatus.WAITING
+    assert second.num_computed_tokens == 0
+    assert not scheduler.encoder_cache_manager.get_cached_input_ids(second)
+
+    scheduler.update_from_output(
+        out1, ModelRunnerOutput(req_ids=[first.request_id], sampled_token_ids=[[0]])
+    )
+    out2 = scheduler.schedule()
+    assert out2.num_scheduled_tokens == {second.request_id: 420}
+
+
+def test_unchunked_mm_mamba_checkpoint_reuse():
+    """A checkpoint inside an image is reusable only for the same image."""
+    scheduler = _aligned_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=2048,
+        prefix_caching=True,
+        enable_chunked_prefill=False,
+    )
+
+    def run(req_id: str, image: str):
+        (request,) = create_requests(
+            1,
+            num_tokens=80,
+            block_size=64,
+            req_ids=[req_id],
+            max_tokens=1,
+            mm_positions=[[PlaceholderRange(offset=56, length=16)]],
+            mm_hashes_list=[[image]],
+        )
+        return _prefill_chunks(scheduler, request)[0]
+
+    assert run("cold", "image-a") == [(0, 80)]
+    assert run("repeat", "image-a") == [(64, 80)]
+    assert run("changed", "image-b") == [(0, 80)]
 
 
 def test_encoder_cap_keeps_the_alignment():

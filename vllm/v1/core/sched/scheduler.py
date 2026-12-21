@@ -471,8 +471,12 @@ class Scheduler(SchedulerInterface):
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
+        # Align-mode Mamba prefix caching splits prefills at block boundaries,
+        # which is only permitted when chunked prefill is enabled.
         self.need_mamba_block_aligned_split = (
-            self.has_mamba_layers and self.cache_config.enable_prefix_caching
+            self.has_mamba_layers
+            and self.cache_config.enable_prefix_caching
+            and self.scheduler_config.enable_chunked_prefill
         )
         mamba_params = [
             group.manager_config.params
