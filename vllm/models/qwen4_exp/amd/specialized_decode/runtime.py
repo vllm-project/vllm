@@ -406,6 +406,8 @@ class MonoDecode:
                 + "; ".join(reasons or [str(fmts)])
             )
         self.moe_fmt = cast(str, fmts.pop())
+        if _gfx942() and self.moe_fmt != "bf16":
+            raise ValueError("Qwen4 monokernel: gfx942 builds bf16 experts only")
         max_rows = mono.config.GFX942_MAX_T if _gfx942() else MAX_ROWS
         self.max_reqs = min(self.max_reqs, max_rows // self.L)
         for i in sorted(self.in_group):

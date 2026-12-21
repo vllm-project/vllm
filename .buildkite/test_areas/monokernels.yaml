@@ -411,7 +411,8 @@ steps:
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_full.py
 
 # The gfx942 arm of the step above: on an MI300X the split plan's launches with
-# bf16 experts (test_mono_full.py skips there). Also a whole GPU.
+# bf16 experts (the full mode of test_mono_full.py is not built there). Also a
+# whole GPU.
 - label: ':amd: (MI300) Qwen4 Exp gfx942 Specialized Decode'
   key: qwen4-exp-specialized-decode-gfx942-amd
   automatic_shard: true
@@ -431,7 +432,6 @@ steps:
     pytest -v -s
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_forward_dispatch.py
     tests/models/qwen4_exp/amd_specialized_decode/test_mono_gdn.py
-    tests/models/qwen4_exp/amd_specialized_decode/test_mono_full.py
 
 - label: ':amd: (MI355) Muse Spark Mono Kernels'
   key: muse-spark-mono-kernels-amd
