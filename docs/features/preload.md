@@ -516,6 +516,7 @@ Every quantization method in the model must support loading pre-processed weight
 | AWQ and GPTQ | Linear layers with `--linear-backend marlin` and an FP16 or BF16 model. |
 | compressed-tensors W8A8 FP8 | Linear layers with `--linear-backend cutlass`, including 128x128 block weights on the CUTLASS block-FP8 kernel. |
 | compressed-tensors W8A8 INT8 | Linear layers with per-channel weights and dynamic, symmetric activations on the CUTLASS or Triton INT8 kernel. |
+| compressed-tensors MXFP8 | Linear layers on an MXFP8 kernel that supports pre-processed weights, as for ModelOpt `MXFP8`. |
 | compressed-tensors WNA16 | Linear layers with `--linear-backend marlin` and an FP16 or BF16 model. |
 | AutoRound FP8 | Linear layers with block-quantized weights. |
 | AutoRound MXFP8 | Linear layers on an MXFP8 kernel that supports pre-processed weights, as for ModelOpt `MXFP8`. |
