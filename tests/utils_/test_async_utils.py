@@ -138,3 +138,26 @@ async def test_ordered_merge_async_iterators_propagates_error_and_cancels_siblin
 
     assert seen == [(0, "ok")]
     await asyncio.wait_for(sibling_closed.wait(), timeout=2.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_iterators", [1, 2])
+async def test_ordered_merge_async_iterators_propagates_cancellation(num_iterators):
+    async def cancelled_clip():
+        if False:
+            yield "never"
+        raise asyncio.CancelledError()
+
+    async def second_clip():
+        yield "b0"
+
+    iterators = [cancelled_clip()]
+    if num_iterators == 2:
+        iterators.append(second_clip())
+
+    seen = []
+    with pytest.raises(asyncio.CancelledError):
+        async for item in ordered_merge_async_iterators(*iterators):
+            seen.append(item)
+
+    assert seen == []

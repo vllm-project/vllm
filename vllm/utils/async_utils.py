@@ -169,9 +169,9 @@ async def ordered_merge_async_iterators(
             async for item in it:
                 queue.put_nowait((True, item))
         except BaseException as exc:
+            queue.put_nowait((False, exc))
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            queue.put_nowait((False, exc))
         finally:
             queue.put_nowait((True, sentinel))
 
