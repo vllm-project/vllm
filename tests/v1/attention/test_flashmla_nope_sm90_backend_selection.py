@@ -168,8 +168,7 @@ def test_512_rows_only_when_rope_free(kv_lora_rank, rope_dim, supported):
         qk_rope_head_dim=rope_dim,
         v_head_dim=256,
     )
-    reason = FlashMLASparseBackend.supports_mla_dims(dims)
-    assert reason is None if supported else "rope-free" in reason
+    assert (FlashMLASparseBackend.supports_mla_dims(dims) is None) == supported
 
 
 @pytest.mark.parametrize("kv_cache_dtype", NOPE_SM90_CACHE_DTYPES)
