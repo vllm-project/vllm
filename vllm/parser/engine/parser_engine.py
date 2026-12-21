@@ -258,6 +258,10 @@ class ParserEngine(Parser):
     def vocab(self) -> dict[str, int]:
         return self.model_tokenizer.get_vocab()
 
+    @property
+    def tool_call_end_token(self) -> str | None:
+        return self.parser_engine_config.terminal_literal("TOOL_END")
+
     # ── Engine lifecycle ──────────────────────────────────────────────
 
     @property

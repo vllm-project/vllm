@@ -193,6 +193,11 @@ class Parser:
         """The underlying tool parser, if any."""
         return self._tool_parser
 
+    @property
+    def tool_call_end_token(self) -> str | None:
+        """The text that closes a tool call, if the format has one."""
+        return getattr(self._tool_parser, "tool_call_end_token", None)
+
     def _initialize_history_tool_call_cnt(
         self,
         request: ChatCompletionRequest | ResponsesRequest,
