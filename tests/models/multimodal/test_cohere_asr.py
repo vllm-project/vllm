@@ -15,6 +15,7 @@ from vllm.model_executor.models.cohere_asr import (
     CohereASRProcessingInfo,
     RelPositionMultiHeadAttention,
 )
+from vllm.multimodal.parse import AudioProcessorItems
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 
@@ -118,6 +119,7 @@ def test_data_parser_normalizes_stereo_audio_to_mono(layout):
         stereo = np.stack([left, right], axis=0)  # (channels, time), torchaudio
 
     parsed = parser.parse_mm_data({"audio": (stereo, 16000)})["audio"]
+    assert isinstance(parsed, AudioProcessorItems)
     audio = parsed.get(0)
 
     assert audio.ndim == 1
