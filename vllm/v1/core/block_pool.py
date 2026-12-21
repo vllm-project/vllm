@@ -70,6 +70,16 @@ class BlockHashToBlockMap:
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
 
+    def get_referenced_duplicate(
+        self, key: BlockHashWithGroupId
+    ) -> KVCacheBlock | None:
+        """First in-use copy in insertion order, only for duplicated keys."""
+        for block_id in self._dup_ids.get(key, ()):
+            block = self._blocks[block_id]
+            if block.ref_cnt > 0:
+                return block
+        return None
+
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
         dup_ids = self._dup_ids.get(key)

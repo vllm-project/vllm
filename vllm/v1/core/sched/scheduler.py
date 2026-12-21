@@ -393,8 +393,6 @@ class Scheduler(SchedulerInterface):
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
             max_in_flight_tokens=vllm_config.max_in_flight_tokens,
-            max_num_batched_tokens=self.scheduler_config.max_num_batched_tokens,
-            defer_block_free=self.defer_block_free,
             enable_caching=self.cache_config.enable_prefix_caching,
             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
             collect_stats=self.collect_stats,
@@ -1026,8 +1024,15 @@ class Scheduler(SchedulerInterface):
                     else:
                         preempted_req = self.running[-1]
 
-                    # A deferred free will not help with immediate allocation.
-                    if not self._request_blocks_can_be_freed(preempted_req):
+                    # A deferred free cannot help now. An in-flight Mamba
+                    # prefill can retire its input state on completion, so
+                    # retry then before preempting the request itself.
+                    if not self._request_blocks_can_be_freed(preempted_req) or (
+                        preempted_req is request
+                        and self.need_mamba_block_aligned_split
+                        and request.is_prefill_chunk
+                        and request.num_in_flight_tokens > 0
+                    ):
                         break
 
                     if self.policy == SchedulingPolicy.PRIORITY:

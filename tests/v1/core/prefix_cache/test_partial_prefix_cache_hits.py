@@ -15,6 +15,7 @@ from tests.v1.core.test_prefix_caching import make_kv_cache_manager, make_reques
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.utils.hashing import sha256
+from vllm.utils.math_utils import round_up
 from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 from vllm.v1.core.kv_cache_utils import (
     KVCacheBlockCopy,
@@ -99,9 +100,6 @@ def make_full_mamba_manager(
     num_prefill_checkpoint_blocks: int = 0,
     prefill_checkpoint_alignment: int | None = None,
     num_hash_lookahead_tokens: int = 0,
-    max_model_len: int = 8192,
-    max_in_flight_tokens: int | None = None,
-    max_num_batched_tokens: int | None = None,
 ):
     alignment = (
         (16 if prefill_checkpoint_alignment is None else prefill_checkpoint_alignment)
@@ -144,14 +142,12 @@ def make_full_mamba_manager(
     )
     return make_kv_cache_manager(
         kv_cache_config=kv_cache_config,
-        max_model_len=max_model_len,
+        max_model_len=8192,
         enable_caching=True,
         dcp_world_size=dcp_world_size,
         scheduler_block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
-        max_in_flight_tokens=max_in_flight_tokens,
-        max_num_batched_tokens=max_num_batched_tokens,
     )
 
 
@@ -748,182 +744,141 @@ def test_admission_reserves_a_later_chunk_export(usable_blocks):
     assert pool.blocks[checkpoint_id].block_hash_num_tokens == 288
 
 
-@pytest.mark.parametrize("max_in_flight_tokens", [2048, 4096])
-def test_admission_takes_the_largest_phase_peak(max_in_flight_tokens):
-    """A 4064-token prompt resumes at a partial local hit at 96 and runs in
-    chunks ending at 128, 2176 and 4064 under a 2048-token budget. The CoW of
-    the hit costs blocks only in the first chunk (and, with async scheduling,
-    the next one), the detached export @4032 only in the last: their sum over
-    the whole sequence exceeds the 37 usable blocks every chunk fits in."""
-    hash_block_size, block_size, budget = 32, 128, 2048
-    manager = make_full_mamba_manager(
-        dcp_world_size=1,
-        hash_block_size=hash_block_size,
-        full_block_size=block_size,
-        mamba_block_size=block_size,
-        num_blocks=38,
-        num_prefill_checkpoint_blocks=1,
-        prefill_checkpoint_alignment=64,
-        max_model_len=4096,
-        max_in_flight_tokens=max_in_flight_tokens,
-        max_num_batched_tokens=budget,
-    )
-    manager.coordinator.retention_interval = 0
-    pool = manager.block_pool
-    scheduler = SimpleNamespace(
-        block_size=block_size,
-        cache_config=SimpleNamespace(block_size=block_size),
-        hash_block_size=hash_block_size,
-        max_num_scheduled_tokens=budget,
-        scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
-        num_hash_lookahead_tokens=0,
-        mamba_partial_cache_hit=True,
-        mamba_shared_prefix_checkpoint=False,
-        mamba_has_prefill_checkpoint_blocks=True,
-        mamba_prefill_checkpoint_alignment=64,
-    )
-
-    def step(request, num_tokens, *args, **kwargs):
-        start = request.num_computed_tokens or (args[0] if args else 0)
-        num_new = Scheduler._mamba_block_aligned_split(
-            scheduler, request, min(num_tokens - start, budget), *args[:1]
-        )
-        new_blocks = manager.allocate_slots(request, num_new, *args, **kwargs)
-        checkpoints, retained = manager.take_mamba_prefill_checkpoints()
-        _, cow_retained = manager.take_kv_cache_block_copies()
-        if new_blocks is not None:
-            pool.free_blocks(retained + cow_retained)
-            request.num_computed_tokens = start + num_new
-        manager.new_step_starts()
-        return new_blocks, checkpoints
-
-    primer = make_request("primer", list(range(100)), hash_block_size, sha256)
-    while primer.num_computed_tokens < 100:
-        assert step(primer, 100)[0] is not None
-    manager.free(primer)
-    manager.new_step_starts()
-
-    prompt_len = 4064
-    request = make_request(
-        "follower", list(range(100)) + [7] * (prompt_len - 100), hash_block_size, sha256
-    )
-    computed, num_hit, junction = manager.get_computed_blocks(request)
-    assert num_hit == 96
-    request.shared_prefix_boundary = junction
-    assert pool.get_num_free_blocks() == 37
-
-    new_blocks, _ = step(
-        request, prompt_len, num_hit, computed, full_sequence_must_fit=True
-    )
-    assert new_blocks is not None
-    ends = [request.num_computed_tokens]
-    while request.num_computed_tokens < prompt_len:
-        new_blocks, checkpoints = step(request, prompt_len)
-        assert new_blocks is not None
-        ends.append(request.num_computed_tokens)
-    assert ends == [128, 2176, 4064]
-    offset, checkpoint_id = checkpoints[1][request.request_id]
-    assert 2176 + offset == 4032
-    assert pool.blocks[checkpoint_id].block_hash_num_tokens == 4032
-
-
-@pytest.mark.parametrize("defer_block_free", [False, True])
-def test_async_scheduler_admission_follows_cow_release_policy(
-    defer_block_free, monkeypatch
-):
-    """A 992-token prompt resumes at a partial local hit at 96 under a
-    1024-token budget, with 13 usable blocks. Without deferred block frees the
-    scheduler releases the CoW source right after the first chunk's step is
-    scheduled, so no later chunk overlaps it: admission estimates 12 blocks and
-    the prefill runs in chunks ending at 128 and 992. With deferred frees the
-    source stays retained behind the step's fence while the in-flight window
-    reaches the end of the prefill, so admission estimates 14 and waits."""
-    from tests.v1.core.utils import create_scheduler
-    from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-    from vllm.v1.outputs import ModelRunnerOutput
-
-    block_size, hash_block_size, budget = 128, 32, 1024
-    scheduler = create_scheduler(
-        async_scheduling=True,
-        enable_prefix_caching=True,
-        max_num_batched_tokens=budget,
-        max_model_len=budget,
-        num_blocks=14,
-        block_size=block_size,
-        hash_block_size=hash_block_size,
-        mamba_layer_config=MambaManager.layer_config(
-            MambaSpec(block_size=block_size, shapes=((1, 1),), dtypes=(torch.float32,)),
-            enable_prefix_caching=True,
-            num_prefill_checkpoint_blocks=1,
-            prefill_checkpoint_alignment=64,
+@pytest.mark.parametrize(
+    ("mode", "usable_blocks", "budget", "prefix", "prompt", "chunks"),
+    [
+        # The CoW sources are released before the last chunk exports @4032.
+        ("sync", 37, 2048, 100, 4064, [32, 2048, 1888]),
+        ("offload", 37, 2048, 100, 4064, [32, 2048, 1888]),
+        pytest.param("async", 13, 1024, 100, 992, [32, 864], id="immediate-cow"),
+        pytest.param("offload", 13, 1024, 100, 992, [32, 864], id="deferred-cow"),
+        pytest.param("offload", 12, 1024, 100, 992, [32, 0, 864], id="wait-for-cow"),
+        pytest.param(
+            "async", 13, 256, 160, 1056, [256, 256, 256, 0, 160], id="wait-for-state"
         ),
-        prefix_cache_retention_interval=0,
+    ],
+)
+def test_mamba_prefill_under_pressure(
+    mode, usable_blocks, budget, prefix, prompt, chunks, request
+):
+    """A zero-size step waits for CoW sources or the previous chunk's input
+    state without preempting the request or blocking the queue indefinitely."""
+    from tests.v1.core.test_mamba_align_chunk_split import _mock_runner_output
+    from tests.v1.core.test_prefix_caching import (
+        _make_hybrid_kv_cache_config,
+        _replace_group,
     )
-    assert isinstance(scheduler, AsyncScheduler)
-    assert scheduler.vllm_config.max_concurrent_batches == 2
-    assert scheduler.connector is None
+    from tests.v1.kv_connector.unit.utils import (
+        create_request,
+        create_scheduler,
+        create_vllm_config,
+    )
+    from vllm.v1.outputs import KVConnectorOutput
+    from vllm.v1.simple_kv_offload.metadata import (
+        SimpleCPUOffloadMetadata,
+        SimpleCPUOffloadWorkerMetadata,
+    )
+
+    block_size, hash_block_size = 128, 32
+    max_len = round_up(prompt + 1, block_size)
+    config = create_vllm_config(
+        block_size=block_size,
+        max_num_seqs=1,
+        max_num_batched_tokens=budget,
+        max_model_len=max_len,
+        hf_overrides={"max_position_embeddings": max_len},
+        kv_connector="SimpleCPUOffloadConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"num_cpu_blocks": 32, "lazy_offload": True},
+    )
+    offload = mode == "offload"
+    if not offload:
+        config.kv_transfer_config = None
+    config.scheduler_config.async_scheduling = mode != "sync"
+    config.cache_config.prefix_match_unit = hash_block_size
+    cache = _make_hybrid_kv_cache_config(
+        block_size, usable_blocks + 1, ["full", "mamba"]
+    )
+    _replace_group(
+        cache, 1, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=64
+    )
+    cache.prefix_cache_retention_interval = 0
+    scheduler = create_scheduler(config, cache.num_blocks, cache, hash_block_size)
+    request.addfinalizer(scheduler.shutdown)
+    startup_blocks = sum(
+        g.max_allocated_blocks_per_request(config) for g in cache.kv_cache_groups
+    )
+    assert startup_blocks <= usable_blocks
+    assert scheduler.defer_block_free == offload
     assert scheduler.scheduler_reserve_full_isl
-    assert not scheduler.defer_block_free
-    manager = scheduler.kv_cache_manager
-    if defer_block_free:
-        scheduler.defer_block_free = manager.defer_block_free = True
+    pool = scheduler.kv_cache_manager.block_pool
 
-    def step():
-        output = scheduler.schedule()
-        req_ids = list(output.num_scheduled_tokens)
-        reqs = [scheduler.requests[req_id] for req_id in req_ids]
-        scheduler.update_from_output(
-            output,
-            ModelRunnerOutput(
-                req_ids=req_ids,
-                # Only a step that completes the prefill samples a token.
-                sampled_token_ids=[
-                    [0] if req.num_computed_tokens >= req.num_prompt_tokens else []
-                    for req in reqs
-                ],
-                logprobs=None,
-                prompt_logprobs_dict={},
-                pooler_output=[],
-            ),
+    def new_request(length):
+        return create_request(
+            num_tokens=length,
+            common_prefix_len=prefix,
+            block_size=hash_block_size,
+            max_tokens=1,
         )
-        return output
 
-    primer = make_request("primer", list(range(100)), hash_block_size, sha256)
+    def schedule():
+        out = scheduler.schedule()
+        result = _mock_runner_output(out, scheduler.requests)
+        meta = out.kv_connector_metadata
+        if isinstance(meta, SimpleCPUOffloadMetadata) and meta.store_event >= 0:
+            result.kv_connector_output = KVConnectorOutput(
+                kv_connector_worker_meta=SimpleCPUOffloadWorkerMetadata(
+                    completed_store_events={meta.store_event: 1}
+                )
+            )
+        return out, result
+
+    primer = new_request(prefix)
     scheduler.add_request(primer)
-    while primer.num_computed_tokens < 100:
-        step()
-    scheduler.finish_requests(primer.request_id, RequestStatus.FINISHED_STOPPED)
-    assert manager.block_pool.get_num_free_blocks() == 13
+    while not primer.is_finished():
+        out, result = schedule()
+        assert out.num_scheduled_tokens
+        scheduler.update_from_output(out, result)
+    assert pool.get_num_free_blocks() == usable_blocks
 
-    estimates: list[int] = []
-    phase_admission_blocks = manager._phase_admission_blocks
-
-    def record(*args):
-        estimates.append(phase_admission_blocks(*args))
-        return estimates[-1]
-
-    monkeypatch.setattr(manager, "_phase_admission_blocks", record)
-    prompt_len = 992
-    request = make_request(
-        "follower",
-        list(range(100)) + [7] * (prompt_len - 100),
-        hash_block_size,
-        sha256,
-    )
-    scheduler.add_request(request)
-    output = step()
-    assert estimates == [14 if defer_block_free else 12]
-    if defer_block_free:
-        assert not output.scheduled_new_reqs
-        assert request.status == RequestStatus.WAITING
-        return
-    (new_req,) = output.scheduled_new_reqs
-    assert new_req.num_computed_tokens == 96
-    ends = [request.num_computed_tokens]
-    while request.num_computed_tokens < prompt_len:
-        assert step().num_scheduled_tokens
-        ends.append(request.num_computed_tokens)
-    assert ends == [128, prompt_len]
+    follower = new_request(prompt)
+    short = create_request(num_tokens=32, max_tokens=1, block_size=hash_block_size)
+    scheduler.add_request(follower)
+    scheduler.add_request(short)
+    hit = get_reusable_prefix_length(prefix, 0, hash_block_size)
+    pending = []
+    for i, size in enumerate(chunks):
+        out, result = schedule()
+        assert follower.num_preemptions == 0
+        assert out.num_scheduled_tokens.get(follower.request_id, 0) == size
+        if i == 0:
+            (new_req,) = out.scheduled_new_reqs
+            assert new_req.num_computed_tokens == hit
+            if hit % block_size:
+                copies = out.kv_cache_block_copies
+                assert copies and len(copies) == 2
+                for copy in copies:
+                    assert pool.blocks[copy.src_block_id].ref_cnt == int(offload)
+        if not size and hit % block_size == 0:
+            # The retained prefix must survive the wait for the input state.
+            key = follower.block_hashes[hit // hash_block_size - 1]
+            cached = pool.get_cached_block(key, [1])
+            assert cached and cached[0].ref_cnt == 1
+        if i == len(chunks) - 1:
+            assert out.mamba_prefill_checkpoints
+            offset, block_id = out.mamba_prefill_checkpoints[1][follower.request_id]
+            checkpoint = prompt - hash_block_size
+            assert prompt - size + offset == checkpoint
+            assert pool.blocks[block_id].block_hash_num_tokens == checkpoint
+        pending.append((out, result))
+        if len(pending) == config.max_concurrent_batches:
+            scheduler.update_from_output(*pending.pop(0))
+    for step in pending:
+        scheduler.update_from_output(*step)
+    assert follower.is_finished()
+    scheduler.update_from_output(*schedule())
+    assert short.is_finished()
+    assert pool.get_num_free_blocks() == usable_blocks
 
 
 def _resume_mid_block(retention_interval, prompt_len, num_blocks=64):

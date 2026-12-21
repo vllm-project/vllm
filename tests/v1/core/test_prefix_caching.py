@@ -8684,6 +8684,43 @@ def test_mamba_identical_requests_share_retained_checkpoint(detached):
     assert pool.get_num_free_blocks() == pool.num_gpu_blocks - 1
 
 
+def test_mamba_replays_share_retained_checkpoint_past_a_free_copy():
+    """Replaying a block-aligned prompt hits @48 and recomputes @64, where
+    the first copy under that hash is still cached but evictable."""
+    manager = _make_checkpoint_manager(detached=False)
+    prompt = list(range(64))
+    primer = make_request("primer", prompt, _CKPT_BLOCK, sha256)
+    for end in (48, 64):
+        _ckpt_step(manager, primer, end)
+    manager.free(primer)
+    original = _checkpoint_blocks(manager, primer, 64)
+
+    reqs = [make_request(str(i), prompt, _CKPT_BLOCK, sha256) for i in range(6)]
+    manager.new_step_starts()
+    for req in reqs:
+        computed, hit, _ = manager.get_computed_blocks(req)
+        assert hit == 48
+        assert manager.allocate_slots(req, 64 - hit, hit, computed) is not None
+        req.num_computed_tokens = 64
+
+    # Materialize the copies and retire their table slots.
+    for end in (65, 66):
+        for req in reqs:
+            req.append_output_token_ids(end)
+        _ckpt_steps_all(manager, reqs, end)
+    for old in original:
+        assert old.ref_cnt == 0
+        pinned = [
+            b.ref_cnt
+            for b in manager.block_pool.blocks
+            if b.block_hash == old.block_hash and b.ref_cnt
+        ]
+        assert pinned == [len(reqs)]
+    for req in reqs:
+        manager.free(req)
+    _assert_ref_cnts_balanced(manager)
+
+
 @pytest.mark.parametrize("already_retained", [False, True])
 def test_mamba_checkpoint_sharing_preserves_free_blocks(already_retained):
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager

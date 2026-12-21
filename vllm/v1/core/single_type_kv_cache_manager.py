@@ -264,10 +264,6 @@ class SingleTypeKVCacheManager(ABC):
             tuple[str, int, KVCacheBlock, int]
         ] = []
 
-    @classmethod
-    def _get_num_evictable_blocks(cls, blocks: Sequence[KVCacheBlock]):
-        return sum(blk.ref_cnt == 0 and not blk.is_null for blk in blocks)
-
     def _has_partial_local_hit(
         self,
         new_computed_blocks: Sequence[KVCacheBlock],
@@ -280,20 +276,21 @@ class SingleTypeKVCacheManager(ABC):
             and num_local_computed_tokens % self.block_size != 0
         )
 
-    def get_num_released_cow_source_blocks(
+    def _get_num_blocks_for_hit(
         self,
-        new_computed_blocks: Sequence[KVCacheBlock],
+        blocks: Sequence[KVCacheBlock],
         num_local_computed_tokens: int,
+        apply_admission_cap: bool,
     ) -> int:
-        """Blocks the estimate charges for the shared tail of a partial local
-        hit: an evictable source is taken from the free queue and held only
-        until its CoW copy has run, after which the private copy replaces it."""
-        if not self._has_partial_local_hit(
-            new_computed_blocks, num_local_computed_tokens
-        ):
+        """Free blocks consumed by adopting a local prefix hit."""
+        if not blocks:
             return 0
-        source = new_computed_blocks[-1]
-        return int(source.ref_cnt == 0 and not source.is_null)
+        partial = self._has_partial_local_hit(blocks, num_local_computed_tokens)
+        # The copy step needs both the source and the private block. Later
+        # chunks can wait for that step and only need the private block.
+        if partial and apply_admission_cap:
+            blocks = blocks[:-1]
+        return int(partial) + sum(b.ref_cnt == 0 and not b.is_null for b in blocks)
 
     def has_unmaterialized_hit(
         self,
@@ -393,17 +390,11 @@ class SingleTypeKVCacheManager(ABC):
         # `req_to_blocks`, so only skip the remainder from `new_computed_blocks`.
         num_skipped_new_computed_blocks = max(0, num_skipped_blocks - num_req_blocks)
 
-        # If a computed block is an eviction candidate (in the free queue and
-        # ref_cnt == 0), it will be removed from the free queue when touched by
-        # the allocated request, so we must count it in the free-capacity check.
-        num_evictable_blocks = self._get_num_evictable_blocks(
-            new_computed_blocks[num_skipped_new_computed_blocks:]
+        return num_new_blocks + self._get_num_blocks_for_hit(
+            new_computed_blocks[num_skipped_new_computed_blocks:],
+            num_local_computed_tokens,
+            apply_admission_cap,
         )
-        if self._has_partial_local_hit(new_computed_blocks, num_local_computed_tokens):
-            # Reserve the extra block that allocate_new_blocks pulls for the
-            # partial-hit CoW redirect.
-            num_new_blocks += 1
-        return num_new_blocks + num_evictable_blocks
 
     def add_local_computed_blocks(
         self,
@@ -2566,8 +2557,8 @@ class MambaManager(SingleTypeKVCacheManager):
                     num_local_blocks, cdiv(total_computed_tokens, self.block_size)
                 )
                 num_external_blocks = num_hit_blocks - num_local_blocks
-            num_evictable_computed_blocks = self._get_num_evictable_blocks(
-                new_computed_blocks
+            num_blocks_for_hit = self._get_num_blocks_for_hit(
+                new_computed_blocks, num_local_computed_tokens, apply_admission_cap
             )
             num_table_new_blocks = max(num_required_blocks - num_hit_blocks, 0)
             if num_table_new_blocks > 0:
@@ -2577,19 +2568,13 @@ class MambaManager(SingleTypeKVCacheManager):
                     and not blocks_allocated
                     and not req_blocks
                     and num_external_blocks == 0
-                    and num_evictable_computed_blocks == 0
+                    and num_blocks_for_hit == 0
                 ):
                     # A later prefill chunk can hold an input and an output state
                     # at the same time.
                     table_cap += 1
                 num_table_new_blocks = min(num_table_new_blocks, table_cap)
 
-            has_partial_hit = (
-                self._has_partial_local_hit(
-                    new_computed_blocks, num_local_computed_tokens
-                )
-                or request_id in self._partial_hit_reqs
-            )
             checkpoint_position = self._select_prefill_checkpoint(
                 total_computed_tokens,
                 num_tokens,
@@ -2630,13 +2615,14 @@ class MambaManager(SingleTypeKVCacheManager):
                 detached_checkpoint_hold |= (
                     num_tokens - total_computed_tokens > min_offset
                 )
-            num_new_blocks = (
+            return (
                 num_table_new_blocks
-                + int(has_partial_hit)
+                + num_blocks_for_hit
+                + num_external_blocks
+                + int(request_id in self._partial_hit_reqs)
                 + int(detached_checkpoint_hold)
                 + retained_checkpoint_hold
             )
-            return num_new_blocks + num_external_blocks + num_evictable_computed_blocks
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -2923,30 +2909,17 @@ class MambaManager(SingleTypeKVCacheManager):
         )
 
     def _shared_checkpoint_copy(self, block: KVCacheBlock) -> KVCacheBlock:
-        """The copy of `block`'s state that the prefix cache returns for its
-        hash, if it is another block and already materialized, else `block`.
-
-        Requests that compute the same state concurrently each cache their own
-        copy under one hash; retaining that one copy instead of each request's
-        own keeps a single pinned copy, and the others stay evictable. Only
-        states at a block end are shared."""
+        """Share a materialized checkpoint without consuming a free block."""
         key = block.block_hash
         num_tokens = block.block_hash_num_tokens
-        if key is None or num_tokens is None:
+        # A partial table tail can be overwritten once CoW moves its hash.
+        if key is None or num_tokens is None or num_tokens % self.block_size:
             return block
-        shared = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+        cache = self.block_pool.cached_block_hash_to_block
+        shared = cache.get_referenced_duplicate(key)
         if (
             shared is None
-            or shared is block
-            # Sharing may only pick a copy already outside the free queue:
-            # touching a free one would take it from the pool after the
-            # scheduler checked capacity, keeping both copies occupied.
-            or shared.ref_cnt == 0
             or shared.block_hash_num_tokens != num_tokens
-            # A state inside a block may be a running table block's partial
-            # tail, which its next step overwrites after a CoW moves the hash
-            # to a copy; only a state at a block end is never rewritten.
-            or num_tokens % self.block_size != 0
             or self.block_pool.is_block_unmaterialized(shared)
         ):
             return block
