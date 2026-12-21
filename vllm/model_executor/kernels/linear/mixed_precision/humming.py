@@ -21,6 +21,8 @@ _ACT_QUANT_KEYS = {
 
 
 class HummingLinearKernel(MPLinearKernel):
+    backend = "humming"
+
     @classmethod
     def get_min_capability(cls) -> int:
         return 75

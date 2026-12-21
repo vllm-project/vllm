@@ -194,6 +194,8 @@ def _compile_configs(n: int, k: int, w_blob: torch.Tensor, w_sf: torch.Tensor):
 
 
 class QuackW4A16LinearKernel(MPLinearKernel):
+    backend = "quack"
+
     @classmethod
     def get_min_capability(cls) -> int:
         return 90
