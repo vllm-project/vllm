@@ -355,6 +355,14 @@ _SEQUENCE_CLASSIFICATION_MODELS = {
         "shieldgemma2",
         "ShieldGemma2ForImageClassification",
     ),
+    "StrandsDeciderForSequenceClassification": (
+        "strands_decider",
+        "StrandsDeciderForSequenceClassification",
+    ),
+    "StrandsDeciderUnifiedForSequenceClassification": (
+        "strands_decider",
+        "StrandsDeciderUnifiedForSequenceClassification",
+    ),
 }
 
 _MULTIMODAL_MODELS = {

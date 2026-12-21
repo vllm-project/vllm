@@ -8,14 +8,16 @@ used for classification and routing.
 
 ### Text-only Models
 
-| Architecture              | ReadStrategy               | Task             | Head              | Example HF Models                          |
-|---------------------------|----------------------------|------------------|-------------------|--------------------------------------------|
-| `ClefFlashForJointSchema` | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                    |
-| `Gemma4ForCausalLM`       | `NextTokenStrategy`        | `generate`       | N/A               | `google/gemma-4-E2B-it`                    |
-| `Gemma4ForSlotDecision`   | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1` |
-| `NemotronForDecision`     | `NemotronDecisionStrategy` | `generate`       | LM head           |                                            |
-| `Qwen3ForCausalLM`        | `NextTokenStrategy`        | `generate`       | N/A               | `Qwen/Qwen3-0.6B`, etc.                    |
-| `Qwen3_5ForSlotDecision`  | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/mammoth-1`                       |
+| Architecture                                     | ReadStrategy               | Task             | Head                         | Example HF Models                                        |
+|--------------------------------------------------|----------------------------|------------------|------------------------------|----------------------------------------------------------|
+| `ClefFlashForJointSchema`                        | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead`            | `Cloudflare/clef-flash`                                  |
+| `Gemma4ForCausalLM`                              | `NextTokenStrategy`        | `generate`       | N/A                          | `google/gemma-4-E2B-it`                                  |
+| `Gemma4ForSlotDecision`                          | `SlotLMStrategy`           | `generate`       | LM head (fp32)               | `baselabs/bison-1`, `baselabs/groundhog-1`               |
+| `NemotronForDecision`                            | `NemotronDecisionStrategy` | `generate`       | LM head                      |                                                          |
+| `Qwen3ForCausalLM`                               | `NextTokenStrategy`        | `generate`       | N/A                          | `Qwen/Qwen3-0.6B`, etc.                                  |
+| `Qwen3_5ForSlotDecision`                         | `SlotLMStrategy`           | `generate`       | LM head (fp32)               | `baselabs/mammoth-1`                                     |
+| `StrandsDeciderForSequenceClassification`        | N/A                        | `classify`       | Soft-capped linear (`score`) | `StrandsAgents/strands-decider-E2B-gemma4-v2-2611`, etc. |
+| `StrandsDeciderUnifiedForSequenceClassification` | N/A                        | `classify`       | Soft-capped linear (`score`) | `StrandsAgents/strands-decider-12B-gemma4-v2-2611`       |
 
 ### Multimodal Models
 

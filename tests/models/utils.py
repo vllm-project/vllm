@@ -676,6 +676,8 @@ def dummy_hf_overrides(
                 "Gemma4MTPModel",
                 "Gemma4UnifiedForConditionalGeneration",
                 "DiffusionGemmaForBlockDiffusion",
+                "StrandsDeciderForSequenceClassification",
+                "StrandsDeciderUnifiedForSequenceClassification",
             )
             else 1
         )

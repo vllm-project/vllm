@@ -2083,6 +2083,48 @@ class Gemma4ForSlotDecisionConfig(Gemma4Config):
         scheduler_config.disable_hybrid_kv_cache_manager = False
 
 
+class StrandsDeciderForSequenceClassificationConfig(Gemma4Config):
+    """Apply the contract declared by a Strands Decider `decision_config.json`."""
+
+    @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        hf_config = model_config.hf_config
+        decision = hf_config.decision_config
+        if decision.get("format_version") != 1:
+            raise ValueError(
+                "unsupported decision_config.json format_version "
+                f"{decision.get('format_version')!r}; vLLM reads version 1"
+            )
+        # The models are trained with the PrefixLM mask on every layer and no
+        # sliding window.
+        hf_config.get_text_config().use_sliding_window = False
+        hf_config.id2label = dict(enumerate(decision["codes"]))
+        # The readout is trained as a GEMM in the model dtype.
+        if getattr(hf_config, "head_dtype", None) is None:
+            hf_config.head_dtype = "model"
+        if model_config.original_max_model_len is None:
+            model_config.max_model_len = min(
+                model_config.max_model_len, decision["max_length_validated"]
+            )
+        # PrefixLMScheduler salts a state's blocks with its token ids only, so
+        # two states that differ in one image would share KV blocks.
+        assert model_config.multimodal_config is not None
+        model_config.multimodal_config.language_model_only = True
+        pooler_config = model_config.pooler_config
+        assert pooler_config is not None
+        # Probabilities only exist over a question's own codes.
+        if pooler_config.use_activation is None:
+            pooler_config.use_activation = False
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        # Picks the backend before the Gemma 4 hook, which otherwise picks its own.
+        _verify_prefix_lm_serving(
+            vllm_config, segments_backend=_doc_segments_backend(vllm_config)
+        )
+        Gemma4Config.verify_and_update_config(vllm_config)
+
+
 class VoyageQwen3BidirectionalEmbedModelConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
@@ -2363,6 +2405,12 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
+    "StrandsDeciderForSequenceClassification": (
+        StrandsDeciderForSequenceClassificationConfig
+    ),
+    "StrandsDeciderUnifiedForSequenceClassification": (
+        StrandsDeciderForSequenceClassificationConfig
+    ),
     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,
