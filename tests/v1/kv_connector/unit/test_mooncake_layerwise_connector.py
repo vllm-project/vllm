@@ -322,10 +322,11 @@ async def test_layerwise_interval_batches_layers_and_flushes_each_chunk(
             assert sum(map(sum, writes)) == 2 * len(names) * sources[0][0].nbytes
 
 
-@pytest.mark.parametrize("interval", [0, -1, True, 1.5, "4"])
-def test_layerwise_rejects_invalid_transfer_interval(interval):
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("interval", [None, 0, -1, True, 1.5, "4"])
+def test_layerwise_rejects_invalid_transfer_interval(interval, role):
     config = _make_worker_vllm_config(
-        "kv_producer",
+        role,
         {"transfer_mode": "layerwise", "layerwise_transfer_interval": interval},
     )
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
