@@ -18,6 +18,8 @@ def server():
     args = [
         "--dtype",
         "bfloat16",
+        "--max-logprobs",
+        "20",
         "--max-model-len",
         "512",
         "--enforce-eager",
@@ -32,7 +34,22 @@ class TestGenerativeScoringAPI:
     """End-to-end tests for the Generative Scoring API."""
 
     @pytest.mark.asyncio
-    async def test_basic_score_and_response_structure(self, server: RemoteOpenAIServer):
+    @pytest.mark.parametrize(
+        "label_token_ids",
+        [
+            pytest.param([9454, 2753], id="yes-no"),
+            pytest.param(
+                list(range(32, 53)),
+                marks=pytest.mark.skip_rust_frontend(
+                    "Rust scoring still requests top-k logprobs for explicit labels"
+                ),
+                id="more-labels-than-max-logprobs",
+            ),
+        ],
+    )
+    async def test_basic_score_and_response_structure(
+        self, server: RemoteOpenAIServer, label_token_ids: list[int]
+    ):
         """Test basic generative scoring request and verify response structure."""
         response = requests.post(
             server.url_for("generative_scoring"),
@@ -40,7 +57,7 @@ class TestGenerativeScoringAPI:
                 "model": MODEL_NAME,
                 "query": "Is Paris the capital of France? Answer Yes or No: ",
                 "items": ["Paris is beautiful.", "London is rainy."],
-                "label_token_ids": [9454, 2753],
+                "label_token_ids": label_token_ids,
             },
         )
         assert response.status_code == 200, f"Response: {response.text}"

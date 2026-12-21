@@ -3524,7 +3524,7 @@ async fn control_aggregates_multi_engine_capacity() {
                 engine_start_index: start_rank,
                 engine_count: 2,
                 data_parallel_size: global_size,
-                ready_timeout: Duration::from_secs(2),
+                ready_timeout: Some(Duration::from_secs(2)),
             },
             coordinator_mode: None,
             model_name: "test-model".to_string(),
@@ -4001,7 +4001,11 @@ async fn subscribe_kv_events(service: &KvEventsServiceImpl) -> Result<KvEventStr
 }
 
 async fn next_kv_event_batch(stream: &mut KvEventStream) -> Result<pb::KvEventBatch, Status> {
-    stream.next().await.expect("the stream never ends on its own")
+    let response = stream.next().await.expect("the stream never ends on its own")?;
+    match response.item {
+        Some(pb::subscribe_kv_events_response::Item::Batch(batch)) => Ok(batch),
+        item => panic!("expected a batch, got {item:?}"),
+    }
 }
 
 fn kv_event_batch(events: Vec<KvCacheEvent>) -> KvEventBatch {
