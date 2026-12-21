@@ -1041,6 +1041,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                     block_size, self.indexer.compress_ratio
                 )
                 logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
+                # Pre-size shared workspace for Triton split-K partials before
+                # WorkspaceManager.lock() so runtime calls never grow or fragment.
                 max_rows = max(
                     cfg.scheduler_config.max_num_batched_tokens,
                     max(
