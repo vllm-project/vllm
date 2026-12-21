@@ -194,7 +194,7 @@ def test_paged_prefill_indices_match_gathered_prefill(
         torch.arange(len(query_lens)), torch.tensor(query_lens)
     )
     swa_bt = torch.randperm(32, generator=gen)[:16].view(4, 4).to(device, torch.int32)
-    comp_bt = torch.randperm(32, generator=gen)[:16].view(4, 4).to(device, torch.int32)
+    comp_bt = torch.randperm(32, generator=gen).view(4, 8).to(device, torch.int32)
 
     vllm_config = create_vllm_config(
         model_name="facebook/opt-125m",
@@ -270,6 +270,7 @@ def test_paged_prefill_indices_match_gathered_prefill(
         compress_ratio=compress_ratio,
         num_compressed=num_compressed,
         token_offset=num_decode_tokens,
+        num_rows=32 * comp_block,
     )
     paged_keys = [
         sorted([("s", x) for x in swa if x >= 0] + [("c", x) for x in top if x >= 0])
@@ -886,3 +887,72 @@ def test_dsv4_swa_replay_only_with_a_connector_that_asks() -> None:
     assert not dsv4_swa_replay_enabled(config(extra={}))
     assert not dsv4_swa_replay_enabled(config(extra={"rebuild_sliding_window": False}))
     assert not dsv4_swa_replay_enabled(config(pcp=2))
+
+def _build_prefill_topk_case():
+    from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
+        build_prefill_topk_ragged_indices,
+    )
+
+    device = torch.device("cuda")
+    token_to_req = torch.tensor([0, 0, 1, 1], dtype=torch.int32, device=device)
+    query_start_loc = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([16, 32], dtype=torch.int32, device=device)
+    is_valid = torch.ones(4, dtype=torch.int32, device=device)
+    topk = torch.tensor(
+        [[0, 5, 9, -1], [3, 7, 12, -1], [1, 6, 15, -1], [2, 8, 11, -1]],
+        dtype=torch.int32,
+        device=device,
+    )
+    block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=device)
+    kwargs = dict(
+        token_to_req_indices=token_to_req,
+        query_start_loc=query_start_loc,
+        seq_lens=seq_lens,
+        is_valid_token=is_valid,
+        block_size=8,
+        compress_ratio=4,
+        num_compressed=16,
+        token_offset=0,
+        num_rows=32,
+    )
+    return build_prefill_topk_ragged_indices, topk, block_table, kwargs
+
+
+def test_build_prefill_topk_ragged_indices_maps_legal_table() -> None:
+    bpt, topk, block_table, kwargs = _build_prefill_topk_case()
+    flat, indptr = bpt(topk, block_table=block_table, **kwargs)
+    assert indptr.tolist() == [0, 3, 6, 9, 12]
+    assert flat[: int(indptr[-1])].tolist() == [
+        0, 5, 9, 3, 7, 12, 17, 22, 31, 18, 24, 27
+    ]
+
+
+def test_build_prefill_topk_ragged_indices_rejects_short_block_table() -> None:
+    bpt, topk, _, kwargs = _build_prefill_topk_case()
+    short = torch.tensor([[0], [2]], dtype=torch.int32, device=topk.device)
+    with pytest.raises(AssertionError, match="block_table shape"):
+        bpt(topk, block_table=short, **kwargs)
+
+
+def test_build_prefill_topk_ragged_indices_drops_out_of_pool_page_id() -> None:
+    bpt, topk, block_table, kwargs = _build_prefill_topk_case()
+    block_table = block_table.clone()
+    block_table[0, 1] = 9999
+    flat, indptr = bpt(topk, block_table=block_table, **kwargs)
+    assert indptr.tolist() == [0, 2, 4, 7, 10]
+    assert flat[: int(indptr[-1])].tolist() == [0, 5, 3, 7, 17, 22, 31, 18, 24, 27]
+
+
+def test_build_prefill_topk_ragged_indices_rejects_strided_topk() -> None:
+    bpt, topk, block_table, kwargs = _build_prefill_topk_case()
+    wide = torch.full((4, 8), -1, dtype=torch.int32, device=topk.device)
+    wide[..., ::2] = topk
+    with pytest.raises(AssertionError, match="contiguous"):
+        bpt(wide[..., ::2], block_table=block_table, **kwargs)
+
+
+def test_build_prefill_topk_ragged_indices_requires_pool_bound() -> None:
+    bpt, topk, block_table, kwargs = _build_prefill_topk_case()
+    kwargs.pop("num_rows")
+    with pytest.raises(AssertionError, match="num_rows"):
+        bpt(topk, block_table=block_table, **kwargs)

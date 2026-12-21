@@ -5355,6 +5355,8 @@ def _prefill_topk_global_slots_kernel(
     is_valid_token_ptr,
     block_table_ptr,
     block_table_stride,
+    block_table_width,
+    num_blocks,
     token_offset,
     num_compressed,
     TOPK: tl.constexpr,
@@ -5378,12 +5380,16 @@ def _prefill_topk_global_slots_kernel(
         live = cols < row_len
         local = tl.load(topk_ptr + row * topk_stride + cols, mask=live, other=-1)
         valid = live & (local >= 0) & (local < num_compressed)
+        block_col = local // BLOCK_SIZE
+        valid = valid & (block_col < block_table_width)
         local = tl.where(valid, local, 0)
+        block_col = tl.where(valid, block_col, 0)
         block = tl.load(
-            block_table_ptr + req * block_table_stride + local // BLOCK_SIZE,
+            block_table_ptr + req * block_table_stride + block_col,
             mask=valid,
             other=0,
         )
+        valid = valid & (block >= 0) & (block < num_blocks)
         slot = tl.where(valid, block * BLOCK_SIZE + local % BLOCK_SIZE, -1)
         tl.store(out_ptr + row * TOPK + cols, slot, mask=cols < TOPK)
     tl.store(lens_ptr + row, row_len)
@@ -5411,6 +5417,21 @@ def build_prefill_topk_ragged_indices(
     """
     topk_indices = topk_indices.reshape(topk_indices.shape[0], -1)
     num_tokens, width = topk_indices.shape
+    assert width == 0 or topk_indices.stride(1) == 1, (
+        "topk_indices must be contiguous along its last dimension, got "
+        f"shape {tuple(topk_indices.shape)} with stride {topk_indices.stride()}"
+    )
+    assert num_rows >= 0, (
+        "build_prefill_topk_ragged_indices requires num_rows (the compressed "
+        "cache slot count) to bound block-table page ids"
+    )
+    required_blocks = triton.cdiv(num_compressed, block_size)
+    assert block_table.shape[1] >= required_blocks, (
+        f"block_table shape {tuple(block_table.shape)} does not cover "
+        f"{num_compressed} compressed positions with {required_blocks} blocks "
+        f"per request (block_size={block_size})"
+    )
+    num_blocks = (num_rows + block_size - 1) // block_size
     dense = torch.empty(
         (num_tokens, width), dtype=torch.int32, device=topk_indices.device
     )
@@ -5427,6 +5448,8 @@ def build_prefill_topk_ragged_indices(
             is_valid_token,
             block_table,
             block_table.stride(0),
+            block_table.shape[1],
+            num_blocks,
             token_offset,
             num_compressed,
             TOPK=width,
