@@ -18,6 +18,33 @@ from vllm.utils.math_utils import cdiv
 if not current_platform.is_cuda():
     pytest.skip("These tests use CUTLASS which requires CUDA", allow_module_level=True)
 
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability(90), reason="requires SM90 CUTLASS"
+)
+@pytest.mark.parametrize("rows", [0, 1, 23, 49, 65, 97, 128, 129, 257])
+def test_dsv41_fp8_wo_a(rows):
+    """All tuned tiles consume interleaved groups and padded K128 scale rows."""
+    from vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn import (
+        alloc_mega_attn_output,
+    )
+
+    torch.manual_seed(127)
+    device = torch.device("cuda")
+    x = alloc_mega_attn_output(rows, 8, device, head_major=True)
+    weight = torch.randint(-2, 3, (8, 1024, 4096), device=device).to(x.data.dtype)
+    sw = torch.randint(1, 4, (8, 8, 32), device=device).float()
+    x.data.copy_(torch.randint(-2, 3, x.data.shape, device=device))
+    x.scale.copy_(torch.randint(1, 4, x.scale.shape, device=device))
+    out = torch.empty((rows, 8, 1024), device=device, dtype=torch.bfloat16)
+    torch.ops._C.dsv41_cutlass_wo_a(out, x.data, x.scale, weight, sw)
+
+    a = x.data.float().unflatten(-1, (32, 128)) * x.scale.unsqueeze(-1)
+    w = weight.float().view(8, 8, 128, 32, 128) * sw[:, :, None, :, None]
+    ref = torch.bmm(a.flatten(-2).transpose(0, 1), w.view_as(weight).transpose(1, 2))
+    torch.testing.assert_close(out, ref.transpose(0, 1).bfloat16(), rtol=0, atol=0)
+
+
 MNK_FACTORS = [
     (1, 256, 128),
     (1, 16384, 1024),
