@@ -31,6 +31,7 @@ import ssl
 import time
 import uuid
 import warnings
+from collections import Counter
 from collections.abc import AsyncGenerator, Iterable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -1306,6 +1307,16 @@ async def benchmark(
     print("{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
     print("{:<40} {:<10}".format("Failed requests:", metrics.failed))
+    failed_by_status: dict[str, int] = {}
+    if metrics.failed:
+        counts = Counter(
+            str(output.status_code) if output.status_code is not None else "unknown"
+            for output in outputs
+            if not output.success
+        )
+        failed_by_status = dict(sorted(counts.items()))
+        summary = ", ".join(f"{code}={n}" for code, n in failed_by_status.items())
+        print("{:<40} {}".format("Failures by HTTP status:", summary))
     if max_concurrency is not None:
         print("{:<40} {:<10}".format("Maximum request concurrency:", max_concurrency))
     if request_rate != float("inf"):
@@ -1441,6 +1452,8 @@ async def benchmark(
         }
 
     result.update(_get_server_metrics_results(outputs))
+    if failed_by_status:
+        result["failed_by_status"] = failed_by_status
 
     queue_times: list[float] | None = None
     e2els_including_queue: list[float] | None = None

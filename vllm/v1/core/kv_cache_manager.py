@@ -806,10 +806,13 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Publish retained checkpoint keys before a connector stores them."""
+        if self.enable_caching:
+            self.coordinator.cache_retained_blocks(request)
+
     def free(self, request: Request) -> None:
-        """Free the blocks allocated for the request.
-        We free the blocks in reverse order so that the tail blocks are evicted
-        first when caching is enabled.
+        """Free the request's blocks in tail-first eviction order.
 
         Args:
             request: The request to free the blocks.
@@ -838,16 +841,9 @@ class KVCacheManager:
         )
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping and return its blocks without
-        returning them to the block pool. The caller must eventually free
-        them in reverse order (so that tail blocks are evicted first).
+        """Detach the request's blocks without releasing their references.
 
-        Args:
-            request: The request to pop the blocks for.
-
-        Returns:
-            The request's blocks in allocation order.
-
+        Pass the result to `block_pool.free_blocks` in the returned order.
         """
         return self.coordinator.pop_blocks_for_free(request)
 
