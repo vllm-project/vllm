@@ -2478,6 +2478,33 @@ def test_prefill_chunk_rolls_back_later_admitted_decode_for_blocks():
     assert scheduler.running == [long_req]
 
 
+def test_running_prefills_keep_their_order_across_steps():
+    """Running prefill chunks take the token budget in the order they started,
+    whether the previous step scheduled them, cut them short or did not reach
+    them, and an aborted one gives up its turn."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=96, long_prefill_token_threshold=32
+    )
+    requests = create_requests(3, num_tokens=128, req_ids=["a", "b", "c"])
+    for request in requests:
+        scheduler.add_request(request)
+    assert _step(scheduler) == {"a": 32, "b": 32, "c": 32}
+
+    # A step capped below the three chunks, as by the PP microbatch cap.
+    scheduler.max_num_scheduled_tokens = 48
+    assert list(_step(scheduler).items()) == [("a", 32), ("b", 16)]
+    assert list(_step(scheduler).items()) == [("a", 32), ("b", 16)]
+
+    scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+    assert list(_step(scheduler).items()) == [("b", 32), ("c", 16)]
+    assert list(scheduler.running_prefills) == requests[1:]
+
+    # "b" finishes its prefill and leaves the queue.
+    scheduler.max_num_scheduled_tokens = 96
+    assert list(_step(scheduler).items()) == [("b", 32), ("c", 32)]
+    assert list(scheduler.running_prefills) == requests[2:]
+
+
 def test_update_from_output_routes_sampling_masks_by_request():
     """Each request receives the sampler row at its own batch index."""
     scheduler = create_scheduler()
@@ -9753,7 +9780,9 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
             events.add("promoted_load_held")
         # Only the running requests still prefilling are indexed as in-flight.
         assert s._prefill_reservations == {r for r in s.running if r.is_prefill_chunk}
-        assert set(s._inflight_prefills) == s._prefill_reservations
+        assert sorted(s.running_prefills, key=id) == sorted(
+            s._prefill_reservations, key=id
+        )
         assert parked.keys().isdisjoint(s._prefill_reservations)
         assert s._hisparse_parked_loads.isdisjoint(s._prefill_reservations)
         # The queues' tally follows every transition too.
