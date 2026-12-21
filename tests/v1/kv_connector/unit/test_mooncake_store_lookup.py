@@ -246,3 +246,97 @@ def test_cached_hit_does_not_reset_newer_failures(
     finally:
         server.join(10)
     assert not server.is_alive()
+
+
+def test_circuit_breaker_ignores_stale_epoch_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    breaker = CircuitBreaker("Test", 30, failure_threshold=3, probe_window_s=5)
+    assert breaker.allow()
+    pre_outage_epoch = breaker.epoch
+
+    for _ in range(3):
+        breaker.record_failure(epoch=pre_outage_epoch)
+    assert breaker.is_open
+    assert breaker.epoch > pre_outage_epoch
+
+    # Stale success from before the breaker opened must not close it.
+    breaker.record_success(epoch=pre_outage_epoch)
+    assert breaker.is_open
+    assert not breaker.allow()
+
+    # Stale failure from before the breaker opened must not extend cooldown.
+    clock[0] = 120.0
+    breaker.record_failure(epoch=pre_outage_epoch)
+    clock[0] = 130.0
+    assert not breaker.is_open
+
+    # An abandoned half-open probe must not override a newer probe epoch.
+    assert breaker.allow()
+    first_probe_epoch = breaker.epoch
+    clock[0] = 135.0
+    assert breaker.allow()
+    second_probe_epoch = breaker.epoch
+    assert second_probe_epoch > first_probe_epoch
+
+    breaker.record_failure(epoch=first_probe_epoch)
+    breaker.record_success(epoch=first_probe_epoch)
+    assert breaker.is_open
+    assert not breaker.allow()
+
+    breaker.record_success(epoch=second_probe_epoch)
+    assert not breaker.is_open
+    assert breaker.allow()
+
+
+@pytest.mark.parametrize("mode", ["prefetch", "async"])
+def test_pre_outage_lookup_does_not_close_opened_breaker(
+    lookup_service: tuple[worker.LookupKeyClient, zmq.Socket], mode: str
+) -> None:
+    client, peer = lookup_service
+    replied = threading.Event()
+    errors: list[Exception] = []
+
+    def serve() -> None:
+        try:
+            peer.recv_multipart()
+            peer.send(encode_lookup_response(MooncakeLookupResult(16)))
+            replied.set()
+            # Drop the next request to simulate a store outage.
+            peer.recv_multipart()
+        except Exception as exc:
+            errors.append(exc)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    try:
+        if mode == "prefetch":
+            assert client.prefetch("pre-outage", 128, [])
+        else:
+            assert client.lookup("pre-outage", 128, [], non_block=True) is None
+        assert replied.wait(5)
+
+        # Wait for the pre-outage RPC to finish on the single-worker executor
+        # before starting the failing one, without consuming its result yet.
+        client.executor.submit(lambda: None).result(timeout=5)
+
+        outage_result = client.lookup("outage", 128, [])
+        assert outage_result is not None
+        assert outage_result.hit_length == 0
+        assert client.circuit_breaker.is_open
+
+        # Consuming the pre-outage hit must not prematurely close the breaker.
+        cached = client.lookup("pre-outage", 128, [])
+        assert cached is not None
+        assert cached.hit_length == 16
+        assert client.circuit_breaker.is_open
+
+        skipped = client.lookup("during-cooldown", 128, [])
+        assert skipped is not None
+        assert skipped.hit_length == 0
+    finally:
+        server.join(10)
+    assert not server.is_alive()
+    assert not errors
