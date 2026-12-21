@@ -5,12 +5,14 @@ import time
 from concurrent.futures import Future
 
 import pytest
-from transformers import AutoTokenizer
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from transformers import AutoTokenizer, TokenizersBackend
 
 from vllm.config import StructuredOutputsConfig, VllmConfig
 from vllm.config.model import ModelConfig
 from vllm.config.parallel import ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
+from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.tokenizers import get_tokenizer
 from vllm.v1.request import Request
@@ -48,6 +50,26 @@ def test_backend_guidance_rejects_grammar_matcher_cannot_build():
         backend.compile_grammar(
             StructuredOutputOptions.JSON,
             json.dumps({"type": "array", "uniqueItems": True}),
+        )
+
+
+def test_backend_guidance_rejects_unsupported_tokenizer_decoder():
+    backend_tokenizer = Tokenizer(
+        models.WordPiece(
+            vocab={"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "hello": 4},
+            unk_token="[UNK]",
+        )
+    )
+    backend_tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    backend_tokenizer.decoder = decoders.WordPiece(prefix="##")
+
+    with pytest.raises(VLLMValidationError, match="can't determine decoder type"):
+        GuidanceBackend(
+            VllmConfig(
+                structured_outputs_config=StructuredOutputsConfig(backend="guidance")
+            ),
+            tokenizer=TokenizersBackend(tokenizer_object=backend_tokenizer),
+            vocab_size=5,
         )
 
 
