@@ -19,6 +19,8 @@ Invariant: a reload equals a cold start on the new weights, at the startup
 addresses.
 """
 
+import gc
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -559,6 +561,17 @@ def test_shared_tensor_with_changed_layout_refused():
     _assert_same(_state(target), before, addresses=True)
 
 
+def test_modules_dropped_after_cold_start_are_freed():
+    # a drafter drops its own embed_tokens for the target's after cold start
+    draft = _cold_start(_checkpoint())
+    dropped = weakref.ref(draft.attn.kv_b)
+    draft.attn.kv_b = _cold_start(_checkpoint()).attn.kv_b
+    gc.collect()
+    assert dropped() is None
+    _reload(draft, _checkpoint(1.01))
+    assert set(_runs(draft).values()) == {2}
+
+
 @pytest.mark.parametrize(
     "fn",
     [
@@ -762,7 +775,20 @@ def _config(**overrides) -> SimpleNamespace:
                 "weight_transfer_config": SimpleNamespace(backend="sharded_rdt"),
                 "lora_config": object(),
             },
-            "sharded_rdt.*LoRA",
+            None,
+        ),
+        (
+            "layerwise",
+            {"weight_transfer_config": SimpleNamespace(backend="sharded_nixl")},
+            "sharded_nixl",
+        ),
+        (
+            "auto",
+            {
+                "weight_transfer_config": SimpleNamespace(backend="sharded_nixl"),
+                "lora_config": object(),
+            },
+            None,
         ),
     ],
     ids=[
@@ -776,6 +802,8 @@ def _config(**overrides) -> SimpleNamespace:
         "sharded-rdt",
         "layerwise-sharded-rdt",
         "auto-lora-sharded-rdt",
+        "layerwise-sharded-nixl",
+        "auto-lora-sharded-nixl",
     ],
 )
 def test_verify_direct_reload_compat(monkeypatch, mode, overrides, match):
@@ -796,8 +824,8 @@ _IPC = SimpleNamespace(backend="ipc")
     [
         ({"weight_transfer_config": _IPC}, True),
         ({}, True),
-        ({"weight_transfer_config": _IPC, "lora_config": object()}, False),
-        ({"lora_config": object()}, False),
+        ({"weight_transfer_config": _IPC, "lora_config": object()}, True),
+        ({"lora_config": object()}, True),
     ],
     ids=["updates", "no-weight-transfer-config", "lora-with-updates", "lora"],
 )

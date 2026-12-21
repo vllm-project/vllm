@@ -60,7 +60,7 @@ class Params:
         The string values of WEIGHT, WEIGHT_SCALE, and INPUT_SCALE class variables
         MUST match the attribute names used in the corresponding quantization method's
         create_weights() implementation.
-        For example, if FP8LinearMethod.create_weights()
+        For example, if Fp8LinearMethod.create_weights()
         sets layer.weight and layer.weight_scale,
         then WEIGHT="weight" and
         WEIGHT_SCALE="weight_scale" must be used here.
@@ -145,6 +145,13 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
     def supports_batch_invariance(cls) -> bool:
         """Whether a row's output is independent of the other rows in the batch."""
         return False
+
+    @classmethod
+    def _supports_quant_scheme(
+        cls, weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> bool:
+        """Whether the kernel implements `weight_key` x `activation_key`."""
+        raise NotImplementedError
 
     @classmethod
     def executed_activation_key(

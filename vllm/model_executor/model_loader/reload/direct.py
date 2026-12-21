@@ -22,6 +22,7 @@ a tensor shared with another model (draft and target) is zeroed only by its
 owner's `begin`.
 """
 
+import weakref
 from collections.abc import Iterator
 from fnmatch import fnmatchcase
 
@@ -99,12 +100,7 @@ def direct_reload_enabled() -> bool:
         config = get_current_vllm_config_or_none()
         if config is None:
             return False
-        reason: str | None
-        if config.lora_config is not None:
-            # a LoRA model's lm_head is not loaded again by every update
-            reason = "LoRA"
-        else:
-            reason = direct_reload_refusal(config)
+        reason = direct_reload_refusal(config)
         if reason:
             _log_layerwise(reason)
             return False
@@ -273,7 +269,7 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
     model._ckpt_owner = object()  # tags owned tensors (ids of freed ones recur)
     for _, t in loadable_tensors(model):
         if not t.is_meta and not hasattr(t, "_ckpt"):
-            attrs = {k: t.__dict__[k] for k in _LOADER_ATTRS if k in t.__dict__}
+            attrs = _loader_attrs(t)
             storage = t.untyped_storage().data_ptr()
             t._ckpt = (model._ckpt_owner, _layout(t), attrs, storage)
     # every name, aliases included: post-load processing may replace either
@@ -282,8 +278,9 @@ def record_checkpoint_layout(model: torch.nn.Module) -> None:
         for name, p in model.named_parameters(remove_duplicate=False)
         if hasattr(p, "_ckpt")
     )
-    # reruns skip modules added after cold start (LoRA wrappers)
-    model._ckpt_modules = list(model.named_modules())
+    # reruns skip modules added after cold start (LoRA wrappers); weak, so
+    # those dropped since (a drafter's own embed_tokens) are freed
+    model._ckpt_modules = weakref.WeakValueDictionary(model.named_modules())
 
 
 def _check_params_kept(model: torch.nn.Module) -> None:
@@ -301,6 +298,27 @@ def _check_params_kept(model: torch.nn.Module) -> None:
             f"of {len(replaced)} checkpoint tensors (e.g. {replaced[:3]}); keep "
             "it with `replace_parameter` / `retire_parameter` instead"
         )
+
+
+def _loader_attrs(t: torch.Tensor) -> dict:
+    return {k: t.__dict__[k] for k in _LOADER_ATTRS if k in t.__dict__}
+
+
+def check_checkpoint_layout_kept(model: torch.nn.Module) -> None:
+    """Raise unless post-load processing kept every checkpoint tensor's
+    parameter object, layout and loader attributes."""
+    _check_params_kept(model)
+    if views := _checkpoint_views(model):
+        raise RuntimeError(
+            f"sparse load plan: post-load processing changed the layout of "
+            f"{len(views)} checkpoint tensors (e.g. their shape or strides)"
+        )
+    for name, t in loadable_tensors(model):
+        if _owned(model, t) and _loader_attrs(t) != t._ckpt[2]:
+            raise RuntimeError(
+                f"sparse load plan: post-load processing changed the loader "
+                f"attributes of {name!r}"
+            )
 
 
 def _owned(model: torch.nn.Module, t: torch.Tensor) -> bool:

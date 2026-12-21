@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
 from dataclasses import replace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -23,6 +24,7 @@ from .utils import (
     create_scheduler,
     create_vllm_config,
     make_kv_cache_config,
+    set_mtp_config,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -1238,3 +1240,49 @@ def test_deferred_lookup_does_not_block_parked_load():
         scheduler_output = scheduler.schedule()
         assert req_a.status == RequestStatus.RUNNING
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
+
+
+@pytest.mark.parametrize("kv_connector", ["NixlConnector", "MooncakeConnector"])
+def test_load_covers_every_allocated_sliding_window_block(kv_connector):
+    """The blocks that multi-module MTP retains below the window must be loaded
+    too: they are allocated, and prefix cached once the load finishes."""
+    vllm_config = create_vllm_config(
+        kv_connector=kv_connector, disable_hybrid_kv_cache_manager=False
+    )
+    set_mtp_config(vllm_config, 4)
+    kv_cache_config = make_kv_cache_config(
+        block_size=16, swa_enabled=True, sw_size=64, num_blocks=1000
+    )
+    swa_group = kv_cache_config.kv_cache_groups[1]
+    swa_group.manager_config = swa_group.manager_config.replace_params(
+        extra_retained_tokens=vllm_config.num_reprefillable_tokens
+    )
+    scheduler = create_scheduler(
+        vllm_config, num_blocks=1000, kv_cache_config=kv_cache_config
+    )
+    # Every alignment of the window with the blocks.
+    requests = [
+        create_request(request_id=i, num_tokens=128 + i, do_remote_prefill=True)
+        for i in range(1, 17)
+    ]
+    for request in requests:
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params |= {
+            "remote_num_tokens": (
+                request.num_prompt_tokens - vllm_config.num_reprefillable_tokens
+            ),
+            "remote_bootstrap_addr": "http://my-host:1234",
+            "transfer_id": request.request_id,
+        }
+        scheduler.add_request(request)
+
+    meta: Any = scheduler.schedule().kv_connector_metadata
+    reqs_to_recv = meta.reqs_to_recv
+    if kv_connector == "MooncakeConnector":
+        reqs_to_recv = reqs_to_recv["my-engine-id"]
+    for request in requests:
+        blocks = scheduler.kv_cache_manager.get_blocks(request.request_id)
+        assert (
+            list(reqs_to_recv[request.request_id].local_block_ids)
+            == blocks.get_unhashed_block_ids_all_groups()
+        )
