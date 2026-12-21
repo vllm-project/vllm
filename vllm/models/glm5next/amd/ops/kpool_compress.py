@@ -936,6 +936,8 @@ def _expand_pools_and_append_tail_kernel(
     BLOCK_COLS: tl.constexpr,
     SEQ_LEN_OFFSET: tl.constexpr,
     pid_s0,
+    pid_s1,
+    seq_s0,
     out_s0,
 ):
     # Fuses expand_pools_to_tokens + append_tail_to_topk (identity path) into a
@@ -946,7 +948,7 @@ def _expand_pools_and_append_tail_kernel(
     mask = cols < out_cols
 
     # SEQ_LEN_OFFSET=1: callers pass positions, seq_len = pos + 1.
-    seq_len = tl.load(seq_lens_ptr + row).to(tl.int32) + SEQ_LEN_OFFSET
+    seq_len = tl.load(seq_lens_ptr + row * seq_s0).to(tl.int32) + SEQ_LEN_OFFSET
     pool_len = seq_len // POOL_SIZE
     tail_start = pool_len * POOL_SIZE
     tail_count = seq_len - tail_start  # in [0, POOL_SIZE)
@@ -957,7 +959,9 @@ def _expand_pools_and_append_tail_kernel(
     is_history = cols < history_len
     g = cols // POOL_SIZE
     o = cols % POOL_SIZE
-    pid = tl.load(pool_ids_ptr + row * pid_s0 + g, mask=mask & is_history, other=-1)
+    pid = tl.load(
+        pool_ids_ptr + row * pid_s0 + g * pid_s1, mask=mask & is_history, other=-1
+    )
     hist_val = (pid * POOL_SIZE + o).to(tl.int32)
     hist_out = tl.where(pid >= 0, hist_val, -1)
 
@@ -1006,7 +1010,7 @@ def expand_pools_and_append_tail(
         assert out.ndim == 2 and out.shape[0] == rows
         assert out.shape[1] >= min_cols, (out.shape, min_cols)
         assert out.stride(1) == 1
-    assert seq_lens.shape[0] >= rows and seq_lens.stride(0) == 1
+    assert seq_lens.ndim == 1 and seq_lens.shape[0] >= rows
     out_cols = out.shape[1]
     BLOCK_COLS = 128
     n_tiles = triton.cdiv(out_cols, BLOCK_COLS)
@@ -1020,6 +1024,8 @@ def expand_pools_and_append_tail(
         BLOCK_COLS=BLOCK_COLS,
         SEQ_LEN_OFFSET=seq_len_offset,
         pid_s0=pool_ids.stride(0),
+        pid_s1=pool_ids.stride(1),
+        seq_s0=seq_lens.stride(0),
         out_s0=out.stride(0),
     )
     return out

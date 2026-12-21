@@ -24,6 +24,7 @@ green here.
 """
 
 import math
+import os
 
 import pytest
 import torch
@@ -33,12 +34,14 @@ from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
 if current_platform.is_rocm():
     from vllm.models.glm5next.amd.ops.kpool_compress import (
+        expand_pools_and_append_tail,
         kpool_compress_and_write_cache,
         kpool_decode_update_and_maybe_write_cache_batched,
         kpool_seed_tail_cache,
     )
 else:
     from vllm.models.glm5next.nvidia.ops.kpool_compress import (
+        expand_pools_and_append_tail,
         kpool_compress_and_write_cache,
         kpool_decode_update_and_maybe_write_cache_batched,
         kpool_seed_tail_cache,
@@ -823,3 +826,59 @@ def test_expand_pools_and_append_tail_compiles_once_for_offset_positions():
             seq_len_offset=1,
         )
         assert len(kernel_cache) == 1, f"recompiled at token_start={token_start}"
+
+
+def _expand_device():
+    if current_platform.is_cuda_alike() or current_platform.is_xpu():
+        return torch.device(current_platform.device_type)
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        return torch.device("cpu")
+    return None
+
+
+def _expand_inputs(device):
+    pool_size, n_groups, rows = 4, 8, 12
+    g = torch.Generator().manual_seed(0)
+    seq_lens = torch.randint(8, 128, (rows,), dtype=torch.int32, generator=g)
+    pool_lens = (seq_lens // pool_size).clamp(min=1)
+    pool_ids = (torch.rand(rows, n_groups, generator=g) * pool_lens[:, None]).to(
+        torch.int32
+    )
+    pool_ids[torch.rand(rows, n_groups, generator=g) < 0.2] = -1
+    return pool_size, pool_ids.to(device), seq_lens.to(device)
+
+
+_EXPAND_DEVICE = _expand_device()
+_expand_kernel_required = pytest.mark.skipif(
+    _EXPAND_DEVICE is None,
+    reason="requires CUDA, ROCm, XPU, or TRITON_INTERPRET=1",
+)
+
+
+@_expand_kernel_required
+def test_expand_pools_and_append_tail_honors_strided_seq_lens():
+    pool_size, pool_ids, seq_lens = _expand_inputs(_EXPAND_DEVICE)
+    control = expand_pools_and_append_tail(pool_ids, seq_lens, pool_size)
+
+    backing = torch.full(
+        (seq_lens.shape[0] * 2,), -7, dtype=torch.int32, device=_EXPAND_DEVICE
+    )
+    backing[::2] = seq_lens
+    out = expand_pools_and_append_tail(pool_ids, backing[::2], pool_size)
+    torch.testing.assert_close(out, control, rtol=0, atol=0)
+
+
+@_expand_kernel_required
+def test_expand_pools_and_append_tail_honors_strided_pool_ids():
+    pool_size, pool_ids, seq_lens = _expand_inputs(_EXPAND_DEVICE)
+    control = expand_pools_and_append_tail(pool_ids, seq_lens, pool_size)
+
+    backing = torch.full(
+        (pool_ids.shape[0], pool_ids.shape[1] * 2),
+        -7,
+        dtype=torch.int32,
+        device=_EXPAND_DEVICE,
+    )
+    backing[:, ::2] = pool_ids
+    out = expand_pools_and_append_tail(backing[:, ::2], seq_lens, pool_size)
+    torch.testing.assert_close(out, control, rtol=0, atol=0)
