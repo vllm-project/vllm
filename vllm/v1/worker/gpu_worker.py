@@ -658,17 +658,6 @@ class Worker(WorkerBase):
             )
 
         if (
-            not load_dummy_weights
-            and self.vllm_config.model_share_config is not None
-            and self.vllm_config.model_share_config.compile_cache
-            and self.vllm_config.load_config.load_format == "model_share"
-            and get_world_group().world_size > 1
-        ):
-            # Ensure node-local compile caches unpacked by rank 0 are visible
-            # before any rank starts profiling or compilation.
-            get_world_group().barrier()
-
-        if (
             self.vllm_config.load_config.release_weight_page_cache
             and not load_dummy_weights
         ):
@@ -706,15 +695,13 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
             )
 
-        if (
-            not load_dummy_weights
-            and self.vllm_config.model_share_config is not None
-            and self.vllm_config.model_share_config.export
-        ):
-            self.model_share_engine = ModelShareEngine.from_config(
-                self.vllm_config, export=True
-            )
-            self.model_share_engine.share(self.model_runner.get_model())
+        if not load_dummy_weights and self.vllm_config.model_share_config is not None:
+            model = self.model_runner.get_model()
+            engine = ModelShareEngine.from_config(self.vllm_config)
+            engine.pull_warmup_caches(model)
+            if self.vllm_config.model_share_config.export:
+                self.model_share_engine = engine
+                self.model_share_engine.share(model)
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
@@ -1333,7 +1320,7 @@ class Worker(WorkerBase):
         wait_for_async_model_load(self.model_runner.model)
 
         if model_share_engine := getattr(self, "model_share_engine", None):
-            model_share_engine.publish_compile_cache()
+            model_share_engine.push_warmup_caches(self.model_runner.model)
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.

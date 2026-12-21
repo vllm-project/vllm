@@ -28,12 +28,12 @@ class ModelShareConfig:
     """Inline shared secret (mutually exclusive with `token_file`)."""
     fallback: bool = True
     """Fall back to disk when no peer can serve the weights."""
-    compile_cache: bool = True
-    """Synchronize compile caches with peers (best-effort)."""
+    warmup_cache_stores: list[str] = Field(default_factory=list)
+    """Shared warmup-cache store backends (e.g. `mooncake`, list or comma-separated)."""
 
-    @field_validator("peers", mode="before")
+    @field_validator("peers", "warmup_cache_stores", mode="before")
     @classmethod
-    def _parse_peers(cls, value: Any) -> Any:
+    def _parse_csv(cls, value: Any) -> Any:
         if isinstance(value, str):
             return [entry.strip() for entry in value.split(",") if entry.strip()]
         return value

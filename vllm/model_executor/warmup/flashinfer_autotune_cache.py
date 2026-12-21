@@ -21,6 +21,8 @@ from vllm.config.utils import hash_config, hash_factors, normalize_value
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
@@ -97,10 +99,11 @@ def get_flashinfer_mm_encoder_autotune_config(
     return mm_config
 
 
-def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
+def flashinfer_autotune_config_hash(
+    vllm_config: VllmConfig, model: "torch.nn.Module"
+) -> str:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
-    vllm_config: VllmConfig = runner.vllm_config
     cache_config = _normalize_cache_config_for_hash(vllm_config.cache_config)
     parallel_config = _normalize_parallel_config_for_hash(vllm_config.parallel_config)
     updates: dict[str, object] = {}
@@ -128,11 +131,15 @@ def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
         and not envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
         and any(
             isinstance(m, RoutedExperts) and m.supports_precomputed_routing
-            for m in runner.get_model().modules()
+            for m in model.modules()
         )
     ):
         factors = {**factors, "moe_routed": True}
     return hash_factors(factors)
+
+
+def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
+    return flashinfer_autotune_config_hash(runner.vllm_config, runner.get_model())
 
 
 def flashinfer_autotune_root() -> Path:
@@ -173,17 +180,17 @@ def resolve_rank_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
     )
 
 
-def use_flashinfer_autotune_v2(runner: "GPUModelRunner") -> bool:
+def is_flashinfer_autotune_v2_enabled(vllm_config: VllmConfig) -> bool:
     from vllm.distributed.parallel_state import get_node_count, get_world_group
     from vllm.utils.flashinfer import has_flashinfer_autotune_v2
 
     # Elastic EP transfers tuning state to joining workers with v1
     # save_configs/load_configs, which do not export managed-store winners.
-    if runner.vllm_config.parallel_config.enable_elastic_ep:
+    if vllm_config.parallel_config.enable_elastic_ep:
         return False
     # PP stages profile independently. Keep their group-scoped v1 files until
     # managed-cache reads and publishes can be isolated across tuning groups.
-    if runner.vllm_config.parallel_config.pipeline_parallel_size > 1:
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
         return False
     if not has_flashinfer_autotune_v2():
         return False
@@ -206,6 +213,10 @@ def use_flashinfer_autotune_v2(runner: "GPUModelRunner") -> bool:
         )
         return False
     return True
+
+
+def use_flashinfer_autotune_v2(runner: "GPUModelRunner") -> bool:
+    return is_flashinfer_autotune_v2_enabled(runner.vllm_config)
 
 
 def resolve_flashinfer_autotune_v2_root() -> Path | None:

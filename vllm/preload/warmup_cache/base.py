@@ -7,18 +7,25 @@ from typing import TYPE_CHECKING
 from vllm.preload.transport import Seedable
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.preload.daemon import WeightCacheDaemon
     from vllm.preload.transport import SeedTransport
 
 
 class WarmupCache(Seedable):
-    """One daemon warmup cache and its cache-specific D2D semantics."""
+    """One warmup cache shared across peers (daemons or engines)."""
 
-    def adopt_before_load(
-        self, daemon: "WeightCacheDaemon", transport: "SeedTransport"
+    def adopt(
+        self,
+        transport: "SeedTransport | None",
+        *,
+        model: "torch.nn.Module | None" = None,
     ) -> None:
-        pass
+        """Adopt cached artifacts from shared stores or a peer."""
 
-    def warmup(
-        self, daemon: "WeightCacheDaemon", transport: "SeedTransport"
-    ) -> None: ...
+    def publish(self, *, model: "torch.nn.Module | None" = None) -> None:
+        """Publish warmed-up artifacts to shared stores."""
+
+    def warmup(self, daemon: "WeightCacheDaemon", transport: "SeedTransport") -> None:
+        """Daemon-only: adopt, run local kernel warmup, and publish."""

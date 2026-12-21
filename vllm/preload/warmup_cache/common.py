@@ -2,13 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared compiled-cache bundling and installation helpers."""
 
-import fcntl
 import io
 import json
-import os
 import tarfile
-from collections.abc import Generator
-from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
 from vllm.preload.artifact_store import atomic_write_bytes
@@ -36,23 +32,6 @@ def _ensure_no_symlink_escape(resolved_root: Path, destination: Path) -> None:
         resolved_root
     ):
         raise ValueError(f"unsafe cache path: {destination}")
-
-
-@contextmanager
-def _file_lock(lock_path: Path | None) -> Generator[None]:
-    if lock_path is None:
-        yield
-        return
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
 
 
 def _relocate_group(data: bytes, directory: Path) -> bytes:
@@ -127,49 +106,47 @@ def _install(
     roots: dict[str, Path],
     *,
     overwrite: bool = True,
-    lock_path: Path | None = None,
 ) -> int:
     if len(bundle) > BUNDLE_LIMIT:
         raise ValueError("compiled cache bundle is too large")
     resolved_roots = {name: root.resolve() for name, root in roots.items()}
-    with _file_lock(lock_path):
-        verified: list[tuple[tarfile.TarInfo, Path]] = []
-        total_size = 0
-        with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:") as archive:
-            for member in archive.getmembers():
-                if not member.isfile():
-                    raise ValueError(f"unexpected compiled cache member: {member.name}")
-                if member.size < 0:
-                    raise ValueError(f"invalid compiled cache size: {member.name}")
-                total_size += member.size
-                if total_size > BUNDLE_LIMIT:
-                    raise ValueError("compiled cache bundle is too large")
-                root_name, sep, rel = member.name.partition("/")
-                if not sep or root_name not in resolved_roots or not rel:
-                    raise ValueError(f"unexpected compiled cache member: {member.name}")
-                resolved_root = resolved_roots[root_name]
-                destination = resolved_root / _safe_path(rel)
-                _ensure_no_symlink_escape(resolved_root, destination)
-                verified.append((member, destination))
-            installed = 0
-            for member, destination in verified:
-                if not overwrite and destination.exists():
-                    continue
-                extracted = archive.extractfile(member)
-                assert extracted is not None
-                data = extracted.read()
-                if destination.name.startswith("__grp__") and (
-                    member.name.startswith("triton-cache/")
-                    or (
-                        member.name.startswith(("vllm-cache/", "inductor-cache/"))
-                        and destination.suffix == ".json"
-                    )
-                ):
-                    data = _relocate_group(data, destination.parent)
-                atomic_write_bytes(
-                    destination,
-                    data,
-                    mtime_ns=int(member.mtime * 1e9) if member.mtime > 0 else None,
+    verified: list[tuple[tarfile.TarInfo, Path]] = []
+    total_size = 0
+    with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:") as archive:
+        for member in archive.getmembers():
+            if not member.isfile():
+                raise ValueError(f"unexpected compiled cache member: {member.name}")
+            if member.size < 0:
+                raise ValueError(f"invalid compiled cache size: {member.name}")
+            total_size += member.size
+            if total_size > BUNDLE_LIMIT:
+                raise ValueError("compiled cache bundle is too large")
+            root_name, sep, rel = member.name.partition("/")
+            if not sep or root_name not in resolved_roots or not rel:
+                raise ValueError(f"unexpected compiled cache member: {member.name}")
+            resolved_root = resolved_roots[root_name]
+            destination = resolved_root / _safe_path(rel)
+            _ensure_no_symlink_escape(resolved_root, destination)
+            verified.append((member, destination))
+        installed = 0
+        for member, destination in verified:
+            if not overwrite and destination.exists():
+                continue
+            extracted = archive.extractfile(member)
+            assert extracted is not None
+            data = extracted.read()
+            if destination.name.startswith("__grp__") and (
+                member.name.startswith("triton-cache/")
+                or (
+                    member.name.startswith(("torch-compile-cache/", "inductor-cache/"))
+                    and destination.suffix == ".json"
                 )
-                installed += 1
-            return installed
+            ):
+                data = _relocate_group(data, destination.parent)
+            atomic_write_bytes(
+                destination,
+                data,
+                mtime_ns=int(member.mtime * 1e9) if member.mtime > 0 else None,
+            )
+            installed += 1
+        return installed

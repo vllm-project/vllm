@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Unified engine for sharing and loading post-processed model weights."""
 
-import threading
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, suppress
 from weakref import WeakKeyDictionary
@@ -26,7 +25,12 @@ from vllm.preload.utils import (
     collect_tensors,
     export_model_attrs,
 )
-from vllm.preload.warmup_cache.compiled import EngineCompileCacheSeed
+from vllm.preload.warmup_cache.base import WarmupCache
+from vllm.preload.warmup_cache.compiled import (
+    CompileArtifactWarmupCache,
+    _engine_cache_roots,
+)
+from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
 from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
 from vllm.preload.weight_seed.seed import WeightShardSeed
 from vllm.preload.weight_seed.utils import build_manifest
@@ -35,11 +39,117 @@ from vllm.tracing import instrument
 logger = init_logger(__name__)
 
 _WORKER_SHUTDOWN_TIMEOUT_S = 30.0
-_COMPILE_CACHE_ADOPT_TIMEOUT_S = 120.0
 
 _PENDING_ASYNC_LOADS: WeakKeyDictionary[torch.nn.Module, Callable[[], None]] = (
     WeakKeyDictionary()
 )
+
+
+def _resolve_model_share_placement(
+    vllm_config: VllmConfig,
+    model_config: ModelConfig | None = None,
+    *,
+    require_weight_support: bool = True,
+    export: bool = False,
+):
+    config = vllm_config.model_share_config
+    if config is None:
+        raise ValueError("model_share requires `model_share_config`")
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.enable_elastic_ep or parallel_config.enable_eplb:
+        raise ValueError("model_share does not support elastic EP or EPLB")
+    target_model_config = model_config or vllm_config.model_config
+    if require_weight_support:
+        check_weight_cache_loader_support(
+            vllm_config, target_model_config, is_draft=False
+        )
+    if export and target_model_config.enable_sleep_mode:
+        raise ValueError("model_share export does not support sleep mode")
+    dp, pp, tp = get_dp_group(), get_pp_group(), get_tp_group()
+    rank = (
+        dp.rank_in_group * pp.world_size + pp.rank_in_group
+    ) * tp.world_size + tp.rank_in_group
+    device_index = torch.accelerator.current_device_index()
+    return config, target_model_config, rank, device_index
+
+
+@instrument(span_name="Load model")
+def _fetch_model(
+    vllm_config: VllmConfig,
+    model_config: ModelConfig,
+    seed_obj: WeightShardSeed,
+    transport: SeedTransport,
+    *,
+    prefix: str = "",
+    is_draft: bool = False,
+) -> torch.nn.Module:
+    from vllm.model_executor.model_loader.utils import (
+        build_model_from_processed_weights,
+    )
+
+    check_weight_cache_loader_support(vllm_config, model_config, is_draft=is_draft)
+    payload = transport.fetch(seed_obj, None)
+    assert payload is not None
+    manifest, seed = payload["manifest"], payload["seed"]
+    device = torch.device(
+        current_platform.device_type, torch.accelerator.current_device_index()
+    )
+    mover = get_mover(seed["backend"])
+    can_overlap = (
+        vllm_config.speculative_config is None
+        and not model_config.word_embeddings_untied_by_checkpoint
+    )
+    with ExitStack() as stack:
+        if can_overlap:
+            tensors, wait_copy = mover.fill_async(manifest, seed, device)
+            stack.callback(acknowledge_lease, transport)
+            stack.callback(wait_copy)
+        else:
+            tensors = mover.fill(manifest, seed, device)
+            acknowledge_lease(transport)
+
+        model = build_model_from_processed_weights(
+            vllm_config,
+            model_config,
+            prefix,
+            tensors,
+            manifest,
+            aliases=dict(payload["aliases"]),
+            attrs=dict(payload["attrs"]),
+            load_config=vllm_config.load_config,
+        )
+        if can_overlap:
+            _PENDING_ASYNC_LOADS[model] = stack.pop_all().close
+    logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
+    return model
+
+
+def load_model_from_peer(
+    vllm_config: VllmConfig,
+    model_config: ModelConfig,
+    prefix: str = "",
+) -> torch.nn.Module:
+    """Fetch this rank's post-processed weights from the configured peer."""
+    config, target_model_config, rank, device_index = _resolve_model_share_placement(
+        vllm_config, model_config
+    )
+    seed_config = SeedConfig(
+        source=config.peer_address(rank, torch.accelerator.device_count()),
+        token=config.resolve_token(),
+    )
+    seed = WeightShardSeed(
+        cache_key=build_weight_cache_key(
+            vllm_config, target_model_config, is_draft=False
+        ),
+        model_name=target_model_config.model,
+        global_rank=rank,
+        device_index=device_index,
+    )
+    transport = SeedTransport([seed], seed_config)
+    seed.transport = transport
+    return _fetch_model(
+        vllm_config, target_model_config, seed, transport, prefix=prefix
+    )
 
 
 def wait_for_async_model_load(model: torch.nn.Module | None) -> None:
@@ -67,16 +177,12 @@ class ModelShareEngine:
         is_draft: bool = False,
         ipc_backend: IPCBackendBase | None = None,
         extra_seedables: Iterable[Seedable] = (),
-        compile_cache: EngineCompileCacheSeed | None = None,
-        local_rank: int = 0,
-        rank_in_group: int = 0,
+        warmup_caches: Iterable[WarmupCache] = (),
     ) -> None:
         self.vllm_config = vllm_config
         self.model_config = model_config
         self.is_draft = is_draft
-        self.compile_cache = compile_cache
-        self.local_rank = local_rank
-        self.rank_in_group = rank_in_group
+        self._warmup_caches = list(warmup_caches)
         self.cache_key = build_weight_cache_key(
             vllm_config, model_config, is_draft=is_draft
         )
@@ -88,10 +194,9 @@ class ModelShareEngine:
             device_index=device_index,
             ipc_backend=ipc_backend,
         )
-        seedables: list[Seedable] = [*extra_seedables, self.seed]
-        if compile_cache is not None:
-            seedables.append(compile_cache)
-        self.transport = SeedTransport(seedables, seed_config)
+        self.transport = SeedTransport(
+            [*extra_seedables, *self._warmup_caches, self.seed], seed_config
+        )
         self.seed.transport = self.transport
 
     @classmethod
@@ -99,141 +204,71 @@ class ModelShareEngine:
         cls,
         vllm_config: VllmConfig,
         model_config: ModelConfig | None = None,
-        *,
-        export: bool = False,
     ) -> "ModelShareEngine":
         """Create a model share engine from `vllm_config.model_share_config`."""
         config = vllm_config.model_share_config
-        if config is None:
-            raise ValueError("model_share requires `model_share_config`")
-        parallel_config = vllm_config.parallel_config
-        if parallel_config.enable_elastic_ep or parallel_config.enable_eplb:
-            raise ValueError("model_share does not support elastic EP or EPLB")
-        target_model_config = model_config or vllm_config.model_config
-        check_weight_cache_loader_support(
-            vllm_config, target_model_config, is_draft=False
+        export = config is not None and config.export
+        config, target_model_config, rank, device_index = (
+            _resolve_model_share_placement(
+                vllm_config,
+                model_config,
+                require_weight_support=export,
+                export=export,
+            )
         )
-        if export and target_model_config.enable_sleep_mode:
-            raise ValueError("model_share export does not support sleep mode")
-        dp, pp, tp = get_dp_group(), get_pp_group(), get_tp_group()
         world = get_world_group()
-        rank = (
-            dp.rank_in_group * pp.world_size + pp.rank_in_group
-        ) * tp.world_size + tp.rank_in_group
-        device_index = torch.accelerator.current_device_index()
         source = (
-            None
-            if export
-            else config.peer_address(rank, torch.accelerator.device_count())
+            config.peer_address(rank, torch.accelerator.device_count())
+            if config.peers
+            else None
         )
         listen = config.listen_address(rank, device_index) if export else None
         seed_config = SeedConfig(
             listen=listen, source=source, token=config.resolve_token()
         )
-        compile_cache = (
-            EngineCompileCacheSeed(
-                vllm_config,
+        warmup_caches: list[WarmupCache] = [
+            FlashInferWarmupCache(config.warmup_cache_stores, vllm_config=vllm_config),
+            CompileArtifactWarmupCache(
+                config.warmup_cache_stores,
+                vllm_config=vllm_config,
                 global_rank=rank,
                 device_index=device_index,
-            )
-            if config.compile_cache
-            else None
-        )
+                roots=_engine_cache_roots(),
+                overwrite=False,
+                match_key=True,
+                is_node_leader=world.local_rank == 0,
+                adopt_timeout_s=0.0,
+            ),
+        ]
         return cls(
             vllm_config,
             target_model_config,
             seed_config,
             global_rank=rank,
             device_index=device_index,
-            compile_cache=compile_cache,
-            local_rank=world.local_rank,
-            rank_in_group=world.rank_in_group,
+            warmup_caches=warmup_caches,
         )
 
-    def _is_compile_cache_leader(self) -> bool:
-        return self.local_rank == 0 or self.rank_in_group == 0
+    def pull_warmup_caches(self, model: torch.nn.Module) -> None:
+        """Pull warmup caches from shared stores or the configured peer."""
+        for cache in self._warmup_caches:
+            cache.adopt(self.transport, model=model)
 
-    def adopt_compile_cache(self) -> None:
-        """Best-effort fetch and unpack of the peer's compile caches."""
-        if self.compile_cache is None or self.transport.source is None:
-            return
-        self.transport.adopt(self.compile_cache, None)
+    def push_warmup_caches(self, model: torch.nn.Module) -> None:
+        """Push post-warmup caches to configured shared stores."""
+        for cache in self._warmup_caches:
+            cache.publish(model=model)
 
-    def _start_compile_cache_adopt(self) -> threading.Thread | None:
-        if (
-            self.compile_cache is None
-            or self.transport.source is None
-            or not self._is_compile_cache_leader()
-        ):
-            return None
-        thread = threading.Thread(
-            target=self.adopt_compile_cache,
-            name="vllm-compile-cache-adopt",
-            daemon=True,
-        )
-        thread.start()
-        return thread
-
-    def publish_compile_cache(self) -> None:
-        """Expose this engine's post-warmup compile caches to peers."""
-        if self.compile_cache is not None:
-            self.compile_cache.publish(eager=self._is_compile_cache_leader())
-
-    @instrument(span_name="Load model")
     def load_model(self, prefix: str = "") -> torch.nn.Module:
         """Fetch this rank's post-processed weights from the configured peer."""
-        from vllm.model_executor.model_loader.utils import (
-            build_model_from_processed_weights,
+        return _fetch_model(
+            self.vllm_config,
+            self.model_config,
+            self.seed,
+            self.transport,
+            prefix=prefix,
+            is_draft=self.is_draft,
         )
-
-        check_weight_cache_loader_support(
-            self.vllm_config, self.model_config, is_draft=self.is_draft
-        )
-        payload = self.transport.fetch(self.seed, None)
-        assert payload is not None
-        manifest, seed = payload["manifest"], payload["seed"]
-        device = torch.device(
-            current_platform.device_type, torch.accelerator.current_device_index()
-        )
-        mover = get_mover(seed["backend"])
-        can_overlap = (
-            self.vllm_config.speculative_config is None
-            and not self.model_config.word_embeddings_untied_by_checkpoint
-        )
-        with ExitStack() as stack:
-            cache_thread = self._start_compile_cache_adopt()
-            try:
-                if can_overlap:
-                    tensors, wait_copy = mover.fill_async(manifest, seed, device)
-                    stack.callback(acknowledge_lease, self.transport)
-                    stack.callback(wait_copy)
-                else:
-                    tensors = mover.fill(manifest, seed, device)
-                    stack.callback(acknowledge_lease, self.transport)
-
-                model = build_model_from_processed_weights(
-                    self.vllm_config,
-                    self.model_config,
-                    prefix,
-                    tensors,
-                    manifest,
-                    aliases=dict(payload["aliases"]),
-                    attrs=dict(payload["attrs"]),
-                    load_config=self.vllm_config.load_config,
-                )
-            finally:
-                if cache_thread is not None:
-                    cache_thread.join(timeout=_COMPILE_CACHE_ADOPT_TIMEOUT_S)
-                    if cache_thread.is_alive():
-                        logger.warning(
-                            "Timed out after %.0fs waiting for peer compile caches; "
-                            "continuing with local compilation",
-                            _COMPILE_CACHE_ADOPT_TIMEOUT_S,
-                        )
-            if can_overlap:
-                _PENDING_ASYNC_LOADS[model] = stack.pop_all().close
-        logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
-        return model
 
     def share(self, target: torch.nn.Module | WeightCacheState) -> None:
         """Register post-processed weights and start serving peers."""
@@ -271,8 +306,4 @@ class ModelShareEngine:
                 drain=drain, timeout_s=timeout_s, raise_on_timeout=raise_on_timeout
             )
         finally:
-            try:
-                if self.compile_cache is not None:
-                    self.compile_cache.release()
-            finally:
-                self.transport.close()
+            self.transport.close()

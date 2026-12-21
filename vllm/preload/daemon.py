@@ -182,10 +182,6 @@ class WeightCacheDaemon:
             raise ValueError("The weight cache daemon does not support EPLB.")
         self.seed_config = seed_config or SeedConfig()
         warmup_cache_stores = tuple(warmup_cache_stores)
-        self.warmup_caches: list[WarmupCache] = [
-            FlashInferWarmupCache(warmup_cache_stores),
-            CompileArtifactWarmupCache(warmup_cache_stores),
-        ]
         self.tp_size = parallel_config.tensor_parallel_size
         self.pp_size = parallel_config.pipeline_parallel_size
         ranks_per_dp = self.pp_size * self.tp_size
@@ -228,6 +224,16 @@ class WeightCacheDaemon:
         self.state: WeightCacheState | None = None
         # Engine watch connections, held open for the daemon's lifetime.
         self._watchers: list[socket.socket] = []
+        self.warmup_caches: list[WarmupCache] = [
+            FlashInferWarmupCache(warmup_cache_stores, vllm_config=self.vllm_config),
+            CompileArtifactWarmupCache(
+                warmup_cache_stores,
+                vllm_config=self.vllm_config,
+                global_rank=global_rank,
+                device_index=self.device_index,
+                is_draft=is_draft,
+            ),
+        ]
         # Fingerprint before loading: process_weights_after_loading may
         # mutate hf_config.quantization_config.
         self.model_share = ModelShareEngine(
@@ -267,7 +273,7 @@ class WeightCacheDaemon:
                 ensure_model_parallel_initialized(self.tp_size, self.pp_size)
             return
         for cache in self.warmup_caches:
-            cache.adopt_before_load(self, self.d2d)
+            cache.adopt(self.d2d)
         with set_current_vllm_config(self.vllm_config):
             ensure_model_parallel_initialized(self.tp_size, self.pp_size)
             with single_pp_stage() if self.is_draft else contextlib.nullcontext():
