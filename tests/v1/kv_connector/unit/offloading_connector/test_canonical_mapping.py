@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -13,14 +14,19 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping i
     _layer_mapping,
     _opaque_fallback_mapping,
     _RankContext,
+    _verify_cross_tp_tiling,
     _verify_tiling,
+    canonical_format_id,
     derive_canonical_mappings,
+    gdn_canonical_mapping,
 )
 from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
     KVQuantMode,
+    MambaSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
@@ -617,3 +623,149 @@ def test_derive_refuses_foreign_worker_groups():
         )
         == {}
     )
+
+
+# ---------------------------------------------------------------------------
+# GDN canonical pages: rank-major at the writer TP, cross-TP reads
+# ---------------------------------------------------------------------------
+
+_GDN_HF = SimpleNamespace(
+    linear_num_key_heads=8,
+    linear_num_value_heads=16,
+    linear_key_head_dim=4,
+    linear_value_head_dim=4,
+    linear_conv_kernel_dim=4,
+)
+
+
+def _gdn_spec(tp: int, layout: str = "ds", window: int = 4) -> MambaSpec:
+    """GDN MambaSpec sized for one rank at ``tp`` (kh=8, vh=16, kd=vd=4)."""
+    widths = (8 * 4 // tp, 8 * 4 // tp, 16 * 4 // tp)
+    channels = sum(widths)
+    conv_shape = (channels, window) if layout == "ds" else (window, channels)
+    return MambaSpec(
+        block_size=16,
+        shapes=(conv_shape, (16 // tp, 4, 4)),
+        dtypes=(torch.float16, torch.float16),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+
+
+def _gdn_cache(spec: MambaSpec, num_blocks: int = NUM_BLOCKS) -> torch.Tensor:
+    return torch.zeros(num_blocks, 1, 1, spec.page_size_bytes, dtype=torch.uint8)
+
+
+def _gdn_mapping(
+    spec: MambaSpec, cache: torch.Tensor, ctx: _RankContext
+) -> CanonicalPageMapping:
+    mapping = _layer_mapping(spec, cache, NUM_BLOCKS, ctx, _GDN_HF)
+    assert mapping is not None
+    return mapping
+
+
+def _gdn_mappings(tp: int, layout: str = "ds") -> list[CanonicalPageMapping]:
+    spec = _gdn_spec(tp, layout)
+    cache = _gdn_cache(spec)
+    return [_gdn_mapping(spec, cache, _ctx(rank, tp=tp)) for rank in range(tp)]
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+@pytest.mark.parametrize("layout", ["ds", "sd"])
+def test_gdn_rank_major_mapping(tp, layout):
+    spec = _gdn_spec(tp, layout)
+    page = spec.real_page_size_bytes
+    for rank, mapping in enumerate(_gdn_mappings(tp, layout)):
+        assert mapping.canonical_page_size_bytes == page * tp
+        assert mapping.local_page_size_bytes == page
+        assert mapping.runs == (CopyRun(0, rank * page, page, 1, page, page),)
+        assert not mapping.parallelism_agnostic
+        assert mapping.format_tag is not None
+        assert mapping.format_tag.startswith("gdn-v3-rankmajor")
+        assert mapping.num_writers == 1 and mapping.writer_index == 0
+    for rank in range(tp):
+        assert spec  # silence unused; per-rank cache validated by mapping
+
+
+@pytest.mark.parametrize(
+    ("writer_tp", "reader_tp"), [(4, 8), (8, 4), (4, 2), (2, 8), (1, 4)]
+)
+def test_gdn_cross_tp_store_load(writer_tp, reader_tp):
+    """A page written at one TP is read back byte-identically at another TP."""
+    canonical_size = 1536  # page(4)=384 * 4 == page(8)=192 * 8
+    reference = bytes((11 + 37 * i) % 256 for i in range(canonical_size))
+    writer = _gdn_mappings(writer_tp)
+    assert all(m.canonical_page_size_bytes == canonical_size for m in writer)
+    pages = [_load_one(m, reference) for m in writer]
+    assert _store_all(writer, pages, canonical_size) == reference
+
+    reader = _gdn_mappings(reader_tp)
+    loaded = []
+    for mapping in reader:
+        runs = (mapping.cross_tp_runs or {}).get(writer_tp)
+        assert runs is not None
+        page = bytearray(mapping.local_page_size_bytes)
+        for local, canonical, n in _triples(runs):
+            page[local : local + n] = reference[canonical : canonical + n]
+        loaded.append(bytes(page))
+    # Reader-layout canonical page of the same state.
+    canonical_reader = _store_all(reader, loaded, canonical_size)
+
+    # Reading the reader-layout canonical page back at the writer TP must
+    # reproduce the original writer canonical page byte for byte.
+    reloaded = []
+    for mapping in writer:
+        runs = (mapping.cross_tp_runs or {}).get(reader_tp)
+        assert runs is not None
+        page = bytearray(mapping.local_page_size_bytes)
+        for local, canonical, n in _triples(runs):
+            page[local : local + n] = canonical_reader[canonical : canonical + n]
+        reloaded.append(bytes(page))
+    assert _store_all(writer, reloaded, canonical_size) == reference
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
+def test_gdn_cross_tp_tiling(tp):
+    per_rank = _gdn_mappings(tp)
+    _verify_tiling("gdn", per_rank)
+    _verify_cross_tp_tiling("gdn", per_rank)
+
+
+def test_gdn_cross_tp_candidates_are_common_tp_divisors():
+    # gcd(kh=8, vh=16) == 8 -> TPs 1, 2, 4, 8 can share the same layout.
+    mapping = _gdn_mappings(4)[0]
+    assert sorted((mapping.cross_tp_runs or {}).keys()) == [1, 2, 8]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda spec: MambaSpec(
+            block_size=spec.block_size,
+            shapes=spec.shapes,
+            dtypes=spec.dtypes,
+            mamba_type=MambaAttentionBackendEnum.MAMBA2,
+        ),
+        lambda spec: MambaSpec(
+            block_size=spec.block_size,
+            shapes=spec.shapes,
+            dtypes=(torch.int8, spec.dtypes[1]),
+            mamba_type=spec.mamba_type,
+        ),
+        lambda spec: MambaSpec(
+            block_size=spec.block_size,
+            shapes=spec.shapes,
+            dtypes=spec.dtypes,
+            mamba_type=spec.mamba_type,
+            tp_replicated=True,
+        ),
+    ],
+)
+def test_gdn_mapping_fails_closed(mutate):
+    spec = mutate(_gdn_spec(4))
+    cache = _gdn_cache(spec)
+    assert _layer_mapping(spec, cache, NUM_BLOCKS, _ctx(0, tp=4), _GDN_HF) is None
+
+
+def test_gdn_canonical_format_id_includes_state_formats():
+    assert canonical_format_id("LBNHC") == "v2-nhd"
+    assert canonical_format_id("LBNHC", ("a", "b")) == "v2-nhd+a+b"
