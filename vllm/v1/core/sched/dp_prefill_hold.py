@@ -552,7 +552,7 @@ class PrefillHold:
             done_tokens = float(self._done_tokens)
             self._done_tokens = None
 
-        chunks = sched._inflight_prefills
+        chunks = sched._prefill_reservations
         num_running, num_waiting = sched.get_request_counts()
         decodes = float(max(0, len(sched.running) - len(chunks)))
         if not chunks and next(self._startable_waiting(), None) is None:

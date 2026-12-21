@@ -526,6 +526,9 @@ class Scheduler(SchedulerInterface):
 
         # Running requests still prefilling, in the order they started.
         self._inflight_prefills: dict[Request, None] = {}
+        # The same requests as holders of a KV block reservation. A request
+        # keeps its reservation while the scheduler moves it between queues.
+        self._prefill_reservations: set[Request] = set()
         # Prefill chunks at a multimodal item that cannot be split, which the
         # budget reached but did not fit, in the last step that scheduled prefills.
         self._starved_prefills: set[Request] = set()
@@ -1810,6 +1813,7 @@ class Scheduler(SchedulerInterface):
                 or num_computed_tokens + num_new_tokens < request.num_tokens
             ):
                 self._inflight_prefills[request] = None
+                self._prefill_reservations.add(request)
             # Encoder-related.
             if publication_inputs and self.ec_connector is not None:
                 self.ec_connector.commit_cache_publication(
@@ -2119,6 +2123,7 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.pop(request, None)
+        self._prefill_reservations.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         if request.spec_token_ids:
@@ -2171,8 +2176,10 @@ class Scheduler(SchedulerInterface):
             )
             if request.is_prefill_chunk:
                 self._inflight_prefills[request] = None
+                self._prefill_reservations.add(request)
             else:
                 self._inflight_prefills.pop(request, None)
+                self._prefill_reservations.discard(request)
             # Safe before the step runs: a freed entry stays in the worker's
             # cache until a later step evicts it, and the worker runs steps
             # in order.
@@ -3045,6 +3052,7 @@ class Scheduler(SchedulerInterface):
             self.running = remove_all(self.running, stopped_running_reqs)
             for request in continuing_reqs:
                 self._inflight_prefills.pop(request, None)
+                self._prefill_reservations.discard(request)
         if stopped_preempted_reqs:
             self.waiting.remove_requests(stopped_preempted_reqs)
             self.kv_holding_waiting.remove_requests(stopped_preempted_reqs)
@@ -3660,6 +3668,7 @@ class Scheduler(SchedulerInterface):
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
         self._inflight_prefills.pop(request, None)
+        self._prefill_reservations.discard(request)
         self._unreserve_parked(request)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
@@ -4101,7 +4110,7 @@ class Scheduler(SchedulerInterface):
         remaining_blocks = self._request_remaining_blocks
         return (
             self._parked_reserved_blocks
-            + sum(remaining_blocks(req) for req in self._inflight_prefills)
+            + sum(remaining_blocks(req) for req in self._prefill_reservations)
             + sum(remaining_blocks(req) for req in self._hisparse_parked_loads)
         )
 

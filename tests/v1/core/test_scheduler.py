@@ -9752,9 +9752,10 @@ def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
         if any(r.status != RequestStatus.WAITING_FOR_REMOTE_KVS for r in parked):
             events.add("promoted_load_held")
         # Only the running requests still prefilling are indexed as in-flight.
-        assert set(s._inflight_prefills) == {r for r in s.running if r.is_prefill_chunk}
-        assert parked.keys().isdisjoint(s._inflight_prefills)
-        assert s._hisparse_parked_loads.isdisjoint(s._inflight_prefills)
+        assert s._prefill_reservations == {r for r in s.running if r.is_prefill_chunk}
+        assert set(s._inflight_prefills) == s._prefill_reservations
+        assert parked.keys().isdisjoint(s._prefill_reservations)
+        assert s._hisparse_parked_loads.isdisjoint(s._prefill_reservations)
         # The queues' tally follows every transition too.
         assert dataclasses.astuple(_queued_workload(s)) == pytest.approx(
             dataclasses.astuple(_scan_queued_workload(s))

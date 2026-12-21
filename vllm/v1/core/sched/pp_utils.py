@@ -45,7 +45,7 @@ class PPMicrobatchCap:
         # Parked async KV loads are counted with the waiting requests.
         prefill = sum(
             max(0, request.num_tokens - request.num_computed_tokens)
-            for request in scheduler._inflight_prefills
+            for request in scheduler._prefill_reservations
         )
         if not prefill and not any(waiting_queues):
             return budget  # No prefill to split.

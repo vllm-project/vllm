@@ -1498,7 +1498,7 @@ def test_hisparse_import_reservation_released(release, second_pages, tmp_path):
 
     second = _add_hisparse_request(scheduler, "second", second_pages, offset=1000)
     assert second in scheduler._hisparse_parked_loads
-    assert not scheduler._inflight_prefills
+    assert not scheduler._prefill_reservations
 
 
 @pytest.mark.parametrize(
