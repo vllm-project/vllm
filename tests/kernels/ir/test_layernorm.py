@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from importlib.util import find_spec
+
 import pytest
 import torch
 
@@ -22,6 +24,10 @@ rms_norm_native = ir.ops.rms_norm.impls["native"].impl_fn
 
 IS_GPGPU_DEVICE = current_platform.is_cuda_alike() or current_platform.is_xpu()
 
+# The aiter IR impls are supported only when the aiter package is installed
+# (vllm.kernels.aiter_ops.AITER_SUPPORTED), which is optional on ROCm.
+AITER_INSTALLED = current_platform.is_rocm() and find_spec("aiter") is not None
+
 
 @pytest.mark.skipif(
     not IS_GPGPU_DEVICE,
@@ -31,7 +37,7 @@ def test_rms_norm_registration():
     expected = {
         "native": True,
         "vllm_c": IS_GPGPU_DEVICE,
-        "aiter": current_platform.is_rocm(),
+        "aiter": AITER_INSTALLED,
         "oink": current_platform.has_device_capability(100)
         and hasattr(torch.ops, "oink")
         and hasattr(torch.ops.oink, "rmsnorm"),
@@ -218,7 +224,7 @@ def test_fused_add_rms_norm_registration():
     expected = {
         "native": True,
         "vllm_c": IS_GPGPU_DEVICE,
-        "aiter": current_platform.is_rocm(),
+        "aiter": AITER_INSTALLED,
         "oink": current_platform.has_device_capability(100)
         and hasattr(torch.ops, "oink")
         and hasattr(torch.ops.oink, "fused_add_rms_norm"),
