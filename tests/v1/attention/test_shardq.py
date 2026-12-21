@@ -304,6 +304,10 @@ def test_build_shardq_split_requires_long_mean_context(
     vllm_config = _pcp_config(monkeypatch, 4, 0, 1, 2048)
     vllm_config.attention_config.sparse_mla_shard_q_min_avg_context = 4096
     assert (build_shardq_split(metadata, vllm_config) is not None) == expected
+    # A caller's floor only raises the configured one.
+    lowered = build_shardq_split(metadata, vllm_config, min_avg_context=1)
+    assert (lowered is not None) == expected
+    assert build_shardq_split(metadata, vllm_config, min_avg_context=65536) is None
 
 
 @pytest.mark.parametrize(
@@ -429,7 +433,7 @@ def test_shard_q_round_trip(tmp_path, use_sm, q_dtype, num_decode_tokens):
     _run_round_trip(tmp_path, _round_trip, use_sm, q_dtype, num_decode_tokens)
 
 
-def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0):
+def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0, min_avg_context=0):
     from vllm.v1.attention.backends.mla.indexer import (
         DeepseekV32IndexerMetadataBuilder,
     )
@@ -442,7 +446,11 @@ def _indexer_builder(monkeypatch, q_proj_pcp=False, rank=0):
     # Captured prefills keep the TP layout, up to a limit that varies by GPU.
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     config.compilation_config.static_forward_context = {
-        "indexer": SimpleNamespace(use_shardq=True, use_q_proj_pcp=q_proj_pcp),
+        "indexer": SimpleNamespace(
+            use_shardq=True,
+            use_q_proj_pcp=q_proj_pcp,
+            shardq_min_avg_context=min_avg_context,
+        ),
     }
     config.parallel_config.prefill_context_parallel_group_sizes = {
         ParallelGroup.ATTENTION: 2
@@ -526,6 +534,20 @@ def test_indexer_build_survives_next_build(monkeypatch):
     torch.accelerator.synchronize()
     for got, want in zip(queued, expected):
         torch.testing.assert_close(got.cpu(), want)
+
+
+@pytest.mark.parametrize("layer_floor,split", [(4096, True), (8192, False)])
+def test_indexer_build_applies_layer_min_avg_context(monkeypatch, layer_floor, split):
+    """A layer's shardq_min_avg_context raises the builder's mean-context floor."""
+    builder = _indexer_builder(monkeypatch, min_avg_context=layer_floor)
+    step = create_common_attn_metadata(
+        BatchSpec(seq_lens=[8192, 4096], query_lens=[3000, 1200]),
+        64,
+        torch.device("cuda"),
+    )
+    prefill = builder.build(0, step).prefill
+    assert prefill is not None
+    assert (prefill.shardq_gather_indices is not None) == split
 
 
 def _check_builder_shardq_route(rank, world, rendezvous, hisparse=False):
