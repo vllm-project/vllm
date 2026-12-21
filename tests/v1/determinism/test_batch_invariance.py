@@ -535,6 +535,47 @@ def test_gdn_mtp_batch_invariance(num_speculative_tokens, cache, monkeypatch):
 
 
 @skip_unsupported
+@pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN MTP")
+@pytest.mark.xfail(
+    reason="MTP late join (#74388): https://github.com/vllm-project/vllm/issues/74388",
+    raises=AssertionError,
+    strict=False,
+)
+def test_gdn_mtp_one_token_late_join():
+    """Compare a fresh one-token prompt alone and during MTP verification."""
+    llm = LLM_with_max_seqs(
+        model=TEST_MODEL,
+        max_num_seqs=4,
+        gpu_memory_utilization=float(os.getenv("VLLM_GPU_MEMORY_UTILIZATION", "0.5")),
+        max_model_len=2048,
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3},
+    )
+    sp = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=5)
+    short = TokensPrompt(prompt_token_ids=[1010])
+    try:
+        (alone,) = llm.generate([short], sp.clone(), use_tqdm=False)
+        llm.enqueue(
+            ["Continue the sequence: 1, 2, 3, 4, 5, 6,"], sp.clone(), use_tqdm=False
+        )
+        engine = llm.llm_engine
+        # Prefill the first request and run two MTP verification steps.
+        for _ in range(3):
+            engine.step()
+        if not engine.has_unfinished_requests():
+            pytest.fail("MTP request finished before the late join")
+        llm.enqueue([short], sp.clone(), use_tqdm=False)
+        _, joined = llm.wait_for_completion(use_tqdm=False)
+        if joined.prompt_token_ids != short["prompt_token_ids"]:
+            pytest.fail("Expected the one-token prompt as the second result")
+        expected, tokens = _extract_step_logprobs(alone)
+        actual, joined_tokens = _extract_step_logprobs(joined)
+        assert tokens == joined_tokens
+        assert torch.equal(expected, actual)
+    finally:
+        llm.llm_engine.engine_core.shutdown()
+
+
+@skip_unsupported
 @pytest.mark.skipif(not IS_GDN_MODEL, reason="GDN prefill chunks and state hits")
 @pytest.mark.parametrize("enable_prefix_caching", [False, True], ids=["split", "hit"])
 @pytest.mark.parametrize("mtp", [False, True], ids=["no_mtp", "mtp3"])
