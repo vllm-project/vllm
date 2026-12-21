@@ -49,6 +49,8 @@ def apply_min_p(
     logits: torch.Tensor, expanded_idx_mapping: torch.Tensor, min_p: torch.Tensor
 ) -> None:
     num_tokens, vocab_size = logits.shape
+    if logits.numel() == 0 or expanded_idx_mapping.numel() == 0 or min_p.numel() == 0:
+        return
     BLOCK_SIZE = 1024
     _min_p_kernel[(num_tokens,)](
         logits,
