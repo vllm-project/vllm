@@ -1342,6 +1342,9 @@ class AsyncLLM(EngineClient):
     async def reset_encoder_cache(self) -> None:
         await self.engine_core.reset_encoder_cache_async()
 
+    async def flush_aux_output(self, timeout_s: float | None = None) -> None:
+        await self.engine_core.flush_aux_output_async(timeout_s)
+
     async def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ) -> None:

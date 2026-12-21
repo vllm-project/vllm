@@ -196,6 +196,10 @@ class EngineClient(ABC):
         """Reset the encoder cache."""
         ...
 
+    async def flush_aux_output(self, timeout_s: float | None = None) -> None:
+        """Flush pending auxiliary-output writes and wait for completion."""
+        return None
+
     @abstractmethod
     async def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False

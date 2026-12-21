@@ -456,6 +456,11 @@ class LLMEngine:
         """
         self.engine_core.reset_encoder_cache()
 
+    def flush_aux_output(self, timeout_s: float | None = None) -> None:
+        """Flush pending auxiliary-output writes and wait until all queued
+        objects have finished writing to the object store."""
+        self.engine_core.flush_aux_output(timeout_s)
+
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ):

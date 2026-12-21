@@ -204,10 +204,24 @@ class WorkerBase:
         if callable(reset_fn):
             reset_fn()
 
-    def flush_aux_output(self, metadata: AuxOutputConnectorMetadata) -> None:
+    def flush_aux_output(
+        self,
+        metadata: AuxOutputConnectorMetadata | None = None,
+        wait: bool = False,
+        timeout_s: float | None = None,
+    ) -> tuple[bool, list[str] | None]:
         connector = getattr(self.model_runner, "aux_output_connector", None)
-        if connector is not None:
+        if connector is None:
+            return False, None
+        if metadata is not None:
             connector.begin_step(metadata)
+        timed_out = False
+        if wait:
+            try:
+                connector.flush(timeout_s=timeout_s)
+            except TimeoutError:
+                timed_out = True
+        return timed_out, connector.take_dropped_objects()
 
     def release_late_interaction_query_cache(self, query_keys: list[str]) -> None:
         release_fn = getattr(

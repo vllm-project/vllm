@@ -7,6 +7,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import json
+import math
 import os
 import queue
 import sys
@@ -1001,6 +1002,7 @@ class _Batch:
     objects: AuxObjects
     deadline: float
     on_done: Any = None
+    seq: int = 0
 
 
 @dataclass(slots=True)
@@ -1085,6 +1087,11 @@ class AuxObjectWriter:
         self._pending: deque[_Batch] = deque()
         self._in_flight: deque[_Batch] = deque()
         self._active: _Batch | None = None
+        self._next_seq = 0
+        self._settling_seqs: list[int] = []
+        self._active_marker_writes = 0
+        self._stopped = False
+        self._fatal_error: BaseException | None = None
         self._closing = False
         self._failing = False
         self._markers: dict[str, bytes] = {}
@@ -1155,11 +1162,58 @@ class AuxObjectWriter:
                 self._cond.notify_all()
                 return
             deadline = time.monotonic() + self._timeout_s
+            self._next_seq += 1
+            seq = self._next_seq
             for chunk in chunks:
                 for key, *_ in chunk:
                     self._markers.pop(_drop_marker(key), None)
-                self._pending.append(_Batch(chunk, deadline, on_done=chunk_done))
+                self._pending.append(
+                    _Batch(chunk, deadline, on_done=chunk_done, seq=seq)
+                )
             self._cond.notify_all()
+
+    def flush(self, timeout_s: float | None = None) -> None:
+        """Wait until all previously queued object writes have completed
+        (including Stage-2 RDMA sends and marker settlement)."""
+        if timeout_s is not None and (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s < 0
+            or timeout_s > 86400.0
+        ):
+            raise ValueError(
+                "timeout_s must be finite and non-negative (<= 86400s), "
+                f"got {timeout_s!r}"
+            )
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        with self._cond:
+            target = self._next_seq
+            while True:
+                if self._fatal_error is not None:
+                    raise RuntimeError(
+                        "AuxObjectWriter background thread failed"
+                    ) from self._fatal_error
+                has_pending = (
+                    self._active_marker_writes > 0
+                    or bool(self._markers)
+                    or any(s <= target for s in self._settling_seqs)
+                    or any(b.seq <= target for b in self._pending)
+                    or any(b.seq <= target for b in self._in_flight)
+                )
+                if not has_pending:
+                    return
+                if self._stopped:
+                    raise RuntimeError("AuxObjectWriter stopped before flush completed")
+                if deadline is None:
+                    self._cond.wait(timeout=0.1)
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"AuxObjectWriter.flush timed out after {timeout_s:g}s"
+                        )
+                    self._cond.wait(timeout=min(0.1, remaining))
 
     def _num_queued(self) -> int:
         return len(self._pending) + len(self._in_flight)
@@ -1282,17 +1336,28 @@ class AuxObjectWriter:
 
     def _sender_run(self) -> None:
         assert self._send_queue is not None
-        while True:
-            item = self._send_queue.get()
-            if item is None:
-                if self._unwritten_markers:
-                    markers, self._unwritten_markers = self._unwritten_markers, {}
-                    self._write_markers(markers)
-                return
-            if isinstance(item, dict):
-                self._write_markers(item)
-            else:
-                self._finish_send(item)
+        try:
+            while True:
+                item = self._send_queue.get()
+                if item is None:
+                    if self._unwritten_markers:
+                        markers, self._unwritten_markers = self._unwritten_markers, {}
+                        self._write_markers(markers)
+                    return
+                if isinstance(item, dict):
+                    try:
+                        self._write_markers(item)
+                    finally:
+                        with self._cond:
+                            self._active_marker_writes -= 1
+                            self._cond.notify_all()
+                else:
+                    self._finish_send(item)
+        except BaseException as e:
+            with self._cond:
+                self._fatal_error = e
+                self._cond.notify_all()
+            raise
 
     def _coalesce_pending_locked(self, batch: _Batch) -> _Batch:
         if not self._use_mr_pipeline:
@@ -1328,7 +1393,10 @@ class AuxObjectWriter:
                 cb()
 
         return _Batch(
-            merged_objs, min_deadline, on_done=_run_all if callbacks else None
+            merged_objs,
+            min_deadline,
+            on_done=_run_all if callbacks else None,
+            seq=batch.seq,
         )
 
     def _run(self) -> None:
@@ -1351,16 +1419,25 @@ class AuxObjectWriter:
                     else:
                         markers, self._markers = self._markers, {}
                         closing = self._closing
+                        had_markers = bool(markers)
+                        if had_markers:
+                            self._active_marker_writes += 1
                 if batch is None:
                     if self._send_queue is not None:
-                        if markers:
+                        if had_markers:
                             self._send_queue.put(markers)
                     else:
-                        if closing:
-                            markers = self._unwritten_markers | markers
-                            self._unwritten_markers = {}
-                        if markers:
-                            self._write_markers(markers)
+                        try:
+                            if closing:
+                                markers = self._unwritten_markers | markers
+                                self._unwritten_markers = {}
+                            if markers:
+                                self._write_markers(markers)
+                        finally:
+                            if had_markers:
+                                with self._cond:
+                                    self._active_marker_writes -= 1
+                                    self._cond.notify_all()
                     if closing:
                         break
                     continue
@@ -1388,17 +1465,29 @@ class AuxObjectWriter:
                     self._send_queue.put(prepared)
                 else:
                     self._finish_send(prepared)
+        except BaseException as e:
+            with self._cond:
+                self._fatal_error = e
+                self._cond.notify_all()
+            raise
         finally:
-            if self._send_queue is not None and self._sender_thread is not None:
-                self._send_queue.put(None)
-                self._sender_thread.join()
-            self._store.close()
+            try:
+                if self._send_queue is not None and self._sender_thread is not None:
+                    self._send_queue.put(None)
+                    self._sender_thread.join()
+                self._store.close()
+            finally:
+                with self._cond:
+                    self._stopped = True
+                    self._cond.notify_all()
 
     def _settle_batch(
         self, batch: _Batch, error: str | None, *, from_prepare: bool = False
     ) -> None:
         late = time.monotonic() >= batch.deadline
+        handed_markers_to_sender = False
         with self._cond:
+            self._settling_seqs.append(batch.seq)
             with contextlib.suppress(ValueError):
                 self._in_flight.remove(batch)
             self._active = self._in_flight[0] if self._in_flight else None
@@ -1415,16 +1504,25 @@ class AuxObjectWriter:
             self._expire(time.monotonic())
             self._cond.notify_all()
             markers, self._markers = self._markers, {}
-        if from_prepare and self._send_queue is not None:
+            if from_prepare and self._send_queue is not None and markers:
+                self._active_marker_writes += 1
+                handed_markers_to_sender = True
+        try:
+            if from_prepare and self._send_queue is not None:
+                if handed_markers_to_sender:
+                    self._send_queue.put(markers)
+                return
+            if error is None:
+                self._clear_markers(batch.objects)
+                markers = self._unwritten_markers | markers
+                self._unwritten_markers = {}
             if markers:
-                self._send_queue.put(markers)
-            return
-        if error is None:
-            self._clear_markers(batch.objects)
-            markers = self._unwritten_markers | markers
-            self._unwritten_markers = {}
-        if markers:
-            self._write_markers(markers)
+                self._write_markers(markers)
+        finally:
+            with self._cond:
+                with contextlib.suppress(ValueError):
+                    self._settling_seqs.remove(batch.seq)
+                self._cond.notify_all()
 
     def _drop(
         self,

@@ -1765,3 +1765,290 @@ def test_aux_output_metrics_counters():
     mr_store.close()
     assert get_aux_output_metrics()["aux_mr_slab_bytes"] == 0
     writer.close()
+
+
+def test_aux_object_writer_flush_sync_mr_pipeline_timeout_and_validation():
+    """`AuxObjectWriter.flush` waits for both sync puts and Stage-2 MR sends,
+    enforces finite bounded timeouts, and raises `TimeoutError` on expiry."""
+    gate = threading.Event()
+    entered = threading.Event()
+
+    class _GatedStore(DictObjectStore):
+        def put_batch(self, keys: list[str], values: list[bytes]) -> None:
+            entered.set()
+            assert gate.wait(timeout=5.0)
+            super().put_batch(keys, values)
+
+    store = _GatedStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    try:
+        # Idle flush returns immediately; invalid timeouts fail fast.
+        writer.flush(timeout_s=1.0)
+        for bad_t in (-0.1, float("inf"), float("nan"), 1e20, True):
+            with pytest.raises(ValueError, match="timeout_s"):
+                writer.flush(timeout_s=bad_t)  # type: ignore[arg-type]
+
+        data = np.arange(8, dtype=np.int32).reshape(4, 2)
+        tids = np.arange(4, dtype=np.int32)
+        writer.put(
+            [("job/g/b0", {"routed_experts": data, "token_ids": tids}, {"start": "0"})]
+        )
+        assert entered.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            writer.flush(timeout_s=0.05)
+        gate.set()
+        writer.flush(timeout_s=5.0)
+        assert "job/g/b0" in store.objects
+    finally:
+        gate.set()
+        writer.close()
+
+    # Stage-2 MR pipeline: flush must wait for `_sender_thread` RDMA send.
+    mr_gate = threading.Event()
+    mr_entered = threading.Event()
+    backing, mr_store = _make_fake_mr_store(mr_put=True)
+    orig_mr_put = mr_store.put_batch_from_mr
+
+    def _gated_mr_put(keys, ptrs, sizes):
+        mr_entered.set()
+        assert mr_gate.wait(timeout=5.0)
+        return orig_mr_put(keys, ptrs, sizes)
+
+    mr_store.put_batch_from_mr = _gated_mr_put
+    mr_writer = AuxObjectWriter(mr_store, timeout_s=5.0)
+    try:
+        mr_writer.put(
+            [("job/g/mr0", {"routed_experts": data, "token_ids": tids}, {"start": "0"})]
+        )
+        assert mr_entered.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            mr_writer.flush(timeout_s=0.05)
+        mr_gate.set()
+        mr_writer.flush(timeout_s=5.0)
+        assert "job/g/mr0" in backing.objects
+    finally:
+        mr_gate.set()
+        mr_writer.close()
+
+    # Drop-marker settlement: flush must wait until failed-write marker lands.
+    mk_gate = threading.Event()
+    mk_entered = threading.Event()
+
+    class _MarkerGatedStore(DictObjectStore):
+        def put_batch(self, keys: list[str], values: list[bytes]) -> None:
+            if any(k.endswith(".dropped") for k in keys):
+                mk_entered.set()
+                assert mk_gate.wait(timeout=5.0)
+                super().put_batch(keys, values)
+                return
+            raise RuntimeError("injected write failure")
+
+    mk_store = _MarkerGatedStore()
+    mk_writer = AuxObjectWriter(mk_store, timeout_s=5.0)
+    try:
+        mk_writer.put(
+            [("job/g/m0", {"routed_experts": data, "token_ids": tids}, {"start": "0"})]
+        )
+        assert mk_entered.wait(timeout=2.0)
+        with pytest.raises(TimeoutError):
+            mk_writer.flush(timeout_s=0.05)
+        mk_gate.set()
+        mk_writer.flush(timeout_s=5.0)
+        assert "job/g/m0.dropped" in mk_store.objects
+    finally:
+        mk_gate.set()
+        mk_writer.close()
+
+    # Fatal background error surfaces from flush() as RuntimeError.
+    fatal_writer = AuxObjectWriter(DictObjectStore(), timeout_s=5.0)
+    try:
+        with fatal_writer._cond:
+            fatal_writer._fatal_error = RuntimeError("boom")
+        with pytest.raises(RuntimeError, match="background thread failed"):
+            fatal_writer.flush(timeout_s=1.0)
+    finally:
+        with fatal_writer._cond:
+            fatal_writer._fatal_error = None
+        fatal_writer.close()
+
+
+def test_flush_aux_output_worker_engine_core_client_and_http_route():
+    """Verify worker RPC timeout handling, EngineCore flush/dropped forwarding,
+    client timeout validation, and HTTP `/flush_aux_output` 200/504/4xx codes."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from vllm.entrypoints.serve.dev.cache.api_router import attach_router
+    from vllm.v1.engine.core import CheckpointState, EngineCore
+    from vllm.v1.engine.core_client import (
+        AsyncMPClient,
+        InprocClient,
+        _validate_aux_flush_timeout,
+    )
+    from vllm.v1.worker.worker_base import WorkerBase
+
+    # 1. WorkerBase.flush_aux_output catches TimeoutError and returns dropped keys.
+    events: list[tuple] = []
+
+    class _FakeConnector:
+        def __init__(self, *, should_timeout: bool = False) -> None:
+            self.should_timeout = should_timeout
+
+        def begin_step(self, meta) -> None:
+            events.append(("begin_step", meta))
+
+        def flush(self, timeout_s: float | None = None) -> None:
+            events.append(("flush", timeout_s))
+            if self.should_timeout:
+                raise TimeoutError("slow store")
+
+        def take_dropped_objects(self) -> list[str] | None:
+            return ["k_drop"]
+
+    worker_ok = SimpleNamespace(
+        model_runner=SimpleNamespace(aux_output_connector=_FakeConnector())
+    )
+    assert WorkerBase.flush_aux_output(
+        worker_ok, "meta0", wait=True, timeout_s=3.0
+    ) == (
+        False,
+        ["k_drop"],
+    )
+    assert events == [("begin_step", "meta0"), ("flush", 3.0)]
+
+    worker_to = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            aux_output_connector=_FakeConnector(should_timeout=True)
+        )
+    )
+    assert WorkerBase.flush_aux_output(worker_to, None, wait=True, timeout_s=0.1) == (
+        True,
+        ["k_drop"],
+    )
+    worker_none = SimpleNamespace(
+        model_runner=SimpleNamespace(aux_output_connector=None)
+    )
+    assert WorkerBase.flush_aux_output(worker_none, "meta0", wait=True) == (False, None)
+
+    # 2. EngineCore.flush_aux_output forwards dropped keys and reports timeout.
+    dropped_seen: list[list[str]] = []
+    rpc_calls: list[tuple] = []
+
+    class _FakeAuxConn:
+        def flush_metadata(self):
+            return "flush_meta"
+
+        def objects_dropped(self, keys):
+            dropped_seen.append(list(keys))
+
+    fake_core = SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            aux_output_config=SimpleNamespace(enabled=True, object_key_prefix="pfx")
+        ),
+        _checkpoint_state=CheckpointState.RUNNING,
+        model_executor=SimpleNamespace(_checkpoint_active=False),
+        scheduler=SimpleNamespace(aux_output_connector=_FakeAuxConn()),
+        _drain_batch_queue_for_flush=lambda: rpc_calls.append(("drain",)),
+        _consume_flush_rpc_results=EngineCore._consume_flush_rpc_results,
+        collective_rpc=lambda method, timeout=None, args=(), kwargs=None: (
+            rpc_calls.append((method, timeout, args, kwargs)) or [(False, ["k1"])]
+        ),
+    )
+    assert EngineCore.flush_aux_output(fake_core, timeout_s=2.0) is True
+    assert dropped_seen == [["k1"]]
+    assert rpc_calls[0] == ("drain",)
+    assert rpc_calls[1] == (
+        "flush_aux_output",
+        10.0,
+        ("flush_meta",),
+        {"wait": True, "timeout_s": 2.0},
+    )
+
+    # Inline-only config (object_key_prefix=None) short-circuits without draining.
+    rpc_calls.clear()
+    fake_core.vllm_config.aux_output_config.object_key_prefix = None
+    assert EngineCore.flush_aux_output(fake_core, timeout_s=2.0) is True
+    assert rpc_calls == []
+    fake_core.vllm_config.aux_output_config.object_key_prefix = "pfx"
+
+    fake_core.collective_rpc = lambda *a, **k: [(True, ["k2"])]
+    assert EngineCore.flush_aux_output(fake_core, timeout_s=0.5) is False
+    assert dropped_seen[-1] == ["k2"]
+
+    # 2b. `_drain_batch_queue_for_flush` drains batch_queue without duplicate post_step
+    # and works when `deferred_step` attribute is absent.
+    import contextlib
+    from collections import deque
+    from concurrent.futures import Future
+
+    fut: Future = Future()
+    fut.set_result("model_out")
+    sched_out = SimpleNamespace(total_num_scheduled_tokens=4)
+    post_step_calls: list[bool] = []
+    drain_core = SimpleNamespace(
+        batch_queue=deque([(fut, sched_out, fut)]),
+        log_error_detail=lambda _so: contextlib.nullcontext(),
+        _untimed_iteration_details=lambda _so: None,
+        _process_aborts_queue=lambda: None,
+        scheduler=SimpleNamespace(
+            update_from_output=lambda _so, _mo: {0: "out0"},
+        ),
+        post_step=lambda executed: post_step_calls.append(executed),
+        _attach_iteration_details=lambda _o, _d: None,
+        _attach_weight_version=lambda _o: None,
+    )
+    EngineCore._drain_batch_queue_for_flush(drain_core)
+    assert not drain_core.batch_queue
+    assert post_step_calls == []
+    assert list(drain_core._drained_outputs) == [{0: "out0"}]
+
+    # 3. Client timeout validation & TimeoutError propagation.
+    for bad_t in (-0.1, float("inf"), float("nan"), 1e20, True):
+        with pytest.raises(ValueError, match="timeout_s"):
+            _validate_aux_flush_timeout(bad_t)  # type: ignore[arg-type]
+
+    inproc = SimpleNamespace(
+        engine_core=SimpleNamespace(flush_aux_output=lambda t: False)
+    )
+    with pytest.raises(TimeoutError, match="0.5s"):
+        InprocClient.flush_aux_output(inproc, timeout_s=0.5)
+
+    async def _fake_call_all(method, timeout_s):
+        assert method == "flush_aux_output"
+        return [True, False]
+
+    async_client = SimpleNamespace(call_utility_all_async=_fake_call_all)
+    with pytest.raises(TimeoutError, match="1.0s"):
+        asyncio.run(AsyncMPClient.flush_aux_output_async(async_client, timeout_s=1.0))
+
+    # 4. FastAPI `/flush_aux_output` route: 200, 504 on TimeoutError, 4xx invalid.
+    app = FastAPI()
+    attach_router(app)
+    seen_timeouts: list[float | None] = []
+
+    class _FakeEngineClient:
+        should_timeout = False
+
+        async def flush_aux_output(self, timeout_s: float | None = None) -> None:
+            seen_timeouts.append(timeout_s)
+            if self.should_timeout:
+                raise TimeoutError("flush timed out")
+
+    ec = _FakeEngineClient()
+    app.state.engine_client = ec
+    client = TestClient(app)
+
+    r_ok = client.post("/flush_aux_output?timeout_s=5.0")
+    assert r_ok.status_code == 200
+    assert seen_timeouts == [5.0]
+
+    ec.should_timeout = True
+    r_504 = client.post("/flush_aux_output?timeout_s=0.1")
+    assert r_504.status_code == 504
+
+    for bad_q in ("timeout_s=-1", "timeout_s=999999", "timeout_s=abc", "timeout_s=nan"):
+        r_bad = client.post(f"/flush_aux_output?{bad_q}")
+        assert r_bad.status_code in (400, 422)

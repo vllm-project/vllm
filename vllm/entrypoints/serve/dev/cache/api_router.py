@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
-from fastapi import APIRouter, FastAPI, Query, Request
+from http import HTTPStatus
+
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from vllm.engine.protocol import EngineClient
@@ -61,6 +63,25 @@ async def reset_encoder_cache(raw_request: Request):
     """
     logger.info("Resetting encoder cache...")
     await engine_client(raw_request).reset_encoder_cache()
+    return Response(status_code=200)
+
+
+@router.post("/flush_aux_output")
+async def flush_aux_output(
+    raw_request: Request,
+    timeout_s: float | None = Query(
+        default=None, ge=0.0, le=86400.0, allow_inf_nan=False
+    ),
+):
+    """Flush pending auxiliary-output writes and wait until all queued
+    objects have finished writing to the object store."""
+    try:
+        await engine_client(raw_request).flush_aux_output(timeout_s=timeout_s)
+    except TimeoutError as e:
+        raise HTTPException(
+            status_code=HTTPStatus.GATEWAY_TIMEOUT.value,
+            detail=str(e),
+        ) from e
     return Response(status_code=200)
 
 

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
+import math
 import queue
 import sys
 import uuid
@@ -83,6 +84,31 @@ AnyFuture: TypeAlias = asyncio.Future[Any] | Future[Any]
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 EngineIdentity = bytes
+
+_MAX_AUX_FLUSH_TIMEOUT_S = 86400.0
+
+
+def _validate_aux_flush_timeout(timeout_s: float | None) -> None:
+    if timeout_s is not None and (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s < 0
+        or timeout_s > _MAX_AUX_FLUSH_TIMEOUT_S
+    ):
+        raise ValueError(
+            "timeout_s must be finite and non-negative "
+            f"(<= {_MAX_AUX_FLUSH_TIMEOUT_S:g}s), got {timeout_s!r}"
+        )
+
+
+def _raise_if_aux_flush_timed_out(ok: bool, timeout_s: float | None) -> None:
+    if not ok:
+        raise TimeoutError(
+            f"flush_aux_output timed out after {timeout_s}s"
+            if timeout_s is not None
+            else "flush_aux_output timed out"
+        )
 
 
 def _with_packed_prompt(request: EngineCoreRequest) -> EngineCoreRequest:
@@ -223,6 +249,9 @@ class EngineCoreClient(ABC):
     def reset_encoder_cache(self) -> None:
         raise NotImplementedError
 
+    def flush_aux_output(self, timeout_s: float | None = None) -> None:
+        raise NotImplementedError
+
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
     ) -> None:
@@ -337,6 +366,9 @@ class EngineCoreClient(ABC):
         raise NotImplementedError
 
     async def reset_encoder_cache_async(self) -> None:
+        raise NotImplementedError
+
+    async def flush_aux_output_async(self, timeout_s: float | None = None) -> None:
         raise NotImplementedError
 
     async def sleep_async(
@@ -490,6 +522,12 @@ class InprocClient(EngineCoreClient):
 
     def reset_encoder_cache(self) -> None:
         self.engine_core.reset_encoder_cache()
+
+    def flush_aux_output(self, timeout_s: float | None = None) -> None:
+        _validate_aux_flush_timeout(timeout_s)
+        _raise_if_aux_flush_timed_out(
+            self.engine_core.flush_aux_output(timeout_s), timeout_s
+        )
 
     def sleep(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
@@ -1166,6 +1204,12 @@ class SyncMPClient(MPClient):
     def reset_encoder_cache(self) -> None:
         self.call_utility("reset_encoder_cache")
 
+    def flush_aux_output(self, timeout_s: float | None = None) -> None:
+        _validate_aux_flush_timeout(timeout_s)
+        _raise_if_aux_flush_timed_out(
+            self.call_utility("flush_aux_output", timeout_s), timeout_s
+        )
+
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.call_utility("add_lora", lora_request)
 
@@ -1462,6 +1506,13 @@ class AsyncMPClient(MPClient):
 
     async def reset_encoder_cache_async(self) -> None:
         await self.call_utility_async("reset_encoder_cache")
+
+    async def flush_aux_output_async(self, timeout_s: float | None = None) -> None:
+        _validate_aux_flush_timeout(timeout_s)
+        _raise_if_aux_flush_timed_out(
+            all(await self.call_utility_all_async("flush_aux_output", timeout_s)),
+            timeout_s,
+        )
 
     async def sleep_async(
         self, level: int = 1, mode: PauseMode = "abort", reset_connector: bool = True
