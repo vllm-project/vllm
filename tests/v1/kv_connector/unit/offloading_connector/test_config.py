@@ -1433,6 +1433,14 @@ def test_blocks_per_chunk_must_be_positive():
         build_offloading_config(config, _make_kv_cache_config())
 
 
+@pytest.mark.parametrize("block_size", [0, -16, -5])
+def test_block_size_must_be_positive(block_size: int):
+    config = _make_vllm_config(extra_config={"block_size": block_size})
+
+    with pytest.raises(ValueError, match="greater than 0"):
+        build_offloading_config(config, _make_kv_cache_config())
+
+
 @pytest.mark.parametrize(
     "spec_name,extra_config",
     [
