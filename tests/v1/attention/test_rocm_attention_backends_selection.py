@@ -751,9 +751,16 @@ def test_mla_backend_selection(
 @pytest.mark.parametrize(
     "selected_backend", [None, AttentionBackendEnum.ROCM_AITER_MLA_SPARSE]
 )
-def test_sparse_mla_backend_dcp_support(selected_backend, use_dcp, has_sink):
+def test_sparse_mla_backend_dcp_support(
+    monkeypatch, selected_backend, use_dcp, has_sink
+):
     """Sparse MLA supports DCP unless sinks leave it without a mergeable LSE."""
+    from vllm.platforms import rocm
     from vllm.platforms.rocm import RocmPlatform
+
+    # Sinks on sparse MLA are only supported on MI3xx; pin it so the result
+    # does not depend on the GPU the test runs on.
+    monkeypatch.setattr(rocm, "on_mi3xx", lambda: True)
 
     selector_config = AttentionSelectorConfig(
         head_size=576,
