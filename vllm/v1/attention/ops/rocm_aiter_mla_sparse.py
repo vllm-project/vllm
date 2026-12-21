@@ -149,6 +149,8 @@ def _localize_aiter_prefill_topk(
     indices: torch.Tensor,
     row_starts: torch.Tensor,
 ) -> None:
+    if indices.numel() == 0 or row_starts.numel() < indices.shape[0]:
+        return
     num_rows, num_topk = indices.shape
     block_size = 256
     _localize_aiter_prefill_topk_kernel[(num_rows, triton.cdiv(num_topk, block_size))](
