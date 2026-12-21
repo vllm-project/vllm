@@ -338,8 +338,44 @@ class TestSBWDetector:
             key=42, scheme="lefthash", context_width=1, deduplicate_contexts=False
         )
         # With dedup off every full context scores: the one partial position
-        # stays excluded.
-        detection = detector.detect([1, 1, 1, 1, 1])
+        # stays excluded. Context (1,) recurs, but each scored position is a
+        # distinct (seed, target) draw: (key*1, 2), (key*2, 1), (key*1, 3).
+        detection = detector.detect([1, 2, 1, 3])
+        assert detection.num_scored_tokens == 3
+
+    def test_detector_deduplicates_repeated_seed_target_draws(self):
+        """Distinct contexts producing the same (seed, target) draw score once.
+
+        Selfhash with context_width=1 seeds every position with key*h(v)^2
+        whatever the context, so the same token under different single-token
+        contexts is one Philox evaluation replayed, not independent evidence.
+        """
+        detector = SBWWatermarkDetector(key=42, scheme="selfhash", context_width=1)
+        # Positions 1-3 score contexts (7,), (8,), (9,): distinct, so the
+        # context rule keeps all three, but every draw is (key*h(9)^2, 9).
+        detection = detector.detect([7, 9, 9, 9])
+        assert detection.num_scored_tokens == 1
+
+    def test_seed_target_dedup_applies_without_context_dedup(self):
+        """The draw rule is accounting, not the generation-mirror knob: the
+        same Philox evaluation is one draw even when the scope biases every
+        occurrence (deduplicate_contexts off)."""
+        detector = SBWWatermarkDetector(
+            key=42, scheme="selfhash", context_width=1, deduplicate_contexts=False
+        )
+        detection = detector.detect([7, 9, 9, 9])
+        assert detection.num_scored_tokens == 1
+
+    def test_distinct_targets_under_one_seed_stay_independent(self):
+        """Same seed, different tokens: distinct counters of one Philox key
+        are independent draws and must all count (guards against collapsing
+        a context to a single trial)."""
+        detector = SBWWatermarkDetector(
+            key=42, scheme="lefthash", context_width=1, deduplicate_contexts=False
+        )
+        # Scored draws: (key*7, 9), (key*9, 8), (key*8, 7), (key*7, 11); the
+        # first and last share the seed but not the counter.
+        detection = detector.detect([7, 9, 8, 7, 11])
         assert detection.num_scored_tokens == 4
 
 

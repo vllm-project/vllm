@@ -165,6 +165,35 @@ def _sbw_key_tensors(
 
 
 # ---------------------------------------------------------------------------
+# Seed calculation shared by generation and detection
+# ---------------------------------------------------------------------------
+
+
+def _sbw_selfhash_seeds(
+    contexts: torch.Tensor, candidates: torch.Tensor, hash_key: torch.Tensor
+) -> torch.Tensor:
+    """Compute one seed per context and candidate.
+
+    Candidate IDs are shaped (1, V) in generation and (B, 1) in detection.
+    """
+    hashed_candidates = _sbw_hashint(candidates)
+    anchor = hash_key * hashed_candidates * hashed_candidates
+    prefix = contexts[:, 1:]
+    if prefix.shape[1] == 0:
+        # Width 1 has only the anchor; avoid an empty reduction in Inductor.
+        return anchor.expand(contexts.shape[0], -1)
+    hashed_prefix = _sbw_hashint(prefix)
+    prefix_terms = hashed_prefix.unsqueeze(-1) * hashed_candidates.unsqueeze(1)
+    prefix_min = (hash_key * prefix_terms).min(dim=1).values
+    return torch.minimum(prefix_min, anchor)
+
+
+def _sbw_lefthash_seeds(contexts: torch.Tensor, hash_key: torch.Tensor) -> torch.Tensor:
+    """Compute one candidate-independent seed per context."""
+    return hash_key * contexts.sum(dim=1)
+
+
+# ---------------------------------------------------------------------------
 # Fused kernel: selfhash
 # ---------------------------------------------------------------------------
 
@@ -176,29 +205,9 @@ def _sbw_selfhash_inner(
     delta: torch.Tensor,  # (B,) float, per-row bias (0.0 for non-watermarked)
     hash_key: torch.Tensor,  # () int64 scalar
 ) -> torch.Tensor:
-    """Selfhash: anchored minhash PRF + Philox + green-list bias.
-
-    context[:, 1:] is the minhash prefix; the candidate token v provides the
-    anchor via h(v)*h(v).  When context_width==1 the prefix is empty and the
-    seed degenerates to hash_key * h(v)^2.  The Python-level guard on
-    prefix.shape[1] gives torch.compile a static graph per context_width,
-    avoiding a zero-size reduction that Inductor cannot lower.
-    """
-    B, V = logits.shape
-    device = logits.device
-    positions = torch.arange(V, device=device, dtype=torch.long)
-    h_pos = _sbw_hashint(positions)  # (V,)
-    cand_val = hash_key * h_pos * h_pos  # (V,)
-    prefix = context[:, 1:]  # (B, H-1), may be empty
-    if prefix.shape[1] > 0:
-        h_prefix = _sbw_hashint(prefix)  # (B, H-1)
-        prefix_term = h_prefix.unsqueeze(2) * h_pos.unsqueeze(0).unsqueeze(
-            0
-        )  # (B, H-1, V)
-        prefix_min = (hash_key * prefix_term).min(dim=1).values  # (B, V)
-        seeds = torch.minimum(prefix_min, cand_val)  # (B, V)
-    else:
-        seeds = cand_val.unsqueeze(0).expand(B, -1)  # (B, V)
+    """Selfhash: anchored minhash PRF + Philox + green-list bias."""
+    positions = torch.arange(logits.shape[1], device=logits.device, dtype=torch.long)
+    seeds = _sbw_selfhash_seeds(context, positions.unsqueeze(0), hash_key)
     return _sbw_bias_from_seeds(seeds, logits, gamma_int, delta)
 
 
@@ -220,10 +229,9 @@ def _sbw_lefthash_inner(
     hash_key: torch.Tensor,
 ) -> torch.Tensor:
     """Lefthash: additive PRF (one seed per row) + Philox + green-list bias."""
-    B, V = logits.shape
-    seeds = hash_key * context.sum(dim=1)  # (B,)
+    seeds = _sbw_lefthash_seeds(context, hash_key)
     return _sbw_bias_from_seeds(
-        seeds.unsqueeze(1).expand(-1, V), logits, gamma_int, delta
+        seeds.unsqueeze(1).expand(-1, logits.shape[1]), logits, gamma_int, delta
     )
 
 
@@ -454,6 +462,47 @@ class SBWWatermarkDetector(WatermarkDetector):
         assert self._gamma_int_t is not None
         return self._hash_key_t, self._gamma_int_t
 
+    def _compute_seeds(
+        self, contexts: torch.Tensor, targets: torch.Tensor
+    ) -> torch.Tensor:
+        """Use the generation seed calculation for each observed token."""
+        hash_key, _ = self._get_key_tensors(contexts.device)
+        if self.scheme == "selfhash":
+            return _sbw_selfhash_seeds(contexts, targets.unsqueeze(1), hash_key)[:, 0]
+        return _sbw_lefthash_seeds(contexts, hash_key)
+
+    def _deduplicate_draws(
+        self, contexts: torch.Tensor, targets: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Count each (seed, target) Philox evaluation once.
+
+        A scored position's evidence is the PRF output at
+        (key = seed, counter = target); two positions with the same pair are
+        one draw replayed, perfectly correlated, and must not both count
+        towards the z-test. Distinct contexts can collide on the seed - the
+        selfhash minimum is a many-to-one map over the context - so the
+        context rule above cannot see these duplicates. Same seed with a
+        different target is a distinct counter and stays independent
+        evidence. This applies always, independently of the
+        `deduplicate_contexts` scope knob: it is accounting, not the
+        generation mirror.
+        """
+        if targets.shape[0] <= 1:
+            return contexts, targets
+        seeds = self._compute_seeds(contexts, targets)
+        draws = torch.stack((seeds, targets), dim=1)
+        _, first_occurrence = torch.unique(draws, dim=0, return_inverse=True)
+        # unique() sorts; keep the first position at which each draw appears
+        # so the scored order follows the token order.
+        keep: list[int] = []
+        seen: set[int] = set()
+        for index in range(targets.shape[0]):
+            row = int(first_occurrence[index])
+            if row not in seen:
+                seen.add(row)
+                keep.append(index)
+        return contexts[keep], targets[keep]
+
     def _score_tokens(
         self, contexts: torch.Tensor, targets: torch.Tensor
     ) -> torch.Tensor:
@@ -473,21 +522,7 @@ class SBWWatermarkDetector(WatermarkDetector):
         B = contexts.shape[0]
 
         # --- compute one seed per row ---
-        if self.scheme == "selfhash":
-            h_v = _sbw_hashint(targets)  # (B,)
-            cand_val = hash_key * h_v * h_v  # (B,)
-            prefix = contexts[:, 1:]  # (B, H-1)
-            if prefix.shape[1] > 0:
-                h_prefix = _sbw_hashint(prefix)  # (B, H-1)
-                prefix_terms = hash_key * h_prefix * h_v.unsqueeze(1)  # (B, H-1)
-                prefix_min = prefix_terms.min(dim=1).values  # (B,)
-                seeds = torch.minimum(prefix_min, cand_val)  # (B,)
-            else:
-                seeds = cand_val  # (B,)
-        else:
-            # lefthash: seed depends only on context, not on the token.
-            # Must match the generator's seed: hash_key * sum(context tokens).
-            seeds = hash_key * contexts.sum(dim=1)  # (B,)
+        seeds = self._compute_seeds(contexts, targets)
 
         # --- evaluate Philox at counter = target_i ---
         call_idx = (targets // 4).to(torch.int32)  # (B,)

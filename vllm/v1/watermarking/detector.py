@@ -35,6 +35,7 @@ class WatermarkDetector(ABC):
 
     def detect(self, token_ids: list[int]) -> WatermarkDetection:
         contexts, targets = self._prepare_inputs(token_ids)
+        contexts, targets = self._deduplicate_draws(contexts, targets)
         num_scored_tokens = len(targets)
         if num_scored_tokens == 0:
             return WatermarkDetection(0.0, 1.0, 0, False)
@@ -48,6 +49,20 @@ class WatermarkDetector(ABC):
             num_scored_tokens=num_scored_tokens,
             is_watermarked=p_value <= self.p_value_threshold,
         )
+
+    def _deduplicate_draws(
+        self, contexts: torch.Tensor, targets: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Drop positions whose random draw was already scored.
+
+        Runs after `_prepare_inputs`, so a position skipped by the context
+        rule never registers a draw. The default keeps every position: the
+        context-keyed detectors (Gumbel) draw independently per position
+        once their context rule has fired. Subclasses whose PRF input does
+        not determine the draw (collapsible seeds) override this to count
+        each draw once.
+        """
+        return contexts, targets
 
     def _prepare_inputs(
         self, token_ids: list[int]

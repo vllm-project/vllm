@@ -2963,10 +2963,10 @@
       },
       "detection": {
         "is_watermarked": true,
-        "num_scored_tokens": 60,
-        "p_value": 4.742868785536968e-15,
-        "p_value_ratio": 4.742868785536968e-13,
-        "score": 60.0
+        "num_scored_tokens": 56,
+        "p_value": 3.623550982181479e-14,
+        "p_value_ratio": 3.623550982181479e-12,
+        "score": 56.0
       },
       "generation": [
         46,
@@ -3098,10 +3098,10 @@
       },
       "detection": {
         "is_watermarked": false,
-        "num_scored_tokens": 60,
-        "p_value": 0.9646494275670084,
-        "p_value_ratio": 96.46494275670084,
-        "score": 23.0
+        "num_scored_tokens": 57,
+        "p_value": 0.9574554635918981,
+        "p_value_ratio": 95.74554635918982,
+        "score": 22.0
       },
       "generation": [
         46,
@@ -3233,10 +3233,10 @@
       },
       "detection": {
         "is_watermarked": true,
-        "num_scored_tokens": 21,
-        "p_value": 1.6906362816507832e-05,
-        "p_value_ratio": 0.0016906362816507831,
-        "score": 20.0
+        "num_scored_tokens": 12,
+        "p_value": 0.0019462085613893136,
+        "p_value_ratio": 0.19462085613893135,
+        "score": 11.0
       },
       "generation": [
         3,
