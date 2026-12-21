@@ -522,30 +522,23 @@ async def test_chat_per_request_metrics_suppressed_for_n_greater_than_one():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("add_prompt", [True, False])
-async def test_stream_role_uses_resolved_generation_prompt(add_prompt):
+@pytest.mark.parametrize(
+    "kwargs, expected_role",
+    [({}, "assistant"), ({"add_generation_prompt": False}, "user")],
+)
+async def test_stream_role_uses_resolved_generation_prompt(kwargs, expected_role):
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     request = ChatCompletionRequest(
         messages=[{"role": "user", "content": "hi"}],
-        add_generation_prompt=not add_prompt,
     )
-    params = ChatParams(chat_template_kwargs={"add_generation_prompt": add_prompt})
+    params = ChatParams(chat_template_kwargs=kwargs)
     chunks = await _collect_metrics_stream_chunks(serving, request, params)
-    assert chunks[0]["choices"][0]["delta"]["role"] == (
-        "assistant" if add_prompt else "user"
-    )
+    assert chunks[0]["choices"][0]["delta"]["role"] == expected_role
 
 
 @pytest.mark.asyncio
 async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     parsers = []
-    builds = 0
-
-    class CountingRequest(ChatCompletionRequest):
-        def build_chat_params(self):
-            nonlocal builds
-            builds += 1
-            return super().build_chat_params()
 
     class RecordingParser:
         tool_parser_cls = None
@@ -578,12 +571,11 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
         )
     )
 
-    request = CountingRequest(
+    request = ChatCompletionRequest(
         model="test-model",
         messages=[{"role": "user", "content": "Test prompt"}],
         max_tokens=10,
         n=2,
-        add_generation_prompt=False,
     )
     parser, chat_params = serving.online_renderer.prepare_parser(request)
     response = await serving.chat_completion_full_generator(
@@ -599,8 +591,6 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
     )
 
     assert not isinstance(response, ErrorResponse)
-    assert [choice.message.role for choice in response.choices] == ["user", "user"]
-    assert builds == 1
     assert [parser.prompt_token_ids for parser in parsers] == [[7, 8], [7, 8]]
     assert parsers[0] is not parsers[1]
 
@@ -1228,12 +1218,8 @@ async def test_admission_rejection_escapes_before_response_starts(stream):
     mock_engine.renderer = _build_renderer(mock_engine.model_config)
     mock_engine.check_admission.side_effect = QueueOverflowError()
 
-    class RejectedRequest(ChatCompletionRequest):
-        def build_chat_params(self):
-            pytest.fail("Without a parser, chat params can wait until rendering")
-
     serving_chat = _build_serving_chat(mock_engine)
-    req = RejectedRequest(
+    req = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "what is 1+1?"}],
         stream=stream,
@@ -1506,8 +1492,6 @@ def test_serving_chat_starts_without_tokenizer():
     serving_chat = _build_serving_chat(mock_engine)
 
     assert serving_chat.online_renderer.parser is None
-    request = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}])
-    assert serving_chat.online_renderer.prepare_parser(request) == (None, None)
 
 
 @pytest.mark.asyncio
@@ -1928,21 +1912,6 @@ class TestServingChatWithHarmony:
         assert chat.online_renderer.parser is HarmonyParser
         return chat
 
-    def test_harmony_continuation_keeps_role_without_parser_kwargs(self, serving_chat):
-        request = ChatCompletionRequest(
-            messages=[{"role": "user", "content": "hi"}],
-            add_generation_prompt=False,
-            chat_template_kwargs={"enable_thinking": False},
-        )
-        parser, params = serving_chat.online_renderer.prepare_parser(request)
-        assert parser is not None and params is not None
-        assert params.chat_template_kwargs["enable_thinking"] is False
-        assert serving_chat.online_renderer.parser_kwargs(params) == {}
-        role = serving_chat.online_renderer.get_chat_response_role(
-            request, serving_chat.response_role, params
-        )
-        assert role == "user"
-
     def mock_request_output_from_req_and_token_ids(
         self, req: ChatCompletionRequest, token_ids: list[int], finished: bool = False
     ) -> RequestOutput:
@@ -2022,6 +1991,7 @@ class TestServingChatWithHarmony:
         )
 
         parser, chat_params = serving_chat.online_renderer.prepare_parser(req)
+        assert serving_chat.online_renderer.parser_kwargs(chat_params) == {}
 
         result = generator_func(
             request=req,

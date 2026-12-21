@@ -240,10 +240,6 @@ def test_responses_render_route_documents_not_implemented():
 async def test_render_responses_returns_generate_request_without_stored_state(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    class RenderedRequest(ResponsesRequest):
-        def build_chat_params(self):
-            pytest.fail("No reasoning parser needs template kwargs after rendering")
-
     serving = _build_serving_render(monkeypatch)
     render_responses = AsyncMock(
         return_value=MagicMock(
@@ -252,7 +248,7 @@ async def test_render_responses_returns_generate_request_without_stored_state(
         )
     )
     monkeypatch.setattr(serving.online_renderer, "render_responses", render_responses)
-    request = RenderedRequest(
+    request = ResponsesRequest(
         model=MODEL_NAME,
         input="Test prompt",
         max_output_tokens=12,

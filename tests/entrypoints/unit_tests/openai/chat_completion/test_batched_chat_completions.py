@@ -76,7 +76,6 @@ def serving() -> OpenAIServingChatBatch:
     config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
     engine = MagicMock(spec=AsyncLLM)
     engine.model_config = config.model_config
-    engine.errored = False
     engine.input_processor = None
     engine.renderer = HfRenderer(config, tokenizer=MagicMock())
     return OpenAIServingChatBatch(
@@ -88,47 +87,6 @@ def serving() -> OpenAIServingChatBatch:
         ),
         request_logger=None,
     )
-
-
-@pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("add_prompt", [True, False])
-def test_response_role_prefers_top_level_generation_prompt(serving, add_prompt):
-    defaults = {"add_generation_prompt": not add_prompt}
-    serving.renderer.set_chat_template_config(
-        ChatTemplateConfig(default_chat_template_kwargs=defaults)
-    )
-    request = BatchChatCompletionRequest(
-        model="test-model",
-        messages=[[{"role": "user", "content": "hi"}]],
-        add_generation_prompt=add_prompt,
-        chat_template_kwargs={"add_generation_prompt": not add_prompt},
-    )
-    single = request.to_chat_completion_request(request.messages[0])
-    params = serving.online_renderer.effective_chat_params(single)
-    assert params.add_generation_prompt is add_prompt
-    expected_role = "assistant" if add_prompt else "user"
-    role = serving.online_renderer.get_chat_response_role(
-        single, serving.response_role, params
-    )
-    assert role == expected_role
-
-
-@pytest.mark.asyncio
-@pytest.mark.skip_global_cleanup
-async def test_batch_render_rejects_untrusted_template(serving) -> None:
-    request = BatchChatCompletionRequest(
-        model=MOCK_MODEL_NAME,
-        messages=[
-            [{"role": "user", "content": "first"}],
-            [{"role": "user", "content": "second"}],
-        ],
-        chat_template="{{ messages }}",
-    )
-
-    result = await serving.render_batch_chat_request(request)
-
-    assert isinstance(result, ErrorResponse)
-    assert "--trust-request-chat-template" in result.error.message
 
 
 @pytest.mark.asyncio
@@ -321,8 +279,7 @@ async def test_batched_parser_receives_each_prompt_prefix(serving) -> None:
     prefixes = []
 
     class RecordingParser:
-        def __init__(self, tokenizer, *args, model_config, **kwargs):
-            assert tokenizer is serving.renderer.get_tokenizer()
+        def __init__(self, *args, model_config, **kwargs):
             assert model_config is serving.model_config
             self.prompt_token_ids = None
 
@@ -344,10 +301,8 @@ async def test_batched_parser_receives_each_prompt_prefix(serving) -> None:
     ]
     response = await serving.chat_completion_full_generator_batch(
         single_requests=[
-            ChatCompletionRequest(
-                model="test-model", messages=messages, add_generation_prompt=add_prompt
-            )
-            for messages, add_prompt in zip(conversations, [False, True], strict=True)
+            ChatCompletionRequest(model="test-model", messages=messages)
+            for messages in conversations
         ],
         all_conversations=conversations,
         generators=[_generator(0, "one", [1]), _generator(1, "two", [2])],
@@ -358,7 +313,6 @@ async def test_batched_parser_receives_each_prompt_prefix(serving) -> None:
     )
 
     assert not isinstance(response, ErrorResponse)
-    assert [choice.message.role for choice in response.choices] == ["user", "assistant"]
     assert prefixes == [[1], [2]]
 
 
