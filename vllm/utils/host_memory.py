@@ -11,8 +11,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
-from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 
 if TYPE_CHECKING:
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
@@ -20,6 +18,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 HOST_REGISTER_CHUNK_BYTES = 256 << 30
+_XPU_HOST_OP_FAILED = -1  # The XPU ops return bool, not a native error code.
 
 
 def exclude_from_core_dump(mmap_obj: mmap.mmap) -> None:
@@ -48,8 +47,16 @@ def _cudart() -> "CudaRTLibrary":
 
 
 def register_host_range(ptr: int, nbytes: int) -> int:
-    """Register a host range; return the error code, clearing it on failure
-    so the next kernel launch check does not raise it."""
+    """Register a host range; return zero on success or a nonzero error code.
+
+    CUDA/HIP errors are cleared so the next kernel launch check does not
+    raise them. XPU reports a generic failure code.
+    """
+    from vllm.platforms import current_platform
+
+    if current_platform.is_xpu():
+        return 0 if torch.ops._C.xpu_host_register(ptr, nbytes) else _XPU_HOST_OP_FAILED
+
     cudart = _cudart()
     err = cudart.cudaHostRegister(ptr, nbytes, 0)
     if err != 0:
@@ -59,6 +66,11 @@ def register_host_range(ptr: int, nbytes: int) -> int:
 
 def unregister_host_range(ptr: int) -> int:
     """Unregister a range from register_host_range; return the error code."""
+    from vllm.platforms import current_platform
+
+    if current_platform.is_xpu():
+        return 0 if torch.ops._C.xpu_host_unregister(ptr) else _XPU_HOST_OP_FAILED
+
     cudart = _cudart()
     err = cudart.cudaHostUnregister(ptr)
     if err != 0:
@@ -68,24 +80,21 @@ def unregister_host_range(ptr: int) -> int:
 
 def host_error_text(err: int) -> str:
     """Describe an error code returned by the (un)register helpers."""
+    if err == _XPU_HOST_OP_FAILED:
+        return "XPU host memory operation failed"
     return f"{_cudart().cudaGetErrorString(ctypes.c_int(err))} (code={err})"
 
 
 def pin_tensor(tensor: torch.Tensor) -> None:
     """Register one CPU range, bypassing the caching host allocator's rounding."""
-    if current_platform.is_xpu():
-        if not get_device_runtime().register_host(tensor.data_ptr(), tensor.nbytes):
-            raise RuntimeError("XPU host registration failed.")
-    elif (err := register_host_range(tensor.data_ptr(), tensor.nbytes)) != 0:
-        raise RuntimeError(f"cudaHostRegister failed: {host_error_text(err)}.")
+    if (err := register_host_range(tensor.data_ptr(), tensor.nbytes)) != 0:
+        raise RuntimeError(f"Host registration failed: {host_error_text(err)}.")
 
 
 def unpin_tensor(tensor: torch.Tensor) -> None:
     """Unregister exactly the range passed to pin_tensor."""
-    if current_platform.is_xpu():
-        get_device_runtime().unregister_host(tensor.data_ptr())
-    elif (err := unregister_host_range(tensor.data_ptr())) != 0:
-        raise RuntimeError(f"cudaHostUnregister failed: {host_error_text(err)}.")
+    if (err := unregister_host_range(tensor.data_ptr())) != 0:
+        raise RuntimeError(f"Host unregistration failed: {host_error_text(err)}.")
 
 
 def host_registration_ranges(
