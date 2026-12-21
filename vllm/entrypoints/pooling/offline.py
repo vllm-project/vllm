@@ -43,7 +43,6 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
     """Offline inference for pooling models."""
 
     runner_type: str
-    chat_template: str | None
     supported_tasks: tuple[SupportedTask, ...]
 
     def __init__(self):
@@ -51,16 +50,19 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
         if self.pooling_task is not None:
             logger.info("Supported pooling task: %s", self.pooling_task)
 
-        self.chat_template_config = ChatTemplateConfig(chat_template=self.chat_template)
         self.pooling_io_processors = init_pooling_io_processors(
             supported_tasks=self.supported_tasks,
             vllm_config=self.llm_engine.vllm_config,
             renderer=self.renderer,
-            chat_template_config=self.chat_template_config,
+            chat_template_config=None,
         )
 
         # Use thread pool executor to accelerate preprocessing.
         self._executor = self.renderer._executor
+
+    @property
+    def chat_template_config(self) -> ChatTemplateConfig:
+        return self.renderer.chat_template_config
 
     def encode(
         self,
@@ -382,8 +384,8 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 the chat template passed to the LLM constructor.
             chat_template_content_format: The format of message content passed
                 to the scoring template: "string" for plain text, "openai" for
-                structured content blocks, or "auto" to detect from the
-                template. Defaults to "auto".
+                structured content blocks, or "auto" to use the configured
+                format and fall back to template detection. Defaults to "auto".
             tokenization_kwargs: Overrides for `tokenizer.encode`.
             cache_salt: If set, the prefix cache is salted with this string to
                 prevent prompt guessing in multi-user environments.
@@ -404,10 +406,9 @@ class PoolingOfflineMixin(OfflineInferenceMixin):
                 "pooling model."
             )
 
-        if chat_template_content_format not in ("auto", "string", "openai"):
-            raise ValueError(
-                "chat_template_content_format must be 'auto', 'string', or 'openai'."
-            )
+        chat_template_content_format = self.chat_template_config.resolve_content_format(
+            chat_template_content_format
+        )
 
         score_type: str | None = SCORE_TYPE_MAP.get(self.pooling_task, None)  # type: ignore[arg-type]
         if (

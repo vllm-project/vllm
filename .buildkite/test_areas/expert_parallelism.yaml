@@ -17,6 +17,7 @@ steps:
   - tests/distributed/test_eplb_evenmoe_policy.py
   - tests/distributed/test_eplb_evenmoe_routing.py
   - tests/distributed/test_eplb_replica_shares_kernel.py
+  - vllm/v1/worker/sentinel/eplb_redistribute.py
   - tests/distributed/test_eplb_extension_hooks.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
@@ -47,6 +48,7 @@ steps:
       - tests/distributed/test_eplb_evenmoe_policy.py
       - tests/distributed/test_eplb_evenmoe_routing.py
       - tests/distributed/test_eplb_replica_shares_kernel.py
+      - vllm/v1/worker/sentinel/eplb_redistribute.py
       - tests/distributed/test_eplb_extension_hooks.py
       - vllm/config/parallel.py
       - vllm/platforms/interface.py

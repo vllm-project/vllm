@@ -4,12 +4,14 @@ from typing import get_args
 
 from vllm.config.parallel import EPLBPolicyOption
 
-from .abstract import AbstractEplbPolicy, EplbStats
+from .abstract import AbstractEplbPolicy, EplbStats, PhasedEplbStats
 from .default import DefaultEplbPolicy
 from .evenmoe import EvenMoeEplbPolicy
+from .lpt_2d import Lpt2dEplbPolicy
 
 EPLB_POLICIES: dict[str, type[AbstractEplbPolicy]] = {
     "default": DefaultEplbPolicy,
+    "lpt_2d": Lpt2dEplbPolicy,
     "evenmoe": EvenMoeEplbPolicy,
 }
 
@@ -19,6 +21,8 @@ assert set(EPLB_POLICIES.keys()) == set(get_args(EPLBPolicyOption))
 __all__ = [
     "AbstractEplbPolicy",
     "EplbStats",
+    "PhasedEplbStats",
+    "Lpt2dEplbPolicy",
     "DefaultEplbPolicy",
     "EPLB_POLICIES",
     "EvenMoeEplbPolicy",

@@ -104,6 +104,13 @@ def minicpmv_chat_template(content: str) -> str:
     return f"<|im_start|>user\n{content}<|im_end|>\n<|im_start|>assistant\n"
 
 
+def nemotron_vl_chat_template(content: str) -> str:
+    return (
+        "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n"
+        f"{content}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+    )
+
+
 def lfm3_vl_chat_template(content: str) -> str:
     """ChatML template used by LFM3-VL."""
     return (
@@ -339,6 +346,59 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         ),
         needs_video_metadata=False,
         vllm_runner_kwargs={"trust_remote_code": True},
+        marks=[pytest.mark.core_model],
+    ),
+    "interns1": VitCudagraphTestConfig(
+        model="internlm/Intern-S1-mini",
+        num_video_frames=8,
+        image_prompt=internvl_chat_template("<IMG_CONTEXT>\nWhat is in this image?"),
+        video_prompt=internvl_chat_template(
+            "<video>\nDescribe this video in one sentence."
+        ),
+        needs_video_metadata=False,
+        marks=[pytest.mark.core_model],
+        vllm_runner_kwargs={
+            "trust_remote_code": True,
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="InternS1ForConditionalGeneration",
+            ),
+        },
+    ),
+    "llava_onevision": VitCudagraphTestConfig(
+        model="llava-hf/llava-onevision-qwen2-0.5b-ov-hf",
+        image_prompt=(
+            "<|im_start|>user\n<image>\nWhat is in this image?"
+            "<|im_end|>\n<|im_start|>assistant\n"
+        ),
+        video_prompt=(
+            "<|im_start|>user\n<video>\nDescribe this video in one sentence."
+            "<|im_end|>\n<|im_start|>assistant\n"
+        ),
+        num_video_frames=4,
+        needs_video_metadata=False,
+        max_model_len=16384,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [8192],
+            "encoder_cudagraph_max_frames_per_batch": 4,
+        },
+        marks=[pytest.mark.core_model],
+    ),
+    "nemotron_vl": VitCudagraphTestConfig(
+        model="nvidia/Llama-3.1-Nemotron-Nano-VL-8B-V1",
+        modalities=["image"],
+        image_prompt=nemotron_vl_chat_template("<image>\nWhat is in this image?"),
+        # 13 tiles of 256 tokens: the largest tiling of one image.
+        compilation_config_overrides={"encoder_cudagraph_token_budgets": [3328]},
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "trust_remote_code": True,
+            "hf_overrides": partial(
+                dummy_hf_overrides, model_arch="Llama_Nemotron_Nano_VL"
+            ),
+            "gpu_memory_utilization": 0.80,
+        },
         marks=[pytest.mark.core_model],
     ),
     "idefics3": VitCudagraphTestConfig(
@@ -816,13 +876,14 @@ def _check_deepseek_ocr2_encoder_outputs(worker, batches):
         "local": [0, 144, 288],
     }
 
+    pixel_dtype = runner.model.input_norm.input_dtype or runner.dtype
     hits = [manager.get_cumulative_stats()["graph_hits"]]
     with torch.inference_mode():
         for batch in batches:
             kwargs = {
                 key: value.to(
                     device=runner.device,
-                    dtype=runner.dtype
+                    dtype=pixel_dtype
                     if key in ("pixel_values", "images_crop")
                     else value.dtype,
                 )
@@ -850,7 +911,6 @@ def test_deepseek_ocr2_encoder_cudagraph_paths(vllm_runner, monkeypatch):
 
     from vllm.transformers_utils.processors.deepseek_ocr import DeepseekOCRProcessor
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     model_name = os.environ.get(
         "DEEPSEEK_OCR2_TEST_MODEL", "deepseek-ai/DeepSeek-OCR-2"
@@ -863,7 +923,12 @@ def test_deepseek_ocr2_encoder_cudagraph_paths(vllm_runner, monkeypatch):
     batches = []
     for i, size in enumerate(sizes):
         image = Image.new("RGB", size, color=(20 + i * 40, 80, 160))
-        processed = processor(prompt="<image>\nFree OCR.", images=[image])
+        processed = processor(
+            prompt="<image>\nFree OCR.",
+            images=[image],
+            do_rescale=False,
+            do_normalize=False,
+        )
         batches.append(
             {
                 key: processed[key]
@@ -888,6 +953,82 @@ def test_deepseek_ocr2_encoder_cudagraph_paths(vllm_runner, monkeypatch):
     ) as model:
         model.llm.collective_rpc(
             partial(_check_deepseek_ocr2_encoder_outputs, batches=batches)
+        )
+
+
+def _check_interns1_encoder_outputs(worker, batches):
+    """Compare graph replay with eager on the same random tiles."""
+    import torch
+
+    from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
+
+    runner = worker.model_runner
+    assert isinstance(runner, MMEncoderModelRunner)
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    # Each tile or video frame is 256 tokens, so the budgets are whole tiles.
+    assert manager.path_token_budgets == {"default": [256, 512, 768, 1024]}
+
+    with torch.inference_mode():
+        for modality, tiles, (new_hits, new_misses) in batches:
+            gen = torch.Generator().manual_seed(len(tiles) * 100 + sum(tiles))
+            # The input norm takes raw 8-bit pixels.
+            pixels = torch.randint(
+                0, 256, (sum(tiles), 3, 448, 448), generator=gen, dtype=torch.uint8
+            )
+            pixels_key = (
+                "pixel_values" if modality == "image" else "pixel_values_videos"
+            )
+            kwargs = {
+                pixels_key: pixels.to(device=runner.device),
+                f"{modality}_num_patches": torch.tensor(tiles),
+                f"{modality}_token_id": torch.tensor(0),
+            }
+            before = manager.get_cumulative_stats()
+            actual = [output.clone() for output in manager.execute(kwargs)]
+            after = manager.get_cumulative_stats()
+            expected = runner.model.embed_multimodal(**kwargs)
+            assert len(actual) == len(expected) == len(tiles)
+            for output, reference, num_tiles in zip(actual, expected, tiles):
+                assert output.shape == (num_tiles * 256, reference.shape[-1])
+                torch.testing.assert_close(output, reference, rtol=0.016, atol=0.016)
+            # Hits and misses count items, not replays.
+            assert after["graph_hits"] - before["graph_hits"] == new_hits
+            assert after["graph_misses"] - before["graph_misses"] == new_misses
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_interns1_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
+    """Replay equals eager on whole-tile budgets; oversized input runs eager."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config = MODEL_CONFIGS["interns1"]
+    # (modality, tiles per item, expected new (hits, misses))
+    batches = [
+        ("image", [1], (1, 0)),
+        ("image", [3], (1, 0)),
+        ("image", [2, 1], (2, 0)),
+        ("video", [4], (1, 0)),
+        ("image", [5], (0, 1)),
+    ]
+    with vllm_runner(
+        config.model,
+        mm_encoder_only=True,
+        dtype="bfloat16",
+        max_model_len=4096,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 2, "video": 1},
+        compilation_config={
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [1024],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+            "encoder_cudagraph_max_frames_per_batch": 4,
+        },
+        **config.vllm_runner_kwargs,
+    ) as model:
+        model.llm.collective_rpc(
+            partial(_check_interns1_encoder_outputs, batches=batches)
         )
 
 
@@ -972,6 +1113,104 @@ def test_eonly_vit_cudagraph_outputs(
         print(f"E-only {model_id}: {results}")
 
 
+def _check_nemotron_vl_encoder_outputs(worker, batches):
+    """Compare replay with eager per image, retaining outputs across replays."""
+    import torch
+
+    from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
+
+    runner = worker.model_runner
+    assert isinstance(runner, MMEncoderModelRunner)
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    # Dummy weights leave C-RADIO's normalization buffers near zero; graphs read
+    # them by address, so this affects replay and eager alike.
+    conditioner = runner.model.vision_model.input_conditioner
+    retained: list[tuple[torch.Tensor, torch.Tensor]] = []
+    stats = []
+    with torch.inference_mode():
+        conditioner.norm_mean.fill_(0.5)
+        conditioner.norm_std.fill_(0.25)
+        for batch in batches:
+            kwargs = {key: value.to(runner.device) for key, value in batch.items()}
+            actual = manager.execute(kwargs)
+            sizes = [
+                n * runner.model.num_image_token
+                for n in batch["image_num_patches"].tolist()
+            ]
+            features = runner.model.extract_feature(kwargs["pixel_values_flat"])
+            expected = features.flatten(0, 1).split(sizes)
+            assert len(actual) == len(expected)
+            for output, reference in zip(actual, expected):
+                # Dummy-weight outputs are tiny, so compare at unit scale.
+                scale = reference.abs().max()
+                assert torch.isfinite(output).all() and scale > 0
+                torch.testing.assert_close(
+                    output / scale, reference / scale, rtol=0.016, atol=0.016
+                )
+            for output, snapshot in retained:
+                torch.testing.assert_close(output, snapshot, rtol=0, atol=0)
+            retained.extend((output, output.clone()) for output in actual)
+            stats.append(manager.get_cumulative_stats())
+    assert stats[0]["graph_hits"] > 0
+    assert stats[1]["graph_hits"] > stats[0]["graph_hits"]
+    assert stats[2]["graph_misses"] > stats[1]["graph_misses"]
+    assert stats[3]["graph_hits"] > stats[2]["graph_hits"]
+    return {"stats": stats}
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_nemotron_vl_eonly_cudagraph_outputs(vllm_runner, image_assets, monkeypatch):
+    """Replay matches eager for one tile, mixed tilings and an over-budget batch."""
+    from vllm.transformers_utils.processors.nemotron_vl import (
+        LlamaNemotronNanoVLImageProcessor,
+    )
+
+    # collective_rpc sends a `partial`, which needs pickle fallback.
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config = MODEL_CONFIGS["nemotron_vl"]
+    token_budgets = [512, 1536]
+    processor = LlamaNemotronNanoVLImageProcessor(
+        image_size=512,
+        min_dynamic_patch=1,
+        max_dynamic_patch=12,
+        dynamic_image_size=True,
+        use_thumbnail=True,
+    )
+    first, second = [asset.pil_image for asset in image_assets]
+    batches = [
+        [first.resize((256, 256))],
+        [second.resize((512, 256)), first.resize((256, 256))],
+        [second.resize((1024, 768))],
+        [second.resize((256, 256))],
+    ]
+    inputs = [dict(processor(images, return_tensors="pt")) for images in batches]
+    assert 256 * inputs[1]["image_num_patches"].sum() <= token_budgets[-1]
+    assert 256 * inputs[2]["image_num_patches"].sum() > token_budgets[-1]
+    with vllm_runner(
+        config.model,
+        dtype=config.dtype,
+        mm_encoder_only=True,
+        enable_prefix_caching=False,
+        max_model_len=4096,
+        max_num_seqs=2,
+        limit_mm_per_prompt={"image": 2},
+        compilation_config={
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": token_budgets,
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+        **config.vllm_runner_kwargs,
+    ) as model:
+        results = model.llm.collective_rpc(
+            partial(_check_nemotron_vl_encoder_outputs, batches=inputs)
+        )
+    for result in results:
+        assert result["stats"][0]["token_budgets"] == token_budgets
+
+
 def _check_k3_replay_and_threshold(worker, grids, hits, misses):
     """Run one image batch through the real manager; compare with eager.
 
@@ -986,11 +1225,7 @@ def _check_k3_replay_and_threshold(worker, grids, hits, misses):
     from vllm.utils.torch_utils import set_random_seed
 
     runner = worker.model_runner
-    manager = (
-        runner.model_state.encoder_runner.cudagraph_manager
-        if hasattr(runner, "model_state")
-        else runner.encoder_cudagraph_manager
-    )
+    manager = runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None and manager.is_captured()
     model = runner.model
     patch = runner.model_config.hf_config.vision_config.patch_size
@@ -1085,11 +1320,7 @@ def _check_dots_ocr_replay_and_threshold(worker, grids, hits, misses):
     from vllm.utils.torch_utils import set_random_seed
 
     runner = worker.model_runner
-    manager = (
-        runner.model_state.encoder_runner.cudagraph_manager
-        if hasattr(runner, "model_state")
-        else runner.encoder_cudagraph_manager
-    )
+    manager = runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None and manager.is_captured()
     model = runner.model
     vision_config = runner.model_config.hf_config.vision_config
