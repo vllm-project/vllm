@@ -856,9 +856,8 @@ class OnlineDerenderer:
         top_limit = _chat_top_logprobs_limit(chat_request)
         return_tokens_as_token_ids = self._return_tokens_as_token_ids(chat_request)
 
-        chat_params = self.online_renderer.effective_chat_params(chat_request)
-        kwargs = self.online_renderer.parser_kwargs(chat_params)
-        parser = self.online_renderer.make_parser(chat_request, kwargs)
+        parser, chat_params = self.online_renderer.prepare_parser(chat_request)
+        assert parser is not None
         processor = ChatStreamProcessor(
             chat_request,
             parser,

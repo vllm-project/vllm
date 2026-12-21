@@ -106,7 +106,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         for messages in request.messages:
             single_request = request.to_chat_completion_request(messages)
             if renderer.use_harmony:
-                renderer.adjust_request(single_request)
+                renderer.adjust_harmony_request(single_request)
                 conversation, engine_prompts = renderer._make_request_with_harmony(
                     single_request, should_include_tools=tool_dicts is not None
                 )
@@ -153,6 +153,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
         data_parallel_rank = self._get_data_parallel_rank(raw_request)
         max_model_len = self.model_config.max_model_len
 
+        parser_cls = self.online_renderer.parser
         generators: list[AsyncGenerator[RequestOutput, None]] = []
         for i, engine_prompt in enumerate(engine_prompts):
             sub_request_id = f"{request_id}_{i}"
@@ -184,7 +185,11 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                 else await self._get_trace_headers(raw_request.headers)
             )
             session_id = self._get_session_id(single_request, raw_request)
-            parser, chat_params = self.online_renderer.prepare_parser(single_request)
+            parser = chat_params = None
+            if parser_cls is not None and parser_cls.reasoning_parser_cls is not None:
+                parser, chat_params = self.online_renderer.prepare_parser(
+                    single_request
+                )
             generators.append(
                 self.engine_client.generate(
                     engine_prompt,

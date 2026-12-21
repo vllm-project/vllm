@@ -290,7 +290,7 @@ class OnlineRenderer:
     def make_parser(
         self,
         request: ChatCompletionRequest | ResponsesRequest,
-        chat_template_kwargs: dict[str, Any] | None,
+        chat_template_kwargs: dict[str, Any],
     ) -> Parser:
         """Create a fresh parser with the caller's resolved template arguments."""
         assert self.parser is not None
@@ -384,7 +384,7 @@ class OnlineRenderer:
             )
         else:
             # For GPT-OSS.
-            self.adjust_request(request)
+            self.adjust_harmony_request(request)
             should_include_tools = tool_dicts is not None
             conversation, engine_inputs = self._make_request_with_harmony(
                 request,
@@ -501,7 +501,7 @@ class OnlineRenderer:
         previous_response_outputs: list[ResponseOutputItem] | None,
         tool_server: "ToolServer | None",
     ) -> ResponsesRenderResult | ErrorResponse:
-        self.adjust_request(request)
+        self.adjust_harmony_request(request)
 
         if previous_messages is not None and any(
             not isinstance(message, OpenAIMessage) for message in previous_messages
@@ -628,45 +628,12 @@ class OnlineRenderer:
             engine_input=engine_inputs[0],
         )
 
-    def adjust_request(
-        self,
-        request: ChatCompletionRequest | ResponsesRequest,
-        rendered: tuple[ChatParams, EngineInput] | None = None,
+    def adjust_harmony_request(
+        self, request: ChatCompletionRequest | ResponsesRequest
     ) -> None:
-        """Harmony adjusts before rendering. Other parsers can use the prompt IDs."""
-        parser_cls = self.parser
-        if parser_cls is None:
-            return
-
-        if not self.use_harmony:
-            # Mistral's grammar prevents special-token leakage even with no tools.
-            renderer = self.renderer
-            tool_parser = parser_cls.tool_parser_cls
-            is_mistral_grammar_eligible = (
-                tool_parser is not None
-                and is_mistral_tool_parser(tool_parser)
-                and renderer.is_mistral_tokenizer
-                and cast(
-                    "_mt.MistralTokenizer", renderer.get_tokenizer()
-                ).supports_grammar
-            )
-            if not (
-                parser_cls.always_adjust_request
-                or parser_cls.reasoning_parser_cls is not None
-                or request.tool_choice != "none"
-                or is_mistral_grammar_eligible
-            ):
-                return
-
-        chat_params, engine_input = rendered or (None, None)
-        parser = self.make_parser(request, self.parser_kwargs(chat_params))
-        if engine_input is not None:
-            prompt_token_ids = extract_prompt_components(
-                self.model_config, engine_input
-            ).token_ids
-            if prompt_token_ids is not None:
-                parser.set_prompt_token_ids(prompt_token_ids)
-        parser.adjust_request(request=request)
+        """Apply Harmony adjustments before rendering and building sampling params."""
+        if self.parser is not None:
+            self.make_parser(request, {}).adjust_request(request=request)
 
     def _make_request_with_harmony(
         self,
@@ -954,7 +921,34 @@ class OnlineRenderer:
                 skip_mm_cache=skip_mm_cache,
             )
 
-        if isinstance(request, ChatCompletionRequest | ResponsesRequest):
-            self.adjust_request(request, rendered=(chat_params, engine_input))
+        parser = self.parser
+        if parser is not None and isinstance(
+            request, ChatCompletionRequest | ResponsesRequest
+        ):
+            # Mistral's grammar prevents special-token leakage even with no tools.
+            tool_parser = parser.tool_parser_cls
+            is_mistral_grammar_eligible = (
+                tool_parser is not None
+                and is_mistral_tool_parser(tool_parser)
+                and renderer.is_mistral_tokenizer
+                and cast(
+                    "_mt.MistralTokenizer", renderer.get_tokenizer()
+                ).supports_grammar
+            )
+            if (
+                parser.always_adjust_request
+                or parser.reasoning_parser_cls is not None
+                or request.tool_choice != "none"
+                or is_mistral_grammar_eligible
+            ):
+                request_parser = self.make_parser(
+                    request, chat_params.chat_template_kwargs
+                )
+                prompt_token_ids = extract_prompt_components(
+                    self.model_config, engine_input
+                ).token_ids
+                if prompt_token_ids is not None:
+                    request_parser.set_prompt_token_ids(prompt_token_ids)
+                request_parser.adjust_request(request=request)
 
         return conversation, [engine_input]
