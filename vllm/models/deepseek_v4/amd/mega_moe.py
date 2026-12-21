@@ -95,9 +95,8 @@ def _eplb_place_experts_kernel(
     row_mask = rows < num_tokens
     mask = row_mask[:, None] & (ks[None, :] < TOPK)
     out_k = TOPK + FUSE_SHARED
-    # All top-k routes of a row in one [BLOCK_M, TOPK] tile: a decode step has
-    # only a few row blocks, so a per-k loop would serialize TOPK chains of
-    # dependent loads (id -> replica count -> map) and dominate the launch.
+    # Map all routes of a row in one [BLOCK_M, TOPK_P2] tile so their dependent
+    # loads (id -> replica count -> map) overlap; decode has few row blocks.
     e = tl.load(topk_ids_ptr + rows[:, None] * TOPK + ks[None, :], mask=mask, other=-1)
     p = eplb_map_and_record(
         e,
