@@ -4,9 +4,9 @@
 float64 reference, with the real punica MoE LoRA kernels and every other token
 on the adapter.
 
-Weight-only FP8 experts leave the activated w2 input in bf16, which the w2 LoRA
-reads. W8A8 INT8 experts quantize the w2 input, so the LoRA input is activated
-separately. In both, the w2 delta must be weighted once by the router.
+The w2 LoRA must read the unquantized activation, whether Humming quantizes the
+w2 input (W8A8 INT8) or not (weight-only FP8), and its delta must be weighted
+once by the router.
 """
 
 import pytest
@@ -33,9 +33,7 @@ pytestmark = [
 ]
 
 E, N, K, T, TOPK, RANK = 16, 256, 512, 96, 4, 8
-# With expert parallelism, T * TOPK routed rows exceed 2 * num_SMs on current
-# GPUs, so the w2 input uses the scatter layout, which skips non-local rows.
-LOCAL_E = 8
+LOCAL_E = 8  # With expert parallelism, half of the experts are local.
 LORA_IDS = [1 if t % 2 == 0 else 0 for t in range(T)]
 
 
@@ -281,7 +279,7 @@ def test_lora_matches_reference(
 ):
     set_random_seed(0)
     experts, layer, reference = _make_experts(fmt, activation, num_local_experts)
-    # Only the W8A8 experts quantize the w2 input, which the w2 LoRA can't read.
+    # Only the W8A8 experts quantize the w2 input.
     w2_input_mode = experts.humming_configs["w2"].input_quant_mode
     assert w2_input_mode.should_quantize == (fmt == "int8")
     x, ids, weights, expert_map = _make_inputs(num_local_experts)
