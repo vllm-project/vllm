@@ -10,6 +10,7 @@ from collections import Counter
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -964,6 +965,32 @@ def test_attention_dispatch_is_required():
         ValueError,
         match="Layer 0 does not dispatch through the Transformers attention interface",
     ):
+        Base._create_attention_instances(model)
+
+
+@pytest.mark.parametrize(
+    ("layer_type", "fields"),
+    [
+        ("indexed_attention", {"index_topk": 64}),
+        ("chunked_attention", {"attention_chunk_size": 64}),
+        ("hybrid", {}),
+    ],
+)
+def test_unsupported_layer_type_is_rejected(layer_type: str, fields: dict[str, int]):
+    """Layer types vLLM would run as full attention are only accepted up to the
+    context length at which they are the same as full attention."""
+    model = MagicMock(
+        text_config=SimpleNamespace(layer_types=[layer_type], **fields),
+        attention_fusers={0: ("self_attn", MagicMock())},
+        _pp_indices=lambda: (0, 1),
+    )
+    model.model_config.max_model_len = 65
+    hint = ".*--max-model-len 64" if fields else ""
+    with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`{hint}"):
+        Base._create_attention_instances(model)
+
+    if fields:
+        model.model_config.max_model_len = 64
         Base._create_attention_instances(model)
 
 
