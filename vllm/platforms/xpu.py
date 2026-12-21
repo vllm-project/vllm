@@ -148,6 +148,13 @@ class XPUPlatformBase(Platform):
     ]
 
     @classmethod
+    def visible_physical_device_ids(cls, device_control_env: str) -> list[int]:
+        # Level Zero ignores the order of cards in ZE_AFFINITY_MASK: torch.xpu
+        # numbers the visible cards in ascending physical order, so with
+        # "2,0,1" xpu:0 is card 0, not card 2.
+        return sorted(super().visible_physical_device_ids(device_control_env))
+
+    @classmethod
     def get_hisparse_backend_cls(cls) -> str | None:
         return "vllm.v1.hisparse.backend.XPUHiSparseBackend"
 
@@ -805,6 +812,11 @@ class ZesXPUPlatform(XPUPlatformBase):
                 else:
                     idx = cls.device_control_id_to_physical_device_id(token)
                     visible_entries.append(physical_entries[idx])
+
+        # Match PyTorch/SYCL: cards are numbered in ascending physical order,
+        # whatever their order in the mask.
+        root_pos = {id(gpu.handle): i for i, gpu in enumerate(root_gpus)}
+        visible_entries.sort(key=lambda e: root_pos[id(e.handle)])
 
         # Match PyTorch/SYCL: discrete GPUs take priority when any are visible.
         dgpu_devices = [

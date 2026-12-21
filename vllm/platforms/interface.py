@@ -348,10 +348,9 @@ class Platform:
         if not device_control_env:
             return physical_device_id
 
-        visible_physical_device_ids = [
-            cls.device_control_id_to_physical_device_id(physical_id)
-            for physical_id in device_control_env.split(",")
-        ]
+        visible_physical_device_ids = cls.visible_physical_device_ids(
+            device_control_env
+        )
         if physical_device_id not in visible_physical_device_ids:
             raise RuntimeError(
                 f"Physical device {physical_device_id} for logical device "
@@ -372,15 +371,27 @@ class Platform:
         device_control_env = os.environ.get(cls.device_control_env_var, "")
         if not device_control_env:
             return device_id
-        visible_device_ids = device_control_env.split(",")
-        if device_id >= len(visible_device_ids):
+        visible_physical_device_ids = cls.visible_physical_device_ids(
+            device_control_env
+        )
+        if device_id >= len(visible_physical_device_ids):
             raise IndexError(
                 f"visible device ordinal {device_id} is out of range for "
                 f"{cls.device_control_env_var}={device_control_env}"
             )
-        return cls.device_control_id_to_physical_device_id(
-            visible_device_ids[device_id]
-        )
+        return visible_physical_device_ids[device_id]
+
+    @classmethod
+    def visible_physical_device_ids(cls, device_control_env: str) -> list[int]:
+        """Physical IDs of the devices listed in the device-control env var,
+        in the order the runtime numbers them (visible ordinal 0 first).
+
+        CUDA numbers devices in the order they appear in the env var.
+        """
+        return [
+            cls.device_control_id_to_physical_device_id(device_control_id)
+            for device_control_id in device_control_env.split(",")
+        ]
 
     @classmethod
     def import_kernels(cls) -> None:

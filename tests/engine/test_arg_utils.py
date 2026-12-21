@@ -31,6 +31,7 @@ from vllm.engine.arg_utils import (
     optional_type,
     parse_type,
 )
+from vllm.platforms import current_platform
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 
@@ -1169,6 +1170,21 @@ class TestDeviceIds:
         assert current_platform.visible_device_id_to_physical_device_id(1) == 5
         with pytest.raises(IndexError, match="out of range"):
             current_platform.visible_device_id_to_physical_device_id(2)
+
+    @pytest.mark.skipif(
+        not current_platform.is_xpu(), reason="ZE_AFFINITY_MASK order is XPU-only"
+    )
+    def test_xpu_affinity_mask_order_is_ignored(self, monkeypatch):
+        """torch.xpu numbers masked cards in ascending physical order, so
+        logical device 0 on card 2 must map to xpu:2 with mask "2,0,1"."""
+        import vllm.platforms.interface as platform_interface
+
+        monkeypatch.setattr(platform_interface, "_assigned_physical_gpu_ids", None)
+        monkeypatch.setenv("ZE_AFFINITY_MASK", "2,0,1")
+
+        assert current_platform.device_id_to_physical_device_id(0) == 2
+        assert current_platform.logical_device_id_to_visible_device_id(0) == 2
+        assert current_platform.visible_device_id_to_physical_device_id(0) == 0
 
 
 class TestDpDeviceIdSharding:
