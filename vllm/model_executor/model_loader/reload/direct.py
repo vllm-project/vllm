@@ -242,8 +242,6 @@ def _keep_left_out(
     from vllm.model_executor.layers.linear import LinearMethodBase
 
     skip: set[int] = set()
-    if not left_out:
-        return skip
     for name, module in model.named_modules():
         method = getattr(module, "quant_method", None)
         if not isinstance(method, (LinearMethodBase, FusedMoEMethodBase)):
@@ -252,16 +250,14 @@ def _keep_left_out(
         if not any(id(p) in left_out for p in own):
             continue
         if any(id(p) in sent for p in own):
-            out = [n for n, p in module.named_parameters() if id(p) in left_out]
             raise NotImplementedError(
-                f"direct reload: {name} got only some of its parameters (not "
-                f"{out}); a partial update must send all of a layer's or none"
+                f"direct reload: {name} got only some of its parameters; a "
+                "partial update must send all of a layer's parameters or none"
             )
         for p in own:
             if (layout := p.__dict__.pop("_runtime_layout", None)) is not None:
                 shape, stride, dtype, offset = layout
                 p.data = storage_view(p.untyped_storage(), offset, shape, stride, dtype)
-            p.__dict__.update(p.__dict__.pop("_runtime_attrs", {}))
         skip.add(id(module))
     return skip
 
@@ -436,8 +432,6 @@ def begin_direct_reload(model: torch.nn.Module) -> None:
     for _, t in loadable_tensors(model):
         if not _owned(model, t):
             continue
-        keys = (*_LOADER_ATTRS, *t._ckpt[2])
-        t._runtime_attrs = {k: t.__dict__[k] for k in keys if k in t.__dict__}
         for k in _LOADER_ATTRS:
             t.__dict__.pop(k, None)
         t.__dict__.update(t._ckpt[2])
