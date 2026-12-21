@@ -14,6 +14,7 @@ from vllm.distributed.nixl_utils import nixl_agent_config
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
 from vllm.v1.kv_offload.base import (
+    Locality,
     LookupResult,
     Medium,
     OffloadKey,
@@ -153,7 +154,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         prefix: str = "",
         io_threads: int = 4,
         enable_kv_events: bool = False,
-        locality: str | None = None,
+        locality: Locality | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         client: str = "nixl-obj",
@@ -166,8 +167,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         prefix: Key prefix prepended to all object keys.
         io_threads: Number of NIXL I/O threads.
         enable_kv_events: Emit BlockStored KV events for blocks
-            successfully stored to this tier. Effective only when KV
-            cache events are enabled globally (kv_events_config).
+            successfully stored to this tier.
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
         backpressure_detector: Optional backpressure detector.

@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.base import Locality
 from vllm.v1.kv_offload.tiering.base import ParentContext, SecondaryTierManager
 
 if TYPE_CHECKING:
@@ -70,6 +71,13 @@ class SecondaryTierFactory:
         tier_type = config.pop("type")
         config.pop("module_path", None)
         locality = config.get("locality")
+        if locality is not None:
+            config["locality"] = Locality(locality)
+        if "enable_kv_events" in config:
+            kv_events_config = offloading_spec.kv_events_config
+            config["enable_kv_events"] = kv_events_config.resolve_enable_kv_events(
+                bool(config["enable_kv_events"]), f"secondary tier '{tier_type}'"
+            )
         bp_config = config.pop("backpressure", None)
         bp_detector = None
         if bp_config is not None:

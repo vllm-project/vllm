@@ -170,7 +170,7 @@ class FSOffloadingManager(OffloadingManager):
                             transfer.positions,
                             transfer.req_context,
                             self.medium,
-                            self.locality,
+                            locality=self.locality,
                         )
                     )
             elif not transfer.success:

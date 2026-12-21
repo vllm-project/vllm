@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
 
-from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     Locality,
@@ -29,8 +28,6 @@ from vllm.v1.kv_offload.tiering.backpressure import (
     BackpressureDetector,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
-
-logger = init_logger(__name__)
 
 if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
@@ -348,7 +345,7 @@ class SecondaryTierManager(ABC):
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         enable_kv_events: bool = False,
-        locality: str | None = None,
+        locality: Locality | None = None,
     ) -> None:
         """Args:
         offloading_spec: Offloading configuration.
@@ -360,8 +357,7 @@ class SecondaryTierManager(ABC):
             tiering manager skips stores to a tier whose access_mode cannot
             write, and lookups of a tier whose access_mode cannot read.
         enable_kv_events: Emit BlockStored KV events for blocks
-            successfully stored to this tier. Effective only when KV
-            cache events are enabled globally (kv_events_config).
+            successfully stored to this tier.
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
 
@@ -373,18 +369,11 @@ class SecondaryTierManager(ABC):
         )
         self._block_size_bytes: int = self._primary_kv_view.strides[0]
         self.tier_type = tier_type
-        self.locality = Locality(locality) if locality is not None else None
+        self.locality = locality
         self.events: list[OffloadingEvent] | None = None
         if enable_kv_events:
-            if offloading_spec.kv_events_config.enable_kv_cache_events:
-                self.events = []
-            else:
-                logger.warning(
-                    "enable_kv_events is set on secondary tier '%s' but KV "
-                    "cache events are disabled globally; the tier will not "
-                    "emit events.",
-                    tier_type,
-                )
+            assert self.medium is not None
+            self.events = []
         self._bp_detector = backpressure_detector
         self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(access_mode)
         # Held while calling back into the manager, e.g. when a tier worker
