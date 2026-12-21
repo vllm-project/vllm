@@ -759,12 +759,21 @@ def alloc_qsa_splitk_partials(
 
 
 def max_qsa_splitk_partial_rows(
-    max_rows: int, num_kv_heads: int, selection_width: int, is_fp8: bool = False
+    max_rows: int,
+    num_kv_heads: int,
+    selection_width: int,
+    cache_dtype: torch.dtype,
 ) -> int:
+    is_fp8 = cache_dtype == torch.float8_e4m3fn
+    use_fp8_decode = qsa_fp8.use_fp8_decode_kernel(1, cache_dtype)
     best = 0
     for r in range(1, max_rows + 1):
         for prefill in (False, True):
             s = _select_config(r, num_kv_heads, prefill, selection_width, is_fp8)[3]
+            if s > 1:
+                best = max(best, r * s)
+        if use_fp8_decode:
+            s = qsa_fp8._select_decode_config(r * num_kv_heads, selection_width)[2]
             if s > 1:
                 best = max(best, r * s)
     return best

@@ -75,7 +75,6 @@ from .ops.qsa_flashinfer import (
     is_flashinfer_qsa_supported,
     qsa_sparse_paged_prefill,
 )
-from .ops.qsa_fp8 import max_fp8_splitk_partial_rows
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
@@ -1056,15 +1055,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                         max_rows, self.num_kv_heads, width
                     )
                 else:
-                    is_fp8 = self.kv_cache_torch_dtype == torch.float8_e4m3fn
                     max_partial_rows = max_qsa_splitk_partial_rows(
-                        max_rows, self.num_kv_heads, width, is_fp8
+                        max_rows, self.num_kv_heads, width, self.kv_cache_torch_dtype
                     )
-                    if is_fp8:
-                        fp8_rows = max_fp8_splitk_partial_rows(
-                            max_rows, self.num_kv_heads, width
-                        )
-                        max_partial_rows = max(max_partial_rows, fp8_rows)
                 if max_partial_rows > 0:
                     current_workspace_manager().get_simultaneous(
                         (
