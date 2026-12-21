@@ -33,6 +33,10 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
 from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
+from vllm.model_executor.layers.fused_moe.moe_output import (
+    permuted_moe_output,
+    route_major_moe_output,
+)
 from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
     MoEPermuteScratch,
     get_moe_permute_scratch,
@@ -62,6 +66,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kInt8StaticChannelSym,
     kMxfp4Dynamic,
     kMxfp4Static,
+    kMxfp6E2M3Static,
     kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Dynamic,
@@ -75,6 +80,7 @@ from vllm.utils.import_utils import has_humming
 from vllm.utils.platform_utils import num_compute_units
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
     from vllm.model_executor.layers.quantization.utils.humming import (
         HummingMoEQuantConfig,
     )
@@ -145,8 +151,115 @@ def get_humming_moe_gemm_type(moe_config: FusedMoEConfig | None = None) -> str:
     return gemm_type
 
 
+def _humming_fp8_weight_schema(
+    layer: "RoutedExperts", weight: torch.Tensor, weight_scale: torch.Tensor
+) -> dict[str, Any]:
+    """Build the humming weight schema from the canonical on-device fp8/mxfp8
+    tensors (scale dtype/shape, block size), not the producing quant method."""
+    # mxfp8: e8m0 group-32 scales (stored as uint8 bytes or e8m0). humming has
+    # no compressed-tensors mxfp8 loader; its modelopt schema fits both sources.
+    if weight_scale.dtype in (torch.uint8, torch.float8_e8m0fnu):
+        return {"quant_method": "modelopt", "quant_algo": "mxfp8"}
+
+    if hasattr(layer, "w13_weight_scale_inv"):
+        assert hasattr(layer, "weight_block_size")
+        return {"quant_method": "fp8", "weight_block_size": layer.weight_block_size}
+
+    # fp8 (e4m3): recover the strategy from the scale layout (block from
+    # weight_block_size, else channel vs tensor by per-expert scale count).
+    config: dict[str, Any] = {
+        "quant_method": "compressed-tensors",
+        "format": "float-quantized",
+        "type": "float",
+        "num_bits": 8,
+        "symmetric": True,
+    }
+    weight_block_size = getattr(layer, "weight_block_size", None)
+    num_experts, num_output = weight.shape[0], weight.shape[-2]
+    if weight_block_size is not None:
+        config["strategy"] = "block"
+        config["block_structure"] = list(weight_block_size)
+    elif weight_scale.numel() >= num_experts * num_output:
+        config["strategy"] = "channel"
+    else:
+        config["strategy"] = "tensor"
+    return config
+
+
 class HummingExpertsBase(mk.FusedMoEExpertsModular):
+    @staticmethod
+    def prepare_mxfp4_weights(
+        layer: torch.nn.Module,
+        w13_weight: torch.Tensor,
+        w2_weight: torch.Tensor,
+        w13_weight_scale: torch.Tensor,
+        w2_weight_scale: torch.Tensor,
+        w13_bias: torch.Tensor | None,
+        w2_bias: torch.Tensor | None,
+        activation_key: QuantKey | None,
+    ) -> mk.Mxfp4MoEWeights:
+        from vllm.model_executor.layers.quantization.utils.humming import (
+            convert_to_humming_moe_kernel_format,
+            humming_moe_input_schema,
+            stage_moe_weights_for_humming,
+        )
+
+        stage_moe_weights_for_humming(
+            layer, w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
+        )
+        convert_to_humming_moe_kernel_format(
+            layer,
+            quant_config={"quant_method": "mxfp4"},
+            input_schema=humming_moe_input_schema(activation_key),
+            allow_input_schema_fallback=False,
+        )
+        return (
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            getattr(layer, "w13_bias", None),
+            getattr(layer, "w2_bias", None),
+        )
+
     quant_config: "HummingMoEQuantConfig"
+
+    @staticmethod
+    def prepare_fp8_weights(
+        layer: "RoutedExperts",
+        w13: torch.Tensor,
+        w2: torch.Tensor,
+        w13_scale: torch.Tensor,
+        w2_scale: torch.Tensor,
+        w13_input_scale: torch.Tensor | None,
+        w2_input_scale: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        from vllm.model_executor.layers.quantization.utils.humming import (
+            convert_to_humming_moe_kernel_format,
+            stage_moe_weights_for_humming,
+        )
+        from vllm.model_executor.utils import move_parameter, set_kernel_parameter
+
+        scale_name = stage_moe_weights_for_humming(
+            layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
+        )
+        convert_to_humming_moe_kernel_format(
+            layer, quant_config=_humming_fp8_weight_schema(layer, w13, w13_scale)
+        )
+        if scale_name == "weight_scale_inv":
+            # One param under both names: the loaded `_inv` holds the runtime scale.
+            for prefix in ("w13", "w2"):
+                scale = layer._parameters.pop(f"{prefix}_weight_scale").data
+                move_parameter(
+                    layer, f"{prefix}_{scale_name}", f"{prefix}_weight_scale"
+                )
+                set_kernel_parameter(layer, f"{prefix}_weight_scale", scale)
+        return (
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+        )
 
     def __init__(
         self,
@@ -397,16 +510,20 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     ) -> QuantKey | None:
         # Humming runs the input schema its weights are converted with. The
         # Humming quant method, VLLM_HUMMING_INPUT_QUANT_CONFIG and the W4A8
-        # (INT4) and MXFP4 oracles supply one; the FP8/NVFP4/MXFP8/INT8 oracles
+        # (INT4), MXFP4 and MXFP6 paths supply one; the FP8/NVFP4/MXFP8/INT8 oracles
         # convert checkpoint weights for unquantized activations.
         if (
             envs.VLLM_HUMMING_INPUT_QUANT_CONFIG
-            or weight_key in (kInt4Static, kMxfp4Static)
+            or weight_key in (kInt4Static, kMxfp4Static, kMxfp6E2M3Static)
             or _is_supported_wna16_weight_key(weight_key)
             or _is_humming_quant_method()
         ):
             return activation_key
         return None
+
+    @staticmethod
+    def _supports_expert_bias() -> bool:
+        return True
 
     @staticmethod
     def _supports_quant_scheme(
@@ -432,6 +549,9 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             # (group-128 float32). Runs via WGMMA software dequant, so it
             # works on Hopper (SM90/H200) as well as Blackwell.
             (kMxfp4Static, kFp8Dynamic128Sym),
+            # Packed MXFP6 E2M3 weight (compressed-tensors mxfp6-pack-quantized).
+            (kMxfp6E2M3Static, None),
+            (kMxfp6E2M3Static, kMxfp8Dynamic),
             (kNvfp4Static, None),
             (kNvfp4Static, kFp8DynamicTokenSym),
             (kMxfp8Static, None),
@@ -992,6 +1112,19 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
         if expert_tokens_meta and expert_tokens_meta.psum_recv_per_rank is not None:
             valid_tokens = expert_tokens_meta.psum_recv_per_rank[-1:]
 
+        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            if valid_tokens is not None:
+                raise NotImplementedError(
+                    "post_gemm2_hook does not support deferred-globalization dispatch."
+                )
+            self._run_post_gemm2_hook(
+                route_major_moe_output(
+                    buffers["down_output"], topk_weights, topk_ids, expert_map
+                ),
+                output,
+            )
+            return
+
         moe_fused_mul_sum(
             inputs=down_output.view(*topk_ids.shape, -1),
             topk_weights=topk_weights,
@@ -1126,6 +1259,15 @@ class HummingGroupedExperts(HummingExpertsBase):
             compute_config=self.compute_config_str,
             tuning_config=self.w2_tuning_config_str,
         )
+
+        if self._uses_post_gemm2_hook(topk_ids.size(0)):
+            self._run_post_gemm2_hook(
+                permuted_moe_output(
+                    buffers["down_output"], topk_weights, topk_ids, expert_map, inv_perm
+                ),
+                output,
+            )
+            return
 
         moe_unpermute(
             out=output,
