@@ -238,6 +238,7 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
         else:
             manager.complete_store(
                 transfer.keys,
+                transfer.positions,
                 transfer.req_context,
                 trigger=transfer.trigger,
                 success=transfer.success,
@@ -257,7 +258,9 @@ class MockOffloadingSpec(OffloadingSpec):
         self.async_init = bool(self.extra_config.get("async_init", False))
 
         self.manager = MagicMock(spec=OffloadingManager)
-        self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
+        self.manager.prepare_load = lambda keys, positions, req_context: (
+            MockLoadStoreSpec(keys)
+        )
         self.manager.lookup.return_value = LookupResult.MISS
         self.manager.commit_hits.return_value = {}
         self.manager.prepare_store.return_value.keys_to_retry = []
@@ -695,6 +698,7 @@ class RequestRunner:
                 reqs=self.scheduler.running,
                 finished_sending=transfer_results.finished_sending,
                 finished_recving=transfer_results.finished_recving,
+                invalid_block_ids=self.worker_connector.get_block_ids_with_load_errors(),
                 token_id=token_id or 0,
                 kv_connector_worker_meta=worker_meta,
                 failed_recving=transfer_results.failed_recving,
