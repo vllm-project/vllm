@@ -147,6 +147,7 @@ def test_replace_parameter_reoffloads_new_storage(
         seen.append(t.data_ptr())
         return t.clone()
 
+    layer.weight._vllm_is_uva_offloaded = True
     layer.weight._vllm_reoffload = reoffload
     old_data_ptr = layer.weight.data_ptr()
     new_data = layer.weight.data.t() if shape is None else torch.ones(shape)
