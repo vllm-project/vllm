@@ -1116,6 +1116,52 @@ def test_rdna35_nvfp4_prefill_schedules():
         assert config.split_k == 1 and config.palette_in_lds
 
 
+def test_rdna3_nvfp4_partial_prefill():
+    from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
+        NvFp4RowSplitConfig,
+        NvFp4WmmaConfig,
+        select_schedule,
+    )
+
+    def select(m, n, k, *, aligned=True, bf16=True):
+        return select_schedule(
+            m, n, k, 48, is_rdna35=False, aligned=aligned, bf16=bf16
+        ).config
+
+    for m, rows in [(192, 64), (193, 128), (207, 128), (320, 64), (321, 128)]:
+        config = select(m, 6656, 19968)
+        assert isinstance(config, NvFp4WmmaConfig)
+        assert (config.group_tile_m, config.group_tile_n) == (rows, 32)
+        assert config.waves_per_group_m == rows // 32
+        assert config.palette_in_lds == (rows == 128)
+
+    for m, rows, splits in [
+        (207, 16, 16),
+        (256, 32, 8),
+        (257, 16, 8),
+        (383, 16, 8),
+        (385, 32, 8),
+    ]:
+        config = select(m, 96, 5120)
+        assert isinstance(config, NvFp4WmmaConfig)
+        assert (config.group_tile_m, config.workgroup_split_k) == (rows, splits)
+
+    for m, n, k, bulk in [
+        (207, 16384, 5120, 192),
+        (257, 16384, 5120, 256),
+        (288, 6656, 19968, 256),
+        (400, 4608, 6656, 384),
+    ]:
+        config = select(m, n, k)
+        assert isinstance(config, NvFp4RowSplitConfig)
+        assert config.split_row == bulk
+        assert config.bulk.group_tile_m == (64 if bulk == 192 else 128)
+    assert isinstance(select(289, 6656, 19968), NvFp4WmmaConfig)
+    shape = (207, 4608, 6656)
+    assert select(*shape, aligned=False) != select(*shape)
+    assert select(*shape, bf16=False) != select(*shape)
+
+
 def test_rdna3_nvfp4_schedules():
     from vllm.model_executor.kernels.linear.nvfp4.rdna3.config import (
         NvFp4DotConfig,

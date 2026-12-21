@@ -5,7 +5,7 @@
 
 from vllm.utils.math_utils import cdiv
 
-from ..types import NvFp4DotConfig, NvFp4WmmaConfig, Schedule
+from ..types import NvFp4DotConfig, NvFp4RowSplitConfig, NvFp4WmmaConfig, Schedule
 from . import rdna35
 
 
@@ -134,6 +134,35 @@ def _small_wmma(m: int, n: int, k: int, num_cu: int) -> Schedule:
     )
 
 
+def _partial_prefill(m: int, n: int, k: int, num_cu: int) -> Schedule:
+    # A separate tail avoids padding a nearly empty tile. Below 256 rows
+    # only wide projections amortize the extra launch and weight reads.
+    tail = m % 128
+    split = m >= 256 and tail <= 32
+    if 192 < m <= 208 and n >= 256 * num_cu and k <= 6656:
+        tail = m - 192
+        split = True
+
+    # Use 64 rows when that avoids a half-empty 128-row tile.
+    bulk = m - tail if split else m
+    short = 0 < bulk % 128 <= 64
+    tile = NvFp4WmmaConfig(
+        group_tile_m=64 if short else 128,
+        group_tile_n=32,
+        waves_per_group_m=2 if short else 4,
+        waves_per_group_n=1,
+        traversal_group_m=1 if short else 4,
+        k_unroll=2 if short else 4,
+        palette_in_lds=not short,
+        packed_stage_offset=not short,
+    )
+    if split:
+        remainder = _small_wmma(tail, n, k, num_cu).config
+        assert isinstance(remainder, NvFp4WmmaConfig)
+        return Schedule(NvFp4RowSplitConfig(bulk, tile, remainder))
+    return Schedule(tile)
+
+
 def _prefill(m: int, n: int, k: int, num_cu: int) -> Schedule:
     if m >= 8192 and k <= 2048 and n <= 256 * num_cu:
         return Schedule(None)
@@ -188,11 +217,39 @@ def select_schedule(
         if n <= 16 * num_cu:
             if m <= 128 or (m % 128 == 0 and (n <= 8 * num_cu or m < 1024)):
                 return _narrow_wmma(m, n, num_cu)
+            # Use more row tiles until the 32-row schedule fills the grid.
+            if n <= 2 * num_cu and k == 5120 and m < 512:
+                if m >= 384:
+                    return _narrow_wmma(m, n, num_cu)
+                # More than two blocks per CU favor the smaller reduction.
+                tiles = cdiv(m, 16) * (n // 16)
+                wide_split = tiles <= 2 * num_cu
+                return Schedule(
+                    NvFp4WmmaConfig(
+                        group_tile_n=16,
+                        waves_per_group_n=1,
+                        workgroup_split_k=16 if wide_split else 8,
+                        right_cache_modifier=6 if wide_split else 0,
+                        palette_in_lds=True,
+                    )
+                )
             if m >= 4096 and m % 512 == 0:
                 return Schedule(None, 512, True)
         elif n % 64 == 0:
             if m <= 96:
                 return _small_wmma(m, n, k, num_cu)
+            # Keep the fallback schedule for power-of-two deep K strides.
+            if (
+                160 < m < 512
+                and m % 128
+                and 80 * num_cu <= n <= 1024 * num_cu
+                and n % 512 == 0
+                and 4096 <= k <= 33280
+                and k % 512 == 0
+                and k % 16384 != 0
+                and (n < 192 * num_cu or k <= 6656)
+            ):
+                return _partial_prefill(m, n, k, num_cu)
             if m <= 128 or (m % 128 == 0 and n % 128 == 0):
                 return _prefill(m, n, k, num_cu)
     return rdna35.select_schedule(
