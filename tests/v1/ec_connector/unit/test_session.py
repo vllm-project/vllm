@@ -514,6 +514,25 @@ def test_consumer_xfer_handle_ack_nack_returns_false():
     data.post_read.assert_not_called()
 
 
+def test_consumer_xfer_handle_ack_block_count_mismatch_returns_false():
+    """A shorter remote index list must fail the transfer, not raise."""
+    data = _make_data()
+    x = _xfer(data)
+    assert x.handle_ack(_ok_ack(src_indices=[0]), agent_name="agent-1") is False
+    assert x.transfer_handle is None
+    data.post_read.assert_not_called()
+
+
+def test_consumer_xfer_handle_ack_non_list_indices_returns_false():
+    data = _make_data()
+    x = _xfer(data)
+    ack = _ok_ack(src_indices=[5, 6])
+    ack.src_block_indices = "ab"  # type: ignore[assignment]
+    assert x.handle_ack(ack, agent_name="agent-1") is False
+    assert x.transfer_handle is None
+    data.post_read.assert_not_called()
+
+
 # ── ConsumerXfer.poll — WAITING_ACK ──────────────────────────────────────────
 
 
@@ -735,6 +754,21 @@ def test_consumer_session_poll_nack_goes_to_tombstoned():
     results = s.take_results()
     assert "h1" in results.tombstoned
     assert not results.completed
+
+
+@pytest.mark.parametrize("indices", [[0], [0, 1, 2]])
+def test_consumer_session_poll_block_count_mismatch_tombstones(indices):
+    """Reject the mismatched transfer before changing the peer registration."""
+    data = _make_data()
+    s = _make_consumer_session(data)
+    s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
+    ack = _ok_ack(session_id=s._session_id, src_indices=indices)
+    s.poll([msgspec.msgpack.encode(ack)], time.monotonic())
+    results = s.take_results()
+    assert "h1" in results.tombstoned
+    assert not results.completed
+    data.add_remote_peer.assert_not_called()
+    data.post_read.assert_not_called()
 
 
 def test_consumer_session_poll_not_ready_nack_goes_to_retryable():
@@ -1136,7 +1170,9 @@ def test_consumer_session_batch_ack_deadline_expires_during_dispatch(monkeypatch
     data.add_remote_peer.return_value = "agent-1"
     posted: list[bytes] = []
 
-    def slow_post_read(local_idx, agent, remote_idx, *, notif_msg, deadline=None):
+    def slow_post_read(
+        local_idx, agent, remote_idx, *, notif_msg, deadline=None, peer_addr=None
+    ):
         posted.append(notif_msg)
         # Processing h1 stalls past h2's ACK deadline (1005.0), while h2's
         # producer pin lease (1030.0) is still well in the future.
