@@ -88,10 +88,7 @@ class GroupOffloadConfig(NamedTuple):
             window = max(
                 window,
                 cdiv(
-                    config.params.sliding_window
-                    - 1
-                    + config.params.extra_retained_tokens
-                    + right_padding,
+                    self.manager_cls.sliding_window_reach(config) + right_padding,
                     self.tokens_per_chunk,
                 ),
             )
@@ -218,10 +215,14 @@ class SchedulerOffloadConfig(NamedTuple):
             config.requires_cow_source for config in kv_group_configs
         )
         store_triggers = spec.store_triggers
-        if StoreTrigger.ON_PREEMPTION in store_triggers and has_partial_recurrent_group:
+        if (
+            StoreTrigger.ON_PREEMPTION in store_triggers
+            and has_partial_recurrent_group
+            and (retention_interval != 0 or spec.blocks_per_chunk != 1)
+        ):
             raise ValueError(
-                "store_trigger='on_preemption' is not supported for models with "
-                "Mamba prefix-caching KV cache groups."
+                "store_trigger='on_preemption' with Mamba prefix caching requires "
+                "prefix_cache_retention_interval=0 and blocks_per_chunk=1."
             )
         # Store sub-block tails only when core can reuse them. Recurrent blocks
         # stay unsharded under DCP and must divide the full-attention chunk.
@@ -513,6 +514,9 @@ class RequestOffloadState:
     group_states: tuple[RequestGroupState, ...] = field(init=False)
     # upper bound on tokens to load for this request; None means no cap
     max_load_tokens: int | None = None
+    # Scheduler cap from the last get_num_new_matched_tokens() call. The
+    # off-step re-run reuses it so it scans the same range as the poll.
+    last_max_num_new_tokens: int | None = None
     # upper bound on tokens to offload for this request; None means no cap
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
@@ -598,15 +602,21 @@ class RequestOffloadState:
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
 
-    def make_req_context(self) -> ReqContext:
+    def make_req_context(
+        self, load_tier_filter: TierFilter | None = None
+    ) -> ReqContext:
+        """Build the request's context; `load_tier_filter`, if given, replaces
+        the request's own for this call."""
         if self.finished_context is not None:
             return self.finished_context
+        if load_tier_filter is None:
+            load_tier_filter = self.load_tier_filter
         return _VllmReqContext(
             req_id=self.req.request_id,
             kv_transfer_params=self.req.kv_transfer_params,
             kv_hints=self.req.kv_hints,
             session_id=self.req.session_id,
-            load_tier_filter=self.load_tier_filter,
+            load_tier_filter=load_tier_filter,
             num_computed_tokens=self.req.num_computed_tokens,
             num_in_flight_tokens=self.req.num_in_flight_tokens,
             num_prompt_tokens=self.req.num_prompt_tokens,
