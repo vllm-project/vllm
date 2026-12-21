@@ -292,6 +292,8 @@ class TestAsyncLookupManager:
             mgr.cleanup("req_a")
             existing.clear()
             if reset:
+                assert mgr.lookup(_key(2), ctx_b) is None
+                mgr.flush()
                 mgr.reset()
             assert mgr.lookup(key, ctx_b) is None
             mgr.flush()
