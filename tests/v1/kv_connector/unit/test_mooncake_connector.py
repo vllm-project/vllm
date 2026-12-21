@@ -3738,30 +3738,52 @@ def test_replicated_tp_regions(layout, p_tp, p_rank, d_tp, d_rank, copy):
         )
 
 
-@pytest.mark.cpu_test
-@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1)])
-def test_tp_shared_mla_copies_largest_payload(p_tp, d_tp):
-    """The first group's padding holds live bytes in the second group."""
-    groups = [
+def _shared_mla_groups(first_heads=1):
+    return [
         make_kv_cache_group(
             [_layer_name(i)],
             MLAAttentionSpec(
                 block_size=16,
-                num_kv_heads=1,
+                num_kv_heads=heads,
                 head_size=size,
                 dtype=torch.uint8,
                 alignment=1024,
             ),
         )
-        for i, size in enumerate((32, 64))
+        for i, (heads, size) in enumerate(((first_heads, 32), (1, 64)))
     ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1)])
+def test_tp_shared_mla_copies_largest_payload(p_tp, d_tp):
+    """The first group's padding holds live bytes in the second group."""
+    groups = _shared_mla_groups()
     producer = _tp_worker(groups, KVCacheLayout.LBNHC, p_tp)
-    decoder = _tp_worker(groups, KVCacheLayout.LBNHC, d_tp)
+    # Different strides on the singleton head still address the same bytes.
+    decoder = _tp_worker(groups, KVCacheLayout.LBHNC, d_tp)
     src, dst = _tp_regions(producer, decoder)
     for regions in (src, dst):
         assert [(r.shared_group_ids, r.kv_block_len) for r in regions] == [
             ((0, 1), 1024)
         ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "heads,groups,reason",
+    [(2, 2, "replicated"), (1, 1, "multi-group")],
+    ids=["sharded", "one-sided"],
+)
+def test_tp_shared_mla_rejects_incompatible_pages(heads, groups, reason):
+    """A shared allocation cannot stand in for a replicated TP view."""
+    producer = _tp_worker(_shared_mla_groups(heads), KVCacheLayout.LBNHC, 1)
+    decoder = _tp_worker(_shared_mla_groups()[:groups], KVCacheLayout.LBNHC, 2, 1)
+    for worker, peer, pull in ((producer, decoder, False), (decoder, producer, True)):
+        meta = peer._build_xfer_metadata({}, include_regions=True)
+        local, remote, error = worker._prepare_transfer_regions(meta, is_pull=pull)
+        assert not local and not remote
+        assert error and reason in error
 
 
 @pytest.mark.cpu_test

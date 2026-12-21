@@ -240,6 +240,21 @@ def _contiguous_runs(
     return starts, np.diff(np.append(starts, len(src_ids)))
 
 
+def _same_tp_page_layout(
+    local: SerializedLayerMetaTensors, remote: SerializedLayerMetaTensors
+) -> bool:
+    """Compare byte placement within a page, ignoring singleton strides."""
+    for name, (offset, shape, strides) in local.items():
+        other_offset, other_shape, other_strides = remote[name]
+        if offset != other_offset or shape != other_shape:
+            return False
+        if strides != other_strides and any(
+            n > 1 and a != b for n, a, b in zip(shape, strides, other_strides)
+        ):
+            return False
+    return True
+
+
 def _tp_slices(
     local: TransferRegion,
     remote: TransferRegion,
@@ -280,12 +295,15 @@ def _tp_slices(
     )
     if remote_tp_rank not in pairs:
         return []
-    # Identical views replicate whole pages, including padding. Shared MLA
-    # pages can hold another group's live bytes past the first layer's view.
-    if local_views == remote_views or local.group_index == _SHARED_REGION_GROUP_ID:
+    if _same_tp_page_layout(local_views, remote_views):
         if local.kv_block_len != remote.kv_block_len:
             raise ValueError(f"Replicated page length mismatch for {local.layer_name}")
         return [(0, 0, local.kv_block_len)]
+    # Another group can store live bytes in the first layer's padding.
+    if _SHARED_REGION_GROUP_ID in (local.group_index, remote.group_index):
+        raise ValueError(
+            f"Shared pages require replicated TP views for {local.layer_name}"
+        )
     return coalesce_byte_ranges(sorted(contiguous_byte_ranges(pairs[remote_tp_rank])))
 
 
