@@ -109,16 +109,6 @@ class MooncakeECConfig:
         read_buffer_bytes = _positive_int(
             "store_read_buffer_bytes", get("store_read_buffer_bytes", 128 * 1024**2)
         )
-        for obsolete in (
-            "store_lookup_prefetch",
-            "store_lookup_prefetch_ttl_s",
-            "store_cpu_prefetch_bytes",
-        ):
-            if get(obsolete, None) is not None:
-                raise ValueError(
-                    f"{obsolete} was replaced by store_prefetch and "
-                    "store_prefetch_buffer_bytes"
-                )
         if get("store_prefetch_backend", "memfd") != "memfd":
             raise ValueError("Only memfd payload prefetch is supported")
         prefetch = get("store_prefetch", False)
