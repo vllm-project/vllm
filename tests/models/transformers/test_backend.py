@@ -25,6 +25,7 @@ from transformers import (
     PreTrainedConfig,
     core_model_loading,
 )
+from transformers.activations import ACT2CLS
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 
 from vllm.config import (
@@ -87,7 +88,7 @@ from ...conftest import HfRunner, VllmRunner
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
 from ..registry import HF_EXAMPLE_MODELS
 from ..utils import check_embeddings_close, check_logprobs_close
-from .fusers.test_linear import GLUMLP, SoftcappedGLUMLP
+from .fusers.test_linear import GLUMLP, UntraceableMLP
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -1031,7 +1032,18 @@ MOE_ACTIVATIONS = [
     ),
     # Interleaves gate and up
     ("gpt_oss", {}, {"activation": "swigluoai"}),
-    # A softcapped SwiGLU `act_fn`
+    # `ACT2FN["situ"]` caps the gate only
+    pytest.param(
+        "qwen3_moe",
+        {"hidden_act": "situ"},
+        {"activation": "situ", "activation_situ_beta": 4.0},
+        id="situ",
+        marks=pytest.mark.skipif(
+            "situ" not in ACT2CLS, reason="Transformers < 5.28 has no SiTU"
+        ),
+    ),
+    # The rest override `_apply_gate`: Beam's computes what the default one does
+    ("beam", {}, {"activation": "silu"}),
     (
         "inkling2_text",
         {},
@@ -1041,7 +1053,6 @@ MOE_ACTIVATIONS = [
             "activation_situ_linear_beta": 25.0,
         },
     ),
-    # The rest override `_apply_gate`, read as Transformers' `FP8Experts` reads it
     ("deepseek_v4", {}, {"activation": "silu", "swiglu_limit": 10.0}),
     # No `act_fn`: the gate applies SiLU itself
     ("hy_v4", {"pad_token_id": 0}, {"activation": "silu", "swiglu_limit": 10.0}),
@@ -1055,7 +1066,7 @@ MOE_ACTIVATIONS = [
             "swiglu_beta": 1.0,
         },
     ),
-    # Its SwiGLU-OAI `alpha` is on the experts (and only there before 5.19)
+    # Its experts call the SwiGLU-OAI alpha `alpha`
     (
         "openai_privacy_filter",
         {"pad_token_id": 0},
@@ -1122,12 +1133,22 @@ def test_moe_layer_runs_the_experts_activation(tmp_path, tp_init):
     assert experts.moe_config.activation is MoEActivation.GELU_TANH
 
 
-def test_moe_activation_fails_without_a_fused_moe_equivalent():
+def test_moe_activation_fails_without_a_fused_moe_equivalent(monkeypatch):
     """An activation `FusedMoE` doesn't have fails instead of running SiLU."""
     model = build_model("qwen3_moe", hidden_act="relu")
     experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
     with pytest.raises(ValueError, match="which `FusedMoE` doesn't have"):
-        experts_moe_kwargs(experts, model.config.get_text_config())
+        experts_moe_kwargs(experts, model.config)
+    # So does a gate with none of the parameters it can be read by
+    monkeypatch.setattr(
+        type(experts), "_apply_gate", lambda _, gate_up: gate_up.chunk(2, dim=-1)[0]
+    )
+    with pytest.raises(ValueError, match="can't read the gate of Qwen3MoeExperts"):
+        experts_moe_kwargs(experts, model.config)
+    expert = UntraceableMLP()
+    expert.act_fn = nn.GELU()
+    with pytest.raises(ValueError, match="can't read the gate of UntraceableMLP"):
+        experts_moe_kwargs(nn.ModuleList([expert]), model.config)
 
 
 def test_non_gated_experts_map_their_stacked_up_proj(tp_init):
@@ -1135,7 +1156,7 @@ def test_non_gated_experts_map_their_stacked_up_proj(tp_init):
     from vllm.platforms import current_platform
 
     if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
-        pytest.skip("Non-gated FusedMoE needs CUDA, ROCm or XPU")
+        pytest.skip("The CPU MoE kernels don't take these widths")
 
     experts = FusedMoEFactory(
         num_experts=4,
@@ -1163,9 +1184,6 @@ def test_moe_activation_of_naive_experts():
     expert.act_fn = nn.GELU(approximate="tanh")
     kwargs = experts_moe_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
     assert kwargs == {"activation": "gelu_tanh"}
-    expert = SoftcappedGLUMLP()
-    kwargs = experts_moe_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
-    assert kwargs["activation"] == "situ"
 
 
 class _ImageOnlyMRoPEModel:

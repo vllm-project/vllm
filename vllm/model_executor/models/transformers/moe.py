@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import PreTrainedConfig
+from transformers.integrations.moe import _default_apply_gate
 
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.config.utils import getattr_iter
@@ -47,7 +48,6 @@ from vllm.model_executor.models.transformers.fuser import get_fuser
 from vllm.model_executor.models.transformers.fusers.glu import (
     GLUFuser,
     get_act_names,
-    get_situ_betas,
 )
 from vllm.model_executor.models.transformers.fusers.moe import MoEBlockFuser
 from vllm.model_executor.models.utils import (
@@ -208,37 +208,35 @@ def _fusable_shared_expert(
 def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str, Any]:
     """`FusedMoE` kwargs read from Transformers `experts`: the activation of their
     `act_fn`, on the gate if they have one (plus the checkpoint names of a lone
-    `up_proj` if not), or a softcapped SwiGLU. The clamp and SwiGLU-OAI
-    parameters of an overridden `_apply_gate` are read as Transformers' own
-    `FP8Experts._apply_gate` reads them."""
-    from transformers.integrations.moe import _default_apply_gate
-
+    `up_proj` if not). Of an overridden `_apply_gate`, the softcaps are read from the
+    config, as Transformers' own `FP8Experts` reads them, and the clamp and SwiGLU-OAI
+    parameters from the experts."""
     if not getattr(experts, "is_concatenated", True):
         return dict(activation="swigluoai")  # gpt-oss interleaves gate and up
+    expert = experts[0] if isinstance(experts, nn.ModuleList) else experts
+    unreadable = (
+        f"The Transformers backend can't read the gate of {type(expert).__name__}"
+    )
+    act_fn = getattr(expert, "act_fn", F.silu)
+    limit, after_act = None, False
     if isinstance(experts, nn.ModuleList):
         # Naive experts: the activation of a GLU, else SiLU
-        expert, has_gate = experts[0], True
-        glu = get_fuser(expert, GLUFuser)
-        act_fn = expert.get_submodule(glu.act_name) if glu else F.silu
-    else:
-        expert, has_gate = experts, getattr(experts, "has_gate", True)
-        act_fn = getattr(experts, "act_fn", F.silu)
-    if (betas := get_situ_betas(act_fn)) is not None:
-        beta, linear_beta = betas
-        return dict(
-            activation="situ",
-            activation_situ_beta=beta,
-            activation_situ_linear_beta=linear_beta,
-        )
-    limit, after_act = None, False
-    if getattr(type(experts), "_apply_gate", None) not in (None, _default_apply_gate):
-        config = getattr(experts, "config", config)
-        limit = getattr_iter(
-            experts, ("limit", "swiglu_limit"), getattr(config, "swiglu_limit", None)
-        )
-        alpha = getattr_iter(
-            experts, ("swiglu_alpha", "alpha"), getattr(config, "swiglu_alpha", None)
-        )
+        if (glu := get_fuser(expert, GLUFuser)) is not None:
+            act_fn = expert.get_submodule(glu.act_name)
+        elif get_act_names(act_fn)[0] != "silu":
+            raise ValueError(unreadable)
+    elif (
+        getattr(type(experts), "_apply_gate", _default_apply_gate)
+        is not _default_apply_gate
+    ):
+        if (softcap := getattr(config, "mlp_gate_softcap", None)) is not None:
+            return dict(
+                activation="situ",
+                activation_situ_beta=softcap,
+                activation_situ_linear_beta=config.mlp_up_softcap,
+            )
+        limit = getattr_iter(experts, ("limit", "swiglu_limit"), None)
+        alpha = getattr_iter(experts, ("swiglu_alpha", "alpha"), None)
         if alpha is not None:
             return dict(
                 activation="swigluoai_uninterleave",
@@ -247,31 +245,40 @@ def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str
                 swiglu_beta=1.0,
             )
         after_act = getattr(config, "limit_after_act", False)
-        if limit is None and not hasattr(experts, "act_fn"):
-            raise ValueError(
-                "The Transformers backend can't read the activation of "
-                f"{type(experts).__name__}._apply_gate"
-            )
+        if limit is None:
+            # Without these parameters, it has to compute what the default gate does
+            probe = torch.linspace(-50, 50, 32, dtype=torch.float32, device="cpu")
+            gate, up = torch.cartesian_prod(probe, probe).unbind(-1)
+            gated = experts._apply_gate(torch.cat((gate, up)))
+            if not torch.allclose(gated, act_fn(gate) * up):
+                raise ValueError(unreadable)
     name = get_act_names(act_fn)[0]
+    has_gate = getattr(experts, "has_gate", True)
     try:
-        # "swish" is `nn.SiLU`'s Transformers name
-        activation = MoEActivation.from_str("silu" if name == "swish" else name)
+        activation = MoEActivation.from_str(name)
+        if not has_gate:
+            activation = MoEActivation.from_str(f"{activation.value}_no_mul")
     except ValueError as e:
         raise ValueError(
-            f"{type(expert).__name__} runs {name!r}, which `FusedMoE` doesn't have"
+            f"{type(expert).__name__} runs {'' if has_gate else 'non-gated '}{name!r}, "
+            "which `FusedMoE` doesn't have"
         ) from e
     if not has_gate:
         return dict(
-            activation=activation.without_mul().value,
-            ckpt_names=("up_proj", "down_proj", None),
+            activation=activation.value, ckpt_names=("up_proj", "down_proj", None)
         )
-    if limit is None:
-        return dict(activation=activation.value)
-    if activation is not MoEActivation.SILU:
-        raise ValueError(
-            f"{type(expert).__name__} clips {name!r}, but `FusedMoE` only clips SiLU"
+    if limit is not None:
+        if activation is not MoEActivation.SILU:
+            raise ValueError(
+                f"{type(expert).__name__} clips {name!r}, but `FusedMoE` only clips "
+                "SiLU"
+            )
+        return dict(
+            activation="swiglustep" if after_act else "silu", swiglu_limit=limit
         )
-    return dict(activation="swiglustep" if after_act else "silu", swiglu_limit=limit)
+    if activation is MoEActivation.SITU:
+        return dict(activation="situ", activation_situ_beta=act_fn.beta)
+    return dict(activation=activation.value)
 
 
 class TransformersRoutedExperts(RoutedExperts):
@@ -331,7 +338,7 @@ class MoEMixin(MixtureOfExperts, Base):
         elif model_type == "param2moe":
             self.check_version("5.25.0", "Param2MoE")
         elif model_type == "step3p7":
-            # Its experts declare clipping after the activation from 5.25
+            # Its config sets `limit_after_act` from 5.25
             self.check_version("5.25.0", "Step3p7")
         # Skip MixtureOfExperts.__init__ and call the next class in MRO
         super(MixtureOfExperts, self).__init__(vllm_config=vllm_config, prefix=prefix)
@@ -360,7 +367,7 @@ class MoEMixin(MixtureOfExperts, Base):
         fused_layers: dict[tuple[str, str], set[int]],
     ) -> dict[str, Any] | None:
         """`FusedMoE` kwargs running the block's shared expert as extra routed
-        experts (ROCm AITER), if it can: the routed experts run plain SiLU.
+        experts (ROCm AITER), if those run plain SiLU and it can.
 
         Records the layer index in `fused_layers` under the block's
         `(shared expert, experts)` names, relative to the layer."""
