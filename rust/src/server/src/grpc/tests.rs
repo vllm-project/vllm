@@ -2346,7 +2346,7 @@ async fn streaming_prefill_progress_survives_a_mixed_output() {
             .iter()
             .filter_map(|response| response.prefill_progress.as_ref())
             .map(|progress| progress.remaining_prefill_tokens)
-            .last(),
+            .next_back(),
         Some(0)
     );
     engine_task.await.expect("mock engine task");
