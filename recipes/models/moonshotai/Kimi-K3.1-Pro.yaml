@@ -5,7 +5,7 @@ meta:
   provider: "Moonshot AI"
   description: "2.8T-parameter native multimodal MoE with Kimi Delta Attention, sparse MLA, and a 1M-token context window"
   date_added: 2026-11-02
-  date_updated: 2026-12-18
+  date_updated: 2026-12-21
   tasks:
     - multimodal
     - text
@@ -1743,8 +1743,8 @@ presets:
     strategy: pd_cluster
     variants: [default]
     workload: "Agentic (InferenceX AgentX)"
-    description: "Concurrency 46 on 48 GPUs: one TP8 + DCP8 prefill worker with EP8 on MegaMoE and five TP8 + DCP8 decode workers on the low-latency decode backend, two GB300 trays each, served by Dynamo with the K3.1 DSpark draft (5 tokens) and a shared Mooncake KV store in host DRAM."
-    source: { label: "InferenceX #5466", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5466", key: "kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-dcp8-disagg", revision: "eb1b49986e0f63704754a624a8b84e117bbcaa01" }
+    description: "Concurrency 46 and 68 on 48 GPUs: one TP8 + DCP8 prefill worker with EP8 on MegaMoE and five TP8 + DCP8 decode workers on the low-latency decode backend, two GB300 trays each, served by Dynamo with the K3.1 DSpark draft (5 tokens) and a shared Mooncake KV store in host DRAM."
+    source: { label: "InferenceX #5871", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5871", key: "kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-dcp8-disagg", revision: "a7ce38d75e457c747bca60c4d71490ca719386cd" }
     image: &k31_gb300_image
       vllm: "vllm/vllm-openai:kimi-k31-mc-cu132-d72a8848@sha256:81b0cbd5269fc6f9ee3219b86678c0ba5f858a90f669d81c80712c3baa2a49df"
       dynamo: "1.8.0.dev20261203"
@@ -1904,15 +1904,32 @@ presets:
           decode:
             json_args:
               "--kv-transfer-config": { MooncakeStoreConnector: { kv_connector_extra_config: { start_loads_early: true } } }
+      c68:
+        label: "68 (1P5D, FCFS prefill admission)"
+        concurrency: 68
+        description: "The concurrency-46 point with first-come-first-served prefill admission: no short-prompt-first admission and no fill of a step's spare token budget with chunked long prompts."
+        roles:
+          prefill:
+            remove_env: [VLLM_SHORT_PREFILL_FIRST]
+            # Overrides the image's prefill-role default (1).
+            env:
+              VLLM_LONG_PREFILL_FILL_BUDGET: "0"
+            json_args:
+              "--kv-transfer-config": { MooncakeStoreConnector: { kv_connector_extra_config: { start_loads_early: true } } }
+          decode:
+            json_args:
+              "--kv-transfer-config": { MooncakeStoreConnector: { kv_connector_extra_config: { start_loads_early: true } } }
     runbook: |
-      The concurrency-46 point of the GB300 AgentX TP8 + DCP8 disaggregated lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-dcp8-disagg`, [SemiAnalysisAI/InferenceX#5466](https://github.com/SemiAnalysisAI/InferenceX/pull/5466)). Dynamo + vLLM run one prefill worker and five decode workers, each TP8 + DCP8 across two 4-GPU GB300 trays (48 GPUs). The prefill worker also runs the routed experts EP8 on MegaMoE; the decode workers use no expert parallelism and run the low-latency decode backend. KV moves from prefill to decode over NIXL, and all workers share an RDMA Mooncake store in host DRAM. The lane ran the image digest the preset pins (vLLM `0.1.dev26903+gd72a88484`), Dynamo `1.8.0.dev20261203` (installed on top of the image: `pip install --extra-index-url https://pypi.nvidia.com ai-dynamo-runtime==1.8.0.dev20261203 ai-dynamo==1.8.0.dev20261203`; every GB300 AgentX preset uses this install) and Mooncake `0.3.14`; the preset has been measured only on that combination.
+      The concurrency 46 and 68 points of the GB300 AgentX TP8 + DCP8 disaggregated lane in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) (`kimik3.1-fp4-gb300-dynamo-vllm-agentic-dspark-mooncake-dcp8-disagg`, [SemiAnalysisAI/InferenceX#5466](https://github.com/SemiAnalysisAI/InferenceX/pull/5466) and, for concurrency 68, [SemiAnalysisAI/InferenceX#5871](https://github.com/SemiAnalysisAI/InferenceX/pull/5871)). Dynamo + vLLM run one prefill worker and five decode workers, each TP8 + DCP8 across two 4-GPU GB300 trays (48 GPUs). The prefill worker also runs the routed experts EP8 on MegaMoE; the decode workers use no expert parallelism and run the low-latency decode backend. KV moves from prefill to decode over NIXL, and all workers share an RDMA Mooncake store in host DRAM. The lane ran the image digest the preset pins (vLLM `0.1.dev26903+gd72a88484`), Dynamo `1.8.0.dev20261203` (installed on top of the image: `pip install --extra-index-url https://pypi.nvidia.com ai-dynamo-runtime==1.8.0.dev20261203 ai-dynamo==1.8.0.dev20261203`; every GB300 AgentX preset uses this install) and Mooncake `0.3.14`; the preset has been measured only on that combination.
 
-      Both roles set `start_loads_early: true` on the Mooncake store connector: a store load waits only for the GPU work that last used its blocks, instead of the fence of its own step. The option exists only in the image the preset pins, not in vLLM main.
+      Both points set `start_loads_early: true` on the Mooncake store connector on both roles: a store load waits only for the GPU work that last used its blocks, instead of the fence of its own step. The option exists only in the image the preset pins, not in vLLM main.
 
-      The point renders one prefill worker and one decode worker; start one prefill and five decode workers with the same commands, two trays each. Run every worker command on both of its trays with the same `--master-addr` (the first tray's address), `--nnodes 2` and `--node-rank 0` or `1`.
+      The concurrency-68 point is the concurrency-46 point with first-come-first-served prefill admission: it leaves `VLLM_SHORT_PREFILL_FIRST` unset and sets `VLLM_LONG_PREFILL_FILL_BUDGET=0`, which overrides the image's prefill-role default (below) of filling a step's spare token budget with chunked long prompts. Everything else is the same.
+
+      Each point renders one prefill worker and one decode worker; start one prefill and five decode workers with the same commands, two trays each. Run every worker command on both of its trays with the same `--master-addr` (the first tray's address), `--nnodes 2` and `--node-rank 0` or `1`.
 
       **Serving config.**
-      - **Prefill:** TP8 + DCP8 with `--enable-expert-parallel`, `--moe-backend deep_gemm_mega_moe` and `--all2all-backend allgather_reducescatter`, `--max-num-seqs 32`, and `FULL_AND_PIECEWISE` CUDA graphs for 4 to 8192 tokens. `--kernel-config '{"sparse_indexer_topk_backend":"deep_select","flashinfer_sparse_mla_kernel":"prims_ts"}'` runs the sparse indexer's top-k on the DeepSelect kernels and the sparse MLA on FlashInfer's `prims_ts` kernel. `--long-prefill-token-threshold 4096 --long-prefill-token-threshold-adaptive` caps a long prompt's chunk next to other requests. `VLLM_SHORT_PREFILL_FIRST=8192:0.25` admits waiting requests with at most 8192 uncached prompt tokens first, and running long-prompt chunks leave them up to a quarter of each step's token budget; a request that has waited 120 s goes first, so a long prompt is delayed by at most that, not starved. `VLLM_ENABLE_GEMM_RS=1` turns on the fused GEMM + reduce-scatter. `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT` and `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING_LIMIT` set Dynamo's admission limits for the prefill engine to 1024 requests each.
+      - **Prefill:** TP8 + DCP8 with `--enable-expert-parallel`, `--moe-backend deep_gemm_mega_moe` and `--all2all-backend allgather_reducescatter`, `--max-num-seqs 32`, and `FULL_AND_PIECEWISE` CUDA graphs for 4 to 8192 tokens. `--kernel-config '{"sparse_indexer_topk_backend":"deep_select","flashinfer_sparse_mla_kernel":"prims_ts"}'` runs the sparse indexer's top-k on the DeepSelect kernels and the sparse MLA on FlashInfer's `prims_ts` kernel. `--long-prefill-token-threshold 4096 --long-prefill-token-threshold-adaptive` caps a long prompt's chunk next to other requests. At concurrency 46, `VLLM_SHORT_PREFILL_FIRST=8192:0.25` admits waiting requests with at most 8192 uncached prompt tokens first, and running long-prompt chunks leave them up to a quarter of each step's token budget; a request that has waited 120 s goes first, so a long prompt is delayed by at most that, not starved. `VLLM_ENABLE_GEMM_RS=1` turns on the fused GEMM + reduce-scatter. `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT` and `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING_LIMIT` set Dynamo's admission limits for the prefill engine to 1024 requests each.
       - **Decode:** TP8 + DCP8 without expert parallelism, with `VLLM_ENABLE_GEMM_RS=0`. `--additional-config '{"decode_backend":"latency_specialized"}'` runs pure decode steps on the fused low-latency path; the Low-latency decode toggle is not offered under PD, so the preset sets the flag in the decode args. `VLLM_KIMI_K3_LOW_LATENCY_DECODE=1` turns on that path's measured entries for TP8 + DCP8 engines that serve a few requests each. `--use-replayssm` makes KDA verification replay the accepted prefix instead of keeping one recurrent state per draft token. The decode `--compilation-config` sets only the capture sizes (multiples of 1 + 5 draft tokens, up to 384) and replaces the PD strategy's `FULL_DECODE_ONLY`, so the CUDA graph mode is vLLM's default, as in the lane. `--max-num-seqs 64`. On a NIXL read that fails because the connection dropped, `kv_reread_on_disconnect: true` reads the same KV again instead of failing the request's transfer.
       - **Engine roles:** `VLLM_PD_ROLE=prefill` and `VLLM_PD_ROLE=decode` name each engine's role, which the image cannot infer from `kv_both` connectors. With the role set, the image fills in its serving defaults for that role (`vllm/k31_served_defaults.py`; a variable you set keeps its value). On prefill they are kernels bitwise equal to the paths they replace (fused shared-expert and KDA input GEMMs, a fused MLA query and output gate), FlashInfer's KDA prefill kernel with FP32 state (the same recurrence, not bitwise equal to FlashKDA), a 2048 MB sparse-indexer logits budget per call, and handing a step's spare token budget to chunked long prompts.
       - **Both roles:** FP8 MLA KV cache with an MXFP4 indexer key cache (`indexer_kv_dtype`) and BF16 indexer logits (`indexer_logits_dtype`; K3.1 defaults to FP32); FP32 KDA conv and recurrent state (`--mamba-cache-dtype float32 --mamba-ssm-cache-dtype float32`), as the K3.1 precision policy requires; the A2A DCP backend and the direct DCP all-to-all and gather paths (`VLLM_USE_DIRECT_DCP_*`); prefix caching with `--prefix-match-unit 1408`, the KV block of the draft's sliding-window group at TP8 + DCP8 (with any other unit, vLLM turns off partial prefix-cache hits for the whole hybrid KV cache); `--gpu-memory-utilization 0.95`, `--enable-cumem-allocator`, `--no-enable-flashinfer-autotune` and `--stream-interval 10`. Both roles pin `--cp-kv-cache-interleave-size 1`: left unset, NIXL P/D raises the DCP KV interleave after the specialized decode has read it.
@@ -1922,7 +1939,7 @@ presets:
       - **Timeouts and housekeeping:** `VLLM_ENGINE_READY_TIMEOUT_S=3600` (from the recipe's Blackwell settings), `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800`, `DYN_TCP_REQUEST_TIMEOUT=120` and `ETCD_LEASE_TTL=600`. `TILELANG_CLEANUP_TEMP_FILES=1` removes TileLang's temporary build files. Every worker loads the checkpoint with `--load-format fastsafetensors`, which changes load time only.
       - **Worker start:** every worker starts with `VLLM_WORKER_MULTIPROC_METHOD=spawn`, and each tray's GPUs are pinned with `CUDA_VISIBLE_DEVICES`, as the rendered commands do; no `--numa-bind`.
 
-      `VLLM_PD_ROLE` with its engine-role defaults, `VLLM_SHORT_PREFILL_FIRST`, and the store options `short_tail_ttl_s`, `aligned_state_ttl_s` and `kv_reread_on_disconnect` exist only in the image the preset pins, not in vLLM main.
+      `VLLM_PD_ROLE` with its engine-role defaults, `VLLM_SHORT_PREFILL_FIRST`, `VLLM_LONG_PREFILL_FILL_BUDGET`, and the store options `short_tail_ttl_s`, `aligned_state_ttl_s` and `kv_reread_on_disconnect` exist only in the image the preset pins, not in vLLM main.
 
       **Tool calling and reasoning** are on in this preset. Under Dynamo the builder renders `--dyn-tool-call-parser kimi_k3`, `--dyn-reasoning-parser kimi_k3` and vLLM's `--reasoning-parser kimi_k3`, and the preset adds `--dyn-enable-structural-tag`: the flags of the lane's accuracy runs.
 
