@@ -887,8 +887,8 @@ def _launch(
         )
 
 
-# AITER's FlyDSL GEMMs (picked per M from its tuned table) address each buffer
-# with 32-bit offsets, so larger M runs in row chunks.
+# AITER's tuned MXFP8 GEMMs (FlyDSL or opus, picked per M from its tuned table)
+# address each buffer with 32-bit offsets, so larger M runs in row chunks.
 FLYDSL_MAX_BYTES = 1 << 31
 
 

@@ -987,7 +987,7 @@ def flydsl(monkeypatch: pytest.MonkeyPatch):
     config = Mxfp8LinearLayerConfig(weight_shape=(32, 64))
     try:
         if not RocmDotScaledMxfp8LinearKernel(config).flydsl_enabled:
-            pytest.skip("requires AITER on gfx950")
+            pytest.skip("requires AITER on gfx950 or gfx1250")
         yield
     finally:
         torch.set_default_dtype(prev_dtype)
@@ -1038,7 +1038,11 @@ def test_rocm_mxfp8_linear_flydsl_matches_triton(flydsl, n, k, m):
 @torch.inference_mode()
 def test_rocm_mxfp8_wo_a_flydsl_matches_triton(flydsl, m):
     """wo_a (G=8) on AITER's batched GEMMs agrees with the Triton BMM."""
+    from vllm.platforms.rocm import on_gfx1250
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import rocm_mxfp8_wo_a_bmm
+
+    if on_gfx1250():
+        pytest.skip("gfx1250 runs the batched wo_a in bf16")
 
     n_groups, rank, group_dim = 8, 1024, 4096
     _require_tuned(rank, group_dim, n_groups)
