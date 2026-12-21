@@ -28,6 +28,17 @@ elif current_platform.is_rocm():
     )
     from .amd.dflash2 import DFlash2BeamForCausalLM
     from .amd.model import BeamForCausalLM
+elif current_platform.is_xpu():
+    from .xpu import (
+        activation,
+        attention,
+        attention_ops,
+        dflash2_conv_ops,
+        layernorm,
+        model,
+    )
+    from .xpu.dflash2 import DFlash2BeamForCausalLM
+    from .xpu.model import BeamForCausalLM
 else:
     from .nvidia import (
         activation,
