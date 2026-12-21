@@ -21,7 +21,6 @@ from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     OffloadKey,
-    OffloadPolicy,
     PrepareStoreOutput,
 )
 from vllm.v1.request import Request, RequestStatus
@@ -78,9 +77,6 @@ def select_store_candidates(
         num_tokens_after_batch = req.num_computed_tokens + num_scheduled_tokens
 
     num_offloadable_tokens = req_status.num_offloadable_tokens(num_tokens_after_batch)
-    computed_offloadable_tokens = req_status.num_offloadable_tokens(
-        req.num_computed_tokens
-    )
     prompt_offloadable_tokens = req_status.num_offloadable_tokens(req.num_prompt_tokens)
 
     # Filter out chunks skipped due to sliding window attention / SSM
@@ -99,19 +95,6 @@ def select_store_candidates(
         )
 
         start_chunk_idx = stored_chunk_idx
-        if req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL:
-            # Chunks that cover tokens the request already had before this
-            # step did not come from this request's compute: a prompt
-            # delivered by a sibling connector (e.g. a PD decode instance fed
-            # by KV transfer) or a local GPU prefix hit. Their writer already
-            # stored them, so start after the last chunk they cover instead
-            # of offering the whole prefix again.
-            start_chunk_idx = max(
-                start_chunk_idx,
-                req_status.storable_chunks(
-                    group_config, group_state, computed_offloadable_tokens
-                ),
-            )
         prompt_horizon_chunks = (
             prompt_offloadable_tokens // group_config.tokens_per_chunk
         )
