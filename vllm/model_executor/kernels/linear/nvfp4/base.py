@@ -31,8 +31,7 @@ class NvFp4LinearLayerConfig:
     byte), FP8-E4M3 per-block weight scales (group size 16), and scalar global
     scales for both weights and activations. `act_dtype` is the activation
     dtype of weight-only layers, when the caller knows it.
-    `activation_quant_key` is the selected activation format: `kNvfp4Dynamic`
-    for W4A4, `None` for weight-only.
+    `activation_quant_key` is `kNvfp4Dynamic` for W4A4, `None` for W4A16.
     """
 
     act_dtype: torch.dtype | None = None
@@ -54,17 +53,8 @@ class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
     ) -> bool:
-        """Return whether this kernel implements *weight_key* x *activation_key*.
-
-        Selection uses this to dispatch on the requested activation format
-        (from the checkpoint or `--quantization-config.linear.activation`).
-        NVFP4 weights run W4A4 with the checkpoint's static input global
-        scale (`kNvfp4Dynamic`, see `prepare_input`) or weight-only (`None`).
-        No linear kernel computes per-token global scales
-        (`kNvfp4DynamicToken`, MoE only). The W4A16-only vs W4A4-only split
-        between kernel classes is still applied separately by the selector.
-        Kernels for other activation formats override this.
-        """
+        """NVFP4 weights with FP4 activations (quantized with the checkpoint's
+        static input global scale) or unquantized activations."""
         return weight_key == kNvfp4Static and activation_key in (None, kNvfp4Dynamic)
 
     def prepare_input(

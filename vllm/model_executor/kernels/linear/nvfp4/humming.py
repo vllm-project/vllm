@@ -77,12 +77,9 @@ class HummingNvFp4LinearKernel(NvFp4LinearKernel):
         # marlin/cutlass; humming wants the original.
         replace_parameter(layer, "weight_global_scale", 1.0 / layer.weight_global_scale)
         input_quant_key = None
-        # A W4A4 checkpoint always carries an input scale, so follow the
-        # selected activation key: `null` runs the layer weight-only. The
-        # Hadamard variant has no A16 path and keeps the checkpoint's format.
-        if hasattr(layer, "input_global_scale") and (
-            self.config.activation_quant_key is not None
-            or not self.allow_input_schema_fallback
+        if (
+            hasattr(layer, "input_global_scale")
+            and self.config.activation_quant_key is not None
         ):
             # Quark keeps its loaded (retired) `input_scale_2`: revive that one.
             if "input_scale_2" not in layer._parameters:

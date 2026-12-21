@@ -3200,12 +3200,7 @@ def select_linear_kernel(
             config, w_q_param_name="weight", w_s_param_name="weight_scale"
         )
     if w.dtype == FP4_DTYPE:
-        # W4A16 (activation is None) → weight-only, auto prefers FlashInfer
-        # CuTe-DSL backend on SM100/103 when available and Marlin otherwise,
-        # and honors --linear-backend (#50273); W4A4 → kNvfp4Dynamic.
-        return init_nvfp4_linear_kernel(
-            activation_quant_key=None if spec.activation is None else kNvfp4Dynamic
-        )
+        return init_nvfp4_linear_kernel(activation_quant_key=spec.activation)
     if w.scale.dtype == MXFP8_SCALE_DTYPE:
         return init_mxfp8_linear_kernel(
             weight_shape=weight_shape or layer.weight.shape,

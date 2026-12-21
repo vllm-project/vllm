@@ -176,11 +176,7 @@ quantization:
 vllm serve <mxfp4-model> --quantization-config.linear.activation int8_per_group_32
 ```
 
-For NVFP4 linear layers, `null` runs a W4A4 checkpoint weight-only on the
-NVFP4 W4A16 kernels. An activation format that no NVFP4 linear kernel computes
-is rejected during kernel selection; this includes `nvfp4_per_token` (MoE
-only), and any FP4 activation on a weight-only checkpoint, which has no input
-scale:
+For NVFP4 checkpoints, `null` runs W4A4 linear layers weight-only:
 
 ```bash
 vllm serve <nvfp4-model> --quantization-config '{"linear":{"activation":null}}'
