@@ -9,11 +9,53 @@ import json
 import pytest
 import torch
 
+from tests.models.ergo.amd.mono_reference import on_gfx950
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config import ModelConfig
 from vllm.models.ergo.amd import akr_attention
 from vllm.models.ergo.amd.ops import moe as ops_moe
 from vllm.platforms import current_platform
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="needs gfx950")
+def test_verify_warmup_covers_grouped_requests(default_vllm_config):
+    """A first grouped verify must reuse the scratch reserved during warmup."""
+    attn = pytest.importorskip("amd_kernels.attention")
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
+
+    default_vllm_config.scheduler_config.max_num_seqs = 128
+    layer = Attention(
+        8, 128, 128**-0.5, num_kv_heads=1, attn_backend=AiterFlashAttentionBackend
+    ).cuda()
+    akr = akr_attention.ErgoAttentionKernels(layer, is_local=False)
+    ql = 7
+    q = torch.zeros(65 * ql, 8, 128, dtype=torch.bfloat16, device="cuda")
+    kv = torch.zeros(1, 1, 32, 256, dtype=torch.float8_e4m3fn, device="cuda")
+    table = torch.zeros(65, 1, dtype=torch.int32, device="cuda")
+    lens = torch.full((65,), ql, dtype=torch.int32, device="cuda")
+    out = torch.full_like(q, torch.nan)
+    assert akr._warm_verify(layer.impl, layer, q[:ql], kv, ql)
+
+    def args(n):
+        return (
+            q[: n * ql],
+            kv,
+            table[:n],
+            lens[:n],
+            ql,
+            layer.impl.scale,
+            layer._k_scale,
+            layer._v_scale,
+            out[: n * ql],
+        )
+
+    # Older amd_kernels releases serve only the ungrouped path.
+    n = 65 if attn.verify_fp8kv_blocker(*args(65)) is None else 17
+    before = torch.accelerator.memory_allocated()
+    attn.verify_fp8kv(*args(n))
+    assert torch.accelerator.memory_allocated() == before
+    assert torch.count_nonzero(out[: n * ql]) == 0
 
 
 def _relu2_mlp_ready() -> bool:
