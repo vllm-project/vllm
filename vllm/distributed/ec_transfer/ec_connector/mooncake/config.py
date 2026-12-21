@@ -138,7 +138,7 @@ class MooncakeECConfig:
         if prefetch and not shared_reuse:
             raise ValueError("store_prefetch requires cross_encoder_cache")
         prefetch_buffer_bytes = get(
-            "store_prefetch_buffer_bytes", read_buffer_bytes // 2 if prefetch else 0
+            "store_prefetch_buffer_bytes", read_buffer_bytes * 3 // 4 if prefetch else 0
         )
         if (
             type(prefetch_buffer_bytes) is not int
