@@ -504,7 +504,7 @@ class TcGemm:
         par = Int32(0)
         if cutlass.const_expr(self.own_hint):
             # the previous Combine set the epoch; read before the exchange lands
-            par = _ldg(lws + self.ll.epoch, sem="relaxed", scope="sys") & 1
+            par = _ldg(lws + self.ll.epoch, Int64, sem="relaxed", scope="sys") & 1
             mask = _smem(base + L.mask, self.geo.local_experts * L.mw)
             i = tidx
             while i < self.geo.local_experts * L.mw:
@@ -558,11 +558,11 @@ class TcGemm:
         (as DispatchSort does), then the CTA syncs."""
         tidx, _, _ = cute.arch.thread_idx()
         if tidx < self.geo.num_ranks:
-            target = _ldg(lws + self.ll.epoch, sem="relaxed", scope="sys") + 1
-            cnt = ptx.gptr(local + self.sl.disp_cnt + tidx * 4)
-            while cute.arch.load(cnt, Int32, sem="relaxed", scope="sys") - target < 0:
+            target = _ldg(lws + self.ll.epoch, Int64, sem="relaxed", scope="sys") + 1
+            cnt = ptx.gptr(local + self.sl.disp_cnt + tidx * 8, Int64, 8)
+            while cute.arch.load(cnt, Int64, sem="relaxed", scope="sys") - target < 0:
                 pass
-            cute.arch.load(cnt, Int32, sem="acquire", scope="sys")
+            cute.arch.load(cnt, Int64, sem="acquire", scope="sys")
         cute.arch.barrier()
 
     @cute.jit

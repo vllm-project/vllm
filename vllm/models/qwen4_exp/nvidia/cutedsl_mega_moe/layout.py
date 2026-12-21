@@ -106,7 +106,9 @@ class SymmLayout:
     indexed `[expert_rank][token]` and receives the expert rank's partial
     sum of this rank's token. The counters `disp_cnt` and `comb_cnt` take
     one signal per source and call: they are monotonic and compared to
-    `epoch + 1`.
+    `epoch + 1`. The epoch, the counters and the flags compared to it are
+    int64: a flag that only some calls set must not wrap around to look
+    ready.
 
     Every source writes `ids`, `recv_m` and `rhist` to all ranks, also to
     those it does not wait for in the Lamport combine: these have two sets
@@ -150,11 +152,11 @@ class SymmLayout:
         n = self.geo.num_ranks
         offs, end = _pack(
             ("recv_m", 2 * RECV_M_SET, LINE),
-            ("disp_cnt", n * 4, LINE),
-            ("comb_cnt", n * 4, LINE),
-            ("rout_flag", n * 4, LINE),
-            ("chunk_flag", MAX_CHUNKS * n * 4, LINE),
-            ("grp_flag", MAX_GROUPS * n * 4, LINE),
+            ("disp_cnt", n * 8, LINE),
+            ("comb_cnt", n * 8, LINE),
+            ("rout_flag", n * 8, LINE),
+            ("chunk_flag", MAX_CHUNKS * n * 8, LINE),
+            ("grp_flag", MAX_GROUPS * n * 8, LINE),
             ("call_m", (n + 1) * 4, LINE),
             ("rhist", 2 * RHIST_SET, LINE),
         )
@@ -296,12 +298,12 @@ class LocalLayout:
         cap = self.cap
         n, max_segs = self.geo.num_ranks, self.geo.max_segs
         offs, end = _pack(
-            ("epoch", 4, LINE),
+            ("epoch", 8, LINE),
             # Combine CTA arrivals
             ("done", 4, LINE),
             ("ntiles", 4, LINE),
             # epoch + 1 once DispatchSort wrote the tile tables
-            ("tables_ready", 4, LINE),
+            ("tables_ready", 8, LINE),
             # [2][sort_experts], indexed by epoch parity
             ("counts", 2 * self.geo.sort_experts * 4, LINE),
             # DispatchSort / Combine CTA arrivals

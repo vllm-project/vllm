@@ -128,7 +128,7 @@ def fc1(
             waits for groups `<= e // stream_group` (0 = rows are ready).
         stream_sources: Ranks that send A rows with `stream_group` (the EP
             size).
-        stream_wait: `(flags, counters, epoch)` addresses: int32 flags
+        stream_wait: `(flags, counters, epoch)` addresses: int64 flags
             `[group][source]`, per-source counters and the epoch word; a
             source is ready once its flag or counter reaches epoch + 1.
         pusher: work run first by FC1's leading CTAs (see the kernel); tiles
@@ -145,7 +145,7 @@ def fc1(
             TMA multicast. The tiles past the last one of a cluster write rows
             that no one reads (`permuted_m` a multiple of `128 * mcast_tiles`).
         prefetch_tables: `(flag, epoch)` addresses: `prefetch_first_tiles`
-            first waits until the int32 flag reaches the epoch word + 1 (the
+            first waits until the int64 flag reaches the epoch word + 1 (the
             preceding kernel stores it once the tile lists are complete) and
             then prefetches the listed experts' tiles.
 

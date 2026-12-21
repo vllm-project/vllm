@@ -5,7 +5,7 @@ signals and waits, indexing of routing slots and source slabs, warp scans."""
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Int32
+from cutlass import Int32, Int64
 
 from . import ptx
 
@@ -28,36 +28,36 @@ def signal_peers_once(ctr, G, pb, flag_off, rank, value=None):
             # red.release ops would each wait for the previous one's ack.
             cute.arch.fence_acq_rel_sys()
             for d in cutlass.range_constexpr(len(pb)):
-                flag = pb[d] + flag_off + rank * 4
+                flag = pb[d] + flag_off + rank * 8
                 if cutlass.const_expr(value is None):
                     cute.arch.red(
-                        ptx.gptr(flag),
+                        ptx.gptr(flag, Int64, 8),
                         1,
                         op="add",
-                        dtype="u32",
+                        dtype="u64",
                         sem="relaxed",
                         scope="sys",
                     )
                 else:
-                    ptx.st_relaxed_sys(flag, value)
+                    ptx.st_relaxed_sys_b64(flag, value)
 
 
 @cute.jit
 def wait_flag(flag, target, cnt=None):
-    """Spin until the int32 at `flag` (or, if given, the one at `cnt`)
+    """Spin until the int64 at `flag` (or, if given, the one at `cnt`)
     reaches `target`, then acquire it."""
     if cutlass.const_expr(cnt is None):
-        while ptx.ld_relaxed_sys(flag) - target < 0:
+        while ptx.ld_relaxed_sys_b64(flag) - target < 0:
             pass
-        ptx.ld_acquire_sys(flag)
+        ptx.ld_acquire_sys_b64(flag)
     else:
         pend = Int32(1)
         while pend != 0:
-            pend = Int32(ptx.ld_relaxed_sys(flag) - target < 0) * Int32(
-                ptx.ld_relaxed_sys(cnt) - target < 0
+            pend = Int32(ptx.ld_relaxed_sys_b64(flag) - target < 0) * Int32(
+                ptx.ld_relaxed_sys_b64(cnt) - target < 0
             )
-        ptx.ld_acquire_sys(flag)
-        ptx.ld_acquire_sys(cnt)
+        ptx.ld_acquire_sys_b64(flag)
+        ptx.ld_acquire_sys_b64(cnt)
 
 
 @cute.jit
@@ -69,9 +69,9 @@ def wait_flags(flags, target, num_ranks: int, counts=None):
     tidx, _, _ = cute.arch.thread_idx()
     if tidx < num_ranks:
         if cutlass.const_expr(counts is None):
-            wait_flag(flags + tidx * 4, target)
+            wait_flag(flags + tidx * 8, target)
         else:
-            wait_flag(flags + tidx * 4, target, counts + tidx * 4)
+            wait_flag(flags + tidx * 8, target, counts + tidx * 8)
     cute.arch.barrier()
 
 

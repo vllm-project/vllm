@@ -199,13 +199,13 @@ class Combine:
             )
 
         cute.arch.griddepcontrol_wait()
-        ep = ptx.ld_volatile_b32(lws + ll.epoch)
+        ep = ptx.ld_volatile_b64(lws + ll.epoch)
         if cutlass.const_expr(self.lamport):
             # nothing in this kernel reads the epoch: advance it at once
             bidx, _, _ = cute.arch.block_idx()
             if bidx == 0:  # noqa: SIM102
                 if tidx == 0:
-                    ptx.st_b32(lws + ll.epoch, ep + 1)
+                    ptx.st_b64(lws + ll.epoch, ep + 1)
         local = ptx.ld_b64(peers + Int64(rank) * 8)
         lo_e = rank * self.geo.local_experts
         cm = local + sl.call_m
@@ -266,9 +266,8 @@ class Combine:
         tidx, _, _ = cute.arch.thread_idx()
         cute.arch.barrier()
         if tidx == 0:
-            cute.arch.fence_acq_rel_gpu()
             old = cute.arch.atomic_add(
-                ptx.gptr(lws + ll.done), 1, sem="relaxed", scope="gpu"
+                ptx.gptr(lws + ll.done), 1, sem="acq_rel", scope="gpu"
             )
             if old == G - 1:
                 ptx.st_b32(lws + ll.done, 0)
@@ -277,7 +276,7 @@ class Combine:
                 if cutlass.const_expr(self.chunked):
                     ptx.st_b32(lws + ll.reduce_head, 0)
                 cute.arch.fence_acq_rel_gpu()
-                ptx.st_b32(lws + ll.epoch, ep + 1)
+                ptx.st_b64(lws + ll.epoch, ep + 1)
 
     @cute.jit
     def _combine_flat(
@@ -420,10 +419,10 @@ class Combine:
             for d in cutlass.range_constexpr(self.geo.num_ranks):
                 if tidx == d:
                     cute.arch.red(
-                        ptx.gptr(pb[d] + sl.comb_cnt + rank * 4),
+                        ptx.gptr(pb[d] + sl.comb_cnt + rank * 8, Int64, 8),
                         1,
                         op="add",
-                        dtype="u32",
+                        dtype="u64",
                         sem="relaxed",
                         scope="sys",
                     )
@@ -588,8 +587,8 @@ class Combine:
                 ptx.st_b32(ctr, 0)
                 cute.arch.fence_acq_rel_sys()
                 for d in cutlass.range_constexpr(self.geo.num_ranks):
-                    ptx.st_relaxed_sys(
-                        pb[d] + sl.chunk_flag + (cw * self.geo.num_ranks + rank) * 4,
+                    ptx.st_relaxed_sys_b64(
+                        pb[d] + sl.chunk_flag + (cw * self.geo.num_ranks + rank) * 8,
                         ep + 1,
                     )
                 old = cute.arch.atomic_add(
@@ -600,10 +599,10 @@ class Combine:
                     cute.arch.fence_acq_rel_sys()
                     for d in cutlass.range_constexpr(self.geo.num_ranks):
                         cute.arch.red(
-                            ptx.gptr(pb[d] + sl.comb_cnt + rank * 4),
+                            ptx.gptr(pb[d] + sl.comb_cnt + rank * 8, Int64, 8),
                             1,
                             op="add",
-                            dtype="u32",
+                            dtype="u64",
                             sem="relaxed",
                             scope="sys",
                         )
@@ -618,9 +617,9 @@ class Combine:
         """
         if lane < self.geo.num_ranks:
             wait_flag(
-                local + self.sl.chunk_flag + (c * self.geo.num_ranks + lane) * 4,
+                local + self.sl.chunk_flag + (c * self.geo.num_ranks + lane) * 8,
                 target,
-                local + self.sl.comb_cnt + lane * 4,
+                local + self.sl.comb_cnt + lane * 8,
             )
         cute.arch.sync_warp()
 

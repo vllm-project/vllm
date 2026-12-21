@@ -16,6 +16,9 @@ the tokens from their router logits.
 - `test_race_stress`: CUDA graphs of back-to-back steps of mixed sizes, one
   rank delayed before or slowed during a step, replayed in random order and
   checked against the same steps run one at a time.
+- `test_epoch_wraparound`: a small batch, then the chunked combine and the
+  streaming dispatch with the epoch crossing 2^31 and 2^32 and their flags up
+  to and over 2^31 calls old, one rank late, against the same bounds.
 
 The float64 reference computes the layer from the checkpoint's E2M1 codes,
 block scales and `weight_scale_2`, never from the kernel-format weights, and
@@ -48,6 +51,7 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
 from vllm import _custom_ops as ops
 from vllm.distributed import get_ep_group
 from vllm.forward_context import set_forward_context
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.layout import MAX_CHUNKS, MAX_GROUPS
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.runtime import get_workspace
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_open_port
@@ -503,6 +507,88 @@ def _race_stress(
         _assert_on_every_rank(failures)
 
 
+# (epoch, how far the flags that only some calls set lag the first step's
+# target): the epoch crosses 2^31, then 2^32, and steps 2 and 3 (the chunked
+# combine and the streaming dispatch) see a lag of up to 2^31, the largest a
+# signed 32-bit difference orders, then above it.
+_EPOCH_SEEDS = (((1 << 31) - 2, (1 << 31) - 2), ((1 << 32) - 2, (1 << 31) + 1))
+# about 1 ms: the step's other ranks wait for the late one
+_LATE_CYCLES = 1 << 21
+
+
+def _epoch_words(workspace) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """int64 views of the epoch and the counters every call bumps, and of the
+    flags that only some calls set."""
+    sl, ll, n = workspace.sl, workspace.ll, workspace.geo.num_ranks
+    lws = workspace.lws.view(torch.int64)
+
+    def words(offset: int, count: int) -> torch.Tensor:
+        return workspace.buf[offset : offset + 8 * count].view(torch.int64)
+
+    every = [lws[ll.epoch // 8 :][:1], words(sl.disp_cnt, n), words(sl.comb_cnt, n)]
+    some = [
+        lws[ll.tables_ready // 8 :][:1],
+        words(sl.rout_flag, n),
+        words(sl.chunk_flag, MAX_CHUNKS * n),
+        words(sl.grp_flag, MAX_GROUPS * n),
+    ]
+    return every, some
+
+
+def _seed_epoch(workspace, epoch: int, lag: int) -> int:
+    """With every rank idle: the epoch and the counters every call bumps to
+    `epoch` (plus 1 to keep the epoch's parity: the parity sets alternate),
+    the flags that only some calls set `lag` below the next call's target.
+    Returns the epoch."""
+    torch.accelerator.synchronize()
+    torch.distributed.barrier()
+    every, some = _epoch_words(workspace)
+    epoch += (int(every[0]) - epoch) % 2
+    for words in every:
+        words.fill_(epoch)
+    for words in some:
+        words.fill_(epoch + 1 - lag)
+    torch.accelerator.synchronize()
+    torch.distributed.barrier()
+    return epoch
+
+
+def _epoch_wraparound(env: dict[str, str], world_size: int, port: int | None):
+    """From each seed of `_EPOCH_SEEDS`: a small batch, the chunked combine,
+    then the streaming dispatch (where the EP size has it), a different rank
+    late in each step. Every row must be within the float64 bound and the
+    epoch and the counters must advance by one per step."""
+    with dep_rank(env, port, CAPACITY):
+        rank = torch.distributed.get_rank()
+        device = torch.device("cuda", torch.accelerator.current_device_index())
+        experts = RandomExperts(1000, device)
+        layer = make_layer(0, device, experts)
+        mega_moe = mega_moe_of(layer)
+        reference = Float64Reference(experts, layer)
+        stock = make_flashinfer_reference(layer)
+        workspace = get_workspace(get_ep_group().device_group, CAPACITY, device)
+        tuning = workspace.tuning
+        hints = [1, tuning.chunked_min, tuning.stream_min]
+        hints = [hint for hint in hints if hint <= workspace.cap]
+        failures: list[str] = []
+        for seed, lag in _EPOCH_SEEDS:
+            epoch = _seed_epoch(workspace, seed, lag)
+            for step, hint in enumerate(hints):
+                m = _tokens_per_rank(hint, world_size)[rank]
+                x, logits = _inputs("uniform", m, 7919 * rank + epoch + step, device)
+                out = torch.empty_like(x)
+                if rank == step % world_size:
+                    torch.cuda._sleep(_LATE_CYCLES)
+                mega_moe.route(x, logits, out, num_tokens_hint=hint)
+                torch.accelerator.synchronize()
+                case = f"rank {rank} epoch {epoch + step} hint {hint}"
+                failures += _compare(case, out, x, logits, reference, stock)
+            every, _ = _epoch_words(workspace)
+            if any((words != epoch + len(hints)).any() for words in every):
+                failures.append(f"rank {rank}: epoch or counters off after {seed}")
+        _assert_on_every_rank(failures)
+
+
 def _run(worker, ep: int, *args) -> None:
     if torch.accelerator.device_count() < ep:
         pytest.skip(f"Need at least {ep} GPUs")
@@ -539,6 +625,14 @@ def test_race_stress(ep: int):
 def test_race_stress_100k(ep: int):
     """The long version of `test_race_stress` (`--optional`)."""
     _run(_race_stress, ep, 100_000, 192)
+
+
+@requires_sm100
+@pytest.mark.parametrize("ep", EP_SIZES)
+def test_epoch_wraparound(ep: int):
+    """Flags that only some variants set, 2^31 calls old and older, end no
+    wait early while the epoch crosses 2^31 and 2^32."""
+    _run(_epoch_wraparound, ep)
 
 
 @requires_sm100

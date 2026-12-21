@@ -107,7 +107,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         self.topk = topk
         # qwen4_mega_moe streaming dispatch: A rows arrive while FC1 runs. A
         # tile of expert e starts once every source has flagged all groups
-        # g <= e // stream_group (int32 flag [g][source] == epoch + 1, or the
+        # g <= e // stream_group (int64 flag [g][source] == epoch + 1, or the
         # source's whole-dispatch counter reached epoch + 1). 0 = off.
         self.stream_group = stream_group
         self.stream_sources = stream_sources
@@ -125,7 +125,7 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         # dependency wait, without reading the tile lists: M-tile m is taken
         # as expert m (true while every expert has exactly one M-tile).
         self.prefetch_first_tiles = prefetch_first_tiles
-        # With prefetch_first_tiles: first wait until the int32 at pf_flag
+        # With prefetch_first_tiles: first wait until the int64 at pf_flag
         # reaches the epoch word at pf_epoch + 1 (the preceding kernel stores
         # it once the tile lists are complete), then prefetch the listed
         # experts.
@@ -688,14 +688,14 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
         g = expert_idx // self.stream_group
         res = mark
         if lane < self.stream_sources:
-            cnt = wait_cnt + cutlass.Int64(lane) * 4
+            cnt = wait_cnt + cutlass.Int64(lane) * 8
             while res <= g:
-                flag = wait_flags + cutlass.Int64(res * self.stream_sources + lane) * 4
+                flag = wait_flags + cutlass.Int64(res * self.stream_sources + lane) * 8
                 st = cutlass.Int32(0)
                 while st == 0:
-                    if ptx.ld_acquire_sys(flag) - target >= 0:
+                    if ptx.ld_acquire_sys_b64(flag) - target >= 0:
                         st = cutlass.Int32(1)
-                    if ptx.ld_acquire_sys(cnt) - target >= 0:
+                    if ptx.ld_acquire_sys_b64(cnt) - target >= 0:
                         st = cutlass.Int32(2)
                 if st == 2:
                     res = cutlass.Int32(1 << 20)
@@ -894,8 +894,8 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
                 pf_tile = pf_sched.initial_work_tile_info()
                 pf_valid = cute.size(mB_nkl, mode=[2])
                 if cutlass.const_expr(self.prefetch_tables):
-                    pf_target = ptx.ld_volatile_b32(pf_epoch) + 1
-                    while ptx.ld_acquire_gpu(pf_flag) - pf_target < 0:
+                    pf_target = ptx.ld_volatile_b64(pf_epoch) + 1
+                    while ptx.ld_acquire_gpu_b64(pf_flag) - pf_target < 0:
                         pass
                     pf_valid = num_non_exiting_tiles[0]
                 for w in cutlass.range_constexpr(self.prefetch_first_tiles):
@@ -1185,9 +1185,9 @@ class BlockScaledContiguousGatherGroupedGemmKernel:
             )
 
             num_non_exiting_tiles_value = num_non_exiting_tiles[0]
-            wait_target = cutlass.Int32(0)
+            wait_target = cutlass.Int64(0)
             if cutlass.const_expr(self.stream_group > 0):
-                wait_target = ptx.ld_volatile_b32(wait_epoch) + 1
+                wait_target = ptx.ld_volatile_b64(wait_epoch) + 1
             wait_mark = cutlass.Int32(0)
 
             if cutlass.const_expr(self.pusher is not None):

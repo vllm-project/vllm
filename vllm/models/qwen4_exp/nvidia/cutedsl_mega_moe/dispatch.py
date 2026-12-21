@@ -245,8 +245,8 @@ class DispatchSort:
             cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(self.early_trigger):
                 cute.arch.griddepcontrol_launch_dependents()
-        ep = ptx.ld_volatile_b32(lws + ll.epoch)
-        par = ep & 1
+        ep = ptx.ld_volatile_b64(lws + ll.epoch)
+        par = Int32(ep & 1)
         local = ptx.ld_b64(peers + Int64(rank) * 8)
         ids_o = sl.ids + Int64(par) * sl.ids_set
         rm_o = sl.recv_m + par * RECV_M_SET
@@ -501,7 +501,7 @@ class DispatchSort:
                 cute.arch.barrier()
                 if tidx == 0:
                     cute.arch.fence_acq_rel_gpu()
-                    ptx.st_relaxed_sys(lws + ll.tables_ready, ep + 1)
+                    ptx.st_relaxed_sys_b64(lws + ll.tables_ready, ep + 1)
         if cutlass.const_expr(self.sort):
             self._count_local(lo, hi, es, local + ids_o, lo_e, s_hist, s_base, counts)
         if cutlass.const_expr(self.stream_group > 0):
@@ -598,7 +598,7 @@ class DispatchSort:
         cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.early_trigger):
             cute.arch.griddepcontrol_launch_dependents()
-        par = ptx.ld_volatile_b32(lws + ll.epoch) & 1
+        par = Int32(ptx.ld_volatile_b64(lws + ll.epoch) & 1)
         lset = Int64(par) * sl.lset
         local = ptx.ld_b64(peers + Int64(rank) * 8)
         gs = recast_val(ptx.ld_b32(gs_ptr), Float32)
@@ -665,10 +665,10 @@ class DispatchSort:
             for d in cutlass.range_constexpr(nr):
                 if tidx == d:
                     cute.arch.red(
-                        ptx.gptr(pb[d] + sl.disp_cnt + rank * 4),
+                        ptx.gptr(pb[d] + sl.disp_cnt + rank * 8, Int64, 8),
                         1,
                         op="add",
-                        dtype="u32",
+                        dtype="u64",
                         sem="relaxed",
                         scope="sys",
                     )
@@ -986,6 +986,8 @@ class DispatchPush:
         assert self.num_groups <= MAX_GROUPS
         self.sl = SymmLayout(cap, geo)
         self.ll = LocalLayout(cap, geo)
+        # FC1 passes its stream-wait epoch address as `run`'s `lws`
+        assert self.ll.epoch == 0
         # segment unit starts, counts, per-warp lag queues
         self.table_bytes = (
             max(2048, (2 * geo.max_segs + 32 + self.MAX_WARPS * self.LAG) * 4 + 127)
@@ -1038,10 +1040,10 @@ class DispatchPush:
             ptx.st_b32(ctr, 0)
             cute.arch.fence_acq_rel_sys()
             g = sg // (self.geo.num_ranks - 1)
-            ptx.st_relaxed_sys(
+            ptx.st_relaxed_sys_b64(
                 self._dest_base(pb, rank, sg)
                 + self.sl.grp_flag
-                + (g * self.geo.num_ranks + rank) * 4,
+                + (g * self.geo.num_ranks + rank) * 8,
                 ep + 1,
             )
 
@@ -1063,8 +1065,8 @@ class DispatchPush:
         s_lag = s_cnt + self.geo.max_segs * 4
         s_rows = s_base + self.table_bytes
 
-        ep = ptx.ld_volatile_b32(lws + ll.epoch)
-        par = ep & 1
+        ep = ptx.ld_volatile_b64(lws + ll.epoch)
+        par = Int32(ep & 1)
         local = ptx.ld_b64(peers + Int64(rank) * 8)
         pb = [ptx.ld_b64(peers + d * 8) for d in range(self.geo.num_ranks)]
 
@@ -1105,17 +1107,17 @@ class DispatchPush:
                 while i < self.num_segs:
                     if ptx.lds_b32(s_cnt + i * 4) == 0:
                         g = i // (self.geo.num_ranks - 1)
-                        ptx.st_relaxed_sys(
+                        ptx.st_relaxed_sys_b64(
                             self._dest_base(pb, rank, i)
                             + sl.grp_flag
-                            + (g * self.geo.num_ranks + rank) * 4,
+                            + (g * self.geo.num_ranks + rank) * 8,
                             ep + 1,
                         )
                     i += 32
                 i = lane
                 while i < self.num_groups:
-                    ptx.st_relaxed_sys(
-                        local + sl.grp_flag + (i * self.geo.num_ranks + rank) * 4,
+                    ptx.st_relaxed_sys_b64(
+                        local + sl.grp_flag + (i * self.geo.num_ranks + rank) * 8,
                         ep + 1,
                     )
                     i += 32
@@ -1213,10 +1215,10 @@ class DispatchPush:
                 cute.arch.fence_acq_rel_sys()
                 for d in cutlass.range_constexpr(self.geo.num_ranks):
                     cute.arch.red(
-                        ptx.gptr(pb[d] + sl.disp_cnt + rank * 4),
+                        ptx.gptr(pb[d] + sl.disp_cnt + rank * 8, Int64, 8),
                         1,
                         op="add",
-                        dtype="u32",
+                        dtype="u64",
                         sem="relaxed",
                         scope="sys",
                     )
