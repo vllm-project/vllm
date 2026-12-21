@@ -57,6 +57,16 @@ class Medium(Enum):
     STORAGE = "STORAGE"
 
 
+class KVCacheAccess(Enum):
+    """How an offloading worker accesses the device KV cache."""
+
+    IN_PROCESS = auto()
+    """In-process only (torch ops, copy kernels): any allocation works."""
+
+    REGISTERS = auto()
+    """Registers it with an I/O library: one physical allocation per segment."""
+
+
 class Locality(Enum):
     """Locality of a tier's storage relative to the publishing instance."""
 
@@ -112,9 +122,8 @@ class ReqContext:
     num_prompt_tokens: int | None = None
     # Number of prompt and output tokens, excluding speculative tokens.
     num_tokens: int | None = None
-    # End-token position for each key in this request, so managers can recover
-    # prefix order even when store calls arrive out of order (for example, SWA
-    # backfills).
+    # End-token position for each key in this request, for managers that need
+    # the request's whole prefix rather than the keys of one call.
     _offload_key_positions: dict[OffloadKey, int] = field(
         default_factory=dict, repr=False, compare=False, kw_only=True
     )
@@ -240,7 +249,9 @@ class OffloadingEvent:
 class CompletedTransfer:
     """A store or load job that every worker has finished."""
 
-    keys: Collection[OffloadKey]
+    keys: Sequence[OffloadKey]
+    # The positions given to prepare_store() or prepare_load() for `keys`.
+    positions: Sequence[int]
     req_context: ReqContext
     # The trigger given to prepare_store(), or None for a load.
     trigger: StoreTrigger | None
@@ -336,6 +347,7 @@ class OffloadingKVEventsConfig:
     # OffloadingConnector opt-in for self-describing BlockStored payloads.
     # Effective only when enable_kv_cache_events is true.
     self_describing_kv_events: bool
+    primary_removal_expected: bool = True
 
 
 # The labels of one info metric series: a label name mapped to its value.
@@ -415,7 +427,10 @@ class OffloadingManager(ABC):
 
     @abstractmethod
     def commit_hits(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         """Commit to reading `keys` after a converged `lookup`.
 
@@ -435,6 +450,7 @@ class OffloadingManager(ABC):
 
         Args:
             keys: Every key the load will read.
+            positions: each key's end-token position, parallel to `keys`.
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
@@ -448,7 +464,8 @@ class OffloadingManager(ABC):
     @abstractmethod
     def prepare_load(
         self,
-        keys: Collection[OffloadKey],
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
         """Prepare the given blocks to be read.
@@ -458,6 +475,7 @@ class OffloadingManager(ABC):
 
         Args:
             keys: the keys identifying the blocks.
+            positions: as for commit_hits().
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
@@ -470,7 +488,8 @@ class OffloadingManager(ABC):
     @abstractmethod
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
@@ -482,6 +501,7 @@ class OffloadingManager(ABC):
 
         Args:
             keys: the keys identifying the blocks.
+            positions: as for commit_hits().
             req_context: per-request context (e.g. kv_transfer_params).
             trigger: why the connector asks for the store.
             drain: whether the store continues a finished request's tail. A
@@ -883,6 +903,11 @@ class OffloadingSpec(ABC):
 
         """
         return ()
+
+    @classmethod
+    def kv_cache_access(cls, extra_config: Mapping[str, Any]) -> KVCacheAccess:
+        """How this spec's worker accesses the device KV cache."""
+        return KVCacheAccess.IN_PROCESS
 
     def __init__(self, config: OffloadingConfig):
         if config.canonical_layout and not self.supports_canonical_layout:

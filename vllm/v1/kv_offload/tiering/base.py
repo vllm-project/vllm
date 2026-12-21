@@ -5,7 +5,7 @@
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
@@ -80,6 +80,7 @@ class TieringOffloadingMetrics:
     PROMOTION_LATENCY = "vllm:kv_offload_tiering_promotion_latency_seconds"
     DEFERRED_RELEASE_CHUNKS = "vllm:kv_offload_tiering_deferred_release_chunks"
     DEFERRED_RELEASE_HOLD = "vllm:kv_offload_tiering_deferred_release_hold_seconds"
+    TIER_READY = "vllm:kv_offload_tiering_tier_ready"
 
 
 class TransferJob(ABC):
@@ -87,10 +88,19 @@ class TransferJob(ABC):
     tier.
     """
 
-    def __init__(self, job_id: JobId, req_context: ReqContext, is_promotion: bool):
+    def __init__(
+        self,
+        job_id: JobId,
+        req_context: ReqContext,
+        is_promotion: bool,
+        positions: Mapping[OffloadKey, int],
+    ):
         self.job_id = job_id
         self.req_context = req_context
         self.is_promotion = is_promotion
+        # End-token positions may include extra keys or omit some job keys.
+        # Look up each of the job's keys with positions.get(key).
+        self.positions = positions
         self.submit_time = time.monotonic()
 
     @abstractmethod
@@ -224,9 +234,9 @@ class ParentManager(ABC):
         `HIT` keys are pinned and included in the job. `HIT_PENDING` keys are
         reported pending. With `promote`, a key held only by a secondary tier
         is queued for promotion and reported pending (its primary slot is
-        claimed when the promotion materializes), or rejected once the
-        request's promotion budget is spent; without `promote`, such a key is
-        missing. A `RETRY` key is reported pending for a later claim.
+        claimed when the promotion materializes), or rejected when the primary
+        tier has no room for it; without `promote`, such a key is missing. A
+        `RETRY` key is reported pending for a later claim.
 
         A caller does not claim again a key its earlier claim still pins.
 
@@ -410,6 +420,9 @@ class SecondaryTierManager(ABC):
 
         Report completion via `get_finished_jobs()`.
 
+        A store that cannot be submitted is reported as a failed `JobResult`,
+        not raised.
+
         Args:
             job_metadata: Job metadata including job_id, keys, and chunk_ids
                           identifying the primary-tier slots to read from.
@@ -569,11 +582,19 @@ class SecondaryTierManager(ABC):
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
-        """Return Prometheus metric definitions emitted by this tier."""
+        """Return Prometheus metric definitions emitted by this tier.
+
+        TieringOffloadingSpec adds TIER_LABEL as the first label name of each
+        metric, so a tier must not declare it.
+        """
         return {}
 
     def get_stats(self) -> "OffloadingConnectorStats | None":
-        """Return and reset metric observations collected by this tier."""
+        """Return and reset metric observations collected by this tier.
+
+        TieringOffloadingManager adds the TIER_LABEL value as the first label
+        value of each observation.
+        """
         return None
 
     @classmethod

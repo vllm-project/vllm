@@ -30,6 +30,7 @@ from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
+    runtime_scratch_device,
     weights_already_processed,
 )
 from vllm.platforms import current_platform
@@ -512,8 +513,9 @@ def build_model_from_processed_weights(
 ) -> nn.Module:
     """Build a model on meta and install already post-processed weights."""
     target_device, device_index = _load_device(load_config, vllm_config)
+    resolved_device = torch.device(target_device.type, device_index)
     with set_default_torch_dtype(model_config.dtype):
-        with torch.device("meta"):
+        with torch.device("meta"), runtime_scratch_device(resolved_device):
             model = initialize_model(
                 vllm_config=vllm_config,
                 model_config=model_config,
@@ -527,9 +529,7 @@ def build_model_from_processed_weights(
             setattr(model, name, value)
         with weights_already_processed():
             process_weights_after_loading(model, model_config, target_device)
-        _materialize_remaining_meta_tensors(
-            model, torch.device(target_device.type, device_index)
-        )
+        _materialize_remaining_meta_tensors(model, resolved_device)
     return model.eval()
 
 

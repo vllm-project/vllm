@@ -8,6 +8,7 @@ license.workspace = true
 asynk-strim-attr.workspace = true
 chrono.workspace = true
 easy-ext.workspace = true
+fs-err.workspace = true
 futures.workspace = true
 half.workspace = true
 image.workspace = true
@@ -56,6 +57,7 @@ tempfile.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 vllm-engine-core-client = { workspace = true, features = ["test-util"] }
+vllm-llm = { workspace = true, features = ["test-util"] }
 vllm-parser = { workspace = true, features = ["test-util"] }
 vllm-text = { workspace = true, features = ["test-util"] }
 vllm-tokenizer = { workspace = true, features = ["test-utils"] }

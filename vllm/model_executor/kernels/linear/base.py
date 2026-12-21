@@ -147,6 +147,13 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         return False
 
     @classmethod
+    def _supports_quant_scheme(
+        cls, weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> bool:
+        """Whether the kernel implements `weight_key` x `activation_key`."""
+        raise NotImplementedError
+
+    @classmethod
     def executed_activation_key(
         cls, activation_quant_key: QuantKey | None
     ) -> QuantKey | None:
