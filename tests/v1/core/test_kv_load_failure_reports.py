@@ -539,6 +539,56 @@ def test_multi_group_shared_block_report_rejects_step(policy):
     assert r2.request_id not in scheduler._untrusted_external_reqs
 
 
+def test_repair_policy_rejects_multi_group_layout_at_init():
+    """The repair envelope is one KV cache group: a multi-group layout with
+    kv_load_failure_policy="repair" fails loudly at scheduler construction."""
+    with pytest.raises(RuntimeError, match="single KV cache group"):
+        make_multi_group_scheduler("repair")
+
+
+def test_multi_group_shared_block_report_rejects_step_under_repair():
+    """Even with the repair policy active, a structured report on a
+    multi-group layout rejects the whole step at the boundary -- before
+    output publication or any state mutation -- and the shared neighbor
+    emits nothing. (Construction-time validation normally prevents this
+    layout/policy combination, so the repair flags are flipped on an
+    already-constructed multi-group scheduler to pin the step guard.)"""
+    scheduler, r1, r2, out, shared = make_multi_group_shared_pair("recompute")
+    scheduler.repair_kv_load_failures = True
+    scheduler.recompute_kv_load_failures = False
+    before = (
+        r1.num_output_tokens,
+        r2.num_output_tokens,
+        r1.num_computed_tokens,
+        r2.num_computed_tokens,
+        list(r1.output_token_ids),
+        list(r2.output_token_ids),
+        r1.status,
+        r2.status,
+        scheduler.kv_cache_manager.get_block_ids(r1.request_id),
+        scheduler.kv_cache_manager.get_block_ids(r2.request_id),
+    )
+    report = _multi_group_report(r1, shared)
+    with pytest.raises(RuntimeError, match="multiple KV cache groups"):
+        deliver(scheduler, out, [r1, r2], reports=[report])
+    after = (
+        r1.num_output_tokens,
+        r2.num_output_tokens,
+        r1.num_computed_tokens,
+        r2.num_computed_tokens,
+        list(r1.output_token_ids),
+        list(r2.output_token_ids),
+        r1.status,
+        r2.status,
+        scheduler.kv_cache_manager.get_block_ids(r1.request_id),
+        scheduler.kv_cache_manager.get_block_ids(r2.request_id),
+    )
+    assert after == before
+    assert r1.status == r2.status == RequestStatus.RUNNING
+    assert r1.request_id not in scheduler._untrusted_external_reqs
+    assert r2.request_id not in scheduler._untrusted_external_reqs
+
+
 @pytest.mark.parametrize("policy", ["fail", "recompute"])
 def test_multi_group_report_rejects_step_with_queued_async_output(policy):
     """Async scheduling: the report arrives while a later step's output is
