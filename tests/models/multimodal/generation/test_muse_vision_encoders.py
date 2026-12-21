@@ -450,7 +450,7 @@ def test_glimmer_encode_pixel_values_rms_norm(default_vllm_config, dist_init) ->
             pos_emb_height=4,
             pos_emb_width=4,
         ),
-        out_hidden_size=64,
+        out_hidden_size=256,
         projector_hidden_size=32,
     )
     hidden_size = 128
