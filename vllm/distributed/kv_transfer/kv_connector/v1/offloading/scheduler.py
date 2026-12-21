@@ -361,7 +361,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._reset_fence: dict[int, int] = {}
         self._reset_fence_since = 0.0
         self._reset_store_fatal = False
-        self._store_quarantined = False
         self._job_statuses: dict[int, TransferJobStatus] = {}
         # Whether a transfer completed while a drain was pending, so one more
         # idle step may advance it.
@@ -2145,7 +2144,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         fatal=job_status.fatal,
                     )
                 )
-                self._store_quarantined |= job_status.fatal
             else:
                 if job_status.failed:
                     logger.warning(
@@ -2318,14 +2316,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.bind_cached_block_ids(cached_block_ids)
 
-    def reset_cache(self) -> bool:
+    def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""
-        if self._store_quarantined:
-            logger.warning(
-                "KV offloading: refusing the cache reset, as a fatal store "
-                "holds quarantined chunks; restart the engine to recover"
-            )
-            return False
         # reset_cache cannot be called in the middle of a schedule step.
         # _current_batch_jobs_to_flush may still hold a previous reset's flush
         # set if no step ran since; the new ids are merged into it.
@@ -2343,7 +2335,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # nothing; it simply skips rounds until the reset completes.
         with self._manager_locked():
             self._reset_cache(core_block_ids)
-        return True
 
     def _reset_cache(
         self, core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None
