@@ -608,7 +608,6 @@ class ECMooncakeScheduler:
                 starts = pool.resolve_completed_misses(starts, self._store_loading)
                 meta.store_shared_loads = pool.dispatch(starts)
                 meta.store_shared_region = pool.descriptor
-                meta.store_prefetch_stats = pool.stats()
             else:
                 meta.store_loads = self._store_loading.metadata()
         self._store_candidates.clear()

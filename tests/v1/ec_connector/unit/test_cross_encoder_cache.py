@@ -38,6 +38,7 @@ class MemoryStore:
 
     def __init__(self):
         self.objects: dict[str, bytes] = {}
+        self.read_keys: list[str] = []
         self.registered: dict[int, int] = {}
 
     def close(self):
@@ -62,6 +63,7 @@ class MemoryStore:
         return [0]
 
     def batch_get_into(self, keys, pointers, sizes):
+        self.read_keys.extend(keys)
         results = []
         for key, ptr, size in zip(keys, pointers, sizes, strict=True):
             assert any(
@@ -424,7 +426,7 @@ def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result, partial):
             again = pool.stage(values)
             assert again is not None
             pool.release(again)
-            assert publisher.save_admission_stats()["pending_bytes"] == 0
+            assert publisher._pending_bytes == 0
             publisher.shutdown()
             pool.close()
             assert not native.registered
@@ -726,10 +728,8 @@ def test_put_pool_quota_preserves_p2p_and_releases_only_safe_puts(result):
             pool_region_bytes=[size for _, size in staged.regions],
         )
         assert native.entered.wait(5)
-        stats = publisher.save_admission_stats()
-        assert stats["put_pool_bytes"] == 256
-        assert stats["put_pool_limit_objects"] == 1
-        assert stats["shared_pool_objects"] == 1
+        assert publisher._put_pool_bytes == 256
+        assert publisher._deferred == {"b"}
         pool.release(staged)
         reused = pool.stage([values[1]])
         assert reused is not None  # P2P-only sibling is not pinned by PUT.
@@ -742,11 +742,11 @@ def test_put_pool_quota_preserves_p2p_and_releases_only_safe_puts(result):
         if result == -800:
             with pytest.raises(store_client.EmbeddingStoreError):
                 publisher.reap()
-            assert publisher.save_admission_stats()["put_pool_bytes"] == 256
+            assert publisher._put_pool_bytes == 256
         else:
             publisher.reap()
-            assert publisher.save_admission_stats()["put_pool_bytes"] == 0
-            assert publisher.save_admission_stats()["source_fallback_objects"] == 1
+            assert publisher._put_pool_bytes == 0
+            assert not publisher._deferred
             if result == 0:
                 assert len(native.objects) == 2
                 assert all(

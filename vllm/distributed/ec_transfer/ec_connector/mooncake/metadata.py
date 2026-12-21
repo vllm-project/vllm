@@ -58,7 +58,6 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     store_loads: dict[str, StoreLoadSpec] = field(default_factory=dict)
     store_shared_loads: dict[str, MemfdLoad] = field(default_factory=dict)
     store_shared_region: MemfdDescriptor | None = None
-    store_prefetch_stats: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass

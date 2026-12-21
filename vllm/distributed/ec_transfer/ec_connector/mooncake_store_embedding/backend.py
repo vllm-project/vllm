@@ -72,47 +72,13 @@ class MooncakeEmbeddingStoreBackend:
         self._step_candidates: set[str] = set()
         self._closed = False
         self._fatal_error: BaseException | None = None
-        self._save_admission = dict.fromkeys(
-            (
-                "save_output_calls",
-                "not_candidate",
-                "enqueued",
-                "non_contiguous",
-                "closed",
-                "already_pending",
-                "byte_limit",
-                "already_present",
-                "put_completed",
-                "shared_pool_objects",
-                "source_fallback_objects",
-                "put_pool_limit_objects",
-                "high_water_put_pool_bytes",
-                "high_water_pending_items",
-                "high_water_pending_bytes",
-            ),
-            0,
-        )
 
     def save_output(self, identifier: str, tensor: torch.Tensor) -> None:
         with self._pending_lock:
-            self._save_admission["save_output_calls"] += 1
             if identifier not in self._step_candidates:
-                self._save_admission["not_candidate"] += 1
                 return
         self.reap()
         self._enqueue_save(identifier, tensor)
-
-    def save_admission_stats(self) -> dict[str, int | None]:
-        """Cheap counters; no tensors, GPU copies, RPCs, or synchronization."""
-        with self._pending_lock:
-            return {
-                **self._save_admission,
-                "pending_items": len(self._pending),
-                "pending_bytes": self._pending_bytes,
-                "max_pending_bytes": self.max_pending_bytes,
-                "put_pool_bytes": self._put_pool_bytes,
-                "max_put_pool_bytes": self.max_put_pool_bytes,
-            }
 
     def prepare_saves(self, expected_tensors: Mapping[str, TensorSpec]) -> None:
         """Reap finished PUTs and select this step's outputs for publication."""
@@ -181,8 +147,6 @@ class MooncakeEmbeddingStoreBackend:
     def _enqueue_save(self, identifier: str, tensor: torch.Tensor) -> bool:
         """Admit contiguous outputs, charging each retained storage once."""
         if not tensor.is_contiguous():
-            with self._pending_lock:
-                self._save_admission["non_contiguous"] += 1
             return False
         storage = tensor.untyped_storage()
         storage_ptr = storage.data_ptr()
@@ -192,15 +156,12 @@ class MooncakeEmbeddingStoreBackend:
                     "Store publisher has failed"
                 ) from self._fatal_error
             if self._closed:
-                self._save_admission["closed"] += 1
                 return False
             if identifier in self._pending:
-                self._save_admission["already_pending"] += 1
                 return False
             _, ref_count = self._pending_storages.get(storage_ptr, (storage, 0))
             budget_bytes = 0 if ref_count else storage.nbytes()
             if self._pending_bytes + budget_bytes > self.max_pending_bytes:
-                self._save_admission["byte_limit"] += 1
                 return False
             # Only admitted work creates an event. Runtime errors propagate.
             save = _StoreSave(
@@ -219,28 +180,17 @@ class MooncakeEmbeddingStoreBackend:
             # Keep the storage alive until reaping so its address cannot be reused.
             self._pending_storages[storage_ptr] = (storage, ref_count + 1)
             self._pending_bytes += budget_bytes
-            self._save_admission["enqueued"] += 1
-            self._save_admission["high_water_pending_items"] = max(
-                self._save_admission["high_water_pending_items"], len(self._pending)
-            )
-            self._save_admission["high_water_pending_bytes"] = max(
-                self._save_admission["high_water_pending_bytes"], self._pending_bytes
-            )
         return True
 
     def _save(self, pool_key: str, save: _StoreSave) -> None:
         try:
             if self.store_client.exists(pool_key):
-                with self._pending_lock:
-                    self._save_admission["already_present"] += 1
                 return
             tensor = save.tensor
             assert tensor is not None
             if save.ready_event is not None:
                 save.ready_event.synchronize()
             self.store_client.put_tensor(pool_key, tensor)
-            with self._pending_lock:
-                self._save_admission["put_completed"] += 1
         except BaseException as error:
             # Returned client frames can otherwise keep tensors via a Future's
             # traceback. Uncertain I/O owners remain retained by the client.
@@ -287,12 +237,10 @@ class MooncakeEmbeddingStoreBackend:
                 admitted = []
                 for item in selected:
                     size = pool_region_bytes[item[2]]
-                    if self.max_put_pool_bytes is not None and (
+                    if self.max_put_pool_bytes is None or (
                         self._put_pool_bytes + pool_charge + size
-                        > self.max_put_pool_bytes
+                        <= self.max_put_pool_bytes
                     ):
-                        self._save_admission["put_pool_limit_objects"] += 1
-                    else:
                         admitted.append(item)
                         pool_charge += size
                 selected = admitted
@@ -306,16 +254,7 @@ class MooncakeEmbeddingStoreBackend:
                         "Selective retain requires staged bytes and no existing lease"
                     )
                 release = retain([index for _, _, index in selected])
-            route = (
-                "shared_pool_objects"
-                if staged is not None
-                else "source_fallback_objects"
-            )
-            self._save_admission[route] += len(selected)
             self._put_pool_bytes += pool_charge
-            self._save_admission["high_water_put_pool_bytes"] = max(
-                self._save_admission["high_water_put_pool_bytes"], self._put_pool_bytes
-            )
             accepted: Future[bool] = Future()
 
             def publish():
@@ -342,11 +281,6 @@ class MooncakeEmbeddingStoreBackend:
                             if not hit
                         ]
                         results = self.store_client.put_registered_tensors(items)
-                        with self._pending_lock:
-                            self._save_admission["already_present"] += sum(exists)
-                            self._save_admission["put_completed"] += sum(
-                                x == 0 for x in results
-                            )
                         if any(x < 0 for x in results):
                             raise EmbeddingStoreOperationError(
                                 f"Shared PUT rejected: {results}"

@@ -119,8 +119,6 @@ class ECMooncakeWorker:
         self._memfd_prefetch = bool(self._prefetch_buffer_bytes)
         self._output_store: MooncakeEmbeddingStoreBackend | None = None
         self._store_loader: StoreLoadWorker | None = None
-        self._shared_read_buffer_bytes = 0
-        self._store_prefetch_stats: dict[str, int] = {}
         self._store_read_results: dict[str, bool] = {}
         self._store_copy_done: set[str] = set()
         self.is_producer = config.is_producer
@@ -554,12 +552,6 @@ class ECMooncakeWorker:
                         metadata.store_shared_loads,
                         metadata.store_shared_region,
                         self._buffer_device,
-                        metadata.store_prefetch_stats,
-                    )
-                    self._shared_read_buffer_bytes = (
-                        metadata.store_shared_region.size
-                        if metadata.store_shared_region
-                        else 0
                     )
                 for load_id, read_spec in metadata.store_loads.items():
                     self._store_loader.submit(
