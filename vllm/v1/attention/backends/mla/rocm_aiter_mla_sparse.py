@@ -1095,8 +1095,8 @@ class ROCMAiterMLASparseMetadataBuilder(
         when the host upper bound yields the same key.
 
         The key only sees seq_lens and context lens clamped to
-        ``topk_tokens``. The upper bound is exact without spec decode. With
-        it, every live request's context must be at least ``topk_tokens``
+        `topk_tokens`. The upper bound is exact without spec decode. With
+        it, every live request's context must be at least `topk_tokens`
         after accounting for in-flight drafts. Rows without queries do not
         affect the work metadata and are normalized to zero.
         """
