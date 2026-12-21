@@ -1275,50 +1275,10 @@ ENV TORCH_CUDA_ARCH_LIST=${torch_cuda_arch_list}
 RUN --mount=type=cache,target=/opt/uv/cache \
     --mount=type=bind,source=requirements/kv_connectors.txt,target=/tmp/vllm-requirements/kv_connectors.txt,ro \
     --mount=type=bind,source=requirements/kv_connectors_cu12.txt,target=/tmp/vllm-requirements/kv_connectors_cu12.txt,ro \
-    set -eu; \
-    CUDA_MAJOR="${CUDA_VERSION%%.*}"; \
-    CUDA_VERSION_DASH=$(echo $CUDA_VERSION | cut -d. -f1,2 | tr '.' '-'); \
-    CUDA_HOME=/usr/local/cuda; \
-    # lmcache requires explicit specifying CUDA_HOME
-    BUILD_PKGS="libcusparse-dev-${CUDA_VERSION_DASH} \
-                libcublas-dev-${CUDA_VERSION_DASH} \
-                libcusolver-dev-${CUDA_VERSION_DASH}"; \
+    --mount=type=bind,source=requirements/test/kv_connectors_cuda.overrides,target=/tmp/vllm-requirements/kv_connectors.overrides,ro \
+    --mount=type=bind,source=tools/install_kv_connectors.sh,target=/tmp/install_kv_connectors.sh,ro \
     if [ "$INSTALL_KV_CONNECTORS" = "true" ]; then \
-        KV_REQUIREMENTS=/tmp/vllm-requirements/kv_connectors.txt; \
-        if [ "${CUDA_MAJOR}" = "12" ]; then \
-            KV_REQUIREMENTS=/tmp/vllm-requirements/kv_connectors_cu12.txt; \
-        fi; \
-        # Preserve the stack used to compile vLLM when resolving optional dependencies. \
-        uv pip freeze --system > /tmp/kv-installed.txt; \
-        grep -E '^(torch|torchaudio|torchvision|triton|cuda-bindings|cuda-python|cuda-toolkit)==' \
-            /tmp/kv-installed.txt > /tmp/kv-constraints.txt; \
-        uv pip install --system -c /tmp/kv-constraints.txt -r "${KV_REQUIREMENTS}" --no-build || ( \
-            # if the above fails, install from source
-            apt-get update -y && \
-            apt-get install -y --no-install-recommends --allow-change-held-packages ${BUILD_PKGS} && \
-            uv pip install --system -c /tmp/kv-constraints.txt -r "${KV_REQUIREMENTS}" --no-build-isolation && \
-            apt-get purge -y ${BUILD_PKGS} && \
-            # clean up -dev packages, keep runtime libraries
-            rm -rf /var/lib/apt/lists/* \
-        ); \
-        # Restore OpenTelemetry to vLLM's versions. KV connectors (e.g. LMCache) may \
-        # downgrade OpenTelemetry below vLLM's security floors; keep vLLM's versions \
-        # instead (see requirements/kv_connectors_cuda.overrides and the ALLOWED_UNMET \
-        # entries in tools/kv_connector_lock.py). --no-deps avoids re-resolving \
-        # LMCache's intentionally-unmet OpenTelemetry requirements. \
-        grep -E '^opentelemetry==' /tmp/kv-installed.txt > /tmp/kv-otel-versions.txt 2>/dev/null || true; \
-        if [ -s /tmp/kv-otel-versions.txt ]; then \
-            uv pip install --system --no-deps -r /tmp/kv-otel-versions.txt; \
-        fi; \
-        # The default mooncake wheel links libcudart.so.12, so on CUDA 13 swap in the
-        # cuda13 variant. Uninstall first; both ship the `mooncake` package.
-        # The CI image does the same via requirements/test/kv_connectors_cuda.in.
-        MOONCAKE_VERSION=$(python3 -c "import importlib.metadata as m; print(m.version('mooncake-transfer-engine'))" 2>/dev/null || true) && \
-        if [ "${CUDA_MAJOR}" = "13" ] && [ -n "${MOONCAKE_VERSION}" ]; then \
-            uv pip uninstall --system mooncake-transfer-engine 2>/dev/null || true; \
-            uv pip install --system -c /tmp/kv-constraints.txt "mooncake-transfer-engine-cuda13==${MOONCAKE_VERSION}"; \
-        fi; \
-        rm -f /tmp/kv-installed.txt /tmp/kv-constraints.txt /tmp/kv-otel-versions.txt; \
+        /tmp/install_kv_connectors.sh /tmp/vllm-requirements; \
     fi
 
 # Install the AWS EFA userspace with the KV connectors: NIXL's LIBFABRIC plugin
