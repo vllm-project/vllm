@@ -157,6 +157,22 @@ def _phi4siglip_dummy_hf_overrides(hf_config):
     return hf_config
 
 
+def _hcx_vision_v2_dummy_hf_overrides(hf_config):
+    """Shrink HCXVisionV2ForCausalLM while keeping window + full attention layers."""
+    hf_config = dummy_hf_overrides(
+        hf_config,
+        model_arch="HCXVisionV2ForCausalLM",
+    )
+    if hasattr(hf_config, "vision_config"):
+        hf_config.vision_config.update(
+            {
+                "depth": 2,
+                "fullatt_block_indexes": [1],
+            }
+        )
+    return hf_config
+
+
 MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
     "pixtral": VitCudagraphTestConfig(
         model="mistralai/Ministral-3-3B-Instruct-2512",
@@ -674,6 +690,26 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
             "revision": "refs/pr/8",
             "load_format": "dummy",
             "hf_overrides": _phi4siglip_dummy_hf_overrides,
+        },
+        marks=[pytest.mark.core_model],
+    ),
+    "hyperclovax_vision_v2": VitCudagraphTestConfig(
+        model="naver-hyperclovax/HyperCLOVAX-SEED-Think-32B",
+        modalities=["image", "video"],
+        image_prompt="<|image_start|><|IMAGE_PAD|><|image_end|>What is in this image?",
+        video_prompt=(
+            "<|video_start|><|VIDEO_PAD|><|video_end|>"
+            "Describe this video in one sentence."
+        ),
+        needs_video_metadata=False,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [256, 1024],
+        },
+        vllm_runner_kwargs={
+            "revision": "a6cdfd3464d1b767259cad23e164eaf39d3e3960",
+            "trust_remote_code": True,
+            "load_format": "dummy",
+            "hf_overrides": _hcx_vision_v2_dummy_hf_overrides,
         },
         marks=[pytest.mark.core_model],
     ),
@@ -1903,3 +1939,93 @@ def test_eagle2_5_vl_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.mlp1[1].to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+def _check_hcx_vision_v2_replay_and_threshold(worker, cases):
+    """Run image/video batches sequentially via EncoderCudaGraphManager vs eager."""
+    import torch
+
+    from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
+    from vllm.utils.torch_utils import set_random_seed
+
+    runner = worker.model_runner
+    model = runner.model
+    assert supports_encoder_cudagraph(model)
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    assert not manager.supports_batch("image", {"image_embeds": torch.empty(0)})
+    assert not manager.supports_batch("video", {"video_embeds": torch.empty(0)})
+
+    vision_config = runner.model_config.hf_config.vision_config
+    patch_dim = (
+        vision_config.in_channels
+        * vision_config.temporal_patch_size
+        * vision_config.patch_size**2
+    )
+
+    set_random_seed(0)
+    retained: list[tuple[torch.Tensor, torch.Tensor]] = []
+    with torch.inference_mode():
+        for modality, grids, hits, misses in cases:
+            pv_key = "pixel_values" if modality == "image" else "pixel_values_videos"
+            grid_key = f"{modality}_grid_thw"
+            num_patches = sum(t * h * w for t, h, w in grids)
+            kwargs = {
+                pv_key: torch.randn(
+                    num_patches, patch_dim, device=runner.device, dtype=torch.bfloat16
+                ),
+                grid_key: torch.tensor(grids, device="cpu", dtype=torch.int64),
+            }
+            before = manager.get_cumulative_stats()
+            actual_list = manager.execute(kwargs)
+            after = manager.get_cumulative_stats()
+            assert after["graph_hits"] - before["graph_hits"] == hits
+            assert after["graph_misses"] - before["graph_misses"] == misses
+
+            expected_list = model.embed_multimodal(**kwargs)
+            assert len(actual_list) == len(expected_list) == len(grids)
+            for actual, expected in zip(actual_list, expected_list):
+                assert actual.shape == expected.shape
+                assert torch.isfinite(actual).all() and expected.abs().max() > 0
+                torch.testing.assert_close(actual, expected, rtol=0.016, atol=0.016)
+            for output, snapshot in retained:
+                torch.testing.assert_close(output, snapshot, rtol=0, atol=0)
+            retained.extend((output, output.clone()) for output in actual_list)
+    return manager.token_budgets
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_hyperclovax_vision_v2_vit_cudagraph_replay_and_threshold(
+    vllm_runner, monkeypatch
+):
+    """Verify HCXVisionV2ForCausalLM image/video CUDA graph replay matches eager."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    cases = [
+        ("image", [[1, 16, 16]], 1, 0),
+        ("image", [[1, 28, 28]], 1, 0),
+        ("image", [[1, 16, 16], [1, 20, 20]], 2, 0),
+        ("image", [[1, 32, 34]], 0, 1),
+        ("video", [[2, 16, 16]], 1, 0),
+        ("video", [[4, 16, 16]], 1, 0),
+    ]
+    config = MODEL_CONFIGS["hyperclovax_vision_v2"]
+    with vllm_runner(
+        config.model,
+        dtype=config.dtype,
+        max_model_len=config.max_model_len,
+        max_num_seqs=config.max_num_seqs,
+        limit_mm_per_prompt={"image": 2, "video": 1},
+        compilation_config={
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [64, 256],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+            "encoder_cudagraph_max_frames_per_batch": 8,
+        },
+        **config.vllm_runner_kwargs,
+    ) as vllm_model:
+        results = vllm_model.llm.collective_rpc(
+            partial(_check_hcx_vision_v2_replay_and_threshold, cases=cases)
+        )
+    for token_budgets in results:
+        assert token_budgets == [64, 256]
