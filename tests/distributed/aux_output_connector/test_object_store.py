@@ -1784,7 +1784,7 @@ def test_aux_object_writer_flush_sync_mr_pipeline_timeout_and_validation():
     try:
         # Idle flush returns immediately; invalid timeouts fail fast.
         writer.flush(timeout_s=1.0)
-        for bad_t in (-0.1, float("inf"), float("nan"), 1e20, True):
+        for bad_t in (-0.1, float("inf"), float("nan"), True):
             with pytest.raises(ValueError, match="timeout_s"):
                 writer.flush(timeout_s=bad_t)  # type: ignore[arg-type]
 
@@ -1872,160 +1872,43 @@ def test_aux_object_writer_flush_sync_mr_pipeline_timeout_and_validation():
         fatal_writer.close()
 
 
-def test_flush_aux_output_worker_engine_core_client_and_http_route():
-    """Verify worker RPC timeout handling, EngineCore flush/dropped forwarding,
-    client timeout validation, and HTTP `/flush_aux_output` 200/504/4xx codes."""
-    import asyncio
+def test_worker_flush_aux_output_and_connector_delegation():
+    """`WorkerBase.flush_aux_output` applies metadata then drains pending writes,
+    and `ObjectAuxOutputWorkerConnector.flush` delegates to `AuxObjectWriter.flush`."""
     from types import SimpleNamespace
 
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from vllm.distributed.aux_output_connector.object_store import (
-        flush_engine_aux_output,
-        validate_flush_timeout,
+    from vllm.distributed.aux_output_connector.worker import (
+        ObjectAuxOutputWorkerConnector,
     )
-    from vllm.entrypoints.serve.dev.cache.api_router import attach_router
-    from vllm.v1.engine.core import CheckpointState, EngineCore
-    from vllm.v1.engine.core_client import AsyncMPClient, InprocClient
     from vllm.v1.worker.worker_base import WorkerBase
 
-    # 1. WorkerBase.flush_aux_output catches TimeoutError and returns dropped keys.
     events: list[tuple] = []
 
     class _FakeConnector:
-        def __init__(self, *, should_timeout: bool = False) -> None:
-            self.should_timeout = should_timeout
-
         def begin_step(self, meta) -> None:
             events.append(("begin_step", meta))
 
         def flush(self, timeout_s: float | None = None) -> None:
             events.append(("flush", timeout_s))
-            if self.should_timeout:
-                raise TimeoutError("slow store")
 
-        def take_dropped_objects(self) -> list[str] | None:
-            return ["k_drop"]
-
-    worker_ok = SimpleNamespace(
+    worker = SimpleNamespace(
         model_runner=SimpleNamespace(aux_output_connector=_FakeConnector())
     )
-    assert WorkerBase.flush_aux_output(
-        worker_ok, "meta0", wait=True, timeout_s=3.0
-    ) == (
-        False,
-        ["k_drop"],
-    )
-    assert events == [("begin_step", "meta0"), ("flush", 3.0)]
+    WorkerBase.flush_aux_output(worker, "meta0")  # type: ignore[arg-type]
+    assert events == [("begin_step", "meta0"), ("flush", None)]
 
-    worker_to = SimpleNamespace(
-        model_runner=SimpleNamespace(
-            aux_output_connector=_FakeConnector(should_timeout=True)
-        )
-    )
-    assert WorkerBase.flush_aux_output(worker_to, None, wait=True, timeout_s=0.1) == (
-        True,
-        ["k_drop"],
-    )
     worker_none = SimpleNamespace(
         model_runner=SimpleNamespace(aux_output_connector=None)
     )
-    assert WorkerBase.flush_aux_output(worker_none, "meta0", wait=True) == (False, None)
+    WorkerBase.flush_aux_output(worker_none, "meta0")  # type: ignore[arg-type]
 
-    # 2. EngineCore.flush_aux_output forwards dropped keys and reports timeout.
-    dropped_seen: list[list[str]] = []
-    rpc_calls: list[tuple] = []
-
-    class _FakeAuxConn:
-        def flush_metadata(self):
-            return "flush_meta"
-
-        def objects_dropped(self, keys):
-            dropped_seen.append(list(keys))
-
-    fake_core = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            aux_output_config=SimpleNamespace(enabled=True, object_key_prefix="pfx")
-        ),
-        _checkpoint_state=CheckpointState.RUNNING,
-        model_executor=SimpleNamespace(_checkpoint_active=False),
-        scheduler=SimpleNamespace(aux_output_connector=_FakeAuxConn()),
-        collective_rpc=lambda method, timeout=None, args=(), kwargs=None: (
-            rpc_calls.append((method, timeout, args, kwargs)) or [(False, ["k1"])]
-        ),
+    # ObjectAuxOutputWorkerConnector.flush forwards to its AuxObjectWriter.
+    flushed: list[float | None] = []
+    conn = object.__new__(ObjectAuxOutputWorkerConnector)
+    conn._writer = SimpleNamespace(  # type: ignore[assignment]
+        flush=lambda timeout_s=None: flushed.append(timeout_s)
     )
-    assert EngineCore.flush_aux_output(fake_core, timeout_s=2.0) is True
-    assert dropped_seen == [["k1"]]
-    assert rpc_calls == [
-        (
-            "flush_aux_output",
-            10.0,
-            ("flush_meta",),
-            {"wait": True, "timeout_s": 2.0},
-        )
-    ]
-
-    # Non-waiting pause flush still forwards metadata + dropped keys.
-    rpc_calls.clear()
-    assert flush_engine_aux_output(fake_core, wait=False) is True
-    assert rpc_calls == [("flush_aux_output", None, ("flush_meta",), None)]
-
-    # Inline-only config (object_key_prefix=None) short-circuits without RPC on wait.
-    rpc_calls.clear()
-    fake_core.vllm_config.aux_output_config.object_key_prefix = None
-    assert EngineCore.flush_aux_output(fake_core, timeout_s=2.0) is True
-    assert rpc_calls == []
-    fake_core.vllm_config.aux_output_config.object_key_prefix = "pfx"
-
-    fake_core.collective_rpc = lambda *a, **k: [(True, ["k2"])]
-    assert EngineCore.flush_aux_output(fake_core, timeout_s=0.5) is False
-    assert dropped_seen[-1] == ["k2"]
-
-    # 3. Client timeout validation & TimeoutError propagation.
-    for bad_t in (-0.1, float("inf"), float("nan"), 1e20, True):
-        with pytest.raises(ValueError, match="timeout_s"):
-            validate_flush_timeout(bad_t)  # type: ignore[arg-type]
-
-    inproc = SimpleNamespace(
-        engine_core=SimpleNamespace(flush_aux_output=lambda t: False)
-    )
-    with pytest.raises(TimeoutError, match="0.5s"):
-        InprocClient.flush_aux_output(inproc, timeout_s=0.5)
-
-    async def _fake_call_all(method, timeout_s):
-        assert method == "flush_aux_output"
-        return [True, False]
-
-    async_client = SimpleNamespace(call_utility_all_async=_fake_call_all)
-    with pytest.raises(TimeoutError, match="1.0s"):
-        asyncio.run(AsyncMPClient.flush_aux_output_async(async_client, timeout_s=1.0))
-
-    # 4. FastAPI `/flush_aux_output` route: 200, 504 on TimeoutError, 4xx invalid.
-    app = FastAPI()
-    attach_router(app)
-    seen_timeouts: list[float | None] = []
-
-    class _FakeEngineClient:
-        should_timeout = False
-
-        async def flush_aux_output(self, timeout_s: float | None = None) -> None:
-            seen_timeouts.append(timeout_s)
-            if self.should_timeout:
-                raise TimeoutError("flush timed out")
-
-    ec = _FakeEngineClient()
-    app.state.engine_client = ec
-    client = TestClient(app)
-
-    r_ok = client.post("/flush_aux_output?timeout_s=5.0")
-    assert r_ok.status_code == 200
-    assert seen_timeouts == [5.0]
-
-    ec.should_timeout = True
-    r_504 = client.post("/flush_aux_output?timeout_s=0.1")
-    assert r_504.status_code == 504
-
-    for bad_q in ("timeout_s=-1", "timeout_s=999999", "timeout_s=abc", "timeout_s=nan"):
-        r_bad = client.post(f"/flush_aux_output?{bad_q}")
-        assert r_bad.status_code in (400, 422)
+    conn.flush(timeout_s=2.5)
+    assert flushed == [2.5]
+    conn._writer = None
+    conn.flush()

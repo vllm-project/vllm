@@ -32,7 +32,6 @@ from vllm.distributed import (
     stateless_destroy_torch_distributed_process_group,
 )
 from vllm.distributed.aux_output_connector.connector import send_listed_abort_outputs
-from vllm.distributed.aux_output_connector.object_store import flush_engine_aux_output
 from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
@@ -977,10 +976,6 @@ class EngineCore:
         # Reset the GPU model runner's encoder cache (physical storage)
         self.model_executor.reset_encoder_cache()
 
-    def flush_aux_output(self, timeout_s: float | None = None) -> bool:
-        """Flush pending auxiliary-output writes and wait for completion."""
-        return flush_engine_aux_output(self, wait=True, timeout_s=timeout_s)
-
     def _set_kv_connector_handshake_metadata(self) -> None:
         # If a KV connector is initialized for scheduler, we want to collect
         # handshake metadata from all workers so the connector in the scheduler
@@ -1036,7 +1031,10 @@ class EngineCore:
                     reset_connector=reset_connector, reset_mm_cache=reset_mm_cache
                 )
                 self._set_kv_cache_reclaimable(True)
-            flush_engine_aux_output(self, wait=False)
+            if self.vllm_config.aux_output_config.enabled:
+                aux_connector = self.scheduler.aux_output_connector  # type: ignore
+                if (metadata := aux_connector.flush_metadata()) is not None:
+                    self.collective_rpc("flush_aux_output", args=(metadata,))
             if preparing:
                 checkpoint_resources.prepare(self, self._checkpoint_release_weights)
                 self._checkpoint_state = CheckpointState.PREPARED

@@ -992,73 +992,6 @@ class AuxSampleReleaser:
 _RETRY_INTERVAL_S = 0.2
 _FULL_WARNING_INTERVAL_S = 10.0
 _MAX_QUEUED_BATCHES = 256
-_MAX_FLUSH_TIMEOUT_S = 86400.0
-
-
-def validate_flush_timeout(timeout_s: float | None) -> None:
-    """Validate that `timeout_s` is `None` or a finite value in `[0, 86400]`."""
-    if timeout_s is not None and (
-        isinstance(timeout_s, bool)
-        or not isinstance(timeout_s, (int, float))
-        or not math.isfinite(timeout_s)
-        or timeout_s < 0
-        or timeout_s > _MAX_FLUSH_TIMEOUT_S
-    ):
-        raise ValueError(
-            "timeout_s must be finite and non-negative "
-            f"(<= {_MAX_FLUSH_TIMEOUT_S:g}s), got {timeout_s!r}"
-        )
-
-
-def flush_engine_aux_output(
-    engine_core: Any,
-    *,
-    wait: bool = True,
-    timeout_s: float | None = None,
-) -> bool:
-    """Flush pending auxiliary-output writes from an `EngineCore` instance.
-
-    Returns `True` when flushed cleanly (or when object delivery is inactive),
-    and `False` if `timeout_s` expired.
-    """
-    validate_flush_timeout(timeout_s)
-    aux_cfg = engine_core.vllm_config.aux_output_config
-    if aux_cfg.enabled is not True:
-        return True
-    if wait and aux_cfg.object_key_prefix is None:
-        return True
-    if (
-        getattr(engine_core._checkpoint_state, "name", None) == "PREPARED"
-        or getattr(engine_core.model_executor, "_checkpoint_active", False) is True
-    ):
-        return True
-    aux_connector = engine_core.scheduler.aux_output_connector
-    if aux_connector is None:
-        return True
-    metadata = aux_connector.flush_metadata()
-    if metadata is None:
-        return True
-    rpc_timeout = None if not wait or timeout_s is None else max(timeout_s + 5.0, 10.0)
-    rpc_kwargs: dict[str, Any] = {"wait": True, "timeout_s": timeout_s} if wait else {}
-    try:
-        results = engine_core.collective_rpc(
-            "flush_aux_output",
-            timeout=rpc_timeout,
-            args=(metadata,),
-            kwargs=rpc_kwargs or None,
-        )
-    except TimeoutError:
-        return False
-    timed_out = False
-    for item in results or ():
-        if isinstance(item, tuple) and len(item) == 2:
-            worker_timed_out, dropped = item
-            timed_out |= bool(worker_timed_out)
-        else:
-            dropped = item
-        if dropped:
-            aux_connector.objects_dropped(dropped)
-    return not timed_out
 
 
 AuxObjects = list[tuple[str, dict[str, np.ndarray], dict[str, str]]]
@@ -1243,7 +1176,15 @@ class AuxObjectWriter:
     def flush(self, timeout_s: float | None = None) -> None:
         """Wait until all previously queued object writes have completed
         (including Stage-2 RDMA sends and marker settlement)."""
-        validate_flush_timeout(timeout_s)
+        if timeout_s is not None and (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s < 0
+        ):
+            raise ValueError(
+                f"timeout_s must be finite and non-negative, got {timeout_s!r}"
+            )
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
         with self._cond:
             target = self._next_seq
