@@ -41,6 +41,11 @@ def reshape_and_cache_kernel_flash(
     # strides
     key_stride: tl.int64,
     value_stride: tl.int64,
+    key_head_stride: tl.int64,
+    key_dim_stride: tl.int64,
+    value_head_stride: tl.int64,
+    value_dim_stride: tl.int64,
+    slot_mapping_stride: tl.int64,
     block_stride: tl.int64,
     head_stride: tl.int64,
     dim_stride_k: tl.int64,
@@ -49,6 +54,7 @@ def reshape_and_cache_kernel_flash(
     num_heads: tl.constexpr,
     head_size: tl.constexpr,
     block_size: tl.constexpr,
+    num_slots: tl.int64,
     x: tl.constexpr,
     USE_HEAD_MAJOR_LAYOUT: tl.constexpr,
     # >0 writes V interleaved as [Block, Head, Slot//kx, Dim, kx] (head-major
@@ -60,9 +66,9 @@ def reshape_and_cache_kernel_flash(
     TILE_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(axis=0)
-    slot_idx = tl.load(slot_mapping_ptr + token_idx).to(tl.int64)
-    if slot_idx < 0:
-        # Padding token that should be ignored.
+    slot_idx = tl.load(slot_mapping_ptr + token_idx * slot_mapping_stride).to(tl.int64)
+    if slot_idx < 0 or slot_idx >= num_slots:
+        # Padding token or slot past the cache pool that should be ignored.
         return
 
     block_idx = slot_idx // block_size
@@ -71,13 +77,21 @@ def reshape_and_cache_kernel_flash(
     tile_i = tl.program_id(axis=1)
     tile_offs = tl.arange(0, TILE_SIZE)
     tile_pos = tile_i * TILE_SIZE + tile_offs
-    src_key_idx = token_idx * key_stride
-    src_value_idx = token_idx * value_stride
+    # Decompose the tile index back into head and dim coordinates.
+    cur_head = tile_pos // head_size
+    cur_dim = tile_pos % head_size
+    src_key_idx = (
+        token_idx * key_stride
+        + cur_head * key_head_stride
+        + cur_dim * key_dim_stride
+    )
+    src_value_idx = (
+        token_idx * value_stride
+        + cur_head * value_head_stride
+        + cur_dim * value_dim_stride
+    )
 
     if USE_HEAD_MAJOR_LAYOUT:
-        # Decompose the tile index back into head and dim coordinates.
-        cur_head = tile_pos // head_size
-        cur_dim = tile_pos % head_size
         # Value addressing: standard 4D [Block, Head, Dim, Slot], or the
         # interleaved 5D [Block, Head, Slot//kx, Dim, kx] the fused AITER
         # writer emits and the interleaved read path expects.
@@ -106,8 +120,6 @@ def reshape_and_cache_kernel_flash(
             + (cur_dim % x)
         )
     else:
-        cur_head = tile_pos // head_size
-        cur_dim = tile_pos % head_size
         tgt_idx_k = (
             block_idx * block_stride
             + block_offset * page_stride
@@ -118,7 +130,7 @@ def reshape_and_cache_kernel_flash(
 
     # [TILE_SIZE]
     key_load = tl.load(
-        key_ptr + src_key_idx + tile_pos, mask=tile_pos < (num_heads * head_size)
+        key_ptr + src_key_idx, mask=tile_pos < (num_heads * head_size)
     )
     if FP8_KV_CACHE:
         # tl.store will do the correct implicit cast to fp8,
@@ -129,7 +141,7 @@ def reshape_and_cache_kernel_flash(
 
     # [TILE_SIZE]
     value_load = tl.load(
-        value_ptr + src_value_idx + tile_pos, mask=tile_pos < (num_heads * head_size)
+        value_ptr + src_value_idx, mask=tile_pos < (num_heads * head_size)
     )
     if FP8_KV_CACHE:
         if value_load.dtype.is_fp8():
@@ -421,6 +433,12 @@ def triton_reshape_and_cache_flash(
     n = num_heads * head_size
     key_stride = key.stride()[0]
     value_stride = value.stride()[0]
+    key_head_stride = key.stride(1)
+    key_dim_stride = key.stride(2)
+    value_head_stride = value.stride(1)
+    value_dim_stride = value.stride(2)
+    slot_mapping_stride = slot_mapping.stride(0)
+    num_slots = key_cache.shape[0] * block_size
     block_stride = key_cache.stride()[0]
     page_stride = key_cache.stride()[1]
 
@@ -472,6 +490,11 @@ def triton_reshape_and_cache_flash(
         # strides
         key_stride=key_stride,
         value_stride=value_stride,
+        key_head_stride=key_head_stride,
+        key_dim_stride=key_dim_stride,
+        value_head_stride=value_head_stride,
+        value_dim_stride=value_dim_stride,
+        slot_mapping_stride=slot_mapping_stride,
         block_stride=block_stride,
         head_stride=head_stride,
         dim_stride_k=dim_stride_k,
@@ -480,6 +503,7 @@ def triton_reshape_and_cache_flash(
         num_heads=num_heads,
         head_size=head_size,
         block_size=block_size,
+        num_slots=num_slots,
         x=x,
         USE_HEAD_MAJOR_LAYOUT=use_head_major_layout,
         INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,
