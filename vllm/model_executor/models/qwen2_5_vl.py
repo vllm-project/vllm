@@ -362,6 +362,40 @@ class Qwen2_5_VisionAttention(nn.Module):
 
         self.apply_rotary_emb = ApplyRotaryEmb(enforce_enable=True)
 
+    def _apply_qk_rotary_emb(
+        self,
+        qkv: torch.Tensor,
+        rotary_pos_emb_cos: torch.Tensor,
+        rotary_pos_emb_sin: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if HAS_TRITON and qkv.is_cuda and current_platform.is_cuda_alike():
+            from vllm.kernels.triton.fused_vit_rope import fused_vit_neox_rope
+
+            return fused_vit_neox_rope(
+                qkv[:, :, 0],
+                qkv[:, :, 1],
+                rotary_pos_emb_cos,
+                rotary_pos_emb_sin,
+            )
+
+        batch_size, seq_len = qkv.shape[0], qkv.shape[1]
+        qk = qkv[:, :, :2]
+        qk_reshaped = einops.rearrange(
+            qk, "b s two head head_dim -> (two b) s head head_dim", two=2
+        ).contiguous()
+        qk_rotated = self.apply_rotary_emb(
+            qk_reshaped,
+            rotary_pos_emb_cos,
+            rotary_pos_emb_sin,
+        ).view(
+            2,
+            batch_size,
+            seq_len,
+            self.num_attention_heads_per_partition,
+            self.hidden_size_per_attention_head,
+        )
+        return qk_rotated.unbind(dim=0)
+
     def forward(
         self,
         x: torch.Tensor,
@@ -384,36 +418,12 @@ class Qwen2_5_VisionAttention(nn.Module):
         )
 
         if rotary_pos_emb_cos is not None and rotary_pos_emb_sin is not None:
-            if HAS_TRITON and qkv.is_cuda and current_platform.is_cuda_alike():
-                from vllm.kernels.triton.fused_vit_rope import fused_vit_neox_rope
-
-                q, k = fused_vit_neox_rope(
-                    qkv[:, :, 0],
-                    qkv[:, :, 1],
-                    rotary_pos_emb_cos,
-                    rotary_pos_emb_sin,
-                )
-                v = qkv[:, :, 2]
-            else:
-                qk, v = qkv[:, :, :2], qkv[:, :, 2]
-
-                qk_reshaped = einops.rearrange(
-                    qk, "b s two head head_dim -> (two b) s head head_dim", two=2
-                )
-                qk_reshaped = qk_reshaped.contiguous()
-                qk_rotated = self.apply_rotary_emb(
-                    qk_reshaped,
-                    rotary_pos_emb_cos,
-                    rotary_pos_emb_sin,
-                )
-                qk_rotated = qk_rotated.view(
-                    2,
-                    batch_size,
-                    seq_len,
-                    self.num_attention_heads_per_partition,
-                    self.hidden_size_per_attention_head,
-                )
-                q, k = qk_rotated.unbind(dim=0)
+            q, k = self._apply_qk_rotary_emb(
+                qkv,
+                rotary_pos_emb_cos,
+                rotary_pos_emb_sin,
+            )
+            v = qkv[:, :, 2]
         else:
             q, k, v = qkv.unbind(dim=2)
 
