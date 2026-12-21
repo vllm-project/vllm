@@ -392,6 +392,10 @@ class ECMooncakeScheduler:
         now = time.monotonic()
         all_ready = True
         for index, feature in enumerate(request.mm_features):
+            # The caller supplies prompt embeddings locally, even when other
+            # features in the same request expect an encoder push.
+            if feature.modality == "prompt_embeds":
+                continue
             if (
                 feature.mm_position.offset + feature.mm_position.length
                 <= num_computed_tokens
@@ -484,9 +488,14 @@ class ECMooncakeScheduler:
     def update_state_after_free(self, request: Any, index: int) -> None:
         if not self._is_consumer or not getattr(request, "ec_transfer_params", None):
             return
+        self._cancel_feature_transfer(request, index, "encoder-cache free")
+
+    def _cancel_feature_transfer(self, request: Any, index: int, where: str) -> None:
+        if request.mm_features[index].modality == "prompt_embeds":
+            return
         transfer_id = self._request_transfer_id(request, index)
         if transfer_id is None:
-            self._warn_unresolved_transfer_id(request, index, "encoder-cache free")
+            self._warn_unresolved_transfer_id(request, index, where)
             return
         self._queue_cancel(
             transfer_id,
@@ -570,15 +579,7 @@ class ECMooncakeScheduler:
         unneeded = self._unneeded_loads(request) if self._is_consumer else []
         if self._is_consumer and getattr(request, "ec_transfer_params", None):
             for index in range(len(request.mm_features)):
-                transfer_id = self._request_transfer_id(request, index)
-                if transfer_id is None:
-                    self._warn_unresolved_transfer_id(request, index, "request finish")
-                    continue
-                self._queue_cancel(
-                    transfer_id,
-                    mm_hash=request.mm_features[index].identifier,
-                    request_id=request.request_id,
-                )
+                self._cancel_feature_transfer(request, index, "request finish")
         now = time.monotonic()
         for mm_hash in unneeded:
             self._transfers.expire_loaded(mm_hash, now)

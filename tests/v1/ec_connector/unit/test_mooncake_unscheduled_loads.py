@@ -37,6 +37,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
 from vllm.distributed.ec_transfer.ec_connector.mooncake.state import (
     SchedulerTransferState,
 )
+from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.utils.network_utils import get_open_port
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ECConnectorOutput
@@ -85,6 +86,12 @@ class _NoEvents:
         pass
 
 
+def mock_mooncake_transfer(monkeypatch):
+    for mod in (scheduler_mod, worker_mod):
+        monkeypatch.setattr(mod, "ensure_mooncake_available", lambda: None)
+    monkeypatch.setattr(worker_mod, "MooncakeTransfer", _FakeTransfer)
+
+
 @pytest.fixture
 def ec(monkeypatch):
     cfg = config_mod.MooncakeECConfig(
@@ -102,9 +109,7 @@ def ec(monkeypatch):
     monkeypatch.setattr(
         config_mod.MooncakeECConfig, "from_vllm_config", classmethod(lambda c, v: cfg)
     )
-    for mod in (scheduler_mod, worker_mod):
-        monkeypatch.setattr(mod, "ensure_mooncake_available", lambda: None)
-    monkeypatch.setattr(worker_mod, "MooncakeTransfer", _FakeTransfer)
+    mock_mooncake_transfer(monkeypatch)
     monkeypatch.setattr(worker_mod, "get_ip", lambda: "127.0.0.1")
     vllm_config = SimpleNamespace(model_config=None)
 
@@ -185,9 +190,11 @@ def _request(request_id, *items):
     return SimpleNamespace(
         request_id=request_id,
         mm_features=[
-            SimpleNamespace(
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
                 identifier=mm_hash,
-                mm_position=SimpleNamespace(offset=10 * i, length=10),
+                mm_position=PlaceholderRange(offset=10 * i, length=10),
             )
             for i, (mm_hash, _) in enumerate(items)
         ],
@@ -198,6 +205,27 @@ def _request(request_id, *items):
             ]
         },
     )
+
+
+def test_mixed_prompt_embeds_only_wait_for_image(ec):
+    req = _request("r", ("h", "t"))
+    req.mm_features.append(
+        MultiModalFeatureSpec(
+            data=None,
+            modality="prompt_embeds",
+            identifier="local",
+            mm_position=PlaceholderRange(offset=10, length=3),
+        )
+    )
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.push("t", "h")
+    assert not ec.sched.ensure_cache_available(req, 0)
+    ec.step()
+    assert ec.sched.ensure_cache_available(req, 0)
+
+    # If cancelled before allocation, only the image needs to be dropped.
+    ec.sched.request_finished(req)
+    assert ec.step().dropped == ["h"]
 
 
 def test_request_failing_before_scheduling_frees_its_slots(ec):
