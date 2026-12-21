@@ -51,7 +51,6 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.repo_utils import hf_api
-from vllm.utils.cache import CacheInfo
 from vllm.v1.engine.async_llm import AsyncLLM
 
 BATCH_SIZE = 16  # tensors per `load_weights` call, as one transfer chunk
@@ -174,11 +173,12 @@ def _inspect(worker, keep_storages: bool = False) -> tuple[dict, dict, bool]:
     return digests, ptrs, any(n in tensors and n in digests for n in off_registry)
 
 
-def _lora_cache_info(worker, adapter_id: int) -> tuple[int, CacheInfo]:
+def _lora_cache_info(worker, adapter_id: int) -> tuple[int, int, int]:
     """Observe the resident adapter without another counted cache lookup."""
     manager = worker.model_runner.get_model().lora_manager
     cache = manager._registered_adapters
-    return id(cache.cache[adapter_id]), cache.stat()
+    info = cache.stat()
+    return id(cache.cache[adapter_id]), info.hits, info.total
 
 
 def _safetensors(folder: str) -> list[str]:
@@ -576,11 +576,9 @@ async def test_refit_equals_fresh(
         cold_a, ptrs, walked = zip(*await _rpc(engine, _inspect, True))
         result["walk_found_off_registry"] = list(walked)
         if lora_request is not None:
-            cache_info = await _rpc(
-                engine, _lora_cache_info, lora_request.lora_int_id
-            )
+            cache_info = await _rpc(engine, _lora_cache_info, lora_request.lora_int_id)
             assert len(cache_info) == case.num_gpus
-            assert all(info.total > 0 for _, info in cache_info), cache_info
+            assert all(total > 0 for _, _, total in cache_info), cache_info
         # each reload changes every tensor that differs between A and B, and
         # the second runs on what the first left behind
         tokens: dict[str, list] = {}
@@ -609,10 +607,11 @@ async def test_refit_equals_fresh(
                     engine, _lora_cache_info, lora_request.lora_int_id
                 )
                 assert len(after_generate) == case.num_gpus
-                for (old_id, old), (new_id, new) in zip(cache_info, after_generate):
+                for old, new in zip(cache_info, after_generate):
+                    old_id, old_hits, old_total = old
+                    new_id, hits, total = new
                     assert new_id == old_id, (name, old_id, new_id)
-                    delta = new - old
-                    assert delta.hits == delta.total > 0, (name, delta)
+                    assert hits - old_hits == total - old_total > 0, (name, old, new)
                 cache_info = after_generate
             digests, moved, _ = zip(*await _rpc(engine, _inspect))
             differs[name] = list(map(_diff, expected, digests))
