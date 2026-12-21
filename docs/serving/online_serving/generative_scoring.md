@@ -18,6 +18,21 @@ This endpoint is automatically available when the server is started with a gener
 4. **Softmax Normalization**: Applies softmax over only the label tokens (when `apply_softmax=true`)
 5. **Score**: Returns the normalized probability of the first label token
 
+### Sharing the query across items
+
+When the items share instructions or conversation history, put that content in
+`query`, pass the individual questions in `items` and leave `item_first=false`.
+The Python server can send the shared token IDs once to EngineCore and collect
+the label log probabilities together. Each item still runs as an independent
+request. Results follow input order, and prompt usage counts the query once per
+item. Changes in batch composition can affect numerical results.
+
+Grouping requires multiple items, a nonempty query and a single engine
+running in text-only mode. Each prompt must fit without truncation. Models
+with multimodal inputs enabled use individual reads even for text queries.
+Other cases that use individual reads include LoRA, explicit data-parallel
+routing, tracing and request logging.
+
 ## Finding Token IDs
 
 To find the token IDs for your labels, use the tokenizer:

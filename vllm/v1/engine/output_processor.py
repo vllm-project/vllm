@@ -34,6 +34,7 @@ from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
+from vllm.v1.engine.generative_scoring import ScoringOutputCollector
 from vllm.v1.engine.logprobs import LogprobsProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import (
@@ -198,7 +199,7 @@ class RequestState:
         detokenizer: IncrementalDetokenizer | None,
         max_tokens_param: int | None,
         arrival_time: float,
-        queue: RequestOutputCollector | None,
+        queue: RequestOutputCollector | ScoringOutputCollector | None,
         collect_stats: bool,
         stream_interval: int,
         top_p: float | None = None,
@@ -303,7 +304,7 @@ class RequestState:
         prompt: str | None,
         parent_req: ParentRequest | None,
         request_index: int,
-        queue: RequestOutputCollector | None,
+        queue: RequestOutputCollector | ScoringOutputCollector | None,
         collect_stats: bool,
         stream_interval: int,
     ) -> "RequestState":
@@ -325,14 +326,17 @@ class RequestState:
             if sampling_params.stream_interval is not None:
                 # clamp to the engine-level stream interval.
                 stream_interval = max(sampling_params.stream_interval, stream_interval)
-            logprobs_processor = LogprobsProcessor.from_new_request(
-                tokenizer=tokenizer,
-                request=request,
-            )
-            detokenizer = IncrementalDetokenizer.from_new_request(
-                tokenizer=tokenizer,
-                request=request,
-            )
+            if isinstance(queue, ScoringOutputCollector):
+                logprobs_processor = detokenizer = None
+            else:
+                logprobs_processor = LogprobsProcessor.from_new_request(
+                    tokenizer=tokenizer,
+                    request=request,
+                )
+                detokenizer = IncrementalDetokenizer.from_new_request(
+                    tokenizer=tokenizer,
+                    request=request,
+                )
             max_tokens_param = sampling_params.max_tokens
             top_p = sampling_params.top_p
             n = sampling_params.n
@@ -371,6 +375,8 @@ class RequestState:
             stream_input=request.resumable,
             remote_prefill_cached_tokens=remote_prefill_cached_tokens,
         )
+        if request.prompt_suffix_token_ids is not None:
+            state.prompt_len += len(request.prompt_suffix_token_ids[request_index])
         if state.stats is not None and sampling_params is not None:
             state.stats.is_watermarked = bool(sampling_params.watermarking)
             state.stats.is_watermark_skipped = sampling_params._watermarking_skipped
@@ -704,7 +710,7 @@ class OutputProcessor:
         prompt: str | None,
         parent_req: ParentRequest | None = None,
         request_index: int = 0,
-        queue: RequestOutputCollector | None = None,
+        queue: RequestOutputCollector | ScoringOutputCollector | None = None,
     ) -> None:
         request_id = request.request_id
         req_state = self.request_states.get(request_id)
@@ -839,17 +845,31 @@ class OutputProcessor:
                 req_state.spec_decode_metrics = engine_core_output.spec_decode_metrics
 
             request_error = None
-            if (
-                req_state.detokenizer is None
-                and engine_core_output.mm_cache_miss_hashes
-                and finish_reason == FinishReason.ERROR
-            ):
-                request_error = RequestError(
-                    code="multimodal_cache_miss",
-                    message="Multi-modal processor cache miss.",
-                    retryable=True,
-                )
-                pooling_output = EMPTY_CPU_TENSOR
+            if req_state.detokenizer is None:
+                if isinstance(req_state.queue, ScoringOutputCollector):
+                    if finish_reason is not None:
+                        req_state.queue.collect_item(
+                            req_state.request_index,
+                            engine_core_output,
+                            packed_logprobs,
+                            output_idx,
+                        )
+                        self._finish_request(req_state)
+                        self._update_stats_from_finished(
+                            req_state, finish_reason, iteration_stats
+                        )
+                    continue
+
+                if (
+                    engine_core_output.mm_cache_miss_hashes
+                    and finish_reason == FinishReason.ERROR
+                ):
+                    request_error = RequestError(
+                        code="multimodal_cache_miss",
+                        message="Multi-modal processor cache miss.",
+                        retryable=True,
+                    )
+                    pooling_output = EMPTY_CPU_TENSOR
 
             if pooling_output is None:
                 assert req_state.detokenizer is not None

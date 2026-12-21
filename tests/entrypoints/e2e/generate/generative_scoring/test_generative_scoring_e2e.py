@@ -100,6 +100,36 @@ class TestGenerativeScoringAPI:
         data = response.json()
         assert len(data["data"]) == 5
 
+    def test_invalid_item_token(self, server: RemoteOpenAIServer):
+        response = requests.post(
+            server.url_for("generative_scoring"),
+            json={
+                "model": MODEL_NAME,
+                "query": [100, 101, 102],
+                "items": [[123], [-1]],
+                "label_token_ids": [9454, 2753],
+            },
+        )
+        assert response.status_code == 400, response.text
+
+    def test_shared_prefix_exceeds_max_num_seqs(self, server: RemoteOpenAIServer):
+        """A group larger than max_num_seqs must return every item in order."""
+        url = server.url_for("generative_scoring")
+        items = [[123], [456, 789]] * 17
+        body = {
+            "model": MODEL_NAME,
+            "query": [100, 101, 102],
+            "items": items,
+            "label_token_ids": [9454, 2753],
+            "apply_softmax": False,
+        }
+        response = requests.post(url, json=body, timeout=60)
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert [row["index"] for row in data["data"]] == list(range(len(items)))
+        assert data["usage"]["prompt_tokens"] == sum(3 + len(item) for item in items)
+        assert data["usage"]["completion_tokens"] == len(items)
+
     @pytest.mark.asyncio
     async def test_validation_missing_label_token_ids(self, server: RemoteOpenAIServer):
         """Test that missing label_token_ids returns a validation error."""

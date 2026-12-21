@@ -27,9 +27,10 @@ from vllm.entrypoints.serve.engine.protocol import (
 )
 from vllm.entrypoints.serve.engine.serving import BaseServing
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
-from vllm.exceptions import GenerationError
-from vllm.inputs import EngineInput, tokens_input
+from vllm.exceptions import GenerationError, VLLMClientError
+from vllm.inputs import TokensInput, tokens_input
 from vllm.logger import init_logger
+from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import random_uuid
@@ -255,54 +256,17 @@ class ServingGenerativeScoring(BaseServing):
         request_id = f"generative-scoring-{base_id}"
         created_time = int(time.time())
 
-        # Build prompts for each item
         try:
-            engine_inputs, prompt_token_counts = await self._build_prompts(
-                request, tokenizer, self.model_config.max_model_len
-            )
-        except (ValueError, TypeError) as e:
-            logger.exception("Error building prompts")
-            return self.create_error_response(e)
-
-        # Request label scores by ID so the top-k logprobs limit does not apply.
-        sampling_params = SamplingParams(
-            max_tokens=1,
-            logprob_token_ids=request.label_token_ids,
-            n=1,
-            watermarking=False,
-        )
-
-        # Get trace headers
-        trace_headers = (
-            None
-            if raw_request is None
-            else await self._get_trace_headers(raw_request.headers)
-        )
-
-        for i, engine_input in enumerate(engine_inputs):
-            self._log_inputs(
-                f"{request_id}-{i}",
-                engine_input,
-                params=sampling_params,
-                lora_request=lora_request,
-            )
-
-        try:
-            reads = await next_token_label_reads(
-                self.engine_client,
-                engine_inputs,
-                [sampling_params] * len(engine_inputs),
-                request_id,
-                lora_request=lora_request,
-                trace_headers=trace_headers,
-                priority=request.priority,
-                data_parallel_rank=self._get_data_parallel_rank(raw_request),
+            (
+                item_label_logprobs,
+                total_prompt_tokens,
+                total_completion_tokens,
+            ) = await self._score_items(
+                request, request_id, tokenizer, lora_request, raw_request
             )
         except asyncio.CancelledError:
             return self.create_error_response("Client disconnected")
-        except ValueError as e:
-            return self.create_error_response(e)
-        except GenerationError as e:
+        except (ValueError, TypeError, VLLMClientError, GenerationError) as e:
             return self.create_error_response(e)
         except Exception as e:
             logger.exception("Error during generation")
@@ -310,11 +274,9 @@ class ServingGenerativeScoring(BaseServing):
 
         # Process results to extract label token probabilities
         item_results: list[GenerativeScoringItemResult] = []
-        total_prompt_tokens = 0
-        total_completion_tokens = 0
 
-        for i, read in enumerate(reads):
-            label_logprobs = dict(zip(request.label_token_ids, read.logprobs))
+        for i, logprobs in enumerate(item_label_logprobs):
+            label_logprobs = dict(zip(request.label_token_ids, logprobs))
 
             # Compute probabilities based on apply_softmax setting
             token_probs = self._compute_probabilities(
@@ -333,10 +295,6 @@ class ServingGenerativeScoring(BaseServing):
                 )
             )
 
-            # Update token counts
-            total_prompt_tokens += prompt_token_counts[i]
-            total_completion_tokens += len(read.result.outputs[0].token_ids)
-
         # Build response
         model_name = self.models.model_name(lora_request)
         response = GenerativeScoringResponse(
@@ -353,66 +311,122 @@ class ServingGenerativeScoring(BaseServing):
 
         return response
 
-    async def _build_prompts(
+    async def _score_items(
         self,
         request: GenerativeScoringRequest,
+        request_id: str,
         tokenizer: TokenizerLike,
-        max_model_len: int,
-    ) -> tuple[list[EngineInput], list[int]]:
-        """Build prompts by concatenating query and items.
+        lora_request: LoRARequest | None,
+        raw_request: Request | None,
+    ) -> tuple[list[list[float]], int, int]:
+        """Return ordered label logprobs, prompt tokens and completion tokens."""
+        # Request label scores by ID so the top-k logprobs limit does not apply.
+        sampling_params = SamplingParams(
+            max_tokens=1,
+            logprob_token_ids=request.label_token_ids,
+            n=1,
+            watermarking=False,
+        )
 
-        Uses the Renderer's tokenizer to tokenize text inputs, then
-        creates EngineInput via tokens_input() for engine consumption.
+        # Get trace headers
+        trace_headers = (
+            None
+            if raw_request is None
+            else await self._get_trace_headers(raw_request.headers)
+        )
 
-        Args:
-            request: The request containing query, items, and settings.
-            tokenizer: The tokenizer to use.
-            max_model_len: Maximum model context length for truncation.
-
-        Returns:
-            Tuple of (list of EngineInput, list of prompt token counts).
-
-        """
-        # Tokenize query if it's a string
-        if isinstance(request.query, str):
-            query_token_ids = tokenizer.encode(
-                request.query,
-                add_special_tokens=request.add_special_tokens,
+        query_token_ids, item_token_ids = self._tokenize_query_and_items(
+            request, tokenizer
+        )
+        data_parallel_rank = self._get_data_parallel_rank(raw_request)
+        if (
+            len(item_token_ids) > 1
+            and not request.item_first
+            and lora_request is None
+            and data_parallel_rank is None
+            and trace_headers is None
+            and self.request_logger is None
+        ):
+            logprobs = await self.engine_client.get_shared_prefix_logprobs(
+                request_id,
+                query_token_ids,
+                item_token_ids,
+                sampling_params,
+                cache_salt=request.cache_salt,
+                priority=request.priority,
             )
-        else:
-            query_token_ids = request.query
-
-        engine_inputs: list[EngineInput] = []
-        prompt_token_counts: list[int] = []
-
-        for item in request.items:
-            # Tokenize item if it's a string
-            if isinstance(item, str):
-                # Don't add special tokens for items to avoid duplicate BOS/EOS
-                item_token_ids = tokenizer.encode(
-                    item,
-                    add_special_tokens=False,
+            if logprobs is not None:
+                num_items = len(item_token_ids)
+                prompt_tokens = len(query_token_ids) * num_items + sum(
+                    map(len, item_token_ids)
                 )
-            else:
-                item_token_ids = item
+                return logprobs, prompt_tokens, num_items
 
-            # Concatenate based on item_first setting
-            if request.item_first:
-                prompt_token_ids = item_token_ids + query_token_ids
-            else:
-                prompt_token_ids = query_token_ids + item_token_ids
+        engine_inputs = self._build_prompts(request, query_token_ids, item_token_ids)
+        for i, engine_input in enumerate(engine_inputs):
+            self._log_inputs(
+                f"{request_id}-{i}",
+                engine_input,
+                params=sampling_params,
+                lora_request=lora_request,
+            )
+        reads = await next_token_label_reads(
+            self.engine_client,
+            engine_inputs,
+            [sampling_params] * len(engine_inputs),
+            request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=request.priority,
+            data_parallel_rank=data_parallel_rank,
+        )
+        return (
+            [read.logprobs for read in reads],
+            sum(len(prompt["prompt_token_ids"]) for prompt in engine_inputs),
+            sum(len(read.result.outputs[0].token_ids) for read in reads),
+        )
 
-            # Truncate to max_model_len - 1 to leave room for 1 output token
-            max_prompt_len = max_model_len - 1
+    @staticmethod
+    def _tokenize_query_and_items(
+        request: GenerativeScoringRequest,
+        tokenizer: TokenizerLike,
+    ) -> tuple[list[int], list[list[int]]]:
+        query_token_ids = (
+            tokenizer.encode(
+                request.query, add_special_tokens=request.add_special_tokens
+            )
+            if isinstance(request.query, str)
+            else request.query
+        )
+        # Avoid a second BOS when concatenating the item with the query.
+        item_token_ids = [
+            tokenizer.encode(item, add_special_tokens=False)
+            if isinstance(item, str)
+            else item
+            for item in request.items
+        ]
+        return query_token_ids, item_token_ids
+
+    def _build_prompts(
+        self,
+        request: GenerativeScoringRequest,
+        query_token_ids: list[int],
+        item_token_ids: list[list[int]],
+    ) -> list[TokensInput]:
+        max_prompt_len = self.model_config.max_model_len - 1
+        engine_inputs: list[TokensInput] = []
+        for token_ids in item_token_ids:
+            prompt_token_ids = (
+                token_ids + query_token_ids
+                if request.item_first
+                else query_token_ids + token_ids
+            )
             if len(prompt_token_ids) > max_prompt_len:
                 prompt_token_ids = prompt_token_ids[:max_prompt_len]
-
             engine_inputs.append(
                 tokens_input(prompt_token_ids, cache_salt=request.cache_salt)
             )
-            prompt_token_counts.append(len(prompt_token_ids))
-
-        return engine_inputs, prompt_token_counts
+        return engine_inputs
 
     def _compute_probabilities(
         self,

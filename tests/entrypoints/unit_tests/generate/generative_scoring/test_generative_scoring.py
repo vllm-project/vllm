@@ -78,6 +78,7 @@ def _create_mock_engine():
     """Create a mock AsyncLLM engine."""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.get_tokenizer.return_value = get_tokenizer(MODEL_NAME)
+    mock_engine.get_shared_prefix_logprobs.return_value = None
     mock_engine.errored = False
     mock_engine.model_config = MockModelConfig()
     mock_engine.input_processor = MagicMock()
@@ -265,7 +266,6 @@ class TestValidation:
 class TestPromptBuilding:
     """Tests for prompt construction and item ordering."""
 
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "item_first,expected",
         [
@@ -274,7 +274,7 @@ class TestPromptBuilding:
         ],
         ids=["query_first", "item_first"],
     )
-    async def test_item_ordering(self, item_first, expected):
+    def test_item_ordering(self, item_first, expected):
         """Test that item_first flag controls prompt concatenation order."""
         mock_engine = _create_mock_engine()
         serving = _create_serving(mock_engine)
@@ -285,12 +285,13 @@ class TestPromptBuilding:
             label_token_ids=[500, 501],
             item_first=item_first,
         )
-        engine_inputs, _ = await serving._build_prompts(
-            request, MagicMock(), max_model_len=4096
+        query_token_ids, item_token_ids = serving._tokenize_query_and_items(
+            request, mock_engine.renderer.tokenizer
         )
+        engine_inputs = serving._build_prompts(request, query_token_ids, item_token_ids)
 
         for i, exp in enumerate(expected):
-            assert engine_inputs[i]["prompt_token_ids"] == exp  # type: ignore[typeddict-item]
+            assert engine_inputs[i]["prompt_token_ids"] == exp
 
 
 class TestGeneration:

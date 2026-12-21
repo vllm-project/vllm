@@ -39,7 +39,7 @@ from vllm.exceptions import (
     VLLMClientError,
     VLLMValidationError,
 )
-from vllm.inputs import EngineInput, PromptType
+from vllm.inputs import EngineInput, PromptType, tokens_input
 from vllm.logger import configure_logging_if_needed, init_logger
 from vllm.lora.dp_manager import create_dp_lora_manager
 from vllm.lora.request import LoRARequest
@@ -71,6 +71,11 @@ from vllm.v1.engine.exceptions import (
     EngineGenerateError,
     EngineSleepingError,
     EngineUnhealthyError,
+)
+from vllm.v1.engine.generative_scoring import (
+    ScoringOutputCollector,
+    get_shared_prefix_request_id,
+    supports_shared_prefix_scoring,
 )
 from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import (
@@ -767,6 +772,67 @@ class AsyncLLM(EngineClient):
                 "for pooling models, n > 1, request_kind = FINAL_ONLY "
                 "or with stop strings."
             )
+
+    async def get_shared_prefix_logprobs(
+        self,
+        request_id: str,
+        query_token_ids: list[int],
+        item_token_ids: list[list[int]],
+        sampling_params: SamplingParams,
+        cache_salt: str | None,
+        priority: int,
+    ) -> list[list[float]] | None:
+        """Return label logprobs in item order, or None for individual reads."""
+        if (
+            not supports_shared_prefix_scoring(self.vllm_config)
+            or self.output_processor.tracing_enabled
+            or sampling_params.max_tokens != 1
+            or sampling_params.n != 1
+            or not sampling_params.logprob_token_ids
+            or not query_token_ids
+            or len(item_token_ids) < 2
+            or len(query_token_ids) + max(map(len, item_token_ids))
+            >= self.model_config.max_model_len
+        ):
+            return None
+
+        # The input processor only sees the shared part. Validate every item
+        # against the same vocabulary before sending anything to EngineCore.
+        for token_ids in item_token_ids:
+            self.renderer.validate_token_ids(token_ids)
+        scoring_request = self.input_processor.process_inputs(
+            request_id,
+            tokens_input(query_token_ids, cache_salt=cache_salt),
+            sampling_params,
+            supported_tasks=await self.get_supported_tasks(),
+            priority=priority,
+        )
+        self.input_processor.assign_request_id(scoring_request)
+        scoring_request.prompt_suffix_token_ids = item_token_ids
+        self._run_output_handler()
+        self.check_admission(len(item_token_ids), request_id)
+
+        collector = ScoringOutputCollector(
+            sampling_params.logprob_token_ids, len(item_token_ids)
+        )
+        child_request_ids: list[str] = []
+        try:
+            for item_idx in range(len(item_token_ids)):
+                child_request = copy(scoring_request)
+                child_request.request_id = get_shared_prefix_request_id(
+                    scoring_request.request_id, item_idx
+                )
+                child_request.external_req_id = f"{request_id}-{item_idx}"
+                self.output_processor.add_request(
+                    child_request, None, request_index=item_idx, queue=collector
+                )
+                child_request_ids.append(child_request.request_id)
+            await self.engine_core.add_request_async(scoring_request)
+            return await collector.future
+        except BaseException:
+            collector.future.cancel()
+            await self.abort(child_request_ids, internal=True)
+            raise
 
     # TODO: we should support multiple prompts in one call, as you
     # can do with LLM.generate. So that for multi-prompt completion
