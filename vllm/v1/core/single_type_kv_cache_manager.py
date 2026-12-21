@@ -1470,13 +1470,20 @@ class _TailBackedSlidingWindowManager(SlidingWindowManager):
             max_model_len,
         )
         assert window_blocks is not None
-        tail_blocks = (
-            cdiv(params.tail_tokens + params.num_lookahead_tokens, block_size) + 1
-        )
+        tail_blocks = cls.tail_blocks(config, block_size)
         sparse_blocks = (params.max_in_flight_steps + 1) * tail_blocks + (
             cls._max_boundary_blocks(params, block_size)
         )
         return min(window_blocks, sparse_blocks)
+
+    @classmethod
+    def tail_blocks(cls, config: ManagerConfig, block_size: int) -> int:
+        """Blocks of one tail: what a request holds outside prefill. Each
+        prefill chunk in flight backs one more, up to the chunk's length.
+        +1 because the tail may not start on a block boundary."""
+        params = config.params
+        assert isinstance(params, _TailBackedSlidingWindowManager.Params)
+        return cdiv(params.tail_tokens + params.num_lookahead_tokens, block_size) + 1
 
     def __init__(self, kv_cache_group: KVCacheGroup, **kwargs) -> None:
         super().__init__(kv_cache_group, **kwargs)
