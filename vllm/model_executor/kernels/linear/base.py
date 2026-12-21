@@ -7,6 +7,7 @@ from typing import Any, ClassVar, Generic, Self, TypeVar
 
 import torch
 
+from vllm.config.kernel import LinearBackend
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
 
@@ -121,6 +122,9 @@ _LinearConfigT = TypeVar("_LinearConfigT")
 class LinearKernel(ABC, Generic[_LinearConfigT]):
     """Base class of every quantized linear kernel."""
 
+    # The `--linear-backend` value that selects this kernel, if any.
+    backend: ClassVar[LinearBackend | None] = None
+
     def __init__(self, config: _LinearConfigT) -> None:
         assert self.can_implement(config)[0]
         assert self.is_supported()[0]
@@ -145,6 +149,13 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
     def supports_batch_invariance(cls) -> bool:
         """Whether a row's output is independent of the other rows in the batch."""
         return False
+
+    @classmethod
+    def _supports_quant_scheme(
+        cls, weight_key: QuantKey | None, activation_key: QuantKey | None
+    ) -> bool:
+        """Whether the kernel implements `weight_key` x `activation_key`."""
+        raise NotImplementedError
 
     @classmethod
     def executed_activation_key(
