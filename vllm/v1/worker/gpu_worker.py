@@ -1175,6 +1175,7 @@ class Worker(WorkerBase):
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
+        self._maybe_activate_jit_monitor()
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1399,7 +1400,11 @@ class Worker(WorkerBase):
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
-        self._maybe_activate_jit_monitor()
+        # Under extensible KV cache, final block commitment and deferred AV
+        # profiling still run in `extend_kv_cache()`, which activates the
+        # monitor once they succeed.
+        if not self.cache_config.enable_extensible_kv_cache:
+            self._maybe_activate_jit_monitor()
 
         # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
         # then refreeze so that GC won't scan static objects (model weights, KV caches,
