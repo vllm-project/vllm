@@ -343,6 +343,9 @@ class LocalLayout:
             ("send_hist", NUM_EXPERTS * 4, LINE),
             # DispatchSort CTAs whose pairs are in send_hist
             ("hist_arrive", 4, LINE),
+            # [cap][TOPK] experts of this rank's tokens when DispatchSort
+            # routes them, for Combine
+            ("topk_ids", cap * TOPK * 4, LINE),
         )
         return {**offs, "nbytes": round_up(end, LINE)}
 
@@ -449,6 +452,10 @@ class LocalLayout:
     @property
     def hist_arrive(self) -> int:
         return self._off["hist_arrive"]
+
+    @property
+    def topk_ids(self) -> int:
+        return self._off["topk_ids"]
 
     @property
     def nbytes(self) -> int:

@@ -87,6 +87,13 @@ def ld_b64(addr, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def ld_u8(addr, *, loc=None, ip=None):
+    return Int32(
+        _asm(T.i32(), [_i64(addr, loc, ip)], "ld.global.u8 $0, [$1];", "=r,l", loc, ip)
+    )
+
+
+@dsl_user_op
 def ld_volatile_b32(addr, *, loc=None, ip=None):
     return Int32(
         _asm(

@@ -11,10 +11,12 @@ GEMMs (TcGemm with its own tables skips the sort) and, for FC2's direct
 writes, counts each row's local pairs. With the streaming dispatch it
 exchanges only the routing and `DispatchPush`, run by FC1's first CTAs, sends
 the rows. The Lamport dispatch stores the rows into the receivers' armed
-landing rows and does not wait: TcGemm polls them.
+landing rows and does not wait: TcGemm polls them. Every variant takes the
+top-k ids and weights or routes each token from its router logits itself.
 """
 
 import copy
+import math
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -55,6 +57,30 @@ SLOT_BYTES = X_BYTES + SF_BYTES  # 1440
 BLOCKS_PER_LANE = SF_BYTES // 32  # 5 blocks of 16 elements per lane
 X_VECS = X_BYTES // 16
 SLOT_VECS = SLOT_BYTES // 16
+# bf16 router logits of a lane's experts, in 32-bit words
+LOGITS_PER_LANE = NUM_EXPERTS // 32
+LOGIT_WORDS = LOGITS_PER_LANE // 2
+LOG2E = math.log2(math.e)
+_HI16 = -0x10000
+
+
+def _sort_desc(xs):
+    """`xs` (a power-of-two count of distinct ints) in descending order:
+    Batcher's odd-even merge sort, unrolled at trace time."""
+    xs = list(xs)
+    n = len(xs)
+    p = 1
+    while p < n:
+        k = p
+        while k >= 1:
+            for j in range(k % p, n - k, 2 * k):
+                for i in range(min(k, n - j - k)):
+                    a, b = xs[i + j], xs[i + j + k]
+                    if (i + j) // (2 * p) == (i + j + k) // (2 * p):
+                        xs[i + j], xs[i + j + k] = cutlass.max(a, b), cutlass.min(a, b)
+            k //= 2
+        p *= 2
+    return xs
 
 
 class DispatchSort:
@@ -76,11 +102,17 @@ class DispatchSort:
         pair_order: bool = False,
         sort: bool = True,
         lamport_rows: int = 0,
+        routes: bool = False,
     ):
         self.cap = cap
         self.geo = geo
         self.num_ctas = num_ctas
         self.pdl = pdl
+        # Each token's warp routes it from its bf16 router logits at `ids`
+        # (softmax top-k, renormalized; no experts for the rows flagged in the
+        # DP padding mask at `w`, if any) instead of reading its top-k ids and
+        # weights, and writes the ids to `topk_ids` for Combine.
+        self.routes = routes
         # > 0: the Lamport dispatch of this many token slots per source
         # (TcGemm's own-table rows), see `_lamport`.
         self.lamport_rows = lamport_rows
@@ -229,8 +261,16 @@ class DispatchSort:
         while i < self.geo.max_segs:
             ptx.sts_b32(s_seg + i * 4, 0)
             i += self.threads
-        if cutlass.const_expr(self.stream_group > 0):
-            # every warp counts its tokens into s_seg from its first token on
+        # routed pairs are counted per expert in the token loop
+        count = self.routes and self.sort
+        if cutlass.const_expr(count):
+            i = tidx
+            while i < NUM_EXPERTS:
+                ptx.sts_b32(s_send + i * 4, 0)
+                i += self.threads
+        if cutlass.const_expr(self.stream_group > 0 or count):
+            # every warp counts its tokens into s_seg / s_send from its first
+            # token on
             cute.arch.barrier()
 
         # ------------------------------------------------------------------
@@ -243,20 +283,36 @@ class DispatchSort:
         t = bidx * self.WARPS + warp
         if cutlass.const_expr(self.sort):
             if warp == self.WARPS:
-                self._send_counts(ids, m, lws, pb, rank, s_send, rh_o)
+                if cutlass.const_expr(not self.routes):
+                    self._send_counts(ids, m, lws, pb, rank, s_send, rh_o)
                 t = m
+        if cutlass.const_expr(self.routes):
+            # the next token's logits load during this token
+            ahead = cute.make_rmem_tensor(LOGIT_WORDS, Int32)
+            if t < m:
+                _fill(ahead, self._logits(ids, t, lane))
         while t < m:
             my_id = Int32(-1)
             my_w = Int32(0)
-            if lane < TOPK:
-                my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
-                my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
+            if cutlass.const_expr(not self.routes):
+                if lane < TOPK:
+                    my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
+                    my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
             src = hs + Int64(t) * ROW_BYTES
             raw = []
             for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
                 b = lane + 32 * j
                 raw.append(ptx_mem.ld_global_v4(src + b * 32))
                 raw.append(ptx_mem.ld_global_v4(src + b * 32 + 16))
+            if cutlass.const_expr(self.routes):
+                words = [ahead[j] for j in range(LOGIT_WORDS)]
+                nxt = t + self.num_ctas * self.WARPS
+                if nxt < m:
+                    _fill(ahead, self._logits(ids, nxt, lane))
+                my_id, my_w = self._route(words, w, t, lane, lws)
+                if cutlass.const_expr(count):
+                    if my_id >= 0:
+                        ptx.atom_add_shared(s_send + my_id * 4, 1)
             dst_rank = Int32(self.geo.num_ranks)
             if lane < TOPK:
                 dst_rank = my_id // self.geo.local_experts
@@ -316,6 +372,10 @@ class DispatchSort:
                 for d in cutlass.range_constexpr(self.geo.num_ranks):
                     ptx.st_b32(pb[d] + rm_o + rank * 4, m)
         cute.arch.barrier()
+        if cutlass.const_expr(count):
+            if warp == self.WARPS:
+                self._forward_counts(lws, pb, rank, s_send, rh_o)
+            cute.arch.barrier()
         if cutlass.const_expr(self.stream_group > 0):
             i = tidx
             while i < self.num_segs:
@@ -548,16 +608,21 @@ class DispatchSort:
             on = Int32(t < m)
             my_id = Int32(NO_EXPERT)
             my_w = Int32(0)
-            if on != 0:
-                if lane < TOPK:
-                    my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
-                    my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
+            if cutlass.const_expr(not self.routes):
+                if on != 0:
+                    if lane < TOPK:
+                        my_id = ptx.ld_b32(ids + Int64(t * TOPK + lane) * 4)
+                        my_w = ptx.ld_b32(w + Int64(t * TOPK + lane) * 4)
             src = hs + Int64(t) * ROW_BYTES
             raw = []
             for j in cutlass.range_constexpr(BLOCKS_PER_LANE):
                 b = lane + 32 * j
                 raw.append(ptx.ld_v4_pred(src + b * 32, on))
                 raw.append(ptx.ld_v4_pred(src + b * 32 + 16, on))
+            if cutlass.const_expr(self.routes):
+                if on != 0:
+                    words = self._logits(ids, t, lane)
+                    my_id, my_w = self._route(words, w, t, lane, lws)
             if my_id == DISPATCH_SENTINEL:
                 my_id = Int32(NO_EXPERT)
             row = Int64(rank * L + t)
@@ -628,10 +693,8 @@ class DispatchSort:
 
     @cute.jit
     def _send_counts(self, ids, m, lws, pb, rank, s_send, rh_o):
-        """Counting warp: this CTA's chunk of this rank's pairs per expert into
-        send_hist; the last CTA's counting warp forwards each rank its slice
-        into rhist[rank] there (set `rh_o`) and clears send_hist."""
-        ll = self.ll
+        """Counting warp: this CTA's chunk of this rank's pairs per expert
+        into s_send, then `_forward_counts`."""
         bidx, _, _ = cute.arch.block_idx()
         lane = cute.arch.lane_idx()
         G = self.num_ctas
@@ -652,6 +715,16 @@ class DispatchSort:
                     ptx.atom_add_shared(s_send + e[u] * 4, 1)
             i += 4 * 32
         cute.arch.sync_warp()
+        self._forward_counts(lws, pb, rank, s_send, rh_o)
+
+    @cute.jit
+    def _forward_counts(self, lws, pb, rank, s_send, rh_o):
+        """Counting warp: the CTA's pairs per expert in s_send into
+        send_hist; the last CTA's counting warp forwards each rank its slice
+        into rhist[rank] there (set `rh_o`) and clears send_hist."""
+        ll = self.ll
+        lane = cute.arch.lane_idx()
+        G = self.num_ctas
         i = lane
         while i < NUM_EXPERTS:
             h = ptx.lds_b32(s_send + i * 4)
@@ -696,6 +769,66 @@ class DispatchSort:
         if i < hi:
             res = ptx.ld_b32(ids + Int64(i) * 4)
         return res
+
+    @cute.jit
+    def _logits(self, logits, t, lane):
+        """Token t's bf16 router logits of experts lane * LOGITS_PER_LANE on,
+        as LOGIT_WORDS 32-bit words."""
+        src = logits + Int64(t) * (NUM_EXPERTS * 2) + lane * LOGIT_WORDS * 4
+        words = []
+        for c in cutlass.range_constexpr(LOGIT_WORDS // 4):
+            words += [recast_val(x, Int32) for x in ptx_mem.ld_global_v4(src + c * 16)]
+        return words
+
+    @cute.jit
+    def _route(self, words, pad, t, lane, lws):
+        """Token t's routing from the lane's logit `words` (one warp): lane
+        k < TOPK gets slot k's expert and router weight (fp32 bits), the
+        softmax top-k renormalized, i.e. the softmax over the chosen logits.
+        Ties go to the lower expert. A row flagged in the padding mask at
+        `pad` (if not 0) gets no experts and no weights. The ids also go to
+        `topk_ids`."""
+        e0 = lane * LOGITS_PER_LANE
+        # One key per expert: its logit's order-preserving bf16 bits above
+        # 0xFFFF - expert, so keys are unique and the largest is the largest
+        # logit, the lower expert on ties. The lane's TOPK largest in
+        # descending order: each round takes the largest head.
+        keys = []
+        for j in cutlass.range_constexpr(LOGITS_PER_LANE):
+            f = words[j // 2] << 16 if j % 2 == 0 else words[j // 2] & _HI16
+            o = f ^ ((Int32(0) - Int32(f < 0)) & 0x7FFFFFFF)
+            keys.append((o & _HI16) | (0xFFFF - (e0 + j)))
+        keys = _sort_desc(keys)[:TOPK]
+        my_id = Int32(NO_EXPERT)
+        my_p = Float32(0.0)
+        top = Float32(0.0)
+        total = Float32(0.0)
+        for k in cutlass.range_constexpr(TOPK):
+            key = cute.arch.warp_redux_sync(keys[0], "max")
+            e = 0xFFFF - (key & 0xFFFF)
+            o = key & _HI16
+            xk = recast_val(o ^ ((Int32(0) - Int32(o < 0)) & 0x7FFF0000), Float32)
+            # the winning lane drops its head; a lane can win at most
+            # TOPK - 1 - k more rounds
+            hit = Int32(0) - Int32(keys[0] == key)
+            keys = [
+                (keys[i + 1] & hit) | (keys[i] & (hit ^ -1))
+                for i in range(TOPK - 1 - k)
+            ]
+            if cutlass.const_expr(k == 0):
+                top = xk
+            p = cute.math.exp2((xk - top) * LOG2E, fastmath=True)
+            total = total + p
+            if lane == k:
+                my_id = e
+                my_p = p
+        if pad != 0:
+            if ptx.ld_u8(pad + t) != 0:
+                my_id = Int32(NO_EXPERT)
+                my_p = Float32(0.0)
+        if lane < TOPK:
+            ptx.st_b32(lws + self.ll.topk_ids + Int64(t * TOPK + lane) * 4, my_id)
+        return my_id, recast_val(my_p / total, Int32)
 
     @cute.jit
     def _count_local(self, lo, hi, es, lids, lo_e, s_hist, s_base, counts):
@@ -1117,6 +1250,13 @@ def _quantize(raw, gs, inv_gs, s_row, lane, canonical: bool):
             p1 = _plus_zero(p1)
         ptx.sts_v2(s_row + b * 8, p0, p1)
         ptx.sts_u8(s_row + X_BYTES + b, sf)
+
+
+@cute.jit
+def _fill(buf, xs):
+    """Store the values `xs` into the register tensor `buf`."""
+    for i, x in enumerate(xs):
+        buf[i] = x
 
 
 @cute.jit

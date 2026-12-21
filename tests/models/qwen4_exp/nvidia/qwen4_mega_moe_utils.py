@@ -30,7 +30,9 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
 )
 from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.adapter import Qwen4MegaMoELayer
-from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import Qwen4MegaMoEExperts
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import (
+    Qwen4MegaMoEExpertsMonolithic,
+)
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.runtime import prepare_weights_
 from vllm.utils.flashinfer import flashinfer_cute_dsl_fused_moe_nvfp4
 from vllm.v1.worker.workspace import init_workspace_manager
@@ -168,10 +170,12 @@ def make_layer(index: int, device: torch.device, experts: RandomExperts) -> MoER
 
 
 def mega_moe_of(layer: MoERunner) -> Qwen4MegaMoELayer:
+    """The megakernel of a layer, which routes from the router logits (`route`)
+    and also runs on given top-k ids and weights."""
     moe_kernel = layer.routed_experts.quant_method.moe_kernel
     assert moe_kernel is not None
     experts = moe_kernel.fused_experts
-    assert isinstance(experts, Qwen4MegaMoEExperts)
+    assert isinstance(experts, Qwen4MegaMoEExpertsMonolithic)
     assert experts.mega_moe is not None
     return experts.mega_moe
 
@@ -243,3 +247,14 @@ def route(hidden_states: torch.Tensor, router_logits: torch.Tensor):
         hidden_states, router_logits, TOP_K, renormalize=True
     )
     return topk_ids.to(torch.int32).contiguous(), topk_weights.float().contiguous()
+
+
+def logits_routing_to(topk_ids: torch.Tensor, seed: int) -> torch.Tensor:
+    """bf16 router logits whose top-k are `topk_ids` (distinct per row): bf16-exact
+    random values in [0, 8) for them (ties included), -8 for the other experts."""
+    generator = torch.Generator(device=topk_ids.device).manual_seed(seed)
+    values = torch.randint(
+        0, 64, topk_ids.shape, generator=generator, device=topk_ids.device
+    )
+    logits = torch.full((topk_ids.shape[0], NUM_EXPERTS), -8.0, device=topk_ids.device)
+    return logits.scatter_(1, topk_ids.long(), values / 8.0).bfloat16()

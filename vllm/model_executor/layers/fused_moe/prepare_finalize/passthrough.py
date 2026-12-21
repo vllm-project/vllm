@@ -12,6 +12,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.prepare_finalize.no_dp_ep import (
     MoEPrepareAndFinalizeNoDPEPModular,
+    MoEPrepareAndFinalizeNoDPEPMonolithic,
 )
 
 
@@ -39,3 +40,24 @@ class PassThroughPrepareAndFinalize(MoEPrepareAndFinalizeNoDPEPModular):
         defer_input_quant: bool = False,
     ) -> mk.PrepareResultType:
         return a1, None, None, None, None
+
+
+class PassThroughPrepareAndFinalizeMonolithic(MoEPrepareAndFinalizeNoDPEPMonolithic):
+    """Hands activations and router logits straight to monolithic experts that
+    own their EP communication."""
+
+    def output_is_reduced(self) -> bool:
+        return True
+
+    def supports_deferred_moe_finalize(self) -> bool:
+        return False
+
+    def prepare(
+        self,
+        a1: torch.Tensor,
+        router_logits: torch.Tensor,
+        quant_config: FusedMoEQuantConfig,
+        defer_input_quant: bool = False,
+        a1_scale: torch.Tensor | None = None,
+    ) -> mk.PrepareMonolithicResultType:
+        return a1, None, router_logits

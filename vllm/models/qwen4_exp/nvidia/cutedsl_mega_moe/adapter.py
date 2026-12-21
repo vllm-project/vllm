@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """vLLM glue for the Qwen4 MoE megakernel (`--moe-backend qwen4_mega_moe`).
 
-The megakernel takes vLLM's top-k routing, dispatches the bf16 tokens to the
-expert ranks, runs the local NVFP4 experts and combines the weighted outputs,
-so it is paired with a pass-through prepare/finalize. All MoE layers of an EP
-group share one workspace; each layer only brings its weights.
+The megakernel routes the tokens from the router logits (or takes vLLM's top-k
+routing), dispatches the bf16 tokens to the expert ranks, runs the local NVFP4
+experts and combines the weighted outputs, so it is paired with a pass-through
+prepare/finalize. All MoE layers of an EP group share one workspace; each
+layer only brings its weights.
 """
 
 from __future__ import annotations
@@ -15,6 +16,9 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.distributed import get_ep_group
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
+)
 from vllm.model_executor.layers.fused_moe.self_dispatching import (
     max_num_tokens_across_dp,
     warmup_inputs,
@@ -123,15 +127,19 @@ def qwen4_mega_moe_weights(
 
 
 class Qwen4MegaMoELayer:
-    """One MoE layer on the EP group's shared megakernel workspace."""
+    """One MoE layer on the EP group's shared megakernel workspace; `routes`:
+    it runs on router logits (`route`) rather than top-k ids and weights."""
 
-    def __init__(self, moe: FusedMoEConfig, weights: Qwen4MegaMoEWeights) -> None:
+    def __init__(
+        self, moe: FusedMoEConfig, weights: Qwen4MegaMoEWeights, routes: bool
+    ) -> None:
         from .runtime import get_workspace
 
         self._workspace = get_workspace(
             get_ep_group().device_group, moe.max_num_tokens, weights.w13.device
         )
         self._weights = weights
+        self._routes = routes
 
     def num_tokens_hint(self, num_tokens: int) -> int:
         """Token count that selects the kernel variants: the largest step over
@@ -158,21 +166,55 @@ class Qwen4MegaMoELayer:
             num_tokens_hint=num_tokens_hint,
         )
 
+    def route(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        output: torch.Tensor,
+        num_tokens_hint: int | None = None,
+    ) -> torch.Tensor:
+        """Like `__call__`, but the kernels route each token from its bf16
+        `router_logits` (softmax top-k, renormalized), and the DP padding rows
+        get no experts. Returns the int32 top-k ids, valid until the next
+        call."""
+        m = hidden_states.shape[0]
+        if num_tokens_hint is None:
+            num_tokens_hint = self.num_tokens_hint(m)
+        self._workspace.run(
+            self._weights,
+            hidden_states,
+            None,
+            None,
+            output,
+            num_tokens_hint=num_tokens_hint,
+            router_logits=router_logits,
+            padding=get_moe_padding_mask(m),
+        )
+        return self._workspace.topk_ids[:m]
+
     @torch.inference_mode()
     def warmup(self) -> None:
-        """Compile every kernel variant before graph capture.
+        """Compile every kernel variant of the layer's routing mode before
+        graph capture.
 
-        A collective call, made once per workspace: the kernels compile on
-        first use per variant, independently of the layer weights.
+        A collective call, made once per workspace and mode: the kernels
+        compile on first use per variant, independently of the layer weights.
         """
         workspace = self._workspace
-        if workspace.warmed_up:
+        if self._routes in workspace.warmed_up:
             return
         hidden_states, topk_ids, topk_weights = warmup_inputs(
             HIDDEN, NUM_EXPERTS, TOPK, self._weights.w13.device
         )
+        # routed like `topk_ids`
+        router_logits = torch.zeros(
+            1, NUM_EXPERTS, dtype=torch.bfloat16, device=hidden_states.device
+        ).index_fill_(1, topk_ids[0].long(), 1.0)
         output = torch.empty_like(hidden_states)
         for hint in workspace.warmup_hints():
-            self(hidden_states, topk_ids, topk_weights, output, num_tokens_hint=hint)
+            if self._routes:
+                self.route(hidden_states, router_logits, output, hint)
+            else:
+                self(hidden_states, topk_ids, topk_weights, output, hint)
         torch.accelerator.synchronize()
-        workspace.warmed_up = True
+        workspace.warmed_up.add(self._routes)

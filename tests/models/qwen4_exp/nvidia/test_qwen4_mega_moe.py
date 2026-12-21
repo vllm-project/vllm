@@ -12,7 +12,8 @@ The 2-GPU test serves a dummy-weight checkpoint of that geometry with
 
 The 4-GPU tests build two ModelOpt NVFP4 MoE layers on DEP4, load random
 experts through the layer's weight loader and the NVFP4 oracle, and compare
-their outputs with the single-GPU FlashInfer CuTeDSL MoE (the
+their outputs, routed by the megakernel from the router logits and on vLLM's
+top-k routing, with the single-GPU FlashInfer CuTeDSL MoE (the
 `FLASHINFER_CUTEDSL` backend's kernel) over the same kernel-format weights of
 all 512 experts, gathered from the ranks. Their bodies take the EP size from
 the process group.
@@ -60,6 +61,9 @@ from vllm.config.quantization import QuantizationConfigArgs
 from vllm.distributed import get_ep_group
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.all2all_utils import (
+    maybe_make_prepare_finalize,
+)
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -68,6 +72,13 @@ from vllm.model_executor.layers.fused_moe.config import (
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
     select_nvfp4_moe_backend,
+)
+from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
+    PassThroughPrepareAndFinalize,
+    PassThroughPrepareAndFinalizeMonolithic,
+)
+from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+    RoutedExpertsSink,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
@@ -82,7 +93,10 @@ from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.deployment import (
     maybe_select_qwen4_mega_moe,
     qwen4_mega_moe_deployment_unsupported_reasons,
 )
-from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import Qwen4MegaMoEExperts
+from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import (
+    Qwen4MegaMoEExperts,
+    Qwen4MegaMoEExpertsMonolithic,
+)
 from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.layout import (
     LAMPORT_DISPATCH_ROWS,
     LAMPORT_ROWS,
@@ -114,7 +128,9 @@ requires_sm100 = pytest.mark.skipif(
 
 
 def _moe_config(
-    all2all_backend: str = PASSTHROUGH_ALL2ALL_BACKEND, **overrides
+    all2all_backend: str = PASSTHROUGH_ALL2ALL_BACKEND,
+    enable_eplb: bool = False,
+    **overrides,
 ) -> FusedMoEConfig:
     parallel = FusedMoEParallelConfig(
         tp_size=1,
@@ -128,7 +144,7 @@ def _moe_config(
         sp_size=1,
         use_ep=True,
         all2all_backend=all2all_backend,
-        enable_eplb=False,
+        enable_eplb=enable_eplb,
     )
     kwargs = dict(
         num_experts=NUM_EXPERTS,
@@ -180,10 +196,11 @@ def test_layer_unsupported_reasons(overrides, reason):
 
 @requires_sm100
 @pytest.mark.usefixtures("default_vllm_config")
-def test_is_supported_config_on_blackwell():
+@pytest.mark.parametrize("cls", [Qwen4MegaMoEExpertsMonolithic, Qwen4MegaMoEExperts])
+def test_is_supported_config_on_blackwell(cls):
     def is_supported(moe, activation_key=kNvfp4Dynamic):
-        return Qwen4MegaMoEExperts.is_supported_config(
-            Qwen4MegaMoEExperts,
+        return cls.is_supported_config(
+            cls,
             moe,
             kNvfp4Static,
             activation_key,
@@ -195,6 +212,40 @@ def test_is_supported_config_on_blackwell():
     assert not supported and "quantization scheme" in reason
     supported, reason = is_supported(_moe_config(has_bias=True))
     assert not supported and "expert bias" in reason
+
+
+@requires_sm100
+@pytest.mark.usefixtures("default_vllm_config")
+@pytest.mark.parametrize(
+    ("overrides", "experts_cls"),
+    [
+        ({}, Qwen4MegaMoEExpertsMonolithic),
+        (
+            {"routing_method": RoutingMethodType.RenormalizeNaive},
+            Qwen4MegaMoEExpertsMonolithic,
+        ),
+        ({"require_routing_replay_capture": True}, Qwen4MegaMoEExpertsMonolithic),
+        ({"enable_eplb": True}, Qwen4MegaMoEExperts),
+        ({"router_logits_dtype": torch.float32}, Qwen4MegaMoEExperts),
+        ({"routing_method": RoutingMethodType.Default}, Qwen4MegaMoEExperts),
+    ],
+)
+def test_megakernel_routes_unless_vllm_must(overrides, experts_cls):
+    """The megakernel routes from the bf16 router logits itself (softmax top-k,
+    renormalized; it also captures the routed experts) and runs on vLLM's
+    top-k with EPLB, whose expert map and load statistics vLLM's router
+    applies, or another routing; each with its pass-through prepare/finalize."""
+    moe = _moe_config(**overrides)
+    assert select_nvfp4_moe_backend(moe, kNvfp4Static, kNvfp4Dynamic) == (
+        NvFp4MoeBackend.QWEN4_MEGA_MOE,
+        experts_cls,
+    )
+    monolithic = experts_cls.is_monolithic()
+    assert type(maybe_make_prepare_finalize(moe, None, use_monolithic=monolithic)) is (
+        PassThroughPrepareAndFinalizeMonolithic
+        if monolithic
+        else PassThroughPrepareAndFinalize
+    )
 
 
 @requires_sm100
@@ -555,7 +606,7 @@ def test_dep2_server_serves_on_auto_selected_megakernel(qwen4_checkpoint, capfd)
     log = capfd.readouterr().out
     assert "moe_backend='auto': using qwen4_mega_moe on DEP2." in log
     # The model's table of selected backends: both MoE layers.
-    assert re.search(r"moe\s+\|\s+2\s+\|\s+Qwen4MegaMoEExperts ", log)
+    assert re.search(r"moe\s+\|\s+2\s+\|\s+Qwen4MegaMoEExpertsMonolithic ", log)
 
 
 @requires_sm100
@@ -697,48 +748,68 @@ def _layers_match_reference(
 
         expected = {}
         for index, (layer, reference) in enumerate(zip(layers, references)):
+            # each step's capture is checked before the next one reuses the sink
+            captured: list[torch.Tensor] = []
+            layer.routed_experts.routing_sink = RoutedExpertsSink(
+                layer.routed_experts.moe_config, captured.append
+            )
             for step_index, (step, hidden_states, router_logits) in enumerate(inputs):
+                topk_ids, topk_weights = route(hidden_states, router_logits)
                 expected[index, step_index] = reference(
-                    hidden_states, *route(hidden_states, router_logits)
+                    hidden_states, topk_ids, topk_weights
                 )
+                # The last quarter of the rows is DP padding: no experts.
+                m = step[rank]
+                padding = torch.arange(m, device=device) >= m - m // 4
                 with set_forward_context(
                     None,
                     vllm_config,
-                    num_tokens=step[rank],
+                    num_tokens=m,
                     num_tokens_across_dp=torch.tensor(step, dtype=torch.int32),
+                    is_padding=padding,
                 ):
                     output = layer(hidden_states, router_logits)
-                torch.accelerator.synchronize()
-                rel_l2 = _rel_l2(output, expected[index, step_index])
-                assert rel_l2 < MAX_REL_L2, (
-                    f"rank {rank}, layer {index}, tokens {step}: rel-L2 {rel_l2}"
+                # The megakernel on vLLM's top-k, as with EPLB.
+                routed = torch.empty_like(hidden_states)
+                mega_moe[index](
+                    hidden_states, topk_ids, topk_weights, routed, max(step)
                 )
+                torch.accelerator.synchronize()
+                case = f"rank {rank}, layer {index}, tokens {step}"
+                for name, out, rows in (
+                    ("routed from the logits", output, ~padding),
+                    ("on vLLM's top-k", routed, slice(None)),
+                ):
+                    rel_l2 = _rel_l2(out[rows], expected[index, step_index][rows])
+                    assert rel_l2 < MAX_REL_L2, f"{case}, {name}: rel-L2 {rel_l2}"
+                assert not output[padding].any(), f"{case}: padding rows routed"
+                ids = topk_ids.masked_fill(padding.unsqueeze(1), -1)
+                assert torch.equal(captured[-1], ids.to(torch.int16)), (
+                    f"{case}: captured routed experts"
+                )
+            layer.routed_experts.routing_sink = None
 
         # A captured step replays on new inputs.
         step, hidden_states, router_logits = inputs[1]
-        topk_ids, topk_weights = route(hidden_states, router_logits)
         output = torch.empty_like(hidden_states)
         # The hint is the largest step over the ranks: less would drop rows.
         with pytest.raises(ValueError, match="largest token count"):
-            mega_moe[0](
-                hidden_states,
-                topk_ids,
-                topk_weights,
-                output,
-                num_tokens_hint=step[rank] - 1,
+            mega_moe[0].route(
+                hidden_states, router_logits, output, num_tokens_hint=step[rank] - 1
             )
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            mega_moe[0](
-                hidden_states, topk_ids, topk_weights, output, num_tokens_hint=max(step)
+            mega_moe[0].route(
+                hidden_states, router_logits, output, num_tokens_hint=max(step)
             )
         hidden_states.copy_(torch.randn_like(hidden_states))
-        new_topk_ids, new_topk_weights = route(hidden_states, router_logits.flip(-1))
-        topk_ids.copy_(new_topk_ids)
-        topk_weights.copy_(new_topk_weights)
+        router_logits.copy_(router_logits.flip(-1))
         graph.replay()
         torch.accelerator.synchronize()
-        rel_l2 = _rel_l2(output, references[0](hidden_states, topk_ids, topk_weights))
+        rel_l2 = _rel_l2(
+            output,
+            references[0](hidden_states, *route(hidden_states, router_logits)),
+        )
         assert rel_l2 < MAX_REL_L2, f"rank {rank}, CUDA graph replay: rel-L2 {rel_l2}"
 
         # EPLB rearranges experts in place through the layer parameters: swap

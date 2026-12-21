@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Kernel-level checks of the Qwen4 MoE megakernel on DEP2/4/8.
+"""Kernel-level checks of the Qwen4 MoE megakernel on DEP2/4/8, which routes
+the tokens from their router logits.
 
 - `test_width_sweep`: a step at every kernel-variant boundary of the runtime
   (each `warmup_hints()` size and its neighbours, 1, 2, 3 and the capacity),
   eager through the layer and as a CUDA graph replayed on new inputs, with
   uniform, skewed and one-rank routing and with idle ranks, against a float64
-  reference and the stock FlashInfer CuTeDSL MoE. The stock MoE must meet
+  reference and the stock FlashInfer CuTeDSL MoE on vLLM's top-k routing of
+  the same logits, which the kernels must reproduce. The stock MoE must meet
   the same float64 bound, so against the exact layer the megakernel is not
   less accurate than the stock MoE beyond twice that bound.
 - `test_no_compile_after_warmup`: after the layer's warmup a step at those
@@ -37,6 +39,7 @@ from tests.models.qwen4_exp.nvidia.qwen4_mega_moe_utils import (
     TOP_K,
     RandomExperts,
     dep_rank,
+    logits_routing_to,
     make_flashinfer_reference,
     make_layer,
     mega_moe_of,
@@ -267,19 +270,19 @@ def _skewed_ids(m: int, seed: int, device) -> torch.Tensor:
 
 
 def _inputs(kind: str, m: int, seed: int, device):
-    """(hidden states, top-k ids, weights) with uniform, skewed or one-rank
-    (every token on experts 0..9) routing."""
+    """(hidden states, router logits) with uniform, skewed or one-rank (every
+    token on experts 0..9) routing."""
     x, logits = _uniform(m, seed, device)
-    topk_ids, topk_weights = route(x, logits)
     if kind == "skewed":
-        topk_ids = _skewed_ids(m, seed + 1, device)
+        logits = logits_routing_to(_skewed_ids(m, seed + 1, device), seed + 2)
     elif kind == "one-rank":
         topk_ids = torch.arange(TOP_K, dtype=torch.int32, device=device)
-        topk_ids = topk_ids.expand(m, -1).contiguous()
-    return x, topk_ids, topk_weights
+        logits = logits_routing_to(topk_ids.expand(m, -1).contiguous(), seed + 2)
+    return x, logits
 
 
-def _compare(case: str, out, x, topk_ids, topk_weights, reference, stock) -> list:
+def _compare(case: str, out, x, logits, reference, stock) -> list:
+    topk_ids, topk_weights = route(x, logits)
     expected, envelope = reference(x, topk_ids, topk_weights)
     stock_out = stock(x, topk_ids, topk_weights)
     failures = []
@@ -332,48 +335,45 @@ def _width_sweep(env: dict[str, str], world_size: int, port: int | None):
             ):
                 out = layer(x, logits)
             torch.accelerator.synchronize()
-            topk_ids, topk_weights = route(x, logits)
             case = f"rank {rank} hint {hint} eager"
-            failures += _compare(case, out, x, topk_ids, topk_weights, reference, stock)
+            failures += _compare(case, out, x, logits, reference, stock)
 
-            # a captured step replayed on new skewed inputs
+            # a captured step replayed on new skewed inputs, with tied logits
             static = _inputs("skewed", m, seed + 2, device)
             out = torch.empty_like(static[0])
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool):
-                mega_moe(static[0], static[1], static[2], out, num_tokens_hint=hint)
-            x, topk_ids, topk_weights = _inputs("skewed", m, seed + 3, device)
-            for dst, src in zip(static, (x, topk_ids, topk_weights)):
+                topk_ids = mega_moe.route(*static, out, num_tokens_hint=hint)
+            x, logits = _inputs("skewed", m, seed + 3, device)
+            for dst, src in zip(static, (x, logits)):
                 dst.copy_(src)
             out.fill_(float("nan"))
             graph.replay()
             torch.accelerator.synchronize()
             del graph
             case = f"rank {rank} hint {hint} graph replay"
-            failures += _compare(case, out, x, topk_ids, topk_weights, reference, stock)
+            if not torch.equal(topk_ids, route(x, logits)[0]):
+                failures.append(f"{case}: top-k ids differ from vLLM's")
+            failures += _compare(case, out, x, logits, reference, stock)
 
             if hint in one_rank_hints:
-                x, topk_ids, topk_weights = _inputs("one-rank", m, seed + 4, device)
+                x, logits = _inputs("one-rank", m, seed + 4, device)
                 out = torch.empty_like(x)
-                mega_moe(x, topk_ids, topk_weights, out, num_tokens_hint=hint)
+                mega_moe.route(x, logits, out, num_tokens_hint=hint)
                 torch.accelerator.synchronize()
                 case = f"rank {rank} hint {hint} one-rank routing"
-                failures += _compare(
-                    case, out, x, topk_ids, topk_weights, reference, stock
-                )
+                failures += _compare(case, out, x, logits, reference, stock)
 
             if hint in idle_hints:
                 active = m if rank % 2 == 0 else 0
                 inputs = _inputs("uniform", m, seed + 5, device)
-                x, topk_ids, topk_weights = (t[:active] for t in inputs)
+                x, logits = (t[:active] for t in inputs)
                 out = torch.empty_like(x)
-                mega_moe(x, topk_ids, topk_weights, out, num_tokens_hint=hint)
+                mega_moe.route(x, logits, out, num_tokens_hint=hint)
                 torch.accelerator.synchronize()
                 if active:
                     case = f"rank {rank} hint {hint} odd ranks idle"
-                    failures += _compare(
-                        case, out, x, topk_ids, topk_weights, reference, stock
-                    )
+                    failures += _compare(case, out, x, logits, reference, stock)
         _assert_on_every_rank(failures)
 
 
@@ -405,17 +405,11 @@ def _no_compile_after_warmup(env: dict[str, str], world_size: int, port: int | N
             layer = make_layer(0, device, RandomExperts(1000, device))
         mega_moe = mega_moe_of(layer)
         workspace = get_workspace(get_ep_group().device_group, CAPACITY, device)
-        x, topk_ids, topk_weights = _inputs("uniform", workspace.cap, rank, device)
+        x, logits = _inputs("uniform", workspace.cap, rank, device)
         out = torch.empty_like(x)
         with _compiled_kernels() as swept:
             for hint in _sweep_hints(workspace):
-                mega_moe(
-                    x[:hint],
-                    topk_ids[:hint],
-                    topk_weights[:hint],
-                    out[:hint],
-                    num_tokens_hint=hint,
-                )
+                mega_moe.route(x[:hint], logits[:hint], out[:hint], hint)
             torch.accelerator.synchronize()
         failures = [f"rank {rank}: compiled {name} after the warmup" for name in swept]
         if not warmup:
@@ -463,9 +457,9 @@ def _race_stress(
         for hint in hints:
             kind = ("uniform", "skewed")[hint % 2]
             m = _tokens_per_rank(hint, world_size)[rank]
-            x, topk_ids, topk_weights = _inputs(kind, m, 1299709 * rank + hint, device)
-            steps[hint] = (x, topk_ids, topk_weights, torch.empty_like(x))
-            mega_moe(x, topk_ids, topk_weights, steps[hint][3], num_tokens_hint=hint)
+            x, logits = _inputs(kind, m, 1299709 * rank + hint, device)
+            steps[hint] = (x, logits, torch.empty_like(x))
+            mega_moe.route(*steps[hint], num_tokens_hint=hint)
             torch.accelerator.synchronize()
             torch.distributed.barrier()
             expected[hint] = steps[hint][-1].clone()
@@ -493,8 +487,8 @@ def _race_stress(
                         with torch.cuda.stream(side if beside else main):
                             for _ in range(kernels):
                                 busy.add_(1.0)
-                    x, topk_ids, topk_weights, out = steps[hint]
-                    mega_moe(x, topk_ids, topk_weights, out, num_tokens_hint=hint)
+                    out = steps[hint][-1]
+                    mega_moe.route(*steps[hint], num_tokens_hint=hint)
                     error = (out.float() - expected[hint].float()).norm(dim=1)
                     bad[index] += (~(error <= TAU_PAIR * norms[hint])).sum()
                 if delayed and beside:

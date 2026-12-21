@@ -36,6 +36,7 @@ from .layout import (
     SF_BYTES,
     SLOTS,
     TILE_M,
+    TOPK,
     X_BYTES,
     EpGeometry,
     LocalLayout,
@@ -144,6 +145,7 @@ class Qwen4MegaMoEWorkspace:
         self.tile_limit = i32[ll.tile_limit // 4 : ll.tile_limit // 4 + ll.max_tiles]
         self.perm = i32[ll.perm // 4 : ll.perm // 4 + ll.max_perm]
         self.ntiles = i32[ll.ntiles // 4 : ll.ntiles // 4 + 1]
+        self.topk_ids = i32[ll.topk_ids // 4 :][: self.cap * TOPK].view(-1, TOPK)
         self.inter = torch.empty(
             ll.max_perm, INTER // 2, dtype=torch.uint8, device=device
         )
@@ -173,7 +175,8 @@ class Qwen4MegaMoEWorkspace:
             )
         self._tc_tokens = min(self.cap, tuning.tc_max)
         self.tuning = tuning
-        self.warmed_up = False
+        # whether DispatchSort routes, per warmed-up set of kernels
+        self.warmed_up: set[bool] = set()
         self._variants: dict[int, Variants] = {}
         self.tc_flags = torch.zeros(TC_FLAG_WORDS, dtype=torch.int32, device=device)
         self.tc_job_flags = torch.zeros(
@@ -362,13 +365,18 @@ class Qwen4MegaMoEWorkspace:
         self,
         w: Qwen4MegaMoEWeights,
         hidden_states: torch.Tensor,
-        topk_ids: torch.Tensor,
-        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor | None,
+        topk_weights: torch.Tensor | None,
         output: torch.Tensor,
         num_tokens_hint: int | None = None,
+        router_logits: torch.Tensor | None = None,
+        padding: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """`num_tokens_hint`: the max token count over the EP ranks (it picks
-        the kernel variants, which all ranks must agree on)."""
+        the kernel variants, which all ranks must agree on). With the bf16
+        `router_logits` instead of `topk_ids` and `topk_weights`, DispatchSort
+        routes each token (softmax top-k, renormalized; no experts for the
+        rows `padding` flags) and leaves the ids in `self.topk_ids`."""
         m = hidden_states.shape[0]
         hint = num_tokens_hint if num_tokens_hint is not None else m
         if not m <= hint <= self.cap:
@@ -377,9 +385,23 @@ class Qwen4MegaMoEWorkspace:
                 "must be the largest token count over the EP ranks and at most "
                 f"the capacity {self.cap}"
             )
-        assert topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
         assert output.is_contiguous()
-        topk_weights = topk_weights.float().contiguous()
+        routes = router_logits is not None
+        if routes:
+            assert router_logits.dtype == torch.bfloat16
+            assert router_logits.is_contiguous()
+            assert padding is None or (
+                padding.dtype == torch.bool and padding.is_contiguous()
+            )
+            disp_ids = router_logits.data_ptr()
+            disp_w = 0 if padding is None else padding.data_ptr()
+            comb_ids = self.lws.data_ptr() + self.ll.topk_ids
+        else:
+            assert topk_ids is not None and topk_weights is not None
+            assert topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+            topk_weights = topk_weights.float().contiguous()
+            disp_ids = comb_ids = topk_ids.data_ptr()
+            disp_w = topk_weights.data_ptr()
         hs = hidden_states.contiguous()
         v = self.variants(hint)
         disp = self._dispatch_kernel(
@@ -392,6 +414,7 @@ class Qwen4MegaMoEWorkspace:
             pair_order=v.pair,
             sort=not v.own_tables,
             lamport_rows=v.lamport_rows,
+            routes=routes,
         )
         comb = self._combine_kernel(
             self._ctas(v.small_combine, v.few_ctas),
@@ -406,8 +429,8 @@ class Qwen4MegaMoEWorkspace:
         )
         disp(
             Int64(hs.data_ptr()),
-            Int64(topk_ids.data_ptr()),
-            Int64(topk_weights.data_ptr()),
+            Int64(disp_ids),
+            Int64(disp_w),
             Int32(m),
             Int64(w.a1_gscale.data_ptr()),
             Int64(self.peers.data_ptr()),
@@ -422,7 +445,7 @@ class Qwen4MegaMoEWorkspace:
             self._fc2(w, v)
         comb(
             Int64(output.data_ptr()),
-            Int64(topk_ids.data_ptr()),
+            Int64(comb_ids),
             Int32(m),
             Int64(self.acc.data_ptr()),
             Int64(self.peers.data_ptr()),

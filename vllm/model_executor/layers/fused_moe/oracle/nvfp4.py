@@ -180,9 +180,10 @@ def backend_to_kernel_cls(
     elif backend == NvFp4MoeBackend.QWEN4_MEGA_MOE:
         from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.experts import (
             Qwen4MegaMoEExperts,
+            Qwen4MegaMoEExpertsMonolithic,
         )
 
-        return [Qwen4MegaMoEExperts]
+        return [Qwen4MegaMoEExpertsMonolithic, Qwen4MegaMoEExperts]
     else:
         raise ValueError(f"Unknown NvFP4 MoE backend: {backend.value}")
 
