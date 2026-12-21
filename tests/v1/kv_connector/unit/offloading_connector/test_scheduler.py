@@ -9789,8 +9789,9 @@ def _sparse_mamba_runner_output(request, completed_stores=()):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("scheduler_block_size", [16, 32])
 @pytest.mark.parametrize("abort_before_handoff", [False, True])
+@pytest.mark.parametrize("lookahead", [1, 3])
 def test_offload_mamba_decode_boundary_after_mtp_hash_lookahead(
-    scheduler_block_size, abort_before_handoff
+    scheduler_block_size, abort_before_handoff, lookahead
 ):
     block_size = 16
     config = create_vllm_config(
@@ -9806,8 +9807,8 @@ def test_offload_mamba_decode_boundary_after_mtp_hash_lookahead(
     config.scheduler_config.async_scheduling = True
     config.scheduler_config.scheduler_reserve_full_isl = False
     config.cache_config.prefix_cache_retention_interval = None
-    set_mtp_config(config, num_lookahead=3)
-    assert config.num_hash_lookahead_tokens == 3
+    set_mtp_config(config, num_lookahead=lookahead)
+    assert config.num_hash_lookahead_tokens == lookahead
     caches = make_kv_cache_config(
         block_size=block_size, mamba_enabled=True, enable_prefix_caching=True
     )
@@ -9834,7 +9835,7 @@ def test_offload_mamba_decode_boundary_after_mtp_hash_lookahead(
         list(range(52)),
         SamplingParams(max_tokens=100),
         None,
-        block_hasher=get_request_block_hasher(block_size, sha256, 3),
+        block_hasher=get_request_block_hasher(block_size, sha256, lookahead),
     )
 
     def step(sampled: list[int] | None = None) -> OffloadingConnectorMetadata:
@@ -9843,7 +9844,11 @@ def test_offload_mamba_decode_boundary_after_mtp_hash_lookahead(
         assert isinstance(meta, OffloadingConnectorMetadata)
         result = _sparse_mamba_runner_output(req, meta.store_jobs)
         if sampled is not None:
-            assert len(output.scheduled_spec_decode_tokens[req.request_id]) == 2
+            expected_drafts = 2 if lookahead == 3 else 1
+            assert (
+                len(output.scheduled_spec_decode_tokens[req.request_id])
+                == expected_drafts
+            )
             result.sampled_token_ids = [sampled]
         engine.update_from_output(output, result)
         return meta
@@ -9858,14 +9863,21 @@ def test_offload_mamba_decode_boundary_after_mtp_hash_lookahead(
             if req.num_tokens == 96:
                 break
         assert req.num_tokens == 96
-        engine.update_draft_token_ids(DraftTokenIds([req.request_id], [[96, 97]]))
-        step([96, 98])  # Accept one draft; reject the other and sample correction.
-        assert req.num_computed_tokens == 97
-        assert req.num_tokens == 98 and len(req.block_hashes) == 5
+        if lookahead == 1:
+            engine.update_draft_token_ids(DraftTokenIds([req.request_id], [[96]]))
+            step([96, 97])  # Accept the draft and sample the next token.
+            assert req.num_computed_tokens == 97
+            assert req.num_tokens == 98 and len(req.block_hashes) == 6
+        else:
+            engine.update_draft_token_ids(DraftTokenIds([req.request_id], [[96, 97]]))
+            step([96, 98])  # Accept one draft; reject the other and sample correction.
+            assert req.num_computed_tokens == 97
+            assert req.num_tokens == 98 and len(req.block_hashes) == 5
         source_id = boundary_block_id()
         assert source_id != 0
-        step()  # Token 99 is sampled, making the 96-token hash available.
-        assert req.num_tokens == 99 and len(req.block_hashes) == 6
+        if lookahead == 3:
+            step()  # Token 99 is sampled, making the 96-token hash available.
+            assert req.num_tokens == 99 and len(req.block_hashes) == 6
         source_at_registration = boundary_block_id()
         connector = engine.connector
         assert isinstance(connector, OffloadingConnector)
@@ -9883,6 +9895,7 @@ def test_offload_mamba_decode_boundary_after_mtp_hash_lookahead(
             assert not req.is_finished()
             assert connector.scheduler.manager.lookup(key, ctx) is LookupResult.HIT
             assert source_at_registration == source_id
+            assert boundary_block_id() == source_id  # kept until the hand-off drains
             assert any(
                 isinstance(job.src_spec, GPULoadStoreSpec)
                 and source_id in job.src_spec.block_ids
