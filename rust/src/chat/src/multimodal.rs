@@ -12,7 +12,6 @@
 //! opaque tensor payloads before the request is handed to text generation.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -35,7 +34,7 @@ use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmFeatures, M
 use vllm_mm_cache::{MmCacheEntry, MmProcessorShmCache};
 use vllm_text::Prompt;
 use vllm_text::tokenizer::{DynTokenizer, Tokenizer};
-use vllm_tokenizer::parse_checkpoint_json;
+use vllm_tokenizer::read_checkpoint_json;
 
 use crate::error::{Error, Result, bail_multimodal, multimodal};
 use crate::renderer::{MediaPartSource, RenderedPrompt};
@@ -62,6 +61,7 @@ pub use self::registry::MultimodalRegistry;
 use self::timing::MM_STAGE_TARGET;
 pub use self::timing::{mm_request_span, mm_timing_layer};
 use self::tracker::{AsyncMultiModalTracker, RawMediaInput, TrackedRawMedia};
+pub use self::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
 
 /// SHM sender with the prompt replacement owned by each cached media entry.
 pub type MmProcessorCache = MmProcessorShmCache<MmCacheItem>;
@@ -446,10 +446,8 @@ fn load_preprocessor_config(
     processor_section: &str,
 ) -> Result<Option<CheckpointProcessorConfig>> {
     if let Some(path) = processor_config_path {
-        let text = fs::read_to_string(path)
-            .map_err(|error| multimodal!("failed to read processor_config.json: {error}"))?;
-        let value: serde_json::Value = parse_checkpoint_json(&text)
-            .map_err(|error| multimodal!("failed to parse processor_config.json: {error}"))?;
+        let value: serde_json::Value =
+            read_checkpoint_json(path).map_err(|error| multimodal!("{}", error.as_report()))?;
         if let Some(processor) = value.get(processor_section).filter(|value| !value.is_null()) {
             let source = format!("{processor_section} from processor_config.json");
             let config = serde_json::from_value(processor.clone())
@@ -460,10 +458,8 @@ fn load_preprocessor_config(
     let Some(path) = dedicated_path else {
         return Ok(None);
     };
-    let text = fs::read_to_string(path)
-        .map_err(|error| multimodal!("failed to read {dedicated_name}: {error}"))?;
-    let config = parse_checkpoint_json(&text)
-        .map_err(|error| multimodal!("failed to parse {dedicated_name}: {error}"))?;
+    let config =
+        read_checkpoint_json(path).map_err(|error| multimodal!("{}", error.as_report()))?;
     Ok(Some(CheckpointProcessorConfig {
         source: dedicated_name.to_owned(),
         config,
@@ -577,10 +573,7 @@ impl MultimodalModelInfo {
     ) -> Result<Option<Self>> {
         let config = match files.config {
             Some(path) => {
-                let text = fs::read_to_string(path)
-                    .map_err(|error| multimodal!("failed to read config.json: {error}"))?;
-                parse_checkpoint_json(&text)
-                    .map_err(|error| multimodal!("failed to parse config.json: {error}"))?
+                read_checkpoint_json(path).map_err(|error| multimodal!("{}", error.as_report()))?
             }
             None => serde_json::Value::Object(Default::default()),
         };
@@ -1093,6 +1086,7 @@ fn extract_media_parts(
             }),
             ChatContentPart::VideoUrl { video_url, uuid } => Ok(MediaContentPart::VideoUrl {
                 url: Arc::new(video_url.clone()),
+                detail: None,
                 uuid: uuid.clone(),
                 fps: None,
                 max_long_side_pixel: None,
@@ -1512,6 +1506,7 @@ impl TokenResolver for TokenizerResolver {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
 
     use expect_test::expect;
@@ -1839,6 +1834,7 @@ mod tests {
     fn request_video_fps_scopes_the_uuid_and_needs_a_rate_based_sampling() {
         let part = |fps| MediaContentPart::VideoUrl {
             url: "https://example.com/clip.mp4".to_owned().into(),
+            detail: None,
             uuid: Some("clip".to_owned()),
             fps,
             max_long_side_pixel: None,
@@ -1861,6 +1857,7 @@ mod tests {
                 Ok(
                     VideoUrl {
                         url: "https://example.com/clip.mp4",
+                        detail: None,
                         uuid: Some(
                             "clip",
                         ),
@@ -1871,6 +1868,7 @@ mod tests {
                 Ok(
                     VideoUrl {
                         url: "https://example.com/clip.mp4",
+                        detail: None,
                         uuid: Some(
                             "clip@fps=1",
                         ),
@@ -2269,6 +2267,7 @@ mod tests {
         ));
         let video = MediaContentPart::VideoUrl {
             url: "https://example.com/clip.mp4".to_owned().into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,
@@ -2616,12 +2615,11 @@ mod tests {
                 })
                 .collect(),
         );
-        let clip = Arc::new(VideoClip::new_rgb_with_sample_fps(
+        let clip = Arc::new(VideoClip::new_rgb(
             video,
             bytes::Bytes::new(),
             VideoSource::InlineBytes,
             "video".to_owned(),
-            2.0,
         ));
         let (replacement, _) = info
             .preprocess_video_item(
@@ -3172,6 +3170,7 @@ mod tests {
     fn video_url_part() -> MediaContentPart {
         MediaContentPart::VideoUrl {
             url: "https://example.com/clip.mp4".to_string().into(),
+            detail: None,
             uuid: None,
             fps: None,
             max_long_side_pixel: None,
@@ -3393,7 +3392,7 @@ mod tests {
         let fused = |byte: u8, mean: f64, std: f64| {
             (f32::from(byte) - mean as f32 * 255.0) / (std as f32 * 255.0)
         };
-        let stats = PreProcessorConfig::CLIP_MEAN.iter().zip(PreProcessorConfig::CLIP_STD);
+        let stats = models::CLIP_MEAN.iter().zip(models::CLIP_STD);
         let min = stats.clone().map(|(&m, s)| fused(0, m, s)).fold(f32::INFINITY, f32::min);
         let max = stats.map(|(&m, s)| fused(255, m, s)).fold(f32::NEG_INFINITY, f32::max);
         assert!(

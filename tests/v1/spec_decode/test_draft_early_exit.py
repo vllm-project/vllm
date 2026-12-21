@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from vllm.v1.worker.gpu.spec_decode.draft_early_exit import (
+    DraftEarlyExit,
     _draft_early_exit_kernel,
     rejections_of_drafted,
 )
@@ -188,3 +189,18 @@ def test_rejections_of_drafted_grades_only_drafted_positions():
         verified - accepted, cu_num_logits, num_bonus_tokens, drafted
     )
     assert num_rejected.tolist() == [2, 0, 0, 0, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("num_drafts", [0, 1])
+def test_record_num_drafted_without_sync(num_drafts):
+    """Skipped or single-step drafts update only scheduled requests without a sync."""
+    state = DraftEarlyExit(4, 3, torch.device("cuda"))
+    idx_mapping = torch.tensor([3, 1], device="cuda")
+    prev_mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        state.record_num_drafted(idx_mapping, num_drafts)
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_mode)
+    assert state.num_drafted_per_req.tolist() == [3, num_drafts, 3, num_drafts]
