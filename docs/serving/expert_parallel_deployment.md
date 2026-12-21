@@ -355,7 +355,11 @@ Two stages are configurable:
   policy's layout preconditions cannot hold on the configured EP group (`ultraep` needs the redundant
   experts and the logical experts to split evenly across the EP ranks), or when the expression requires
   a particular placement policy that `VLLM_EVENMOE_L1_ALGORITHM` does not select (`ultraep` routes by
-  the quota its own planner publishes, so both stages must be `ultraep`); the log states the reason.
+  the quota its own planner publishes, so both stages must be `ultraep`). It is also skipped for
+  `static`, `ultraep` and `waterfill` when the EP group spans tensor-parallel ranks only: those ranks
+  all compute the same tokens and sum their outputs, so they must agree on every replica, which these
+  policies choose per rank. The log states the reason. The shared expert stays replicated there as
+  well, whatever `VLLM_FUSE_SHARED_EXPERTS` says.
 
 ```bash
 # Placement fitted by the balancer, online UltraEP refresh, Waterfill for the shared expert

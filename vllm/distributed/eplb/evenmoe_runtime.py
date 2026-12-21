@@ -1986,6 +1986,7 @@ def l2_inapplicable_reason(
     ep_size: int | None = None,
     num_logical_experts: int | None = None,
     rebalance: bool = True,
+    dispatches_tokens: bool = True,
 ) -> str | None:
     """Why the named policy cannot act on this deployment, or None.
 
@@ -2008,6 +2009,12 @@ def l2_inapplicable_reason(
     a pipeline that routes by what its own planner publishes with each new
     placement has nothing to route by.
 
+    `dispatches_tokens` is `ParallelConfig.use_all2all`. False means the EP group
+    spans TP ranks alone: every rank computes the same tokens and the ranks sum
+    their outputs, so all of them have to choose the same replica for a token.
+    A policy that chooses per rank would drop or double an expert's
+    contribution, with no symptom beyond the output quality.
+
     Answered from the env switch rather than from a built layer because this
     runs during configuration validation, before any model exists. A layer
     that then turns out not to be fusible (uneven split, EP disabled) simply
@@ -2023,6 +2030,16 @@ def l2_inapplicable_reason(
         pipeline = RoutingPipeline.from_value(algorithm)
     except Exception:
         return None
+    dispatch: dict[str, str] = {}
+    if not dispatches_tokens:
+        from evenmoe import A2A_NONE
+
+        if not pipeline.capabilities.supports_a2a_backend(A2A_NONE):
+            return (
+                f"{algorithm!r} works with token dispatch between the EP ranks "
+                "only, and with DP=1 and PCP=1 every rank computes the same tokens"
+            )
+        dispatch["a2a_backend"] = A2A_NONE
     # A pipeline may require one particular L1 planner: ultraep's router works
     # from the quota its own planner publishes with each placement, and no
     # other planner publishes one. EvenMoE checks the pairing when a balancer
@@ -2056,6 +2073,7 @@ def l2_inapplicable_reason(
             carries_placement_metadata=True,
             ep_size=ep_size,
             num_logical_experts=num_logical_experts,
+            **dispatch,
         )
     )
 

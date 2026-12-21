@@ -161,7 +161,7 @@ def maybe_build_shared_expert_fusion(
     num_physical_experts: int,
     ep_size: int,
     ep_rank: int,
-    use_ep: bool,
+    dispatches_tokens: bool,
     is_act_and_mul: bool,
     shared_expert_weight: float,
     layer_name: str = "",
@@ -183,9 +183,12 @@ def maybe_build_shared_expert_fusion(
         # The shared expert has to be the same gated-MLP shape as a routed one
         # to occupy an expert slot at all.
         return None
-    if not use_ep or ep_size <= 1:
+    if not dispatches_tokens or ep_size <= 1:
         # Without EP every rank is the only rank: dispatching the shared expert
         # would be a no-op detour, and there is no rank for a policy to choose.
+        # An EP group of TP ranks alone dispatches nothing either. Every rank
+        # there computes all tokens and the outputs are summed, so a shared
+        # expert in each rank's own slot would count once per rank.
         return None
     if num_physical_experts % ep_size != 0:
         if not warn_on_uneven:

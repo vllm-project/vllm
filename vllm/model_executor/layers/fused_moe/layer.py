@@ -299,7 +299,7 @@ def FusedMoEFactory(
         num_physical_experts=global_num_experts,
         ep_size=moe_parallel_config.ep_size,
         ep_rank=moe_parallel_config.ep_rank,
-        use_ep=moe_parallel_config.use_ep,
+        dispatches_tokens=moe_parallel_config.use_all2all_kernels,
         is_act_and_mul=is_act_and_mul,
         shared_expert_weight=(
             (1.0 / routed_scaling_factor)

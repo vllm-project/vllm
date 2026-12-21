@@ -952,6 +952,7 @@ class ParallelConfig:
             ep_size=self._expert_parallel_size,
             num_logical_experts=num_logical_experts,
             rebalance=self.eplb_config.rebalance,
+            dispatches_tokens=self.use_all2all,
         )
         if reason is not None:
             # The reason comes from the balancer: which deployments a
@@ -959,10 +960,9 @@ class ParallelConfig:
             # framework that decides it by assumption will switch off a
             # policy that had work to do.
             logger.warning(
-                "Disabling EvenMoE L2 routing (%r): %s. Routing "
-                "is unchanged by this -- the policy could only have "
-                "reproduced it -- but the per-layer routing boundary and "
-                "any load collective it needed are now skipped.",
+                "Disabling EvenMoE L2 routing (%r): %s. vLLM's built-in "
+                "replica choice is used instead, without the per-layer "
+                "routing boundary and any load collective the policy needed.",
                 self.eplb_config.l2_algorithm,
                 reason,
             )

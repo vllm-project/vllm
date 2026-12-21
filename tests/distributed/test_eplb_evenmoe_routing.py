@@ -582,6 +582,46 @@ def _resolved_l2(algorithm: str, rebalance: bool = True, **topology) -> str:
     return config.eplb_config.l2_algorithm
 
 
+@pytest.mark.parametrize("algorithm", ["static", "ultraep", "lplb+waterfill"])
+def test_per_rank_choices_need_token_dispatch(monkeypatch, algorithm):
+    """An EP group of TP ranks alone dispatches no tokens: every rank computes
+    all of them and the outputs are summed. Ranks that pick different replicas
+    for a token then drop or double an expert's contribution, so only a policy
+    whose ranks agree may run there."""
+    l1_algorithm = "ultraep" if algorithm == "ultraep" else "auto"
+    monkeypatch.setenv("VLLM_EVENMOE_L1_ALGORITHM", l1_algorithm)
+    monkeypatch.setenv("VLLM_FUSE_SHARED_EXPERTS", "1")
+
+    assert _resolved_l2(algorithm, data_parallel_size=2) == algorithm
+    assert _resolved_l2(algorithm, tensor_parallel_size=2) == ""
+    # Every rank solves lplb from the same EP-wide load.
+    assert _resolved_l2("lplb", tensor_parallel_size=2) == "lplb"
+
+
+@pytest.mark.parametrize("dispatches_tokens", [True, False])
+def test_shared_expert_is_fused_only_with_token_dispatch(
+    monkeypatch, dispatches_tokens
+):
+    """Fusion puts the shared expert in a slot of every rank. Where each rank
+    computes all tokens and the outputs are summed, that would count it once
+    per rank, so the replicated MLP stays."""
+    from vllm.model_executor.layers.fused_moe.shared_expert_fusion import (
+        maybe_build_shared_expert_fusion,
+    )
+
+    monkeypatch.setenv("VLLM_FUSE_SHARED_EXPERTS", "1")
+    fusion = maybe_build_shared_expert_fusion(
+        n_shared_experts=1,
+        num_physical_experts=NUM_PHYSICAL,
+        ep_size=EP_SIZE,
+        ep_rank=0,
+        dispatches_tokens=dispatches_tokens,
+        is_act_and_mul=True,
+        shared_expert_weight=1.0,
+    )
+    assert (fusion is not None) == dispatches_tokens
+
+
 def test_a_held_placement_has_no_ultraep_plan_to_route_by(monkeypatch):
     """`ultraep` routes by the quota its planner publishes with every placement
     it plans while serving. rebalance=False plans none, while `lplb` only needs

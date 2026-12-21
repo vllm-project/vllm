@@ -388,7 +388,9 @@ class DeepseekV2MoE(nn.Module):
             num_physical_experts=self.n_physical_experts,
             ep_size=self.ep_size,
             ep_rank=self.ep_rank,
-            use_ep=parallel_config.enable_expert_parallel,
+            dispatches_tokens=(
+                parallel_config.enable_expert_parallel and parallel_config.use_all2all
+            ),
             is_act_and_mul=config.hidden_act == "silu",
             shared_expert_weight=(
                 (1.0 / self.routed_scaling_factor)
