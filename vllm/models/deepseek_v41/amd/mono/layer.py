@@ -88,6 +88,9 @@ DRAFT_ROUTING = (128, 3)
 # `MonoBuild.tp4_tuned`) serve steps of up to this many rows (1 - 4 requests
 # with 5 DSpark drafts); wider steps keep the plain tuned build.
 TP4_TUNED_MAX_ROWS = 24
+# gfx942's fast K2 runs the sq FFN seam (`_k2_sq`) at steps of up to this many
+# rows: two token tiles
+K2_SQ_ROWS = 2 * moe.TILE
 X_WORDS = HIDDEN // 4
 X_GROUPS = HIDDEN // 32
 SLICES = seam.SLICES  # 160
@@ -429,12 +432,12 @@ def scratch_layout(
     if fast:
         # K2's square partials of the norm (``seam.stage_reduce_slice_sq``): a
         # token's SQ_TASKS f32 pairs
-        place({"nsq": (0, s * seam.SQ_TASKS * 8 if s <= moe.TILE else 256)})
+        sq = s <= K2_SQ_ROWS
+        place({"nsq": (0, s * seam.SQ_TASKS * 8 if sq else 256)})
         # the router's logits (``moe.stage_router_sq`` -> ``moe.stage_route``) in
         # lines of their own: off the line LOGIT's first pairs share with X8RDY's
         # flags, polled by every CTA while the route waits on the logits
-        one = s <= moe.TILE
-        place({"rlogit": (0, s * experts * moe.ROUTER_PARTS * 8 if one else 256)})
+        place({"rlogit": (0, s * experts * moe.ROUTER_PARTS * 8 if sq else 256)})
         # the split plan's QX8 words and codes as mailbox pairs
         qp = split_fits(s, fast)
         place({"qx8p": (0, s * Q_RANK // 4 * 8 if qp else 256)})
@@ -1284,12 +1287,12 @@ def _seam_lds(s, tuned=False, stride=seam.KT, sq_lds=False):
 
 
 def _k2_sq(key: MonoBuild) -> bool:
-    """K2's tuned FFN seam at one token tile with the attention all-reduce's
-    owners (`attn_rsag`): the router tasks on CTAs no seam task holds make
-    their x themselves from LIN and the norm's square partials
+    """K2's tuned FFN seam of up to `K2_SQ_ROWS` rows with the attention
+    all-reduce's owners (`attn_rsag`): the router tasks on CTAs no seam task
+    holds make their x themselves from LIN and the norm's square partials
     (`seam.stage_reduce_slice_sq`, `moe.stage_router_sq`) -- the norm's
     hop and its rows off the routing's path."""
-    return key.tokens <= moe.TILE and attn_rsag(key)
+    return key.tokens <= K2_SQ_ROWS and attn_rsag(key)
 
 
 def _ffn_sq(key: MonoBuild) -> bool:
@@ -1531,7 +1534,8 @@ def run_ffn(
         cb["norm_w"] = a["ffn_w"]
         # (``_ffn_sq``: no owners, its logits in ``LOGIT``)
         cb["rs_owners"] = seam.RS_TASKS // tp if k2sq else 0
-        cb["route_fast"] = True
+        # (one token tile: every pick fits a wave, ``moe.route_table_one``)
+        cb["route_fast"] = s <= moe.TILE
     # a wave a 64-expert chunk of a token's scores (``moe.stage_route_fast``):
     # on the sq seam, and in the fast K2 past one token tile
     cb["route_par"] = sq or (key.fast and s > moe.TILE)
@@ -1604,24 +1608,23 @@ def run_ffn(
             # a router CTA's gate weights in flight from here, ahead of the
             # drain at the router's entry (``moe.router_sq_early``)
             cb["router_wf"] = moe.router_sq_early(cb, bid)
-        if const_expr(rs.router_groups[0] > 1):
+        if const_expr(k2sq):
+            # (``_k2_sq``: no fused mix) K1's gate, bit for bit, its
+            # Sinkhorn on DPP, on the attention all-reduce's owners past
+            # the route's (``moe.run_moe``): free from their owned sums on,
+            # done before the routing lands; the gate CTAs (SLICES ..) run
+            # router tasks (``moe.router_sq_task``)
+            assert 2 * s <= seam.RS_TASKS // tp
+            g = bid - (BLOCKS + s)
+            for t in range(
+                ((g >= 0) & (g < s)).select(g, fx.Int32(1 << 20)), s, BLOCKS
+            ):
+                seam.stage_gate_k1(ca, t)
+        elif const_expr(rs.router_groups[0] > 1):
             cb["after_route"] = lambda t: seam.stage_gate(ca, t)
         else:
-            if const_expr(k2sq):
-                # (``_k2_sq``: no fused mix) K1's gate, bit for bit, its
-                # Sinkhorn on DPP, on the attention all-reduce's owners past
-                # the route's (``moe.run_moe``): free from their owned sums on,
-                # done before the routing lands; the gate CTAs (SLICES ..) run
-                # router tasks (``moe.router_sq_task``)
-                assert 2 * s <= seam.RS_TASKS // tp
-                g = bid - (BLOCKS + s)
-                for t in range(
-                    ((g >= 0) & (g < s)).select(g, fx.Int32(1 << 20)), s, BLOCKS
-                ):
-                    seam.stage_gate_k1(ca, t)
-            else:
-                for t in range(first_task(bid, GATE0), s, BLOCKS):
-                    seam.stage_gate(ca, t)
+            for t in range(first_task(bid, GATE0), s, BLOCKS):
+                seam.stage_gate(ca, t)
     else:
         for task in range(first_task(bid, 0), SLICES, BLOCKS):
             if const_expr(part is not None):

@@ -554,7 +554,7 @@ def sq_lds_words(s):
 
 @traced
 def stage_reduce_slice_sq(c, task):
-    """K2's `stage_reduce_slice` (the all-gathered sums, one token tile) that
+    """K2's `stage_reduce_slice` (the all-gathered sums; `layer._k2_sq`) that
     also hands out the norm's sum-of-squares partials. Task j < SQ_TASKS also
     takes slices 64 + j and 128 + j through the TP sum and the layer input
     (their outputs left to their own tasks): every column of norm threads

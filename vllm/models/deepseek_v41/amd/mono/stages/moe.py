@@ -475,18 +475,20 @@ def stage_router(c, task, wvs=None):
         gpu.barrier()
 
 
-# K2's tuned seam at one token tile with the attention's RS / AG, and a gfx942
-# draft layer's FFN launch's at one token tile (``layer.run_ffn``'s ``sq``):
-# the router tasks on CTAs no seam task holds, which make their x from LIN and
-# the norm's square partials themselves
+# K2's tuned seam of up to two token tiles with the attention's RS / AG, and a
+# gfx942 draft layer's FFN launch's at one token tile (``layer.run_ffn``'s
+# ``sq``): the router tasks on CTAs no seam task holds, which make their x
+# from LIN and the norm's square partials themselves
 def router_sq_ctas(s, ctas, owners):
     """`router_sq_task`'s CTAs: the seam's gate CTAs (SLICES ..) where there
     are `owners` (K2's sq seam runs its gates on the attention all-reduce's
     owners, `layer.run_ffn`; the FFN launch's, without owners, on these),
-    those past its norms (SLICES + 2 s ..) to BLOCKS, then those past the
-    `owners` (none of them: an owner's sums end late)."""
+    those past its norms (SLICES + 2 s ..) to BLOCKS, those past the `owners`,
+    then the owners past the route's and the gates' 2 s (last: an owner's
+    sums end late)."""
     g = s if owners else 0
-    return g + (BLOCKS - (SLICES + 2 * s)) + (ctas - (BLOCKS + owners))
+    free = g + (BLOCKS - (SLICES + 2 * s)) + (ctas - (BLOCKS + owners))
+    return free + max(owners - 2 * s, 0)
 
 
 def router_sq_task(bid, n, s, ctas, owners):
@@ -506,16 +508,23 @@ def router_sq_task(bid, n, s, ctas, owners):
         & ((bid < BLOCKS) | (bid >= a2))
         & (r < n)
     )
+    n3 = g + n1 + ctas - a2
+    if n > n3:
+        # the tasks past those CTAs' share: on the first owners past the gates'
+        a3 = BLOCKS + 2 * s
+        own = (bid >= a3) & (bid < a3 + n - n3)
+        return (ok | own).select(own.select(bid - a3 + n3, r), fx.Int32(1 << 20))
     return ok.select(r, fx.Int32(1 << 20))
 
 
 def router_sq_tasks(c):
-    """The tasks of `run_moe`'s sq router: a tile of a K part each, a task at
-    most a CTA (`router_sq_ctas`)."""
+    """The tasks of `run_moe`'s sq router: a tile of a K part each, with every
+    token (not `RouteShape.router_tasks`' token groups), a task at most a CTA
+    (`router_sq_ctas`)."""
     s, rs = c["S"], c["rs"]
-    assert rs.router_tasks == rs.experts // ROWS * ROUTER_PARTS
-    assert rs.router_tasks <= router_sq_ctas(s, rs.ctas, c["rs_owners"])
-    return rs.router_tasks
+    n = rs.experts // ROWS * ROUTER_PARTS
+    assert n <= router_sq_ctas(s, rs.ctas, c["rs_owners"])
+    return n
 
 
 ROUTER_SQ_KSTEPS = HIDDEN // 32 // WAVES // ROUTER_PARTS  # a wave's K steps a tile
@@ -652,11 +661,12 @@ def row16_sum(x):
 
 @traced
 def stage_router_sq(c, task, wvs, nwv):
-    """`stage_router` of K2's `sq` seam (one token tile; `wvs`, `nwv`: the
-    gate and norm weights, `router_sq_early`): the part's x made
-    here from the layer input (LIN) and the norm's square partials (NSQ,
-    `seam.stage_reduce_slice_sq`), one hop past the slices. Each wave sums a
-    token's 64 partials in the norm's remaining butterfly levels -> its rstd
+    """`stage_router` of K2's `sq` seam (every token in one task, an MFMA's 16
+    at most; `wvs`, `nwv`: the gate and norm weights, `router_sq_early`): the
+    part's x made here from the layer input (LIN) and the norm's square
+    partials (NSQ, `seam.stage_reduce_slice_sq`), one hop past the slices. A
+    wave sums the 64 partials of token wave (and of wave + WAVES) in the
+    norm's remaining butterfly levels -> its rstd
     (`seam.stage_norm`'s, bit for bit); every thread then normalizes 8
     columns of a token at a time as the norm does (bf16((x rstd) w)) into LDS
     (a token a row), where the waves read their MFMA operands: a wave the
@@ -709,32 +719,37 @@ def stage_router_sq(c, task, wvs, nwv):
     )
     pk = fx.min(lane, kp // SLICE_COLS - 1) * SLICE_COLS + SLICE_COLS - 4
     poll([(lin, ((s - 1) * HIDDEN + part * kp + pk) // 2, 1)])
-    specs = [(nsq, fx.min(wave, s - 1) * SQ_TASKS + lane, 1)]
+    # the tokens whose rstd this wave makes
+    wts = [wave] + [wave + WAVES * k for k in range(1, -(-s // WAVES))]
+    specs = [(nsq, fx.min(wt, s - 1) * SQ_TASKS + lane, 1) for wt in wts]
     for i in range_constexpr(len(chs)):
         at = (tcs[i] * HIDDEN + cols[i]) // 2
         specs += [(lin, at, 2), (lin, at + 2, 2)]
     got = poll(specs)
-    # the norm's levels: a 16-lane row a wave's sum (butterfly), then
-    # (W0 + W1) + (W2 + W3) of the rows' (lanes 0, 16, 32, 48)
-    rows = row16_sum(got[0][0].bitcast(fx.Float32))
-    wsum = [
-        fx.Int32(
-            rocdl.readlane(
-                T.i32, rows.bitcast(fx.Int32).ir_value(), fx.Int32(16 * k).ir_value()
-            )
-        ).bitcast(fx.Float32)
-        for k in range(4)
-    ]
-    tot = (wsum[0] + wsum[1]) + (wsum[2] + wsum[3])
-    rstd = hw_rsq(fma_f32(tot, fx.Float32(1.0 / HIDDEN), fx.Float32(EPS)))
-    if (lane == 0) & (wave < s):
-        fx.ptr_store(rstd, rr + wave)
+    for k in range_constexpr(len(wts)):
+        # the norm's levels: a 16-lane row a wave's sum (butterfly), then
+        # (W0 + W1) + (W2 + W3) of the rows' (lanes 0, 16, 32, 48)
+        rows = row16_sum(got[k][0].bitcast(fx.Float32))
+        wsum = [
+            fx.Int32(
+                rocdl.readlane(
+                    T.i32,
+                    rows.bitcast(fx.Int32).ir_value(),
+                    fx.Int32(16 * q).ir_value(),
+                )
+            ).bitcast(fx.Float32)
+            for q in range(4)
+        ]
+        tot = (wsum[0] + wsum[1]) + (wsum[2] + wsum[3])
+        rstd = hw_rsq(fma_f32(tot, fx.Float32(1.0 / HIDDEN), fx.Float32(EPS)))
+        if (lane == 0) & (wts[k] < s):
+            fx.ptr_store(rstd, rr + wts[k])
     gpu.barrier()
     # every chunk's rstd read in flight before the first waits
     rv = [fx.ptr_load(rr + tcs[i]) for i in range(len(chs))]
     for i in range_constexpr(len(chs)):
         r = rv[i]
-        words = got[1 + 2 * i] + got[2 + 2 * i]
+        words = got[len(wts) + 2 * i] + got[len(wts) + 1 + 2 * i]
         xs = []
         for k in range_constexpr(4):
             xs += [bf_lo(words[k]), bf_hi(words[k])]
