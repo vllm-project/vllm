@@ -58,7 +58,6 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.kv_cache_utils import (
     resolve_dcp_kv_block_size,
@@ -67,8 +66,8 @@ from vllm.v1.core.single_type_kv_cache_manager import CircularBufferManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheSpec,
+    KVCacheViews,
     KVQuantMode,
-    group_kernel_blocks,
 )
 
 if TYPE_CHECKING:
@@ -457,15 +456,14 @@ class DecodeBenchConnectorWorker:
 
         # Will be populated via register_kv_caches
         self.kv_caches: dict[str, torch.Tensor] | None = None
+        self._block_sizes = tuple(
+            group.block_size for group in kv_cache_config.kv_cache_groups
+        )
 
         # Layers whose uint8 KV cache stores plain fp8 values
         self._fp8_dtypes: dict[str, torch.dtype] = {}
-        self._attention_blocks: dict[str, int] = {}
         for group in kv_cache_config.kv_cache_groups:
-            capacity = kv_cache_config.pool_num_blocks(int(group.host_resident))
             for layer_name, spec in group.kv_cache_specs.items():
-                if isinstance(spec, AttentionSpec):
-                    self._attention_blocks[layer_name] = capacity
                 fp8_dtype = _get_fp8_dtype(spec, vllm_config.cache_config.cache_dtype)
                 if fp8_dtype is not None:
                     self._fp8_dtypes[layer_name] = fp8_dtype
@@ -596,6 +594,10 @@ class DecodeBenchConnectorWorker:
 
         # Get the layers that belong to this group
         layer_names = self.group_to_layers.get(group_idx, [])
+        blocks_per_page = 1
+        if isinstance(self.kv_caches, KVCacheViews):
+            kernel_size = self.kv_caches.kernel_block_sizes[group_idx]
+            blocks_per_page = self._block_sizes[group_idx] // kernel_size
 
         # Fill only the layers in this group
         for layer_name in layer_names:
@@ -607,9 +609,11 @@ class DecodeBenchConnectorWorker:
 
             kv_cache = self.kv_caches[layer_name]
 
-            # A sequence may hold separate paged attention components or
-            # non-attention state. Only the latter keeps whole-buffer fills.
             if isinstance(kv_cache, torch.Tensor):
+                # The scheduler selects manager blocks, each spanning one or
+                # more consecutive kernel blocks in the registered view.
+                if blocks_per_page > 1:
+                    kv_cache = kv_cache.unflatten(0, (-1, blocks_per_page))
                 fill_dtype = self._fp8_dtypes.get(layer_name, kv_cache.dtype)
                 self._fill_block_tensor(
                     kv_cache, block_ids, fill_mean, fill_std, fill_dtype
@@ -617,21 +621,9 @@ class DecodeBenchConnectorWorker:
             elif isinstance(kv_cache, (list, tuple)) and all(
                 isinstance(t, torch.Tensor) for t in kv_cache
             ):
-                num_blocks = self._attention_blocks.get(layer_name)
-                for plane in kv_cache:
-                    if not plane.numel():
-                        continue
-                    if num_blocks is None:
-                        self._fill_tensor(plane, fill_mean, fill_std, plane.dtype)
-                        continue
-                    self._fill_block_tensor(
-                        group_kernel_blocks(plane, num_blocks),
-                        block_ids,
-                        fill_mean,
-                        fill_std,
-                        self._fp8_dtypes.get(layer_name, plane.dtype)
-                        if plane.dtype == torch.uint8
-                        else plane.dtype,
+                for state_tensor in kv_cache:
+                    self._fill_tensor(
+                        state_tensor, fill_mean, fill_std, state_tensor.dtype
                     )
             else:
                 logger.warning_once(
@@ -672,14 +664,17 @@ class DecodeBenchConnectorWorker:
                 of a uint8 fp8 cache.
 
         """
-        # Filter on the host before uploading indices to avoid a device sync
-        # for each component of a paged cache.
-        valid = [i for i in block_ids if 0 <= i < kv_cache.shape[0]]
-        if not valid:
-            return
-        valid_block_ids = async_tensor_h2d(
-            valid, dtype=torch.long, device=kv_cache.device
+        # Convert block_ids to tensor on device
+        block_ids_tensor = torch.tensor(
+            block_ids, dtype=torch.long, device=kv_cache.device
         )
+
+        # Filter invalid block IDs
+        valid_mask = block_ids_tensor < kv_cache.shape[0]
+        valid_block_ids = block_ids_tensor[valid_mask]
+
+        if len(valid_block_ids) == 0:
+            return
 
         fill_values = self._make_fill_values(
             (len(valid_block_ids),) + kv_cache.shape[1:],
