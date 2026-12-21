@@ -207,6 +207,15 @@ class TieringTransferJob(TransferJob):
         return self._is_cancelled
 
     @property
+    def is_pending_alloc(self) -> bool:
+        return (
+            self.is_promotion
+            and not self.is_materialized()
+            and not self.is_cancelled
+            and not self._is_alloc_failed
+        )
+
+    @property
     def keys(self) -> Collection[OffloadKey]:
         if self._keys_chunks is None:
             raise ValueError("TransferJob not materialized; call materialize() first")
@@ -1166,6 +1175,21 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
         self._drop_unshared_queued_promotions(req_id)
 
+    def _plan_to_pin_on_alloc(
+        self,
+        req_id: str,
+        offload_keys: Collection[OffloadKey],
+    ) -> RequestState | None:
+        """Return `req_id`'s state if allocating `offload_keys` will pin its
+        current plan's residents."""
+        state = self._req_state.get(req_id)
+        if state is not None and any(
+            key in state.plan_sources and key not in state.commit_pins
+            for key in offload_keys
+        ):
+            return state
+        return None
+
     def _promotion_allocation(
         self,
         tier_idx: int,
@@ -1177,13 +1201,8 @@ class TieringOffloadingManager(OffloadingManager):
         request's readable plan keys so the allocation cannot evict them.
         If the allocation fails, the request keeps no pins."""
         self._unallocated_promotion_keys.difference_update(offload_keys)
-        state = self._req_state.get(req_context.req_id)
         # A job submitted for a plan since replaced leaves the new plan's pins.
-        if state is not None and not any(
-            key in state.plan_sources and key not in state.commit_pins
-            for key in offload_keys
-        ):
-            state = None
+        state = self._plan_to_pin_on_alloc(req_context.req_id, offload_keys)
         if state is not None:
             self._pin_readable(state, list(state.plan_sources))
         primary_write_result = self.primary_tier.prepare_write(
@@ -1256,13 +1275,32 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> bool:
         """Whether the request may promote every one of `keys` and the primary
         tier fits them besides the promotions yet to claim a slot. Evictable
-        `residents` count too: the claim pins them before it allocates."""
+        residents of this request and of other plans with unmaterialized
+        promotions count too, since each claim pins its plan's residents
+        before allocating."""
         if state.req_context.req_id in self._promotion_failed_requests:
             return False
         if any(self._promotion_cannot_hit(key) for key in keys):
             return False
+        pending_residents = set(residents)
+        for pending_by_ctx in self._pending_load_submissions.values():
+            for req_id, entry in pending_by_ctx.items():
+                if (plan := self._plan_to_pin_on_alloc(req_id, entry.keys)) is not None:
+                    pending_residents.update(plan.plan_sources)
+        for job_meta in self._jobs.values():
+            job = job_meta.transfer_job
+            if (
+                job.is_pending_alloc
+                and (
+                    plan := self._plan_to_pin_on_alloc(
+                        job.req_context.req_id, job.requested_keys
+                    )
+                )
+                is not None
+            ):
+                pending_residents.update(plan.plan_sources)
         num_evictable = sum(
-            bool(self.primary_tier.is_evictable(key)) for key in residents
+            bool(self.primary_tier.is_evictable(key)) for key in pending_residents
         )
         num_needed = len(keys) + num_evictable + len(self._unallocated_promotion_keys)
         return num_needed <= self.primary_tier.get_num_available_chunks()
