@@ -20,6 +20,7 @@ from vllm.v1.core.kv_cache_utils import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     SingleTypeKVCacheManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -224,6 +225,17 @@ class MooncakeStoreCoordinator:
             if group.use_eagle and not isinstance(group.spec, MambaSpec)
             for gid in group.group_ids
         }
+        # Sliding-window groups: the blocks a hit at a boundary needs, ending
+        # on the block before it (with EAGLE, on the block past it).
+        self.window_tail_blocks = {
+            gid: SlidingWindowManager._contiguous_blocks_for_hit(
+                group.spec.sliding_window, group.spec.block_size, group.use_eagle
+            )
+            for group in attention_groups
+            if isinstance(group.spec, SlidingWindowSpec)
+            and issubclass(group.manager_cls, SlidingWindowManager)
+            for gid in group.group_ids
+        }
 
     def find_longest_cache_hit(
         self,
@@ -380,6 +392,37 @@ class MooncakeStoreCoordinator:
                 assert len(mask) == end_chunk - start_chunk
             masks.append(mask)
         return tuple(masks)
+
+    def full_attention_hit_length(
+        self,
+        block_hashes: Sequence[BlockHash],
+        max_length: int,
+        cached_block_pool: ExternalCachedBlockPool,
+    ) -> int:
+        """Longest prefix every full-attention group holds in the store, ignoring
+        Mamba / sliding-window groups (0 if there is no full-attention group).
+        Where it runs past the converged hit, a shared prefix's attention KV is
+        stored but no state checkpoint is: the shared-prefix junction."""
+        alignment_tokens = (
+            self.hash_block_size
+            if self.enable_partial_hash_hits
+            else self.lcm_block_size
+        )
+        best: int | None = None
+        for spec, group_ids, manager_cls, _group_eagle in self.attention_groups:
+            if not isinstance(spec, FullAttentionSpec):
+                continue
+            _, length = manager_cls.find_longest_cache_hit(
+                block_hashes=block_hashes,  # type: ignore[arg-type]
+                max_length=max_length,
+                kv_cache_group_ids=group_ids,
+                block_pool=cast(BlockPool, cached_block_pool),
+                kv_cache_spec=spec,
+                drop_eagle_block=False,
+                alignment_tokens=alignment_tokens,
+            )
+            best = length if best is None else min(best, length)
+        return best or 0
 
     def block_hashes_for_spec(
         self, block_hashes: Sequence[BlockHash], spec: KVCacheSpec

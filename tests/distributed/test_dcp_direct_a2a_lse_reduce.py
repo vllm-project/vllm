@@ -3,6 +3,9 @@
 """Tests for direct symmetric-memory DCP collectives."""
 
 import functools
+import os
+import sys
+import time
 from unittest.mock import MagicMock
 
 import multiprocess as mp
@@ -79,11 +82,25 @@ def _assert_q_gather_matches_reference(
     padded_num_heads: int | None,
 ) -> None:
     expected = _q_gather_reference(local_query, world_size, padded_num_heads)
+    if (
+        os.environ.get("TEST_SLOW_CONSUMER") == "1"
+        and dist.get_rank() == world_size - 1
+    ):
+        # One rank reads its gathered rows late (a slow attention kernel).
+        torch.accelerator.synchronize()
+        time.sleep(0.5)
     assert actual.shape == expected.shape
     assert actual.dtype == expected.dtype
     assert actual.is_contiguous()
     assert actual.stride() == expected.stride()
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+    # The gather writes every rank's final query buffer directly and keeps one
+    # buffer per ubatch, so the next gather on the same ubatch may start only
+    # after every rank has consumed these rows. In the model the DCP output
+    # combine after the attention orders that; here, a barrier does. Without it
+    # a faster rank's next gather overwrites rows a slower rank still reads
+    # (the slow rank's check fails and its peers then time out waiting for it).
+    dist.barrier()
 
     storage_num_heads = padded_num_heads or world_size * local_query.shape[1]
     remaining_storage_bytes = (
@@ -119,11 +136,13 @@ def _distributed_run(fn, world_size: int, extra_env: dict[str, str]) -> None:
     for process in processes:
         process.join(timeout=120)
 
+    # Reap every rank before asserting: a failed rank must not leave its peers
+    # running (spinning on the GPU) after the test returns.
     for process in processes:
         if process.is_alive():
             process.kill()
             process.join()
-        assert process.exitcode == 0
+    assert [process.exitcode for process in processes] == [0] * len(processes)
 
 
 class _FakeGroupCoordinator:
@@ -368,7 +387,14 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
     )
     workspace = torch.empty(96, 8)
 
-    assert manager.query_gather == direct_query.gather
+    # The query gather takes the direct workspace for rows within it (and the
+    # all-gather fallback past it).
+    direct_query.max_num_tokens = manager.max_num_tokens
+    query = torch.empty(manager.max_num_tokens, 2, 8)
+    assert manager.query_gather is not None
+    assert manager.query_gather(query) is direct_query.gather.return_value
+    direct_query.gather.assert_called_once_with(query)
+    group.all_gather.assert_not_called()
     manager.init_kv_gather(workspace, 64)
     gathered_kv, local_kv = torch.empty(4, 8), torch.empty(2, 8)
     manager.kv_gather(gathered_kv, local_kv)
@@ -376,6 +402,7 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
     output, lse = torch.empty(1), torch.empty(1)
     seq_lens = torch.ones(1, dtype=torch.int32)
     query_start_loc = torch.tensor([0, 1], dtype=torch.int32)
+    direct_a2a.max_num_tokens = manager.max_num_tokens
     manager.combine(
         output,
         lse,
@@ -383,11 +410,7 @@ def test_mla_dcp_manager_selects_direct_backends(monkeypatch):
         query_start_loc=query_start_loc,
     )
     direct_a2a.lse_reduce.assert_called_once_with(
-        output,
-        lse,
-        seq_lens=seq_lens,
-        query_start_loc=query_start_loc,
-        is_lse_base_on_e=False,
+        output, lse, False, seq_lens, query_start_loc
     )
 
 
@@ -544,7 +567,7 @@ def test_sparse_mla_builder_initializes_dcp_manager(monkeypatch):
     config = MagicMock()
     config.model_config.dtype = torch.bfloat16
     config.model_config.max_model_len = 64
-    config.model_config.hf_config.index_topk = 8
+    config.model_config.hf_text_config.index_topk = 8
     config.scheduler_config.max_num_batched_tokens = 64
     config.scheduler_config.max_num_seqs = 2
     config.cache_config.block_size = 4
@@ -574,7 +597,7 @@ def test_sparse_mla_workspace_preserves_non_dcp_size():
 
     config = MagicMock()
     config.model_config.max_model_len = 1
-    config.model_config.hf_config.index_topk = 7
+    config.model_config.hf_text_config.index_topk = 7
     config.scheduler_config.max_num_seqs = 3
     config.cache_config.block_size = 4
     config.parallel_config.decode_context_parallel_size = 1
@@ -744,11 +767,16 @@ def _distributed_direct_q_gather_worker(env: dict[str, str]) -> None:
         ),
     ],
 )
-def test_distributed_direct_q_gather_cuda_graph_replay(world_size: int):
+@pytest.mark.parametrize("slow_consumer", ["0", "1"])
+def test_distributed_direct_q_gather_cuda_graph_replay(
+    world_size: int, slow_consumer: str
+):
+    """Graph replays and eager gathers back to back on one ubatch; with a slow
+    consumer, the last rank reads every result 0.5 s late."""
     _distributed_run(
         _distributed_direct_q_gather_worker,
         world_size=world_size,
-        extra_env={"TEST_CUDA_GRAPH": "1"},
+        extra_env={"TEST_CUDA_GRAPH": "1", "TEST_SLOW_CONSUMER": slow_consumer},
     )
 
 
@@ -828,6 +856,728 @@ def test_distributed_direct_kv_gather_matches_reference(world_size: int):
     )
 
 
+# CuTe DSL direct A2A on one GPU: every simulated DCP rank owns ordinary device
+# buffers laid out like DirectDCPA2AWorkspace's symmetric memory, and the peer
+# pointer tables point at each other's buffers. The CuTe kernels run rank by
+# rank (all pushes, then all combines); the CUDA op runs one stream per rank,
+# at sizes where every spinning combine CTA stays resident.
+
+_requires_cutedsl_a2a = pytest.mark.skipif(
+    not dcp._use_cutedsl_direct_a2a(2, 1, 512, torch.bfloat16),
+    reason="CuTe DSL direct DCP A2A requires SM100 and CuTe DSL",
+)
+_A2A_HEAD_DIM = 512
+_A2A_MAX_NUM_TOKENS = 256
+
+
+def _cutedsl_a2a():
+    from vllm.v1.attention.ops import dcp_direct_a2a_cutedsl
+
+    return dcp_direct_a2a_cutedsl
+
+
+class _SimulatedA2ARanks:
+    def __init__(
+        self,
+        world_size: int,
+        heads_per_rank: int,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        self.world_size = world_size
+        self.heads_per_rank = heads_per_rank
+        self.dtype = dtype
+        shape = (2, world_size, _A2A_MAX_NUM_TOKENS, heads_per_rank)
+
+        def zeros(*size, dtype):
+            return [
+                torch.zeros(*size, dtype=dtype, device="cuda")
+                for _ in range(world_size)
+            ]
+
+        self.received_output = zeros(*shape, _A2A_HEAD_DIM, dtype=dtype)
+        self.received_lse = zeros(*shape, dtype=torch.float32)
+        self.received_signal = zeros(2, world_size, dtype=torch.int32)
+        self.epoch = zeros(1, dtype=torch.int64)
+        self.counters = zeros(world_size + 1, dtype=torch.int32)
+
+        def table(buffers: list[torch.Tensor]) -> torch.Tensor:
+            return torch.tensor(
+                [buffer.data_ptr() for buffer in buffers],
+                dtype=torch.int64,
+                device="cuda",
+            )
+
+        self.peer_output_ptrs = table(self.received_output)
+        self.peer_lse_ptrs = table(self.received_lse)
+        self.peer_signal_ptrs = table(self.received_signal)
+
+    def args(self, rank: int) -> tuple:
+        return (
+            self.peer_output_ptrs,
+            self.peer_lse_ptrs,
+            self.peer_signal_ptrs,
+            self.received_output[rank],
+            self.received_lse[rank],
+            self.received_signal[rank],
+            self.epoch[rank],
+        )
+
+    def outputs(self, num_tokens: int) -> list[torch.Tensor]:
+        return [
+            torch.full(
+                (num_tokens, self.heads_per_rank, _A2A_HEAD_DIM),
+                float("nan"),
+                dtype=self.dtype,
+                device="cuda",
+            )
+            for _ in range(self.world_size)
+        ]
+
+    def cutedsl(
+        self, outputs, partial_outputs, partial_lses, base_e, seq_lens=None, qsl=None
+    ):
+        kernels = _cutedsl_a2a()
+        # The push of every rank completes before any combine waits on it.
+        for rank in range(self.world_size):
+            counters = self.counters[rank]
+            rank_seq_lens = None if seq_lens is None else seq_lens[rank]
+            kernels.DIRECT_DCP_A2A_PUSH_KERNEL(
+                partial_outputs[rank],
+                partial_lses[rank],
+                counters[:1] if rank_seq_lens is None else rank_seq_lens,
+                counters[:1] if qsl is None else qsl,
+                0 if rank_seq_lens is None else rank_seq_lens.shape[0],
+                self.peer_output_ptrs,
+                self.peer_lse_ptrs,
+                self.peer_signal_ptrs,
+                counters,
+                self.epoch[rank],
+                world_size=self.world_size,
+                rank=rank,
+                max_num_tokens=_A2A_MAX_NUM_TOKENS,
+            )
+        for rank in range(self.world_size):
+            kernels.DIRECT_DCP_A2A_COMBINE_KERNEL(
+                self.received_output[rank],
+                self.received_lse[rank],
+                self.received_signal[rank],
+                self.epoch[rank],
+                self.counters[rank][self.world_size :],
+                outputs[rank],
+                world_size=self.world_size,
+                max_num_tokens=_A2A_MAX_NUM_TOKENS,
+                lse_scale=kernels._LOG2_E if base_e else 1.0,
+            )
+
+    def _per_rank_streams(self, launch) -> None:
+        # Every rank's launches must be in flight before a combine can finish.
+        current = torch.cuda.current_stream()
+        streams = [torch.cuda.Stream() for _ in range(self.world_size)]
+        for rank, stream in enumerate(streams):
+            stream.wait_stream(current)
+            with torch.cuda.stream(stream):
+                launch(rank)
+        for stream in streams:
+            current.wait_stream(stream)
+
+    def cuda(
+        self, outputs, partial_outputs, partial_lses, base_e, seq_lens=None, qsl=None
+    ):
+        self._per_rank_streams(
+            lambda rank: torch.ops._C.direct_dcp_a2a_lse_reduce(
+                partial_outputs[rank],
+                partial_lses[rank],
+                None if seq_lens is None else seq_lens[rank],
+                qsl,
+                *self.args(rank),
+                outputs[rank],
+                self.world_size,
+                rank,
+                _A2A_MAX_NUM_TOKENS,
+                base_e,
+            )
+        )
+
+    def entry_point(self, outputs, partial_outputs, partial_lses, base_e):
+        self._per_rank_streams(
+            lambda rank: _cutedsl_a2a().direct_dcp_a2a_lse_reduce_cutedsl(
+                partial_outputs[rank],
+                partial_lses[rank],
+                None,
+                None,
+                *self.args(rank),
+                outputs[rank],
+                self.world_size,
+                rank,
+                _A2A_MAX_NUM_TOKENS,
+                base_e,
+                counters=self.counters[rank],
+            )
+        )
+
+
+def _a2a_inputs(
+    world_size,
+    heads_per_rank,
+    num_tokens,
+    lse_dtype,
+    padded,
+    transposed,
+    seed,
+    dtype=torch.bfloat16,
+):
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    total_heads = world_size * heads_per_rank
+    storage_heads = max(128, total_heads) if padded else total_heads
+    partial_outputs, partial_lses = [], []
+    for _ in range(world_size):
+        output = torch.randn(
+            num_tokens,
+            storage_heads,
+            _A2A_HEAD_DIM,
+            dtype=dtype,
+            device="cuda",
+            generator=generator,
+        )[:, :total_heads]
+        lse = 4 * torch.randn(
+            num_tokens, storage_heads, device="cuda", generator=generator
+        )
+        lse = lse.to(lse_dtype)[:, :total_heads]
+        if transposed:
+            # FlashAttention MLA returns [H, T], viewed as [T, H].
+            storage = torch.empty(
+                total_heads, num_tokens, dtype=lse_dtype, device="cuda"
+            )
+            storage.copy_(lse.t())
+            lse = storage.t()
+        # Undefined rows (NaN or +inf LSE) get zero weight, so their partials
+        # (NaN here) must never be read.
+        lse[0, 0] = float("nan")
+        lse[-1, -1] = float("inf")
+        output[0, 0] = float("nan")
+        output[-1, -1] = float("nan")
+        partial_outputs.append(output)
+        partial_lses.append(lse)
+    return partial_outputs, partial_lses
+
+
+def _a2a_reference(
+    partial_outputs, partial_lses, rank, heads_per_rank, base_e, empty_rows=None
+):
+    from vllm.v1.attention.ops.dcp import _lse_weighted_combine
+
+    heads = slice(rank * heads_per_rank, (rank + 1) * heads_per_rank)
+    outputs = torch.stack([value[:, heads].float() for value in partial_outputs])
+    lses = torch.stack([value[:, heads].float() for value in partial_lses])
+    if empty_rows is not None:
+        for source, rows in enumerate(empty_rows):
+            outputs[source][rows] = 0.0
+            lses[source][rows] = float("-inf")
+    # NaN partials only occur in zero-weight rows.
+    outputs = outputs.nan_to_num(nan=0.0)
+    return _lse_weighted_combine(outputs, lses, is_lse_base_on_e=base_e)
+
+
+@_requires_cutedsl_a2a
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "world_size,heads_per_rank", [(8, 1), (8, 12), (4, 24), (2, 64)]
+)
+@pytest.mark.parametrize(
+    "num_tokens,lse_dtype,padded,transposed,base_e",
+    [
+        (1, torch.float32, False, False, False),
+        (5, torch.bfloat16, True, False, True),
+        (13, torch.float32, True, True, True),
+        (16, torch.float16, False, True, False),
+    ],
+)
+def test_cutedsl_a2a_bit_exact_vs_cuda_op(
+    world_size,
+    heads_per_rank,
+    num_tokens,
+    lse_dtype,
+    padded,
+    transposed,
+    base_e,
+    dtype,
+):
+    ranks_cute = _SimulatedA2ARanks(world_size, heads_per_rank, dtype)
+    ranks_cuda = _SimulatedA2ARanks(world_size, heads_per_rank, dtype)
+    for call in range(3):
+        partial_outputs, partial_lses = _a2a_inputs(
+            world_size,
+            heads_per_rank,
+            num_tokens,
+            lse_dtype,
+            padded,
+            transposed,
+            seed=call,
+            dtype=dtype,
+        )
+        expected = ranks_cuda.outputs(num_tokens)
+        actual = ranks_cute.outputs(num_tokens)
+        ranks_cuda.cuda(expected, partial_outputs, partial_lses, base_e)
+        ranks_cute.cutedsl(actual, partial_outputs, partial_lses, base_e)
+        torch.accelerator.synchronize()
+        for rank in range(world_size):
+            torch.testing.assert_close(actual[rank], expected[rank], rtol=0, atol=0)
+    # Two launches per call leave the protocol state exactly as the CUDA op.
+    for rank in range(world_size):
+        assert ranks_cute.epoch[rank].item() == 3
+        assert torch.equal(
+            ranks_cute.received_signal[rank], ranks_cuda.received_signal[rank]
+        )
+        assert not ranks_cute.counters[rank].any()
+
+
+@_requires_cutedsl_a2a
+@pytest.mark.parametrize("num_tokens", [64, 256])
+def test_cutedsl_a2a_large_batch_matches_reference(num_tokens):
+    world_size, heads_per_rank = 8, 12
+    ranks = _SimulatedA2ARanks(world_size, heads_per_rank)
+    partial_outputs, partial_lses = _a2a_inputs(
+        world_size, heads_per_rank, num_tokens, torch.float32, True, True, seed=7
+    )
+    actual = ranks.outputs(num_tokens)
+    ranks.cutedsl(actual, partial_outputs, partial_lses, base_e=True)
+    torch.accelerator.synchronize()
+    for rank in range(world_size):
+        expected = _a2a_reference(
+            partial_outputs, partial_lses, rank, heads_per_rank, True
+        )
+        torch.testing.assert_close(actual[rank].float(), expected, rtol=2e-2, atol=2e-2)
+
+
+@_requires_cutedsl_a2a
+def test_cutedsl_a2a_empty_shards_get_zero_weight():
+    world_size, heads_per_rank = 8, 12
+    query_lens = [1, 3, 2, *([1] * (world_size - 1))]
+    num_seqs, num_tokens = len(query_lens), sum(query_lens)
+    query_lens_t = torch.tensor(query_lens, dtype=torch.int32, device="cuda")
+    query_start_loc = torch.cat(
+        (query_lens_t.new_zeros(1), query_lens_t.cumsum(0, dtype=torch.int32))
+    )
+
+    # Sequence 0 is empty everywhere; sequence 1 + r is empty on rank r only.
+    def is_empty(seq_idx: int, rank: int) -> bool:
+        return seq_idx == 0 or seq_idx == 1 + rank
+
+    seq_lens = [
+        torch.tensor(
+            [0 if is_empty(s, rank) else s + 3 for s in range(num_seqs)],
+            dtype=torch.int32,
+            device="cuda",
+        )
+        for rank in range(world_size)
+    ]
+    empty_rows = [
+        torch.repeat_interleave(lengths == 0, query_lens_t) for lengths in seq_lens
+    ]
+    partial_outputs, partial_lses = _a2a_inputs(
+        world_size, heads_per_rank, num_tokens, torch.float32, False, False, seed=3
+    )
+    for rows, output, lse in zip(empty_rows, partial_outputs, partial_lses):
+        # Garbage the kernels must mask from seq_lens alone.
+        output[rows] = float("nan")
+        lse[rows] = 30.0
+
+    ranks_cute = _SimulatedA2ARanks(world_size, heads_per_rank)
+    ranks_cuda = _SimulatedA2ARanks(world_size, heads_per_rank)
+    actual = ranks_cute.outputs(num_tokens)
+    expected = ranks_cuda.outputs(num_tokens)
+    ranks_cute.cutedsl(
+        actual, partial_outputs, partial_lses, True, seq_lens, query_start_loc
+    )
+    ranks_cuda.cuda(
+        expected, partial_outputs, partial_lses, True, seq_lens, query_start_loc
+    )
+    torch.accelerator.synchronize()
+    for rank in range(world_size):
+        torch.testing.assert_close(actual[rank], expected[rank], rtol=0, atol=0)
+        reference = _a2a_reference(
+            partial_outputs, partial_lses, rank, heads_per_rank, True, empty_rows
+        )
+        torch.testing.assert_close(
+            actual[rank].float(), reference, rtol=2e-2, atol=2e-2
+        )
+        # Sequence 0 is empty on every rank: all weights are zero.
+        assert not actual[rank][: query_lens[0]].any()
+
+
+@_requires_cutedsl_a2a
+@pytest.mark.parametrize("base_e", [False, True])
+def test_cutedsl_a2a_graph_replay_and_mixing_with_cuda_op(base_e):
+    """Graph replays and alternating implementations share one protocol."""
+    world_size, heads_per_rank, num_tokens = 8, 12, 8
+    ranks = _SimulatedA2ARanks(world_size, heads_per_rank)
+    reference_ranks = _SimulatedA2ARanks(world_size, heads_per_rank)
+    partial_outputs, partial_lses = _a2a_inputs(
+        world_size, heads_per_rank, num_tokens, torch.float32, True, False, seed=11
+    )
+    expected = reference_ranks.outputs(num_tokens)
+    reference_ranks.cuda(expected, partial_outputs, partial_lses, base_e)
+
+    actual = ranks.outputs(num_tokens)
+    # Compile eagerly: graph capture must not include the first JIT call.
+    ranks.entry_point(actual, partial_outputs, partial_lses, base_e)
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ranks.entry_point(actual, partial_outputs, partial_lses, base_e)
+    for replay in range(4):
+        for output in actual:
+            output.fill_(float("nan"))
+        if replay % 2:
+            ranks.cuda(actual, partial_outputs, partial_lses, base_e)
+        else:
+            graph.replay()
+        torch.accelerator.synchronize()
+        for rank in range(world_size):
+            torch.testing.assert_close(actual[rank], expected[rank], rtol=0, atol=0)
+    for rank in range(world_size):
+        assert ranks.epoch[rank].item() == 5
+        assert not ranks.counters[rank].any()
+
+
+@_requires_cutedsl_a2a
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_cutedsl_a2a_warmup_covers_runtime_keys(dtype):
+    """Every LSE dtype and layout runs on the workspace's warmup keys."""
+    kernels = _cutedsl_a2a()
+    world_size, heads_per_rank, num_tokens = 4, 3, 5
+    ranks = _SimulatedA2ARanks(world_size, heads_per_rank, dtype)
+    for lse_dtype in (torch.float32, torch.bfloat16, torch.float16):
+        for transposed in (False, True):
+            partial_outputs, partial_lses = _a2a_inputs(
+                world_size,
+                heads_per_rank,
+                num_tokens,
+                lse_dtype,
+                not transposed,
+                transposed,
+                seed=13,
+                dtype=dtype,
+            )
+            ranks.entry_point(
+                ranks.outputs(num_tokens), partial_outputs, partial_lses, False
+            )
+    torch.accelerator.synchronize()
+    for kernel, extra in (
+        (kernels.DIRECT_DCP_A2A_PUSH_KERNEL, {}),
+        (kernels.DIRECT_DCP_A2A_COMBINE_KERNEL, {"dtype": dtype}),
+    ):
+        warmup_keys = kernel.get_warmup_keys(
+            world_size=world_size,
+            heads_per_rank=heads_per_rank,
+            head_dim=_A2A_HEAD_DIM,
+            **extra,
+        )
+        used = [
+            key
+            for key in kernel._compiled_cache
+            if (key.world_size, key.heads_per_rank) == (world_size, heads_per_rank)
+            and getattr(key, "dtype", dtype) == dtype
+        ]
+        assert used and set(used) <= set(warmup_keys)
+
+
+@_requires_cutedsl_a2a
+def test_cutedsl_a2a_supported_shapes():
+    supported = _cutedsl_a2a().direct_dcp_a2a_cutedsl_supported
+    assert supported(8, 12, _A2A_HEAD_DIM, torch.bfloat16)
+    assert supported(8, 1, _A2A_HEAD_DIM, torch.float16)
+    assert supported(2, 64, _A2A_HEAD_DIM, torch.bfloat16)
+    # The push sends one LSE per thread: heads_per_rank <= 128 is a hard
+    # limit; the benchmarked range is narrower.
+    assert not supported(2, 160, _A2A_HEAD_DIM, torch.bfloat16)
+    assert not supported(2, 65, _A2A_HEAD_DIM, torch.bfloat16)
+    assert not supported(16, 4, _A2A_HEAD_DIM, torch.bfloat16)
+    assert not supported(1, 12, _A2A_HEAD_DIM, torch.bfloat16)
+    assert not supported(8, 12, 256, torch.bfloat16)
+    assert not supported(8, 12, _A2A_HEAD_DIM, torch.float32)
+
+
+@_requires_cutedsl_a2a
+def test_cutedsl_a2a_rejects_mismatched_shapes():
+    """Shape errors raise on the host instead of writing into peer memory."""
+    world_size, heads_per_rank, num_tokens = 4, 8, 3
+    ranks = _SimulatedA2ARanks(world_size, heads_per_rank)
+    partial_outputs, partial_lses = _a2a_inputs(
+        world_size, heads_per_rank, num_tokens, torch.float32, False, False, seed=5
+    )
+
+    def call(partial_output=None, partial_lse=None, output=None, **kwargs):
+        args = dict(
+            seq_lens=None,
+            query_start_loc=None,
+            rank=0,
+            max_num_tokens=_A2A_MAX_NUM_TOKENS,
+        )
+        args.update(kwargs)
+        _cutedsl_a2a().direct_dcp_a2a_lse_reduce_cutedsl(
+            partial_outputs[0] if partial_output is None else partial_output,
+            partial_lses[0] if partial_lse is None else partial_lse,
+            args["seq_lens"],
+            args["query_start_loc"],
+            *ranks.args(0),
+            ranks.outputs(num_tokens)[0] if output is None else output,
+            world_size,
+            args["rank"],
+            args["max_num_tokens"],
+            False,
+            counters=ranks.counters[0],
+        )
+
+    with pytest.raises(RuntimeError, match="combined output"):
+        call(output=ranks.outputs(num_tokens + 1)[0])
+    with pytest.raises(RuntimeError, match="combined output"):
+        call(output=ranks.outputs(num_tokens)[0][:, :-1])
+    with pytest.raises(RuntimeError, match="LSE"):
+        call(partial_lse=partial_lses[0][:, :-1])
+    with pytest.raises(RuntimeError, match="divide"):
+        call(partial_output=partial_outputs[0][:, :-1])
+    with pytest.raises(RuntimeError, match="rank"):
+        call(rank=world_size)
+    with pytest.raises(RuntimeError, match="token count"):
+        call(max_num_tokens=num_tokens - 1)
+    query_start_loc = torch.arange(num_tokens + 1, dtype=torch.int32, device="cuda")
+    seq_lens = torch.ones(num_tokens, dtype=torch.int32, device="cuda")
+    with pytest.raises(RuntimeError, match="together"):
+        call(seq_lens=seq_lens)
+    with pytest.raises(RuntimeError, match="int32"):
+        call(seq_lens=seq_lens.long(), query_start_loc=query_start_loc)
+    with pytest.raises(RuntimeError, match="int32"):
+        call(seq_lens=seq_lens, query_start_loc=query_start_loc[:-1])
+    # Nothing was launched: the protocol state is untouched.
+    assert ranks.epoch[0].item() == 0
+    assert not ranks.counters[0].any()
+
+
+class TestStartupArrivalBarrier:
+    """Host arrival barrier before the first direct CP collective per
+    generation (start-up, then each CUDA graph capture size)."""
+
+    @staticmethod
+    def _workspace(monkeypatch, world_size: int = 2):
+        workspace = cp_common.DirectCPWorkspace.__new__(cp_common.DirectCPWorkspace)
+        workspace.world_size = world_size
+        workspace.arrival_group = object()
+        workspace._arrived_generation = 0
+        calls: list[object] = []
+        monkeypatch.setattr(
+            cp_common.dist, "barrier", lambda group: calls.append(group)
+        )
+        return workspace, calls
+
+    def test_one_barrier_per_generation(self, monkeypatch):
+        workspace, calls = self._workspace(monkeypatch)
+        # The first collective ever (start-up) waits for every rank once.
+        workspace.arrive()
+        workspace.arrive()
+        assert calls == [workspace.arrival_group]
+        # Each capture size requests one more barrier.
+        cp_common.request_arrival_barrier()
+        workspace.arrive()
+        assert len(calls) == 2
+        # Steady state: no generation change, no barrier.
+        for _ in range(100):
+            workspace.arrive()
+        assert len(calls) == 2
+
+    def test_workspaces_arrive_independently(self, monkeypatch):
+        first, calls = self._workspace(monkeypatch)
+        second = cp_common.DirectCPWorkspace.__new__(cp_common.DirectCPWorkspace)
+        second.world_size = 2
+        second.arrival_group = object()
+        second._arrived_generation = 0
+        cp_common.request_arrival_barrier()
+        first.arrive()
+        second.arrive()
+        first.arrive()
+        assert calls == [first.arrival_group, second.arrival_group]
+
+    def test_no_barrier_without_group_or_peers(self, monkeypatch):
+        workspace, calls = self._workspace(monkeypatch)
+        workspace.arrival_group = None
+        cp_common.request_arrival_barrier()
+        workspace.arrive()
+        single, _ = self._workspace(monkeypatch, world_size=1)
+        single.arrive()
+        assert calls == []
+
+    def test_arrival_group_is_the_coordinators_cpu_group(self, monkeypatch):
+        from vllm.distributed import parallel_state
+
+        device_group, cpu_group = object(), object()
+        coordinator = MagicMock(device_group=device_group, cpu_group=cpu_group)
+        monkeypatch.setitem(parallel_state._groups, "dcp_test", lambda: coordinator)
+        assert cp_common._cpu_group_of(device_group) is cpu_group
+        assert cp_common._cpu_group_of(object()) is None
+
+
+class TestDeviceFaultWatch:
+    """A faulted CUDA context turns into a worker abort, not a hang."""
+
+    @staticmethod
+    def _watch(errors: list[str]):
+        import enum
+        import types
+
+        class CUresult(enum.Enum):
+            CUDA_SUCCESS = 0
+            CUDA_ERROR_NOT_READY = 600
+            CUDA_ERROR_LAUNCH_FAILED = 719
+            CUDA_ERROR_ILLEGAL_ADDRESS = 700
+            CUDA_ERROR_ECC_UNCORRECTABLE = 214
+            CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED = 900
+            CUDA_ERROR_STREAM_CAPTURE_INVALIDATED = 901
+            CUDA_ERROR_STREAM_CAPTURE_IMPLICIT = 906
+
+        watch = cp_common._DeviceFaultWatch.__new__(cp_common._DeviceFaultWatch)
+        watch.device_index = 3
+        watch.polls = 0
+        watch.driver = types.SimpleNamespace(CUresult=CUresult)
+        replies = iter(CUresult[name] for name in errors)
+        watch.query = lambda: next(replies)  # type: ignore[method-assign]
+        aborted: list[str] = []
+        watch._abort = aborted.append  # type: ignore[method-assign]
+        return watch, aborted
+
+    def test_healthy_context_is_left_alone(self):
+        watch, aborted = self._watch(["CUDA_SUCCESS", "CUDA_ERROR_NOT_READY"])
+        assert not watch.check()
+        assert not watch.check()
+        assert aborted == []
+
+    def test_sticky_error_aborts_with_the_error(self):
+        watch, aborted = self._watch(["CUDA_ERROR_LAUNCH_FAILED"])
+        assert watch.check()
+        (message,) = aborted
+        assert "device 3" in message and "CUDA_ERROR_LAUNCH_FAILED" in message
+        assert "direct DCP" in message
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED",
+            "CUDA_ERROR_STREAM_CAPTURE_INVALIDATED",
+            "CUDA_ERROR_STREAM_CAPTURE_IMPLICIT",
+        ],
+    )
+    def test_capture_results_are_not_faults(self, name):
+        # A query that met a stream capture is no context fault (bench forward
+        # per-case capture aborted every rank with exit 87 on an earlier build).
+        watch, aborted = self._watch([name, "CUDA_SUCCESS"])
+        assert not watch.check()
+        assert not watch.check()
+        assert aborted == []
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "CUDA_ERROR_LAUNCH_FAILED",
+            "CUDA_ERROR_ILLEGAL_ADDRESS",
+            "CUDA_ERROR_ECC_UNCORRECTABLE",
+        ],
+    )
+    def test_real_faults_abort(self, name):
+        watch, aborted = self._watch([name])
+        assert watch.check()
+        (message,) = aborted
+        assert name in message
+
+    def test_fault_after_capture_result_still_aborts(self):
+        watch, aborted = self._watch(
+            ["CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED", "CUDA_ERROR_ILLEGAL_ADDRESS"]
+        )
+        assert not watch.check()
+        assert watch.check()
+        assert len(aborted) == 1 and "CUDA_ERROR_ILLEGAL_ADDRESS" in aborted[0]
+
+    def test_classification_covers_the_driver_capture_family(self):
+        driver = pytest.importorskip("cuda.bindings.driver")
+        for name in cp_common._CAPTURE_RESULTS | cp_common._HEALTHY_RESULTS:
+            assert hasattr(driver.CUresult, name), name
+        assert (
+            cp_common._classify_cuda_result(driver.CUresult.CUDA_ERROR_ILLEGAL_ADDRESS)
+            == "fault"
+        )
+
+    def test_cpu_device_starts_no_watch(self, monkeypatch):
+        monkeypatch.setattr(cp_common, "_device_fault_watches", {})
+        cp_common.watch_device_faults(torch.device("cpu"))
+        assert cp_common._device_fault_watches == {}
+
+
+def _device_fault_worker(stderr_path: str) -> None:
+    """Fault the context (device-side assert), then block on the host with no
+    CUDA call, as a rank waiting in a CPU collective does."""
+    stderr = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    os.dup2(stderr, 2)
+    cp_common.watch_device_faults(torch.device("cuda:0"))
+    values = torch.zeros(4, device="cuda")
+    values[torch.tensor([64], device="cuda")] = 1.0  # out of bounds: trap
+    time.sleep(60)
+    os._exit(0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Need a GPU.")
+def test_device_fault_aborts_blocked_host(tmp_path):
+    stderr = tmp_path / "worker.stderr"
+    process = mp.Process(target=_device_fault_worker, args=(str(stderr),))
+    process.start()
+    process.join(timeout=50)
+    if process.is_alive():
+        process.kill()
+        process.join()
+    assert process.exitcode == cp_common.DEVICE_FAULT_EXIT_CODE, process.exitcode
+    assert "faulted" in stderr.read_text()
+
+
+def _capture_while_watching_worker(stderr_path: str) -> None:
+    """Capture graphs on every torch pool stream (global capture mode) while the
+    watcher polls every millisecond; replay and check the results."""
+    stderr = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    os.dup2(stderr, 2)
+    torch.accelerator.set_device_index(0)
+    torch.zeros(1, device="cuda")
+    cp_common._DeviceFaultWatch.POLL_S = 0.001
+    cp_common.watch_device_faults(torch.device("cuda:0"))
+    (watch,) = cp_common._device_fault_watches.values()
+    pool = [torch.cuda.Stream() for _ in range(64)]  # wraps torch's stream pool
+    # The watcher's stream is its own, never one a capture can draw.
+    assert int(watch.stream) not in {s.cuda_stream for s in pool}
+    x = torch.ones(1 << 16, device="cuda")
+    for stream in pool[:32]:
+        graph = torch.cuda.CUDAGraph()
+        start = watch.polls
+        with torch.cuda.graph(graph, stream=stream):  # capture_error_mode global
+            y = x
+            deadline = time.monotonic() + 0.01  # >= several polls per capture
+            while time.monotonic() < deadline or watch.polls < start + 2:
+                y = y + 1.0
+        graph.replay()
+        torch.accelerator.synchronize()
+        assert watch.polls >= start + 2
+        assert torch.all(y == y[0]) and y[0].item() > 1.0
+    print(f"polls={watch.polls}", file=sys.stderr, flush=True)
+    os._exit(0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Need a GPU.")
+def test_capture_while_watching_does_not_abort(tmp_path):
+    stderr = tmp_path / "worker.stderr"
+    process = mp.Process(target=_capture_while_watching_worker, args=(str(stderr),))
+    process.start()
+    process.join(timeout=110)
+    if process.is_alive():
+        process.kill()
+        process.join()
+    assert process.exitcode == 0, (process.exitcode, stderr.read_text()[-4000:])
+    assert "faulted" not in stderr.read_text()
+
+
 def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
     update_environment_variables(env)
     local_rank = int(env["LOCAL_RANK"])
@@ -856,6 +1606,18 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
             dtype,
             num_ubatches=2,
         )
+        # "mixed" alternates the CUDA op and the CuTe DSL kernels on the same
+        # symmetric buffers: both follow one epoch and signal protocol.
+        impl = env["TEST_IMPL"]
+        cutedsl_lse_reduce = workspace.cutedsl_lse_reduce
+        assert impl == "cuda" or cutedsl_lse_reduce is not None
+        num_calls = [0]
+
+        def lse_reduce(*args, **kwargs):
+            use_cutedsl = impl == "cutedsl" or (impl == "mixed" and num_calls[0] % 2)
+            workspace.cutedsl_lse_reduce = cutedsl_lse_reduce if use_cutedsl else None
+            num_calls[0] += 1
+            return workspace.lse_reduce(*args, **kwargs)
 
         def lse_layout(value: torch.Tensor) -> torch.Tensor:
             if env["TEST_LSE_LAYOUT"] == "transposed":
@@ -895,11 +1657,11 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
                 assert not partial_lse.is_contiguous()
             partial_lse = lse_layout(partial_lse)
             active_ubatch[0] = iteration % 2
-            actual = workspace.lse_reduce(partial_output, partial_lse, is_lse_base_on_e)
+            actual = lse_reduce(partial_output, partial_lse, is_lse_base_on_e)
             torch.accelerator.synchronize()
 
             # Layout alone must not alter even one output bit.
-            packed = workspace.lse_reduce(
+            packed = lse_reduce(
                 partial_output, partial_lse.contiguous(), is_lse_base_on_e
             )
             torch.testing.assert_close(actual, packed, rtol=0, atol=0)
@@ -985,7 +1747,7 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
             partial_lse[empty_rows] = float("nan")
 
             active_ubatch[0] = iteration % 2
-            actual = workspace.lse_reduce(
+            actual = lse_reduce(
                 partial_output,
                 partial_lse,
                 is_lse_base_on_e,
@@ -1062,14 +1824,12 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
         active_ubatch[0] = 1
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            actual = workspace.lse_reduce(partial_output, partial_lse, is_lse_base_on_e)
+            actual = lse_reduce(partial_output, partial_lse, is_lse_base_on_e)
         for _ in range(3):
             graph.replay()
         torch.accelerator.synchronize()
 
-        packed = workspace.lse_reduce(
-            partial_output, partial_lse.contiguous(), is_lse_base_on_e
-        )
+        packed = lse_reduce(partial_output, partial_lse.contiguous(), is_lse_base_on_e)
         torch.testing.assert_close(actual, packed, rtol=0, atol=0)
 
         reference_output = partial_output.contiguous()
@@ -1111,23 +1871,202 @@ def _distributed_direct_a2a_worker(env: dict[str, str]) -> None:
     ],
 )
 @pytest.mark.parametrize(
-    "lse_layout,lse_dtype,lse_base_e",
-    [("packed", "bfloat16", "0"), ("transposed", "float32", "1")],
+    "dtype,lse_layout,lse_dtype,lse_base_e",
+    [
+        ("bfloat16", "packed", "bfloat16", "0"),
+        ("bfloat16", "transposed", "float32", "1"),
+        ("float16", "packed", "float32", "1"),
+    ],
+)
+@pytest.mark.parametrize(
+    "impl",
+    [
+        "cuda",
+        pytest.param(
+            "cutedsl",
+            marks=pytest.mark.skipif(
+                not dcp._use_cutedsl_direct_a2a(2, 6, 512, torch.bfloat16),
+                reason="CuTe DSL direct A2A requires SM100 and CuTe DSL",
+            ),
+        ),
+        pytest.param(
+            "mixed",
+            marks=pytest.mark.skipif(
+                not dcp._use_cutedsl_direct_a2a(2, 6, 512, torch.bfloat16),
+                reason="CuTe DSL direct A2A requires SM100 and CuTe DSL",
+            ),
+        ),
+    ],
 )
 def test_distributed_direct_a2a_matches_reference(
-    world_size: int, lse_layout: str, lse_dtype: str, lse_base_e: str
+    world_size: int,
+    dtype: str,
+    lse_layout: str,
+    lse_dtype: str,
+    lse_base_e: str,
+    impl: str,
 ):
     """Combine packed and FlashAttention MLA LSE, including graph replay."""
     _distributed_run(
         _distributed_direct_a2a_worker,
         world_size=world_size,
         extra_env={
-            "TEST_DTYPE": "bfloat16",
+            "TEST_DTYPE": dtype,
             "TEST_LSE_DTYPE": lse_dtype,
             "TEST_LSE_LAYOUT": lse_layout,
             "LSE_BASE_E": lse_base_e,
+            "TEST_IMPL": impl,
         },
     )
+
+
+def _a2a_skew_workspace(device: torch.device):
+    # The CUDA op serves every DCP size (the CuTe kernels only up to 8 ranks).
+    dcp.dbo_current_ubatch_id = lambda: 0
+    workspace = dcp.DirectDCPA2AWorkspace(
+        dist.group.WORLD, device, 16, 6, 512, torch.bfloat16
+    )
+    workspace.cutedsl_lse_reduce = None
+    return workspace
+
+
+def _a2a_skew_inputs(rank: int, world_size: int, device: torch.device):
+    generator = torch.Generator(device=device)
+    generator.manual_seed(99 + rank)
+    partial_output = torch.randn(
+        4,
+        6 * world_size,
+        512,
+        device=device,
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    partial_lse = torch.randn(
+        4, 6 * world_size, device=device, dtype=torch.float32, generator=generator
+    )
+    return partial_output, partial_lse
+
+
+def _arrival_barrier_worker(env: dict[str, str]) -> None:
+    """A late rank (a JIT build at a kernel's first use) holds its peers on the
+    host before they launch the first spin collective of a generation."""
+    update_environment_variables(env)
+    rank = int(env["LOCAL_RANK"])
+    device = torch.device(f"cuda:{rank}")
+    torch.accelerator.set_device_index(rank)
+    dist.init_process_group(backend="nccl")
+    try:
+        from vllm.v1.attention.ops.dcp import _lse_weighted_combine
+
+        world_size = dist.get_world_size()
+        workspace = _a2a_skew_workspace(device)
+        workspace.arrival_group = dist.new_group(backend="gloo")
+        partial_output, partial_lse = _a2a_skew_inputs(rank, world_size, device)
+        delay = float(env["TEST_DELAY_S"])
+        dist.barrier(group=workspace.arrival_group)
+
+        # A new capture size: rank 1 is late on the host.
+        cp_common.request_arrival_barrier()
+        if rank == 1:
+            time.sleep(delay)
+        start = time.monotonic()
+        actual = workspace.lse_reduce(partial_output, partial_lse, False)
+        launch_s = time.monotonic() - start
+        if rank == 0:
+            # The launch waited on the host for rank 1 instead of spinning.
+            assert launch_s >= delay - 0.5, launch_s
+        torch.accelerator.synchronize()
+
+        head_slice = slice(rank * 6, (rank + 1) * 6)
+        gathered_output = [torch.empty_like(partial_output) for _ in range(world_size)]
+        gathered_lse = [torch.empty_like(partial_lse) for _ in range(world_size)]
+        dist.all_gather(gathered_output, partial_output)
+        dist.all_gather(gathered_lse, partial_lse)
+        expected = _lse_weighted_combine(
+            torch.stack([value[:, head_slice, :] for value in gathered_output]).float(),
+            torch.stack([value[:, head_slice] for value in gathered_lse]),
+            is_lse_base_on_e=False,
+        )
+        _assert_close(actual, expected, torch.bfloat16)
+
+        # Same generation (steady state): no host barrier, a short skew is
+        # absorbed by the device wait.
+        dist.barrier(group=workspace.arrival_group)
+        if rank == 1:
+            time.sleep(1.0)
+        start = time.monotonic()
+        again = workspace.lse_reduce(partial_output, partial_lse, False)
+        launch_s = time.monotonic() - start
+        if rank == 0:
+            assert launch_s < 0.5, launch_s
+        torch.accelerator.synchronize()
+        torch.testing.assert_close(again, actual, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(torch.accelerator.device_count() < 2, reason="Need 2 GPUs.")
+def test_distributed_arrival_barrier_absorbs_startup_skew():
+    _distributed_run(
+        _arrival_barrier_worker, world_size=2, extra_env={"TEST_DELAY_S": "5"}
+    )
+
+
+def _spin_timeout_abort_worker(env: dict[str, str]) -> None:
+    """Rank 1 never joins the A2A. Rank 0's combine times out and traps while
+    its host waits in a CPU collective (the r148 hang shape); the watcher must
+    abort rank 0 with the report instead of leaving it hung."""
+    update_environment_variables(env)
+    rank = int(env["LOCAL_RANK"])
+    device = torch.device(f"cuda:{rank}")
+    torch.accelerator.set_device_index(rank)
+    dist.init_process_group(backend="nccl")
+    gloo = dist.new_group(backend="gloo")
+    workspace = _a2a_skew_workspace(device)
+    partial_output, partial_lse = _a2a_skew_inputs(rank, dist.get_world_size(), device)
+    torch.accelerator.synchronize()
+    dist.barrier(group=gloo)
+    if rank == 0:
+        stderr = os.open(env["TEST_STDERR"], os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        os.dup2(stderr, 2)
+        workspace.lse_reduce(partial_output, partial_lse, False)
+        # Never completes: rank 1 does not arrive. Only the abort ends rank 0.
+        dist.barrier(group=gloo)
+        os._exit(0)
+    time.sleep(float(env["TEST_WAIT_S"]))
+    os._exit(0)
+
+
+@pytest.mark.skipif(torch.accelerator.device_count() < 2, reason="Need 2 GPUs.")
+def test_distributed_spin_timeout_aborts_instead_of_hanging(tmp_path):
+    stderr = tmp_path / "rank0.stderr"
+    wait_s = 105
+    port = str(get_open_port())
+    processes = []
+    for rank in range(2):
+        env = {
+            "RANK": str(rank),
+            "LOCAL_RANK": str(rank),
+            "WORLD_SIZE": "2",
+            "LOCAL_WORLD_SIZE": "2",
+            "MASTER_ADDR": "localhost",
+            "MASTER_PORT": port,
+            "TEST_STDERR": str(stderr),
+            "TEST_WAIT_S": str(wait_s),
+        }
+        process = mp.Process(target=_spin_timeout_abort_worker, args=(env,))
+        process.start()
+        processes.append(process)
+    try:
+        processes[0].join(timeout=wait_s)
+        exitcode = processes[0].exitcode
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.kill()
+            process.join()
+    assert exitcode == cp_common.DEVICE_FAULT_EXIT_CODE, exitcode
+    assert "faulted" in stderr.read_text()
 
 
 if __name__ == "__main__":

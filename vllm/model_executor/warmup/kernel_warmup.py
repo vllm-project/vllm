@@ -6,6 +6,7 @@ happen during model execution.
 """
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -161,6 +162,135 @@ def _autotune_kimi_k3_kda_qkvg(model: torch.nn.Module) -> None:
         module.autotune_kda_qkvg(model)
 
 
+def _aiter_gemm_m_buckets(max_m: int) -> list[int]:
+    """One token count per AITER tuned-GEMM bucket up to ``max_m``.
+
+    AITER pads M to 1, 2, 4 or 8 below 16, then to multiples of 16 / 32 / 64 /
+    128 up to 256 / 1024 / 4096 / beyond, and builds each bucket's kernel on
+    first use.
+    """
+    buckets = [m for m in (1, 2, 4, 8) if m <= max_m]
+    for step, upper in ((16, 256), (32, 1024), (64, 4096), (128, max_m)):
+        start = (buckets[-1] // step + 1) * step if buckets else step
+        buckets.extend(range(start, min(upper, max_m) + 1, step))
+    if max_m > 0 and buckets[-1] != max_m:
+        buckets.append(max_m)
+    return buckets
+
+
+def _rocm_aiter_gemm_warmup(worker: "Worker") -> None:
+    if not worker.vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup:
+        return
+    max_m = worker.scheduler_config.max_num_batched_tokens
+    # Other AITER tables key exact M at multiples of 8 up to 512; max_m - 1
+    # covers Triton's divisibility specialization.
+    sizes = sorted(
+        {
+            m
+            for m in (
+                *_aiter_gemm_m_buckets(max_m),
+                *range(8, min(512, max_m) + 1, 8),
+                max_m - 1,
+            )
+            if m > 0
+        }
+    )
+    start = time.perf_counter()
+    for num_tokens in sizes:
+        worker.model_runner._dummy_run(num_tokens, skip_eplb=True)
+    logger.info(
+        "Warmed up AITER GEMMs at %d token counts in %.1fs.",
+        len(sizes),
+        time.perf_counter() - start,
+    )
+
+
+def _warmup_dsa_indexer_metadata(worker: "Worker") -> None:
+    """DeepGEMM paged MQA logits metadata at every row-count class (see
+    ``dsa_indexer_metadata_warmup``); the builders call it on CUDA with
+    DeepGEMM, the same condition as here."""
+    from vllm.utils.import_utils import has_deep_gemm
+
+    if not (current_platform.is_cuda() and has_deep_gemm()):
+        return
+    from vllm.model_executor.warmup.dsa_indexer_metadata_warmup import (
+        warmup_paged_mqa_logits_metadata,
+    )
+
+    runner = worker.model_runner
+    attn_groups = list(getattr(runner, "attn_groups", None) or [])
+    speculator = getattr(runner, "speculator", None) or getattr(runner, "drafter", None)
+    attn_groups += list(getattr(speculator, "attn_groups", None) or [])
+    warmup_paged_mqa_logits_metadata(attn_groups, worker.vllm_config)
+
+
+def _cute_dsl_fp4_m_sweep(max_m: int) -> list[int]:
+    """Row counts that reach every (tactic, L2-policy) class FlashInfer's
+    mm_fp4 cute-dsl heuristic can pick for M in [1, max_m]: a ~1.125x geometric
+    grid plus both sides of every 1/2/3-token-tile boundary (the L2 policy, part
+    of the kernel cache key, flips above two token tiles)."""
+    ms = {1, max_m}
+    m = 1.0
+    while m < max_m:
+        ms.add(int(m))
+        m = max(m + 1, m * 1.125)
+    for tile in (32, 64, 96, 128, 192, 256):
+        for k in (1, 2, 3):
+            ms.update((tile * k, tile * k + 1))
+    return sorted(x for x in ms if 1 <= x <= max_m)
+
+
+def _warmup_cute_dsl_nvfp4_linears(worker: "Worker") -> None:
+    """Compile, at load, every CuTe-DSL mm_fp4 / mm_mxfp8 kernel the served row
+    counts can select (FlashInfer's mm_mxfp8 cute-dsl backend compiles through the
+    same mm_fp4 path; the Kimi K3 online-MXFP8 linears use it at small row counts). Autotuning skips the cute-dsl fp4_gemm op (_flashinfer_autotune_skip_ops),
+    so FlashInfer's heuristic picks a tactic per call and compiles it lazily: on a
+    fresh server the first prefill burst paid ~0.45 s per rank (cold-start
+    tests, jit_monitor: dense_blockscaled_gemm_sm107 ... .wrapper via
+    gemm_mm_fp4_cute_dsl compile_kernel). One layer per (K, N) shape is enough:
+    the kernels are keyed by tactic, not by weight."""
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        FlashInferCutedslMxfp8LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
+        FlashInferCuteDslNvFp4LinearKernel,
+    )
+
+    kinds = (FlashInferCuteDslNvFp4LinearKernel, FlashInferCutedslMxfp8LinearKernel)
+
+    max_m = int(worker.scheduler_config.max_num_batched_tokens)
+    seen: set[tuple[str, int, int, torch.dtype]] = set()
+    start = time.perf_counter()
+    calls = 0
+    for module in worker.get_model().modules():
+        kernel = None
+        for holder_name in ("quant_method", "scheme"):
+            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
+            if isinstance(kernel, kinds):
+                break
+        else:
+            continue
+        k = int(getattr(module, "input_size_per_partition", 0))
+        n = int(getattr(module, "output_size_per_partition", 0))
+        dtype = getattr(module, "params_dtype", torch.bfloat16)
+        key = (type(kernel).__name__, k, n, dtype)
+        if not k or not n or key in seen:
+            continue
+        seen.add(key)
+        device = module.weight.device
+        x_full = torch.zeros(max_m, k, dtype=dtype, device=device)
+        for m in _cute_dsl_fp4_m_sweep(max_m):
+            kernel.apply_weights(module, x_full[:m])
+            calls += 1
+        del x_full
+    if seen:
+        torch.accelerator.synchronize()
+        logger.info(
+            "CuTe-DSL NVFP4/MXFP8 linear warmup: %d shapes, %d calls (M 1..%d) in %.2fs",
+            len(seen), calls, max_m, time.perf_counter() - start,
+        )
+
+
 def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     from vllm.model_executor.warmup.step5_dsa_warmup import step5_dsa_warmup
 
@@ -215,6 +345,9 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
 
     _warmup_gemm_rs_ar()
 
+    if os.environ.get("VLLM_CUTE_DSL_NVFP4_WARMUP", "1") != "0":
+        _warmup_cute_dsl_nvfp4_linears(worker)
+
     if worker.vllm_config.kernel_config.enable_cutedsl_warmup:
         # TODO(roberto): Remove after registered CuTeDSL warmups are migrated
         # to the shared JIT warmup infrastructure.
@@ -230,10 +363,12 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         )
 
         rocm_segmented_attn_autotune_warmup(worker)
+        _rocm_aiter_gemm_warmup(worker)
 
     flashinfer_sparse_mla_decode_autotune_warmup(worker)
     deepseek_v4_sparse_mla_attention_warmup(worker)
     step5_dsa_warmup(worker)
+    _warmup_dsa_indexer_metadata(worker)
 
     # Deep GEMM warmup
     do_deep_gemm_warmup = (
@@ -307,6 +442,11 @@ def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
         FlashInferCuteDslNvFp4LinearKernel,
     )
 
+    skip_ops: set[str] = set()
+    if runner.cache_config.enable_extensible_kv_cache:
+        # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
+        # an extensible KV cache has not committed yet.
+        skip_ops.add("trtllm_batch_decode_mla")
     for module in runner.get_model().modules():
         for holder_name in ("quant_method", "scheme"):
             kernel = getattr(getattr(module, holder_name, None), "kernel", None)
@@ -314,8 +454,8 @@ def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
             # fallback is already the heuristic; all mm_fp4 backends share
             # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
             if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
-                return {"fp4_gemm"}
-    return None
+                skip_ops.add("fp4_gemm")
+    return skip_ops or None
 
 
 def _flashinfer_deferred_moe_token_counts(

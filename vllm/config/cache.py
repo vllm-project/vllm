@@ -176,6 +176,8 @@ MambaDType = Literal["auto", "float32", "float16", "bfloat16"]
 MambaCacheMode = Literal["align", "none"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
+PrefixCachePolicy = Literal["legacy", "v2"]
+TurnRetireMode = Literal["drop", "demote"]
 
 
 @config
@@ -183,6 +185,7 @@ class CacheConfig:
     """Configuration for the KV cache."""
 
     DEFAULT_BLOCK_SIZE: ClassVar[int] = 16
+    DEFAULT_GPU_MEMORY_UTILIZATION: ClassVar[float] = 0.92
 
     block_size: int = Field(default=None, gt=0)  # type: ignore[assignment]
     """Size of a contiguous cache block in number of tokens.
@@ -212,24 +215,26 @@ class CacheConfig:
 
     This equals to the `hash_block_size` used throughout the KV cache code.
     """
-    gpu_memory_utilization: float = Field(default=0.92, gt=0, le=1)
+    gpu_memory_utilization: float | None = Field(default=None, gt=0, le=1)
     """The fraction of GPU memory to be used for the model executor, which can
     range from 0 to 1. For example, a value of 0.5 would imply 50% GPU memory
-    utilization. If unspecified, will use the default value of 0.92. This is a
-    per-instance limit, and only applies to the current vLLM instance. It does
-    not matter if you have another vLLM instance running on the same GPU. For
-    example, if you have two vLLM instances running on the same GPU, you can
-    set the GPU memory utilization to 0.5 for each instance. On non-GPU
-    installs, this value controls the corresponding device memory utilization.
-    """
+    utilization. This is a per-instance limit, and only applies to the current
+    vLLM instance. It does not matter if you have another vLLM instance running
+    on the same GPU. For example, if you have two vLLM instances running on the
+    same GPU, you can set the GPU memory utilization to 0.5 for each instance.
+    On non-GPU installs, this value controls the corresponding device memory
+    utilization.
+
+    If unspecified, 1.0 with the extensible KV cache (sized from measured
+    memory) and 0.92 otherwise; see `resolved_gpu_memory_utilization`."""
 
     @property
-    def device_memory_utilization(self) -> float:
+    def device_memory_utilization(self) -> float | None:
         """Device-neutral alias for ``gpu_memory_utilization``."""
         return self.gpu_memory_utilization
 
     @device_memory_utilization.setter
-    def device_memory_utilization(self, value: float) -> None:
+    def device_memory_utilization(self, value: float | None) -> None:
         self.gpu_memory_utilization = value
 
     cache_dtype: CacheDType | str = "auto"
@@ -315,6 +320,63 @@ class CacheConfig:
     prompt tail. Off by default; only takes effect with prefix caching enabled,
     EAGLE on the Mamba group, and a prefix match unit smaller than the Mamba
     block size."""
+    mamba_extra_tail_checkpoint_tokens: int = Field(default=0, ge=0)
+    """Also checkpoint the Mamba "align" state about this many tokens before the
+    prompt-tail checkpoint (block-floored to the Mamba block size), so a later
+    request that diverges a little before the previous prompt's end -- a client
+    re-rendering the end of the prior prompt -- can resume close to its
+    divergence instead of at the previous resume point. 0 (default) disables
+    it; only takes effect with prefix caching in "align" mode. Costs one extra
+    prefill step on the requests it applies to (see
+    ``mamba_extra_tail_checkpoint_min_span``)."""
+    mamba_extra_tail_checkpoint_min_span: int = Field(default=16384, ge=0)
+    """Apply ``mamba_extra_tail_checkpoint_tokens`` only to prefills that
+    compute at least this many tokens past their prefix-cache hit, where the
+    extra step is a small share of the prefill and a re-prefill would cost
+    the most."""
+    mamba_internal_snapshot: bool = False
+    """Let a prefill's last chunk that crosses at most one Mamba block boundary
+    export its prompt-tail checkpoint from inside the step, into a fresh block
+    one column below its initial state, instead of ending a chunk at the
+    checkpoint (and at the block boundary). Small turns, and the last chunk of
+    a chunked prefill that resumes and ends in one block, then run in one
+    step. Requires the V2 model runner and a backend whose cache spec
+    declares ``MambaSpec.prefill_snapshot`` (FlashKDA); otherwise it is
+    ignored. Only takes effect with prefix caching in "align" mode."""
+    mamba_low_priority_snapshot_prompt_len: int = Field(default=0, ge=0)
+    """Mamba states (live state and checkpoints) cached by requests whose prompt
+    is shorter than this many tokens are evicted before every other cached
+    block once freed (TensorRT-LLM ``TLLM_V2_LOW_PRIORITY_SNAPSHOT_PROMPT_LEN``):
+    a state is reusable only at its exact boundary and takes a full state slot
+    whatever the prompt length, while a short prompt is cheap to recompute.
+    Attention blocks keep the default order. 0 (default) disables it."""
+    mamba_conversation_max_turns: int = Field(default=0, ge=0)
+    """Keep the Mamba prefix-cache states of only the last N completed turns
+    of a conversation; older turns' states are dropped from the prefix cache
+    when a newer turn finishes (TensorRT-LLM ``block_reuse_config.policy:
+    per_conversation``, ``max_num_turns``). The conversation id is the
+    request's ``session_id``, else ``SamplingParams.extra_args
+    ["conversation_id"]``; requests without one are unaffected. Attention
+    blocks are not affected. 0 (default) disables it."""
+    prefix_cache_policy: PrefixCachePolicy = "legacy"
+    """Prefix-cache eviction policy.
+
+    - "legacy": stale-block demotion only under cache pressure (the oldest
+      evictable cached block joined the LRU less than 300 s ago); a turn's
+      superseded prompt checkpoint is demoted.
+    - "v2": one eviction order. Demotion has no pressure gate, so the
+      copy-on-write source of a partial-tail hit and generated blocks past a
+      prompt's divergence always go evict-first (behind the uncached free
+      blocks, ahead of every LRU block; a later hit cancels it). A turn's
+      superseded prompt checkpoint stays in plain LRU (it still serves
+      rewinds and divergences). Short-prompt Mamba states are low priority
+      (``mamba_low_priority_snapshot_prompt_len``, 16384 unless set), and
+      ``mamba_conversation_max_turns`` defaults to "demote" mode."""
+    mamba_conversation_max_turns_mode: TurnRetireMode | None = None
+    """How ``mamba_conversation_max_turns`` retires old turns' states:
+    "drop" evicts them; "demote" sends them evict-first, still hit-able until
+    reused (a hit cancels it). None: "demote" under ``prefix_cache_policy``
+    "v2", else "drop"."""
     replayssm_buffer_len: int = Field(default=16, gt=0)
     """ReplaySSM logical history length B for Mamba2. Triton uses B physical
     rows and FlashInfer uses B+T, where T is the target verification length.
@@ -380,6 +442,21 @@ class CacheConfig:
     gpu_memory_utilization. Note that kv_cache_memory_bytes
     (when not-None) ignores gpu_memory_utilization"""
 
+    enable_extensible_kv_cache: bool = Field(default=None)  # type: ignore[assignment]
+    """Reserve the KV cache address range with device virtual memory and commit
+    physical pages after warmup, so the cache is sized from the memory actually
+    free after CUDA graph capture rather than from a profiling estimate. If
+    unspecified, enabled on CUDA and ROCm unless kv_cache_memory_bytes is set,
+    or NIXL on device memory has no IMEX channel; falls back to estimate-based
+    sizing where the driver lacks VMM support. Explicitly requesting it where
+    unsupported is an error. On unpartitioned discrete ROCm GPUs, the sizing
+    adds back free memory that HIP hides by counting each allocation as at
+    least 2 MiB, so gpu_memory_utilization bounds exact device memory use
+    there. When a KV connector registers the KV cache for RDMA or exports it to
+    another process, each segment is backed by a single physical allocation;
+    connectors declare this by overriding
+    `KVConnectorBase_V1.kv_cache_access`."""
+
     kv_offloading_size: float | None = None
     """Size of the KV cache offloading buffer in GiB. When TP > 1, this is
     the total buffer size summed across all TP ranks. By default, this is set
@@ -414,10 +491,18 @@ class CacheConfig:
             # Prefix-caching implementation detail (doesn't affect compiled graph).
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
+            "mamba_extra_tail_checkpoint_tokens",
+            "mamba_extra_tail_checkpoint_min_span",
+            "mamba_internal_snapshot",
+            "mamba_low_priority_snapshot_prompt_len",
+            "prefix_cache_policy",
+            "mamba_conversation_max_turns_mode",
+            "mamba_conversation_max_turns",
             "mamba_page_size_padded",
             "skip_page_size_padded",
             "user_specified_block_size",
             "_block_size_resolved",
+            "_extensible_kv_cache_resolved",
             # Post-init/derived counters
             "num_gpu_blocks",
             "num_cpu_blocks",
@@ -430,6 +515,8 @@ class CacheConfig:
             # Feature toggles not impacting compiled graph shape
             "kv_sharing_fast_prefill",
             "swa_bounded_replay",
+            # Runtime memory allocation strategy, not graph structure.
+            "enable_extensible_kv_cache",
         }
 
         from vllm.config.utils import get_hash_factors, hash_factors
@@ -445,7 +532,10 @@ class CacheConfig:
     _block_size_resolved: bool = field(default=False, init=False)
     """Guard against pydantic re-running _apply_block_size_default."""
 
-    @field_validator("block_size", mode="wrap")
+    _extensible_kv_cache_resolved: bool = field(default=False, init=False)
+    """Set once `enable_extensible_kv_cache` has been settled for the model."""
+
+    @field_validator("block_size", "enable_extensible_kv_cache", mode="wrap")
     @classmethod
     def _skip_none_validation(cls, value: Any, handler: Callable) -> Any:
         if value is None:
@@ -464,6 +554,15 @@ class CacheConfig:
         else:
             self.user_specified_block_size = True
         return self
+
+    @property
+    def resolved_gpu_memory_utilization(self) -> float:
+        """`gpu_memory_utilization`, or its default given the sizing mode."""
+        if self.gpu_memory_utilization is not None:
+            return self.gpu_memory_utilization
+        if self.enable_extensible_kv_cache:
+            return 1.0
+        return self.DEFAULT_GPU_MEMORY_UTILIZATION
 
     @field_validator("cache_dtype", mode="after")
     @classmethod

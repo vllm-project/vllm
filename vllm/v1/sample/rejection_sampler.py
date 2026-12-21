@@ -121,6 +121,29 @@ class RejectionSampler(nn.Module):
         _sample_recovered_tokens.register_warmup(
             use_fp64_gumbel=self.use_fp64_gumbel,
         )
+        # Runtime spec-mode switch (vllm/v1/spec_decode/spec_mode.py).
+        self._synthetic_rates = self.synthetic_conditional_rates
+        from vllm.v1.spec_decode import spec_mode
+
+        if spec_mode.enabled(spec_config):
+            _rejection_greedy_sample.register_warmup(synthetic_mode=False)
+            _rejection_random_sample.register_warmup(synthetic_mode=False)
+
+    def set_spec_mode(self, mode: str, rates: list[float] | None = None) -> None:
+        """Synthetic (the start-up rates) or standard (real) rejection."""
+        assert self._synthetic_rates is not None, "started without synthetic rates"
+        assert mode in ("synthetic", "standard"), f"V1 sampler: no runtime {mode}"
+        if rates is not None:
+            # New synthetic AL: same tensor (stream-ordered copy), values only.
+            from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
+
+            self._synthetic_rates.copy_(
+                torch.tensor(unconditional_to_conditional_rates(rates))
+            )
+        self.synthetic_conditional_rates = (
+            self._synthetic_rates if mode == "synthetic" else None
+        )
+        self.synthetic_mode = self.synthetic_conditional_rates is not None
 
     def forward(
         self,

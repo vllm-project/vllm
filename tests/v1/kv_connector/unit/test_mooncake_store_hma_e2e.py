@@ -6,6 +6,7 @@
 import ctypes
 import sys
 import threading
+import time
 import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -25,6 +26,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
     ChunkedTokenDatabase,
     KeyMetadata,
     LoadSpec,
+    PoolKey,
     ReqMeta,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import (  # noqa: E501
@@ -1189,3 +1191,499 @@ def test_ring_scratch_group_is_never_stored_and_does_not_block_hits():
 
     assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 64
     assert not any("@group:1" in key for key in store._data)
+
+
+class _LeaseTrackingStore(_DictStore):
+    """Dict store that tells lease-free probes from leasing existence checks.
+
+    ``batch_probe_key`` grants no lease; ``batch_is_exist`` leases every key it
+    finds. Each leasing call is recorded separately, and ``evictions`` holds
+    keys to drop just before each successive leasing call, as evictions between
+    probe and lease would.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.probed: list[str] = []
+        self.lease_calls: list[list[str]] = []
+        self.evictions: list[set[str]] = []
+
+    def batch_probe_key(self, keys):
+        self.probed.extend(keys)
+        return [1 if k in self._data else 0 for k in keys]
+
+    def batch_is_exist(self, keys):
+        if self.evictions:
+            for key in self.evictions.pop(0):
+                self._data.pop(key, None)
+        self.lease_calls.append(list(keys))
+        return super().batch_is_exist(keys)
+
+
+def _full_plus_mamba_worker(
+    store, *, partial_hash_hits=False, extra_config=None, num_state_groups=1
+):
+    """Full-attention + align-mode Mamba worker on ``store``, its Mamba layers
+    in ``num_state_groups`` groups."""
+    full = FullAttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+    )
+    specs = {"L0": full} | {f"L{g}": mamba for g in range(1, num_state_groups + 1)}
+    cfg = KVCacheConfig(
+        num_blocks=8,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=8 * spec.page_size_bytes,
+                layers=[layer],
+                layer_stride=8 * spec.page_size_bytes,
+                block_stride=spec.page_size_bytes,
+            )
+            for layer, spec in specs.items()
+        ],
+        kv_cache_groups=[
+            KVCacheGroupSpec([layer], spec) for layer, spec in specs.items()
+        ],
+        # The hit alignment the engine core resolves for 4-token hash units.
+        **({"cache_hit_alignment_tokens": 4} if partial_hash_hits else {}),
+    )
+    vllm_config = _minimal_vllm_config(cache_block_size=16)
+    vllm_config.kv_transfer_config.kv_connector_extra_config = dict(extra_config or {})
+    if partial_hash_hits:
+        # Hash unit 4 < Mamba block 16 enables partial hash hits.
+        vllm_config.cache_config.prefix_match_unit = 4
+    worker = _build_worker_with_dict_store(vllm_config, cfg, store)
+    for g_idx, db in enumerate(worker.token_dbs):
+        db.set_kv_caches_base_addr([g_idx * 10_000])
+        db.set_block_len([512])
+    return worker
+
+
+def _store_keys(worker, g_idx, block_hash):
+    return [
+        PoolKey.build_key_string(prefix, block_hash.hex())
+        for prefix in worker._lookup_key_prefixes[g_idx]
+    ]
+
+
+def _store_full_history(worker, store):
+    """Store every block and every block-boundary Mamba state of a 64-token
+    prefix, as earlier turns of a conversation would."""
+    hs = [BlockHash(bytes([i + 1]) * 4) for i in range(4)]
+    for g_idx in range(len(worker.token_dbs)):
+        for h in hs:
+            for key in _store_keys(worker, g_idx, h):
+                store._data[key] = b"x"
+    return hs
+
+
+def test_lookup_leases_every_probed_key_by_default():
+    """Without the flag, the lookup leases every candidate it finds, including
+    the Mamba states at earlier block boundaries."""
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store)
+    hs = _store_full_history(worker, store)
+
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 64
+
+    assert not store.probed
+    assert set(_store_keys(worker, 1, hs[0])) <= set(store.lease_calls[0])
+
+
+def test_selective_lease_leases_only_loaded_keys(monkeypatch):
+    """The lookup probes the whole prefix lease-free and leases only what the
+    hit loads: every full-attention block and the Mamba state at the tail."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store)
+    hs = _store_full_history(worker, store)
+
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 64
+
+    full_keys = [k for h in hs for k in _store_keys(worker, 0, h)]
+    mamba_keys = [k for h in hs for k in _store_keys(worker, 1, h)]
+    assert set(full_keys + mamba_keys) <= set(store.probed)
+    assert len(store.lease_calls) == 1
+    assert sorted(store.lease_calls[0]) == sorted(
+        full_keys + _store_keys(worker, 1, hs[-1])
+    )
+    stats = worker.get_kv_connector_stats().reduce()
+    assert stats["lookup_lease_count"] == 1
+    assert stats["lookup_lease_error_count"] == 0
+
+
+def test_selective_lease_leases_shorter_hit_after_eviction(monkeypatch):
+    """A tail state evicted between probe and lease shortens the hit, and the
+    shorter hit is leased in a second call."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store)
+    hs = _store_full_history(worker, store)
+    store.evictions = [set(_store_keys(worker, 1, hs[3]))]
+
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 48
+
+    assert len(store.lease_calls) == 2
+    assert sorted(store.lease_calls[1]) == sorted(
+        [k for h in hs[:3] for k in _store_keys(worker, 0, h)]
+        + _store_keys(worker, 1, hs[2])
+    )
+
+
+def test_selective_lease_returns_no_hit_while_evictions_continue(monkeypatch):
+    """When every lease round finds an eviction, the lookup reports no hit
+    rather than a hit whose tail was never leased."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store)
+    hs = _store_full_history(worker, store)
+    store.evictions = [
+        set(_store_keys(worker, 1, hs[3])),
+        set(_store_keys(worker, 1, hs[2])),
+    ]
+
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
+
+
+def test_selective_lease_treats_error_results_as_failed_lease(monkeypatch):
+    """Per-key error codes from the lease RPC report no hit and an error,
+    instead of shortening the hit as evictions would."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store)
+    hs = _store_full_history(worker, store)
+    monkeypatch.setattr(store, "batch_is_exist", lambda keys: [-900] * len(keys))
+
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
+    assert worker.get_kv_connector_stats().reduce()["lookup_lease_error_count"] == 1
+
+
+def test_selective_lease_reports_no_hit_when_lease_raises(monkeypatch):
+    """A lease RPC that raises reports no hit, as a failed lookup does."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store)
+    hs = _store_full_history(worker, store)
+
+    def _fail(_keys):
+        raise RuntimeError("master unreachable")
+
+    monkeypatch.setattr(store, "batch_is_exist", _fail)
+
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
+
+
+def test_selective_lease_covers_every_key_the_load_reads(monkeypatch):
+    """Every key the receive thread reads for the hit was leased by the
+    lookup, so the two key walks cannot drift apart."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store)
+    hs = _store_full_history(worker, store)
+    hit = worker.lookup(num_tokens=65, block_hashes=hs)
+
+    read_keys: list[str] = []
+
+    class _CapturingStore:
+        def batch_get_into_multi_buffers(self, keys, addrs, sizes):
+            read_keys.extend(keys)
+            return [0] * len(keys)
+
+    recv = KVCacheStoreRecvingThread(
+        store=_CapturingStore(),
+        token_databases=worker.token_dbs,
+        block_size=worker.block_size,
+        tp_rank=0,
+        ready_event=threading.Event(),
+        coord=worker.coord,
+    )
+    recv.request_queue.put(
+        ReqMeta(
+            req_id="r0",
+            token_len_chunk=hit.hit_length,
+            block_ids=([0, 1, 2, 3], [0, 1, 2, 3]),
+            block_hashes=hs,
+            load_spec=LoadSpec(
+                vllm_cached_tokens=0,
+                kvpool_cached_tokens=hit.hit_length,
+                can_load=True,
+                token_len=hit.hit_length,
+                tail_key_boundaries=hit.tail_key_boundaries,
+            ),
+        )
+    )
+    recv._handle_request(recv.request_queue.get())
+
+    assert read_keys
+    assert set(read_keys) <= set(store.lease_calls[0])
+
+
+def test_selective_lease_with_partial_hash_hits(monkeypatch):
+    """With sub-block hash units, the lease keys the partial tail chunk by its
+    stored boundary, exactly as it was saved."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store, partial_hash_hits=True)
+    assert worker.coord.enable_partial_hash_hits
+
+    send_thread = KVCacheStoreSendingThread(
+        store=store,
+        token_databases=worker.token_dbs,
+        block_size=worker.block_size,
+        coord=worker.coord,
+        tp_rank=0,
+        group_put_steps=[1, 1],
+        kv_role="kv_both",
+        ready_event=threading.Event(),
+        replicate_config=MagicMock(),
+    )
+    # A 12-token prompt leaves a resend-safe sub-block checkpoint at 8.
+    hs = [BlockHash(bytes([i + 1]) * 4) for i in range(5)]
+    req = ReqMeta(
+        req_id="r0",
+        token_len_chunk=0,
+        block_ids=([1], [2]),
+        block_hashes=hs,
+        can_save=True,
+        num_prompt_tokens=12,
+        completed_token_len=12,
+        boundary_puts=[(1, 7, 8)],
+    )
+    send_thread._maybe_offload_boundary_states(_resolve_partial_tail(send_thread, req))
+    store.lease_calls.clear()
+
+    assert worker.lookup(num_tokens=13, block_hashes=hs).hit_length == 8
+    assert sorted(store.lease_calls[0]) == sorted(store._data)
+
+
+def test_selective_lease_requires_probe_support(monkeypatch):
+    """Enabling the flag on a Mooncake without ``batch_probe_key`` fails at
+    startup instead of silently leasing every key."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    with pytest.raises(RuntimeError, match="batch_probe_key"):
+        _full_plus_mamba_worker(_DictStore())
+
+
+def _keys_the_load_reads(worker, block_hashes, hit, vllm_cached_tokens):
+    """Keys KVCacheStoreRecvingThread reads to load ``hit`` above
+    ``vllm_cached_tokens``."""
+    read_keys: list[str] = []
+
+    class _CapturingStore:
+        def batch_get_into_multi_buffers(self, keys, addrs, sizes):
+            read_keys.extend(keys)
+            return [0] * len(keys)
+
+    recv = KVCacheStoreRecvingThread(
+        store=_CapturingStore(),
+        token_databases=worker.token_dbs,
+        block_size=worker.block_size,
+        tp_rank=0,
+        ready_event=threading.Event(),
+        coord=worker.coord,
+    )
+    recv.request_queue.put(
+        ReqMeta(
+            req_id="r0",
+            token_len_chunk=hit.hit_length,
+            block_ids=tuple([0, 1, 2, 3] for _ in worker.token_dbs),
+            block_hashes=block_hashes,
+            load_spec=LoadSpec(
+                vllm_cached_tokens=vllm_cached_tokens,
+                kvpool_cached_tokens=hit.hit_length,
+                can_load=True,
+                token_len=hit.hit_length,
+                tail_key_boundaries=hit.tail_key_boundaries,
+            ),
+        )
+    )
+    recv._handle_request(recv.request_queue.get())
+    return read_keys
+
+
+# C64's lookup (fine-grained, from the local hit), with agentx-sa's four groups.
+@pytest.mark.parametrize("num_state_groups", [1, 4])
+def test_selective_lease_skips_units_below_local_hit(monkeypatch, num_state_groups):
+    """Like the load, the lease starts at the local hit's block: the units below
+    it are on the GPU and need not be in the store, so leasing them would count
+    them as evicted and drop the hit below the local hit."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(
+        store, partial_hash_hits=True, num_state_groups=num_state_groups
+    )
+    hs = [BlockHash(bytes([i + 1]) * 4) for i in range(9)]  # 36 tokens
+    # The store holds only what the GPU did not: full units 4..7, states at 32.
+    states = [
+        k for g in range(1, num_state_groups + 1) for k in _store_keys(worker, g, hs[7])
+    ]
+    stored = [k for h in hs[4:8] for k in _store_keys(worker, 0, h)]
+    for key in stored + states:
+        store._data[key] = b"x"
+
+    hit = worker.lookup(num_tokens=37, block_hashes=hs, known_prefix_tokens=16)
+
+    assert hit.hit_length == 32
+    leased = store.lease_calls[0]
+    assert sorted(_keys_the_load_reads(worker, hs, hit, 16)) == sorted(leased)
+    assert [sorted(keys) for keys in store.lease_calls] == [
+        sorted(_store_keys(worker, 0, hs[7]) + states)
+    ]
+
+
+@pytest.mark.parametrize("stuck_call", ["batch_probe_key", "batch_is_exist"])
+def test_selective_lease_stuck_store_call_is_a_miss(monkeypatch, stuck_call):
+    """A probe or lease that does not return within lookup_store_timeout_s is a
+    miss; while it is out, lookups miss at once instead of queueing behind it,
+    and they hit again once it returns."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(
+        store, extra_config={"lookup_store_timeout_s": 0.2}
+    )
+    hs = _store_full_history(worker, store)
+    call = getattr(store, stuck_call)
+    release = threading.Event()
+    calls = 0
+
+    def stuck(keys):
+        nonlocal calls
+        calls += 1
+        assert release.wait(10), "test never released the stuck call"
+        return call(keys)
+
+    monkeypatch.setattr(store, stuck_call, stuck)
+
+    start = time.monotonic()
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
+    assert time.monotonic() - start < 1.0
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
+    assert calls == 1  # the second lookup never reached the store
+
+    release.set()
+    lease = worker._selective_lease
+    assert lease is not None and lease._guard is not None
+    deadline = time.monotonic() + 5
+    while lease._guard.degraded:
+        assert time.monotonic() < deadline, "the stuck call never returned"
+        time.sleep(0.01)
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 64
+
+
+def test_selective_lease_lookup_store_calls_share_the_bound(monkeypatch):
+    """lookup_store_timeout_s bounds the probe and the lease of one lookup
+    together: the lease waits only for what the probe left."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store, extra_config={"lookup_store_timeout_s": 1})
+    hs = _store_full_history(worker, store)
+    probe = store.batch_probe_key
+    release = threading.Event()
+
+    def slow_probe(keys):
+        time.sleep(0.4)
+        return probe(keys)
+
+    def stuck_lease(keys):
+        assert release.wait(10), "test never released the stuck lease"
+        return [1] * len(keys)
+
+    monkeypatch.setattr(store, "batch_probe_key", slow_probe)
+    monkeypatch.setattr(store, "batch_is_exist", stuck_lease)
+    lease = worker._selective_lease
+    assert lease is not None and lease._guard is not None
+    guard_call = lease._guard.call
+    waits = []
+
+    def recording_call(op, fn, *args, keys=(), timeout_s=None):
+        waits.append((op, timeout_s))
+        return guard_call(op, fn, *args, keys=keys, timeout_s=timeout_s)
+
+    monkeypatch.setattr(lease._guard, "call", recording_call)
+    try:
+        assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
+    finally:
+        release.set()
+
+    assert [op for op, _ in waits] == ["lookup_probe", "lookup_lease"]
+    assert all(wait is not None and 0 < wait <= 1 for _, wait in waits)
+    assert waits[1][1] <= 1 - 0.4
+
+
+@pytest.mark.parametrize(
+    "extra_config",
+    [
+        {"lookup_store_timeout_s": 10},
+        {"lookup_store_timeout_s": 3, "lookup_timeout_s": 2},
+    ],
+)
+def test_selective_lease_bound_stays_below_the_lookup_fallbacks(
+    monkeypatch, extra_config
+):
+    """lookup_store_timeout_s must end a lookup before it is a miss anyway: the
+    core's 10 s pending-lookup fallback and LookupKeyClient's lookup_timeout_s."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    with pytest.raises(ValueError, match="lookup_store_timeout_s"):
+        _full_plus_mamba_worker(_LeaseTrackingStore(), extra_config=extra_config)
+
+
+def test_selective_lease_lookup_after_close_is_a_miss(monkeypatch):
+    """close() also shuts the lookup's store-call guard down: a late lookup is a
+    miss and reaches no store."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store)
+    hs = _store_full_history(worker, store)
+    store.probed.clear()
+
+    worker.close()
+
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
+    assert not store.probed and not store.lease_calls
+
+
+@pytest.mark.parametrize("answer", ["error", "stuck"])
+def test_selective_lease_startup_check_fails_closed(monkeypatch, answer):
+    """The lookup rank probes the master once at startup and fails when it
+    answers with an error code, as a master older than the client does, or
+    not within lookup_store_timeout_s."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    release = threading.Event()
+
+    def probe(keys):
+        if answer == "stuck":
+            release.wait(10)
+        return [-1] * len(keys)
+
+    monkeypatch.setattr(store, "batch_probe_key", probe)
+    try:
+        with pytest.raises(RuntimeError, match="master"):
+            _full_plus_mamba_worker(store, extra_config={"lookup_store_timeout_s": 0.2})
+    finally:
+        release.set()
+
+
+def test_selective_lease_with_four_state_groups(monkeypatch):
+    """With the state in four groups (agentx-sa), the lease holds each group's
+    state at the hit's tail and no earlier one, and one group's tail state
+    evicted between probe and lease shortens the hit of every group."""
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store, num_state_groups=4)
+    hs = _store_full_history(worker, store)
+    store.evictions = [set(_store_keys(worker, 3, hs[3]))]
+
+    assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 48
+
+    def loaded(num_blocks):
+        full = [k for h in hs[:num_blocks] for k in _store_keys(worker, 0, h)]
+        tail = hs[num_blocks - 1]
+        return sorted(
+            full + [k for g in range(1, 5) for k in _store_keys(worker, g, tail)]
+        )
+
+    assert [sorted(keys) for keys in store.lease_calls] == [loaded(4), loaded(3)]

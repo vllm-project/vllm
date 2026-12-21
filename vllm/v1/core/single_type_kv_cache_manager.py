@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, ClassVar
 
 from vllm.distributed.kv_events import MEDIUM_CPU
+from vllm.utils.gc_utils import untracked_list
 from vllm.utils.math_utils import cdiv
-from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.block_pool import BlockPool, SlotBlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import (
     BlockHashList,
@@ -36,7 +37,9 @@ from vllm.v1.kv_cache_interface import (
     SinkFullAttentionSpec,
     SlidingWindowMLASpec,
     SlidingWindowSpec,
+    get_mamba_prefill_checkpoint_col,
     get_mamba_prefill_checkpoint_position,
+    get_mamba_prefill_snapshot_col,
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
@@ -113,17 +116,24 @@ class SingleTypeKVCacheManager(ABC):
         self.max_admission_blocks_per_request = max_admission_blocks_per_request
         # Record newly allocated block ids only when worker-side zeroing will
         # consume them and this manager holds a spec type that gets zeroed.
+        # The worker zeroes whole pool blocks, so packed slots are not zeroed
+        # (``SlotBlockPool``).
         self._record_new_block_ids = (
             needs_kv_cache_zeroing
             and isinstance(kv_cache_spec, AttentionSpec)
             and not isinstance(kv_cache_spec, CircularBufferSpec)
+            and not isinstance(block_pool, SlotBlockPool)
         )
         self.new_block_ids: list[int] = []
 
         # Mapping from request ID to blocks to track the blocks allocated
         # for each request, so that we can free the blocks when the request
-        # is finished.
-        self.req_to_blocks: defaultdict[str, list[KVCacheBlock]] = defaultdict(list)
+        # is finished. Blocks hold no strong reference back to these lists or
+        # their owner, so the lists cannot be part of a cycle and are hidden from
+        # the cyclic GC, which would otherwise visit every block of every request.
+        self.req_to_blocks: defaultdict[str, list[KVCacheBlock]] = defaultdict(
+            untracked_list
+        )
 
         # {req_id: The number of cached blocks for this given request}
         # This is used to track the number of cached blocks for each request.
@@ -142,10 +152,29 @@ class SingleTypeKVCacheManager(ABC):
         # ``CacheConfig.enable_mamba_shared_prefix_checkpoint``, narrowed and set
         # by ``KVCacheManager``; only an EAGLE Mamba "align" group ever gets it.
         self.shared_prefix_checkpoint = False
+        # ``CacheConfig.mamba_low_priority_snapshot_prompt_len``, set on Mamba
+        # managers by ``KVCacheManager``; 0 = off.
+        self.low_priority_prompt_len = 0
+        # ``CacheConfig.mamba_conversation_max_turns``: Mamba managers record the
+        # state keys each request registers (request id -> keys).
+        self.record_state_hashes = False
+        # ``CacheConfig.prefix_cache_policy``: "legacy" demotes a turn's
+        # superseded prompt checkpoint; "v2" leaves it in plain LRU (it still
+        # serves rewinds and divergences).
+        self.demote_superseded_checkpoints = True
+        # ``CacheConfig.mamba_conversation_max_turns_mode``: "drop" evicts old
+        # turns' states, "demote" sends them evict-first (a hit cancels).
+        self.turn_drop_mode = "drop"
+        self._state_hashes: dict[str, set[BlockHashWithGroupId]] = {}
         # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained
         # managers (full attention, mamba "align"); harmlessly empty elsewhere.
         self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
+        # Valid tokens of a local partial hit's shared tail block, so its CoW
+        # copies only the hit prefix (token-addressed managers only).
+        self._partial_hit_tokens: dict[str, int] = {}
         self._pending_cow_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
+        # CoW destination block id -> valid tokens to copy (absent: whole).
+        self._cow_num_tokens: dict[int, int] = {}
         # Boundary-state offload hand-off for external KV connectors. A mamba
         # "align" block table is not append-only (interior states are
         # nulled/freed and speculative blocks relocate in place), so a
@@ -322,6 +351,9 @@ class SingleTypeKVCacheManager(ABC):
             # cache_blocks() re-caches the private copy once full.
             block_idx = num_local_computed_tokens // self.block_size
             self._partial_hit_reqs[request_id] = (block_idx, new_computed_blocks[-1])
+            self._partial_hit_tokens[request_id] = (
+                num_local_computed_tokens - block_idx * self.block_size
+            )
             self.num_cached_block[request_id] = block_idx
 
     def allocate_external_computed_blocks(
@@ -393,7 +425,18 @@ class SingleTypeKVCacheManager(ABC):
             # get_num_blocks_to_allocate.
             block_idx, source_block = self._partial_hit_reqs.pop(request_id)
             cow_block = self.block_pool.get_new_blocks(1)[0]
-            self._apply_cow(request_id, block_idx, source_block, cow_block)
+            # Copy only the hit prefix: past it, the source holds another
+            # request's KV (or stale bytes), and the zeroed copy stays clean.
+            self._apply_cow(
+                request_id,
+                block_idx,
+                source_block,
+                cow_block,
+                num_tokens=self._partial_hit_tokens.pop(request_id, 0),
+            )
+            # The request continues in its private copy, so the shared tail it
+            # resumed from is superseded: evict it before live cached blocks.
+            self.block_pool.demote([source_block])
             self.new_block_ids.append(cow_block.block_id)
             cow_blocks.append(cow_block)
 
@@ -428,6 +471,10 @@ class SingleTypeKVCacheManager(ABC):
         self._pending_cow_copies = []
         return pending_copies
 
+    def take_cow_num_tokens(self, cow_block_id: int) -> int:
+        """Valid tokens a drained CoW copies into ``cow_block_id``; 0: all."""
+        return self._cow_num_tokens.pop(cow_block_id, 0)
+
     def take_pending_boundary_state_offloads(
         self,
     ) -> list[tuple[str, int, KVCacheBlock, int]]:
@@ -458,13 +505,15 @@ class SingleTypeKVCacheManager(ABC):
         block_idx: int,
         source_block: KVCacheBlock,
         cow_block: KVCacheBlock,
+        num_tokens: int = 0,
     ) -> None:
         """Redirect a partial prefix-cache hit to a private CoW block.
 
         Both copy endpoints stay retained until the copy has run on the worker,
         so a same-step free cannot recycle them: ``source_block`` keeps its
         hit-ref, ``cow_block`` takes an extra ref beyond the one handed to the
-        request.
+        request. ``num_tokens`` > 0 limits the copy to the block's first
+        ``num_tokens`` positions.
         """
         req_blocks = self.req_to_blocks[request_id]
         assert block_idx < len(req_blocks)
@@ -472,7 +521,50 @@ class SingleTypeKVCacheManager(ABC):
         assert not source_block.is_null and source_block.ref_cnt > 0
         req_blocks[block_idx] = cow_block
         self._pending_cow_copies.append((source_block, cow_block))
+        if num_tokens > 0:
+            self._cow_num_tokens[cow_block.block_id] = num_tokens
         cow_block.ref_cnt += 1
+
+    def _cache_partial_tail_block(
+        self,
+        request: Request,
+        num_tokens: int,
+    ) -> None:
+        """Cache the prompt tail when it ends inside a cache block.
+
+        Only the final prompt hash boundary is registered as a partial
+        prefix-cache entry; intermediate hash boundaries inside the same cache
+        block are intentionally skipped.
+        """
+        hash_block_size = self.block_pool.hash_block_size
+        # A resend matches at most `prompt_len - 1` tokens, but EAGLE lookups
+        # read the whole prompt before dropping a hash unit.
+        token_limit = (
+            request.num_prompt_tokens
+            if self.use_eagle
+            else request.num_prompt_tokens - 1
+        )
+        boundary_tokens = (
+            min(token_limit // hash_block_size, len(request.block_hashes))
+            * hash_block_size
+        )
+        if boundary_tokens == 0 or boundary_tokens > num_tokens:
+            return
+        if boundary_tokens % self.block_size == 0:
+            return
+
+        blocks = self.req_to_blocks[request.request_id]
+        block_idx = boundary_tokens // self.block_size
+        # A sliding-window tail block may already be freed past the window.
+        if block_idx >= len(blocks) or blocks[block_idx].is_null:
+            return
+        self.block_pool.cache_partial_block(
+            request=request,
+            block=blocks[block_idx],
+            num_tokens=boundary_tokens,
+            kv_cache_group_id=self.kv_cache_group_id,
+            block_size=self.block_size,
+        )
 
     def cache_blocks(
         self,
@@ -586,7 +678,16 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks = self.req_to_blocks.pop(request_id, [])
         self.num_cached_block.pop(request_id, None)
         self._partial_hit_reqs.pop(request_id, None)
+        self._partial_hit_tokens.pop(request_id, None)
         return trim_null_head(req_blocks)
+
+    def _pending_handoff_block_ids(self) -> set[int]:
+        """Blocks a connector has yet to read: boundary-state offloads not
+        yet drained, and producer partial tails awaiting their hand-off."""
+        ids = {entry[2].block_id for entry in self._pending_boundary_state_offloads}
+        for block, _ in getattr(self, "_producer_partial_tail_reqs", {}).values():
+            ids.add(block.block_id)
+        return ids
 
     def free(self, request_id: str) -> None:
         """Free the blocks for the request.
@@ -739,6 +840,70 @@ class SingleTypeKVCacheManager(ABC):
 class FullAttentionManager(SingleTypeKVCacheManager):
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # Divergence demotion (plain full attention only): a finished
+        # request's cached blocks from its last prompt block on, keyed by each
+        # block, map to the cached blocks after it. A later hit that ends on
+        # such a block diverged there, so the parent's later (generated-token)
+        # blocks are stale.
+        self._track_divergence = type(self) is FullAttentionManager
+        self._prompt_end_block: dict[str, int] = {}
+        self._gen_chains: OrderedDict[
+            int,
+            tuple[
+                BlockHashWithGroupId | None,
+                list[tuple[KVCacheBlock, BlockHashWithGroupId | None]],
+            ],
+        ] = OrderedDict()
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        if not (self._gen_chains and new_computed_blocks):
+            return
+        last = new_computed_blocks[-1]
+        chain = self._gen_chains.pop(last.block_id, None)
+        if chain is not None and last.block_hash == chain[0]:
+            # Still the same cached blocks (ids are reused after eviction).
+            self.block_pool.demote(
+                [
+                    block
+                    for block, block_hash in chain[1]
+                    if block.block_hash == block_hash
+                ]
+            )
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        prompt_end = self._prompt_end_block.pop(request_id, None)
+        if self._track_divergence and prompt_end is not None:
+            blocks = self.req_to_blocks.get(request_id, [])
+            num_cached = self.num_cached_block.get(request_id, 0)
+            chain = [
+                block
+                for block in blocks[prompt_end:num_cached]
+                if not block.is_null and block.block_hash is not None
+            ]
+            for i, block in enumerate(chain[:-1]):
+                self._gen_chains[block.block_id] = (
+                    block.block_hash,
+                    [(later, later.block_hash) for later in chain[i + 1 :]],
+                )
+                self._gen_chains.move_to_end(block.block_id)
+            while len(self._gen_chains) > self.block_pool.num_gpu_blocks:
+                self._gen_chains.popitem(last=False)
+        return super().pop_blocks_for_free(request_id)
+
     @classmethod
     def find_longest_cache_hit(
         cls,
@@ -851,50 +1016,14 @@ class FullAttentionManager(SingleTypeKVCacheManager):
             retention_interval=retention_interval,
             replay_boundaries=replay_boundaries,
         )
+        if self._track_divergence and num_tokens > request.num_prompt_tokens:
+            self._prompt_end_block[request.request_id] = (
+                request.num_prompt_tokens - 1
+            ) // self.block_size
         hash_block_size = self.block_pool.hash_block_size
         if self.block_size == hash_block_size:
             return
         self._cache_partial_tail_block(request, num_tokens)
-
-    def _cache_partial_tail_block(
-        self,
-        request: Request,
-        num_tokens: int,
-    ) -> None:
-        """Cache the prompt tail when it ends inside a cache block.
-
-        Only the final prompt hash boundary is registered as a partial
-        prefix-cache entry; intermediate hash boundaries inside the same cache
-        block are intentionally skipped.
-        """
-        hash_block_size = self.block_pool.hash_block_size
-        # A resend matches at most `prompt_len - 1` tokens, but EAGLE lookups
-        # read the whole prompt before dropping a hash unit.
-        token_limit = (
-            request.num_prompt_tokens
-            if self.use_eagle
-            else request.num_prompt_tokens - 1
-        )
-        boundary_tokens = (
-            min(token_limit // hash_block_size, len(request.block_hashes))
-            * hash_block_size
-        )
-        if boundary_tokens == 0 or boundary_tokens > num_tokens:
-            return
-        if boundary_tokens % self.block_size == 0:
-            return
-
-        blocks = self.req_to_blocks[request.request_id]
-        block_idx = boundary_tokens // self.block_size
-        if block_idx >= len(blocks):
-            return
-        self.block_pool.cache_partial_block(
-            request=request,
-            block=blocks[block_idx],
-            num_tokens=boundary_tokens,
-            kv_cache_group_id=self.kv_cache_group_id,
-            block_size=self.block_size,
-        )
 
 
 class RSWAManager(FullAttentionManager):
@@ -944,6 +1073,8 @@ class RSWAManager(FullAttentionManager):
 
 
 class SlidingWindowManager(SingleTypeKVCacheManager):
+    supports_fine_grained_hash_lookup: ClassVar[bool] = True
+
     def __init__(self, kv_cache_spec: SlidingWindowSpec, **kwargs) -> None:
         super().__init__(kv_cache_spec, **kwargs)
         self.sliding_window = kv_cache_spec.sliding_window
@@ -951,6 +1082,132 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         # multi-module MTP store-side lag can still reconstruct the window from
         # cached blocks.
         self.extra_retained_tokens = kv_cache_spec.extra_retained_tokens
+        # Set by the coordinator when Mamba groups bound where a hit can land:
+        # cache only the window tails ending at their state boundaries.
+        self.tails_at_state_boundaries = False
+
+    def get_num_blocks_to_allocate(
+        self,
+        request_id: str,
+        num_tokens: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        total_computed_tokens: int,
+        num_local_computed_tokens: int,
+        num_tokens_main_model: int,
+        apply_admission_cap: bool = False,
+        prefill_end: int = 0,
+    ) -> int:
+        num_blocks = super().get_num_blocks_to_allocate(
+            request_id,
+            num_tokens,
+            new_computed_blocks,
+            total_computed_tokens,
+            num_local_computed_tokens,
+            num_tokens_main_model,
+            apply_admission_cap=apply_admission_cap,
+            prefill_end=prefill_end,
+        )
+        if not isinstance(self.block_pool, SlotBlockPool):
+            return num_blocks
+        # Count in the shared pool's blocks the slots come from.
+        touched: Sequence[KVCacheBlock] = ()
+        if request_id not in self.num_cached_block:
+            num_skipped_blocks = (
+                self.get_num_skipped_tokens(total_computed_tokens) // self.block_size
+            )
+            num_req_blocks = len(self.req_to_blocks.get(request_id, ()))
+            touched = new_computed_blocks[max(0, num_skipped_blocks - num_req_blocks) :]
+        num_new_blocks = num_blocks - self._get_num_evictable_blocks(touched)
+        return self.block_pool.get_num_new_parent_blocks(num_new_blocks, touched)
+
+    def cache_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        """Cache the full window blocks (``_cache_window_blocks``), then, when
+        the group's blocks are coarser than the hash block, the partial tail
+        block (fine-grained hits for sliding-window groups). Groups caching tails
+        at state boundaries (the release drafter's hit-unit blocks) keep their
+        own boundary-aligned tails only."""
+        self._cache_window_blocks(
+            request,
+            num_tokens,
+            retention_interval,
+            replay_boundaries=replay_boundaries,
+        )
+        if (
+            not self.tails_at_state_boundaries
+            and self.block_size != self.block_pool.hash_block_size
+        ):
+            self._cache_partial_tail_block(request, num_tokens)
+
+    def _cache_window_blocks(
+        self,
+        request: Request,
+        num_tokens: int,
+        retention_interval: int | None = None,
+        *,
+        replay_boundaries: Sequence[int],
+    ) -> None:
+        """With ``tails_at_state_boundaries``, cache the window tail ending at
+        each boundary a hit can resume at: ``replay_boundaries`` (with the
+        state boundaries the coordinator adds), the shared-prefix junction and
+        the extra Mamba checkpoint. Tails are cached once their blocks are full
+        and while the window still holds them; other blocks leave uncached."""
+        if not self.tails_at_state_boundaries:
+            super().cache_blocks(
+                request,
+                num_tokens,
+                retention_interval,
+                replay_boundaries=replay_boundaries,
+            )
+            return
+        if not self.kv_cache_spec.prefix_cacheable:
+            return
+        request_id = request.request_id
+        blocks = self.req_to_blocks[request_id]
+        num_hashed_tokens = len(request.block_hashes) * self.block_pool.hash_block_size
+        num_full_blocks = min(
+            min(num_tokens, num_hashed_tokens) // self.block_size, len(blocks)
+        )
+        boundaries = {*replay_boundaries}
+        if request.shared_prefix_boundary:
+            boundaries.add(request.shared_prefix_boundary)
+        if request.mamba_extra_checkpoint:
+            boundaries.add(request.mamba_extra_checkpoint)
+        need = self._contiguous_blocks_for_hit(
+            self.sliding_window, self.block_size, self.use_eagle
+        )
+        alignment = self.cache_hit_alignment_tokens
+        for boundary in sorted(boundaries):
+            # The tail's last block is the one before the boundary, or with
+            # EAGLE the one past it, which hits match and drop.
+            end = boundary // alignment * alignment // self.block_size + self.use_eagle
+            start = max(0, end - need)
+            end = min(end, num_full_blocks)
+            if start >= end:
+                continue
+            mask = [
+                not block.is_null and block.block_hash is None
+                for block in blocks[start:end]
+            ]
+            if any(mask):
+                self.block_pool.cache_full_blocks(
+                    request=request,
+                    blocks=blocks,
+                    num_cached_blocks=start,
+                    num_full_blocks=end,
+                    block_size=self.block_size,
+                    kv_cache_group_id=self.kv_cache_group_id,
+                    block_mask=mask,
+                )
+        self.num_cached_block[request_id] = max(
+            self.num_cached_block.get(request_id, 0), num_full_blocks
+        )
 
     @classmethod
     def _contiguous_blocks_for_hit(
@@ -983,9 +1240,18 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         )
         assert dcp_world_size == 1, "DCP not support sliding window attn now."
         assert pcp_world_size == 1, "PCP not support sliding window attn now."
-        # Sliding-window cache hits must stay at the group's physical block
-        # granularity. resolve_block_hashes() converts finer-grained hashes to
-        # that view when the hybrid-cache alignment is smaller than block_size.
+        block_size = kv_cache_spec.block_size
+        if alignment_tokens < block_size and block_size % alignment_tokens == 0:
+            assert isinstance(block_hashes, Sequence)
+            return cls._find_fine_grained_hit(
+                block_hashes,
+                max_length,
+                kv_cache_group_ids,
+                block_pool,
+                kv_cache_spec,
+                drop_eagle_block,
+                alignment_tokens,
+            )
         block_hashes = resolve_block_hashes(
             block_hashes,
             block_pool.hash_block_size,
@@ -1062,6 +1328,75 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                     computed.pop()
         hit_length = len(computed_blocks[0]) * block_size
         return computed_blocks, hit_length
+
+    @classmethod
+    def _find_fine_grained_hit(
+        cls,
+        block_hashes: BlockHashList,
+        max_length: int,
+        kv_cache_group_ids: list[int],
+        block_pool: BlockPool,
+        kv_cache_spec: SlidingWindowSpec,
+        drop_eagle_block: bool,
+        unit: int,
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
+        """Longest hit on a ``unit``-token (hash block) boundary.
+
+        A hit keyed at ``match`` hash units needs that key (a full block's hash,
+        or the partial-tail entry of the block it ends in) plus every block of
+        the window before the resumed length, which is one unit shorter under
+        EAGLE (as for full attention). A block's interior is probed only if the
+        block before it is cached or it is the first block: the request that
+        registered a partial tail also cached the full blocks before it.
+        """
+        block_size = kv_cache_spec.block_size
+        units_per_block = block_size // unit
+        num_units = min(max_length // unit, len(block_hashes))
+        drop = unit if drop_eagle_block else 0
+        found: dict[int, list[KVCacheBlock] | None] = {}
+
+        def cached(units: int) -> list[KVCacheBlock] | None:
+            if units not in found:
+                blk = block_pool.get_cached_block(
+                    block_hashes[units - 1], kv_cache_group_ids
+                )
+                end = cdiv(units, units_per_block) * units_per_block
+                if blk is None and end != units and end <= len(block_hashes):
+                    # No partial-tail entry: the cached full block holding
+                    # this unit holds the same prefix (the request's own
+                    # hashes match up to its end).
+                    blk = block_pool.get_cached_block(
+                        block_hashes[end - 1], kv_cache_group_ids
+                    )
+                found[units] = blk
+            return found[units]
+
+        def hit_at(match: int) -> tuple[tuple[list[KVCacheBlock], ...], int] | None:
+            hit_length = match * unit - drop
+            if hit_length <= 0 or cached(match) is None:
+                return None
+            first = max(0, hit_length - kv_cache_spec.sliding_window + 1) // block_size
+            blocks = []
+            for b in range(first, cdiv(hit_length, block_size)):
+                if (blk := cached(min((b + 1) * units_per_block, match))) is None:
+                    return None
+                blocks.append(blk)
+            return tuple(
+                [block_pool.null_block] * first + [blk[i] for blk in blocks]
+                for i in range(len(kv_cache_group_ids))
+            ), hit_length
+
+        for b in range(cdiv(num_units, units_per_block) - 1, -1, -1):
+            start = b * units_per_block
+            top = min(start + units_per_block, num_units)
+            if (hit := hit_at(top)) is not None:
+                return hit
+            if b > 0 and cached(start) is None:
+                continue
+            for match in range(top - 1, start, -1):
+                if (hit := hit_at(match)) is not None:
+                    return hit
+        return tuple([] for _ in kv_cache_group_ids), 0
 
     @classmethod
     def reachable_block_mask(
@@ -1460,11 +1795,64 @@ class MambaManager(SingleTypeKVCacheManager):
             # checkpoint position and reserved block index for the current
             # allocation.
             self._checkpoints: dict[str, tuple[int, int]] = {}
+            # Requests whose checkpoint reuses the column of the mid-block state
+            # they resume from, so it needs no block of its own.
+            self._checkpoints_in_initial_state_block: set[str] = set()
             # Requests that registered their own last-prompt-boundary partial
             # tail (producers). A later CoW hands its private copy to the
             # connector; a request that finishes first hands off this table
             # source directly.
             self._producer_partial_tail_reqs: dict[str, tuple[KVCacheBlock, int]] = {}
+            # Request -> start of the chunk being allocated (computed tokens),
+            # consumed by the next cache_blocks.
+            self._chunk_starts: dict[str, int] = {}
+        # CacheConfig.mamba_internal_snapshot: requests on their first scheduled
+        # chunk (set by KVCacheManager.allocate_slots), and the block-table column
+        # of each one's snapshot in the current allocation.
+        self.prefill_snapshot = (
+            self.has_prefill_checkpoint_blocks and kv_cache_spec.prefill_snapshot
+        )
+        self._first_chunk_reqs: set[str] = set()
+        self._snapshot_cols: dict[str, int] = {}
+        # (request, column, block) of each snapshot block placed for a running
+        # request this step. Its worker block table is append-only, so the
+        # scheduler ships the column (SchedulerOutput.block_table_writes).
+        self._pending_block_table_writes: list[tuple[str, int, int]] = []
+        # Request -> (checkpoint block it resumed from, that block's hash, hit
+        # tokens). Demoted once the request registers its own prompt checkpoint
+        # past it: the parent's state is then superseded.
+        self._resumed_from: dict[
+            str, tuple[KVCacheBlock, BlockHashWithGroupId | None, int]
+        ] = {}
+        # Set by the coordinator when a group keeps prefix-cache tails only
+        # where the states are: the token boundaries ``cache_blocks`` registered
+        # states at since the last ``take_new_state_boundaries``.
+        self.record_state_boundaries = False
+        self._new_state_boundaries: list[int] = []
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        if self.enable_caching and self.mamba_cache_mode == "align":
+            resumed = next(
+                (b for b in reversed(new_computed_blocks) if not b.is_null), None
+            )
+            if resumed is not None and resumed.block_hash is not None:
+                self._resumed_from[request_id] = (
+                    resumed,
+                    resumed.block_hash,
+                    num_local_computed_tokens,
+                )
 
     @classmethod
     def find_longest_cache_hit(
@@ -1656,6 +2044,103 @@ class MambaManager(SingleTypeKVCacheManager):
                     self.block_pool.free_blocks([blocks[last_state_block_idx]])
                     blocks[last_state_block_idx] = self._null_block
 
+    def set_first_chunk(self, request_id: str, first_chunk: bool) -> None:
+        if first_chunk:
+            self._first_chunk_reqs.add(request_id)
+        else:
+            self._first_chunk_reqs.discard(request_id)
+
+    def _snapshot_col(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        query_start: int,
+        query_end: int,
+        prefill_end: int,
+    ) -> int:
+        """Snapshot column for this allocation, or -1.
+
+        Mirrors the worker's ``compute_mamba_prefill_checkpoints`` rule for a
+        snapshot row. The column sits below the initial-state column, where
+        the request's table holds a null placeholder (local hits and external
+        loads pad the skipped columns with nulls; a running request's columns
+        below its running state are retired to nulls).
+        """
+        if not self.prefill_snapshot:
+            return -1
+        if query_end < prefill_end:
+            return -1
+        assert isinstance(self.kv_cache_spec, MambaSpec)
+        col = get_mamba_prefill_snapshot_col(
+            query_start=query_start,
+            query_end=query_end,
+            checkpoint_position=get_mamba_prefill_checkpoint_position(
+                query_end,
+                self.cache_hit_alignment_tokens,
+                self.drop_eagle_checkpoint_block,
+            ),
+            hash_block_size=self.block_pool.hash_block_size,
+            mamba_block_size=self.block_size,
+            checkpoint_alignment=self.kv_cache_spec.prefill_checkpoint_alignment,
+        )
+        if col < 0:
+            return -1
+        blocks = self.req_to_blocks[request_id]
+        if col < len(blocks):
+            return col if blocks[col].is_null else -1
+        if col < len(blocks) + len(new_computed_blocks):
+            return col if new_computed_blocks[col - len(blocks)].is_null else -1
+        return col
+
+    def snapshot_col_available(
+        self, request_id: str, col: int, processed_computed_tokens: int
+    ) -> bool:
+        """Whether this allocation can place a running request's snapshot block
+        at ``col``: the column is a null placeholder, or the retirement that
+        runs first (``remove_skipped_blocks`` on the processed-token basis)
+        frees it. Under async scheduling the previous chunk is still in flight,
+        so the column below the new initial state can hold that chunk's initial
+        state, which is not retired yet."""
+        blocks = self.req_to_blocks.get(request_id)
+        if not blocks or col >= len(blocks) or blocks[col].is_null:
+            return True
+        num_skipped = self.get_num_skipped_tokens(processed_computed_tokens)
+        return num_skipped > 0 and col < min(
+            num_skipped // self.block_size, len(blocks)
+        )
+
+    def _place_snapshot_block(
+        self, request_id: str, returned_blocks: list[KVCacheBlock]
+    ) -> list[KVCacheBlock]:
+        """Put a fresh block at the snapshot column. If the column is not a
+        null placeholder, decline: no checkpoint is registered, and the worker
+        skips the export (a first chunk reads null there; a running request's
+        column is not rewritten, so its row is no snapshot row).
+
+        A first chunk's worker receives the whole block table. A running
+        request's worker table is append-only and may hold a stale id in this
+        column, so the block goes to the worker as a block-table write instead
+        of a new block."""
+        col = self._snapshot_cols.get(request_id)
+        if col is None:
+            return returned_blocks
+        req_blocks = self.req_to_blocks[request_id]
+        if col < len(req_blocks) and req_blocks[col].is_null:
+            block = self.block_pool.get_new_blocks(1)[0]
+            req_blocks[col] = block
+            # Retire it with the other columns below the running state.
+            if self._num_retired_blocks.get(request_id, 0) > col:
+                self._num_retired_blocks[request_id] = col
+            if request_id in self._first_chunk_reqs:
+                return [*returned_blocks, block]
+            self._pending_block_table_writes.append(
+                (request_id, col, block.block_id)
+            )
+            return returned_blocks
+        del self._snapshot_cols[request_id]
+        self._checkpoints.pop(request_id, None)
+        return returned_blocks
+
     def _needs_internal_checkpoint(
         self,
         request_id: str,
@@ -1665,7 +2150,9 @@ class MambaManager(SingleTypeKVCacheManager):
         prefill_end: int,
     ) -> bool:
         assert isinstance(self.kv_cache_spec, MambaSpec)
-        checkpoint_idx = cdiv(query_end, self.block_size) - 2
+        checkpoint_idx = get_mamba_prefill_checkpoint_col(
+            query_start, query_end, self.block_size
+        )
         blocks = self.req_to_blocks[request_id]
         return (
             self.has_prefill_checkpoint_blocks
@@ -1680,7 +2167,10 @@ class MambaManager(SingleTypeKVCacheManager):
             )
             and checkpoint_idx >= 0
             and (
-                checkpoint_idx >= len(blocks)
+                # The resumed mid-block state's own column (see
+                # `get_mamba_prefill_checkpoint_col`).
+                query_start % self.block_size != 0
+                or checkpoint_idx >= len(blocks)
                 or blocks[checkpoint_idx].is_null
                 or (
                     request_id in self._allocated_block_reqs
@@ -1717,7 +2207,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 num_tokens += (
                     self.kv_cache_spec.block_size * self.num_speculative_blocks
                 )
-            return super().get_num_blocks_to_allocate(
+            num_blocks = super().get_num_blocks_to_allocate(
                 request_id,
                 num_tokens,
                 new_computed_blocks,
@@ -1726,6 +2216,10 @@ class MambaManager(SingleTypeKVCacheManager):
                 num_tokens_main_model,
                 apply_admission_cap=apply_admission_cap,
                 prefill_end=prefill_end,
+            )
+            evictable = self._get_num_evictable_blocks(new_computed_blocks)
+            return self._pool_blocks_to_allocate(
+                num_blocks - evictable, evictable, new_computed_blocks
             )
         else:
             # We don't allocate blocks for lookahead tokens in align mode, because if
@@ -1764,6 +2258,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 self.drop_eagle_checkpoint_block,
                 num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
             )
+            snapshot_col = -1
             if not self._needs_internal_checkpoint(
                 request_id,
                 total_computed_tokens,
@@ -1771,28 +2266,107 @@ class MambaManager(SingleTypeKVCacheManager):
                 checkpoint_position,
                 prefill_end,
             ):
-                checkpoint_position = 0
-            checkpoint_block = int(checkpoint_position > 0)
+                snapshot_col = self._snapshot_col(
+                    request_id,
+                    new_computed_blocks,
+                    total_computed_tokens,
+                    num_tokens,
+                    prefill_end,
+                )
+                if snapshot_col < 0:
+                    checkpoint_position = 0
+            # A mid-block start exports into the column it resumes from (a
+            # first-chunk snapshot instead goes below the initial state).
+            in_initial_state_block = (
+                checkpoint_position > 0
+                and snapshot_col < 0
+                and total_computed_tokens % self.block_size != 0
+            )
+            checkpoint_block = int(
+                checkpoint_position > 0
+                and snapshot_col < 0
+                and not in_initial_state_block
+            )
             if not apply_admission_cap:
+                self._chunk_starts[request_id] = total_computed_tokens
+                self._checkpoints_in_initial_state_block.discard(request_id)
                 if checkpoint_position > 0:
-                    checkpoint_idx = cdiv(num_tokens, self.block_size) - 2
+                    checkpoint_idx = (
+                        snapshot_col
+                        if snapshot_col >= 0
+                        else get_mamba_prefill_checkpoint_col(
+                            total_computed_tokens, num_tokens, self.block_size
+                        )
+                    )
                     self._checkpoints[request_id] = (
                         checkpoint_position,
                         checkpoint_idx,
                     )
+                    if in_initial_state_block:
+                        self._checkpoints_in_initial_state_block.add(request_id)
                 else:
                     self._checkpoints.pop(request_id, None)
+                if snapshot_col >= 0:
+                    self._snapshot_cols[request_id] = snapshot_col
+                else:
+                    self._snapshot_cols.pop(request_id, None)
+                # A prefill chunk (decode rows are shorter than a hash block)
+                # that leaves the block it resumes in mid-block must export its
+                # checkpoint there; `_stop_mamba_chunk_at_block_end` ensures it.
+                assert not (
+                    self.has_prefill_checkpoint_blocks
+                    and total_computed_tokens % self.block_size != 0
+                    and checkpoint_position == 0
+                    and num_tokens - total_computed_tokens
+                    > self.block_pool.hash_block_size
+                    and num_tokens > cdiv(total_computed_tokens, self.block_size)
+                    * self.block_size
+                ), (
+                    f"Mamba chunk [{total_computed_tokens}, {num_tokens}) of "
+                    f"{request_id} leaves its block without a checkpoint"
+                )
             if num_new_blocks > 0:
                 blocks_allocated = request_id in self._allocated_block_reqs
                 physical_block_cap = 1 + int(has_partial_hit) + checkpoint_block
                 if not blocks_allocated:
                     physical_block_cap += self.num_speculative_blocks
                 num_new_blocks = min(num_new_blocks, physical_block_cap)
+            if snapshot_col >= 0:
+                # The snapshot block replaces a null below the initial state.
+                num_new_blocks = max(num_new_blocks, 0) + 1
+            if (
+                not self.req_to_blocks[request_id]
+                and total_computed_tokens > num_local_computed_tokens
+                and cdiv(num_tokens, self.block_size)
+                > cdiv(total_computed_tokens, self.block_size)
+            ):
+                # A first allocation that also computes past the external hit's
+                # block (a same-step load): allocate_external_computed_blocks
+                # takes the hit's state block besides the blocks capped above.
+                num_new_blocks = max(num_new_blocks, 0) + 1
 
             num_evictable_computed_blocks = self._get_num_evictable_blocks(
                 new_computed_blocks
             )
+            return self._pool_blocks_to_allocate(
+                num_new_blocks, num_evictable_computed_blocks, new_computed_blocks
+            )
+
+    def _pool_blocks_to_allocate(
+        self,
+        num_new_blocks: int,
+        num_evictable_computed_blocks: int,
+        new_computed_blocks: Sequence[KVCacheBlock],
+    ) -> int:
+        """The shared pool's blocks an allocation of ``num_new_blocks`` blocks
+        that first touches ``new_computed_blocks`` takes: as many, or with the
+        group packed into slots (``VLLM_PACKED_KV_STATE_SLOTS``), the pool
+        blocks its new slots and the touched slots' given-back rows take."""
+        if not isinstance(self.block_pool, SlotBlockPool):
             return num_new_blocks + num_evictable_computed_blocks
+        return self.block_pool.get_num_new_parent_blocks(
+            max(num_new_blocks, 0), new_computed_blocks
+        )
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -1819,7 +2393,14 @@ class MambaManager(SingleTypeKVCacheManager):
             num_required_blocks = (
                 cdiv(num_tokens, self.block_size) + self.num_speculative_blocks
             )
-            checkpoint_block = int(request_id in self._checkpoints)
+            # A first-chunk snapshot block is placed separately, below the
+            # initial state (_place_snapshot_block); a mid-block checkpoint
+            # reuses the resumed block's own column.
+            checkpoint_block = int(
+                request_id in self._checkpoints
+                and request_id not in self._snapshot_cols
+                and request_id not in self._checkpoints_in_initial_state_block
+            )
             partial_hit = self._partial_hit_reqs.get(request_id)
             has_partial_hit = partial_hit is not None
             # `num_required_blocks` might be less than `len(req_blocks)` if blocks are
@@ -1830,7 +2411,8 @@ class MambaManager(SingleTypeKVCacheManager):
                 and not checkpoint_block
             ):
                 self._allocated_block_reqs.add(request_id)
-                return []
+                self._assert_checkpoint_block_private(request_id)
+                return self._place_snapshot_block(request_id, [])
             else:
                 prev_block_len = len(req_blocks)
                 blocks_allocated = request_id in self._allocated_block_reqs
@@ -1919,8 +2501,25 @@ class MambaManager(SingleTypeKVCacheManager):
                 req_blocks.extend(new_blocks)
                 self._allocated_block_reqs.add(request_id)
                 self._partial_hit_reqs.pop(request_id, None)
+                self._partial_hit_tokens.pop(request_id, None)
                 returned_blocks.extend(new_blocks)
-                return returned_blocks
+                self._assert_checkpoint_block_private(request_id)
+                return self._place_snapshot_block(request_id, returned_blocks)
+
+    def _assert_checkpoint_block_private(self, request_id: str) -> None:
+        """The export overwrites a mid-block checkpoint's column after the CoW
+        copies run, so no cache entry may point at it (a pending copy may still
+        hold an extra reference)."""
+        if request_id in self._checkpoints_in_initial_state_block:
+            block = self.req_to_blocks[request_id][self._checkpoints[request_id][1]]
+            assert (
+                not block.is_null
+                and block.block_hash is None
+                and block.block_id not in self.block_pool.cached_block_hashes_by_block
+            ), (
+                f"Mamba checkpoint block {block.block_id} of {request_id} is "
+                f"null or cached as state@{block.block_hash_num_tokens}"
+            )
 
     def _relocate_speculative_block(
         self, req_blocks: list[KVCacheBlock], block_idx: int
@@ -1950,11 +2549,16 @@ class MambaManager(SingleTypeKVCacheManager):
         return self.kv_cache_group_id, source_block, boundary_tokens
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+        self._resumed_from.pop(request_id, None)
         if self.mamba_cache_mode == "align":
             self._allocated_block_reqs.discard(request_id)
             self.last_state_block_idx.pop(request_id, None)
             self._num_retired_blocks.pop(request_id, None)
             self._checkpoints.pop(request_id, None)
+            self._chunk_starts.pop(request_id, None)
+            self._snapshot_cols.pop(request_id, None)
+            self._first_chunk_reqs.discard(request_id)
+            self._checkpoints_in_initial_state_block.discard(request_id)
             self._producer_partial_tail_reqs.pop(request_id, None)
             # An offer is only guaranteed to hold committed bytes until the end
             # of the pass that made it. This request's blocks are going back to
@@ -1966,7 +2570,20 @@ class MambaManager(SingleTypeKVCacheManager):
                 for entry in self._pending_boundary_state_offloads
                 if entry[0] != request_id
             ]
+            # A request freed in the step that placed its snapshot (preempted)
+            # is re-added with its whole table: its column write is void.
+            self._pending_block_table_writes = [
+                entry
+                for entry in self._pending_block_table_writes
+                if entry[0] != request_id
+            ]
         return super().pop_blocks_for_free(request_id)
+
+    def take_pending_block_table_writes(self) -> list[tuple[str, int, int]]:
+        """Drain this step's ``(request_id, column, block_id)`` writes."""
+        writes = self._pending_block_table_writes
+        self._pending_block_table_writes = []
+        return writes
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only
@@ -1983,7 +2600,14 @@ class MambaManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        if self.mamba_cache_mode == "align":
+            self._skip_stale_initial_state(request, num_tokens)
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
+        extra_checkpoint = getattr(request, "mamba_extra_checkpoint", None)
+        if extra_checkpoint:
+            # Retain the extra pre-tail checkpoint under sparse retention, like
+            # the replay boundary (CacheConfig.mamba_extra_tail_checkpoint_tokens).
+            replay_boundaries = (*replay_boundaries, extra_checkpoint)
         super().cache_blocks(
             request,
             num_tokens,
@@ -1997,6 +2621,32 @@ class MambaManager(SingleTypeKVCacheManager):
             )
             if partial_hash is not None:
                 self.cached_blocks_this_step.add(partial_hash)
+                if self.record_state_hashes:
+                    self._state_hashes.setdefault(request.request_id, set()).add(
+                        partial_hash
+                    )
+                offload_col = self._snapshot_cols.get(request.request_id)
+                if (
+                    offload_col is None
+                    and request.request_id in self._checkpoints_in_initial_state_block
+                ):
+                    # A mid-block start exports into the resumed column, which
+                    # `_skip_stale_initial_state` keeps out of the cached range.
+                    offload_col = self._checkpoints[request.request_id][1]
+                if offload_col is not None:
+                    # Below the cached-block range, so the full-block loop below
+                    # does not offer it to the connector.
+                    block = self.req_to_blocks[request.request_id][offload_col]
+                    assert block.block_hash_num_tokens is not None
+                    self._pending_boundary_state_offloads.append(
+                        (
+                            request.request_id,
+                            self.kv_cache_group_id,
+                            block,
+                            block.block_hash_num_tokens,
+                        )
+                    )
+            self._demote_superseded_checkpoint(request, num_tokens)
         if num_cached_blocks_after > num_cached_blocks_before:
             blocks = self.req_to_blocks[request.request_id]
             for idx in range(num_cached_blocks_before, num_cached_blocks_after):
@@ -2008,6 +2658,12 @@ class MambaManager(SingleTypeKVCacheManager):
                 if block.is_null or block.block_hash is None:
                     continue
                 self.cached_blocks_this_step.add(block.block_hash)
+                if self.record_state_boundaries:
+                    self._new_state_boundaries.append((idx + 1) * self.block_size)
+                if self.record_state_hashes:
+                    self._state_hashes.setdefault(request.request_id, set()).add(
+                        block.block_hash
+                    )
                 if self.mamba_cache_mode == "align":
                     assert block.block_hash_num_tokens is not None
                     # Offer every retained boundary with its exact block.
@@ -2021,6 +2677,75 @@ class MambaManager(SingleTypeKVCacheManager):
                             block.block_hash_num_tokens,
                         )
                     )
+        if request.num_prompt_tokens < self.low_priority_prompt_len:
+            # A short prompt's states (live state and checkpoints) are reusable
+            # only at their exact boundary, take a full state slot each, and are
+            # cheap to recompute: evict them before every other cached block.
+            self.block_pool.mark_low_priority(self.req_to_blocks[request.request_id])
+
+    def take_new_state_boundaries(self) -> list[int]:
+        """Token boundaries of the states registered since the last call."""
+        boundaries = self._new_state_boundaries
+        self._new_state_boundaries = []
+        return boundaries
+
+    def take_state_hashes(self, request_id: str) -> set[BlockHashWithGroupId]:
+        """The state keys ``request_id`` registered (recording stops)."""
+        return self._state_hashes.pop(request_id, set())
+
+    def drop_states(self, keys: set[BlockHashWithGroupId]) -> int:
+        """Drop these states from the prefix cache (now, or at last free),
+        except blocks a connector has yet to read."""
+        if not keys:
+            return 0
+        if self.turn_drop_mode == "demote":
+            return self.block_pool.demote_cached_hashes(
+                keys, self._pending_handoff_block_ids()
+            )
+        return self.block_pool.evict_cached_hashes(
+            keys, self._pending_handoff_block_ids()
+        )
+
+    def _skip_stale_initial_state(self, request: Request, num_tokens: int) -> None:
+        """Never publish the initial-state block of a prefill chunk that started
+        mid-block and ran past that block's end.
+
+        The scheduler lets such a chunk cross the boundary when the backend
+        exports the prompt checkpoint internally. The worker then pre-copies the
+        resumed state into the running column, so this block keeps the state
+        at the chunk start, not the state at the block end its full-block hash
+        would claim.
+        """
+        start = self._chunk_starts.pop(request.request_id, None)
+        if start is None or start % self.block_size == 0:
+            return
+        if start >= max(request.num_prompt_tokens, request.num_tokens - 1):
+            return
+        initial_state_col = start // self.block_size
+        if num_tokens <= (initial_state_col + 1) * self.block_size:
+            return
+        if self.num_cached_block.get(request.request_id, 0) <= initial_state_col:
+            self.num_cached_block[request.request_id] = initial_state_col + 1
+
+    def _demote_superseded_checkpoint(self, request: Request, num_tokens: int) -> None:
+        resumed = self._resumed_from.get(request.request_id)
+        if resumed is None:
+            return
+        checkpoint = get_mamba_prefill_checkpoint_position(
+            request.num_prompt_tokens,
+            self.cache_hit_alignment_tokens,
+            self.drop_eagle_checkpoint_block,
+        )
+        block, block_hash, hit_tokens = resumed
+        if checkpoint <= hit_tokens:
+            # The prompt checkpoint is the one resumed from: still live.
+            del self._resumed_from[request.request_id]
+            return
+        if num_tokens < checkpoint:
+            return  # its own prompt checkpoint is not registered yet
+        del self._resumed_from[request.request_id]
+        if self.demote_superseded_checkpoints and block.block_hash == block_hash:
+            self.block_pool.demote([block])
 
     def new_step_starts(self) -> None:
         self.cached_blocks_this_step.clear()
@@ -2066,7 +2791,7 @@ class MambaManager(SingleTypeKVCacheManager):
             if (
                 not is_prompt_checkpoint
                 and not is_retained_checkpoint
-                and checkpoint_position != request.shared_prefix_boundary
+                and not request.is_mamba_junction(checkpoint_position)
             ):
                 # The transient state overwrites this slot, so neither it nor
                 # the full-block hash registered earlier this step is reusable.
@@ -2074,7 +2799,7 @@ class MambaManager(SingleTypeKVCacheManager):
                 return None
             if checkpoint_block.block_hash_num_tokens == checkpoint_position:
                 return None
-            return self.block_pool.cache_partial_block(
+            checkpoint_hash = self.block_pool.cache_partial_block(
                 request=request,
                 block=checkpoint_block,
                 num_tokens=checkpoint_position,
@@ -2082,6 +2807,9 @@ class MambaManager(SingleTypeKVCacheManager):
                 block_size=self.block_size,
                 replace_existing_hashes=True,
             )
+            if checkpoint_hash is not None and self.record_state_boundaries:
+                self._new_state_boundaries.append(checkpoint_position)
+            return checkpoint_hash
         if num_tokens <= 0 or num_tokens % hash_block_size != 0:
             return None
         latest_prompt_hash_boundary = get_mamba_prefill_checkpoint_position(
@@ -2097,7 +2825,7 @@ class MambaManager(SingleTypeKVCacheManager):
         # promises only after that step's forward.
         if num_tokens != latest_prompt_hash_boundary and not (
             self.shared_prefix_checkpoint
-            and num_tokens == request.shared_prefix_boundary
+            and request.is_mamba_junction(num_tokens)
             and request.num_computed_tokens < num_tokens <= request.num_prompt_tokens
         ):
             return None
@@ -2121,6 +2849,8 @@ class MambaManager(SingleTypeKVCacheManager):
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
+        if partial_hash is not None and self.record_state_boundaries:
+            self._new_state_boundaries.append(num_tokens)
         if partial_hash is not None and num_tokens % self.block_size:
             self._partial_hit_reqs[request.request_id] = (block_idx, source_block)
             self.num_cached_block[request.request_id] = block_idx
@@ -2265,6 +2995,9 @@ class HiSparseSourceManager(FullAttentionManager):
         """Drain host copies for the coordinator to hand to the connector."""
         copies = self._pending_cow_copies
         self._pending_cow_copies = []
+        # Host copies move whole blocks.
+        for _, cow_block in copies:
+            self._cow_num_tokens.pop(cow_block.block_id, None)
         return copies
 
     def get_num_blocks_to_allocate(

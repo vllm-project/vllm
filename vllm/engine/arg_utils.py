@@ -77,7 +77,9 @@ from vllm.config.cache import (
     KVOffloadingBackend,
     MambaCacheMode,
     MambaDType,
+    PrefixCachePolicy,
     PrefixCachingHashAlgo,
+    TurnRetireMode,
 )
 from vllm.config.device import Device
 from vllm.config.kernel import (
@@ -550,6 +552,8 @@ class EngineArgs:
     decode_context_parallel_size: int = ParallelConfig.decode_context_parallel_size
     dcp_comm_backend: DCPCommBackend | None = ParallelConfig.dcp_comm_backend
     dcp_q_replicate: bool | None = ParallelConfig.dcp_q_replicate
+    dwdp: str = ParallelConfig.dwdp
+    dwdp_dir: str | None = ParallelConfig.dwdp_dir
     dcp_kv_cache_interleave_size: int = ParallelConfig.dcp_kv_cache_interleave_size
     cp_kv_cache_interleave_size: int | None = None
     data_parallel_size: int = ParallelConfig.data_parallel_size
@@ -611,16 +615,22 @@ class EngineArgs:
     offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
     offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
     offload_params: set[str] = get_field(PrefetchOffloadConfig, "offload_params")
-    gpu_memory_utilization: float = CacheConfig.gpu_memory_utilization
+    gpu_memory_utilization: float | None = CacheConfig.gpu_memory_utilization
     kv_cache_memory_bytes: int | None = CacheConfig.kv_cache_memory_bytes
+    enable_extensible_kv_cache: bool | None = CacheConfig.enable_extensible_kv_cache
     max_num_batched_tokens: int | None = None
     max_num_scheduled_tokens: int | None = None
     long_prefill_token_threshold: int = SchedulerConfig.long_prefill_token_threshold
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
+    prefill_context_cost_c0: int = SchedulerConfig.prefill_context_cost_c0
+    prefill_context_cost_ref_len: int = SchedulerConfig.prefill_context_cost_ref_len
     max_num_seqs: int | None = None
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
+    max_async_kv_loads_per_step: int | None = (
+        SchedulerConfig.max_async_kv_loads_per_step
+    )
     max_num_queued_reqs: int | None = None
     max_num_queued_tokens: int | None = None
     max_logprobs: int = ModelConfig.max_logprobs
@@ -714,6 +724,25 @@ class EngineArgs:
     disable_chunked_mm_input: bool = SchedulerConfig.disable_chunked_mm_input
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
+    prefill_hrrn: bool = SchedulerConfig.prefill_hrrn
+    prefill_hrrn_max_wait_s: float = SchedulerConfig.prefill_hrrn_max_wait_s
+    prefill_small_first_tokens: int = SchedulerConfig.prefill_small_first_tokens
+    prefill_small_first_max_wait_s: float = (
+        SchedulerConfig.prefill_small_first_max_wait_s
+    )
+    prefill_small_first_max_defer_steps: int = (
+        SchedulerConfig.prefill_small_first_max_defer_steps
+    )
+    prefill_cp_threshold: int = SchedulerConfig.prefill_cp_threshold
+    prefill_cp_min_slice: int = SchedulerConfig.prefill_cp_min_slice
+    prefill_cp_max_slices: int = SchedulerConfig.prefill_cp_max_slices
+    prefill_cp_slots: int = SchedulerConfig.prefill_cp_slots
+    prefill_cp_gate_base: int = SchedulerConfig.prefill_cp_gate_base
+    prefill_cp_gate_fixed: int = SchedulerConfig.prefill_cp_gate_fixed
+    prefill_cp_gate_ctx_ppm: int = SchedulerConfig.prefill_cp_gate_ctx_ppm
+    prefill_cp_helper_no_evict: bool = SchedulerConfig.prefill_cp_helper_no_evict
+    prefill_cp_mode: str = SchedulerConfig.prefill_cp_mode
+    prefill_time_cap: bool = SchedulerConfig.prefill_time_cap
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
 
     watermark: float = SchedulerConfig.watermark
@@ -822,6 +851,21 @@ class EngineArgs:
     enable_mamba_shared_prefix_checkpoint: bool = (
         CacheConfig.enable_mamba_shared_prefix_checkpoint
     )
+    mamba_extra_tail_checkpoint_tokens: int = (
+        CacheConfig.mamba_extra_tail_checkpoint_tokens
+    )
+    mamba_extra_tail_checkpoint_min_span: int = (
+        CacheConfig.mamba_extra_tail_checkpoint_min_span
+    )
+    mamba_internal_snapshot: bool = CacheConfig.mamba_internal_snapshot
+    mamba_low_priority_snapshot_prompt_len: int = (
+        CacheConfig.mamba_low_priority_snapshot_prompt_len
+    )
+    prefix_cache_policy: PrefixCachePolicy = CacheConfig.prefix_cache_policy
+    mamba_conversation_max_turns_mode: TurnRetireMode | None = (
+        CacheConfig.mamba_conversation_max_turns_mode
+    )
+    mamba_conversation_max_turns: int = CacheConfig.mamba_conversation_max_turns
     replayssm_buffer_len: int = CacheConfig.replayssm_buffer_len
     use_replayssm: bool = CacheConfig.use_replayssm
 
@@ -1226,6 +1270,8 @@ class EngineArgs:
             "--dcp-q-replicate",
             **parallel_kwargs["dcp_q_replicate"],
         )
+        parallel_group.add_argument("--dwdp", **parallel_kwargs["dwdp"])
+        parallel_group.add_argument("--dwdp-dir", **parallel_kwargs["dwdp_dir"])
         parallel_group.add_argument(
             "--dcp-kv-cache-interleave-size",
             **parallel_kwargs["dcp_kv_cache_interleave_size"],
@@ -1399,6 +1445,10 @@ class EngineArgs:
         cache_group.add_argument(
             "--kv-cache-memory-bytes", **cache_kwargs["kv_cache_memory_bytes"]
         )
+        cache_group.add_argument(
+            "--enable-extensible-kv-cache",
+            **cache_kwargs["enable_extensible_kv_cache"],
+        )
         cache_group.add_argument("--kv-cache-dtype", **cache_kwargs["cache_dtype"])
         cache_group.add_argument(
             "--num-gpu-blocks-override", **cache_kwargs["num_gpu_blocks_override"]
@@ -1449,6 +1499,33 @@ class EngineArgs:
         cache_group.add_argument(
             "--enable-mamba-shared-prefix-checkpoint",
             **cache_kwargs["enable_mamba_shared_prefix_checkpoint"],
+        )
+        cache_group.add_argument(
+            "--mamba-extra-tail-checkpoint-tokens",
+            **cache_kwargs["mamba_extra_tail_checkpoint_tokens"],
+        )
+        cache_group.add_argument(
+            "--mamba-extra-tail-checkpoint-min-span",
+            **cache_kwargs["mamba_extra_tail_checkpoint_min_span"],
+        )
+        cache_group.add_argument(
+            "--mamba-internal-snapshot",
+            **cache_kwargs["mamba_internal_snapshot"],
+        )
+        cache_group.add_argument(
+            "--mamba-low-priority-snapshot-prompt-len",
+            **cache_kwargs["mamba_low_priority_snapshot_prompt_len"],
+        )
+        cache_group.add_argument(
+            "--prefix-cache-policy", **cache_kwargs["prefix_cache_policy"]
+        )
+        cache_group.add_argument(
+            "--mamba-conversation-max-turns-mode",
+            **cache_kwargs["mamba_conversation_max_turns_mode"],
+        )
+        cache_group.add_argument(
+            "--mamba-conversation-max-turns",
+            **cache_kwargs["mamba_conversation_max_turns"],
         )
         cache_group.add_argument(
             "--replayssm-buffer-len", **cache_kwargs["replayssm_buffer_len"]
@@ -1767,6 +1844,10 @@ class EngineArgs:
             **scheduler_kwargs["max_num_active_seqs"],
         )
         scheduler_group.add_argument(
+            "--max-async-kv-loads-per-step",
+            **scheduler_kwargs["max_async_kv_loads_per_step"],
+        )
+        scheduler_group.add_argument(
             "--max-num-queued-reqs", **scheduler_kwargs["max_num_queued_reqs"]
         )
         scheduler_group.add_argument(
@@ -1780,6 +1861,14 @@ class EngineArgs:
         scheduler_group.add_argument(
             "--long-prefill-token-threshold-adaptive",
             **scheduler_kwargs["long_prefill_token_threshold_adaptive"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-context-cost-c0",
+            **scheduler_kwargs["prefill_context_cost_c0"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-context-cost-ref-len",
+            **scheduler_kwargs["prefill_context_cost_ref_len"],
         )
         # multi-step scheduling has been removed; corresponding arguments
         # are no longer supported.
@@ -1804,6 +1893,39 @@ class EngineArgs:
             **scheduler_kwargs["scheduler_reserve_full_isl"],
         )
         scheduler_group.add_argument("--watermark", **scheduler_kwargs["watermark"])
+        scheduler_group.add_argument(
+            "--prefill-hrrn", **scheduler_kwargs["prefill_hrrn"]
+        )
+        scheduler_group.add_argument(
+            "--prefill-hrrn-max-wait-s", **scheduler_kwargs["prefill_hrrn_max_wait_s"]
+        )
+        scheduler_group.add_argument(
+            "--prefill-small-first-tokens",
+            **scheduler_kwargs["prefill_small_first_tokens"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-small-first-max-wait-s",
+            **scheduler_kwargs["prefill_small_first_max_wait_s"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-small-first-max-defer-steps",
+            **scheduler_kwargs["prefill_small_first_max_defer_steps"],
+        )
+        for _cp in (
+            "prefill_cp_threshold",
+            "prefill_cp_min_slice",
+            "prefill_cp_max_slices",
+            "prefill_cp_slots",
+            "prefill_cp_gate_base",
+            "prefill_cp_gate_fixed",
+            "prefill_cp_gate_ctx_ppm",
+            "prefill_cp_helper_no_evict",
+            "prefill_cp_mode",
+            "prefill_time_cap",
+        ):
+            scheduler_group.add_argument(
+                "--" + _cp.replace("_", "-"), **scheduler_kwargs[_cp]
+            )
         scheduler_group.add_argument(
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
@@ -2314,6 +2436,7 @@ class EngineArgs:
             block_size=self.block_size,  # type: ignore[arg-type]
             gpu_memory_utilization=self.gpu_memory_utilization,
             kv_cache_memory_bytes=self.kv_cache_memory_bytes,
+            enable_extensible_kv_cache=self.enable_extensible_kv_cache,  # type: ignore[arg-type]
             cache_dtype=resolved_cache_dtype,  # type: ignore[arg-type]
             is_attention_free=model_config.is_attention_free,
             num_gpu_blocks_override=self.num_gpu_blocks_override,
@@ -2331,6 +2454,17 @@ class EngineArgs:
             enable_mamba_shared_prefix_checkpoint=(
                 self.enable_mamba_shared_prefix_checkpoint
             ),
+            mamba_extra_tail_checkpoint_tokens=self.mamba_extra_tail_checkpoint_tokens,
+            mamba_extra_tail_checkpoint_min_span=(
+                self.mamba_extra_tail_checkpoint_min_span
+            ),
+            mamba_internal_snapshot=self.mamba_internal_snapshot,
+            mamba_low_priority_snapshot_prompt_len=(
+                self.mamba_low_priority_snapshot_prompt_len
+            ),
+            prefix_cache_policy=self.prefix_cache_policy,
+            mamba_conversation_max_turns_mode=self.mamba_conversation_max_turns_mode,
+            mamba_conversation_max_turns=self.mamba_conversation_max_turns,
             replayssm_buffer_len=self.replayssm_buffer_len,
             use_replayssm=self.use_replayssm,
             kv_offloading_size=self.kv_offloading_size,
@@ -2619,6 +2753,8 @@ class EngineArgs:
             decode_context_parallel_size=self.decode_context_parallel_size,
             dcp_comm_backend=self.dcp_comm_backend,
             dcp_q_replicate=self.dcp_q_replicate,
+            dwdp=self.dwdp,
+            dwdp_dir=self.dwdp_dir,
             dcp_kv_cache_interleave_size=self.dcp_kv_cache_interleave_size,
             cp_kv_cache_interleave_size=(
                 self.cp_kv_cache_interleave_size
@@ -2667,6 +2803,7 @@ class EngineArgs:
             max_num_scheduled_tokens=self.max_num_scheduled_tokens,
             max_num_seqs=self.max_num_seqs,
             max_num_active_seqs=self.max_num_active_seqs,
+            max_async_kv_loads_per_step=self.max_async_kv_loads_per_step,
             max_num_queued_reqs=self.max_num_queued_reqs,
             max_num_queued_tokens=self.max_num_queued_tokens,
             max_model_len=model_config.max_model_len,
@@ -2680,8 +2817,27 @@ class EngineArgs:
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive
             ),
+            prefill_context_cost_c0=self.prefill_context_cost_c0,
+            prefill_context_cost_ref_len=self.prefill_context_cost_ref_len,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
+            prefill_hrrn=self.prefill_hrrn,
+            prefill_hrrn_max_wait_s=self.prefill_hrrn_max_wait_s,
+            prefill_small_first_tokens=self.prefill_small_first_tokens,
+            prefill_small_first_max_wait_s=self.prefill_small_first_max_wait_s,
+            prefill_small_first_max_defer_steps=(
+                self.prefill_small_first_max_defer_steps
+            ),
+            prefill_cp_threshold=self.prefill_cp_threshold,
+            prefill_cp_min_slice=self.prefill_cp_min_slice,
+            prefill_cp_max_slices=self.prefill_cp_max_slices,
+            prefill_cp_slots=self.prefill_cp_slots,
+            prefill_cp_gate_base=self.prefill_cp_gate_base,
+            prefill_cp_gate_fixed=self.prefill_cp_gate_fixed,
+            prefill_cp_gate_ctx_ppm=self.prefill_cp_gate_ctx_ppm,
+            prefill_cp_helper_no_evict=self.prefill_cp_helper_no_evict,
+            prefill_cp_mode=self.prefill_cp_mode,
+            prefill_time_cap=self.prefill_time_cap,
             prefill_schedule_interval=self.prefill_schedule_interval,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
             async_scheduling=self.async_scheduling,

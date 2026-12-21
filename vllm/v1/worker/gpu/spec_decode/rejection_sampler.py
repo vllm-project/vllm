@@ -20,9 +20,9 @@ from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
 from vllm.v1.worker.gpu.sample.output import SamplerOutput, SamplingMaskTensors
 from vllm.v1.worker.gpu.sample.sampler import Sampler
-from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+    greedy_verify,
     rejection_sample,
 )
 
@@ -180,6 +180,28 @@ class RejectionSampler:
         elif rejection_sample_method == "fly":
             assert spec_config.fly_window_size is not None
             self.fly_window_size = spec_config.fly_window_size
+        # Runtime spec-mode switch (spec_mode.py): the synthetic rates, kept while
+        # the sampler verifies for real.
+        self._synthetic_rates = self.synthetic_conditional_rates
+
+    def set_spec_mode(self, mode: str, rates: list[float] | None = None) -> None:
+        """Synthetic (``rates``: new unconditional rates, else the current ones),
+        standard or block (real) rejection; only for a server started in synthetic
+        mode. Sampling runs outside the CUDA graphs and every mode's kernels are
+        warmed at start-up, so nothing compiles here."""
+        assert self._synthetic_rates is not None, "started without synthetic rates"
+        assert mode in ("synthetic", "standard", "block"), mode
+        self.use_block_verification = mode == "block"
+        if rates is not None:
+            # New synthetic AL: same tensor (stream-ordered copy), values only.
+            from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
+
+            self._synthetic_rates.copy_(
+                torch.tensor(unconditional_to_conditional_rates(rates))
+            )
+        self.synthetic_conditional_rates = (
+            self._synthetic_rates if mode == "synthetic" else None
+        )
 
     def _get_logprobs_tensors(
         self,
@@ -188,10 +210,12 @@ class RejectionSampler:
         logits: torch.Tensor,
         cu_num_logits: torch.Tensor,
         cu_num_logits_np: np.ndarray,
-        max_num_logprobs: int,
+        expanded_idx_mapping: torch.Tensor,
+        logprobs_dims: tuple[int, int] | None,
     ) -> LogprobsTensors | None:
-        if max_num_logprobs == NO_LOGPROBS:
+        if logprobs_dims is None:
             return None
+        num_logprobs, max_token_ids = logprobs_dims
 
         num_reqs = cu_num_logits.shape[0] - 1
         num_logits = logits.shape[0]
@@ -217,9 +241,12 @@ class RejectionSampler:
                 cu_num_generated_tokens = cu_num_logits_np.tolist()
         return compute_topk_scores(
             logits,
-            max_num_logprobs,
+            num_logprobs,
             flat_sampled,
             cu_num_generated_tokens,
+            logprob_token_ids_state=self.sampler.logprob_token_ids_state,
+            expanded_idx_mapping=expanded_idx_mapping,
+            max_per_req_token_ids=max_token_ids,
             logits_mode=self.sampler.logprobs_mode
             in ("raw_logits", "processed_logits"),
         )
@@ -308,7 +335,7 @@ class RejectionSampler:
         draft_sampled: torch.Tensor,
         pos: torch.Tensor,
         max_chunk_logits: int,
-        max_num_logprobs: int,
+        logprobs_dims: tuple[int, int] | None,
         verify_draft_sampled: torch.Tensor | None = None,
     ) -> tuple[
         torch.Tensor,
@@ -369,7 +396,8 @@ class RejectionSampler:
                 processed_logits if use_processed_logits else logits[lo:hi],
                 chunk_cu_num_logits,
                 chunk_cu_num_logits_np,
-                max_num_logprobs,
+                input_batch.expanded_idx_mapping[lo:hi],
+                logprobs_dims,
             )
             if chunk_logprobs is not None:
                 logprobs_chunks.append(chunk_logprobs)
@@ -418,6 +446,123 @@ class RejectionSampler:
         )
         return sampled, num_sampled, logprobs_tensors, sampling_mask_tensors
 
+    def can_verify_greedy(self, model: Any, input_batch: InputBatch) -> bool:
+        """Whether this batch can be verified from the target argmax of each
+        logits row alone (``verify_greedy``), with the model's vocab-parallel
+        ``get_top_tokens`` instead of full-vocab logits: every request is greedy
+        and nothing else reads or changes the logits. Depends only on host state
+        that every TP rank shares, so all ranks take the same path.
+        ``get_top_tokens`` must return ``compute_logits(...).argmax(-1)`` exactly
+        (the lowest index among equal maxima), or None to keep the stock path."""
+        sampler = self.sampler
+        idx = input_batch.idx_mapping_np
+        return (
+            hasattr(model, "get_top_tokens")
+            and self.watermark_key is None
+            and not self.enable_adaptive_verification
+            and not sampler.compute_nans
+            and not sampler.return_sampling_mask
+            and bool(np.all(sampler.sampling_states.temperature.np[idx] == 0.0))
+            and not np.any(sampler.needs_logits_processing[idx])
+            # No logprobs and no logprob_token_ids: both need full-vocab logits.
+            and sampler.get_logprobs_dims(idx) is None
+        )
+
+    def can_verify_sharded(self, model: Any, input_batch: InputBatch) -> bool:
+        """Whether the model may verify this batch from its vocabulary-sharded logits
+        (``verify_sharded``): a decode batch (every request has
+        ``num_speculative_steps`` drafts), every request greedy or at temperature 1
+        with no other logits processing, no logprobs, no watermark, no adaptive
+        verification, no NaN counting or sampling mask, FP32 draws. Depends only on
+        host state that every TP rank shares, so all ranks take the same path."""
+        sampler = self.sampler
+        idx = input_batch.idx_mapping_np
+        num_reqs = input_batch.num_reqs
+        return (
+            hasattr(model, "verify_sampled")
+            and num_reqs > 0
+            and self.watermark_key is None
+            and not self.enable_adaptive_verification
+            and not sampler.compute_nans
+            and not sampler.return_sampling_mask
+            and not sampler.use_fp64_gumbel
+            and not np.any(sampler.needs_logits_processing[idx])
+            # No logprobs and no logprob_token_ids: both need full-vocab logits.
+            and sampler.get_logprobs_dims(idx) is None
+            and np.array_equal(
+                input_batch.cu_num_logits_np,
+                np.arange(num_reqs + 1) * (self.num_speculative_steps + 1),
+            )
+        )
+
+    def verify_sharded(
+        self,
+        model: Any,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        draft_logits: DraftLogitsCache | None,
+    ) -> SamplerOutput | None:
+        """The same output as ``__call__`` for a batch that passes
+        ``can_verify_sharded``, by the model's ``verify_sampled`` (None: the model has
+        no fast path for these rows; nothing was launched)."""
+        if draft_logits is not None and draft_logits.row_mapping is not None:
+            # The model reads draft logits by request state index.
+            return None
+        sampler = self.sampler
+        result = model.verify_sampled(
+            hidden_states,
+            self.num_speculative_steps,
+            input_ids=input_batch.input_ids,
+            positions=input_batch.positions,
+            logits_indices=input_batch.logits_indices,
+            expanded_local_pos=input_batch.expanded_local_pos,
+            idx_mapping=input_batch.idx_mapping,
+            seq_lens=input_batch.seq_lens,
+            prefill_len=sampler.req_states.prefill_len.gpu,
+            temperature=sampler.sampling_states.temperature.gpu,
+            seeds=sampler.sampling_states.seeds.gpu,
+            draft_logits=None if draft_logits is None else draft_logits.values,
+            synthetic_rates=self.synthetic_conditional_rates,
+            block_verification=self.use_block_verification,
+        )
+        if result is None:
+            return None
+        sampled, num_sampled, num_rejected = result
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
+
+    def verify_greedy(
+        self, target_argmax: torch.Tensor, input_batch: InputBatch
+    ) -> SamplerOutput:
+        """The same output as ``__call__`` for a batch that passes
+        ``can_verify_greedy``, from the target argmax of each logits row."""
+        sampled, num_sampled, num_rejected = greedy_verify(
+            target_argmax,
+            input_batch.input_ids,
+            input_batch.positions,
+            input_batch.logits_indices,
+            input_batch.expanded_local_pos,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            input_batch.seq_lens,
+            self.sampler.req_states.prefill_len.gpu,
+            self.sampler.sampling_states.seeds.gpu,
+            self.num_speculative_steps,
+            self.synthetic_conditional_rates,
+        )
+        return SamplerOutput(
+            sampled_token_ids=sampled,
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
+
     def __call__(
         self,
         logits: torch.Tensor,
@@ -457,9 +602,7 @@ class RejectionSampler:
         if invalid_drafts is not None:
             verify_draft_sampled = draft_sampled.masked_fill(invalid_drafts, -1)
 
-        max_num_logprobs = self.sampler.sampling_states.max_num_logprobs(
-            input_batch.idx_mapping_np
-        )
+        logprobs_dims = self.sampler.get_logprobs_dims(input_batch.idx_mapping_np)
         chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
         (
             sampled,
@@ -473,7 +616,7 @@ class RejectionSampler:
             draft_sampled,
             pos,
             chunk_logit_limit,
-            max_num_logprobs,
+            logprobs_dims,
             verify_draft_sampled,
         )
 

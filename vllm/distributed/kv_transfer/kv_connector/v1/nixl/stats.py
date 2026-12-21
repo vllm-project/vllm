@@ -42,6 +42,9 @@ class NixlKVConnectorStats(KVConnectorStats):
             "num_failed_handshakes": [],
             "num_kv_expired_reqs": [],
             "num_notifications_after_expiry": [],
+            "num_kv_lease_lost": [],
+            # Per request and rank: first transfer start to last transfer end.
+            "request_xfer_wall": [],
         }
 
     def record_transfer(self, res: "nixlXferTelemetry | None"):
@@ -52,6 +55,11 @@ class NixlKVConnectorStats(KVConnectorStats):
         self.data["post_duration"].append(res.postDuration / 1e6)
         self.data["bytes_transferred"].append(res.totalBytes)
         self.data["num_descriptors"].append(res.descCount)
+
+    def record_request_xfer_wall(self, seconds: float):
+        """Record one request's transfer time on this rank: first transfer
+        start to last transfer end, so concurrent transfers count once."""
+        self.data["request_xfer_wall"].append(seconds)
 
     def record_failed_transfer(self):
         """Record a failed NIXL transfer operation."""
@@ -68,6 +76,11 @@ class NixlKVConnectorStats(KVConnectorStats):
     def record_kv_expired_req(self):
         """Record a request that had its KV blocks expire."""
         self.data["num_kv_expired_reqs"].append(1)
+
+    def record_kv_lease_lost(self):
+        """Record a pulled request whose read could not be shown to finish
+        within the remote KV lease; its KV is discarded and reloaded."""
+        self.data["num_kv_lease_lost"].append(1)
 
     def record_notification_after_expiry(self):
         """Record a completion notification that arrived after its request expired."""
@@ -87,6 +100,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             and len(self.data["num_failed_handshakes"]) == 0
             and len(self.data["num_kv_expired_reqs"]) == 0
             and len(self.data["num_notifications_after_expiry"]) == 0
+            and len(self.data["num_kv_lease_lost"]) == 0
         )
 
     def aggregate(self, other: KVConnectorStats) -> KVConnectorStats:
@@ -111,6 +125,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             + len(self.data["num_failed_notifications"]),
             "Num KV expired reqs": len(self.data["num_kv_expired_reqs"]),
             "Num notifs after expiry": len(self.data["num_notifications_after_expiry"]),
+            "Num KV lease lost": len(self.data["num_kv_lease_lost"]),
         }
         if self.num_successful_transfers == 0:
             # Timing / throughput stats only cover successful transfers. If
@@ -142,6 +157,15 @@ class NixlKVConnectorStats(KVConnectorStats):
         total_time_seconds = xfer_time.sum()
         throughput_mb_s = total_mb / total_time_seconds
 
+        wall = self.data["request_xfer_wall"]
+        req_wall = (
+            {
+                "Avg request xfer time (ms)": round(float(np.mean(wall)) * 1e3, 3),
+                "Max request xfer time (ms)": round(float(np.max(wall)) * 1e3, 3),
+            }
+            if wall
+            else {}
+        )
         return {
             "Num successful transfers": n,
             "Avg xfer time (ms)": round(xfer_time.mean().item() * 1e3, 3),
@@ -151,6 +175,7 @@ class NixlKVConnectorStats(KVConnectorStats):
             "Avg MB per transfer": round(avg_mb.item(), 3),
             "Throughput (MB/s)": round(throughput_mb_s.item(), 3),
             "Avg number of descriptors": round(descs.mean().item(), 1),
+            **req_wall,
             **failure_counts,
         }
 
@@ -284,6 +309,17 @@ class NixlPromMetrics(KVConnectorPromMetrics):
             counter_nixl_num_notifications_after_expiry, self.per_engine_labelvalues
         )
 
+        counter_nixl_num_kv_lease_lost = self._counter_cls(
+            name="vllm:nixl_num_kv_lease_lost",
+            documentation="Number of pulled requests whose read could not be "
+            "shown to finish while the remote held the KV lease. Their KV is "
+            "discarded (recompute or abort per kv_load_failure_policy).",
+            labelnames=labelnames,
+        )
+        self.counter_nixl_num_kv_lease_lost = create_metric_per_engine(
+            counter_nixl_num_kv_lease_lost, self.per_engine_labelvalues
+        )
+
     def observe(self, transfer_stats_data: dict[str, Any], engine_idx: int = 0):
         for prom_obj, list_item_key in zip(
             [
@@ -307,6 +343,7 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 self.counter_nixl_num_failed_notifications,
                 self.counter_nixl_num_kv_expired_reqs,
                 self.counter_nixl_num_notifications_after_expiry,
+                self.counter_nixl_num_kv_lease_lost,
             ],
             [
                 # Transfer, handshake and notification failures are grouped:
@@ -321,6 +358,7 @@ class NixlPromMetrics(KVConnectorPromMetrics):
                 ("num_failed_notifications",),
                 ("num_kv_expired_reqs",),
                 ("num_notifications_after_expiry",),
+                ("num_kv_lease_lost",),
             ],
         ):
             for counter_item_key in counter_item_keys:

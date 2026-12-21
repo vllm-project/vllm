@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.jit_warmup import (
@@ -26,12 +26,15 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     VllmTritonJitKernel,
     triton_scalar_specialization_rep,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.import_utils import has_cutedsl
 from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.attention.ops.cp_common import (
     DirectCPWorkspace,
     direct_cp_enabled,
     direct_cp_multicast_enabled,
+    watch_device_faults,
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
@@ -631,7 +634,11 @@ def _dcp_a2a_send_recv_buffers(
     )
 
 
-@triton.jit
+# The batch size and the LSE layout (the attention backend's, e.g. a
+# transposed [H, B] buffer) change from step to step; only scalar loads use
+# them, so the kernel compiles once per NUM_SEQS_POW2 bucket instead of once
+# per their alignments (see dcp_shardq.context.warm_up_dcp_fallback).
+@triton.jit(do_not_specialize=["num_seqs", "lse_stride_B", "lse_stride_H"])
 def _dcp_a2a_pack_send_kernel(
     out_ptr,
     lse_ptr,
@@ -1025,6 +1032,85 @@ def get_dcp_workspace_max_num_tokens(vllm_config: VllmConfig) -> int:
     )
 
 
+def dcp_path_rows_bound(vllm_config: VllmConfig) -> int | None:
+    """Most MQA rows one DCP-path pass (query gather, DCP-local attention, LSE
+    combine) may take on this instance, or None when unbounded.
+
+    A decode-only instance (P/D kv_consumer, not kv_both) serves decode and
+    spec-verify steps, which fit the DCP workspace
+    (``get_dcp_workspace_max_num_tokens``: the direct symmetric-memory query
+    gather and combine are sized for them). Its rare larger steps (local
+    recompute after a KV load failure or a preemption, cache-hit suffixes)
+    run in row chunks of that many rows (``MLAAttention._dcp_mqa_in_row_chunks``)
+    instead of taking the NCCL fallback of the gather and the combine: an
+    all-gather and an all-to-all over the DCP group, whose communicator
+    buffers (GiBs per GPU over a multi-node 16-rank group) stay allocated from
+    their first use. Rows are independent, so the chunks compute the whole
+    step's output."""
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if (
+        kv_transfer_config is None
+        or not kv_transfer_config.is_kv_consumer
+        or kv_transfer_config.is_kv_producer
+    ):
+        return None
+    return get_dcp_workspace_max_num_tokens(vllm_config)
+
+
+def cp_kv_cache_interleave_one(vllm_config: Any) -> bool:
+    """Whether DCP shards the KV cache token by token (interleave 1) for good.
+
+    Model construction runs before ``VllmConfig.adjust_dcp_kv_cache_interleave_size``
+    finalizes a P/D instance's interleave: the deprecated
+    ``dcp_kv_cache_interleave_size`` still overrides it, and NIXL raises an
+    interleave that was not set explicitly to the block size. Construction-time
+    gates of interleave-1 paths read this instead of the current value.
+    """
+    parallel_config = vllm_config.parallel_config
+    if parallel_config.cp_kv_cache_interleave_size != 1:
+        return False
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    if (
+        parallel_config.decode_context_parallel_size <= 1
+        or kv_transfer_config is None
+        or not kv_transfer_config.is_kv_transfer_instance
+    ):
+        return True
+    if getattr(parallel_config, "dcp_kv_cache_interleave_size", 1) > 1:
+        return False
+    return not (
+        getattr(parallel_config, "_allow_auto_resolve_cp_interleave_size", False)
+        and kv_transfer_config.has_connector("NixlConnector")
+    )
+
+
+def dcp_shardq_configured(vllm_config: Any) -> bool:
+    """Whether the configuration lets prefill steps run as DCP ShardQ over a
+    gathered context (vllm.v1.attention.ops.dcp_shardq): sparse_mla_shard_q
+    under TP = DCP > 1 at interleave 1, without PCP, HiSparse, micro-batching
+    or FULL mixed-batch CUDA graphs, on an instance that prefills (not a
+    disaggregated kv_consumer). The attention backend and the platform decide
+    the rest. Valid before and after the interleave is finalized."""
+    parallel_config = vllm_config.parallel_config
+    attention_config = vllm_config.attention_config
+    kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
+    dcp_size = parallel_config.decode_context_parallel_size
+    return bool(
+        attention_config.sparse_mla_shard_q
+        and attention_config.hisparse_config is None
+        and 1 < dcp_size == parallel_config.tensor_parallel_size
+        and parallel_config.prefill_context_parallel_size == 1
+        and not parallel_config.use_ubatching
+        and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
+        and not (
+            kv_transfer_config is not None
+            and kv_transfer_config.kv_role == "kv_consumer"
+        )
+        and cp_kv_cache_interleave_one(vllm_config)
+    )
+
+
 def reserve_query_head_storage(
     query: torch.Tensor, padded_num_heads: int
 ) -> torch.Tensor:
@@ -1041,6 +1127,22 @@ def reserve_query_head_storage(
 
 
 _A2A_SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
+
+
+def _use_cutedsl_direct_a2a(
+    world_size: int, heads_per_rank: int, head_dim: int, dtype: torch.dtype
+) -> bool:
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability_family(100)
+        and has_cutedsl()
+    ):
+        return False
+    from vllm.v1.attention.ops.dcp_direct_a2a_cutedsl import (
+        direct_dcp_a2a_cutedsl_supported,
+    )
+
+    return direct_dcp_a2a_cutedsl_supported(world_size, heads_per_rank, head_dim, dtype)
 
 
 class DirectDCPA2AWorkspace(DirectCPWorkspace):
@@ -1066,6 +1168,8 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
         self.max_num_tokens = max_num_tokens
         self.heads_per_rank = heads_per_rank
         self.head_dim = head_dim
+        self.dtype = dtype
+        watch_device_faults(self.device)
 
         output_shape = (
             num_ubatches,
@@ -1090,6 +1194,34 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
         self.received_signal, self.peer_signal_ptrs = self._allocate(
             signal_shape, torch.int32
         )
+        # On SM100, the per-ubatch CuTe DSL implementation: same buffers and
+        # signal protocol in two launches instead of four, plus [W + 1] int32
+        # counters per ubatch. None selects the CUDA op.
+        self.cutedsl_lse_reduce: list[Callable[..., None]] | None = None
+        if _use_cutedsl_direct_a2a(self.world_size, heads_per_rank, head_dim, dtype):
+            from vllm.v1.attention.ops import dcp_direct_a2a_cutedsl
+
+            counters = torch.zeros(
+                (num_ubatches, self.world_size + 1),
+                dtype=torch.int32,
+                device=self.device,
+            )
+            self.cutedsl_lse_reduce = [
+                functools.partial(
+                    dcp_direct_a2a_cutedsl.direct_dcp_a2a_lse_reduce_cutedsl,
+                    counters=ubatch_counters,
+                )
+                for ubatch_counters in counters
+            ]
+
+    def register_warmup(self) -> None:
+        """Compile the CuTe DSL kernels, if selected, during JIT warmup."""
+        if self.cutedsl_lse_reduce is not None:
+            from vllm.v1.attention.ops import dcp_direct_a2a_cutedsl
+
+            dcp_direct_a2a_cutedsl.register_warmup(
+                self.world_size, self.heads_per_rank, self.head_dim, self.dtype
+            )
 
     def lse_reduce(
         self,
@@ -1104,7 +1236,7 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
         output = partial_output.new_empty(
             (num_tokens, self.heads_per_rank, self.head_dim)
         )
-        torch.ops._C.direct_dcp_a2a_lse_reduce(
+        args = (
             partial_output,
             partial_lse,
             seq_lens,
@@ -1122,6 +1254,11 @@ class DirectDCPA2AWorkspace(DirectCPWorkspace):
             self.max_num_tokens,
             is_lse_base_on_e,
         )
+        self.arrive()
+        if self.cutedsl_lse_reduce is None:
+            torch.ops._C.direct_dcp_a2a_lse_reduce(*args)
+        else:
+            self.cutedsl_lse_reduce[ubatch](*args)
         return output
 
 
@@ -1209,6 +1346,7 @@ class DirectDCPQGatherWorkspace(DirectCPWorkspace):
         super().__init__(group, device, num_ubatches)
         if self.world_size <= 1:
             raise ValueError("Direct DCP q-gather requires at least two ranks")
+        watch_device_faults(self.device)
         self.max_num_tokens = max_num_tokens
         self.heads_per_rank = heads_per_rank
         self.gathered_num_heads = gathered_num_heads
@@ -1268,6 +1406,7 @@ class DirectDCPQGatherWorkspace(DirectCPWorkspace):
             ),
         )
         query_multicast_ptr, signal_multicast_ptr = self.multicast_ptrs[ubatch]
+        self.arrive()
         torch.ops._C.direct_dcp_q_gather(
             local_query,
             output,
@@ -1363,6 +1502,7 @@ class DirectDCPKVGatherWorkspace(DirectCPWorkspace):
                 "Direct DCP kv-gather capacity must divide evenly across "
                 f"ranks: {max_gathered_tokens} % {self.world_size} != 0"
             )
+        watch_device_faults(self.device)
         self.max_gathered_tokens = max_gathered_tokens
 
         kv_shape = (num_ubatches, 2, max_gathered_tokens, token_dim)
@@ -1388,6 +1528,7 @@ class DirectDCPKVGatherWorkspace(DirectCPWorkspace):
                 f"DCP kv-gather ubatch {ubatch} exceeds {self.num_ubatches} slots"
             )
         kv_multicast_ptr, signal_multicast_ptr = self.multicast_ptrs[ubatch]
+        self.arrive()
         torch.ops._C.direct_dcp_kv_gather(
             local_kv,
             self.received_kv[ubatch],
@@ -1470,6 +1611,14 @@ class MLADCPManager:
         self.max_num_tokens = get_dcp_workspace_max_num_tokens(vllm_config)
         self.use_a2a = parallel_config.dcp_comm_backend == "a2a"
         self.padded_num_heads = padded_num_heads
+        self.max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        self.num_heads = num_heads
+        self.query_head_dim = query_head_dim
+        self.output_head_dim = output_head_dim
+        self.query_dtype = query_dtype
+        self.output_dtype = output_dtype
+        self.is_lse_base_on_e = is_lse_base_on_e
+        self.direct_a2a: DirectDCPA2AWorkspace | None = None
 
         self.combine = self._init_combine(
             num_heads,
@@ -1477,6 +1626,7 @@ class MLADCPManager:
             output_dtype,
             is_lse_base_on_e,
             use_pcp,
+            vllm_config.kernel_config.enable_jit_warmup,
         )
         if vllm_config.kernel_config.enable_jit_warmup and not self.use_a2a:
             _CORRECT_ATTN_CP_OUT_KERNEL.register_warmup(
@@ -1503,6 +1653,7 @@ class MLADCPManager:
         dtype: torch.dtype,
         is_lse_base_on_e: bool,
         use_pcp: bool,
+        enable_jit_warmup: bool,
     ) -> DCPCombine:
         direct_workspace = None
         if self.use_a2a:
@@ -1516,7 +1667,10 @@ class MLADCPManager:
                 self.num_ubatches,
             )
         if direct_workspace is not None:
+            self.direct_a2a = direct_workspace
             logger.info_once("Using direct symmetric-memory DCP A2A for MLA.")
+            if enable_jit_warmup:
+                direct_workspace.register_warmup()
             return functools.partial(
                 self._direct_workspace_combine,
                 direct_workspace,

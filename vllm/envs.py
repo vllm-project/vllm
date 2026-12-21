@@ -60,6 +60,9 @@ if TYPE_CHECKING:
     VLLM_XLA_CACHE_PATH: str = os.path.join(VLLM_CACHE_ROOT, "xla_cache")
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
+    VLLM_DSA_BPRIME_CHECK: bool = False
+    VLLM_DSA_DCP_PREFILL_HIST_MERGE: bool = False
+    VLLM_SPARSE_INDEXER_PREFILL_LOGITS_SCHEDULE: bool = True
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
@@ -139,6 +142,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
     VLLM_ROCM_MUSE_MOE_REDUCE_DTYPE: str = "fp32"
     VLLM_ROCM_MUSE_MOE_ONLINE_QUANT: str = ""
+    VLLM_ROCM_DCP_AITER_ALLGATHER: bool = False
     VLLM_ROCM_USE_AITER_LINEAR: bool = True
     VLLM_ROCM_USE_AITER_LINEAR_HIPBMM: bool = False
     VLLM_ROCM_USE_AITER_MOE: bool = True
@@ -150,6 +154,8 @@ if TYPE_CHECKING:
     VLLM_ROCM_AITER_MLA_ASM_PADDING: Literal["auto", "gluon", "asm"] = "auto"
     VLLM_ROCM_USE_AITER_MHA: bool = True
     VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: bool = False
+    VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA: bool = False
+    VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS: int = 160
     VLLM_ROCM_USE_AITER_TRITON_ROPE: bool = False
     VLLM_ROCM_USE_AITER_FP8BMM: bool = False
     VLLM_ROCM_USE_AITER_FP4BMM: bool = False
@@ -160,6 +166,9 @@ if TYPE_CHECKING:
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
+    VLLM_ROCM_DSA_DCP_GLOBAL_KEY_PREFILL: bool = True
+    VLLM_ROCM_DSA_DCP_ROWSHARD_PREFILL: bool = True
+    VLLM_ROCM_DSA_DCP_PAD_KEY_GATHER: bool = False
     VLLM_ENABLE_V1_MULTIPROCESSING: bool = True
     VLLM_LOG_BATCHSIZE_INTERVAL: float = -1
     VLLM_DISABLE_COMPILE_CACHE: bool = False
@@ -214,8 +223,18 @@ if TYPE_CHECKING:
     VLLM_MOE_SKIP_PADDING: bool = True
     VLLM_STEP5_SHARD_SP_SHARED_EXPERT: bool = False
     VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: bool = False
+    VLLM_KIMI_K3_MOE_TOKEN_SHARD: bool = False
+    VLLM_KIMI_K3_MOE_TOKEN_SHARD_GEMM_AR: bool = False
+    VLLM_KIMI_K3_MOE_TOKEN_SHARD_GEMM_AR_MIN_TOKENS: int = 288
+    VLLM_KIMI_K3_VEC_SITU: bool = False
+    VLLM_KIMI_K3_GEMM_AR_ALIAS: bool = False
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
+    VLLM_KIMI_K3_DS_T2P: bool = False
+    VLLM_KIMI_K3_DS_LPC: bool = False
+    VLLM_PACKED_KV_STATE_GROUPS: int = 0
+    VLLM_PACKED_KV_STATE_SLOTS: int = 0
+    VLLM_KIMI_K3_PACKED_BLOCK_SIZE: int = 0
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -245,6 +264,7 @@ if TYPE_CHECKING:
     VLLM_EC_SIDE_CHANNEL_PORT: int = 5601
     VLLM_MOONCAKE_BOOTSTRAP_PORT: int = 8998
     VLLM_MOONCAKE_STORE_TIER_LOG: bool = False
+    VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: bool = False
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
@@ -273,6 +293,7 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT: int = 480
     VLLM_MOONCAKE_CONNECTOR_TIMEOUT: float = 30.0
     VLLM_ENABLE_CUDAGRAPH_GC: bool = False
+    VLLM_MM_EMBEDS_ON_CONSUMERS: bool = True
     VLLM_LOOPBACK_IP: str = ""
     VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE: bool = True
     VLLM_ENABLE_RESPONSES_API_STORE: bool = False
@@ -316,6 +337,7 @@ if TYPE_CHECKING:
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_USE_V2_MODEL_RUNNER: bool | None = None
+    VLLM_TRIM_NEW_REQUEST_TOKEN_IDS: bool = True
     VLLM_LOG_MODEL_INSPECTION: bool = False
     VLLM_DEBUG_MFU_METRICS: bool = False
     VLLM_WEIGHT_OFFLOADING_DISABLE_PIN_MEMORY: bool = False
@@ -1101,6 +1123,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     ),
+    # Debug: next to every one-round DCP decode top-k merge of the DSA indexer
+    # (interleave 1), also run the generic merge and compare them on device;
+    # DCP rank 0 logs the rows that differ beyond ties at the K-th score
+    # (vllm/v1/attention/ops/dcp_topk_merge/check.py). Slows decode.
+    "VLLM_DSA_BPRIME_CHECK": lambda: bool(int(os.getenv("VLLM_DSA_BPRIME_CHECK", "0"))),
+    # Kimi K3.1 DSA prefill under DCP at interleave 1: merge each chunk's top-k
+    # by histogram exchange instead of all-gathering every (score, id)
+    # candidate (vllm/models/kimi_k3/nvidia/dsa_kernels/dcp_prefill_topk_merge).
+    "VLLM_DSA_DCP_PREFILL_HIST_MERGE": lambda: bool(
+        int(os.getenv("VLLM_DSA_DCP_PREFILL_HIST_MERGE", "0"))
+    ),
+    # Sparse MLA indexer prefill: pass DeepGEMM's cost-balanced CTA schedule
+    # (get_mqa_logits_metadata) to the MQA logits kernel instead of its
+    # round-robin Q-block assignment. Bit-identical logits. Default: on
+    "VLLM_SPARSE_INDEXER_PREFILL_LOGITS_SCHEDULE": lambda: bool(
+        int(os.getenv("VLLM_SPARSE_INDEXER_PREFILL_LOGITS_SCHEDULE", "1"))
+    ),
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
     # Raise it for long-context deployments, where step cost is dominated by
@@ -1287,6 +1326,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ROCM_MUSE_MOE_ONLINE_QUANT": lambda: os.getenv(
         "VLLM_ROCM_MUSE_MOE_ONLINE_QUANT", ""
     ).lower(),
+    # Route DCP-group all_gathers through the TP group's AITER IPC all-gather
+    # when the DCP and TP groups span the same ranks. Falls back to RCCL for
+    # inputs AITER cannot take (e.g. large prefill gathers).
+    "VLLM_ROCM_DCP_AITER_ALLGATHER": lambda: (
+        os.getenv("VLLM_ROCM_DCP_AITER_ALLGATHER", "0").lower() in ("true", "1")
+    ),
     # use aiter linear op if aiter ops are enabled
     # The following list of related ops
     # - scaled_mm (per-tensor / rowwise)
@@ -1364,6 +1409,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA", "False").lower()
         in ("true", "1")
     ),
+    # Whether rocm_aiter_ops.triton_sparse_mla_fwd hands the calls the FlyDSL
+    # sparse MLA kernel accepts (bf16 q, fp8_ds_mla cache, no scales, sinks or
+    # extra segment: Kimi-K3.1 DSA) to that kernel instead of the Triton one.
+    # The kernel is vLLM's own (vllm/models/kimi_k3/amd/ops), with aiter's copy
+    # as a fallback. Falls back to the Triton kernel when neither imports or
+    # when the kernel rejects the call. gfx950 only. By default is disabled.
+    "VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA": lambda: (
+        os.getenv("VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA", "False").lower()
+        in ("true", "1")
+    ),
+    # Smallest query batch VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA sends to the
+    # FlyDSL kernel; smaller ones (decode) stay on Triton, which is faster
+    # there. 160 is the measured gfx950 crossover for 2048-key rows, H 8..16.
+    "VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_ROCM_AITER_FLYDSL_SPARSE_MLA_MIN_TOKENS", "160")
+    ),
     # Whether to use aiter rope.
     # By default is disabled.
     "VLLM_ROCM_USE_AITER_TRITON_ROPE": lambda: (
@@ -1407,6 +1468,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Whether to use the shuffled kv cache layout
     "VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT": lambda: (
         os.getenv("VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT", "False").lower() in ("true", "1")
+    ),
+    # DSA indexer prefill with DCP > 1 on ROCm. 1 gathers every rank's index
+    # keys once per chunk and takes the top-k over the global key set, so no
+    # candidate merge is needed. 0 scores this rank's keys only and merges the
+    # per-rank candidates, which is the behaviour of the decode path.
+    "VLLM_ROCM_DSA_DCP_GLOBAL_KEY_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_ROCM_DSA_DCP_GLOBAL_KEY_PREFILL", "1"))
+    ),
+    # Global-key DSA prefill only: 1 scores 1/dcp of a chunk's query rows per
+    # rank and all-gathers the selections once per layer. 0 scores every row
+    # on every rank.
+    "VLLM_ROCM_DSA_DCP_ROWSHARD_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_ROCM_DSA_DCP_ROWSHARD_PREFILL", "1"))
+    ),
+    # Global-key DSA prefill only: pad the per-rank row count of the index-key
+    # all-gather so the payload is a multiple of 16 bytes, which is what the
+    # AITER IPC all-gather requires. The key row is 132 bytes, so an unpadded
+    # buffer takes AITER only when the row count happens to be a multiple of 4.
+    # The padding rows are never read back.
+    "VLLM_ROCM_DSA_DCP_PAD_KEY_GATHER": lambda: (
+        os.getenv("VLLM_ROCM_DSA_DCP_PAD_KEY_GATHER", "0").lower() in ("true", "1")
     ),
     # Custom quick allreduce kernel for MI3* cards
     # Choice of quantization level: FP, INT8, INT6, INT4, INT3 or NONE
@@ -1663,6 +1745,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT": lambda: bool(
         int(os.getenv("VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT", "0"))
     ),
+    # Kimi-K3 only, with --enable-expert-parallel and the deep_gemm_mega_moe MoE
+    # backend at TP > 1 (DP 1). Instead of full sequence parallelism, keep the
+    # residual stream, AttnRes and attention replicated as under plain TP and
+    # shard only the routed MoE by token: each rank routes, down-projects and
+    # dispatches its 1/TP slice of the tokens through MegaMoE (EP over the TP
+    # ranks), up-projects it into its rows of the TP-sharded shared-expert
+    # partial, and one all-reduce finishes the layer. Keeps the shared experts
+    # TP-sharded (no replicated weights) for prefill workers.
+    "VLLM_KIMI_K3_MOE_TOKEN_SHARD": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_MOE_TOKEN_SHARD", "0"))
+    ),
+    # With VLLM_KIMI_K3_MOE_TOKEN_SHARD: finish each MoE layer with the SM100
+    # GEMM-AR kernel on the shared down-projection, adding this rank's routed
+    # rows in its epilogue, instead of a separate all-reduce. Needs
+    # VLLM_KIMI_K3_GEMM_AR (the GEMM-AR workspace).
+    "VLLM_KIMI_K3_MOE_TOKEN_SHARD_GEMM_AR": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_MOE_TOKEN_SHARD_GEMM_AR", "0"))
+    ),
+    # Smallest step (tokens, after CUDA-graph padding) that takes the fused
+    # GEMM-AR path above. Smaller steps keep the separate all-reduce, which is
+    # faster there: on a TP8 prefill worker the fused path cost ~+2 ms per
+    # 128-token step and saved ~1 ms per 384-token step.
+    "VLLM_KIMI_K3_MOE_TOKEN_SHARD_GEMM_AR_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_KIMI_K3_MOE_TOKEN_SHARD_GEMM_AR_MIN_TOKENS", "288")
+    ),
+    # Kimi K3 dense / shared-expert MLPs: SiTU-and-mul through the vectorized
+    # kernel (ops/situ_and_mul.py; bitwise equal to the CUDA op for every input,
+    # ~2x faster at prefill sizes).
+    "VLLM_KIMI_K3_VEC_SITU": lambda: bool(int(os.getenv("VLLM_KIMI_K3_VEC_SITU", "0"))),
+    # Kimi K3 GEMM-AR (o_proj and the token-shard MoE): return the reduced
+    # output as a view of the GEMM-AR workspace instead of copying it out; the
+    # AttnRes block-write layers copy what they keep. Bitwise (aliasing only).
+    "VLLM_KIMI_K3_GEMM_AR_ALIAS": lambda: bool(
+        int(os.getenv("VLLM_KIMI_K3_GEMM_AR_ALIAS", "0"))
+    ),
     # Kimi K3 only, and unrelated to the MoE flags above. Tap the pre-norm
     # AttnRes mixture, rather than the post-mixture sum, as the auxiliary
     # hidden state handed to a DFlash drafter. This changes the numerics the
@@ -1673,6 +1790,41 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the SM100 BF16 GEMM-AR kernel for eligible Kimi-K3 row-parallel
     # attention projections. All TP ranks must belong to one NVLink domain.
     "VLLM_KIMI_K3_GEMM_AR": lambda: bool(int(os.getenv("VLLM_KIMI_K3_GEMM_AR", "1"))),
+    # Kimi-K3 on Rubin: the wide spec-verify MLA rows 128-256 (q 8) whose packed core
+    # runs the work list (LONG_SPLIT + WLIST) use the persistent 2-CTA DS-T2P core
+    # (mla.core_p2) instead of core_q's polled core (draft length 7, B16-B32 only: q 8 rows 128-256;
+    # draft length 3's q 4 rows stay on core_q). Off by default: correctness hold on a
+    # latent race in its three-softmax-group pipeline under frequent O rescales.
+    "VLLM_KIMI_K3_DS_T2P": lambda: bool(int(os.getenv("VLLM_KIMI_K3_DS_T2P", "0"))),
+    # Kimi-K3 on Rubin, with VLLM_KIMI_K3_DS_T2P: DS-T2P runs lockstep page-range chunks
+    # (LPC, mla.dcp.lpc_table) at the q 8 verify rows LPC_ROWS (64: B8) instead of the
+    # LONG_SPLIT work list; DcpValue folds each request's chunk count. Off by default
+    # (correctness hold with DS-T2P).
+    "VLLM_KIMI_K3_DS_LPC": lambda: bool(int(os.getenv("VLLM_KIMI_K3_DS_LPC", "0"))),
+    # Block-outermost (packed) KV caches: split every state (Mamba-type) bucket into
+    # exactly this many KV cache groups instead of the fewest that fit a block
+    # (0: the fewest). The fewest depends on TP, since state pages scale with 1/TP;
+    # a P/D pair with different TP must set the same count on both sides.
+    "VLLM_PACKED_KV_STATE_GROUPS": lambda: int(
+        os.getenv("VLLM_PACKED_KV_STATE_GROUPS", "0")
+    ),
+    # Block-outermost (packed) KV caches: pack each state (Mamba-type) group's
+    # blocks as this many equal slots of a pool block (0 or 1: a whole pool block
+    # per state block). A request's state groups then take N / slots pool blocks
+    # instead of N, e.g. Kimi K3.1's 4 KDA groups take 2 rows instead of 4. Exact
+    # (allocation layout only). Each slot must fit the group's state pages beside
+    # the others; startup raises otherwise. Set it the same on P and D.
+    "VLLM_PACKED_KV_STATE_SLOTS": lambda: int(
+        os.getenv("VLLM_PACKED_KV_STATE_SLOTS", "0")
+    ),
+    # Kimi K3.1 (KDA-hybrid DSA): pin the packed block size in tokens (0: size it to
+    # fit as many KDA states per DSA row as there are DSA layers, which depends on TP
+    # and the cache dtypes). Set it and VLLM_PACKED_KV_STATE_GROUPS the same on P and
+    # D; a pin without the group count under a KV transfer config, or too few groups
+    # for the states to fit the pinned block, raise at startup.
+    "VLLM_KIMI_K3_PACKED_BLOCK_SIZE": lambda: int(
+        os.getenv("VLLM_KIMI_K3_PACKED_BLOCK_SIZE", "0")
+    ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
     # attention/shared-expert projections, DeepSeek-V4.1 ``wo_b``). All TP
@@ -1806,6 +1958,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Log per-batch memory/disk tier breakdown on external GETs.
     "VLLM_MOONCAKE_STORE_TIER_LOG": lambda: (
         os.getenv("VLLM_MOONCAKE_STORE_TIER_LOG", "False").lower() in ("true", "1")
+    ),
+    # Probe prefix-lookup keys without a read lease and lease only the keys the
+    # hit loads. Requires Mooncake >= 0.3.14.
+    "VLLM_MOONCAKE_STORE_SELECTIVE_LEASE": lambda: (
+        os.getenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "False").lower()
+        in ("true", "1")
     ),
     # Number of parallel KV-load receive threads per worker rank. Lets the
     # per-request control overhead (Python prep + master key lookup) of one
@@ -1948,6 +2106,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # If set to 1, allows GC to run during capture.
     "VLLM_ENABLE_CUDAGRAPH_GC": lambda: bool(
         int(os.getenv("VLLM_ENABLE_CUDAGRAPH_GC", "0"))
+    ),
+    # Whether EC/KV consumers automatically accept pre-computed-embedding inputs
+    # (the default). Set 0 on a consumer that never receives multimodal requests
+    # (e.g. text-only disaggregated serving of a multimodal checkpoint): the model
+    # runner then keeps the input embedding inside its CUDA graphs instead of
+    # running it, with its tensor-parallel all-reduce, before every replay.
+    "VLLM_MM_EMBEDS_ON_CONSUMERS": lambda: bool(
+        int(os.getenv("VLLM_MM_EMBEDS_ON_CONSUMERS", "1"))
     ),
     # Used to force set up loopback IP
     "VLLM_LOOPBACK_IP": lambda: os.getenv("VLLM_LOOPBACK_IP", ""),
@@ -2200,6 +2366,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_V2_MODEL_RUNNER": lambda: maybe_convert_bool(
         os.getenv("VLLM_USE_V2_MODEL_RUNNER", None)
     ),
+    # v2 model runner: send a new request's token ids to the workers only from
+    # its first uncomputed position, when no worker-side reader of earlier
+    # positions is active (see vllm.v1.core.sched.output.trim_new_request_data).
+    "VLLM_TRIM_NEW_REQUEST_TOKEN_IDS": lambda: bool(
+        int(os.getenv("VLLM_TRIM_NEW_REQUEST_TOKEN_IDS", "1"))
+    ),
     # Log model inspection after loading.
     # If enabled, logs a transformers-style hierarchical view of the model
     # with quantization methods and attention backends.
@@ -2408,6 +2580,7 @@ def compile_factors() -> dict[str, object]:
     hash everything else. This keeps the cache key aligned across workers."""
     ignored_factors: set[str] = {
         "MAX_JOBS",
+        "VLLM_TRIM_NEW_REQUEST_TOKEN_IDS",
         "VLLM_TRITON_JIT_WARMUP_NUM_THREADS",
         "VLLM_RPC_BASE_PATH",
         "VLLM_USE_MODELSCOPE",
@@ -2498,6 +2671,11 @@ def compile_factors() -> dict[str, object]:
         "VLLM_SKIP_VERSION_SUFFIX",
         "FORCE_COLOR",
         "VLLM_REQUEST_BODY_LOG_LEVEL",
+        # Read when the DSA indexer's (splitting) op sets up its merges.
+        "VLLM_DSA_BPRIME_CHECK",
+        "VLLM_DSA_DCP_PREFILL_HIST_MERGE",
+        # Read by the Mooncake store's prefix lookups only, outside the model.
+        "VLLM_MOONCAKE_STORE_SELECTIVE_LEASE",
     }
 
     from vllm.config.utils import normalize_value

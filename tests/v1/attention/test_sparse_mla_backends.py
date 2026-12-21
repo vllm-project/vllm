@@ -171,6 +171,36 @@ SPARSE_BACKEND_BATCH_SPECS = {
     ]
 }
 
+
+@pytest.mark.parametrize("world_size", [1, 2, 3, 4, 8])
+@pytest.mark.parametrize("topk", [128, 2048])
+def test_dcp_valid_counts_match_empty_row_mask(world_size, topk):
+    from vllm.v1.attention.backends.mla.sparse_utils import (
+        triton_filter_and_convert_dcp_index,
+    )
+
+    requests = torch.zeros(8, device="cuda", dtype=torch.int32)
+    blocks = torch.arange(64, device="cuda", dtype=torch.int32)[None]
+    indices = torch.randint(0, 4096, (8, topk), device="cuda", dtype=torch.int32)
+    indices[0] = -1
+    indices[1] = 0  # Only rank zero owns this row.
+    indices[2, ::2] = -1
+    for rank in range(world_size):
+        physical, counts = triton_filter_and_convert_dcp_index(
+            requests,
+            blocks,
+            indices,
+            world_size,
+            rank,
+            NUM_TOPK_TOKENS=topk,
+            return_valid_counts=True,
+        )
+        torch.testing.assert_close(
+            counts, (physical != -1).sum(dim=-1).int(), rtol=0, atol=0
+        )
+        torch.testing.assert_close(counts == 0, (physical == -1).all(dim=-1))
+
+
 SPARSE_BACKEND_BATCH_SPECS["large_q_prefill"] = BatchSpec(
     seq_lens=[1024] * 2, query_lens=[256] * 2
 )
@@ -1029,13 +1059,61 @@ def test_sparse_backend_decode_correctness(
     assert torch.isfinite(backend_output).all()
 
     # FP8 quantization introduces some error, but should be within reasonable bounds
-    # BF16 (auto) should be very accurate, FP8 allows slightly more tolerance
-    if kv_cache_dtype.startswith("fp8"):
+    # BF16 (auto) should be very accurate, FP8 allows slightly more tolerance.
+    # nvfp4_ds_mla with an E4M3 query (FlashInfer prims_ts) has the FP8 error.
+    if kv_cache_dtype.startswith("fp8") or (
+        kv_cache_dtype == "nvfp4_ds_mla" and impl.supports_quant_query_input
+    ):
         torch.testing.assert_close(
             backend_output, sdpa_reference, rtol=0.065, atol=0.05
         )
     else:
         torch.testing.assert_close(backend_output, sdpa_reference, rtol=0.01, atol=0.01)
+
+
+@pytest.mark.parametrize("batch_name", ["large_q_prefill", "large_q_pure_prefill"])
+def test_flashmla_sparse_mixed_batch_chunks_long_steps(
+    default_vllm_config, dist_init, workspace_init, batch_name, monkeypatch
+):
+    """DeepSeek-layout heads at TP8 (16 per rank, e.g. Kimi K3.1 prefill) take
+    the fp8 mixed-batch path; a small chunk size splits each step across
+    several kernel calls, with a ragged tail chunk."""
+    chunk_tokens = 96
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.mla.flashmla_sparse.FP8_MIXED_BATCH_CHUNK_TOKENS",
+        chunk_tokens,
+    )
+    call_tokens: list[int] = []
+    fp8_kernel = FlashMLASparseImpl._fp8_flash_mla_kernel
+
+    def counting_fp8_kernel(self, q, *args, **kwargs):
+        call_tokens.append(q.shape[1])
+        return fp8_kernel(self, q, *args, **kwargs)
+
+    monkeypatch.setattr(
+        FlashMLASparseImpl, "_fp8_flash_mla_kernel", counting_fp8_kernel
+    )
+    test_sparse_backend_decode_correctness(
+        default_vllm_config,
+        dist_init,
+        FlashMLASparseBackend,
+        batch_name,
+        "fp8_ds_mla",
+        8,
+        64,
+        workspace_init,
+        1.0,
+        1.0,
+        128,
+        128,
+        64,
+        128,
+        monkeypatch,
+    )
+    total_tokens = sum(SPARSE_BACKEND_BATCH_SPECS[batch_name].query_lens)
+    assert sum(call_tokens) == total_tokens
+    assert len(call_tokens) == cdiv(total_tokens, chunk_tokens)
+    assert max(call_tokens) == chunk_tokens
 
 
 @pytest.mark.parametrize(
@@ -4534,6 +4612,14 @@ def test_fa4_sparse_hook_routes_lanes(monkeypatch, is_decode):
     dcp_filter = MagicMock(return_value=(inputs.topk_indices, inputs.valid_counts))
     monkeypatch.setattr(sparse_mla, "triton_filter_and_convert_dcp_index", dcp_filter)
     inputs.metadata.num_decode_tokens = num_tokens if is_decode else 1
+    # The trtllm-gen workspace as the metadata builders size it: its DCP
+    # softmax-stats slab covers the batch's LSE rows.
+    import vllm.v1.attention.backends.mla.flashinfer_mla_sparse as fims
+
+    monkeypatch.setattr(fims, "_fi_sparse_workspace", None)
+    fims._get_workspace_buffer(
+        torch.device("cpu"), fims._required_workspace_bytes(dcp, 16, num_tokens)
+    )
 
     with torch.inference_mode():
         out, lse = impl.forward_mqa(q, inputs.kv_cache, inputs.metadata, None)
@@ -4793,8 +4879,8 @@ def _build_sparse_dcp_vllm_config(
     dcp_world_size: int,
     comm_backend: str = "ag_rs",
 ):
-    """Minimal sparse-MLA VllmConfig for the FlashMLASparse DCP head-envelope
-    guard. TP is simulated by mocking ``get_num_attention_heads`` to return the
+    """Minimal sparse-MLA VllmConfig for the FlashMLASparse DCP builder tests.
+    TP is simulated by mocking ``get_num_attention_heads`` to return the
     per-rank head count, as the decode-correctness test above does.
     """
     kv_lora_rank = 512
@@ -4861,19 +4947,19 @@ def _build_sparse_dcp_vllm_config(
 @pytest.mark.parametrize(
     "local_heads,dcp_world_size,should_raise",
     [
-        (16, 8, True),
-        (24, 4, True),
+        (12, 8, False),  # Kimi K3.1 TP8 DCP8: 96 gathered heads, padded to 128
+        (16, 8, False),  # 128 gathered heads: the kernel maximum
+        (24, 4, False),
+        (24, 8, True),  # 192 gathered heads
         (16, 4, False),
         (16, 1, False),
     ],
 )
-def test_fp8_dcp_head_envelope_guard(
+def test_fp8_dcp_gathered_head_limit(
     monkeypatch, local_heads, dcp_world_size, should_raise
 ):
-    """The fp8 decode envelope (head padding + tile-scheduler metadata) is
-    sized from the local head count while the kernel runs on the DCP-gathered
-    heads, so the builder must reject configs where the two pad differently.
-    """
+    """The fp8 kernel runs on the DCP-gathered heads, padded to 64 or 128 at
+    run time, so DCP may gather past the local head padding up to 128 heads."""
     device = torch.device(DEVICE_TYPE)
     vllm_config = _build_sparse_dcp_vllm_config(
         monkeypatch, local_heads, dcp_world_size
@@ -4882,15 +4968,11 @@ def test_fp8_dcp_head_envelope_guard(
     builder_cls = FlashMLASparseBackend.get_builder_cls()
 
     if should_raise:
-        with pytest.raises(NotImplementedError, match="envelope"):
+        with pytest.raises(NotImplementedError, match="runs at most 128"):
             builder_cls(kv_cache_spec, ["placeholder"], vllm_config, device)
     else:
         builder = builder_cls(kv_cache_spec, ["placeholder"], vllm_config, device)
-        gathered_heads = local_heads * dcp_world_size
-        local_pad = 64 if local_heads <= 64 else 128
-        gathered_pad = 64 if gathered_heads <= 64 else 128
-        assert builder.fp8_decode_padded_heads == local_pad
-        assert local_pad == gathered_pad
+        assert builder.fp8_use_mixed_batch
 
 
 @pytest.mark.skipif(
@@ -4909,34 +4991,76 @@ def test_fp8_dcp_accepts_comm_backend(monkeypatch, comm_backend):
     assert builder.fp8_use_mixed_batch
 
 
-def test_fp8_mixed_batch_dcp_neutralizes_empty_rows(monkeypatch):
-    """A decode row whose top-k shard holds no local candidates (all -1) has
-    undefined kernel out/lse; it must come back as (0, -inf), the identity of
-    the cross-rank LSE merge, or a NaN would survive the merge even at zero
-    weight (0 * NaN = NaN)."""
+@pytest.mark.parametrize("sm100", [True, False])
+@pytest.mark.parametrize("pcp_dcp_kv_gather", [False, True])
+def test_fp8_mixed_batch_dcp_neutralizes_empty_rows(
+    monkeypatch, pcp_dcp_kv_gather, sm100
+):
+    """Under DCP each rank's local top-k slots are compacted to a prefix and
+    FlashMLA reads only ``count`` of them per row (topk_length). A row whose
+    shard holds no local candidate (count 0) gets out = 0, lse = +inf from
+    FlashMLA; it must come back as (0, -inf), the identity of the cross-rank
+    LSE merge. The DCP combines read out through its strides, so out is a
+    view of the kernel's head-padded output; the PCP+DCP all-reduce needs
+    packed heads. The CuTe scheduler writes the SM100 split layout; other
+    GPUs pass FlashMLA's own (uninitialized) metadata and no topk_length,
+    which the SM90 kernel rejects for this cache format."""
     num_tokens, num_heads, head_dim = 3, 2, 3
     q = torch.empty(num_tokens, num_heads, head_dim, device=DEVICE_TYPE)
-    local_indices = torch.tensor(
-        [[0, 1, -1, -1], [-1, -1, -1, -1], [2, -1, 3, -1]],
+    compact_indices = torch.tensor(
+        [[0, 1, -1, -1], [-1, -1, -1, -1], [2, 3, -1, -1]],
         dtype=torch.int32,
         device=DEVICE_TYPE,
     )
+    counts = torch.tensor([2, 0, 2], dtype=torch.int32, device=DEVICE_TYPE)
+
+    def convert(*args, **kwargs):
+        assert kwargs["compact_valid_to_front"]
+        assert kwargs["return_valid_counts"]
+        return compact_indices, counts
 
     monkeypatch.setattr(
         "vllm.v1.attention.backends.mla.flashmla_sparse."
         "triton_filter_and_convert_dcp_index",
-        lambda *args, **kwargs: local_indices,
+        convert,
     )
+    cute_meta, flashmla_meta = object(), object()
+    monkeypatch.setattr(
+        "vllm.v1.attention.ops.flashmla_sched_cutedsl.build_sparse_sched_meta",
+        lambda *args, **kwargs: cute_meta,
+    )
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.mla.flashmla_sparse.get_mla_metadata",
+        lambda: (flashmla_meta, None),
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability_family",
+        lambda family, device_id=0: sm100 and family == 100,
+    )
+    topk_lengths = []
+    kernel_outs = []
 
-    def run_kernel(**kwargs):
-        out = torch.full(
-            (1, num_tokens, num_heads, 1), float("nan"), device=DEVICE_TYPE
-        )
-        lse = torch.full((1, num_heads, num_tokens), float("nan"), device=DEVICE_TYPE)
+    def flash_mla(**kwargs):
+        sched = kwargs["tile_scheduler_metadata"]
+        assert sched is (cute_meta if sm100 else flashmla_meta)
+        topk_lengths.append(kwargs["topk_length"])
+        nb, s_q, heads, _ = kwargs["q"].shape
+        # FlashMLA writes out = 0 and lse = +inf for topk_length == 0.
+        out = torch.zeros((nb, s_q, heads, 512), device=DEVICE_TYPE)
+        lse = torch.full((nb, heads, s_q), float("inf"), device=DEVICE_TYPE)
         for token_id in (0, 2):  # rows with local candidates get real values
-            out[0, token_id] = float(token_id + 1)
-            lse[0, :, token_id] = float(token_id + 1)
+            # Distinct per head, so a wrong head slice is caught.
+            value = token_id + 1 + 10 * torch.arange(heads, device=DEVICE_TYPE)
+            out[token_id] = value[:, None].float()
+            lse[token_id] = value[:, None].float()
+        kernel_outs.append(out)
         return out, lse
+
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.mla.flashmla_sparse.flash_mla_with_kvcache",
+        flash_mla,
+    )
 
     metadata = SimpleNamespace(
         fp8_extra_metadata=FlashMLASparseMetadata.FP8KernelMetadata(
@@ -4954,23 +5078,38 @@ def test_fp8_mixed_batch_dcp_neutralizes_empty_rows(monkeypatch):
         index_group_index=0,
         dcp_world_size=2,
         dcp_rank=0,
+        softmax_scale=1.0,
         need_to_return_lse_for_decode=True,
-        _fp8_flash_mla_kernel=run_kernel,
+        pcp_dcp_kv_gather=pcp_dcp_kv_gather,
     )
 
     out, lse = FlashMLASparseImpl._forward_fp8_kv_mixed_batch(
-        impl, q, torch.empty(0, device=DEVICE_TYPE), local_indices, metadata
+        impl, q, torch.empty(0, device=DEVICE_TYPE), compact_indices, metadata
     )
+    (topk_length,) = topk_lengths
+    if sm100:
+        assert topk_length.tolist() == [2, 0, 2]
+    else:
+        assert topk_length is None
     assert lse is not None
-
+    assert out.shape == (num_tokens, num_heads, 512)
     assert torch.equal(out[1], torch.zeros_like(out[1]))
     assert torch.isneginf(lse[1]).all()
     for token_id in (0, 2):
-        assert torch.equal(out[token_id], torch.full_like(out[token_id], token_id + 1))
-        assert torch.equal(lse[token_id], torch.full_like(lse[token_id], token_id + 1))
-    assert out.is_contiguous()
+        value = token_id + 1 + 10 * torch.arange(num_heads, device=DEVICE_TYPE)
+        assert torch.equal(out[token_id], value[:, None].float().expand(-1, 512))
+        assert torch.equal(lse[token_id], value.float())
     assert not out.isnan().any()
     assert not lse.isnan().any()
+    (kernel_out,) = kernel_outs
+    padded_heads = kernel_out.shape[2]
+    assert padded_heads > num_heads
+    if pcp_dcp_kv_gather:
+        assert out.is_contiguous()
+    else:
+        # No copy: a [T, H, 512] view of the [T, 1, padded_heads, 512] output.
+        assert out.data_ptr() == kernel_out.data_ptr()
+        assert out.stride() == (padded_heads * 512, 512, 1)
 
 
 def test_hisparse_prefill_reuses_builder_staging_plan():

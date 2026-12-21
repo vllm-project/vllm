@@ -9,6 +9,11 @@ import torch.nn as nn
 
 import vllm._custom_ops as ops
 from vllm.config import VllmConfig
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    get_tensor_model_parallel_world_size,
+)
+from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -26,14 +31,58 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
 )
 from vllm.models.common.ops.fused_allreduce_rms_norm import fused_allreduce_rms_norm
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.models.kimi_k3.nvidia.mla import MultiHeadLatentAttention
 from vllm.models.kimi_k3.nvidia.model import KimiMLP
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 from vllm.v1.worker.workspace import current_workspace_manager
 
+logger = init_logger(__name__)
+
 _GROUPED_KV_CACHE_DTYPES = frozenset(
     {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
 )
+
+# The eager context step shards its rows over the TP group (each rank combines
+# 1/tp of the rows, then one all-gather of the [rows, hidden] result) from this
+# many rows per rank. At 256 rows per rank the replicated context_proj GEMM
+# (rows x 35840 x 7168) costs (tp - 1) x ~36 us more than the shard, while the
+# all-gather of 256 x tp x 7168 bf16 rows is ~25-40 us (VR200 NVLink).
+_CONTEXT_ROW_SHARD_MIN_ROWS = 256
+
+
+def _aux_rows(aux: list[torch.Tensor], start: int, end: int) -> torch.Tensor:
+    """Rows [start, end) of the target aux hidden states concatenated along the
+    hidden dim ([end - start, len(aux) * H]).
+
+    When the aux states are adjacent column blocks of one row-major buffer (the
+    sequence-parallel target gathers them packed and returns column views), this
+    is a strided view of that buffer: no copy, the GEMM reads it with a row
+    stride. Otherwise the rows are concatenated (one copy of only these rows)."""
+    h0 = aux[0]
+    width = h0.shape[-1]
+    elem = h0.element_size()
+    adjacent = (
+        h0.dim() == 2
+        and h0.stride(1) == 1
+        and h0.stride(0) >= len(aux) * width
+        and all(
+            h.dim() == 2
+            and h.dtype == h0.dtype
+            and h.shape == h0.shape
+            and h.stride() == h0.stride()
+            and h.untyped_storage().data_ptr() == h0.untyped_storage().data_ptr()
+            and h.data_ptr() == h0.data_ptr() + i * width * elem
+            for i, h in enumerate(aux)
+        )
+    )
+    if adjacent:
+        return h0.as_strided(
+            (end - start, len(aux) * width),
+            (h0.stride(0), 1),
+            h0.storage_offset() + start * h0.stride(0),
+        )
+    return torch.cat([h[start:end] for h in aux], dim=-1)
 
 
 def _duplicate_context_kv_weights(
@@ -212,7 +261,50 @@ class K3DSparkModel(nn.Module):
         return self.embed_tokens(input_ids)
 
     def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        fast = getattr(self, "_fast_context", None)
+        if fast is not None:
+            combined = fast.combine(hidden_states)
+            if combined is not None:
+                return combined
         return self.context_norm(self.context_proj(hidden_states))
+
+    def combine_aux_rows(
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        start: int,
+        end: int,
+        out: torch.Tensor,
+    ) -> None:
+        """Eager context step: ``out`` [end - start, hidden] =
+        context_norm(context_proj(cat(aux rows [start, end)))), the stock
+        ``combine_hidden_states`` math per row.
+
+        Every TP rank holds the same target rows and the context projection is
+        replicated, so from ``_CONTEXT_ROW_SHARD_MIN_ROWS`` rows per rank each
+        rank combines a contiguous 1/tp of the rows and the TP group all-gathers
+        the [rows, hidden] result (instead of every rank projecting every row).
+        The aux rows are read in place when the target returns them as views of
+        one packed buffer (``_aux_rows``). All TP ranks call this with the same
+        rows (the drafter step is TP-replicated)."""
+        num_rows = end - start
+        if num_rows <= 0:
+            return
+        tp = get_tensor_model_parallel_world_size()
+        if tp == 1 or num_rows < tp * _CONTEXT_ROW_SHARD_MIN_ROWS:
+            rows = _aux_rows(aux_hidden_states, start, end)
+            out.copy_(self.combine_hidden_states(rows))
+            return
+        chunk = -(-num_rows // tp)
+        lo = start + get_tensor_model_parallel_rank() * chunk
+        hi = min(end, lo + chunk)
+        local = self.context_norm(
+            self.context_proj(_aux_rows(aux_hidden_states, lo, hi))
+        )
+        if hi - lo < chunk:  # the last rank's short shard: pad to the gather size
+            padded = local.new_zeros((chunk, local.shape[-1]))
+            padded[: hi - lo].copy_(local)
+            local = padded
+        out.copy_(sp_all_gather(local)[:num_rows])
 
     @torch.inference_mode()
     def precompute_and_store_context_kv(
@@ -272,6 +364,8 @@ class K3DSparkModel(nn.Module):
         # One KV-only GEMM replaces five full Q+KV GEMMs. For K3 this projects
         # 5*576 rows rather than 5*2112 rows (72.7% fewer A-projection FLOPs).
         all_kv = self.context_kv_proj(context_states)
+        if self._fused_context_kv(all_kv, context_positions, context_slot_mapping):
+            return
         all_kv = all_kv.view(num_ctx, num_layers, self._context_kv_width)
         all_kv_c = all_kv[..., : self._context_kv_lora_rank]
         all_k_pe = all_kv[..., self._context_kv_lora_rank :]
@@ -372,6 +466,46 @@ class K3DSparkModel(nn.Module):
                 attn._k_scale,
             )
 
+    def _fused_context_kv(self, all_kv, positions, slot_mapping) -> bool:
+        """The specialized decode's fused context-KV epilogue (per-layer RMSNorm,
+        RoPE, FP8 insert of the owned slots) when it covers this call."""
+        fast = getattr(self, "_fast_context", None)
+        if (
+            fast is None
+            or slot_mapping is None
+            or not torch.cuda.is_current_stream_capturing()
+            or self._context_kv_scales is None
+        ):
+            return False
+        if isinstance(slot_mapping, (list, tuple)):
+            if any(s is None for s in slot_mapping):
+                return False
+            if len({s.data_ptr() for s in slot_mapping}) != 1:
+                return False
+            slot_mapping = slot_mapping[0]
+        cache_layers = [layer.self_attn for layer in self.layers]
+        cache_dtype = cache_layers[0].kv_cache_dtype
+        if (
+            cache_dtype not in ("fp8", "fp8_e4m3")
+            or any(cl.kv_cache_dtype != cache_dtype for cl in cache_layers)
+            or not self._has_uniform_block_layout(cache_layers)
+            or not all_kv.is_contiguous()
+            or positions.dtype != torch.int64
+            or slot_mapping.dtype != torch.int64
+        ):
+            return False
+        ref = cache_layers[0].kv_cache
+        return fast.store_kv(
+            self,
+            all_kv,
+            positions,
+            slot_mapping,
+            self._get_context_kv_cache_ptrs(cache_layers),
+            self._context_kv_scales,
+            ref.size(1),
+            ref.stride(0) * ref.element_size(),
+        )
+
     def _has_uniform_block_layout(
         self,
         cache_layers: list[MultiHeadLatentAttention],
@@ -413,6 +547,12 @@ class K3DSparkModel(nn.Module):
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        fast = getattr(self, "_fast_ar", None)
+        if fast is not None and inputs_embeds is None:
+            # The specialized decode's Lamport all-reduce + norm sites (B1).
+            out = fast.run(self, input_ids, positions)
+            if out is not None:
+                return out
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
 
@@ -472,6 +612,9 @@ class K3DSparkForCausalLM(nn.Module):
         # Assigned by load_dspark_model from the target. Keeping no placeholder
         # avoids a transient full-vocabulary allocation for this 163k-vocab model.
         self.lm_head: nn.Module | None = None
+        # The specialized decode's drafter pieces (built after the weights load).
+        self._vllm_config = vllm_config
+        self._fast_path = None
         logit_scale = getattr(self.config, "logit_scale", 1.0)
         self.logits_processor = LogitsProcessor(
             self.config.draft_vocab_size, scale=logit_scale
@@ -482,6 +625,15 @@ class K3DSparkForCausalLM(nn.Module):
 
     def combine_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.combine_hidden_states(hidden_states)
+
+    def combine_aux_rows(
+        self,
+        aux_hidden_states: list[torch.Tensor],
+        start: int,
+        end: int,
+        out: torch.Tensor,
+    ) -> None:
+        self.model.combine_aux_rows(aux_hidden_states, start, end, out)
 
     def get_draft_kv_cache_layer_names(self) -> list[str]:
         return [layer.self_attn.layer_name for layer in self.model.layers]
@@ -495,6 +647,18 @@ class K3DSparkForCausalLM(nn.Module):
         self.model.precompute_and_store_context_kv(
             context_states, context_positions, context_slot_mapping
         )
+
+    def context_overlap(self, num_reqs: int) -> bool:
+        """Whether a captured draft of ``num_reqs`` requests may run its context
+        step (combine + context K/V) on a side stream, joined by the first draft
+        layer before its attention core (``defer_context_join``)."""
+        fast = self._fast_path
+        return fast is not None and fast.context_overlap(self, num_reqs)
+
+    def defer_context_join(self, ready: torch.cuda.Event) -> None:
+        """The context step's work is recorded in ``ready`` (on a side stream): the
+        first draft layer's attention waits for it before any core."""
+        self._fast_path.defer_context_join(self, ready)
 
     def forward(
         self,
@@ -534,4 +698,68 @@ class K3DSparkForCausalLM(nn.Module):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
     def process_weights_after_loading(self) -> None:
+        from vllm.models.kimi_k3.nvidia.mxfp8 import enable_kimi_k3_mxfp8_dispatch
+
+        if switched := enable_kimi_k3_mxfp8_dispatch(self):
+            logger.info_once(
+                "Kimi K3 DSpark drafter: %d online MXFP8 linears use the CuTe DSL "
+                "(<= 16 rows) / cuBLASLt MXFP8 dispatch.",
+                switched,
+            )
         self.model._build_fused_context_kv_metadata()
+        from vllm.models.kimi_k3.nvidia import cute_cache
+        from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.draft import (
+            DraftFastPath,
+        )
+
+        # Ranks split the drafter's cold compiles; all loaded when the build returns.
+        with cute_cache.shared_phase("specialized drafter built"):
+            self._fast_path = DraftFastPath.build(self._vllm_config, self)
+
+    def greedy_markov_draft(
+        self, hidden: torch.Tensor, anchors: torch.Tensor, draft: torch.Tensor
+    ) -> bool:
+        """Greedy sequential Markov drafting of every position in one fused call:
+        ``hidden`` [num_reqs * steps, H] backbone rows (request-major), ``anchors``
+        [num_reqs] the anchor token ids, ``draft`` [num_reqs, steps] (written). False
+        when the fused path does not cover this call (nothing launched)."""
+        fast = self._fast_path
+        return fast is not None and fast.greedy_markov(self, hidden, anchors, draft)
+
+    def sampled_markov_draft(
+        self,
+        hidden: torch.Tensor,
+        anchors: torch.Tensor,
+        draft: torch.Tensor,
+        slots: torch.Tensor,
+        positions: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        draft_logits: torch.Tensor,
+    ) -> bool:
+        """Probabilistic sequential Markov drafting of every position in one fused
+        call, drawing as the stock loop's ``gumbel_sample``: as
+        ``greedy_markov_draft`` plus ``slots`` / ``positions`` [num_reqs * steps] (the
+        sample rows' request-state index and predicted-token position),
+        ``temperature`` / ``seeds`` [max_num_reqs] and the draft-logits cache
+        [max_num_reqs, steps, V], of which this rank writes its vocabulary columns
+        (``gather_draft_logits`` completes rows for the stock rejection sampler)."""
+        fast = self._fast_path
+        sampling = (temperature, seeds, slots, positions, draft_logits)
+        return fast is not None and fast.greedy_markov(
+            self, hidden, anchors, draft, sampling
+        )
+
+    def gather_draft_logits(self, draft_logits: torch.Tensor, slots: torch.Tensor):
+        """Complete ``draft_logits`` rows of ``slots`` written by
+        ``sampled_markov_draft`` (each rank's columns) on every rank."""
+        fast = self._fast_path
+        if fast is not None:
+            fast.gather_draft_logits(draft_logits, slots)
+
+    @property
+    def shards_draft_logits(self) -> bool:
+        """Whether probabilistic drafting may leave only this rank's columns of the
+        draft-logits cache rows (``sampled_markov_draft``)."""
+        fast = self._fast_path
+        return fast is not None and fast.sampled and bool(fast.batches)

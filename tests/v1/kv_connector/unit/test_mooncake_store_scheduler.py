@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections import OrderedDict
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator import (
+    ExternalCachedBlockPool,
     MooncakeStoreCoordinator,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
@@ -21,7 +23,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.scheduler import (
     MooncakeStoreScheduler,
+    MAX_FAILED_LOADS_PER_REQUEST,
     _partial_tail_non_mamba_puts,
+    _state_window_tail_puts,
 )
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -33,6 +37,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
+    SlidingWindowSpec,
 )
 
 
@@ -48,7 +53,22 @@ def _make_bare_scheduler(
     scheduler.save_decode_cache = save_decode_cache
     scheduler.enable_kv_events = False
     scheduler.lookup_async = False
+    scheduler.lookup_from_local_hit = False
+    scheduler.client = MagicMock()
+    scheduler.prune_superseded_checkpoints = False
+    scheduler._resume_tokens = {}
+    scheduler.prune_policy = "resume"
+    scheduler._prune_delay_s = 65.0
+    scheduler._prune_lag_ttl_s = 330.0
+    scheduler._state_origin = OrderedDict()
+    scheduler._req_origin_tokens = {}
     scheduler.enable_lookup = True
+    scheduler.store_junction_min_gap = 0
+    scheduler._failed_loads = {}
+    scheduler._open_loads = set()
+    scheduler._num_failed_loads = 0
+    scheduler._num_load_fallbacks = 0
+    scheduler._unbounded_load_retries = False
     scheduler._capacity_only = False
     scheduler._block_size = 16
     scheduler._hash_block_size = hash_block_size
@@ -57,6 +77,9 @@ def _make_bare_scheduler(
     scheduler._store_group_ids = (0,)
     scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1}
     scheduler.load_specs = {}
+    scheduler.load_same_step = False
+    scheduler._same_step_confirmed = set()
+    scheduler._same_step_load_ids = []
     scheduler._unfinished_request_ids = {"req-0"}
     scheduler._unfinished_requests = {}
     scheduler._request_trackers = {}
@@ -67,6 +90,9 @@ def _make_bare_scheduler(
     scheduler._num_workers = 1
     scheduler._next_store_job_id = 0
     scheduler._pinned_saves = {}
+    scheduler._slot_group_ids = frozenset()
+    scheduler._slot_pools = {}
+    scheduler._pinned_slots = {}
     scheduler._boundary_state_group_ids = frozenset({1})
     scheduler._store_coord = MooncakeStoreCoordinator(
         [
@@ -1083,6 +1109,82 @@ def test_sub_block_prompt_not_looked_up_without_fine_grained():
     assert "req-0" not in scheduler.load_specs
 
 
+class _KnownPrefixLookupClient:
+    """Mirrors LookupKeyClient: a lookup records the known prefix it trusted and
+    is kept until ``discard``; a non-blocking one is not ready when submitted."""
+
+    def __init__(self, hit_tokens: int):
+        self._hit_tokens = hit_tokens
+        self.calls: list[dict] = []
+        self._results: dict[str, MooncakeLookupResult] = {}
+
+    def lookup(self, req_id, num_tokens, block_hashes, non_block=False, **kwargs):
+        if req_id in self._results:
+            return self._results[req_id]
+        self.calls.append(kwargs)
+        self._results[req_id] = MooncakeLookupResult(
+            self._hit_tokens, known_prefix_tokens=kwargs.get("known_prefix_tokens", 0)
+        )
+        return None if non_block else self._results[req_id]
+
+    def discard(self, req_id):
+        self._results.pop(req_id, None)
+
+
+def test_lookup_from_local_hit_passes_local_hit_only_when_enabled():
+    request = SimpleNamespace(
+        request_id="req-0", num_tokens=48, block_hashes=[b"h0", b"h1", b"h2"]
+    )
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.client = _KnownPrefixLookupClient(hit_tokens=32)
+    assert (
+        scheduler.get_num_new_matched_tokens(request, num_computed_tokens=16)[0] == 16
+    )
+    assert scheduler.client.calls == [{}]
+
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.lookup_from_local_hit = True
+    scheduler.client = _KnownPrefixLookupClient(hit_tokens=32)
+    assert (
+        scheduler.get_num_new_matched_tokens(request, num_computed_tokens=16)[0] == 16
+    )
+    assert scheduler.client.calls == [{"known_prefix_tokens": 16}]
+
+
+@pytest.mark.parametrize("local_hit", [16, 0])
+def test_lookup_from_local_hit_reprobes_when_local_hit_shrank(local_hit):
+    # An async lookup trusted a 32-token local hit that was evicted before
+    # admission, so the store was never probed below 32. The admission query
+    # probes again from the current local hit and loads the store hit at once
+    # (deferring would trip the core's pending-lookup timeout) instead of
+    # recomputing the prefix.
+    request = SimpleNamespace(
+        request_id="req-0", num_tokens=48, block_hashes=[b"h0", b"h1", b"h2"]
+    )
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.lookup_async = True
+    scheduler.lookup_from_local_hit = True
+    scheduler.client = _KnownPrefixLookupClient(hit_tokens=32)
+    assert scheduler.get_num_new_matched_tokens(request, num_computed_tokens=32) == (
+        None,
+        False,
+    )
+
+    assert scheduler.get_num_new_matched_tokens(
+        request, num_computed_tokens=local_hit
+    ) == (32 - local_hit, True)
+    reprobe = {"known_prefix_tokens": local_hit} if local_hit else {}
+    assert scheduler.client.calls == [{"known_prefix_tokens": 32}, reprobe]
+    load_spec = scheduler.load_specs["req-0"]
+    assert (load_spec.vllm_cached_tokens, load_spec.kvpool_cached_tokens) == (
+        local_hit,
+        32,
+    )
+
+
 def test_disabled_lookup_reports_no_hit_without_querying_client():
     # With enable_lookup=False the connector reports no external hit without
     # consulting the lookup client, so admission is never deferred on a store
@@ -1501,6 +1603,58 @@ def test_resumed_prefill_claims_boundaries_past_prompt_length():
     assert scheduler._pinned_saves[store_job_id][0] == [7, 9]
 
 
+def test_store_state_tail_tokens_default_keeps_every_boundary_state():
+    scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    _register_offload_request(scheduler, prefill_end_tokens=100, num_prompt_tokens=100)
+    entries = [(1, 7 + i, 16 * (i + 1)) for i in range(6)]  # 16 .. 96
+
+    meta = scheduler.build_connector_meta(_make_offload_only_output(entries))
+
+    assert [p[2] for p in meta.requests[0].boundary_puts] == [16, 32, 48, 64, 80, 96]
+
+
+@pytest.mark.parametrize(
+    "tail_tokens, expected",
+    [
+        # keep_from = (100 - 20) // 16 * 16 = 80: the extra-tail (80) and tail (96)
+        (20, [80, 96]),
+        # keep_from = (100 - 4) // 16 * 16 = 96: the tail state only
+        (4, [96]),
+        # a window past the prompt start keeps everything
+        (200, [16, 32, 48, 64, 80, 96]),
+    ],
+)
+def test_store_state_tail_tokens_drops_interior_boundary_states(
+    tail_tokens, expected
+):
+    scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    scheduler._state_tail_tokens = tail_tokens
+    _register_offload_request(scheduler, prefill_end_tokens=100, num_prompt_tokens=100)
+    entries = [(1, 7 + i, 16 * (i + 1)) for i in range(6)]
+
+    meta = scheduler.build_connector_meta(_make_offload_only_output(entries))
+
+    puts = meta.requests[0].boundary_puts
+    assert [p[2] for p in puts] == expected
+    # Only the stored states' exact blocks are pinned for the store job.
+    store_job_id = meta.requests[0].store_job_id
+    assert scheduler._pinned_saves[store_job_id][0] == [p[1] for p in puts]
+    assert getattr(scheduler, "_state_window_dropped", 0) == 6 - len(expected)
+
+
+def test_store_state_tail_tokens_drops_whole_offload_of_interior_chunk():
+    # An interior chunk of a long prefill offers only interior states: nothing
+    # is stored for it (no offload-only job), and the tail chunk still stores.
+    scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    scheduler._state_tail_tokens = 20
+    _register_offload_request(scheduler, prefill_end_tokens=100, num_prompt_tokens=100)
+
+    meta = scheduler.build_connector_meta(
+        _make_offload_only_output([(1, 7, 16), (1, 8, 32)])
+    )
+    assert meta.requests == []
+
+
 def test_boundary_state_job_pins_exact_blocks_once():
     scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
     _register_offload_request(scheduler, prefill_end_tokens=64, num_prompt_tokens=64)
@@ -1593,6 +1747,108 @@ def test_store_job_pins_current_non_null_non_mamba_blocks():
 
     scheduler.update_connector_output(_make_worker_output({store_job_id: 1}))
 
+    assert [pool.blocks[i].ref_cnt for i in (8, 7, 2, 6)] == [0, 0, 0, 0]
+
+
+def test_store_job_pins_slot_packed_group_in_its_own_pool():
+    """A group packed as slots of the shared pool's blocks (the release DSpark
+    draft's sliding window on Kimi K3.1) has slot IDs for block IDs. A store
+    job pins them in the group's own pool, so they outlive their request until
+    every rank has stored them; no shared-pool block with the same ID is
+    touched."""
+    from vllm.v1.core.block_pool import SlotBlockPool
+
+    scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    pool = scheduler._gpu_block_pool
+    slot_pool = SlotBlockPool(pool, slots_per_block=8)
+    scheduler._store_group_ids = (0, 1, 2)
+    scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1, 2: 2}
+    scheduler._slot_group_ids = frozenset({2})
+    scheduler.bind_group_block_pools([pool, pool, slot_pool])
+    scheduler._store_coord = MooncakeStoreCoordinator(
+        [
+            *scheduler._store_coord.kv_cache_groups,
+            KVCacheGroupSpec(
+                ["draft"],
+                SlidingWindowSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                    sliding_window=8,
+                ),
+                blocks_per_pool_block=8,
+            ),
+        ],
+        16,
+        4,
+        enable_partial_hash_hits=True,
+    )
+    draft = slot_pool.get_new_blocks(3)
+    slot_ids = [slot.block_id for slot in draft]
+    (row,) = {slot_id // 8 for slot_id in slot_ids}
+    request = SimpleNamespace(
+        all_token_ids=list(range(48)),
+        block_hashes=[bytes([i]) for i in range(12)],
+        num_prompt_tokens=48,
+        num_output_placeholders=0,
+    )
+    window = [0] * 9 + slot_ids
+    scheduler._unfinished_requests["req-0"] = (
+        request,
+        ([7, 2, 0], [21, 0, 22], window[:-1]),
+    )
+    scheduler._request_trackers["req-0"] = RequestTracker(
+        req_id="req-0",
+        token_len=44,
+        allocated_block_ids=([7, 2, 0], [21, 0, 22], window[:-1]),
+        num_saved_tokens=32,
+        token_ids=list(range(44)),
+        prefill_end_tokens=48,
+    )
+    out = SimpleNamespace(
+        finished_req_ids=set(),
+        preempted_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=["req-0"],
+            new_block_ids=[([6], [23], [slot_ids[-1]])],
+            num_computed_tokens=[44],
+            resumed_req_ids=set(),
+        ),
+        num_scheduled_tokens={"req-0": 4},
+        scheduled_spec_decode_tokens={},
+        kv_connector_block_state=_make_connector_block_state(
+            block_ids=([7, 2, 0, 6], [24, 0, 25, 26], window),
+            offloads=[(1, 8, 16)],
+        ),
+    )
+    shared_refs = [block.ref_cnt for block in pool.blocks]
+
+    meta = scheduler.build_connector_meta(out)
+
+    store_job_id = meta.requests[0].store_job_id
+    assert scheduler._pinned_saves[store_job_id][0] == [8, 7, 2, 6]
+    assert scheduler._pinned_slots[store_job_id].keys() == {2}
+    assert sorted(scheduler._pinned_slots[store_job_id][2]) == slot_ids
+    assert [slot.ref_cnt for slot in draft] == [2, 2, 2]
+    # Only the target's blocks were pinned in the shared pool (the slots'
+    # row stays held once by the slot pool).
+    pinned = {8, 7, 2, 6}
+    assert [block.ref_cnt for block in pool.blocks] == [
+        ref + (block_id in pinned) for block_id, ref in enumerate(shared_refs)
+    ]
+
+    # The request finishes before the save: its slots and their row stay held.
+    slot_pool.free_blocks(draft)
+    assert [slot.ref_cnt for slot in draft] == [1, 1, 1]
+    assert pool.blocks[row].ref_cnt == 1
+
+    scheduler.update_connector_output(_make_worker_output({store_job_id: 1}))
+
+    assert store_job_id not in scheduler._pinned_slots
+    assert [slot.ref_cnt for slot in draft] == [0, 0, 0]
+    assert pool.blocks[row].ref_cnt == 0
     assert [pool.blocks[i].ref_cnt for i in (8, 7, 2, 6)] == [0, 0, 0, 0]
 
 
@@ -1765,3 +2021,418 @@ def test_worker_metadata_aggregates_completions_across_ranks():
         MooncakeStoreWorkerMetadata(completed_saves={1: 1, 2: 1})
     )
     assert merged.completed_saves == {1: 2, 2: 1}
+
+
+def test_prune_resume_tokens_taken_once_by_a_later_boundary_state():
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (
+        BoundaryPut,
+    )
+
+    scheduler = _make_bare_scheduler()
+    scheduler._resume_tokens["req-0"] = 32
+    # A state at or below the resume point does not supersede it.
+    assert scheduler._take_prune_resume_tokens("req-0", [BoundaryPut(1, 7, 32)]) == 0
+    assert scheduler._resume_tokens == {"req-0": 32}
+    assert scheduler._take_prune_resume_tokens("req-0", [BoundaryPut(1, 7, 48)]) == 32
+    assert scheduler._resume_tokens == {}
+    assert scheduler._take_prune_resume_tokens("req-0", [BoundaryPut(1, 7, 64)]) == 0
+
+
+def _lag1_scheduler(lag_ttl_s: float = 330.0):
+    scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    scheduler.prune_superseded_checkpoints = True
+    scheduler.prune_policy = "lag1"
+    scheduler._prune_delay_s = 6.0
+    scheduler._prune_lag_ttl_s = lag_ttl_s
+    _register_offload_request(scheduler, prefill_end_tokens=64, num_prompt_tokens=64)
+    scheduler._resume_tokens["req-0"] = 32
+    scheduler._req_origin_tokens["req-0"] = 32
+    return scheduler, scheduler._unfinished_requests["req-0"][0].block_hashes
+
+
+def _store_state_at_48(scheduler):
+    out = _make_offload_only_output([(1, 7, 48)], block_ids=([7],))
+    return scheduler.build_connector_meta(out).requests[0]
+
+
+@pytest.mark.parametrize(
+    ("producer_resume", "lag_ttl_s", "expected"),
+    [
+        # The state resumed from (32) was produced by a request that resumed
+        # from 16: prune 16 now, keep 32 for the lag TTL.
+        (16, 330.0, ((16, 6.0), (32, 330.0))),
+        # Producer not on this rank: the delayed removal of the resume point
+        # here, the producer's resume point through its origin object.
+        (None, 330.0, ((32, 330.0),)),
+        # TTL 0: the resume point stays until its successor's prune.
+        (16, 0.0, ((16, 6.0),)),
+    ],
+)
+def test_lag1_prunes_the_resume_point_of_the_state_resumed_from(
+    producer_resume, lag_ttl_s, expected
+):
+    scheduler, hashes = _lag1_scheduler(lag_ttl_s)
+    if producer_resume is not None:
+        scheduler._req_origin_tokens["prev"] = producer_resume
+        scheduler._record_state_origins("prev", hashes, [BoundaryPut(1, 5, 32)])
+
+    req_meta = _store_state_at_48(scheduler)
+
+    assert req_meta.prune_resume_tokens == 0
+    assert req_meta.prune_targets == expected
+    # A producer on another rank: the worker reads the origin object instead.
+    assert req_meta.prune_origin_lookups == (
+        () if producer_resume is not None else ((32, 6.0),)
+    )
+    # The new state remembers that its producer resumed from 32, locally and
+    # as an origin object for the other ranks.
+    assert scheduler._state_origin[bytes(hashes[48 // 4 - 1])] == 32
+    assert req_meta.state_origin_tokens == 32
+
+
+def test_resume_policy_keeps_the_legacy_prune():
+    scheduler, _ = _lag1_scheduler()
+    scheduler.prune_policy = "resume"
+    scheduler._req_origin_tokens.clear()
+
+    req_meta = _store_state_at_48(scheduler)
+
+    assert req_meta.prune_resume_tokens == 32
+    assert req_meta.prune_targets == ()
+    assert not scheduler._state_origin
+
+
+def _window_hybrid_groups(
+    window: int = 13, eagle: bool = False
+) -> list[KVCacheGroupSpec]:
+    """Full attention, a Mamba group and a sliding-window draft group (the
+    release DSpark draft beside Kimi K3.1's KDA and MLA/DSA groups)."""
+    return [
+        KVCacheGroupSpec(
+            ["attention"],
+            FullAttentionSpec(
+                block_size=4, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            is_eagle_group=eagle,
+        ),
+        KVCacheGroupSpec(
+            ["mamba"],
+            MambaSpec(
+                block_size=16,
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                mamba_cache_mode="align",
+            ),
+        ),
+        KVCacheGroupSpec(
+            ["draft"],
+            SlidingWindowSpec(
+                block_size=4,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
+                sliding_window=window,
+            ),
+            is_eagle_group=eagle,
+        ),
+    ]
+
+
+def _window_tail_store(
+    coord: MooncakeStoreCoordinator,
+    hashes: list[bytes],
+    num_prompt_tokens: int,
+    mamba_states: list[int],
+    window_tails: bool,
+) -> set[tuple[int, bytes]]:
+    """The ``(group, hash)`` keys one prompt leaves in the store: its normal
+    saves (``store_mask``), its Mamba states, its partial tail and, with
+    ``window_tails``, the window tails at its Mamba states."""
+    hash_block_size = coord.hash_block_size
+    lcm_end = num_prompt_tokens // coord.lcm_block_size * coord.lcm_block_size
+    exists: set[tuple[int, bytes]] = set()
+    masks = coord.store_mask(lcm_end, 0, num_prompt_tokens=num_prompt_tokens)
+    for group_id, group in enumerate(coord.kv_cache_groups):
+        block_size = group.kv_cache_spec.block_size
+        for chunk in range(lcm_end // block_size):
+            mask = masks[group_id]
+            if mask is None or mask[chunk]:
+                hash_idx = (chunk + 1) * block_size // hash_block_size - 1
+                exists.add((group_id, hashes[hash_idx]))
+    block_sizes = [g.kv_cache_spec.block_size for g in coord.kv_cache_groups]
+    req_meta = ReqMeta(
+        req_id="req-0",
+        token_len_chunk=lcm_end,
+        # Every block is still allocated (identity IDs, none null).
+        block_ids=tuple(
+            list(range(1, num_prompt_tokens // size + 2)) for size in block_sizes
+        ),
+        block_hashes=hashes,
+        num_prompt_tokens=num_prompt_tokens,
+        completed_token_len=num_prompt_tokens,
+        boundary_puts=[BoundaryPut(1, 99, n) for n in mamba_states],
+        publish_partial_tail=True,
+    )
+    puts = [
+        *_partial_tail_non_mamba_puts(coord, req_meta, block_sizes),
+        *req_meta.boundary_puts,
+    ]
+    if window_tails:
+        puts += _state_window_tail_puts(coord, req_meta, block_sizes)
+    exists.update(
+        (put.group_id, hashes[put.num_tokens // hash_block_size - 1]) for put in puts
+    )
+    return exists
+
+
+@pytest.mark.parametrize("window_tails", [False, True])
+@pytest.mark.parametrize(
+    "shared_tokens, hit_with_tails, hit_without_tails",
+    [
+        # Diverges past the shared-prefix junction (48).
+        (60, 48, 0),
+        # Diverges between the extra pre-tail checkpoint (112, below the LCM
+        # floor 128 of the prompt checkpoint) and the prompt's end.
+        (140, 112, 0),
+        # Extends the whole prompt: resumes at the prompt checkpoint (148, a
+        # sub-block state the internal snapshot exports), which the normal and
+        # partial-tail saves already cover.
+        (150, 148, 148),
+    ],
+)
+def test_store_hit_at_mamba_state_needs_window_tail(
+    window_tails, shared_tokens, hit_with_tails, hit_without_tails
+):
+    """A store hit lands only where every group hits. With a sliding-window
+    group, a Mamba state stored at a shared-prefix junction or at the extra
+    pre-tail checkpoint is reachable only if the window tail ending there is
+    stored as well, as the local prefix cache keeps it."""
+    # Retention 0 (the CacheConfig default): the normal save keeps the window
+    # tail only at the prompt's replay boundary.
+    coord = MooncakeStoreCoordinator(
+        _window_hybrid_groups(),
+        64,
+        4,
+        retention_interval=0,
+        enable_partial_hash_hits=True,
+    )
+    assert coord.window_tail_blocks == {2: 3}
+    hashes = [b"p%d" % i for i in range(150 // 4)]
+    exists = _window_tail_store(
+        coord,
+        hashes,
+        num_prompt_tokens=150,
+        mamba_states=[48, 112, 148],
+        window_tails=window_tails,
+    )
+    sibling_tokens = shared_tokens + 40
+    sibling = hashes[: shared_tokens // 4] + [
+        b"s%d" % i for i in range(shared_tokens // 4, sibling_tokens // 4)
+    ]
+
+    _, hit = coord.find_longest_cache_hit(
+        sibling,
+        coord.align_lookup_length(sibling_tokens),
+        ExternalCachedBlockPool(4, exists),
+    )
+
+    assert hit == (hit_with_tails if window_tails else hit_without_tails)
+
+
+def test_window_tail_puts_skip_freed_and_uncomputed_blocks():
+    coord = MooncakeStoreCoordinator(
+        _window_hybrid_groups(), 64, 4, enable_partial_hash_hits=True
+    )
+    window = list(range(10, 50))
+    window[9] = 0  # freed (null)
+    req_meta = ReqMeta(
+        req_id="req-0",
+        token_len_chunk=0,
+        block_ids=(list(range(1, 41)), [70, 71, 72, 73], window),
+        block_hashes=[bytes([i]) for i in range(40)],
+        num_prompt_tokens=160,
+        completed_token_len=52,
+        # A Mamba state at 48 and one at 52 (sub-block); another group's put
+        # at 100 is no state.
+        boundary_puts=[
+            BoundaryPut(1, 72, 48),
+            BoundaryPut(1, 73, 52),
+            BoundaryPut(0, 5, 100),
+        ],
+    )
+
+    # Tails: blocks 9-11 (to 48) and 10-12 (to 52); block 9 is null.
+    assert _state_window_tail_puts(coord, req_meta, [4, 16, 4]) == [
+        BoundaryPut(2, window[10], 44),
+        BoundaryPut(2, window[11], 48),
+        BoundaryPut(2, window[12], 52),
+    ]
+
+    # With EAGLE the tail ends on the block past the state: block 13 ends at
+    # 56, past the 52 computed tokens, so it is not put yet.
+    eagle = MooncakeStoreCoordinator(
+        _window_hybrid_groups(eagle=True),
+        64,
+        4,
+        use_eagle=True,
+        enable_partial_hash_hits=True,
+    )
+    assert eagle.window_tail_blocks == {2: 4}
+    req_meta.boundary_puts = [BoundaryPut(1, 73, 52)]
+    assert _state_window_tail_puts(eagle, req_meta, [4, 16, 4]) == [
+        BoundaryPut(2, window[10], 44),
+        BoundaryPut(2, window[11], 48),
+        BoundaryPut(2, window[12], 52),
+    ]
+
+    # No sliding-window group: nothing to add.
+    plain = MooncakeStoreCoordinator(
+        _window_hybrid_groups()[:2], 64, 4, enable_partial_hash_hits=True
+    )
+    assert plain.window_tail_blocks == {}
+    assert _state_window_tail_puts(plain, req_meta, [4, 16]) == []
+
+
+def test_junction_state_offload_pins_its_window_tail():
+    """The step that hands off a junction's Mamba state stores and pins the
+    window tail ending there, from the current block table."""
+    scheduler = _make_bare_scheduler(hash_block_size=4, enable_partial_hash_hits=True)
+    scheduler._store_coord = MooncakeStoreCoordinator(
+        _window_hybrid_groups(window=9), 64, 4, enable_partial_hash_hits=True
+    )
+    scheduler._store_group_ids = (0, 1, 2)
+    scheduler._store_group_id_by_kv_cache_group_id = {0: 0, 1: 1, 2: 2}
+    request = SimpleNamespace(
+        all_token_ids=list(range(64)),
+        block_hashes=[bytes([i]) for i in range(16)],
+        num_output_placeholders=0,
+        num_prompt_tokens=64,
+    )
+    stale = (list(range(1, 9)), [0], [0] * 8)
+    scheduler._unfinished_requests["req-0"] = (request, stale)
+    scheduler._request_trackers["req-0"] = RequestTracker(
+        req_id="req-0",
+        token_len=32,
+        allocated_block_ids=stale,
+        num_saved_tokens=0,
+        prefill_end_tokens=64,
+    )
+    current = (list(range(1, 9)), [0, 20], [0] * 6 + [30, 31])
+    out = _make_offload_only_output([(1, 40, 32)], block_ids=current)
+
+    meta = scheduler.build_connector_meta(out)
+
+    req_meta = meta.requests[0]
+    assert req_meta.boundary_puts == [
+        BoundaryPut(2, 30, 28),
+        BoundaryPut(2, 31, 32),
+        BoundaryPut(1, 40, 32),
+    ]
+    pool = scheduler._gpu_block_pool
+    assert scheduler._pinned_saves[req_meta.store_job_id][0] == [30, 31, 40]
+    assert [pool.blocks[i].ref_cnt for i in (30, 31, 40)] == [1, 1, 1]
+    scheduler.update_connector_output(_make_worker_output({req_meta.store_job_id: 1}))
+    assert [pool.blocks[i].ref_cnt for i in (30, 31, 40)] == [0, 0, 0]
+
+
+class _FailingStoreLookupClient(_StubLookupClient):
+    """A store whose lookup always reports a hit (the objects exist)."""
+
+    def discard(self, req_id: str) -> None:
+        pass
+
+
+def _load_failure_output(
+    *,
+    failed: set[str] | None = None,
+    invalid: set[int] | None = None,
+    finished: set[str] | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        failed_recving=failed or set(),
+        invalid_block_ids=invalid or set(),
+        finished_recving=finished or set(),
+        kv_connector_worker_meta=None,
+    )
+
+
+def _admit_with_store_load(scheduler, request) -> int:
+    """One admission: store lookup, then allocation of the loaded blocks."""
+    need, _ = scheduler.get_num_new_matched_tokens(request, num_computed_tokens=0)
+    if need:
+        blocks = SimpleNamespace(get_block_ids=lambda group_ids=None: ([1, 2],))
+        scheduler.update_state_after_alloc(request, blocks, num_external_tokens=need)
+    return need
+
+
+def _store_hit_request() -> SimpleNamespace:
+    return SimpleNamespace(
+        request_id="req-0", num_tokens=48, block_hashes=[b"h0", b"h1", b"h2"]
+    )
+
+
+@pytest.mark.parametrize("block_level", [False, True])
+def test_failed_store_loads_fall_back_to_recompute(block_level):
+    # Every get fails while the lookup keeps finding the objects: without a
+    # bound the request would load again on each admission and never run.
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.client = _FailingStoreLookupClient(hit_tokens=32)
+    request = _store_hit_request()
+
+    for attempt in range(MAX_FAILED_LOADS_PER_REQUEST):
+        assert _admit_with_store_load(scheduler, request) == 32
+        assert "req-0" in scheduler._open_loads
+        if block_level:
+            out = _load_failure_output(invalid={2}, finished={"req-0"})
+        else:
+            out = _load_failure_output(failed={"req-0"}, finished={"req-0"})
+        scheduler.update_connector_output(out)
+        # The same failure seen again (no new load) is not counted twice.
+        scheduler.update_connector_output(out)
+        assert scheduler._failed_loads["req-0"] == attempt + 1
+        scheduler.load_specs.pop("req-0", None)
+
+    lookups = len(scheduler.client.num_tokens)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+    assert len(scheduler.client.num_tokens) == lookups  # store not queried
+    assert "req-0" not in scheduler.load_specs
+    assert scheduler._num_failed_loads == MAX_FAILED_LOADS_PER_REQUEST
+    assert scheduler._num_load_fallbacks == 1
+
+    # Finishing the request forgets it (a reused id loads again).
+    finished = _make_preemption_scheduler_output()
+    finished.preempted_req_ids = set()
+    finished.finished_req_ids = {"req-0"}
+    scheduler.build_connector_meta(finished)
+    assert "req-0" not in scheduler._failed_loads
+    assert _admit_with_store_load(scheduler, request) == 32
+
+
+def test_successful_store_load_is_not_counted():
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.client = _FailingStoreLookupClient(hit_tokens=32)
+    request = _store_hit_request()
+    for _ in range(MAX_FAILED_LOADS_PER_REQUEST + 1):
+        assert _admit_with_store_load(scheduler, request) == 32
+        scheduler.update_connector_output(_load_failure_output(finished={"req-0"}))
+        assert "req-0" not in scheduler._open_loads
+        scheduler.load_specs.pop("req-0", None)
+    assert scheduler._failed_loads == {}
+    assert scheduler._num_failed_loads == 0
+
+
+def test_unbounded_load_retries_switch_keeps_loading():
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler._unbounded_load_retries = True
+    scheduler.client = _FailingStoreLookupClient(hit_tokens=32)
+    request = _store_hit_request()
+    for _ in range(MAX_FAILED_LOADS_PER_REQUEST + 2):
+        assert _admit_with_store_load(scheduler, request) == 32
+        scheduler.update_connector_output(
+            _load_failure_output(failed={"req-0"}, finished={"req-0"})
+        )
+        scheduler.load_specs.pop("req-0", None)
+    assert scheduler._num_load_fallbacks == 0

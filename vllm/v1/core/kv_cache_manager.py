@@ -2,26 +2,35 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Literal, cast, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.conversation_state import ConversationStateTracker
 from vllm.v1.core.kv_cache_coordinator import (
     HybridKVCacheCoordinator,
     get_kv_cache_coordinator,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.kv_cache_utils import (
+    BlockHashWithGroupId,
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    trim_null_head,
+)
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     CrossAttentionSpec,
     EncoderOnlyAttentionSpec,
+    FullAttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    UniformTypeKVCacheSpecs,
     get_kv_cache_spec_kind,
     get_kv_cache_spec_sliding_window,
 )
@@ -29,6 +38,10 @@ from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+
+# CacheConfig.prefix_cache_policy "v2": the low-priority short-prompt
+# threshold when none is set (TensorRT-LLM's value).
+V2_LOW_PRIORITY_SNAPSHOT_PROMPT_LEN = 16384
 
 
 @dataclass
@@ -147,6 +160,10 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        mamba_low_priority_snapshot_prompt_len: int = 0,
+        mamba_conversation_max_turns: int = 0,
+        prefix_cache_policy: str = "legacy",
+        mamba_conversation_max_turns_mode: str | None = None,
     ) -> None:
         self.max_model_len = max_model_len
         # When unset, fall back to `max_model_len` so the recycling-aware cap
@@ -185,9 +202,13 @@ class KVCacheManager:
         # junction costs a forward pass and displaces the block-boundary stop.
         # Multi-module MTP is excluded because ``cache_blocks`` then hands the
         # manager ``num_computed - num_reprefillable`` rather than the chunk end.
+        # K31_JUNCTION_NO_EAGLE=1: also for non-EAGLE Mamba groups (cross-request
+        # shared-prefix junctions detected from the store; the partial-state
+        # registration path has no EAGLE-specific step).
+        _junc_no_eagle = os.environ.get("K31_JUNCTION_NO_EAGLE", "0") == "1"
         self.mamba_shared_prefix_checkpoint = (
             enable_mamba_shared_prefix_checkpoint
-            and bool(self.coordinator.eagle_group_ids)
+            and (bool(self.coordinator.eagle_group_ids) or _junc_no_eagle)
             and self.coordinator.enable_partial_hash_hits
             and self.coordinator.num_reprefillable_tokens == 0
         )
@@ -195,8 +216,56 @@ class KVCacheManager:
             for manager in self.coordinator.single_type_managers:
                 if isinstance(manager, MambaManager):
                     manager.shared_prefix_checkpoint = True
+        assert prefix_cache_policy in ("legacy", "v2"), prefix_cache_policy
+        self.prefix_cache_policy = prefix_cache_policy
+        if prefix_cache_policy == "v2":
+            # One eviction order: superseded CoW tail sources and diverged
+            # generated chains go evict-first whatever the pressure; a turn's
+            # superseded prompt checkpoint stays in plain LRU; short prompts'
+            # states are low priority (16384 unless set).
+            self.coordinator.block_pool.demotion_gate = False
+            if self.coordinator.dsa_regions is not None:
+                for pool in self.coordinator.dsa_regions.regions:
+                    pool.demotion_gate = False
+            for manager in self.coordinator.single_type_managers:
+                if isinstance(manager, MambaManager):
+                    manager.demote_superseded_checkpoints = False
+            if not mamba_low_priority_snapshot_prompt_len:
+                mamba_low_priority_snapshot_prompt_len = (
+                    V2_LOW_PRIORITY_SNAPSHOT_PROMPT_LEN
+                )
+        if mamba_conversation_max_turns_mode is None:
+            mamba_conversation_max_turns_mode = (
+                "demote" if prefix_cache_policy == "v2" else "drop"
+            )
+        assert mamba_conversation_max_turns_mode in ("drop", "demote")
+        for manager in self.coordinator.single_type_managers:
+            manager.turn_drop_mode = mamba_conversation_max_turns_mode
+        if mamba_low_priority_snapshot_prompt_len and enable_caching:
+            for manager in self.coordinator.single_type_managers:
+                if isinstance(manager, MambaManager):
+                    manager.low_priority_prompt_len = (
+                        mamba_low_priority_snapshot_prompt_len
+                    )
+        self.mamba_state_managers = [
+            manager
+            for manager in self.coordinator.single_type_managers
+            if isinstance(manager, MambaManager)
+        ]
+        self.conversation_tracker: ConversationStateTracker | None = None
+        if (
+            mamba_conversation_max_turns
+            and enable_caching
+            and self.mamba_state_managers
+        ):
+            self.conversation_tracker = ConversationStateTracker(
+                mamba_conversation_max_turns
+            )
+            for manager in self.mamba_state_managers:
+                manager.record_state_hashes = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        self.dsa_regions = self.coordinator.dsa_regions
         self.retained_hit_group_ids = tuple(
             manager.kv_cache_group_id
             for manager in self.coordinator.single_type_managers
@@ -300,6 +369,7 @@ class KVCacheManager:
         # num_computed_tokens to be block-size aligned. Removing this limitation
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        self.dsa_bind(request)
         computed_blocks, num_new_computed_tokens, num_uncached = (
             self.coordinator.find_longest_cache_hit(
                 request.block_hashes, max_cache_hit_length
@@ -361,17 +431,32 @@ class KVCacheManager:
             return self.empty_kv_cache_blocks, 0, 0, False
 
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
+        self.dsa_bind(request)
         fa_group_id = coordinator.full_attention_group_id
         computed, per_group_hits = coordinator.find_longest_cache_hit_per_group(
             request.block_hashes, max_cache_hit_length
         )
-        if any(hit > per_group_hits[fa_group_id] for hit in per_group_hits):
+        num_local = per_group_hits[fa_group_id]
+        if any(hit > num_local for hit in per_group_hits):
             # A lagging group hit deeper than full attention means its
             # full-attention blocks were evicted; use the reconciled boundary
             # that every group agrees on.
             return *self.get_computed_blocks(request, max_cache_hit_length), False
+        if any(
+            hit < num_local
+            and group.kv_cache_spec.prefix_cacheable
+            and not isinstance(group.kv_cache_spec, MambaSpec)
+            for hit, group in zip(
+                per_group_hits, self.kv_cache_config.kv_cache_groups, strict=True
+            )
+        ):
+            # Only the Mamba state may lag the full-attention hit: the
+            # connector transfers it unconditionally. Any other group short of
+            # it (e.g. a sliding-window draft group that caches window tails
+            # only at state boundaries) holds no KV for the gap, so its blocks
+            # cannot back that hit; use the reconciled boundary.
+            return *self.get_computed_blocks(request, max_cache_hit_length), False
 
-        num_local = per_group_hits[fa_group_id]
         blocks = self.create_kv_cache_blocks(computed)
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
@@ -389,6 +474,7 @@ class KVCacheManager:
         full_sequence_must_fit: bool = False,
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
+        reserve_full_sequence: bool = False,
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
@@ -420,6 +506,9 @@ class KVCacheManager:
                 made if it fits within (free blocks - reserved_blocks). Used to gate
                 async KV-connector loads so their initial allocation cannot consume
                 blocks an already in-flight (prefilling) sequence is relying on.
+                With `full_sequence_must_fit` and `reserve_full_sequence`, the
+                full sequence must fit within (free blocks - reserved_blocks)
+                too; otherwise reservations constrain only this allocation.
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
@@ -489,6 +578,8 @@ class KVCacheManager:
                 "computed tokens to adopt"
             )
 
+        self.dsa_bind(request)
+        self.coordinator.dsa_region_full_owner = None
         if new_computed_blocks is not None:
             new_computed_block_list = new_computed_blocks.blocks
             if self.retained_hit_group_ids:
@@ -526,6 +617,17 @@ class KVCacheManager:
         # Matches the scheduler's own prefill boundary: `num_tokens - 1`
         # extends it to resumed requests replaying their output tokens.
         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+        # CacheConfig.mamba_internal_snapshot: a waiting / preempted request is
+        # scheduled as a new request, so the worker receives its whole block
+        # table this step; only then may a Mamba group place a first-chunk
+        # snapshot block below the initial state.
+        first_chunk = request.status in (
+            RequestStatus.WAITING,
+            RequestStatus.PREEMPTED,
+        )
+        for manager in self.coordinator.single_type_managers:
+            if isinstance(manager, MambaManager) and manager.prefill_snapshot:
+                manager.set_first_chunk(request.request_id, first_chunk)
 
         if full_sequence_must_fit:
             # First check and fail if the full request sequence won't fit.
@@ -542,8 +644,14 @@ class KVCacheManager:
                 apply_admission_cap=True,
                 prefill_end=prefill_end,
             )
+            # K31 admission invariant (reserve_full_sequence): the full
+            # sequence must fit beside every other in-flight sequence's
+            # reservation, so admitted prefills can always finish.
             required_blocks = num_blocks_to_allocate + watermark_blocks
-            if required_blocks > self.block_pool.get_num_free_blocks():
+            available_blocks = self.block_pool.get_num_free_blocks()
+            if reserve_full_sequence:
+                available_blocks -= reserved_blocks
+            if required_blocks > available_blocks:
                 return None
 
         num_tokens_main_model = total_computed_tokens + num_new_tokens
@@ -625,6 +733,31 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def prepare_conversation_turn(self, request: Request) -> None:
+        """Track ``request`` as its conversation's current turn
+        (``CacheConfig.mamba_conversation_max_turns``)."""
+        if self.conversation_tracker is not None:
+            self.conversation_tracker.prepare(request)
+
+    def finish_conversation_turn(self, request: Request) -> int:
+        """Record a finished request's Mamba states as a turn of its
+        conversation and drop the states of turns past the retained ones.
+        Returns the number of blocks dropped or marked."""
+        if self.conversation_tracker is None:
+            return 0
+        states: set[BlockHashWithGroupId] = set()
+        for manager in self.mamba_state_managers:
+            states |= manager.take_state_hashes(request.request_id)
+        completed = request.num_computed_tokens >= request.num_prompt_tokens
+        dropped = cast(
+            set[BlockHashWithGroupId],
+            self.conversation_tracker.finish(request, set(states), completed),
+        )
+        num_dropped = 0
+        for manager in self.mamba_state_managers:
+            num_dropped += manager.drop_states(dropped)
+        return num_dropped
+
     def free(self, request: Request) -> None:
         """Free the blocks allocated for the request.
         We free the blocks in reverse order so that the tail blocks are evicted
@@ -635,6 +768,7 @@ class KVCacheManager:
 
         """
         self.coordinator.free(request.request_id)
+        self._dsa_forget(request)
 
     def remove_skipped_blocks(
         self,
@@ -668,7 +802,23 @@ class KVCacheManager:
             The request's blocks in allocation order.
 
         """
-        return self.coordinator.pop_blocks_for_free(request.request_id)
+        blocks = self.coordinator.pop_blocks_for_free(request.request_id)
+        self._dsa_forget(request)
+        return blocks
+
+    def dsa_bind(self, request: Request) -> None:
+        """DSA-DP: bind the request's owner card for the DSA groups' regions."""
+        if self.dsa_regions is not None:
+            self.dsa_regions.bind(request.request_id, getattr(request, "dsa_owner", 0))
+
+    def _dsa_forget(self, request: Request) -> None:
+        if self.dsa_regions is not None and request.is_finished():
+            self.dsa_regions.forget(request.request_id)
+
+    @property
+    def dsa_region_full_owner(self) -> int | None:
+        """DSA-DP: owner card whose region failed the last ``allocate_slots``."""
+        return self.coordinator.dsa_region_full_owner
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
@@ -677,6 +827,9 @@ class KVCacheManager:
             block_ids: Set of block IDs to evict from cache.
 
         """
+        if self.dsa_regions is not None:
+            self.dsa_regions.evict_blocks(block_ids)
+            return
         self.block_pool.evict_blocks(block_ids)
 
     def reset_prefix_cache(self) -> bool:
@@ -691,6 +844,9 @@ class KVCacheManager:
         """
         if not self.coordinator.reset_prefix_cache():
             return False
+        if self.conversation_tracker is not None:
+            # The recorded states no longer exist.
+            self.conversation_tracker.clear()
         if self.log_stats:
             assert self.prefix_cache_stats is not None
             self.prefix_cache_stats.reset = True
@@ -772,12 +928,12 @@ class KVCacheManager:
                 # Cross-attention and encoder-only groups are not prefix cached.
                 continue
 
+            # Coverage grows along the block table: the last hashed block has the most.
             group_cached_tokens = 0
-            for block in blocks:
-                group_cached_tokens = max(
-                    group_cached_tokens,
-                    block.block_hash_num_tokens or 0,
-                )
+            for block in reversed(blocks):
+                if block.block_hash_num_tokens:
+                    group_cached_tokens = block.block_hash_num_tokens
+                    break
 
             cached_tokens = (
                 group_cached_tokens
@@ -797,6 +953,7 @@ class KVCacheManager:
 
         """
         if self.enable_caching:
+            self.dsa_bind(request)
             self.coordinator.cache_blocks(request, num_computed_tokens)
 
     def create_kv_cache_blocks(
@@ -831,10 +988,17 @@ class KVCacheManager:
                 continue
             assert num_computed_tokens % manager.block_size == 0
             num_blocks = num_computed_tokens // manager.block_size
-            if isinstance(group.kv_cache_spec, MambaSpec):
-                num_blocks = min(num_blocks, len(group_blocks))
-            else:
+            spec = group.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = spec.first_spec
+            if isinstance(spec, FullAttentionSpec):
                 assert num_blocks <= len(group_blocks)
+            else:
+                # Mamba: an external hit can supply the final state. Sliding
+                # window (e.g. a DSpark SWA drafter with prefix replay): the
+                # lookup may return fewer or no blocks. Truncation only drops
+                # trailing blocks, so never ask for more than the lookup gave.
+                num_blocks = min(num_blocks, len(group_blocks))
             truncated.append(list(group_blocks[:num_blocks]))
         return self.create_kv_cache_blocks(tuple(truncated))
 
@@ -859,21 +1023,66 @@ class KVCacheManager:
                 blocks = mgr.req_to_blocks[request_id]
                 mgr.new_block_ids.extend(blk.block_id for blk in blocks[start_idx:])
 
+    def mamba_snapshot_col_available(self, request: Request, col: int) -> bool:
+        """Whether every Mamba snapshot group can place ``request``'s snapshot
+        block at ``col`` in this step's allocation (see
+        ``MambaManager.snapshot_col_available``). A request scheduled from the
+        waiting queue gets its whole table, so only running requests check."""
+        if request.status != RequestStatus.RUNNING:
+            return True
+        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        return all(
+            mgr.snapshot_col_available(request.request_id, col, processed)
+            for mgr in self.coordinator.single_type_managers
+            if isinstance(mgr, MambaManager) and mgr.prefill_snapshot
+        )
+
+    def take_block_table_writes(self) -> dict[str, list[tuple[int, int, int]]]:
+        """Drain this step's block-table column writes for running requests.
+
+        Returns ``{request_id: [(group_id, column, block_id), ...]}``: the
+        Mamba snapshot blocks placed below a running request's initial state
+        (CacheConfig.mamba_internal_snapshot). Every snapshot group places one
+        or none for a request: the worker's checkpoint export is per row, so a
+        row with a column rewritten in only some groups would write the others'
+        stale blocks.
+        """
+        writes: dict[str, list[tuple[int, int, int]]] = {}
+        snapshot_groups: set[int] = set()
+        for mgr in self.coordinator.single_type_managers:
+            if not isinstance(mgr, MambaManager) or not mgr.prefill_snapshot:
+                continue
+            snapshot_groups.add(mgr.kv_cache_group_id)
+            for req_id, col, block_id in mgr.take_pending_block_table_writes():
+                writes.setdefault(req_id, []).append(
+                    (mgr.kv_cache_group_id, col, block_id)
+                )
+        for req_id, req_writes in writes.items():
+            groups = [group_id for group_id, _, _ in req_writes]
+            if sorted(groups) != sorted(snapshot_groups):
+                raise RuntimeError(
+                    f"Mamba snapshot of {req_id} placed in groups {groups}, "
+                    f"expected each of {sorted(snapshot_groups)} once"
+                )
+        return writes
+
     def take_kv_cache_block_copies(
         self,
     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
         """Drain pending copies and return their retained endpoints."""
-        pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
+        copies: list[KVCacheBlockCopy] = []
+        retained_blocks: list[KVCacheBlock] = []
         for mgr in self.coordinator.single_type_managers:
-            pending_copies.extend(mgr.take_pending_cow_copies())
-        copies = [
-            KVCacheBlockCopy(
-                src_block_id=source_block.block_id,
-                dst_block_id=cow_block.block_id,
-            )
-            for source_block, cow_block in pending_copies
-        ]
-        retained_blocks = [block for pair in pending_copies for block in pair]
+            for source_block, cow_block in mgr.take_pending_cow_copies():
+                copies.append(
+                    KVCacheBlockCopy(
+                        src_block_id=source_block.block_id,
+                        dst_block_id=cow_block.block_id,
+                        group_id=mgr.kv_cache_group_id,
+                        num_tokens=mgr.take_cow_num_tokens(cow_block.block_id),
+                    )
+                )
+                retained_blocks += (source_block, cow_block)
         return copies, retained_blocks
 
     def take_boundary_state_offloads(

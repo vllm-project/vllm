@@ -39,6 +39,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import current_stream
+from vllm.v1.attention.ops.cp_common import request_arrival_barrier
 from vllm.v1.hisparse.binding import release_hisparse_profiling_cache
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
@@ -157,6 +158,7 @@ class CudaGraphManager:
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        row_multiple: int = 1,
     ):
         self.vllm_config = vllm_config
         self.device = device
@@ -165,6 +167,8 @@ class CudaGraphManager:
         assert self.compilation_config is not None
         self.cudagraph_mode = cudagraph_mode
         self.decode_query_len = decode_query_len
+        # Uniform decode graphs hold a multiple of this many requests.
+        self.row_multiple = row_multiple
         self.varlen_decode = varlen_decode
         # DBO supports FULL CUDA graphs only.
         self.ubatch_runner = ubatch_runner
@@ -323,7 +327,9 @@ class CudaGraphManager:
             #  (i.e. separate decode routine)
             elif separate_decode_routine and decode_mode and not self.varlen_decode:
                 for decode_query_len in decode_query_lens:
-                    rounded_num_tokens = round_up(num_tokens, decode_query_len)
+                    rounded_num_tokens = round_up(
+                        num_tokens, decode_query_len * self.row_multiple
+                    )
                     rounded_num_reqs = rounded_num_tokens // decode_query_len
 
                     if (
@@ -351,11 +357,7 @@ class CudaGraphManager:
                     ):
                         descs_by_mode[decode_mode].append(ubatch_desc)
 
-            # recoverSSM cannot capture a dummy query wider than its workspace.
-            if mixed_mode and (
-                not self.vllm_config.cache_config.use_kda_recoverssm
-                or num_tokens <= max_decode_tokens
-            ):
+            if mixed_mode:
                 # for PIECEWISE graphs there is no limit on requests when replaying
                 # i.e. no request padding is needed, so we leave it as None.
                 # For breakable PW graphs, break-point kernels read the real batch
@@ -416,6 +418,10 @@ class CudaGraphManager:
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
 
+    def max_graph_tokens(self, mode: CUDAGraphMode) -> int:
+        descs = self._capture_descs.get(mode, [])
+        return max((d.num_tokens for d in descs), default=0)
+
     def _capture_stream(self, desc: BatchExecutionDescriptor) -> torch.cuda.Stream:
         """Capture on the stream used by the microbatch threads."""
         if desc.num_ubatches > 1:
@@ -444,6 +450,7 @@ class CudaGraphManager:
         """
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
+            stack.callback(_k31_breadcrumb_size, None)  # size label ends with the capture
             if self.ubatch_runner is not None:
                 # Join parked threads on failure to avoid blocking later captures.
                 stack.callback(self.ubatch_runner.abort_pending_run)
@@ -465,7 +472,11 @@ class CudaGraphManager:
                     descs = descs[: self._max_full_descs_to_capture]
                 if is_global_first_rank():
                     descs = tqdm(descs, desc=f"{progress_bar_desc} ({mode.name})")
-                for desc in descs:
+                for size_index, desc in enumerate(descs):
+                    _k31_breadcrumb_size(size_index)
+                    # Ranks re-align on the host before this size's first
+                    # direct CP collective (start-up skew, e.g. a JIT build).
+                    request_arrival_barrier()
                     # Prepare inputs and get forward function
                     forward_fn = create_forward_fn(desc, warmup=True)
 
@@ -498,6 +509,11 @@ class CudaGraphManager:
                         get_offloader().sync_prev_onload()
                         if self._capture_mem_samples is not None:
                             torch.accelerator.synchronize()
+                            # torch.cuda.graph() empties the allocator cache on
+                            # entry; do it first so cache the warmup grew is not
+                            # released inside the window, which would hide the
+                            # sample's cost (or make it negative).
+                            torch.accelerator.empty_cache()
                             free_before = torch.accelerator.get_memory_info()[0]
                         with (
                             capture_pool(self.pool, self.vllm_config) as pool,
@@ -589,6 +605,18 @@ class CudaGraphManager:
         return self.breakable_cg_runner(**model_inputs)
 
 
+def _store_output(dst: torch.Tensor, src: torch.Tensor) -> None:
+    """dst[:] = src, skipped when the model wrote src in place (same memory)."""
+    if (
+        dst.data_ptr() == src.data_ptr()
+        and dst.shape == src.shape
+        and dst.stride() == src.stride()
+        and dst.dtype == src.dtype
+    ):
+        return
+    dst.copy_(src)
+
+
 class ModelCudaGraphManager(CudaGraphManager):
     """CudaGraphManager with model-specific capture and hidden state management."""
 
@@ -601,6 +629,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        row_multiple: int = 1,
     ):
         super().__init__(
             vllm_config,
@@ -610,10 +639,14 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            row_multiple=row_multiple,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
         self.use_aux_hidden_state_outputs = False
+        # Model-owned persistent outputs that its captured steps write in place
+        # (the model's ``graph_output_buffers``).
+        self.output_sinks: tuple[torch.Tensor, list[torch.Tensor]] | None = None
         self.intermediate_tensors: IntermediateTensors | None = None
 
     def capture(
@@ -630,9 +663,14 @@ class ModelCudaGraphManager(CudaGraphManager):
         use_aux_hidden_state_outputs: bool = False,
         lora_capture_hook: Callable[[int, int, int], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
+        capture_hook: Callable[..., None] | None = None,
     ) -> None:
-        """Capture CUDA graphs for model forward pass."""
+        """Capture CUDA graphs for model forward pass. ``capture_hook`` sees each
+        capture batch's inputs and attention state (prepare_inputs_to_capture)."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
+        sinks = getattr(model, "graph_output_buffers", None)
+        if sinks is not None and use_aux_hidden_state_outputs:
+            self.output_sinks = sinks()
         if self.use_breakable_cg:
             self.init_breakable_cg_runner(model)
 
@@ -655,15 +693,32 @@ class ModelCudaGraphManager(CudaGraphManager):
                 else:
                     hidden_states = model_output
                     aux_hidden_states = []
+                if type(aux_hidden_states).__name__ == "SpLocalAux":
+                    # The eager warmup of a capture size >= sp_local_aux.MIN_TOKENS
+                    # hands the drafter sequence-shard aux states; the graph
+                    # itself (cudagraph mode != NONE) keeps the packed gather,
+                    # and PIECEWISE graphs keep their own outputs, so there is
+                    # nothing to persist from this warmup (persisting only the
+                    # hidden states would also keep later sizes from adopting
+                    # the output sinks).
+                    return
+                sinks = self.output_sinks
+                if (
+                    self.hidden_states is None
+                    and sinks is not None
+                    and sinks[0].shape[0] >= num_tokens
+                    and len(sinks[1]) == len(aux_hidden_states)
+                ):
+                    self.hidden_states, self.aux_hidden_states = sinks[0], sinks[1]
                 if self.hidden_states is None:
                     self.hidden_states = torch.empty_like(hidden_states)
-                self.hidden_states[:num_tokens] = hidden_states
+                _store_output(self.hidden_states[:num_tokens], hidden_states)
                 if self.use_aux_hidden_state_outputs and not self.aux_hidden_states:
                     self.aux_hidden_states = [
                         torch.empty_like(x) for x in aux_hidden_states
                     ]
                 for i, aux in enumerate(aux_hidden_states):
-                    self.aux_hidden_states[i][:num_tokens] = aux
+                    _store_output(self.aux_hidden_states[i][:num_tokens], aux)
             else:
                 # Non-last PP rank.
                 assert isinstance(model_output, IntermediateTensors)
@@ -749,6 +804,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                 full_cudagraph=desc.cg_mode == CUDAGraphMode.FULL,
                 max_query_len=desc.max_query_len or desc.uniform_token_count,
                 pcp_manager=pcp_manager,
+                capture_hook=capture_hook,
             )
 
             # Capture with dummy rows marked as padding.
@@ -818,13 +874,16 @@ def set_dcp_capture_context(
 ) -> None:
     # Capture FULL graphs with KV context so a host-side skip of DCP context
     # attention is not baked into the graph.
+    from vllm.v1.worker.extensible_kv_cache import addressable_kv_blocks
+
     if block_tables.cp_size == 1:
         return
     set_dummy_context(
         input_batch,
         block_tables,
         block_tables.cp_size * block_tables.cp_interleave,
-        kv_cache_config.num_blocks,
+        # An extensible KV cache commits only a prefix before capture.
+        addressable_kv_blocks(kv_cache_config.num_blocks),
         model_state.max_model_len,
         input_block_tables=input_block_tables,
     )
@@ -841,6 +900,7 @@ def prepare_inputs_to_capture(
     full_cudagraph: bool,
     max_query_len: int | None = None,
     pcp_manager: "PCPManager | None" = None,
+    capture_hook: Callable[..., None] | None = None,
 ) -> AttentionState:
     if full_cudagraph and max_query_len is None:
         # Mixed graphs can replay a single prefill spanning the entire batch,
@@ -910,6 +970,15 @@ def prepare_inputs_to_capture(
         kv_cache_config,
         for_capture=full_cudagraph,
     )
+    if capture_hook is not None:
+        capture_hook(
+            input_batch,
+            input_block_tables,
+            slot_mappings,
+            attn_metadata,
+            slot_mappings_by_layer,
+            full_cudagraph,
+        )
     return AttentionState(attn_metadata, slot_mappings_by_layer)
 
 
@@ -1032,6 +1101,15 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
             _teardown_profiling_state(runner)
     finally:
         platform_cls._global_graph_pool = saved_global_pool
+
+
+def _k31_breadcrumb_size(index: int | None) -> None:
+    """Kimi K3 progress breadcrumb (no-op for other models' graphs): the capture size being warmed up."""
+    try:
+        from vllm.models.kimi_k3.nvidia import breadcrumb
+    except Exception:  # noqa: BLE001
+        return
+    breadcrumb.capture_size(index)
 
 
 def _extrapolate_full_graph_memory(mem_samples: list[int], total_graphs: int) -> int:

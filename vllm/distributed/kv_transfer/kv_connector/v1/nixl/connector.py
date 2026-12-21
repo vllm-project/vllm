@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
 )
@@ -79,6 +80,14 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     """Base connector with common logic shared by pull and push modes."""
 
     _cache_hit_source = CacheHitSource.P2P
+
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        # With a CPU kv_buffer_device, NIXL registers host staging buffers.
+        if kv_transfer_config.kv_buffer_device == "cpu":
+            return KVCacheAccess.IN_PROCESS
+        # Peers within a host map it through UCX cuda_ipc.
+        return KVCacheAccess.REGISTERS | KVCacheAccess.EXPORTS_FABRIC
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -198,6 +207,10 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
+    def on_request_arrival(self, request: "Request") -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.on_request_arrival(request)
+
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
@@ -205,6 +218,19 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
+
+    def take_deferred_recving(self) -> set[str]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.take_deferred_recving()
+
+    def take_early_finished_sending(self) -> set[str]:
+        if self.connector_scheduler is None:
+            return set()
+        return self.connector_scheduler.take_early_finished_sending()
+
+    def veto_early_release(self, request_id: str) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.veto_early_release(request_id)
 
     def request_finished(
         self,
@@ -385,7 +411,23 @@ class NixlPullConnector(NixlBaseConnector):
         assert self.connector_worker is not None
         assert isinstance(self.connector_worker, NixlPullConnectorWorker)
         assert isinstance(self._connector_metadata, NixlConnectorMetadata)
+        # Before this step's get_transfer_results may report the sends.
+        self.connector_worker.log_send_fingerprints(self._connector_metadata)
         self.connector_worker.start_load_kv(self._connector_metadata)
+
+    def finalize_loaded_kv(self, metadata: KVConnectorMetadata) -> None:
+        assert self.connector_worker is not None
+        assert isinstance(metadata, NixlConnectorMetadata)
+        self.connector_worker.finalize_loaded_kv(metadata)
+
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        # The model runner binds right before the forward: stop it if this
+        # step's DCP pair exchanges did not run (see finalize_loaded_kv).
+        if self.connector_worker is not None and isinstance(
+            connector_metadata, NixlConnectorMetadata
+        ):
+            self.connector_worker.check_pair_exchanges_ran(connector_metadata)
+        super().bind_connector_metadata(connector_metadata)
 
 
 class NixlPushConnector(NixlBaseConnector):

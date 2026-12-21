@@ -51,6 +51,18 @@ from vllm.models.kimi_k3.nvidia.kda_metadata import (
     KimiK3KDAAttentionBackend,
     KimiK3KDAMetadata,
 )
+from vllm.models.kimi_k3.nvidia.ops import (
+    kda_conv,
+    kda_norm,
+    kda_segscan,
+    prefill_glue,
+)
+from vllm.models.kimi_k3.nvidia.ops.kda_conv import (
+    packed_causal_conv1d_fn,
+    packed_causal_conv1d_supported,
+)
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.models.kimi_k3.nvidia.ops.mxfp8_act import Mxfp8Buffer
 from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
     KDARecoverSSMRecords,
     kda_recoverssm_verify,
@@ -59,6 +71,16 @@ from vllm.models.kimi_k3.nvidia.recoverssm.kernels import (
     CuteRecoverSSMVerify,
     can_use_cute_recoverssm,
     compile_state_commit,
+)
+from vllm.models.kimi_k3.nvidia.specialized_prefill import (
+    attn_res_resid,
+)
+from vllm.models.kimi_k3.nvidia.specialized_prefill import (
+    kda as specialized_prefill_kda,
+)
+from vllm.models.kimi_k3.nvidia.specialized_prefill.kda_conv_in_proj import (
+    CheckpointRows,
+    contiguous_rows,
 )
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.kda import FusedRMSNormGated
@@ -79,6 +101,10 @@ from vllm.v1.worker.workspace import (
 )
 
 logger = init_logger(__name__)
+
+# The prefill short convolutions run ops/kda_conv.py and the output gate norm
+# ops/kda_norm.py wherever they apply (``supported``): both are bitwise equal to the
+# generic causal_conv1d_fn / FLA rms_norm_gated they replace.
 
 _KDA_GATE_LOGBOUND_MIN = -5.0
 
@@ -403,6 +429,28 @@ def is_flashinfer_recurrent_kda_prefill_supported(
     )
 
 
+def frost_out_feeds_o_norm(
+    flashkda_out: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    frost_out: torch.Tensor,
+    o_mxfp8: Mxfp8Buffer | None,
+) -> bool:
+    """Whether a FROST / persistent prefill output may skip its copy into
+    ``core_attn_out``: only on a pure prefill step (the output covers all of
+    ``core_attn_out``) whose gated o_norm is the MXFP8 prefill kernel, the one
+    o_norm that reads the FROST output (``o_norm_mxfp8(prefill_core_out)``).
+    Every other o_norm (the in-place ``kda_norm.rmsnorm_gated_`` that runs when
+    o_proj takes a BF16 tensor, e.g. the TP fused GEMM-AR o_proj, which then
+    quantizes it to MXFP8 itself for the MXFP8 o_proj) normalizes
+    ``core_attn_out`` itself, so the output must land there first: skipping the
+    copy left it uninitialized (NaN / non-reproducible TP8 + DCP8 prefill)."""
+    return (
+        o_mxfp8 is not None
+        and flashkda_out.data_ptr() == core_attn_out.data_ptr()
+        and frost_out.shape[1] == core_attn_out.shape[1]
+    )
+
+
 def _flashkda_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -420,13 +468,11 @@ def _flashkda_prefill(
     checkpoint_state: torch.Tensor | None = None,
     checkpoint_offsets: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    import vllm._flashkda_C  # noqa: F401
-
     # FlashKDA hardcodes dense Q/K/V/G strides. Beta may be row-strided because
     # FlashKDA materializes its transposed [H, T] layout internally.
     # TODO: Teach FlashKDA to consume beta in [T, H] layout directly instead
     # of transposing it to contiguous [H, T] storage internally.
-    torch.ops._flashkda_C.fwd(
+    args = (
         q.contiguous(),
         k.contiguous(),
         v.contiguous(),
@@ -444,6 +490,21 @@ def _flashkda_prefill(
         checkpoint_state,
         checkpoint_offsets.contiguous() if checkpoint_offsets is not None else None,
     )
+    if kda_segscan.narrow_vsplit_fits(
+        q.shape[2], cu_seqlens.shape[0] - 1, q.shape[-1], q.device
+    ):
+        # The in-tree FlashKDA build (ops/flashkda_split, shared with the
+        # segment-parallel path) splits the recurrence over 16- or 32-value-
+        # column slices when that grid is resident in one wave: same per-column
+        # arithmetic as stock, and an fp32 state crosses the kernel through
+        # bf16 as stock; 1.2-1.3x faster at the C256 TP8 shapes, 1.1x at C512
+        # TP4 (5 x 3480: 165 -> 147 us).
+        kda_segscan.load_extension()
+        torch.ops.k3_flashkda_split.fwd(*args, 3)
+    else:
+        import vllm._flashkda_C  # noqa: F401
+
+        torch.ops._flashkda_C.fwd(*args)
     return out, final_state
 
 
@@ -603,6 +664,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
     ) -> None:
         super().__init__(config, vllm_config, prefix)
         self.use_recoverssm = self.cache_config.use_kda_recoverssm
+        # The deferred-verify state protocol (ops/kda_records.py): set by the
+        # specialized decode when its verify kernels store records (an FP32 state).
+        # The stock verify then reads and writes the record format and the align
+        # copies fold (vllm/v1/worker/mamba_utils.py record_state_heads).
+        self.state_records = False
         if self.cache_config.use_replayssm and not self.use_recoverssm:
             raise ValueError(
                 "Kimi-K3 supports --use-replayssm only with speculative decoding"
@@ -633,6 +699,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             (torch.cuda.Event(), torch.cuda.Event()) if aux_stream is not None else None
         )
         self._projection_overlap_max_tokens = 0
+        # Prefill workers: q|k|v in_proj GEMM with the conv in its epilogue
+        # (specialized_prefill.kda_conv_in_proj, set after weight loading).
+        self._prefill_conv_in_proj = None
 
         # Keep f_a before the narrow beta shard, then align each TP-local row.
         qkvg_output_sizes = [self.projection_size] * 4
@@ -766,8 +835,10 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             self.recoverssm_backend = "cute" if supported else "triton"
             if self.recoverssm_backend == "triton":
                 logger.info_once(
-                    "Using the Triton KDA RecoverSSM verify and commit: the CuTe "
-                    "kernels cannot run (%s).",
+                    "KDA RecoverSSM backend of the unspecialized layer: Triton (the "
+                    "CuTe kernels cannot run: %s). Under the specialized decode the "
+                    "FULL decode graphs run its deferred FP32 commit instead; Triton "
+                    "serves only eager / PIECEWISE steps.",
                     reason,
                 )
             else:
@@ -838,6 +909,9 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             None
         )
         self._checkpoint_exporter: FlashKDAPrefillCheckpointExporter | None = None
+        self._segscan_bufs: kda_segscan.SegBuffers | None = None
+        self._frost = False
+        self._kda_persistent = False
         if self.kda_prefill_backend == "flashkda":
             T = vllm_config.scheduler_config.max_num_batched_tokens
             N = vllm_config.scheduler_config.max_num_seqs
@@ -851,7 +925,40 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 ((N, H, D, D), self.get_state_dtype()[1]),
                 ((workspace_size,), torch.uint8),
             )
-            self._checkpoint_exporter = FlashKDAPrefillCheckpointExporter()
+            self._checkpoint_exporter = self._make_checkpoint_exporter()
+            if kda_segscan.wanted(vllm_config) and D == 128:
+                # Segment-parallel prefill buffers, shared by every KDA layer
+                # and allocated before the memory profile.
+                self._segscan_bufs = kda_segscan.init_buffers(
+                    T,
+                    H,
+                    torch.device("cuda", torch.accelerator.current_device_index()),
+                    N,
+                )
+            # cuDNN FROST chunked core on SM10x (per-shape policy: every
+            # checkpoint-free, segment-plan-free prefill); decode-only instances
+            # never run it, so they do not need the cuDNN frontend.
+            self._frost = kda_segscan.wanted(
+                vllm_config
+            ) and specialized_prefill_kda.frost_supported(
+                torch.device("cuda", torch.accelerator.current_device_index())
+            )
+            # Persistent CuTe DSL core (FP32 state in TMEM, LPT chain pieces
+            # with exact state handoffs): F16K 316 us vs FROST 464 on VR200.
+            self._kda_persistent = (
+                self._frost
+                and self.gate_lower_bound is not None
+                and -5.0 <= self.gate_lower_bound < 0.0
+                and specialized_prefill_kda.persistent_supported(
+                    torch.device("cuda", torch.accelerator.current_device_index())
+                )
+            )
+            if self._kda_persistent:
+                specialized_prefill_kda.warm_persistent(
+                    self.local_num_heads,
+                    torch.device("cuda", torch.accelerator.current_device_index()),
+                    self.gate_lower_bound,
+                )
         elif self.kda_prefill_backend == "flashinfer":
             T = vllm_config.scheduler_config.max_num_batched_tokens
             H, D = self.local_num_heads, self.head_dim
@@ -873,6 +980,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 )
 
         self.o_norm = FusedRMSNormGated(self.head_dim, activation="sigmoid")
+        self._o_norm_mxfp8_ok: bool | None = None
         decode_norm_weight = None
         if decode_conv1d_weight is not None:
             decode_norm_weight = torch.empty(
@@ -913,26 +1021,53 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
 
+    def _make_checkpoint_exporter(self) -> FlashKDAPrefillCheckpointExporter:
+        # The prefill short conv keeps (and on resume reads) conv_size - 1 columns:
+        # the last inputs before the checkpoint. Speculative decoding widens the
+        # cached conv state past them; those columns are not a history window, so
+        # the exported window must not follow the cache's full width.
+        return FlashKDAPrefillCheckpointExporter(state_len=self.conv_size - 1)
+
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
         spec = super().get_kv_cache_spec(vllm_config)
         assert isinstance(spec, MambaSpec)
         alignment = kda_prefill_checkpoint_alignment(self.kda_prefill_backend)
+        cache_config = vllm_config.cache_config
         return replace(
             spec,
             num_prefill_checkpoint_blocks=int(alignment is not None),
             prefill_checkpoint_alignment=alignment,
+            # The first-chunk mask comes from the V2 runner's model state.
+            prefill_snapshot=(
+                alignment is not None
+                and cache_config.mamba_internal_snapshot
+                and cache_config.mamba_cache_mode == "align"
+                and vllm_config.use_v2_model_runner
+            ),
         )
 
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: "torch.Tensor | QuantizedActivation",
         positions: torch.Tensor,
+        resid_prefix: tuple[torch.Tensor, bool] | None = None,
     ) -> torch.Tensor:
-        num_tokens = hidden_states.size(0)
+        # A QuantizedActivation is in_proj's MXFP8 input written by the
+        # prefill AttnRes (specialized_prefill.attn_res_mxfp8).
+        # resid_prefix (prefill AttnRes dataflow C, attn_res_resid): (prefix,
+        # add): the o_proj adds its output into the AttnRes prefix (add) or
+        # stores it as the new prefix, and returns the prefix.
+        qa = hidden_states if isinstance(hidden_states, QuantizedActivation) else None
+        act_dtype = qa.orig_dtype if qa is not None else hidden_states.dtype
+        act_device = qa.data.device if qa is not None else hidden_states.device
+        num_tokens = qa.data.size(0) if qa is not None else hidden_states.size(0)
         projection_events = self._projection_events
         projection_aux_stream = self._projection_aux_stream
+        checkpoint_rows = None
+        deferred_qa = None
         if (
-            0 < num_tokens <= self._projection_overlap_max_tokens
+            qa is None
+            and 0 < num_tokens <= self._projection_overlap_max_tokens
             and hidden_states.stride() == (self.hidden_size, 1)
             and projection_events is not None
             and projection_aux_stream is not None
@@ -953,6 +1088,36 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                 [3 * self.local_projection_size, self.local_projection_size],
                 dim=-1,
             )
+        elif (
+            qa is not None
+            and self._prefill_conv_in_proj is not None
+            and self._prefill_conv_in_proj.defer_to_break(qa)
+        ):
+            # Breakable (piecewise) capture: the q|k|v rows (fused GEMM + conv,
+            # or the stock rows + conv) run in the eager _forward break, which
+            # reads this step's metadata at replay.
+            deferred_qa = qa
+            mixed_qkv = None
+            projected_rest = self._prefill_conv_in_proj.rest(qa)
+            g_proj_states, f_a, beta = projected_rest.split(
+                [self.local_projection_size, self.head_dim, self.local_num_heads],
+                dim=-1,
+            )[:3]
+            beta = contiguous_rows(beta)
+            g1 = self.f_b_proj(f_a)[0]
+        elif (
+            qa is not None
+            and self._prefill_conv_in_proj is not None
+            and (fused := self._prefill_conv_in_proj.fused(qa)) is not None
+        ):
+            # (3, T, P) q|k|v planes after conv + SiLU; _forward skips the conv.
+            mixed_qkv, projected_rest, checkpoint_rows = fused
+            g_proj_states, f_a, beta = projected_rest.split(
+                [self.local_projection_size, self.head_dim, self.local_num_heads],
+                dim=-1,
+            )[:3]
+            beta = contiguous_rows(beta)
+            g1 = self.f_b_proj(f_a)[0]
         else:
             projected_qkvgfab = self.in_proj_qkvgfab(hidden_states)[0]
             split_sizes = [
@@ -972,19 +1137,52 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         g2 = rearrange(g_proj_states, "... (h d) -> ... h d", d=self.head_dim)
         core_attn_out = torch.empty(
             (1, num_tokens, self.local_num_heads, self.head_dim),
-            dtype=hidden_states.dtype,
-            device=hidden_states.device,
+            dtype=act_dtype,
+            device=act_device,
         )
+        # Online-MXFP8 o_proj: the output gate norm writes o_proj's MXFP8 input
+        # (preallocated here: _forward breaks the CUDA graph capture).
+        o_mxfp8 = None
+        if self._o_norm_mxfp8(core_attn_out, g2):
+            o_mxfp8 = Mxfp8Buffer(
+                num_tokens,
+                self.local_num_heads * self.head_dim,
+                act_device,
+                act_dtype,
+            )
         self._forward(
             mixed_qkv=mixed_qkv,
             g1=g1,
             g2=g2,
             beta=beta,
             core_attn_out=core_attn_out,
+            o_mxfp8=o_mxfp8,
+            checkpoint_rows=checkpoint_rows,
+            deferred_qa=deferred_qa,
         )
+        if resid_prefix is not None:
+            gemm = attn_res_resid.gemm_for(self.o_proj)
+            if o_mxfp8 is None or gemm is None:
+                raise RuntimeError(
+                    "KDA o_proj: the AttnRes prefix producer needs the MXFP8 o_proj "
+                    "input and an attn_res_resid GEMM"
+                )
+            prefix, add = resid_prefix
+            qa = o_mxfp8.activation()
+            if add:
+                return gemm.add_into(qa, prefix)
+            return gemm.store_into(qa, prefix)
+        if o_mxfp8 is not None:
+            return self.o_proj(o_mxfp8.activation())[0]
         core_attn_out = rearrange(core_attn_out, "1 n h d -> n (h d)")
         if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(core_attn_out):
-            return self.gemm_rs_ar.apply(core_attn_out, self.o_proj)
+            # Same precision as the stock o_proj: for the MXFP8 o_proj the fused
+            # op quantizes this BF16 input with the stock mxfp8_e4m3_quantize and
+            # runs the MXFP8 MMA before the all-reduce.
+            # Hand back the workspace view (bitwise; no copy): the decoder layer
+            # consumes it before the next GEMM-AR, and copies it only where it
+            # keeps it (AttnRes block-write layers).
+            return self.gemm_rs_ar.apply(core_attn_out, self.o_proj, copy_out=False)
         return self.o_proj(core_attn_out)[0]
 
     def _recoverssm_verify(
@@ -1075,6 +1273,34 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             out=out,
         )
 
+    def resid_capable(self) -> bool:
+        """The o_proj can add its output into the prefill AttnRes prefix
+        (forward(resid_prefix=...), specialized_prefill.attn_res_resid)."""
+        cap = getattr(self, "_resid_capable", None)
+        if cap is None:
+            from vllm.models.kimi_k3.nvidia.mxfp8 import takes_mxfp8_activation
+
+            cap = self._resid_capable = (
+                self.gemm_rs_ar is None
+                and takes_mxfp8_activation(self.o_proj)
+                and attn_res_resid.supported(self.o_proj)
+            )
+        return cap
+
+    def _o_norm_mxfp8(self, core_attn_out: torch.Tensor, g2: torch.Tensor) -> bool:
+        if self._o_norm_mxfp8_ok is None:
+            from vllm.models.kimi_k3.nvidia.mxfp8 import takes_mxfp8_activation
+
+            self._o_norm_mxfp8_ok = (
+                self.gemm_rs_ar is None
+                and takes_mxfp8_activation(self.o_proj)
+            )
+        return (
+            self._o_norm_mxfp8_ok
+            and core_attn_out.is_contiguous()
+            and kda_norm.supported(core_attn_out, g2, self.o_norm)
+        )
+
     @eager_break_during_capture
     def _forward(
         self,
@@ -1083,12 +1309,33 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         g2: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
+        o_mxfp8: Mxfp8Buffer | None = None,
+        checkpoint_rows: CheckpointRows | None = None,
+        deferred_qa: QuantizedActivation | None = None,
     ) -> None:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
+        from vllm.models.kimi_k3.nvidia.ops import pf_cp
+
+        cp_step = pf_cp.STEP
+        if cp_step is not None and not cp_step.works:
+            # PFCP step without a local slice (incl. the dummy batch): take part
+            # in the group's per-layer collectives with nothing to send.
+            for phase in ("halo", "scan"):
+                pf_cp.kda_layer_cp(
+                    self,
+                    conv_state=None,
+                    recurrent_state=None,
+                    mixed_qkv=None,
+                    state_indices=None,
+                    phase=phase,
+                )
+            cp_step = None
         if attn_metadata_raw is None:
+            assert cp_step is None
             return
 
+        from vllm.models.kimi_k3.nvidia.ops.kda_records import materialize
         from vllm.models.kimi_k3.nvidia.ops.third_party.kda import (
             chunk_kda_with_fused_gate,
             fused_recurrent_kda,
@@ -1114,7 +1361,23 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
         num_actual_tokens = m.num_actual_tokens
         checkpoint = m.checkpoint
         has_spec_decode = m.num_spec_decodes > 0
-        mixed_qkv = mixed_qkv[:num_actual_tokens]
+        if deferred_qa is not None:
+            # forward() deferred the q|k|v rows here (breakable capture).
+            fused = self._prefill_conv_in_proj.planes(deferred_qa)
+            if fused is None:
+                mixed_qkv = self._prefill_conv_in_proj.qkv_rows(deferred_qa)
+            else:
+                mixed_qkv, checkpoint_rows = fused
+        # (3, T, P): q|k|v planes the prefill in_proj already convolved.
+        qkv_planes = mixed_qkv.dim() == 3
+        # The checkpoint exporter's pre-conv rows: the in_proj output, or the
+        # windows the fused in_proj saved (its planes are convolved).
+        assert not qkv_planes or checkpoint is None or checkpoint_rows is not None
+        mixed_qkv = (
+            mixed_qkv[:, :num_actual_tokens]
+            if qkv_planes
+            else mixed_qkv[:num_actual_tokens]
+        )
         g1 = g1[:, :num_actual_tokens]
         beta = beta[:, :num_actual_tokens]
 
@@ -1129,6 +1392,8 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             and m.num_prefills == 0
             and m.num_decodes == 0
         ):
+            # (stock-format checkpoints: never under the record protocol)
+            assert not getattr(self, "state_records", False)
             assert self.decode_conv1d_weight is not None
             assert self.decode_norm_weight is not None
             assert spec_state_indices_tensor is not None
@@ -1244,6 +1509,11 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             mixed_qkv_spec = g1_spec = beta_spec = None
             mixed_qkv_ns, g1_ns, beta_ns = mixed_qkv, g1, beta
 
+        if checkpoint_rows is not None:
+            ckpt_raw_qkv, ckpt_cu_seqlens = checkpoint_rows
+        else:
+            ckpt_raw_qkv, ckpt_cu_seqlens = mixed_qkv_ns, non_spec_query_start_loc
+
         # Spec-decode multi-query path.
         core_attn_out_spec = None
         if has_spec_decode:
@@ -1287,6 +1557,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
                     for x in mixed_qkv_spec.split(self.local_projection_size, dim=-1)
                 )
+                records = getattr(self, "state_records", False)
+                if records:  # the accepted state into slot 0
+                    materialize(
+                        recurrent_state,
+                        spec_state_indices_tensor,
+                        num_accepted_tokens,
+                        m.num_spec_decodes,
+                    )
                 core_attn_out_spec, _ = fused_recurrent_kda(
                     q=q_spec,
                     k=k_spec,
@@ -1301,19 +1579,36 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     ssm_state_indices=spec_state_indices_tensor,
                     num_accepted_tokens=num_accepted_tokens,
                     out=spec_out,
+                    records=records,
                 )
 
         # Prefill or plain-decode path.
         core_attn_out_non_spec = None
+        prefill_core_out = core_attn_out
         if mixed_qkv_ns is not None:
             assert g1_ns is not None and beta_ns is not None
             non_spec_out = None
             if non_spec_token_start is not None:
                 non_spec_out = core_attn_out[:, non_spec_slice]
             if m.num_prefills > 0:
-                q_ns, k_ns, v_ns = mixed_qkv_ns.split(
-                    self.local_projection_size, dim=-1
-                )
+                if cp_step is not None:
+                    # PFCP: conv state of each local slice = the previous
+                    # slice's pre-conv tail (pf_cp.kda_layer_cp "halo").
+                    assert "halo" in cp_step.ablate or not qkv_planes
+                    assert not has_spec_decode
+                    assert non_spec_state_indices_tensor is not None
+                    pf_cp.kda_layer_cp(
+                        self,
+                        conv_state=conv_state,
+                        recurrent_state=recurrent_state,
+                        mixed_qkv=mixed_qkv_ns,
+                        state_indices=non_spec_state_indices_tensor,
+                        phase="halo",
+                    )
+                if not qkv_planes:
+                    q_ns, k_ns, v_ns = mixed_qkv_ns.split(
+                        self.local_projection_size, dim=-1
+                    )
 
                 # Separate convolution calls accept row-strided packed inputs
                 # and produce dense Q/K/V without an additional V copy.
@@ -1322,6 +1617,19 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     state: torch.Tensor,
                     weight: torch.Tensor,
                 ) -> torch.Tensor:
+                    xt = x.transpose(0, 1)
+                    if kda_conv.supported(xt, weight, state, m):
+                        assert non_spec_state_indices_tensor is not None
+                        assert has_initial_state is not None
+                        return kda_conv.kda_prefill_conv(
+                            xt,
+                            weight,
+                            state,
+                            non_spec_query_start_loc,
+                            non_spec_state_indices_tensor,
+                            has_initial_state,
+                            m,
+                        ).transpose(0, 1)
                     return causal_conv1d_fn(
                         x.transpose(0, 1),
                         weight,
@@ -1334,20 +1642,106 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         metadata=m,
                     ).transpose(0, 1)
 
-                q_ns = _prefill_conv(q_ns, q_conv_state, q_conv_weight)
-                k_ns = _prefill_conv(k_ns, k_conv_state, k_conv_weight)
-                v_ns = _prefill_conv(v_ns, v_conv_state, v_conv_weight)
+                have_meta = (
+                    has_initial_state is not None
+                    and non_spec_query_start_loc is not None
+                    and non_spec_state_indices_tensor is not None
+                )
+                if qkv_planes:
+                    q_ns, k_ns, v_ns = mixed_qkv_ns.unbind(0)
+                elif have_meta and kda_conv.qkv_conv_supported(
+                    mixed_qkv_ns,
+                    conv_weights,
+                    conv_state,
+                    self.local_projection_size,
+                ):
+                    # One persistent CUDA launch over the packed Q|K|V columns,
+                    # stock arithmetic and conv state (ops/kda_qkv_conv).
+                    assert has_initial_state is not None
+                    assert non_spec_query_start_loc is not None
+                    assert non_spec_state_indices_tensor is not None
+                    q_ns, k_ns, v_ns = kda_conv.qkv_conv(
+                        mixed_qkv_ns,
+                        conv_weights,
+                        conv_state,
+                        non_spec_query_start_loc,
+                        non_spec_state_indices_tensor,
+                        has_initial_state,
+                        self.local_projection_size,
+                    ).unbind(0)
+                elif have_meta and packed_causal_conv1d_supported(
+                    mixed_qkv_ns,
+                    conv_weights,
+                    conv_state,
+                    self.local_projection_size,
+                ):
+                    assert has_initial_state is not None
+                    assert non_spec_query_start_loc is not None
+                    assert non_spec_state_indices_tensor is not None
+                    # One launch over the packed Q|K|V columns: no FP32 copies of
+                    # the inputs, same FP32 math and conv state as the stock calls.
+                    q_ns, k_ns, v_ns = packed_causal_conv1d_fn(
+                        mixed_qkv_ns,
+                        conv_weights,
+                        None,
+                        conv_state,
+                        non_spec_query_start_loc,
+                        non_spec_state_indices_tensor,
+                        has_initial_state,
+                        self.local_projection_size,
+                    ).unbind(0)
+                else:
+                    q_ns = _prefill_conv(q_ns, q_conv_state, q_conv_weight)
+                    k_ns = _prefill_conv(k_ns, k_conv_state, k_conv_weight)
+                    v_ns = _prefill_conv(v_ns, v_conv_state, v_conv_weight)
                 q_ns, k_ns, v_ns = (
                     rearrange(x, "n (h d) -> 1 n h d", d=self.head_dim)
                     for x in (q_ns, k_ns, v_ns)
                 )
+                if cp_step is not None:
+                    # PFCP: every local slice's initial state X_p from the
+                    # cross-rank scan, written into its state slot; the stock
+                    # prefill below resumes each slice from there.
+                    assert self.kda_prefill_backend == "flashkda"
+                    assert self._flashkda_buffer_specs is not None
+                    pf_cp.kda_layer_cp(
+                        self,
+                        conv_state=conv_state,
+                        recurrent_state=recurrent_state,
+                        mixed_qkv=None,
+                        state_indices=non_spec_state_indices_tensor,
+                        phase="scan",
+                        q=q_ns,
+                        k=k_ns,
+                        v=v_ns,
+                        g=g1_ns,
+                        beta=beta_ns,
+                        workspace=current_workspace_manager().get_simultaneous(
+                            *self._flashkda_buffer_specs
+                        )[3],
+                    )
 
                 assert non_spec_state_indices_tensor is not None
                 assert has_initial_state is not None
-                initial_state = gather_initial_states(
-                    recurrent_state,
-                    non_spec_state_indices_tensor,
-                    has_initial_state,
+                # The persistent prefill kernel reads and writes the state
+                # cache rows in place (no gather / row-scatter launches). It
+                # also exports prefill checkpoints: each one is a sequence
+                # boundary of its schedule (persistent_prefill).
+                inplace_state = (
+                    self.kda_prefill_backend == "flashkda"
+                    and self._frost
+                    and self._kda_persistent
+                    and m.non_spec_query_start_loc_cpu is not None
+                    and (checkpoint is None or checkpoint.offsets is not None)
+                )
+                initial_state = (
+                    None
+                    if inplace_state
+                    else gather_initial_states(
+                        recurrent_state,
+                        non_spec_state_indices_tensor,
+                        has_initial_state,
+                    )
                 )
                 if self.kda_prefill_backend == "flashkda":
                     assert self.gate_lower_bound is not None
@@ -1362,7 +1756,67 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                     )[:, : q_ns.shape[1]]
                     if non_spec_out is not None:
                         flashkda_out = non_spec_out
-                    if checkpoint is not None:
+                    seg_plan = (
+                        kda_segscan.make_plan(
+                            m.non_spec_query_start_loc_cpu,
+                            self.local_num_heads,
+                            q_ns.device,
+                            checkpoint.offsets if checkpoint is not None else None,
+                            sms=self._segscan_bufs.sms,
+                            max_parts=self._segscan_bufs.n,
+                        )
+                        if self._segscan_bufs is not None
+                        and m.non_spec_query_start_loc_cpu is not None
+                        and flashkda_out.is_contiguous()
+                        else None
+                    )
+                    if inplace_state and seg_plan is not None:
+                        # Segment-parallel route: it takes gathered states.
+                        inplace_state = False
+                        initial_state = gather_initial_states(
+                            recurrent_state,
+                            non_spec_state_indices_tensor,
+                            has_initial_state,
+                        )
+                    if (
+                        seg_plan is not None
+                        and seg_plan.num_seqs == initial_state.shape[0]
+                    ):
+                        num_sequences = initial_state.shape[0]
+                        final_state = final_state[:num_sequences]
+                        checkpoint_state = checkpoint_state[:num_sequences]
+                        kda_segscan.segmented_prefill(
+                            plan=seg_plan,
+                            bufs=self._segscan_bufs,  # type: ignore[arg-type]
+                            q=q_ns,
+                            k=k_ns,
+                            v=v_ns,
+                            g=g1_ns,
+                            beta=beta_ns,
+                            A_log=self.A_log,
+                            dt_bias=self.dt_bias,
+                            lower_bound=self.gate_lower_bound,
+                            initial_state=initial_state,
+                            out=flashkda_out,
+                            final_state=final_state,
+                            workspace=workspace,
+                            checkpoint_state=(
+                                checkpoint_state if checkpoint is not None else None
+                            ),
+                        )
+                        core_attn_out_non_spec = flashkda_out
+                        last_recurrent_state = final_state
+                        if checkpoint is not None:
+                            assert self._checkpoint_exporter is not None
+                            self._checkpoint_exporter.export(
+                                checkpoint,
+                                raw_qkv=ckpt_raw_qkv,
+                                conv_state=conv_state,
+                                recurrent_checkpoint=checkpoint_state,
+                                recurrent_state=recurrent_state,
+                                cu_seqlens=ckpt_cu_seqlens,
+                            )
+                    elif checkpoint is not None and not inplace_state:
                         assert non_spec_query_start_loc is not None
                         num_sequences = initial_state.shape[0]
                         assert checkpoint.checkpoint_offsets.shape == (num_sequences,)
@@ -1391,12 +1845,87 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         assert self._checkpoint_exporter is not None
                         self._checkpoint_exporter.export(
                             checkpoint,
-                            raw_qkv=mixed_qkv_ns,
+                            raw_qkv=ckpt_raw_qkv,
                             conv_state=conv_state,
                             recurrent_checkpoint=checkpoint_state,
                             recurrent_state=recurrent_state,
-                            cu_seqlens=non_spec_query_start_loc,
+                            cu_seqlens=ckpt_cu_seqlens,
                         )
+                    elif self._frost:
+                        if (
+                            self._kda_persistent
+                            and m.non_spec_query_start_loc_cpu is not None
+                        ):
+                            # Writes the core output into its core_attn_out
+                            # rows: every o_norm reads them there.
+                            _, last_recurrent_state = (
+                                specialized_prefill_kda.persistent_prefill(
+                                    q=q_ns,
+                                    k=k_ns,
+                                    v=v_ns,
+                                    g=g1_ns,
+                                    beta=beta_ns,
+                                    A_log=self.A_log,
+                                    dt_bias=self.dt_bias,
+                                    lower_bound=self.gate_lower_bound,
+                                    initial_state=initial_state,
+                                    cu_seqlens=non_spec_query_start_loc,
+                                    cu_seqlens_cpu=m.non_spec_query_start_loc_cpu,
+                                    state_cache=(
+                                        recurrent_state if inplace_state else None
+                                    ),
+                                    state_indices=non_spec_state_indices_tensor,
+                                    has_initial_state=has_initial_state,
+                                    out=flashkda_out,
+                                    step_memo=specialized_prefill_kda.step_memo_for(m),
+                                    checkpoint_offsets=(
+                                        checkpoint.offsets
+                                        if checkpoint is not None
+                                        else None
+                                    ),
+                                    checkpoint_out=(
+                                        checkpoint_state
+                                        if checkpoint is not None
+                                        else None
+                                    ),
+                                )
+                            )
+                            if checkpoint is not None:
+                                num_sequences = checkpoint.checkpoint_offsets.numel()
+                                assert self._checkpoint_exporter is not None
+                                self._checkpoint_exporter.export(
+                                    checkpoint,
+                                    raw_qkv=ckpt_raw_qkv,
+                                    conv_state=conv_state,
+                                    recurrent_checkpoint=checkpoint_state[
+                                        :num_sequences
+                                    ],
+                                    recurrent_state=recurrent_state,
+                                    cu_seqlens=ckpt_cu_seqlens,
+                                )
+                        else:
+                            frost_out, last_recurrent_state = (
+                                specialized_prefill_kda.frost_prefill(
+                                    q=q_ns,
+                                    k=k_ns,
+                                    v=v_ns,
+                                    g=g1_ns,
+                                    beta=beta_ns,
+                                    A_log=self.A_log,
+                                    dt_bias=self.dt_bias,
+                                    lower_bound=self.gate_lower_bound,
+                                    initial_state=initial_state,
+                                    cu_seqlens=non_spec_query_start_loc,
+                                )
+                            )
+                            if frost_out_feeds_o_norm(
+                                flashkda_out, core_attn_out, frost_out, o_mxfp8
+                            ):
+                                # Pure prefill: o_norm reads the FROST output.
+                                prefill_core_out = frost_out
+                            else:
+                                flashkda_out.copy_(frost_out)
+                        core_attn_out_non_spec = flashkda_out
                     else:
                         (
                             core_attn_out_non_spec,
@@ -1466,9 +1995,14 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
                         cu_seqlens=non_spec_query_start_loc,
                         out=non_spec_out,
                     )
-                recurrent_state[non_spec_state_indices_tensor] = (
-                    last_recurrent_state.to(recurrent_state.dtype)
-                )
+                # One row-copy launch (same result as the index_put_);
+                # in-place prefill already wrote the cache rows.
+                if last_recurrent_state is not None:
+                    prefill_glue.write_state_rows(
+                        recurrent_state,
+                        non_spec_state_indices_tensor,
+                        last_recurrent_state,
+                    )
             else:
                 # Pure non-speculative decode.
                 assert non_spec_state_indices_tensor is not None
@@ -1523,4 +2057,28 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
             assert core_attn_out_spec is not None
         # Triton normalizes in place, so this is a self-copy with no device
         # work. Keep it for the out-of-place native implementation.
-        core_attn_out.copy_(self.o_norm(core_attn_out, g2))
+        if (
+            o_mxfp8 is not None
+            and m.num_prefills > 0
+            and self.kda_prefill_backend == "flashkda"
+        ):
+            # Prefill: the HBM-rate gated o_norm + MXFP8 kernel (same layout
+            # contract as kda_norm, checked in forward()).
+            specialized_prefill_kda.o_norm_mxfp8(
+                prefill_core_out,
+                g2.flatten(-2),
+                self.o_norm.weight,
+                self.o_norm.eps,
+                o_mxfp8,
+            )
+        elif o_mxfp8 is not None:
+            # forward() checked kda_norm.supported for these tensors.
+            kda_norm.rmsnorm_gated_mxfp8(
+                core_attn_out, g2, self.o_norm.weight, self.o_norm.eps, out=o_mxfp8
+            )
+        elif kda_norm.supported(core_attn_out, g2, self.o_norm):
+            kda_norm.rmsnorm_gated_(
+                core_attn_out, g2, self.o_norm.weight, self.o_norm.eps
+            )
+        else:
+            core_attn_out.copy_(self.o_norm(core_attn_out, g2))

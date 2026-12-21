@@ -5,8 +5,8 @@
 import gc
 import os
 import time
-from collections.abc import Callable
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from fnmatch import filter as fnmatch_filter
 from types import NoneType
@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 import torch.nn as nn
+from torch.distributed import ReduceOp
 
 import vllm.envs as envs
 from vllm.config import (
@@ -53,9 +54,11 @@ from vllm.distributed.parallel_state import (
     get_pcp_group,
     get_pp_group,
     get_tp_group,
+    get_world_group,
     resume_device_comms,
     suspend_device_comms,
 )
+from vllm.distributed.utils import all_reduce_int
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
     WeightTransferEngineFactory,
@@ -83,6 +86,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
 from vllm.triton_utils import HAS_TRITON
+from vllm.utils.extensible_tensor import granule_size
 from vllm.utils.flashinfer import warn_if_flashinfer_kernels_missing
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.gpu_sync_debug import enable_gpu_sync_check, with_gpu_sync_check
@@ -94,6 +98,7 @@ from vllm.utils.mem_utils import (
     memory_profiling,
 )
 from vllm.utils.torch_utils import set_random_seed, set_torch_threads_for_runtime
+from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
@@ -103,6 +108,14 @@ from vllm.v1.outputs import (
     ModelRunnerOutput,
 )
 from vllm.v1.utils import compute_iteration_details, report_usage_stats
+from vllm.v1.worker.extensible_kv_cache import (
+    extend_kv_cache,
+    kv_cache_export_handle_types,
+    kv_cache_lent_for_weight_update,
+    measure_kv_cache_blocks,
+    pad_kv_cache_segments,
+    registers_kv_cache_memory,
+)
 from vllm.v1.worker.sentinel.gpu_worker_sentinel import WorkerSentinel
 from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
@@ -113,10 +126,20 @@ from vllm.v1.worker.workspace import init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
-from .gpu.warmup import warmup_kernels
+from .gpu.warmup import (
+    run_kv_cache_sizing_warmup,
+    serving_shape_warmup_kernels,
+    warmup_kernels,
+)
 from .utils import request_memory
 
 logger = init_logger(__name__)
+
+
+def _min_across_ranks(value: int) -> int:
+    """Minimum of value over the world group: every rank of this engine and of
+    those that run in lockstep with it (MoE data parallel, external launcher)."""
+    return all_reduce_int(get_world_group().cpu_group, value)
 
 
 def _num_workspace_lanes(vllm_config: VllmConfig, use_v2_model_runner: bool) -> int:
@@ -235,6 +258,10 @@ class Worker(WorkerBase):
         self.weight_transfer_engine: WeightTransferEngine | None = None
         self._weight_update_active = False
         self._weight_update_is_draft = False
+        # Set by the engine while a pause has emptied the KV cache.
+        self._kv_cache_reclaimable = False
+        # Keeps the KV cache lent to the active weight update until it ends.
+        self._weight_update_kv_cache_loan = ExitStack()
 
         # Worker profiler. Enabled and configured through profiler_config.
         # Profiler wrapper is created lazily in profile() when start is called,
@@ -317,6 +344,11 @@ class Worker(WorkerBase):
 
         if has_kv_transfer_group():
             get_kv_transfer_group().unregister_kv_caches()
+        # An extensible KV cache lives outside the allocator pool; keep its
+        # reservation so views and graphs stay valid.
+        extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+        if extensible_kv_cache is not None:
+            extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(level)
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
@@ -340,7 +372,12 @@ class Worker(WorkerBase):
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         self.sleep_mode_backend.resume(tags)
-        if has_kv_transfer_group() and (tags is None or "kv_cache" in tags):
+        wake_kv_cache = tags is None or "kv_cache" in tags
+        # Back the extensible KV cache before the connector re-registers it.
+        extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+        if extensible_kv_cache is not None and wake_kv_cache:
+            extensible_kv_cache.recommit()
+        if has_kv_transfer_group() and wake_kv_cache:
             get_kv_transfer_group().restore_kv_caches()
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             resume_device_comms()
@@ -369,6 +406,10 @@ class Worker(WorkerBase):
     def discard(self, tags: tuple[str, ...]) -> None:
         if has_kv_transfer_group() and "kv_cache" in tags:
             get_kv_transfer_group().unregister_kv_caches()
+        # Outside the allocator pool, like in sleep.
+        extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
+        if extensible_kv_cache is not None and "kv_cache" in tags:
+            extensible_kv_cache.release_physical()
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
@@ -535,19 +576,27 @@ class Worker(WorkerBase):
             torch.nn.functional.linear(x, x, x[0])
             del x
 
+            # Collect garbage, then freeze the startup heap so that later gc.collect()
+            # calls (weight loading, memory profiling, KV cache sizing) skip it. It is
+            # unfrozen by the first CUDA graph capture, or at the latest by
+            # compile_or_warm_up_model, which then refreezes the final heap.
+            freeze_gc_heap()
+
             # Now take memory snapshot after NCCL is initialized
-            gc.collect()
             torch.accelerator.empty_cache()
 
             # Weights from external model loader process
-            external_weight_memory = get_model_loader(
+            self.external_weight_memory = get_model_loader(
                 self.load_config
             ).get_external_weight_memory(self.vllm_config)
 
             # take current memory snapshot after external weights are ready
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
+            if self.cache_config.enable_extensible_kv_cache:
+                # Read as the final sizing reads the free memory it compares.
+                self.init_free_memory = current_platform.free_device_memory(self.device)
             self.requested_memory = request_memory(
-                init_snapshot, self.cache_config, external_weight_memory
+                init_snapshot, self.cache_config, self.external_weight_memory
             )
             logger.debug("worker init memory snapshot: %r", self.init_snapshot)
             logger.debug(
@@ -599,6 +648,17 @@ class Worker(WorkerBase):
     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
     # to hijack tensor allocation.
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        # Image-shipped builds of the in-tree torch extensions (before the
+        # JIT monitor's timing hook, which then wraps this lookup).
+        from vllm.utils.prebuilt_ext import install as install_prebuilt_ext
+
+        install_prebuilt_ext()
+        if self.vllm_config.kernel_config.enable_jit_warmup:
+            # Time every kernel compile from here on (model build, warmup,
+            # CUDA graph capture); activate() logs the startup summary.
+            from vllm.utils.jit_monitor import install_timing_hooks
+
+            install_timing_hooks()
         with (
             self._maybe_get_memory_pool_context(tag="weights"),
             set_current_vllm_config(self.vllm_config),
@@ -640,9 +700,32 @@ class Worker(WorkerBase):
             setattr(self.model_runner, config_name, new_config)
             setattr(self, config_name, new_config)
 
-    def reload_weights(self, *args, **kwargs) -> None:
-        with set_current_vllm_config(self.vllm_config):
-            self.model_runner.reload_weights(*args, **kwargs)
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
+        # Kernel-format weights are copied into place, needing no room.
+        kv_cache_loan = (
+            kv_cache_lent_for_weight_update(
+                getattr(self.model_runner, "extensible_kv_cache", None),
+                self.model_runner.get_model(),
+                reclaimable=self._kv_cache_reclaimable,
+                fail_if_short=True,
+            )
+            if is_checkpoint_format
+            else nullcontext()
+        )
+        with kv_cache_loan, set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_weights(
+                weights_iterator, weights_path, is_checkpoint_format
+            )
+
+    def set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
+        """Whether the KV cache holds nothing to keep, so that a weight update
+        may borrow its memory; see `EngineCore._set_kv_cache_reclaimable`."""
+        self._kv_cache_reclaimable = reclaimable
 
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
@@ -713,7 +796,23 @@ class Worker(WorkerBase):
         # the AMD-CI mem tests), and graph_pool_handle resolves to the same
         # torch.cuda handle the live capture path already uses on ROCm.
         cudagraph_memory_estimate = 0
-        if (current_platform.is_cuda_alike() or current_platform.is_xpu()) and (
+        # With VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 the
+        # estimate is never applied, yet the profiling pass still bootstraps a
+        # throwaway KV cache and captures graphs into it; on Kimi K3.1 decode that
+        # also runs the specialized decode's per-cache prepare (~150 s) a second
+        # time. K31_SKIP_UNAPPLIED_CG_PROFILE=1 skips that pass (KV size unchanged:
+        # the unapplied estimate never entered it; only the advisory log is lost).
+        skip_unapplied = (
+            not envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+            and os.environ.get("K31_SKIP_UNAPPLIED_CG_PROFILE", "0") == "1"
+        )
+        if skip_unapplied:
+            logger.info_once(
+                "CUDA graph memory profiling pass skipped "
+                "(VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0, "
+                "K31_SKIP_UNAPPLIED_CG_PROFILE=1)."
+            )
+        elif (current_platform.is_cuda_alike() or current_platform.is_xpu()) and (
             self.use_v2_model_runner
             or self.vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
         ):
@@ -763,7 +862,7 @@ class Worker(WorkerBase):
         logger.debug(
             "Initial free memory: %s GiB; Requested memory: %f (util), %s GiB",
             format_gib(self.init_snapshot.free_memory),
-            self.cache_config.gpu_memory_utilization,
+            self.cache_config.resolved_gpu_memory_utilization,
             format_gib(self.requested_memory),
         )
         logger.debug(
@@ -779,7 +878,7 @@ class Worker(WorkerBase):
 
         if cudagraph_memory_estimate > 0:
             total_mem = self.init_snapshot.total_memory
-            current_util = self.cache_config.gpu_memory_utilization
+            current_util = self.cache_config.resolved_gpu_memory_utilization
             cg_util_delta = cudagraph_memory_estimate / total_mem
             if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
                 equiv_util = round(current_util - cg_util_delta, 4)
@@ -887,18 +986,26 @@ class Worker(WorkerBase):
         # NOTE(Kuntai): This need to be done before `initialize_kv_cache`,
         # because `initialize_kv_cache` will inject kv cache groups not
         # related to kv cache connector (e.g. kv cache sharing layers).
-        ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
-
-        # If the connector provides a custom memory pool (e.g. Mooncake
-        # NVLink/BAREX), use it for KV cache allocation; otherwise fall
-        # back to the standard CuMem pool.
-        mem_pool_context = (
-            get_kv_transfer_group().get_mem_pool_context()
-            if has_kv_transfer_group()
-            else None
-        )
-        if mem_pool_context is None:
-            mem_pool_context = self._maybe_get_memory_pool_context(tag="kv_cache")
+        allocation_context = self._maybe_get_memory_pool_context(tag="kv_cache")
+        if self.cache_config.enable_extensible_kv_cache:
+            kv_cache_config = pad_kv_cache_segments(
+                kv_cache_config,
+                self.cache_config.get_resolved_kv_cache_layout(),
+                granule_size(torch.accelerator.current_device_index()),
+                registers_memory=registers_kv_cache_memory(self.vllm_config),
+            )
+            # The connector is created in `extend_kv_cache`, once the
+            # memory it registers is final.
+            self._kv_cache_config = kv_cache_config
+        else:
+            ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+            # If the connector provides a custom memory pool (e.g. Mooncake
+            # NVLink/BAREX), use it for KV cache allocation; otherwise fall
+            # back to the standard CuMem pool.
+            if has_kv_transfer_group():
+                mem_pool_context = get_kv_transfer_group().get_mem_pool_context()
+                if mem_pool_context is not None:
+                    allocation_context = mem_pool_context
 
         # Offload KV-init state, except on XPU, whose outermost pool would win.
         runtime_pool = (
@@ -907,10 +1014,27 @@ class Worker(WorkerBase):
             else self._maybe_get_memory_pool_context(tag="runtime")
         )
         with runtime_pool:
-            self.model_runner.initialize_kv_cache(
-                kv_cache_config,
-                kv_cache_allocation_context=mem_pool_context,
-            )
+            if self.cache_config.enable_extensible_kv_cache:
+                self._v2_model_runner().initialize_kv_cache(
+                    kv_cache_config,
+                    kv_cache_allocation_context=allocation_context,
+                    extensible=True,
+                )
+                # Warmup commits blocks as it goes; keep the profiled activation
+                # peak free for the steps it runs.
+                kv_cache = self._v2_model_runner().extensible_kv_cache
+                assert kv_cache is not None
+                kv_cache.reserved_headroom_bytes = getattr(
+                    self, "peak_activation_memory", 0
+                )
+                # Every rank must warm up the same shapes.
+                kv_cache.warmup_committable_blocks = _min_across_ranks(
+                    kv_cache.committable_blocks()
+                )
+            else:
+                self.model_runner.initialize_kv_cache(
+                    kv_cache_config, kv_cache_allocation_context=allocation_context
+                )
 
         # Build KV-zero metadata outside the CuMem pool so the bookkeeping
         # GPU tensors (seg_addrs, block-id buffers) use the standard PyTorch
@@ -932,15 +1056,52 @@ class Worker(WorkerBase):
             return None
         return connector.get_aligned_num_cpu_blocks()
 
+    def extensible_kv_cache_unsupported_reason(self) -> str | None:
+        # Every rank must reach the same decision: one that keeps the feature
+        # would wait in the block-count all-reduces for one that dropped it.
+        reason = vmm_unavailable_reason(kv_cache_export_handle_types(self.vllm_config))
+        if all_reduce_int(
+            get_world_group().cpu_group, int(reason is not None), ReduceOp.MAX
+        ):
+            return reason or "another rank cannot use it"
+        return None
+
+    def disable_extensible_kv_cache(self) -> None:
+        self.cache_config.enable_extensible_kv_cache = False
+        self.requested_memory = request_memory(
+            self.init_snapshot, self.cache_config, self.external_weight_memory
+        )
+
+    def _v2_model_runner(self) -> "GPUModelRunnerV2":
+        assert self.use_v2_model_runner
+        return cast("GPUModelRunnerV2", self.model_runner)
+
+    def extend_kv_cache(self, num_blocks: int) -> None:
+        """Commit the final size of an extensible KV cache."""
+        extend_kv_cache(self._v2_model_runner(), self._kv_cache_config, num_blocks)
+        self.cache_config.num_gpu_blocks = num_blocks
+
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
-        if not self.use_v2_model_runner:
-            return self._compile_or_warm_up_model()
-        # MRV2 warmup forwards record expert load like real ones.
-        with self.model_runner.eplb.suppress():  # type: ignore
-            return self._compile_or_warm_up_model()
+        from vllm.v1.attention.ops.cp_common import set_strict_arrival
+
+        try:
+            if not self.use_v2_model_runner:
+                return self._compile_or_warm_up_model()
+            # MRV2 warmup forwards record expert load like real ones.
+            with self.model_runner.eplb.suppress():  # type: ignore
+                return self._compile_or_warm_up_model()
+        finally:
+            # Start-up is over: direct CP collectives go back to one host
+            # barrier per arrival generation (cp_common.set_strict_arrival).
+            set_strict_arrival(False)
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
+        if self.cache_config.enable_extensible_kv_cache:
+            # Track the transient peak of the warmup steps themselves; they
+            # reach shapes (spec-decode drafts, encoder batches) profiling
+            # does not, and `measure_kv_cache_blocks` keeps that peak free.
+            torch.accelerator.reset_peak_memory_stats(self.device)
         warmup_sizes: list[int] = []
 
         if (
@@ -986,10 +1147,46 @@ class Worker(WorkerBase):
 
         if self.use_v2_model_runner:  # noqa: SIM102
             if self.vllm_config.kernel_config.enable_jit_warmup:
+                from vllm.v1.spec_decode import spec_mode
+
+                # Runtime spec-mode switch: compile the standard- and block-mode
+                # sampling kernels too (no-op unless the switch is armed).
+                spec_mode.warm_standard_mode(
+                    self.model_runner.rejection_sampler,
+                    self.vllm_config.speculative_config,
+                    lambda: (
+                        warmup_kernels(
+                            self.model_runner, self.execute_model, self.sample_tokens
+                        ),
+                        serving_shape_warmup_kernels(
+                            self.model_runner, self.execute_model, self.sample_tokens
+                        ),
+                    ),
+                )
                 # A workspace resize after capture frees what the graphs point at.
                 warmup_kernels(
                     self.model_runner, self.execute_model, self.sample_tokens
                 )
+                # Full-budget mixed serving steps, then a verification step
+                # that fails startup if any kernel still compiles.
+                serving_shape_warmup_kernels(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
+            elif self.cache_config.enable_extensible_kv_cache:
+                # An extensible KV cache is sized from the peak of these
+                # full-batch steps, so they also run when JIT warmup is off.
+                warmup_kernels(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
+            if self.cache_config.enable_extensible_kv_cache:
+                run_kv_cache_sizing_warmup(
+                    self._v2_model_runner(), self.execute_model, self.sample_tokens
+                )
+                # Measure before capture, whose persistent allocations would
+                # hide part of the peak from a later peak - current.
+                kv_cache = self._v2_model_runner().extensible_kv_cache
+                assert kv_cache is not None
+                kv_cache.record_transient_peak()
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -1049,7 +1246,7 @@ class Worker(WorkerBase):
                 f"({format_gib(self.init_snapshot.free_memory)}/"
                 f"{format_gib(self.init_snapshot.total_memory)} GiB) on startup. "
                 f"Desired GPU memory utilization is "
-                f"({self.cache_config.gpu_memory_utilization}, "
+                f"({self.cache_config.resolved_gpu_memory_utilization}, "
                 f"{format_gib(self.requested_memory)} GiB). "
                 f"Actual usage is {format_gib(self.total_consumed)} "
                 f"GiB for consumed memory (weights + non-torch), "
@@ -1112,8 +1309,10 @@ class Worker(WorkerBase):
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
 
-        # Freeze the worker heap so the GC won't scan static objects
-        # (model weights, KV caches, CUDA graphs) during inference.
+        # Unfreeze and run GC (also frees cyclic garbage objects since init_device),
+        # then refreeze so that GC won't scan static objects (model weights, KV caches,
+        # CUDA graphs) during inference.
+        gc.unfreeze()
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
 
@@ -1121,9 +1320,25 @@ class Worker(WorkerBase):
         # gate so subsequent `execute_model` / `sample_tokens` calls enforce it.
         enable_gpu_sync_check()
 
+        num_kv_blocks = None
+        if self.cache_config.enable_extensible_kv_cache:
+            kv_cache = self._v2_model_runner().extensible_kv_cache
+            assert kv_cache is not None
+            # Every rank must size the KV cache identically.
+            num_kv_blocks = _min_across_ranks(
+                measure_kv_cache_blocks(
+                    kv_cache,
+                    self.vllm_config,
+                    self.device,
+                    init_free_memory=self.init_free_memory,
+                    requested_memory=int(self.requested_memory),
+                )
+            )
+
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
             encoder=self.compilation_config.encoder_compilation_time,
+            num_kv_blocks=num_kv_blocks,
         )
 
     def _maybe_activate_jit_monitor(self) -> None:
@@ -1163,6 +1378,30 @@ class Worker(WorkerBase):
 
     def get_model(self) -> nn.Module:
         return self.model_runner.get_model()
+
+    def set_spec_mode(
+        self, mode: str, acceptance_length: float | None, step: int
+    ) -> str:
+        """Runtime spec-mode switch (vllm/v1/spec_decode/spec_mode.py), sent by the
+        engine core between two steps to every worker. Returns this rank's line."""
+        from vllm.v1.spec_decode import spec_mode
+
+        spec = self.vllm_config.speculative_config
+        if not self.use_v2_model_runner and spec.draft_sample_method == "probabilistic":
+            # The V1 proposer computes draft probs only for a standard-mode launch.
+            raise RuntimeError(
+                "SPEC-MODE switch refused: the V1 model runner with probabilistic "
+                "drafts cannot switch modes at runtime"
+            )
+        sampler = getattr(self.model_runner, "rejection_sampler", None)
+        assert sampler is not None, "set_spec_mode without a rejection sampler"
+        rates = None
+        if mode == "synthetic":
+            rates = spec_mode.rates_for(spec, acceptance_length)
+        # Synthetic: always (re)write the rates (the launch AL, or the new one).
+        sampler.set_spec_mode(mode, rates)
+        al = 1.0 + sum(rates) if rates is not None else None
+        return spec_mode.switch_line(mode, al, step)
 
     def get_draft_model(self) -> nn.Module | None:
         return self.model_runner.get_draft_model()
@@ -1589,6 +1828,16 @@ class Worker(WorkerBase):
             if draft_model is not None:
                 restore_quantized_lm_heads(draft_model, refresh=False)
             raise
+        # Engines may receive kernel-format weights, needing no room; so warn
+        # rather than fail when short.
+        self._weight_update_kv_cache_loan.enter_context(
+            kv_cache_lent_for_weight_update(
+                getattr(self.model_runner, "extensible_kv_cache", None),
+                draft_model or self.model_runner.get_model(),
+                reclaimable=self._kv_cache_reclaimable,
+                fail_if_short=False,
+            )
+        )
         self._weight_update_active = True
         self._weight_update_is_draft = is_draft
 
@@ -1647,6 +1896,7 @@ class Worker(WorkerBase):
             self.weight_transfer_engine.finish_weight_update()
             self.weight_transfer_engine.reset_weight_update_target()
             self._weight_update_active = False
+            self._weight_update_kv_cache_loan.close()
             if self._weight_update_is_draft and (
                 (draft_model := self.get_draft_model()) is not None
             ):

@@ -22,7 +22,10 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
     VllmTritonJitKernel,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
+from vllm.v1.attention.backends.utils import dcp_local_to_global_index
 
 
 def _dcp_merge_topk_and_interleave(vllm_config: Any) -> tuple[int, int]:
@@ -41,18 +44,29 @@ def _dcp_merge_topk_and_interleave(vllm_config: Any) -> tuple[int, int]:
     return topk, cp_interleave
 
 
+def dcp_topk_id_bits(num_positions: int) -> int:
+    """Bits that hold every candidate id (a position below num_positions)."""
+    return max(1, min(32, (num_positions - 1).bit_length()))
+
+
 def stable_topk_from_gathered_candidates_cutedsl(
     gathered: torch.Tensor,
     topk: int,
     out: torch.Tensor | None = None,
+    score_bits: int = 32,
+    id_bits: int = 32,
 ) -> torch.Tensor:
+    """`score_bits`: high score bits that rank (16 for upcast BF16 logits).
+    `id_bits`: bits that hold every token id."""
     if out is None:
         out = torch.empty(
             (gathered.shape[0], topk),
             dtype=torch.int32,
             device=gathered.device,
         )
-    _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL(gathered, out, topk=topk)
+    _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL(
+        gathered, out, topk=topk, score_bits=score_bits, id_bits=id_bits
+    )
     return out
 
 
@@ -92,9 +106,14 @@ def pack_dcp_topk_candidates_cutedsl(
 class PackDCPTopkCandidatesKernel(
     VllmTritonJitKernel["PackDCPTopkCandidatesKernel.CompileKey"]
 ):
+    # dcp_rank is a runtime scalar, not part of the key: it only offsets the
+    # global ids (dcp_local_to_global_index), so one variant serves every DCP
+    # rank and each rank's warmup compiles exactly the variants it launches.
+    # Keying it compiled a variant per rank that warmup could not name without
+    # the DCP group (seen as post-ready compiles on TP16=DCP16 decode).
     @dataclass(frozen=True)
     class CompileKey:
-        dcp_rank: int
+        logits_dtype: torch.dtype
         dcp_world_size: int
         cp_interleave: int
         has_row_starts: bool
@@ -114,6 +133,7 @@ class PackDCPTopkCandidatesKernel(
             "packed_stride1",
             "packed_stride2",
             "num_cols",
+            "dcp_rank",
         ]
     )
     def kernel(
@@ -129,7 +149,7 @@ class PackDCPTopkCandidatesKernel(
         packed_stride1,
         packed_stride2,
         num_cols,
-        DCP_RANK: tl.constexpr,
+        dcp_rank,
         DCP_WORLD_SIZE: tl.constexpr,
         CP_INTERLEAVE: tl.constexpr,
         HAS_ROW_STARTS: tl.constexpr,
@@ -161,10 +181,8 @@ class PackDCPTopkCandidatesKernel(
             other=-float("inf"),
         )
 
-        global_id = (
-            (safe_local_idx // CP_INTERLEAVE) * (DCP_WORLD_SIZE * CP_INTERLEAVE)
-            + DCP_RANK * CP_INTERLEAVE
-            + safe_local_idx % CP_INTERLEAVE
+        global_id = dcp_local_to_global_index(
+            safe_local_idx, dcp_rank, DCP_WORLD_SIZE, CP_INTERLEAVE
         )
         global_id = tl.where(valid, global_id, -1)
 
@@ -175,11 +193,13 @@ class PackDCPTopkCandidatesKernel(
     def dispatch(  # type: ignore[override]
         self,
         *,
+        logits_dtype: torch.dtype,
         has_row_starts: bool,
         **compile_key_fields: int,
     ) -> CompileKey:
         return self.CompileKey(
             **compile_key_fields,
+            logits_dtype=logits_dtype,
             has_row_starts=has_row_starts,
         )
 
@@ -191,15 +211,13 @@ class PackDCPTopkCandidatesKernel(
         if topk <= 0:
             return []
 
-        try:
-            from vllm.distributed.parallel_state import get_dcp_group
-
-            dcp_rank = get_dcp_group().rank_in_group
-        except Exception:
-            dcp_rank = 0
-
+        # The merge sees FP32 logits everywhere and, on SM100, also the BF16
+        # MQA logits that the top-k keeps.
+        logits_dtypes: tuple[torch.dtype, ...] = (torch.float32,)
+        if current_platform.is_device_capability_family(100):
+            logits_dtypes += (torch.bfloat16,)
         return self._trace_dispatch(self.dispatch)(
-            dcp_rank=dcp_rank,
+            logits_dtype=logits_dtypes,
             dcp_world_size=dcp_world_size,
             cp_interleave=cp_interleave,
             has_row_starts=(False, True),
@@ -211,7 +229,7 @@ class PackDCPTopkCandidatesKernel(
         fp32_ptr = TritonWarmupTensor(torch.float32)
         int32_ptr = TritonWarmupTensor(torch.int32)
         return dict(
-            logits=fp32_ptr,
+            logits=TritonWarmupTensor(compile_key.logits_dtype),
             topk_indices=TritonWarmupTensor(torch.int32, shape=(1, compile_key.topk)),
             packed=fp32_ptr,
             row_starts_arg=int32_ptr,
@@ -223,7 +241,7 @@ class PackDCPTopkCandidatesKernel(
             packed_stride1=1,
             packed_stride2=1,
             num_cols=1,
-            dcp_rank=compile_key.dcp_rank,
+            dcp_rank=0,
             dcp_world_size=compile_key.dcp_world_size,
             cp_interleave=compile_key.cp_interleave,
             has_row_starts=compile_key.has_row_starts,
@@ -257,7 +275,6 @@ class PackDCPTopkCandidatesKernel(
         grid = (topk_indices.shape[0], triton.cdiv(topk, block_size))
         return grid, dict(
             row_starts=row_starts_arg,
-            DCP_RANK=dcp_rank,
             DCP_WORLD_SIZE=dcp_world_size,
             CP_INTERLEAVE=cp_interleave,
             HAS_ROW_STARTS=has_row_starts,
@@ -274,8 +291,6 @@ class StableTopKFromGatheredCandidatesKernel(
     hist_bins = 2048
     radix_bits = (hist_bins - 1).bit_length()
     key_bits = Uint64.width
-    radix_passes = (key_bits + radix_bits - 1) // radix_bits
-    final_radix_bits = key_bits - radix_bits * (radix_passes - 1)
     hist_chunks = (hist_bins + tb_size - 1) // tb_size
     warps_per_block = tb_size // cute.arch.WARP_SIZE
 
@@ -283,6 +298,11 @@ class StableTopKFromGatheredCandidatesKernel(
     class CompileKey:
         topk: int
         num_candidates: int
+        # The key holds the top score_bits of the score (16 for upcast BF16
+        # logits, whose low half is zero) and the id_bits that hold every
+        # token id, so the radix never spends a pass on constant bits.
+        score_bits: int = 32
+        id_bits: int = 32
 
     @staticmethod
     def kernel(compile_key: CompileKey) -> Any:
@@ -290,8 +310,14 @@ class StableTopKFromGatheredCandidatesKernel(
         hist_bins = StableTopKFromGatheredCandidatesKernel.hist_bins
         radix_bits = StableTopKFromGatheredCandidatesKernel.radix_bits
         key_bits = StableTopKFromGatheredCandidatesKernel.key_bits
-        radix_passes = StableTopKFromGatheredCandidatesKernel.radix_passes
-        final_radix_bits = StableTopKFromGatheredCandidatesKernel.final_radix_bits
+        score_bits = compile_key.score_bits
+        id_bits = compile_key.id_bits
+        assert 0 < score_bits <= 32 and 0 < id_bits <= 32
+        used_bits = score_bits + id_bits
+        radix_passes = (used_bits + radix_bits - 1) // radix_bits
+        final_radix_bits = used_bits - radix_bits * (radix_passes - 1)
+        id_shift = key_bits - used_bits
+        id_mask = (1 << id_bits) - 1
         hist_chunks = StableTopKFromGatheredCandidatesKernel.hist_chunks
         warps_per_block = StableTopKFromGatheredCandidatesKernel.warps_per_block
         topk = compile_key.topk
@@ -356,8 +382,10 @@ class StableTopKFromGatheredCandidatesKernel(
             mask = Uint32(0x80000000)
             if (bits & Uint32(0x80000000)) != Uint32(0):
                 mask = Uint32(0xFFFFFFFF)
-            score_key = Uint64(bits ^ mask) << Uint64(32)
-            id_key = Uint64(~Uint32(token_id))
+            score_key = Uint64((bits ^ mask) >> Uint32(32 - score_bits)) << Uint64(
+                key_bits - score_bits
+            )
+            id_key = Uint64(~Uint32(token_id) & Uint32(id_mask)) << Uint64(id_shift)
             key = score_key | id_key
             if token_id < Int32(0):
                 key = Uint64(0)
@@ -398,7 +426,10 @@ class StableTopKFromGatheredCandidatesKernel(
 
             prefix_bits = step * Int32(radix_bits)
             num_bins = 1 << bits
-            block_scan_iterations = (num_bins + tb_size - 1) // tb_size
+            # Narrow final passes still scan whole tb_size slices; bins at or
+            # above num_bins stay zero.
+            scan_bins = max(num_bins, tb_size)
+            block_scan_iterations = scan_bins // tb_size
             shift = Int32(key_bits) - prefix_bits - Int32(bits)
             bin_mask = Uint64(num_bins - 1)
             prefix = prefix_smem.load()
@@ -429,7 +460,7 @@ class StableTopKFromGatheredCandidatesKernel(
             iter = Int32(0)
             threshold_found = threshold_found_smem.load()
             while threshold_found == Int32(0) and iter < Int32(block_scan_iterations):
-                bin_idx = Int32(num_bins - 1) - (iter * Int32(tb_size) + tid)
+                bin_idx = Int32(scan_bins - 1) - (iter * Int32(tb_size) + tid)
                 count = hist_smem[bin_idx]
                 chunk_inclusive = block_scan_inclusive_i32(
                     count,
@@ -460,6 +491,12 @@ class StableTopKFromGatheredCandidatesKernel(
 
             threshold = threshold_bin_smem.load()
             should_include_threshold = include_threshold_bin_smem.load() != Int32(0)
+            # Emit the selected keys at fixed positions (thread-major, then key
+            # order): a block scan of the per-thread counts, not an atomic slot
+            # counter, whose order changes per call. The sparse MLA consumer is
+            # order-sensitive, so an atomic order made DCP prefill steps
+            # without ShardQ non-reproducible.
+            num_selected = Int32(0)
             for key_idx in cutlass.range_constexpr(keys_per_thread):
                 key = keys[key_idx]
                 if prefix_matches(key, prefix, prefix_bits):
@@ -468,14 +505,35 @@ class StableTopKFromGatheredCandidatesKernel(
                     if should_include_threshold:
                         selected = selected or bin_idx == threshold
                     if selected:
-                        dst = cute.arch.atomic_add(
-                            committed_count_smem,
-                            Int32(1),
-                            sem="relaxed",
-                            scope="cta",
-                        )
+                        num_selected += Int32(1)
+            committed = committed_count_smem.load()
+            selected_inclusive = block_scan_inclusive_i32(
+                num_selected,
+                lane,
+                warp_id,
+                warp_totals_smem,
+                warps_per_block,
+            )
+            dst = committed + selected_inclusive - num_selected
+            for key_idx in cutlass.range_constexpr(keys_per_thread):
+                key = keys[key_idx]
+                if prefix_matches(key, prefix, prefix_bits):
+                    bin_idx = Int32((key >> Uint64(shift)) & bin_mask)
+                    selected = bin_idx > threshold
+                    if should_include_threshold:
+                        selected = selected or bin_idx == threshold
+                    if selected:
                         if dst < Int32(topk):
-                            output[dst] = recast_val(~Uint32(key), Int32)
+                            # Padding keys are 0 and decode to -1.
+                            token_id = Int32(-1)
+                            if key != Uint64(0):
+                                id_key = Uint32(key >> Uint64(id_shift))
+                                token_id = recast_val(~id_key & Uint32(id_mask), Int32)
+                            output[dst] = token_id
+                        dst += Int32(1)
+            # Every thread has read committed_count above (the scan synced).
+            if tid == Int32(tb_size - 1):
+                committed_count_smem.store(committed + selected_inclusive)
             cute.arch.sync_threads()
 
             pass_finished = include_threshold_bin_smem.load()
@@ -563,9 +621,15 @@ class StableTopKFromGatheredCandidatesKernel(
         topk, _ = _dcp_merge_topk_and_interleave(vllm_config)
         if topk <= 0:
             return []
+        model_config = vllm_config.model_config
+        kpool = getattr(model_config.hf_text_config, "index_kpool", None) or 1
         return self._trace_dispatch(self.dispatch)(
             topk=topk,
             num_candidates=topk * dcp_world_size,
+            # SM100 MQA logits are BF16, upcast for the top-k.
+            score_bits=16 if mqa_logits_use_mx_scales() else 32,
+            # Candidate ids are positions (pool ids for kpool) in max_model_len.
+            id_bits=dcp_topk_id_bits(model_config.max_model_len // kpool),
         )
 
     def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
@@ -590,13 +654,27 @@ class StableTopKFromGatheredCandidatesKernel(
         out: torch.Tensor,
         *,
         topk: int,
+        score_bits: int = 32,
+        id_bits: int = 32,
     ) -> CuTeDSLLaunchSpec[CompileKey]:
         compile_key = self.dispatch(
             topk=topk,
             num_candidates=gathered.shape[1],
+            score_bits=score_bits,
+            id_bits=id_bits,
         )
         return compile_key, (gathered, out)
 
 
 _PACK_DCP_TOPK_CANDIDATES_KERNEL = PackDCPTopkCandidatesKernel()
 _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL = StableTopKFromGatheredCandidatesKernel()
+
+
+def register_dcp_candidate_merge_warmup() -> None:
+    """Register the generic DCP top-k merge kernels (candidate pack + stable
+    top-k) for JIT warmup. Every indexer that can reach
+    ``_merge_dcp_topk_global`` on CUDA with DCP > 1 must call this at
+    construction: decode steps above the one-round merge's row cap and
+    prefill chunks outside the histogram merge take that path."""
+    _PACK_DCP_TOPK_CANDIDATES_KERNEL.register_warmup()
+    _STABLE_TOPK_FROM_GATHERED_CANDIDATES_KERNEL.register_warmup()

@@ -2,10 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """KV-Cache Utilities."""
 
+import atexit
+import base64
 import copy
 import hashlib
 import math
 import os
+import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import (
@@ -166,16 +169,16 @@ class KVCacheBlock:
     block_id: int
     # Reference count.
     ref_cnt: int = 0
-    # Deferred frees may contain blocks from multiple pools.
-    pool: "BlockPool | None" = field(
+    # Deferred frees may contain blocks from multiple pools. Weak to avoid ref cycles.
+    pool: "weakref.ref[BlockPool] | None" = field(
         default=None, repr=False, compare=False, kw_only=True
     )
     # The hash key (block hash + group id) of the block, only available
     # when the block is full and cached.
-    _block_hash: BlockHashWithGroupId | None = None
-    # Number of prefix tokens covered by _block_hash. For full blocks this is
+    block_hash: BlockHashWithGroupId | None = None
+    # Number of prefix tokens covered by block_hash. For full blocks this is
     # the full block boundary; partial entries can end inside a cache block.
-    _block_hash_num_tokens: int | None = None
+    block_hash_num_tokens: int | None = None
 
     # Used to construct a doubly linked list for free blocks.
     # These two attributes should only be manipulated by FreeKVCacheBlockQueue.
@@ -185,29 +188,25 @@ class KVCacheBlock:
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
 
-    @property
-    def block_hash(self) -> BlockHashWithGroupId | None:
-        return self._block_hash
-
-    @property
-    def block_hash_num_tokens(self) -> int | None:
-        return self._block_hash_num_tokens
+    # BlockFreeClock epoch of the block's last return to its pool (-1: never
+    # returned, or returned by a fenced free). See block_pool.BlockFreeClock.
+    free_epoch: int = field(default=-1, repr=False, compare=False)
 
     def set_block_hash(
         self,
         block_hash: BlockHashWithGroupId,
         num_tokens: int | None = None,
     ) -> None:
-        assert self.block_hash is None and self._block_hash_num_tokens is None, (
+        assert self.block_hash is None and self.block_hash_num_tokens is None, (
             "The block already has a hash. This should not happen."
         )
-        self._block_hash = block_hash
-        self._block_hash_num_tokens = num_tokens
+        self.block_hash = block_hash
+        self.block_hash_num_tokens = num_tokens
 
     def reset_hash(self):
         """Reset the block hash when the block is evicted."""
-        self._block_hash = None
-        self._block_hash_num_tokens = None
+        self.block_hash = None
+        self.block_hash_num_tokens = None
 
     def __repr__(self) -> str:
         # Use block_id instead of KVCacheBlock object to avoid calling __repr__
@@ -217,8 +216,8 @@ class KVCacheBlock:
         return (
             f"KVCacheBlock(block_id={self.block_id}, "
             f"ref_cnt={self.ref_cnt}, "
-            f"_block_hash={self._block_hash!r}, "
-            f"_block_hash_num_tokens={self._block_hash_num_tokens}, "
+            f"block_hash={self.block_hash!r}, "
+            f"block_hash_num_tokens={self.block_hash_num_tokens}, "
             f"prev_free_block={prev_block_id}, "
             f"next_free_block={next_block_id})"
         )
@@ -251,8 +250,21 @@ def trim_null_head(blocks: _BlockSeq) -> _BlockSeq:
 
 
 class KVCacheBlockCopy(NamedTuple):
+    """Copy one KV cache block's contents into another before the forward.
+
+    ``group_id`` is the KV cache group that owns the block. The worker then
+    copies only that group's views, so other groups' views overlaid on the same
+    page cannot clip or widen the copy. -1 copies the block's page in every
+    view. ``num_tokens`` > 0 bounds the copy to the block's leading positions
+    that hold valid KV, in scheduler units (all DCP ranks together). The rest
+    of the destination keeps its alloc-time zeros, not the source's later KV.
+    0 copies the whole block.
+    """
+
     src_block_id: int
     dst_block_id: int
+    group_id: int = -1
+    num_tokens: int = 0
 
 
 class FreeKVCacheBlockQueue:
@@ -454,6 +466,22 @@ class FreeKVCacheBlockQueue:
         prev_block.next_free_block = first_block
         first_block.prev_free_block = prev_block
 
+        self.num_free_blocks += len(blocks)
+
+    def insert_n_after(self, anchor: KVCacheBlock, blocks: list[KVCacheBlock]) -> None:
+        """Insert blocks, in order, right after ``anchor``: the fake head or a
+        block in the free list."""
+        if not blocks:
+            return
+        after = anchor.next_free_block
+        assert after is not None, "anchor must be the fake head or a free block"
+        prev_block = anchor
+        for block in blocks:
+            block.prev_free_block = prev_block
+            prev_block.next_free_block = block
+            prev_block = block
+        prev_block.next_free_block = after
+        after.prev_free_block = prev_block
         self.num_free_blocks += len(blocks)
 
     def append_n(self, blocks: list[KVCacheBlock]) -> None:
@@ -950,6 +978,140 @@ def resolve_cache_hit_alignment_tokens(
     return scheduler_block_size
 
 
+# P/D block-hash handover: a KV producer adds its block hashes of the prompt to
+# the kv_transfer_params it returns, so the consumer does not hash the whole
+# prompt again (a long prompt costs milliseconds of GIL-held work per request).
+REMOTE_BLOCK_HASHES_KEY = "block_hashes"
+REMOTE_BLOCK_HASH_FP_KEY = "block_hash_fp"
+_remote_hash_counts: dict[str, int] = {}
+
+
+def block_hash_fingerprint(
+    caching_hash_fn: Callable[[Any], bytes], hash_block_size: int, request: Request
+) -> str:
+    """Everything a block hash chain depends on besides the token ids and the
+    per-block extra keys that the witness check re-derives: the algorithm, the
+    block size, the chain root (NONE_HASH, from the hash seed) and the
+    first-block cache salt."""
+    name = getattr(caching_hash_fn, "__name__", repr(caching_hash_fn))
+    return f"{name}/{hash_block_size}/{NONE_HASH.hex()}/{request.cache_salt or ''}"
+
+
+def export_block_hashes(
+    request: Request, hash_block_size: int, caching_hash_fn: Callable[[Any], bytes]
+) -> dict[str, str]:
+    """kv_transfer_params entries with the request's prompt block hashes, or
+    none if it has none to give (multimodal and prompt-embeds hashes are not
+    handed over)."""
+    n = min(len(request.block_hashes), request.num_prompt_tokens // hash_block_size)
+    if n <= 0 or request.mm_features or request.prompt_embeds is not None:
+        _count_remote_hashes("not exported")
+        return {}
+    _count_remote_hashes("exported")
+    return {
+        REMOTE_BLOCK_HASHES_KEY: base64.b64encode(
+            b"".join(request.block_hashes[:n])
+        ).decode("ascii"),
+        REMOTE_BLOCK_HASH_FP_KEY: block_hash_fingerprint(
+            caching_hash_fn, hash_block_size, request
+        ),
+    }
+
+
+_HANDOVER_KEYS = ("adopted", "exported", "not exported")
+
+
+def _remote_hash_summary() -> str:
+    c = _remote_hash_counts
+    reasons = {k: v for k, v in c.items() if k not in _HANDOVER_KEYS}
+    return (
+        f"pd-block-hashes: adopted {c.get('adopted', 0)} / fallback "
+        f"{sum(reasons.values())} ({', '.join(f'{k} {v}' for k, v in reasons.items())})"
+        f"; exported {c.get('exported', 0)}, not exported {c.get('not exported', 0)}"
+    )
+
+
+def _count_remote_hashes(key: str) -> int:
+    """Count one handover outcome; log the per-process summary on the first
+    event and then every 1000 events (and at exit)."""
+    count = _remote_hash_counts.get(key, 0) + 1
+    _remote_hash_counts[key] = count
+    total = sum(_remote_hash_counts.values())
+    if total == 1 or total % 1000 == 0:
+        logger.info("%s", _remote_hash_summary())
+    return count
+
+
+@atexit.register
+def _log_remote_hash_counts() -> None:
+    if _remote_hash_counts:
+        logger.info("%s", _remote_hash_summary())
+
+
+def _remote_hashes_not_adopted(request: Request, reason: str) -> list[BlockHash]:
+    count = _count_remote_hashes(reason)
+    if count == 1 or count % 1000 == 0:
+        logger.warning(
+            "Not adopting the KV producer's block hashes for request %s (%s; %d "
+            "so far): computing them locally. Adopted so far: %d.",
+            request.request_id,
+            reason,
+            count,
+            _remote_hash_counts.get("adopted", 0),
+        )
+    return []
+
+
+def adopt_remote_block_hashes(
+    request: Request,
+    hash_block_size: int,
+    caching_hash_fn: Callable[[Any], bytes],
+    num_hash_lookahead_tokens: int = 0,
+) -> list[BlockHash]:
+    """The producer's block hashes of this request's prompt, if they are
+    exactly what this process computes: same fingerprint, no more blocks than
+    this request has, and the last block's hash recomputed here from its
+    parent matches. Otherwise [] (the caller hashes everything) and a warning."""
+    params = request.kv_transfer_params
+    encoded = params.get(REMOTE_BLOCK_HASHES_KEY) if params else None
+    if encoded is None:
+        return []
+    if (
+        num_hash_lookahead_tokens
+        or request.mm_features
+        or request.prompt_embeds is not None
+    ):
+        return _remote_hashes_not_adopted(request, "unsupported hash keys")
+    fingerprint = block_hash_fingerprint(caching_hash_fn, hash_block_size, request)
+    if params.get(REMOTE_BLOCK_HASH_FP_KEY) != fingerprint:
+        return _remote_hashes_not_adopted(request, "fingerprint mismatch")
+    size = len(NONE_HASH)
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        return _remote_hashes_not_adopted(request, "malformed")
+    n = len(raw) // size
+    if n == 0 or len(raw) != n * size:
+        return _remote_hashes_not_adopted(request, "malformed")
+    if n * hash_block_size > request.num_tokens:
+        return _remote_hashes_not_adopted(request, "more blocks than tokens")
+    hashes = [BlockHash(raw[i * size : (i + 1) * size]) for i in range(n)]
+    start = (n - 1) * hash_block_size
+    extra_keys, _ = generate_block_hash_extra_keys(
+        request, start, start + hash_block_size, 0
+    )
+    witness = hash_block_tokens(
+        caching_hash_fn,
+        hashes[-2] if n > 1 else None,
+        request.all_token_ids[start : start + hash_block_size],
+        extra_keys,
+    )
+    if witness != hashes[-1]:
+        return _remote_hashes_not_adopted(request, "witness mismatch")
+    _count_remote_hashes("adopted")
+    return hashes
+
+
 def get_request_block_hasher(
     hash_block_size: int,
     caching_hash_fn: Callable[[Any], bytes],
@@ -971,12 +1133,20 @@ def get_request_block_hasher(
     """
 
     def request_block_hasher(request: Request) -> list[BlockHash]:
-        start_token_idx = len(request.block_hashes) * hash_block_size
+        # P/D: a request handed over by a KV producer may carry the producer's
+        # hashes of the same prompt; adopt them once verified (exact: they are
+        # what this function computes), then hash only the blocks after them.
+        adopted: list[BlockHash] = []
+        if not request.block_hashes and request.kv_transfer_params:
+            adopted = adopt_remote_block_hashes(
+                request, hash_block_size, caching_hash_fn, num_hash_lookahead_tokens
+            )
+        start_token_idx = (len(request.block_hashes) + len(adopted)) * hash_block_size
         num_tokens = request.num_tokens - num_hash_lookahead_tokens
 
         if start_token_idx + hash_block_size > num_tokens:
             # Early stop when there no new full blocks created.
-            return []
+            return adopted
 
         curr_mm_idx = 0
         mm_features = request.mm_features
@@ -989,10 +1159,13 @@ def get_request_block_hasher(
                     start_token_idx + hash_block_size,
                 )
 
-        prev_block_hash_value = (
-            request.block_hashes[-1] if request.block_hashes else None
-        )
-        new_block_hashes: list[BlockHash] = []
+        if adopted:
+            prev_block_hash_value = adopted[-1]
+        else:
+            prev_block_hash_value = (
+                request.block_hashes[-1] if request.block_hashes else None
+            )
+        new_block_hashes: list[BlockHash] = adopted
         while True:
             end_token_idx = start_token_idx + hash_block_size
             if end_token_idx > num_tokens:
@@ -1072,19 +1245,46 @@ def get_max_concurrency_for_kv_cache_config(
     call sites agree.
 
     Host groups use a separate pool; the smaller concurrency limit applies.
+
+    DSA-DP regions (``dsa_dp_regions.py``): a request's DSA blocks come from
+    its owner card's region (``dsa_dp_num_regions`` of ``dsa_dp_region_blocks``)
+    and its other blocks from the shared region, whose block 0 is the null
+    block; the smaller limit applies.
     """
+    dsa_ids = (
+        set(kv_cache_config.dsa_dp_group_ids)
+        if kv_cache_config.dsa_dp_num_regions
+        else set()
+    )
     num_blocks_per_request = 0
+    dsa_blocks_per_request = 0
     host_blocks_per_request = 0
-    for group in kv_cache_config.kv_cache_groups:
+    for i, group in enumerate(kv_cache_config.kv_cache_groups):
         required = cdiv(
-            group.kv_cache_spec.max_memory_usage_bytes(vllm_config),
-            group.kv_cache_spec.page_size_bytes,
+            cdiv(
+                group.kv_cache_spec.max_memory_usage_bytes(vllm_config),
+                group.kv_cache_spec.page_size_bytes,
+            ),
+            group.blocks_per_pool_block,
         )
         if group.host_resident:
             host_blocks_per_request += required
+        elif i in dsa_ids:
+            dsa_blocks_per_request += required
         else:
             num_blocks_per_request += required
-    limits = [kv_cache_config.num_blocks / num_blocks_per_request]
+    if dsa_ids:
+        limits = [
+            kv_cache_config.dsa_dp_num_regions
+            * kv_cache_config.dsa_dp_region_blocks
+            / dsa_blocks_per_request
+        ]
+        if num_blocks_per_request:
+            limits.append(
+                (kv_cache_config.dsa_dp_shared_blocks - 1) / num_blocks_per_request
+            )
+    else:
+        limits = [kv_cache_config.num_blocks / num_blocks_per_request]
     if host_blocks_per_request:
         assert kv_cache_config.hisparse_host_num_blocks is not None
         limits.append(

@@ -67,6 +67,7 @@ from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.executor import Executor
 from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceResult
 from vllm.v1.kv_hints import KvHintsEnvelope
+from vllm.v1.metrics import felog
 from vllm.v1.metrics.loggers import (
     StatLoggerFactory,
     StatLoggerManager,
@@ -214,6 +215,17 @@ class AsyncLLM(EngineClient):
             self.logger_manager.log_engine_initialized()
 
         self._client_count = client_count
+
+        # Runtime spec-mode switch: a per-process HTTP listener for hosts without the
+        # vLLM API server (Dynamo workers). Only with VLLM_SPEC_MODE_PORT on an armed
+        # synthetic-mode server (vllm/v1/spec_decode/spec_mode.py).
+        from vllm.v1.spec_decode import spec_mode
+
+        spec_mode.maybe_start_listener(
+            vllm_config.speculative_config,
+            self.set_spec_mode,
+            min(self.engine_core.engine_ranks_managed or [0]),
+        )
 
         self.output_handler: asyncio.Task | None = None
         try:
@@ -415,6 +427,8 @@ class AsyncLLM(EngineClient):
         kv_hints: KvHintsEnvelope | None = None,
     ) -> RequestOutputCollector:
         """Add new request to the AsyncLLM."""
+        if felog.ON:
+            felog.stamp("t_add0")
         if self.errored:
             raise EngineDeadError()
 
@@ -519,6 +533,8 @@ class AsyncLLM(EngineClient):
             request.reasoning_parser_kwargs = reasoning_parser_kwargs
 
         self.input_processor.assign_request_id(request)
+        if felog.ON:
+            felog.stamp("t_inproc1")
 
         # We start the output_handler on the first call to add_request() so
         # we can call __init__ before the event loop, which enables us
@@ -579,9 +595,13 @@ class AsyncLLM(EngineClient):
 
         # Register locally before the first await so concurrent tasks see this request.
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
+        if felog.ON:
+            felog.stamp("t_outproc1")
 
         # Add the EngineCoreRequest to EngineCore (separate process).
         await self.engine_core.add_request_async(request)
+        if felog.ON:
+            felog.emit(request.request_id, request.prompt_token_ids)
 
         if self.log_requests:
             logger.info("Added request %s.", request.request_id)
@@ -1184,6 +1204,16 @@ class AsyncLLM(EngineClient):
         self.renderer._join_mm_warmup()
         await self.renderer.clear_mm_cache_async()
         await self.engine_core.reset_mm_cache_async()
+
+    async def set_spec_mode(
+        self, mode: str, acceptance_length: float | None = None
+    ) -> list[str]:
+        """Runtime spec-mode switch on every engine (all DP ranks) and every
+        worker; returns every rank's ack line (vllm/v1/spec_decode/spec_mode.py)."""
+        results = await self.engine_core.call_utility_all_async(
+            "set_spec_mode", mode, acceptance_length
+        )
+        return [line for lines in results for line in lines]
 
     async def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False

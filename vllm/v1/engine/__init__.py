@@ -188,6 +188,12 @@ class EngineCoreRequest(
     session_id: str | None = None
     kv_hints: KvHintsEnvelope | None = None
 
+    # Suffix-only prompt shipment (vllm/v1/engine/prompt_ship.py), set by the
+    # MP client on the wire copy only: (store_seq, ref_seq, prefix_len,
+    # evicted_seqs). With ref_seq > 0, prompt_token_ids holds only the ids after
+    # the referenced stored prompt; EngineCore rebuilds the full prompt.
+    prompt_ship: tuple[int, int, int, list[int]] | None = None
+
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""

@@ -60,6 +60,7 @@ from vllm.model_executor.offloader import (
     set_offloader,
 )
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.models.kimi_k3.nvidia.ops import dsa_dp as _dsa_dp
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.encoder_budget import (
     MultiModalBudget,
@@ -70,14 +71,19 @@ from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, async_tensor_h2d
-from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.v1.core.sched.output import (
+    GrammarOutput,
+    SchedulerOutput,
+    needs_full_token_ids,
+)
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.metrics.iterlog import WorkerIterLog
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -91,6 +97,10 @@ from vllm.v1.watermarking.spec_decode import (
 )
 from vllm.v1.worker.block_table import get_block_table_width
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+from vllm.v1.worker.extensible_kv_cache import (
+    ExtensibleKVCache,
+    kv_cache_export_handle_types,
+)
 from vllm.v1.worker.gpu import pcp_manager as pcp
 from vllm.v1.worker.gpu.async_utils import (
     AsyncOutput,
@@ -105,7 +115,11 @@ from vllm.v1.worker.gpu.attn_utils import (
     init_kv_cache,
 )
 from vllm.v1.worker.gpu.block_table import BlockTables
-from vllm.v1.worker.gpu.buffer_utils import set_default_max_concurrency
+from vllm.v1.worker.gpu.buffer_utils import (
+    DirectH2D,
+    PrefetchedH2D,
+    set_default_max_concurrency,
+)
 from vllm.v1.worker.gpu.cp_utils import prepare_dcp_local_seq_lens
 from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
@@ -175,6 +189,7 @@ from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
+    scatter_draft_tokens,
 )
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.gpu.structured_outputs import (
@@ -188,10 +203,13 @@ from vllm.v1.worker.gpu.ubatch_utils import (
 )
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
+    KVBlockCopyGroups,
+    build_kv_block_copy_groups,
     KVBlockZeroer,
     clear_layer_kv_caches,
     copy_kv_cache_blocks_inplace,
     get_uniform_decode_token_count,
+    warmup_kv_block_copies,
 )
 from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
 
@@ -201,6 +219,9 @@ logger = init_logger(__name__)
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         self.vllm_config = vllm_config
+        # DSA-DP is a layout policy (Kimi K3 DSA, TP > 1, no CP): set this
+        # worker's flags before the model and its metadata builders read them.
+        _dsa_dp.configure(vllm_config)
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
@@ -227,6 +248,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Lazily initialized in _init_kv_zero_meta() when the KV cache needs
         # zeroing (e.g. hybrid models with fp8 KV cache).
         self.kv_block_zeroer: KVBlockZeroer | None = None
+        self.kv_block_copy_groups: KVBlockCopyGroups | None = None
 
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
@@ -308,6 +330,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.use_aux_hidden_state_outputs = requires_aux_hidden_states(
                 self.speculative_config
             )
+        # A KV producer releases a finished request's KV to remote readers once
+        # the step's output is processed. The drafter writes the draft's KV of
+        # the last prompt chunk after sampling, so a step that completes a
+        # prompt publishes its output only after the drafter.
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        self._output_after_drafter = (
+            self.speculator is not None
+            and kv_transfer_config is not None
+            and kv_transfer_config.is_kv_producer
+        )
 
         # Draft tokens propagation - for spec-dec + struct outputs.
         self.draft_tokens_handler = DraftTokensHandler(self.device)
@@ -325,12 +357,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner: PoolingRunner | None = None
 
         self.step_timing = StepTimingCollector()
+        # Per-iteration log (VLLM_ITERLOG_DIR; global rank 0 only, else None).
+        self.iterlog = WorkerIterLog.maybe_create()
         self.adaptive_verification: AdaptiveVerificationManager | None = None
         self.input_buffers = InputBuffers(
             max_num_reqs=self.max_num_reqs,
             max_num_tokens=self.max_num_tokens,
             device=self.device,
         )
+        # H2D copies of the step's small host arrays (idx_mapping,
+        # cu_num_logits, query_start_loc). load_model() switches to
+        # PrefetchedH2D when the model opts in.
+        self.input_h2d: DirectH2D | PrefetchedH2D = DirectH2D(self.device)
         self.fast_prefill: FastPrefillHelper | None = None
         if self.use_pp:
             self.pp_handler = PPHandler(
@@ -444,6 +482,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.model_state = init_model_state(
                 self.vllm_config, self.model, self.encoder_cache, self.device
             )
+        if getattr(self.model, "prefetch_step_inputs", False):
+            # The model opts in to PrefetchedH2D (see its ordering invariant).
+            self.input_h2d = PrefetchedH2D(64 * (self.max_num_reqs + 1), self.device)
 
         self.decode_query_len = (
             self.num_speculative_steps
@@ -643,11 +684,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         kv_cache_config: KVCacheConfig,
         is_profiling: bool = False,
         kv_cache_allocation_context: AbstractContextManager | None = None,
+        extensible: bool = False,
     ) -> None:
+        """Initialize the KV cache and everything that depends on its layout.
+
+        With `extensible=True`, num_blocks is a capacity: address space is
+        reserved for it but only the null block is committed before capture.
+        """
         # GPUWorker finalizes the PD interleave before KV cache initialization.
         self.cp_interleave = self.parallel_config.cp_kv_cache_interleave_size
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
+        self.extensible_kv_cache: ExtensibleKVCache | None = None
+        if extensible:
+            self.extensible_kv_cache = ExtensibleKVCache(
+                kv_cache_config,
+                self.device,
+                self.cache_config.get_resolved_kv_cache_layout(),
+                export_handle_types=kv_cache_export_handle_types(self.vllm_config),
+            )
 
         block_table_max_model_len = self.max_model_len
         if self.is_encoder_decoder:
@@ -700,8 +755,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for layer_name in group.layer_names
             } - self.speculator.draft_attn_layer_names
         draft_attn_layer_names = None
+        slot_mapped_layers: set[str] = set()
         if isinstance(self.speculator, DraftModelSpeculator):
             draft_attn_layer_names = self.speculator.draft_attn_layer_names
+            if self.speculator.maps_slot_mapping:
+                # The speculator writes its layers through mapped slots, so their
+                # packed caches, bound here, may split into kernel blocks.
+                slot_mapped_layers = draft_attn_layer_names
         # Metadata builders select attention kernels that need JIT warmup.
         with self.jit_warmup_registry.activate():
             (
@@ -713,7 +773,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.vllm_config,
                 self.device,
                 draft_layer_names=draft_attn_layer_names,
+                slot_mapped_layers=slot_mapped_layers,
             )
+        # The attention groups whose metadata a real step builds: without the
+        # draft-only groups when the speculator never reads the target's.
+        self.step_attn_groups = self.attn_groups
+        if (
+            isinstance(self.speculator, DraftModelSpeculator)
+            and not self.speculator.reads_target_draft_attn_metadata
+        ):
+            draft_layers = self.speculator.draft_attn_layer_names
+            self.step_attn_groups = [
+                [g for g in groups if not set(g.layer_names) <= draft_layers]
+                for groups in self.attn_groups
+            ]
         additional_attn_cg_support = self.model_state.get_additional_cg_support()
         attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
         # The speculator clears the flag at load time when the checkpoint has
@@ -781,11 +854,36 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             is_profiling=is_profiling,
             piecewise_capture_available=piecewise_capture_available,
         )
+        target_cg_mode, row_multiple = cudagraph_mode, 1
+        if _dsa_dp.ENABLED:
+            # DSA-DP: decode steps replay full graphs in the DEP row order, whose
+            # sizes are multiples of tp requests. Other steps pick the owned rows
+            # on the host; the DSA layers run them as eager breaks of piecewise
+            # graphs (breakable CUDA graphs only). Drafter unchanged.
+            full = (
+                cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
+                and self.adaptive_verification is None
+            )
+            piecewise = (
+                cudagraph_mode.mixed_mode() == CUDAGraphMode.PIECEWISE
+                and envs.VLLM_USE_BREAKABLE_CUDAGRAPH
+            )
+            target_cg_mode = {
+                (True, True): CUDAGraphMode.FULL_AND_PIECEWISE,
+                (True, False): CUDAGraphMode.FULL_DECODE_ONLY,
+                (False, True): CUDAGraphMode.PIECEWISE,
+                (False, False): CUDAGraphMode.NONE,
+            }[(full, piecewise)]
+            row_multiple = self.parallel_config.tensor_parallel_size
+            _dsa_dp.DEP_PERM.ensure(
+                self.max_num_tokens, self.decode_query_len, self.device
+            )
         self.cudagraph_manager = ModelCudaGraphManager(
             self.vllm_config,
             self.device,
-            cudagraph_mode,
+            target_cg_mode,
             decode_query_len=self.decode_query_len,
+            row_multiple=row_multiple,
             lora_capture_cases=self.lora_capture_cases,
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
@@ -809,6 +907,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # to its own attention support.
             self.speculator.init_cudagraph_manager(cudagraph_mode)
 
+        allocate_fn = None
+        if self.extensible_kv_cache is not None:
+            allocate_fn = self.extensible_kv_cache.allocate
+
         # Capture warmup providers that depend on allocated KV-cache strides.
         with self.jit_warmup_registry.activate():
             kv_caches_dict = init_kv_cache(
@@ -826,14 +928,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     + getattr(self.speculator, "attn_groups", [])
                     for g in groups
                 ),
+                allocate=allocate_fn,
             )
         self.kv_caches = [
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
+        self.kv_block_copy_groups = self._build_kv_block_copy_groups(kv_caches_dict)
+        warmup_kv_block_copies(
+            self.kv_block_copy_groups, self.kv_cache_config.num_blocks
+        )
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
+            self.kv_caches_by_layer = kv_caches_dict
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
 
             # AuxOutput connector requires resolved kv_cache_config.
@@ -843,6 +951,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         self.model, self.vllm_config
                     )
                 self.aux_output_connector.initialize_output_storage(kv_cache_config)
+
+    def _build_kv_block_copy_groups(
+        self, kv_caches_dict: dict[str, Any]
+    ) -> KVBlockCopyGroups | None:
+        """Per-group views for copy-on-write copies bounded to the hit prefix."""
+        if self.pcp_manager is not None:
+            # PCP's token placement is not modeled: copy whole pages.
+            return None
+        return build_kv_block_copy_groups(
+            self.kv_cache_config.kv_cache_groups,
+            kv_caches_dict,
+            self.device,
+            cp_size=self.dcp_size,
+            cp_rank=self.dcp_rank,
+            cp_interleave=self.cp_interleave,
+        )
 
     def _init_kv_zero_meta(self) -> None:
         """Build KV-block zeroing metadata; invoked from gpu_worker."""
@@ -1092,6 +1216,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @torch.inference_mode()
     def profile_cudagraph_memory(self) -> int:
         """Estimate the GPU memory required to capture CUDA graphs."""
+        if self.cache_config.enable_extensible_kv_cache:
+            # The extensible KV cache measures the capture footprint after warmup.
+            return 0
         # Runs before the KV cache exists, outside compile_or_warm_up_model.
         with self.eplb.suppress():
             return _profile_cudagraph_memory(self)
@@ -1137,6 +1264,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_buffers = self.input_buffers
                     if self.pcp_manager is not None:
                         input_buffers = self.pcp_manager.input_buffers
+                    # Captured graphs are DSA-DP full-graph decode steps.
                     self.cudagraph_manager.capture(
                         self.model,
                         self.model_state,
@@ -1151,7 +1279,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         lora_capture_hook=create_lora_capture_hook(
                             self.lora_config, self
                         ),
+                        capture_hook=(
+                            self._dsa_dp_capture_hook if _dsa_dp.ENABLED else None
+                        ),
                     )
+                    _dsa_dp.STEP.graph, _dsa_dp.STEP.capturing = None, False
                     self.model_state.capture_inner_cudagraphs(
                         input_buffers,
                         self.block_tables,
@@ -1162,6 +1294,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     if self.speculator is not None:
                         with use_workspace_lane(self._draft_workspace_lane):
                             self.speculator.capture()
+                            # compile the speculator's eager per-step kernels too
+                            warmup = getattr(self.speculator, "warmup_inputs", None)
+                            if warmup is not None and self.sampler is not None:
+                                warmup(
+                                    self.req_states.last_sampled_tokens,
+                                    self.req_states.next_prefill_tokens,
+                                    self.sampler.sampling_states.temperature.gpu,
+                                    self.sampler.sampling_states.seeds.gpu,
+                                )
                     if self.adaptive_verification is not None and not profile_only:
                         with self.step_timing.collect() as timings:
                             for batch in self.adaptive_verification.batches_to_profile(
@@ -1194,6 +1335,41 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cuda_graph_size / (1 << 30),
         )
         return cuda_graph_size
+
+    def _dsa_dp_capture_hook(
+        self,
+        input_batch: InputBatch,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_metadata: dict[str, Any],
+        slot_mappings_by_layer: dict[str, torch.Tensor],
+        full_cudagraph: bool,
+    ) -> None:
+        """DSA-DP graph capture (warm-up and capture of each graph). A full-graph
+        decode step captures on its padded DEP batch of dummy requests (owners
+        round-robin), built as a real step's; a piecewise graph records the DSA
+        layers' eager breaks, which skip their work at capture."""
+        _dsa_dp.STEP.capturing = not full_cudagraph
+        if not full_cudagraph:
+            _dsa_dp.STEP.graph = CUDAGraphMode.PIECEWISE
+            return
+        _dsa_dp.STEP.graph = CUDAGraphMode.FULL
+        tp = self.parallel_config.tensor_parallel_size
+        num_tokens = input_batch.num_tokens_after_padding
+        owners = np.arange(input_batch.num_reqs) % tp
+        _dsa_dp.DEP_PERM.set(owners, num_tokens)
+        _dsa_dp.prepare_step(
+            self,
+            input_batch,
+            block_tables,
+            slot_mappings,
+            self.attn_groups,
+            attn_metadata,
+            slot_mappings_by_layer,
+            pad_reqs=num_tokens // (tp * self.decode_query_len),
+            owners=owners,
+            capture=True,
+        )
 
     def _remove_request(self, req_id: str) -> bool:
         # Call model_state.remove_request *before* req_states.remove_request
@@ -1244,6 +1420,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         for new_req_data in scheduler_output.scheduled_new_reqs:
             assert new_req_data.prefill_token_ids is not None
             req_id = new_req_data.req_id
+            if _dsa_dp.ENABLED and new_req_data.dsa_owner >= 0:
+                _dsa_dp.REQ_OWNER[req_id] = new_req_data.dsa_owner
 
             # Streaming input update: request already exists from a prior
             # chunk. Remove old state so it can be cleanly re-added below
@@ -1252,12 +1430,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
+            if new_req_data.prefill_token_start:
+                # The scheduler ships only the uncomputed tail when no reader of
+                # earlier positions is active (trim_new_request_data).
+                assert sampling_params is not None and not needs_full_token_ids(
+                    sampling_params
+                )
             self.req_states.add_request(
                 req_id=req_id,
                 prompt_len=prompt_len,
                 all_token_ids=new_req_data.prefill_token_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+                start=new_req_data.prefill_token_start,
             )
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
@@ -1308,6 +1493,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.block_tables.append_block_ids(
                     req_index, req_new_block_ids, overwrite=False
                 )
+        block_table_writes = scheduler_output.block_table_writes or {}
+        for req_id, writes in block_table_writes.items():
+            req_index = self.req_states.req_id_to_index[req_id]
+            for group_id, col, block_id in writes:
+                self.block_tables.write_block_id(req_index, group_id, col, block_id)
+            self.model_state.block_table_rewritten(
+                req_index, int(num_computed_tokens_np[req_index])
+            )
 
         # Update CPU num_computed_prefill_tokens.
         np.minimum(
@@ -1318,17 +1511,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Zero GPU memory for freshly allocated cache blocks to prevent
         # stale NaN/data from corrupting attention or SSM computation.
-        if scheduler_output.new_block_ids_to_zero:
+        new_block_ids_to_zero = scheduler_output.new_block_ids_to_zero
+        kv_cache_block_copies = scheduler_output.kv_cache_block_copies
+        if self.kv_cache_config.dsa_dp_region_blocks > 0:
+            # DSA-DP per-card DSA KV: this card's pages only.
+            rank = _dsa_dp._tp()[1]
+            if new_block_ids_to_zero:
+                new_block_ids_to_zero = _dsa_dp.local_block_ids(
+                    new_block_ids_to_zero, self.kv_cache_config, rank
+                )
+            if kv_cache_block_copies:
+                kv_cache_block_copies = _dsa_dp.local_block_copies(
+                    list(kv_cache_block_copies), self.kv_cache_config, rank
+                )
+        if new_block_ids_to_zero:
             assert self.kv_block_zeroer is not None
-            self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            self.kv_block_zeroer.zero_block_ids(new_block_ids_to_zero)
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
-        if scheduler_output.kv_cache_block_copies:
+        if kv_cache_block_copies:
             copy_kv_cache_blocks_inplace(
                 self.kv_caches,
                 self.kv_cache_config.num_blocks,
-                scheduler_output.kv_cache_block_copies,
+                kv_cache_block_copies,
+                self.kv_block_copy_groups,
             )
 
     def gather_batch_req_state(
@@ -1353,6 +1560,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         req_ids = sort_batch_req_ids(
             num_tokens_per_req, draft_tokens, self.decode_query_len
         )
+        if _dsa_dp.ENABLED and all(
+            num_tokens_per_req[r] == self.decode_query_len for r in req_ids
+        ):
+            # DSA-DP decode: by owner, so a card's sequence shard is mostly its
+            # own DEP segment (run_dep_decode pushes only the other rows).
+            owners = _dsa_dp.owners_of(req_ids)
+            req_ids = [req_ids[i] for i in np.argsort(owners, kind="stable")]
 
         numtoks_iter = map(num_tokens_per_req.__getitem__, req_ids)
         num_scheduled_tokens = np.fromiter(numtoks_iter, dtype=np.int32, count=num_reqs)
@@ -1419,21 +1633,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         batch_req_state: "BatchReqState",
         batch_desc: BatchExecutionDescriptor,
         num_active_loras: int,
+        launch: bool = True,
     ) -> InputBatch:
         num_tokens = batch_req_state.num_tokens
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        if envs.VLLM_MOE_SKIP_PADDING:
+        if envs.VLLM_MOE_SKIP_PADDING and launch:
             is_padding[:num_tokens].fill_(False)
             is_padding[num_tokens:].fill_(True)
 
         req_ids = batch_req_state.req_ids
         num_scheduled_tokens_np = batch_req_state.num_scheduled_tokens
         idx_mapping_np = batch_req_state.idx_mapping_np
-        idx_mapping = async_tensor_h2d(
-            idx_mapping_np, device=self.device, dtype=torch.int64
-        )
+        h2d = self.input_h2d
+        h2d.begin_step()
+        idx_mapping = h2d.stage(idx_mapping_np, torch.int64)
         num_reqs = len(req_ids)
 
         # Get the number of draft tokens for each request.
@@ -1466,7 +1681,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cu_num_logits_np = np.empty(num_reqs + 1, dtype=np.int32)
             cu_num_logits_np[0] = 0
             np.cumsum(num_logits, out=cu_num_logits_np[1:])
-            cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+            cu_num_logits = h2d.stage(cu_num_logits_np, torch.int32)
 
         # The general branch also serves a no-draft batch with k != 1, and
         # compact_batch's budget is only primed when drafts are scheduled.
@@ -1495,7 +1710,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Some attention backends like FA3 require query_start_loc to be non-decreasing.
         query_start_loc_np[num_reqs + 1 :] = num_tokens
         query_start_loc = self.input_buffers.query_start_loc
-        async_tensor_h2d(query_start_loc_np, out=query_start_loc)
+        h2d.stage(query_start_loc_np, torch.int32, out=query_start_loc)
+        if not launch:  # the model state's deferred step prep (defers_step_prep)
+            self.model_state.stage_step_inputs(h2d)
+        # Nothing reads idx_mapping, cu_num_logits or query_start_loc on the
+        # GPU before this point.
+        h2d.flush()
         if adaptive_verification is not None:
             (
                 cu_num_logits,
@@ -1504,7 +1724,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 num_admitted_draft_tokens,
             ) = adaptive_verification.reallocate_drafts(req_ids, idx_mapping)
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
-        if num_draft_tokens_per_req is not None:
+        if num_draft_tokens_per_req is not None and launch:
             expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
                 idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
             )
@@ -1523,30 +1743,39 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.req_states.num_computed_tokens.gpu,
             )
 
-        # Prepare positions and seq_lens.
-        prepare_pos_seq_lens(
-            idx_mapping,
-            query_start_loc,
-            self.req_states.num_computed_tokens.gpu,
-            self.input_buffers.positions,
-            self.input_buffers.seq_lens,
-        )
         seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+        if launch:
+            # Prepare positions and seq_lens.
+            prepare_pos_seq_lens(
+                idx_mapping,
+                query_start_loc,
+                self.req_states.num_computed_tokens.gpu,
+                self.input_buffers.positions,
+                self.input_buffers.seq_lens,
+            )
 
-        # Some input token ids are directly read from the last sampled tokens
-        # and draft tokens. Also, get the logits indices to sample tokens from.
-        logits_indices = combine_sampled_and_draft_tokens(
-            self.input_buffers.input_ids,
-            idx_mapping,
-            self.req_states.last_sampled_tokens,
-            query_start_loc,
-            seq_lens,
-            self.req_states.prefill_len.gpu,
-            self.req_states.draft_tokens,
-            cu_num_logits,
-            total_num_logits,
-            self.model_state.num_new_sampled_tokens_per_step,
-        )
+            # Some input token ids are directly read from the last sampled tokens
+            # and draft tokens. Also, get the logits indices to sample tokens from.
+            logits_indices = combine_sampled_and_draft_tokens(
+                self.input_buffers.input_ids,
+                idx_mapping,
+                self.req_states.last_sampled_tokens,
+                query_start_loc,
+                seq_lens,
+                self.req_states.prefill_len.gpu,
+                self.req_states.draft_tokens,
+                cu_num_logits,
+                total_num_logits,
+                self.model_state.num_new_sampled_tokens_per_step,
+            )
+        else:
+            # The model state fills these and the buffers above in its
+            # prepare_attn (defers_step_prep).
+            expanded_idx_mapping = idx_mapping.new_empty(total_num_logits)
+            expanded_local_pos = torch.empty_like(
+                expanded_idx_mapping, dtype=torch.int32
+            )
+            logits_indices = torch.empty_like(expanded_idx_mapping)
 
         fast_prefill = None
         if self.fast_prefill is not None:
@@ -1621,10 +1850,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return input_batch
 
     def prepare_attn(
-        self, input_batch: InputBatch
+        self, input_batch: InputBatch, launch: bool = True
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         if self.pcp_manager is not None:
             return self.pcp_manager.prepare_attn(input_batch)
+        if not launch:
+            # The model state fills them in its prepare_attn (defers_step_prep).
+            num_reqs_padded = input_batch.num_reqs_after_padding
+            block_tables = tuple(
+                bt[:num_reqs_padded] for bt in self.block_tables.input_block_tables
+            )
+            num_tokens_padded = input_batch.num_tokens_after_padding
+            return block_tables, self.block_tables.slot_mappings[:, :num_tokens_padded]
 
         # Block tables: num_kv_cache_groups x [num_reqs_padded, max_num_blocks].
         block_tables = self.block_tables.gather_block_tables(
@@ -1680,8 +1917,61 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logits = all_to_all_logits(local_logits, shard_metadata)
             logits = logits[:, : self.vocab_size]
         else:
-            sample_hidden_states = hidden_states[input_batch.logits_indices]
+            if (
+                self.pcp_manager is None
+                and self.adaptive_verification is None
+                and np.array_equal(
+                    input_batch.cu_num_logits_np,
+                    input_batch.query_start_loc_np[: input_batch.num_reqs + 1],
+                )
+            ):
+                # Every query token is a logits row (decode, uniform drafts):
+                # logits_indices is the identity, so skip the gather.
+                sample_hidden_states = hidden_states[: input_batch.num_tokens]
+            else:
+                sample_hidden_states = hidden_states[input_batch.logits_indices]
+            if (
+                grammar_output is None
+                and input_batch.num_draft_tokens > 0
+                and self.rejection_sampler is not None
+                and self.rejection_sampler.can_verify_greedy(self.model, input_batch)
+            ):
+                # Greedy verification needs only the target argmax of each row:
+                # skip materializing (and all-gathering) the full-vocab logits.
+                # None: the model has no fast path for these rows.
+                top_tokens = self.model.get_top_tokens(sample_hidden_states)
+                if top_tokens is not None:
+                    out = self.rejection_sampler.verify_greedy(top_tokens, input_batch)
+                    return out, out.num_sampled, out.num_rejected
+            elif (
+                grammar_output is None
+                and input_batch.num_draft_tokens > 0
+                and self.rejection_sampler is not None
+                and self.speculator is not None
+                and self.rejection_sampler.can_verify_sharded(self.model, input_batch)
+            ):
+                # Greedy and temperature-1 requests: the model verifies them from
+                # its vocabulary-sharded logits, without the full-vocab logits.
+                out = self.rejection_sampler.verify_sharded(
+                    self.model,
+                    sample_hidden_states,
+                    input_batch,
+                    self.speculator.draft_logits,
+                )
+                if out is not None:
+                    return out, out.num_sampled, out.num_rejected
             logits = self.model.compute_logits(sample_hidden_states)
+
+        if (
+            global_input_batch.num_draft_tokens > 0
+            and self.rejection_sampler is not None
+            and self.speculator is not None
+        ):
+            # Draft logits the drafter left sharded across TP ranks are completed
+            # before the rejection sampler reads them (every rank, the whole batch).
+            prepare = getattr(self.speculator, "prepare_draft_logits", None)
+            if prepare is not None:
+                prepare(global_input_batch.idx_mapping)
 
         invalid_drafts = None
         # A diffusion prefill has no logit rows even when a bitmask row
@@ -1733,12 +2023,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 local_batch=input_batch,
                 gather_num_nans=self.sampler.compute_nans,
                 logprobs_dims=self.sampler.get_logprobs_dims(
-                    global_input_batch.idx_mapping_np,
-                    # Rejection sampler does not return logprob token ids.
-                    include_token_ids=(
-                        global_input_batch.num_draft_tokens == 0
-                        or self.rejection_sampler is None
-                    ),
+                    global_input_batch.idx_mapping_np
                 ),
             )
 
@@ -1800,13 +2085,51 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        iterlog = None if dummy_run else self.iterlog
+        if iterlog is not None:
+            h_entry = time.perf_counter()
+        # PFCP (prefill context parallelism across DP ranks, v1/core/sched/
+        # pfcp.py): a collective step's plan; a rank without tokens runs it in
+        # its dummy batch (stashed below, taken by execute_dummy_batch's run).
+        from vllm.v1.worker.gpu import pfcp_runner as _pfcp_mod
+
+        _pfcp_mod.PfcpRunner.end()
+        if getattr(self, "_pfcp", None) is None:
+            self._pfcp = _pfcp_mod.PfcpRunner(self)
+        if dummy_run:
+            pfcp_out = None if is_profile else self._pfcp.stash
+            self._pfcp.stash = None
+        else:
+            pfcp_out = getattr(scheduler_output, "pfcp", None)
+        if not _pfcp_mod.collective(pfcp_out):
+            pfcp_out = None
         if not dummy_run:
+            # Before update_requests zeroes new blocks and applies CoW copies.
+            self.kv_connector.finalize_loaded_kv(scheduler_output)
             # Update the request states.
             self.update_pp_decode_requests()
             self.finish_requests(scheduler_output)
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
+            pfcp_step_out = getattr(scheduler_output, "pfcp", None)
+            if pfcp_step_out is not None:
+                # PFCP owner: its row is the chunk's last slice. The scheduler
+                # advanced the CPU num_computed_tokens by the earlier slices
+                # (skip); the device copy (advanced by postprocess) follows.
+                new_ids = {n.req_id for n in scheduler_output.scheduled_new_reqs}
+                for rid, (_ri, skip, _chunk) in pfcp_step_out.owner.items():
+                    if skip:
+                        idx = self.req_states.req_id_to_index[rid]
+                        self.req_states.num_computed_tokens.gpu[idx] += skip
+                        if rid in new_ids:
+                            # (not from the scheduler, whose owners are running
+                            # requests; test harnesses) CPU mirror too
+                            rs = self.req_states
+                            rs.num_computed_tokens_np[idx] += skip
+                            rs.num_computed_prefill_tokens[idx] = min(
+                                rs.num_computed_tokens_np[idx], rs.prefill_len.np[idx]
+                            )
             if self.encoder_cache is not None:
                 # add_requests initializes RoPE positions from CPU metadata first.
                 for req_id, updates in scheduler_output.encoder_input_updates.items():
@@ -1819,6 +2142,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
+                if pfcp_out is not None:
+                    self._pfcp.stash = pfcp_out
                 empty_output = self.kv_connector.no_forward(scheduler_output)
                 return self._merge_ec_connector_no_forward(
                     scheduler_output, empty_output
@@ -1850,6 +2175,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
 
+        dep_owners, dep_eager = None, False
+        if (
+            _dsa_dp.ENABLED
+            and batch_req_state is not None
+            and uniform_tok_count == self.decode_query_len
+        ):
+            # DSA-DP: a full-graph decode step pads every owner's segment (DEP_PERM)
+            # to the busiest owner's; owners too unbalanced for the captured graphs
+            # run eager, unpadded.
+            dep_owners = _dsa_dp.owners_of(batch_req_state.req_ids)
+            need = _dsa_dp.dep_min_tokens(dep_owners, self.decode_query_len)
+            if need <= self.cudagraph_manager.max_graph_tokens(CUDAGraphMode.FULL):
+                num_toks = max(num_toks, need)
+            else:
+                dep_eager = True
+
         skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
             # Encoder-decoder models such as Whisper should run eager/non-compiled
@@ -1865,7 +2206,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            # PFCP steps run eager (per-step collective split sizes).
+            need_eager=(
+                is_profile or skip_compiled or dep_eager or pfcp_out is not None
+            ),
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -1879,22 +2223,57 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
             return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
+        dep = _dsa_dp.ENABLED and batch_desc.cg_mode == CUDAGraphMode.FULL
+        if dep:
+            _dsa_dp.DEP_PERM.set(dep_owners, batch_desc.num_tokens)
+        if _dsa_dp.ENABLED:
+            _dsa_dp.STEP.graph = batch_desc.cg_mode
 
+        if iterlog is not None:
+            cg = batch_desc.cg_mode.value
+            iterlog.begin(
+                h_entry,
+                (
+                    num_reqs,
+                    scheduler_output.total_num_scheduled_tokens,
+                    batch_desc.num_tokens,
+                    cg if isinstance(cg, int) else -1,
+                    int(batch_req_state is not None and batch_req_state.has_prefill),
+                ),
+            )
         cudagraph_stats = None
+        step_prep_deferred = False
         if not dummy_run:
             # Common case.
             # Prepare all the inputs and copy to the input buffers.
             if self.observability_config.cudagraph_metrics:
                 cudagraph_stats = make_cudagraph_stats(batch_desc, num_toks)
             assert batch_req_state is not None
-            input_batch = self.prepare_inputs(
-                scheduler_output, batch_req_state, batch_desc, num_active_loras
+            step_prep_deferred = (
+                self.pcp_manager is None
+                and self.fast_prefill is None
+                and self.adaptive_verification is None
+                and self.model_state.defers_step_prep(
+                    batch_req_state, batch_desc, self.input_buffers, self.req_states
+                )
             )
-            block_tables, slot_mappings = self.prepare_attn(input_batch)
+            input_batch = self.prepare_inputs(
+                scheduler_output,
+                batch_req_state,
+                batch_desc,
+                num_active_loras,
+                launch=not step_prep_deferred,
+            )
+            block_tables, slot_mappings = self.prepare_attn(
+                input_batch, launch=not step_prep_deferred
+            )
             # Mamba "align" pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
-            # boundary reset is visible to the attention metadata.
+            # boundary reset is visible to the attention metadata. The copy
+            # itself is launched after pre_forward (launch_state_precopy): a
+            # same-step connector load writes its source block outside the CUDA
+            # streams and has landed only once pre_forward returns.
             self.model_state.preprocess_state(
                 input_batch,
                 block_tables,
@@ -1941,11 +2320,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     input_batch, valid_dummy_state_slots
                 )
                 if context_len:
+                    if self.extensible_kv_cache is not None:
+                        num_blocks = self.extensible_kv_cache.num_committed_blocks
+                    else:
+                        num_blocks = self.kv_cache_config.num_blocks
                     set_dummy_context(
                         input_batch,
                         self.block_tables,
                         context_len,
-                        self.kv_cache_config.num_blocks,
+                        num_blocks,
                         self.max_model_len,
                         input_block_tables=block_tables,
                     )
@@ -1954,15 +2337,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_buffers = self.input_buffers
             if self.pcp_manager is not None:
                 input_buffers = self.pcp_manager.input_buffers
-            input_batch.dcp_local_seq_lens = prepare_dcp_local_seq_lens(
-                input_buffers.dcp_local_seq_lens,
-                input_batch.seq_lens,
-                input_batch.num_reqs,
-                self.dcp_size,
-                self.dcp_rank,
-                self.cp_interleave,
-                num_reqs_padded=input_batch.num_reqs_after_padding,
-            )
+            if step_prep_deferred:  # filled by the model state's prepare_attn
+                num_reqs_padded = input_batch.num_reqs_after_padding
+                local_seq_lens = input_buffers.dcp_local_seq_lens[:num_reqs_padded]
+                input_batch.dcp_local_seq_lens = local_seq_lens
+            else:
+                input_batch.dcp_local_seq_lens = prepare_dcp_local_seq_lens(
+                    input_buffers.dcp_local_seq_lens,
+                    input_batch.seq_lens,
+                    input_batch.num_reqs,
+                    self.dcp_size,
+                    self.dcp_rank,
+                    self.cp_interleave,
+                    num_reqs_padded=input_batch.num_reqs_after_padding,
+                )
 
         attn_metadata = None
         slot_mappings_by_layer = None
@@ -1984,7 +2372,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mappings, self.kv_cache_config
             )
             assert block_tables is not None
-            attn_groups = self.attn_groups
+            attn_groups = self.attn_groups if dummy_run else self.step_attn_groups
             if dummy_run and is_profile and not valid_dummy_state_slots:
                 # Mamba layers take a cheap warmup path with no metadata;
                 # attention metadata is still built so those kernels tune.
@@ -1992,6 +2380,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # state slots; the caller must restore that state afterwards.
                 attn_groups = [
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
+                    for groups in attn_groups
+                ]
+            if _dsa_dp.ENABLED and _dsa_dp.DSA_LAYER_NAMES:
+                # DSA-DP: the DSA groups' metadata is built for the owned requests
+                # only (_dsa_dp.prepare_step); skip the full-batch build.
+                attn_groups = [
+                    [
+                        g
+                        for g in groups
+                        if not all(n in _dsa_dp.DSA_LAYER_NAMES for n in g.layer_names)
+                    ]
                     for groups in attn_groups
                 ]
             attn_metadata = self.model_state.prepare_attn(
@@ -2007,6 +2406,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 for_capture=dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL,
             )
 
+        if _dsa_dp.ENABLED:
+            if attn_metadata is not None and block_tables is not None:
+                tp = self.parallel_config.tensor_parallel_size
+                per = batch_desc.num_tokens // (tp * self.decode_query_len)
+                if dep and dep_owners is None:
+                    # A dummy full-graph step runs the identity DEP order.
+                    dep_owners = np.arange(input_batch.num_reqs) // max(per, 1)
+                _dsa_dp.prepare_step(
+                    self,
+                    input_batch,
+                    block_tables,
+                    slot_mappings,
+                    self.attn_groups if dummy_run else self.step_attn_groups,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                    pad_reqs=per if dep else 0,
+                    owners=dep_owners if dep else None,
+                )
+            else:
+                _dsa_dp.STEP.num_tokens = -1
+        elif _dsa_dp.PROF:
+            _dsa_dp.prof_tick()
+
+        if pfcp_out is not None:
+            # before anything reads the input ids (embeddings): helper rows get
+            # the owner's token ids here
+            assert batch_desc.cg_mode == CUDAGraphMode.NONE, batch_desc.cg_mode
+            self._pfcp.begin(
+                pfcp_out,
+                None if dummy_run else input_batch,
+                None if dummy_run else block_tables,
+                input_batch.input_ids,
+                attn_metadata if isinstance(attn_metadata, dict) else None,
+            )
         input_ids = input_batch.input_ids
         inputs_embeds = None
         ec_connector_output = None
@@ -2076,6 +2509,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+        if iterlog is not None:
+            iterlog.mark(1)
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:
@@ -2086,6 +2521,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 scheduler_output, input_batch, attn_metadata=attn_metadata
             )
+            self.model_state.launch_state_precopy()
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().
@@ -2109,6 +2545,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 is_padding=input_batch.is_padding,
             ):
                 self.kv_connector.pre_forward(scheduler_output, input_batch)
+                self.model_state.launch_state_precopy()
                 if ubatch_state is not None:
                     assert self.ubatch_runner is not None
                     model_output = self.ubatch_runner.run(
@@ -2125,8 +2562,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 else:
                     # Eager (NONE): call the raw model directly.
                     model_output = self.model(**model_inputs)
+        _dsa_dp.STEP.num_tokens = -1
+        _dsa_dp.STEP.graph = None
+        _pfcp_mod.PfcpRunner.end()
 
         self.kv_connector.finish_forward()
+        if iterlog is not None:
+            iterlog.mark(2)
 
         if self.is_last_pp_rank:
             if self.use_aux_hidden_state_outputs:
@@ -2182,6 +2624,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if self.execute_model_state is None:
             # The prior execute_model call must have failed.
             return None
+        iterlog = self.iterlog
+        if iterlog is not None:
+            iterlog.mark(3)
 
         input_batch = self.execute_model_state.input_batch
         attn_metadata = self.execute_model_state.attn_metadata
@@ -2320,6 +2765,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_rejected,
             input_batch.query_start_loc,
         )
+        if iterlog is not None:
+            iterlog.mark(4)
 
         if self.speculator is not None:
             assert self.sampler is not None
@@ -2353,18 +2800,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            scatter_draft_tokens(
+                self.req_states.draft_tokens, input_batch.idx_mapping, draft_tokens
+            )
             if self.adaptive_verification is not None:
                 self.adaptive_verification.record_confidences(
                     self.speculator.draft_token_confidence_probs, input_batch
                 )
+            if self._output_after_drafter and _completes_prompt(input_batch):
+                async_output.publish_after(self.main_stream)
 
         if self.num_speculative_steps > 0:
             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
             # not have a speculator (i.e. self.speculator is None)
-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+            # The scheduler reads the draft tokens back only to validate them
+            # against a grammar; skip the gather otherwise.
+            draft_tokens = None
+            if input_batch.has_structured_output_reqs:
+                draft_tokens = self.req_states.draft_tokens[
+                    input_batch.idx_mapping, :num_spec_tokens
+                ]
             self.draft_tokens_handler.set_draft_tokens(
-                input_batch, draft_tokens[:, :num_spec_tokens]
+                input_batch, draft_tokens, num_spec_tokens
             )
             # Drafts aren't used when none were proposed this step (e.g. skip_drafts).
             if self.pp_handler is not None and num_spec_tokens > 0:
@@ -2373,6 +2830,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
         model_runner_output.ec_connector_output = ec_connector_output
+        if iterlog is not None:
+            iterlog.end()
 
         return async_output
 
@@ -2448,8 +2907,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.pooling_runner = None
         if hasattr(self, "kv_caches"):
             self.kv_caches.clear()
+        self.kv_block_copy_groups = None
+        if hasattr(self, "kv_caches_by_layer"):
+            self.kv_caches_by_layer.clear()
         if hasattr(self, "attn_groups"):
             self.attn_groups.clear()
+            self.step_attn_groups = []
         if hasattr(self, "kv_cache_config"):
             del self.kv_cache_config
         if hasattr(self, "model_state") and self.model_state.supports_mm_inputs:
@@ -2467,6 +2930,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if hasattr(self, "model"):
             clear_layer_kv_caches(self.model.modules())
             del self.model
+        # Its views do not keep it alive, and the runner can outlive shutdown
+        # (an in-process engine), so unmap the extensible KV cache explicitly.
+        if (kv_cache := getattr(self, "extensible_kv_cache", None)) is not None:
+            kv_cache.free()
+            self.extensible_kv_cache = None
 
         gc.collect()
         torch.accelerator.empty_cache()
@@ -2547,3 +3015,16 @@ def sort_batch_req_ids(
         num,
     )
     return sorted(num_tokens_per_req, key=key)
+
+
+def _completes_prompt(input_batch: InputBatch) -> bool:
+    """Whether the step schedules some request's last prompt tokens."""
+    if not input_batch.has_prefill:
+        return False
+    num_reqs = input_batch.num_reqs
+    done = (
+        input_batch.num_computed_prefill_tokens_np[:num_reqs]
+        + input_batch.num_scheduled_tokens[:num_reqs]
+        >= input_batch.prefill_len_np[:num_reqs]
+    )
+    return bool((done & input_batch.is_prefilling_np[:num_reqs]).any())

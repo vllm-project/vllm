@@ -169,6 +169,36 @@ def sigmoid(value: Float32, fast_math: cutlass.Constexpr = None):
 
 
 @asm(Float32, pure=True)
+def reciprocal_fast(denominator: Float32):
+    """``div.rn.f32 1, d``'s fast path without its range check: approximate reciprocal,
+    a Newton step, then the remainder correction. Equal to div.rn where the fast path
+    applies; callers keep div.rn for d outside [1, 2^120) and NaN (``sigmoids``)."""
+    code = (
+        "{ .reg .f32 r,e,q; rcp.approx.f32 r,$1; fma.rn.f32 e,$2,r,0f3F800000; "
+        "fma.rn.f32 r,r,e,r; fma.rn.f32 q,r,0f3F800000,0f00000000; "
+        "fma.rn.f32 e,$2,q,0f3F800000; fma.rn.f32 $0,r,e,q; }"
+    )
+    return code, "=f,f,f", (denominator, -denominator)
+
+
+@cute.jit
+def sigmoids(a: Float32, b: Float32, c: Float32, d: Float32):
+    """Exact ``sigmoid`` of four values (bitwise equal), the reciprocals' fast paths
+    interleaved and one shared fallback branch instead of a branch per division."""
+    da = Float32(1) + cute.math.exp(-a, fastmath=False)
+    db = Float32(1) + cute.math.exp(-b, fastmath=False)
+    dc = Float32(1) + cute.math.exp(-c, fastmath=False)
+    dd = Float32(1) + cute.math.exp(-d, fastmath=False)
+    ra, rb = reciprocal_fast(da), reciprocal_fast(db)
+    rc, rd = reciprocal_fast(dc), reciprocal_fast(dd)
+    limit = Float32(2.0**120)  # NaN compares False: div.rn
+    if not ((da < limit) & (db < limit) & (dc < limit) & (dd < limit)):
+        ra, rb = div_rn(Float32(1), da), div_rn(Float32(1), db)
+        rc, rd = div_rn(Float32(1), dc), div_rn(Float32(1), dd)
+    return ra, rb, rc, rd
+
+
+@asm(Float32, pure=True)
 def routing_sigmoid(value: Float32):
     code = "{ .reg .f32 h,t; mul.ftz.f32 h,$1,0f3f000000; tanh.approx.f32 t,h; "
     code += "fma.rn.ftz.f32 $0,t,0f3f000000,0f3f000000; }"
@@ -322,6 +352,29 @@ def pack_fp8(values):
     return code, "=r,f,f,f,f", values
 
 
+@asm(Uint32, pure=True)
+def pack_e2m1(values):
+    """E2M1 (round to nearest, satfinite) of 8 values, element 0 in the low nibble
+    (cvt's first source is the high nibble)."""
+    code = "{ .reg .b8 b0,b1,b2,b3; cvt.rn.satfinite.e2m1x2.f32 b0,$2,$1; "
+    code += "cvt.rn.satfinite.e2m1x2.f32 b1,$4,$3; "
+    code += "cvt.rn.satfinite.e2m1x2.f32 b2,$6,$5; "
+    code += "cvt.rn.satfinite.e2m1x2.f32 b3,$8,$7; mov.b32 $0,{b0,b1,b2,b3}; }"
+    return code, "=r,f,f,f,f,f,f,f,f", values
+
+
+@asm((Uint32, Float32), pure=True)
+def nvfp4_scale(amax: Float32):
+    """The E4M3 scale code of a 16-value NVFP4 block, sf = e4m3(max(amax / 6, 2^-9)),
+    and 1 / float(sf), with IEEE divisions (vLLM's nvfp4_ds_mla writer)."""
+    code = "{ .reg .f32 s; .reg .b16 p; .reg .b32 h; .reg .f16 lo,hi; "
+    code += "div.rn.f32 s,$2,0f40C00000; max.f32 s,s,0f3B000000; "
+    code += "cvt.rn.satfinite.e4m3x2.f32 p,0f00000000,s; cvt.u32.u16 $0,p; "
+    code += "cvt.rn.f16x2.e4m3x2 h,p; mov.b32 {lo,hi},h; cvt.f32.f16 s,lo; "
+    code += "div.rn.f32 $1,0f3F800000,s; }"
+    return code, "=r,=f,f", (amax,)
+
+
 @cute.jit
 def mx_exponent(amax: Float32, floor: cutlass.Constexpr[bool] = False):
     bits = Uint32(float_bits(amax))
@@ -349,6 +402,14 @@ def warp_sum(value: Float32, lanes: cutlass.Constexpr[int] = 32):
     for shift in cutlass.range_constexpr(lanes.bit_length() - 2, -1, -1):
         value += cute.arch.shuffle_sync_bfly(value, 1 << shift)
     return value
+
+
+@asm(Float32)
+def shuffle_lanes28(value, source):
+    """``shfl.sync.idx`` among lanes 0..27 only (a warp's latent lanes while lanes
+    28..31 run other work); ``source`` must be one of those lanes."""
+    code = "shfl.sync.idx.b32 $0,$1,$2,0x1f,0x0fffffff;"
+    return code, "=f,f,r", (Float32(value), Int32(source))
 
 
 @asm(Uint32, pure=True)
@@ -471,7 +532,12 @@ def load_words(
 
 smem_words = partial(load_words, count=4, shared=True, mutable=True)
 load_volatile = partial(load_words, count=1, volatile=True, word_type="u32")
-mailbox_load = partial(load_words, count=1, scope="gpu", word_type="u32")
+# System scope: the small-batch fronts poll mailbox rows that peers fill with multicast
+# (``multimem.st.relaxed.sys``) stores (routing.gather_x's H2 slices); a gpu-scope load
+# is not morally strong with another GPU's store. Same cost on Rubin (axt ldprobe, one
+# warp, L2-resident: relaxed.gpu 169.0 ns per dependent round trip, relaxed.sys 168.2;
+# 16 in flight per thread 380.0 / 379.2 ns).
+mailbox_load = partial(load_words, count=1, scope="sys", word_type="u32")
 load_f32x4 = partial(load_words, count=4, result_type=Float32, word_type="f32")
 early_weights = partial(
     load_words, cache_policy="nc.L1::no_allocate", word_type="u32", mutable=True

@@ -13,6 +13,7 @@ from cutlass import BFloat16, Float32, Int32, Uint8, Uint32, Uint64
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
 from vllm.models.common.ops.moe_tail_fusion.primitives import to_cute
+from vllm.models.kimi_k3.nvidia.k31_spin_guard import spin_start, spin_tick
 
 from ...common.primitives import (
     alloc,
@@ -71,11 +72,13 @@ def load_arrivals(pointer):
 
 
 class FrontPlacement:
-    """One claiming thread per CTA; every CTA publishes its arrival."""
+    """One claiming thread per CTA; every CTA publishes its arrival. B2 orders the
+    claimants by a CTA bit mask of ``words`` 32-bit words (one bit per CTA)."""
 
-    def __init__(self, batch):
+    def __init__(self, batch, grid):
         self.batch = batch
         self.offset = 8 if batch == 2 else 0
+        self.words = (grid + 31) // 32
 
     @cute.jit
     def claim(self, epoch, designated, par, cta):
@@ -95,7 +98,7 @@ class FrontPlacement:
     @cute.jit
     def rearm(self, epoch, par):
         pointer = epoch.iterator + (2 + (par ^ 1)) * 32 + self.offset
-        for i in cutlass.range_constexpr(8 if self.batch == 2 else 3):
+        for i in cutlass.range_constexpr(3 + self.words if self.batch == 2 else 3):
             mailbox_store(pointer + i, (Uint32(0),))
 
     @cute.jit
@@ -105,16 +108,18 @@ class FrontPlacement:
         role = Int32(-1)
         if claimed >= 0:
             arrived = load_arrivals(pointer + 1)
+            sgn, sgt = spin_start()
             while arrived < grid:
                 sleep_ns(64)
                 arrived = load_arrivals(pointer + 1)
+                sgn, sgt = spin_tick(sgn, sgt, observed=arrived, target=0)
             count = Int32(mailbox_load(pointer)[0])
             first = Uint32(0xFFFFFFFF) - mailbox_load(pointer + 2)[0]
             if cutlass.const_expr(self.batch == 1):
                 role = claimed | (Int32(first == cta) << 16)
             else:
                 order = Int32(0)
-                for word in cutlass.range_constexpr(5):
+                for word in cutlass.range_constexpr(self.words):
                     bits = mailbox_load(pointer + 3 + word)[0]
                     if word < cta // 32:
                         order += Int32(cute.arch.popc(bits))
@@ -236,12 +241,15 @@ def initialize_designated(table: torch.Tensor):
 
 
 class MoeFrontTP16:
-    def __init__(self, batch: int, *, grid=None, renorm=True):
+    def __init__(self, batch: int, *, grid=None, renorm=True, early_gate=False):
+        """``early_gate``: stage the gate/up rows with the router rows, before the
+        x_moe epoch wait (else after the latent multicast)."""
+        self.early_gate = early_gate
         self.batch = batch
         self.grid = grid if grid is not None else 141 if batch == 1 else 134
         self.renorm = renorm
         self.shared_bytes = 15 * 14336 + (512 * batch + 128) * 4 + 16 + 8
-        self.placement = FrontPlacement(batch)
+        self.placement = FrontPlacement(batch, self.grid)
 
     @cute.jit
     def __call__(self, *args):
@@ -282,6 +290,13 @@ class MoeFrontTP16:
             bits = Uint32(gate_bf16_bits(total))
             pointer = hg.iterator + (par * self.batch + token) * 768 + start + row
             mailbox_store(pointer, ((bits << 16) | Uint32(1),))
+
+    @cute.jit
+    def stage_gate(self, slots, gate_up, gate_first, gate_rows, bars):
+        if gate_rows > 0:
+            cute.arch.mbarrier_arrive_and_expect_tx(bars + 1, gate_rows * 14336)
+            dst, src = slots + 9 * 14336, gate_up.iterator + gate_first * 7168
+            copy_bulk(dst, src, bars + 1, gate_rows * 14336)
 
     @cute.jit
     def poll_flag(self, pointer):
@@ -428,13 +443,17 @@ class MoeFrontTP16:
             init_barriers(bars, 2, async_proxy=True)
             claimed = self.placement.claim(epoch, designated, par, cta)
             stage_rows(slots, 14336, 0, router, router_first, router_rows, bars)
+            if cutlass.const_expr(self.early_gate):
+                self.stage_gate(slots, gate_up, gate_first, gate_rows, bars)
             if cta == 0:
                 mailbox_store(epoch.iterator + (par ^ 1) * 32, (Uint32(0),))
                 self.placement.rearm(epoch, par)
             observed = mailbox_load(epoch.iterator + par * 32)[0]
+            sgn, sgt = spin_start()
             while observed < 28 * self.batch:
                 sleep_ns(32)
                 observed = mailbox_load(epoch.iterator + par * 32)[0]
+                sgn, sgt = spin_tick(sgn, sgt, observed=observed, target=0, rank=rank)
             role, count = self.placement.role(epoch, par, cta, claimed, self.grid)
             roles[0], roles[1] = role, count
         else:
@@ -516,10 +535,8 @@ class MoeFrontTP16:
         if warp == 1:
             cute.arch.sync_warp()
         if tid == 0:
-            if gate_rows > 0:
-                cute.arch.mbarrier_arrive_and_expect_tx(bars + 1, gate_rows * 14336)
-                dst, src = slots + 9 * 14336, gate_up.iterator + gate_first * 7168
-                copy_bulk(dst, src, bars + 1, gate_rows * 14336)
+            if cutlass.const_expr(not self.early_gate):
+                self.stage_gate(slots, gate_up, gate_first, gate_rows, bars)
             if shared_resident & (shared_end > shared_first):
                 src = shared_down.iterator + shared_first * 384
                 prefetch_bytes(src, (shared_end - shared_first) * 768)

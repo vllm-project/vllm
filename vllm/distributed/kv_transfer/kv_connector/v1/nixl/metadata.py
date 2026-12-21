@@ -3,7 +3,7 @@
 """Metadata dataclasses and helpers for the NIXL connector."""
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import BlockIds, EngineId
@@ -13,12 +13,35 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.logger import init_logger
 
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.dcp_pair_exchange import (
+        PairUnit,
+    )
+
 logger = init_logger(__name__)
 
 TransferHandle = int
 ReqId = str
 
 GET_META_MSG = b"get_meta_msg"
+# Side-channel query, D worker -> P scheduler: (LEASE_QUERY_MSG, [req_ids])
+# -> [bool]: whether P still holds each request's KV blocks for the pull.
+LEASE_QUERY_MSG = b"lease_query_msg"
+# Side-channel lease heartbeat, D scheduler -> P scheduler:
+# (LEASE_HEARTBEAT_MSG, [req_ids]) -> [renewed]. Sent from a background
+# thread, independent of D's step loop and of the NIXL/UCX data path.
+LEASE_HEARTBEAT_MSG = b"lease_heartbeat_msg"
+# Pull pin, D worker -> P scheduler when D posts the READs of a request:
+# (LEASE_HEARTBEAT_MSG, [req_ids], LEASE_PIN_FLAG) -> [held]. P keeps the lease
+# until D's completion or abort notification releases the blocks, or for
+# kv_lease_pin_s at most (D died). A P without pins reads a heartbeat.
+LEASE_PIN_FLAG = "pin"
+# Early release, P worker -> its own P scheduler (VLLM_NIXL_EARLY_RELEASE=1):
+# (LEASE_RELEASE_MSG, [req_ids], t_notif_wall) -> [accepted]. Sent by the P
+# worker's notification poller once every expected consumer has notified the
+# end of its READs, so the scheduler frees the blocks at its next schedule()
+# instead of after the step that would have drained the notifications.
+LEASE_RELEASE_MSG = b"lease_release_msg"
 
 # Push-mode (WRITE-based) registration notification.
 # Sent worker-to-worker over NIXL: D worker -> P worker, encoded as
@@ -51,8 +74,9 @@ PUSH_REG_NOTIF_PREFIX = b"PUSH_REG:"
 #  13: Add packed-member layouts and order-independent packed-push backend hashes
 #  14: Add Qwen3.8-Flash-Next PLE page length - #59997
 #  15: Add remote_registration_generation to kv_transfer_params
+#  16: Add per-region DCP sharding to NixlAgentMetadata
 #
-NIXL_CONNECTOR_VERSION: int = 15
+NIXL_CONNECTOR_VERSION: int = 16
 
 
 @dataclass
@@ -75,12 +99,24 @@ class NixlAgentMetadata:
     region_mem_types: list[str] | None = None
     dcp_size: int = 1
     pcp_size: int = 1
+    # DCP token interleave of the attention KV (cp_kv_cache_interleave_size).
+    # None: the peer predates the field, so its token layout is unknown.
+    cp_kv_cache_interleave_size: int | None = None
     # Page length of the PLE short-conv state (None when the model has none).
     ple_block_len: int | None = None
     # Layer names sharing each advertised region, in region order.
     region_members: list[list[str]] = field(default_factory=list)
     # Packed member -> (byte offset in its region's block, bytes per page).
     packed_member_layouts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Per-rank Mamba state page geometry: (TP size, state shapes, state dtypes).
+    # Dim 0 of each shape is the TP-sharded one; peers must agree on the rest
+    # (e.g. conv rows = conv width - 1 + num_speculative_tokens). None: no Mamba.
+    mamba_state_geometry: tuple[int, list[list[int]], list[str]] | None = None
+    # Per region, whether DCP shards its token positions (KVCacheSpec.dcp_sharded
+    # of its attention layers). False for state and for a drafter that runs at
+    # DCP 1 under a DCP target: each rank holds every token of its own heads.
+    # None: the peer predates the field.
+    region_dcp_sharded: list[bool] | None = None
 
 
 @dataclass
@@ -156,7 +192,7 @@ def compute_nixl_compatibility_hash(
     Factors included:
     - vLLM version and NIXL connector version
     - Model architecture (name, dtype, KV heads, layers)
-    - KV cache format (dtype, sliding window)
+    - KV cache format (dtype, DSA indexer key dtype, sliding window)
     - Attention backend
     - EAGLE/MTP configuration that affects transferred state
     - Transfer mode (push vs pull)
@@ -196,6 +232,8 @@ def compute_nixl_compatibility_hash(
         # Attention backend and KV cache dtype affect memory layout
         "attn_backend_name": attn_backend_name,
         "cache_dtype": str(cache_config.cache_dtype),
+        # The DSA indexer key format (fp8 / mxfp4 rows differ in bytes per token).
+        "indexer_kv_dtype": str(vllm_config.attention_config.indexer_kv_dtype),
         "is_hma_enabled": is_hma_enabled,
         "speculative_config": _get_speculative_compatibility_factors(vllm_config),
         # push (WRITE) and pull (READ) connectors are protocol-incompatible
@@ -239,6 +277,18 @@ class RemoteMeta:
     num_tokens: int | None = None
     # Bumped each time the remote publishes a changed KV cache registration.
     registration_generation: int = 0
+    # P->D pull lease: P's initial release deadline (P scheduler clock) and
+    # whether P answers lease queries on its side channel.
+    lease_deadline: float | None = None
+    lease_check: bool = False
+    # Sub-blocks per remote block the scheduler expanded ``block_ids`` into
+    # (DCP pair mode with a larger remote per-rank block); 1 when unexpanded.
+    sub_blocks: int = 1
+    # DSA-DP producer (vllm/v1/core/dsa_dp_regions.py): its TP rank that alone
+    # holds the transfer groups ``dsa_groups``, whose block ids are that rank's
+    # local pages.
+    dsa_owner: int | None = None
+    dsa_groups: tuple[int, ...] = ()
 
 
 @dataclass
@@ -264,6 +314,36 @@ class ReqMeta:
     # Worker-only, per-region physical pages to zero after a successful pull.
     # None selects group-based completion; empty lists mean no zeroing.
     region_blocks_to_zero: BlockIds | None = None
+    # Worker-only, group -> local attention kernel blocks the pull leaves
+    # unwritten. Set only with a host buffer, whose h2d sync would restore the
+    # stale bytes: zeroed on the device after that sync. Device pulls zero them
+    # when the reads are posted.
+    unwritten_blocks: dict[int, list[int]] | None = None
+
+
+@dataclass
+class KVFingerprintReq:
+    """One request's KV to fingerprint; sent only with VLLM_NIXL_KV_FINGERPRINT
+    on (see kv_fingerprint.py)."""
+
+    # P's request id, which joins P's and D's records.
+    req_id: ReqId
+    # The request's own blocks per KV cache group: on D its block table from
+    # the KV cache manager, never the pair plan's units; on P the blocks
+    # request_finished receives.
+    block_ids: BlockIds
+    # L: the tokens P computed (P) or D loads (D).
+    num_tokens: int
+    # D: its prefix-cache hit in blocks, from its hit in tokens; the record
+    # starts at that block.
+    first_block: int = 0
+    # D: False for a pull that ended without its plan being emitted. Logged
+    # without cells, so the comparator reports the request's cells missing on
+    # D rather than listing it as P only.
+    exchanged: bool = True
+    # Per SSM (KDA) group: the running-state slot a transfer moves
+    # (clip_ssm_state_blocks of the request's own blocks).
+    state_blocks: dict[int, int] = field(default_factory=dict)
 
 
 class NixlConnectorMetadata(KVConnectorMetadata):
@@ -281,12 +361,25 @@ class NixlConnectorMetadata(KVConnectorMetadata):
         self.reqs_not_processed: set[ReqId] = set()
         # Heartbeat data grouped by remote engine, sent by D worker to P.
         self.heartbeat_by_engine: dict[EngineId, HeartbeatInfo] = {}
+        # P side: requests whose lease a D renewed over the side channel.
+        self.lease_renewals: set[ReqId] = set()
+        # P side: requests whose READs a D posted (pinned until released).
+        self.lease_pins: set[ReqId] = set()
         # Push mode (D side): registration data the D worker should send to
         # P workers via NIXL notification on this step.
         self.push_registrations: dict[ReqId, dict[str, Any]] = {}
         # Push mode (P side): newly finished request blocks to be matched
         # against pending D registrations on the P worker.
         self.push_finished_blocks: dict[ReqId, BlockIds] = {}
+        # DCP pair mode (D side): the blocks each finished pull exchanges with
+        # the partner rank, run by finalize_loaded_kv before the next forward.
+        self.reqs_to_pair_exchange: dict[ReqId, list[PairUnit]] = {}
+        # KV fingerprints (VLLM_NIXL_KV_FINGERPRINT only). P side: requests
+        # whose KV D will pull, logged before they are reported sent.
+        self.fingerprint_sends: dict[ReqId, KVFingerprintReq] = {}
+        # D side, pair mode: pulls that ended, logged after this step's
+        # exchanges.
+        self.fingerprint_pulls: dict[ReqId, KVFingerprintReq] = {}
 
     def _add_new_req(
         self,
@@ -342,5 +435,10 @@ class NixlConnectorMetadata(KVConnectorMetadata):
             registration_generation=kv_transfer_params.get(
                 "remote_registration_generation", 0
             ),
+            lease_deadline=kv_transfer_params.get("remote_lease_deadline"),
+            lease_check=kv_transfer_params.get("remote_lease_check") is True,
+            sub_blocks=kv_transfer_params.get("remote_sub_blocks", 1),
+            dsa_owner=kv_transfer_params.get("remote_dsa_owner"),
+            dsa_groups=tuple(kv_transfer_params.get("remote_dsa_groups", ())),
         )
         self.reqs_to_recv[request_id] = req

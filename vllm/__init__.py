@@ -6,6 +6,12 @@
 # version library first.  Such assumption is critical for some customization.
 from .version import __version__, __version_tuple__  # isort:skip
 
+# Record environment reads before any other vllm module runs (compile caches key on
+# the variables a trace can depend on, not on every variable that is set).
+from . import env_reads as _env_reads  # isort:skip
+
+_env_reads.install()
+
 import typing
 
 # The environment variables override should be imported before any other

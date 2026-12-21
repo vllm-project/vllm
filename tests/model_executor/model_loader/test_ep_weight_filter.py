@@ -11,6 +11,7 @@ import torch
 
 from vllm.model_executor.model_loader.ep_weight_filter import (
     compute_local_expert_ids,
+    eplb_initial_local_expert_ids,
     parse_expert_id,
     should_skip_weight,
 )
@@ -378,3 +379,41 @@ class TestEpFilterOnSyntheticMoeWeights:
 
         for name, tensor in filtered.items():
             assert torch.equal(tensor, all_weights[name]), f"Tensor mismatch for {name}"
+
+
+# ---------------------------------------------------------------------------
+# EPLB initial arrangement: the filter stays on under EPLB
+# ---------------------------------------------------------------------------
+
+
+class TestEplbInitialLocalExpertIds:
+    def test_r0_equals_linear_partition(self):
+        for rank in range(16):
+            assert eplb_initial_local_expert_ids(896, 0, 16, rank) == (
+                compute_local_expert_ids(896, 16, rank, placement="linear")
+            )
+
+    def test_redundant_slots_wrap(self):
+        # 896 + 32 = 928 slots, 58 per rank; the last rank's tail slots hold
+        # logical 0..31 (slot p = p % 896), matching the EPLB initial map.
+        last = eplb_initial_local_expert_ids(896, 32, 16, 15)
+        assert last == set(range(870, 896)) | set(range(0, 32))
+        union = set()
+        for rank in range(16):
+            ids = eplb_initial_local_expert_ids(896, 32, 16, rank)
+            assert ids is not None and len(ids) == 58
+            union |= ids
+        assert union == set(range(896))
+
+    def test_matches_eplb_initial_map(self):
+        from vllm.distributed.eplb.eplb_state import EplbState
+
+        p2l = EplbState.build_initial_global_physical_to_logical_map(896, 64)
+        per_rank = len(p2l) // 32
+        for rank in range(32):
+            want = set(p2l[rank * per_rank : (rank + 1) * per_rank])
+            assert eplb_initial_local_expert_ids(896, 64, 32, rank) == want
+
+    def test_uneven_or_no_ep(self):
+        assert eplb_initial_local_expert_ids(896, 4, 16, 0) is None
+        assert eplb_initial_local_expert_ids(896, 0, 1, 0) is None

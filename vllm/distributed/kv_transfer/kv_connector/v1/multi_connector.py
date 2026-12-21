@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 
 from vllm.config import VllmConfig
-from vllm.config.kv_transfer import KVTransferConfig
+from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.base import KVConnectorBaseType
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -216,6 +216,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             c.supports_divergent_local_hybrid_hits for c in self._connectors
         )
 
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
+        access = KVCacheAccess.IN_PROCESS
+        for conn_config in kv_transfer_config.kv_connector_extra_config.get(
+            "connectors", []
+        ):
+            child_config = KVTransferConfig(
+                **{"engine_id": kv_transfer_config.engine_id, **conn_config}
+            )
+            access |= KVConnectorFactory.kv_cache_access(child_config)
+        return access
+
     @property
     def requires_kv_delivery(self) -> bool:
         return any(c.requires_kv_delivery for c in self._connectors)
@@ -398,6 +410,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             agg_block_ids |= c.get_block_ids_with_load_errors()
         return agg_block_ids
 
+    def poll_finished_recving(self) -> set[str]:
+        finished_recving: set[str] = set()
+        for c in self._connectors:
+            finished_recving |= c.poll_finished_recving()
+        return finished_recving
+
     def set_host_xfer_buffer_ops(self, copy_operation: CopyBlocksOp):
         """Set xPU-specific copy ops for all sub-connectors."""
         for c in self._connectors:
@@ -408,6 +426,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         assert isinstance(kv_connector_metadata, MultiKVConnectorMetadata)
         for c, cm in zip(self._connectors, kv_connector_metadata.metadata):
             c.handle_preemptions(cm)
+
+    def finalize_loaded_kv(self, metadata: KVConnectorMetadata) -> None:
+        assert isinstance(metadata, MultiKVConnectorMetadata)
+        for c, cm in zip(self._connectors, metadata.metadata):
+            c.finalize_loaded_kv(cm)
 
     def get_finished_count(self) -> int | None:
         child_counts = [
@@ -447,6 +470,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def get_loaded_kv_cache_group_ids(self, request: "Request") -> tuple[int, ...]:
         connector = self._connectors[self._requests_to_connector[request.request_id]]
         return connector.get_loaded_kv_cache_group_ids(request)
+
+    def peek_external_hit(self, request: "Request") -> int | None:
+        hits = [h for c in self._connectors if (h := c.peek_external_hit(request))]
+        return max(hits) if hits else None
+
+    def lookup_in_flight(self, request: "Request") -> bool:
+        return any(
+            f(request)
+            for c in self._connectors
+            if (f := getattr(c, "lookup_in_flight", None)) is not None
+        )
 
     def get_num_new_matched_tokens(
         self,
@@ -493,6 +527,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 # Other connectors still receive the request's real blocks
                 c.update_state_after_alloc(request, blocks, 0)
 
+    def on_request_arrival(self, request: "Request") -> None:
+        # In connector order: a connector that rewrites the request at arrival
+        # (NIXL P-side prefill truncation) must run before one that keys work
+        # on it (Mooncake store arrival lookup), as in the production config.
+        for c in self._connectors:
+            c.on_request_arrival(request)
+
+    def on_request_arrival_handled(self, request: "Request") -> None:
+        for c in self._connectors:
+            c.on_request_arrival_handled(request)
+
     def on_new_request(self, request: "Request") -> None:
         for c in self._connectors:
             c.on_new_request(request)
@@ -509,6 +554,31 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             metadata.extra_async_saves = self._extra_async_saves
             self._extra_async_saves = {}
         return metadata
+
+    def load_lands_before_step(self, request: "Request") -> bool:
+        idx = self._requests_to_connector.get(request.request_id)
+        return idx is not None and self._connectors[idx].load_lands_before_step(request)
+
+    def confirm_load_before_step(self, request: "Request") -> None:
+        self._connectors[
+            self._requests_to_connector[request.request_id]
+        ].confirm_load_before_step(request)
+
+    def take_deferred_recving(self) -> set[str]:
+        ready: set[str] = set()
+        for c in self._connectors:
+            ready |= c.take_deferred_recving()
+        return ready
+
+    def take_early_finished_sending(self) -> set[str]:
+        ready: set[str] = set()
+        for c in self._connectors:
+            ready |= c.take_early_finished_sending()
+        return ready
+
+    def veto_early_release(self, request_id: str) -> None:
+        for c in self._connectors:
+            c.veto_early_release(request_id)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         multi_connector_worker_meta: MultiKVConnectorWorkerMetadata | None = None
@@ -582,6 +652,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                     kv_txfer_params = txfer_params
         if async_saves > 1:
             self._extra_async_saves[request.request_id] = async_saves - 1
+            # Several connectors delay the free: only the regular path, which
+            # counts every one of them, may free the blocks.
+            for c in self._connectors:
+                c.veto_early_release(request.request_id)
 
         self._requests_to_connector.pop(request.request_id, None)
 

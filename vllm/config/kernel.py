@@ -125,6 +125,7 @@ MoEBackend = Literal[
     "batched_triton",
     "deep_gemm",
     "deep_gemm_mega_moe",
+    "kimi_k3_mega_moe",
     "cutlass",
     "flashinfer_trtllm",
     "flashinfer_cutlass",
@@ -160,10 +161,21 @@ FLASHINFER_MOE_EP_BACKENDS = frozenset(
 # run a separate all2all around them.
 PASSTHROUGH_ALL2ALL_BACKEND: Final = "passthrough"
 
-# "Native" here meaning that the backend does not use the fused MoE path.
-# Currently only relevant for the vLLM provided DeepGEMM MegaMoE.,
+KIMI_K3_MEGA_MOE = "kimi_k3_mega_moe"
+
+# "Native" here meaning that the backend does not use the fused MoE path: the
+# vLLM provided DeepGEMM MegaMoE, and the Kimi K3 Rubin (SM107) MegaMoE.
 # TODO: migrate to the fused MoE path ultimately.
-NATIVE_MEGA_MOE_BACKENDS = frozenset({"deep_gemm_mega_moe"})
+NATIVE_MEGA_MOE_BACKENDS = frozenset({"deep_gemm_mega_moe", KIMI_K3_MEGA_MOE})
+
+# The Rubin MegaMoE experts are wired into the Kimi K3 model only.
+KIMI_K3_MEGA_MOE_ARCHITECTURES = frozenset(
+    {
+        "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
+        "KimiLinearForCausalLM",
+    }
+)
 
 # Every megakernel backend. The FlashInfer variants run through the standard
 # fused-MoE model path; the quantization method binds the kernel.
@@ -176,9 +188,15 @@ SparseIndexerTopkBackend = Literal[
     "persistent",
     "per_row",
     "flashinfer",
+    "flashinfer_gvr2",
     "torch",
     "aiter",
+    "balanced",
+    "trtllm_gvr2",
+    "trtllm_gvr2_nondet",
 ]
+
+FlashInferSparseMLAKernel = Literal["auto", "trtllm", "prims_ts"]
 
 # DeepGEMM consumes the DeepSeek-V4 MXFP4 checkpoint recipe. CuTeDSL is
 # selected by quantization methods and is not architecture-specific.
@@ -242,6 +260,21 @@ def validate_flashinfer_moe_ep_model(
         )
 
 
+def validate_kimi_k3_mega_moe_model(
+    moe_backend: str, architectures: Iterable[str]
+) -> None:
+    """Reject ``kimi_k3_mega_moe`` for models that do not wire its experts (other
+    native-MegaMoE models would silently build DeepGEMM MegaMoE instead)."""
+    if moe_backend != KIMI_K3_MEGA_MOE:
+        return
+    if not any(arch in KIMI_K3_MEGA_MOE_ARCHITECTURES for arch in architectures):
+        raise ValueError(
+            f"moe_backend={moe_backend!r} is only supported for Kimi K3 models "
+            f"({sorted(KIMI_K3_MEGA_MOE_ARCHITECTURES)}), but the model is "
+            f"{list(architectures)}."
+        )
+
+
 LinearBackend = Literal[
     "auto",
     "cutlass",
@@ -290,6 +323,12 @@ class KernelConfig:
     enable_rocm_segmented_attn_autotune: bool = False
     """If True, autotune ROCm segmented attention during kernel warmup on RDNA GPUs."""
 
+    enable_rocm_aiter_gemm_warmup: bool = False
+    """If True, run a dummy forward at every AITER tuned-GEMM token bucket up to
+    `max_num_batched_tokens` during kernel warmup on ROCm, so AITER builds those
+    kernels at startup instead of stalling the first requests that hit each
+    bucket. Costs one dummy forward per bucket (164 at 8192 tokens)."""
+
     # TODO(roberto): Remove after registered CuTeDSL warmups are migrated
     # to the shared JIT warmup infrastructure.
     # https://github.com/vllm-project/vllm/pull/47451
@@ -314,6 +353,12 @@ class KernelConfig:
       activation format ([E_local, max_num_tokens, K])
     - "deep_gemm": Use DeepGEMM kernels (FP8 block-quantized only)
     - "deep_gemm_mega_moe": Use DeepGEMM mega MoE kernels
+    - "kimi_k3_mega_moe": Use the Rubin (SM107, VR200) CuTe DSL MegaMoE kernels
+      (fused dispatch/GEMMs/combine on symmetric memory) for the Kimi K3
+      routed experts; requires expert parallel. MXFP4 checkpoints run MXFP8
+      activations x MXFP4 weights when a rank's MoE sees at most 512 tokens
+      per forward, else the weights are converted exactly to NVFP4 at load
+      (Kimi K3 only)
     - "cutlass": Use vLLM CUTLASS kernels
     - "flashinfer_trtllm": Use FlashInfer with TRTLLM-GEN kernels
     - "flashinfer_cutlass": Use FlashInfer with CUTLASS kernels
@@ -350,17 +395,61 @@ class KernelConfig:
     """Backend for the DSA sparse indexer decode top-k kernel. Available options:
 
     - "auto": The pre-existing chain (cooperative -> persistent -> per_row);
-      the other backends are opt-in
+      the other backends are opt-in. On SM100 the prefill top-k (without
+      DCP) runs DeepSelect on the BF16 logits, as under "deep_select"
     - "deep_select": Use DeepSelect kernels (SM100a/SM103a only)
     - "cooperative": Use vLLM's cooperative_topk kernel
     - "persistent": Use vLLM's persistent_topk kernel
     - "per_row": Use vLLM's top_k_per_row_decode kernel
     - "flashinfer": Use FlashInfer's top_k_ragged_transform kernel
+    - "flashinfer_gvr2": Use FlashInfer's self-sampling GVR V2 top-k
+      (`top_k_varlen(backend="gvr_2")`). SM100 family, fp32 logits, topk in
+      {512, 1024, 2048}. Also routes prefill chunks of >= 1024 row-relative
+      rows to gvr_2. Its latency depends on the logit distribution (rows with
+      strong position skew or many ties at the k-th value are slower)
     - "torch": Use a plain torch.topk implementation (debug reference)
     - "aiter": Use AITER's top_k_per_row_decode kernel (ROCm gfx950 only,
       requires VLLM_ROCM_USE_AITER)
 
     Explicit values raise RuntimeError when their constraints are not met.
+
+    On SM100, "auto" and "deep_select" also run the prefill top-k with
+    DeepSelect on the BF16 logits; the other values keep the FP32 per-row
+    prefill kernel.
+    - "balanced": Length-balanced exact top-k over the BF16 decode logits
+      (vllm/v1/attention/ops/balanced_topk_cuda.py, JIT-built; Triton twin in
+      balanced_topk.py): long rows are split over a persistent grid, so the
+      time follows the step's total context, not its longest row
+      (data-parallel ranks with skewed contexts), and the BF16 logits are read
+      without the FP32 upcast copy. Falls back to "auto" for FP32 logits.
+    - "trtllm_gvr2": TensorRT-LLM's self-sampling GVR V2 top-k with native
+      BF16 / FP16 logits (vendored in vllm/third_party/trtllm_gvr; SM100
+      family). In the DSA indexer (sparse_attn_indexer) both the decode and
+      the prefill top-k are DeepSelect on SM100's BF16 logits (exact and
+      deterministic; an error where DeepSelect cannot rank the logits, checked
+      at model load): the 16-bit GVR V2 engines break cutoff ties and order
+      each row differently on every call, and the sparse MLA is
+      order-sensitive (non-reproducible DCP8 prefill and stress-test decode). Called
+      directly (SparseIndexerTopk), the decode top-k is the GVR V2 engine;
+      unsupported layouts and uncompiled shapes under CUDA graph capture fall
+      back to the FP32 kernels there. Like gvr_2, its latency depends on the
+      logit distribution.
+    - "trtllm_gvr2_nondet": "trtllm_gvr2" with the GVR V2 engines in the DSA
+      indexer: the decode top-k (DeepSelect under DCP > 1) and every prefill
+      chunk (BF16, no FP32 copy, also under DCP; its engines are compiled at
+      model load). Exact by value and faster than DeepSelect, but not bitwise
+      reproducible: cutoff ties and the row order change per call.
+    """
+
+    flashinfer_sparse_mla_kernel: FlashInferSparseMLAKernel = "auto"
+    """Kernel of the SM100 FLASHINFER_MLA_SPARSE backend for D576 sparse MLA.
+    Available options:
+
+    - "auto": prims_ts for nvfp4_ds_mla, and for a per-tensor fp8 cache under
+      DCP (decode_context_parallel_size > 1) when it can run; else trtllm-gen
+    - "trtllm": trtllm-gen; nvfp4_ds_mla caches cannot use this backend
+    - "prims_ts": FlashInfer's task-scheduled sparse MLA decode, also for a
+      per-tensor fp8 cache
     """
 
     linear_backend: LinearBackend = "auto"
@@ -453,6 +542,7 @@ class KernelConfig:
             "enable_jit_warmup",
             "enable_flashinfer_autotune",
             "enable_rocm_segmented_attn_autotune",
+            "enable_rocm_aiter_gemm_warmup",
             "ir_op_priority",  # handled separately below
         }
         if self.linear_backend_per_quant is None:
@@ -480,6 +570,9 @@ class KernelConfig:
 
         if vllm_config.model_config is not None:
             validate_flashinfer_moe_ep_model(
+                self.moe_backend, vllm_config.model_config.architectures
+            )
+            validate_kimi_k3_mega_moe_model(
                 self.moe_backend, vllm_config.model_config.architectures
             )
         bind_passthrough_all2all_backend(self.moe_backend, vllm_config.parallel_config)

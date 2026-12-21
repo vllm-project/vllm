@@ -3,6 +3,7 @@
 """EPLB communicator implementations and factory."""
 
 import contextlib
+import itertools
 import time
 import uuid
 from abc import ABC, abstractmethod
@@ -26,6 +27,7 @@ from vllm.distributed.eplb.eplb_utils import device_stream
 from vllm.distributed.parallel_state import (
     GroupCoordinator,
     get_pp_group,
+    in_the_same_node_as,
     is_local_first_rank,
 )
 from vllm.distributed.stateless_coordinator import StatelessGroupCoordinator
@@ -33,7 +35,8 @@ from vllm.distributed.utils import is_weak_contiguous
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import PIN_MEMORY
+from vllm.utils.math_utils import round_up
+from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
 
 logger = init_logger(__name__)
 
@@ -74,13 +77,33 @@ class EplbCommunicator(ABC):
         """
 
     def set_transfer_context(  # noqa: B027
-        self, old_indices: np.ndarray, layer_idx: int
+        self,
+        old_indices: np.ndarray,
+        layer_idx: int,
+        recv_rows: Sequence[dict[int, int]] | None = None,
     ) -> None:
-        """Pre-set layer context before add_recv calls.
+        """Pre-set layer context before add_send/add_recv calls.
 
         Default is a no-op; overridden by backends (e.g. NIXL) that need
         layer-level context to issue transfers inside add_recv.
+
+        Args:
+            old_indices: Global physical-to-logical map before the move.
+            layer_idx: Index of the MoE layer being transferred.
+            recv_rows: Per EP rank, the `expert_buffer` row each expert
+                received by that rank lands in. Only push backends need it.
+
         """
+
+    @property
+    def needs_recv_rows(self) -> bool:
+        """Whether set_transfer_context must be given every rank's recv rows."""
+        return False
+
+    @property
+    def owned_expert_buffer(self) -> list[torch.Tensor] | None:
+        """Backend-allocated receive buffer, or `None` to use the caller's."""
+        return None
 
     @property
     def needs_profile_buffer_reservation(self) -> bool:
@@ -380,7 +403,7 @@ class NixlEplbCommunicator(EplbCommunicator):
     def _init_remote_state(self) -> None:
         """Exchange NIXL agent metadata and RDMA pointer info with all peers.
 
-        This is a collective operation (uses ``all_gather_object`` twice).
+        This is a collective operation (uses `all_gather_object` twice).
         """
         self._init_step("agents", self._init_remote_agents)
         self._init_step("send meta", self._exchange_remote_send_meta)
@@ -416,7 +439,12 @@ class NixlEplbCommunicator(EplbCommunicator):
         # weights are pre-registered and always readable in-place.
         pass
 
-    def set_transfer_context(self, old_indices: np.ndarray, layer_idx: int) -> None:
+    def set_transfer_context(
+        self,
+        old_indices: np.ndarray,
+        layer_idx: int,
+        recv_rows: Sequence[dict[int, int]] | None = None,
+    ) -> None:
         assert not self._xfer_entries, (
             f"set_transfer_context() called with {len(self._xfer_entries)} "
             f"pending transfers from layer {self._layer_idx}; "
@@ -576,9 +604,9 @@ class NixlEplbCommunicator(EplbCommunicator):
         """Create a batched xfer for multiple descriptors from one peer.
 
         Each element in *local_descs* / *remote_descs* is an
-        ``(address, size, device_id)`` tuple.
+        `(address, size, device_id)` tuple.
 
-        Returns ``(local_dlist, remote_dlist, xfer_handle)``.
+        Returns `(local_dlist, remote_dlist, xfer_handle)`.
         """
         local_desc = self._nixl_wrapper.get_xfer_descs(
             local_descs, self._nixl_memory_type
@@ -609,9 +637,9 @@ class NixlEplbCommunicator(EplbCommunicator):
     def _post_read_barrier(self) -> None:
         """Correctness fence: prevents overwrite-while-remote-read race.
 
-        We avoid ``torch.distributed.monitored_barrier`` because it
-        calls ``get_backend(group)`` which fails for stateless groups
-        (elastic EP).  An async ``all_reduce`` + ``wait(timeout)``
+        We avoid `torch.distributed.monitored_barrier` because it
+        calls `get_backend(group)` which fails for stateless groups
+        (elastic EP).  An async `all_reduce` + `wait(timeout)`
         works with both regular and stateless groups and provides
         equivalent timeout detection.
         """
@@ -707,31 +735,344 @@ class PyNcclEplbCommunicator(EplbCommunicator):
             self._group_started = False
 
 
+def eplb_group_in_nvlink_domain(
+    group_coordinator: GroupCoordinator, device: torch.device
+) -> bool:
+    """Whether all ranks of the EPLB group share one NVLink domain: fully
+    NVLink-connected GPUs on one node, or one MNNVL domain across nodes.
+    Collective over the group's CPU process group."""
+    from vllm.distributed.device_communicators.custom_all_reduce import (
+        _group_can_attempt_mnnvl,
+    )
+
+    if not current_platform.is_cuda():
+        return False
+    cpu_group = group_coordinator.cpu_group
+    if all(in_the_same_node_as(cpu_group, source_rank=0)):
+        physical_ids = [0] * cpu_group.size()
+        torch.distributed.all_gather_object(
+            physical_ids,
+            current_platform.visible_device_id_to_physical_device_id(device.index),
+            group=cpu_group,
+        )
+        return current_platform.is_fully_connected(physical_ids)
+    return _group_can_attempt_mnnvl(cpu_group, device)
+
+
+def select_eplb_communicator(
+    *,
+    in_nvlink_domain: bool,
+    nixl_available: bool,
+    use_async: bool,
+    nixl_eplb_broken: bool = False,
+) -> str:
+    """Automatic EPLB communicator for a static (non-elastic) CUDA EP group.
+
+    - One NVLink domain (incl. MNNVL): ``symm_mem``; senders push expert rows
+      straight into the receivers' buffers over NVLink.
+    - Otherwise ``nixl`` (RDMA reads) when NIXL is available and its EPLB
+      transfers work on this platform. On Rubin (VR, sm_107) the first real
+      NIXL/UCX expert-weight read segfaults in UCX, so there it raises.
+    - Otherwise ``torch_gloo`` for synchronous EPLB only: async gloo transfers
+      never land under serving load.
+    Raises when no working communicator exists instead of picking one that
+    cannot work.
+    """
+    if in_nvlink_domain:
+        return "symm_mem"
+    if nixl_eplb_broken:
+        raise ValueError(
+            "No working EPLB communicator: the EP group spans more than one "
+            "NVLink domain (symm_mem needs one) and NIXL EPLB transfers crash "
+            "on this platform (UCX segfault on the first expert-weight read, "
+            "Rubin/VR). Keep all EP ranks in one NVLink domain (MNNVL), or set "
+            "eplb_config.communicator explicitly."
+        )
+    if nixl_available:
+        return "nixl"
+    if not use_async:
+        return "torch_gloo"
+    raise ValueError(
+        "No working EPLB communicator for async EPLB: the EP group spans "
+        "more than one NVLink domain (symm_mem needs one) and NIXL is not "
+        "available. Install NIXL, set eplb_config.use_async=false, or set "
+        "eplb_config.communicator explicitly."
+    )
+
+
+class SymmMemEplbCommunicator(EplbCommunicator):
+    """Push expert rows into peers' receive buffers over symmetric memory.
+
+    Senders copy from their live weights into the receiver's `expert_buffer`
+    row, which every rank derives from the global placements; `execute` is
+    collective. CPU barriers only: GPU spin barriers can deadlock MegaMoE
+    cooperative launches.
+    """
+
+    def __init__(
+        self,
+        group_coordinator: GroupCoordinator,
+        layer: Sequence[torch.Tensor],
+    ) -> None:
+        import torch.distributed._symmetric_memory as symm_mem
+
+        ep_group = group_coordinator.device_group
+        device = layer[0].device
+        if not current_platform.is_cuda():
+            raise ValueError("symm_mem EPLB requires CUDA")
+        if not eplb_group_in_nvlink_domain(group_coordinator, device):
+            raise ValueError(
+                "symm_mem EPLB requires all EP ranks in one NVLink domain "
+                "(MNNVL across nodes); use nixl or torch_gloo instead."
+            )
+
+        # One buffer and one rendezvous cover all of the layer's tensors.
+        offsets = [0, *itertools.accumulate(round_up(w.nbytes, 256) for w in layer)]
+
+        def as_layer(buffer: torch.Tensor) -> list[torch.Tensor]:
+            return [
+                buffer[o : o + w.nbytes].view(w.dtype).view(w.shape)
+                for o, w in zip(offsets, layer)
+            ]
+
+        buffer = symm_mem.empty(offsets[-1], dtype=torch.uint8, device=device)
+        # For MNNVL, rendezvous is what confirms all ranks share one NVLink domain.
+        self._handle = symm_mem.rendezvous(buffer, ep_group.group_name)
+        self._peer_buffers = [
+            as_layer(self._handle.get_buffer(rank, buffer.shape, torch.uint8))
+            for rank in range(ep_group.size())
+        ]
+        self._buffer = as_layer(buffer)
+
+        self._stream = None
+        self._group_coordinator = group_coordinator
+        self._recv_rows: Sequence[dict[int, int]] = []
+        self._sends: list[tuple[list[torch.Tensor], int, int]] = []
+        self._peer_base: np.ndarray | None = None
+        self._log_initialized()
+
+    @property
+    def needs_profile_buffer_reservation(self) -> bool:
+        return False
+
+    @property
+    def needs_recv_rows(self) -> bool:
+        return True
+
+    @property
+    def owned_expert_buffer(self) -> list[torch.Tensor]:
+        return self._buffer
+
+    def set_transfer_context(
+        self,
+        old_indices: np.ndarray,
+        layer_idx: int,
+        recv_rows: Sequence[dict[int, int]] | None = None,
+    ) -> None:
+        assert recv_rows is not None
+        self._recv_rows = recv_rows
+
+    def add_send(
+        self, tensors: list[torch.Tensor], dst_rank: int, expert_id: int
+    ) -> None:
+        row = self._recv_rows[dst_rank][expert_id]
+        self._sends.append((tensors, dst_rank, row))
+
+    def add_recv(
+        self, tensors: list[torch.Tensor], src_rank: int, expert_id: int
+    ) -> None:
+        # No-op: senders push into this rank's buffer in execute().
+        pass
+
+    def execute(self) -> None:
+        with device_stream(self._stream):
+            self._barrier()  # Every peer's buffer rows are free to overwrite.
+            for tensors, dst_rank, row in self._sends:
+                for src, peer in zip(tensors, self._peer_buffers[dst_rank]):
+                    peer[row].copy_(src, non_blocking=True)
+            self._barrier()  # Every push has landed in its receiver's buffer.
+        self._sends.clear()
+
+    def _push_ce_streams(self, n: int) -> None:
+        """Round-robin the row copies over `n` side streams (copy engines)."""
+        cur = torch.accelerator.current_stream()
+        if getattr(self, "_side_streams", None) is None or len(self._side_streams) != n:
+            self._side_streams = [
+                torch.cuda.Stream(device=cur.device) for _ in range(n)
+            ]
+        start = torch.cuda.Event()
+        start.record(cur)
+        for s in self._side_streams:
+            s.wait_event(start)
+        for i, (tensors, dst_rank, row) in enumerate(self._sends):
+            with torch.cuda.stream(self._side_streams[i % n]):
+                for src, peer in zip(tensors, self._peer_buffers[dst_rank]):
+                    peer[row].copy_(src, non_blocking=True)
+        for s in self._side_streams:
+            done = torch.cuda.Event()
+            done.record(s)
+            cur.wait_event(done)
+
+    def _push_sm(self) -> None:
+        """One SM copy launch per weight tensor over all (src row, peer row)
+        pairs: plain loads/stores through the symmetric-memory peer mappings.
+        Tensors whose rows are not whole 4-byte words go through copy_."""
+        if not self._sends:
+            return
+        dev = self._buffer[0].device
+        for t in range(len(self._buffer)):
+            src_ptrs = [s[0][t].data_ptr() for s in self._sends]
+            dst_ptrs = [
+                self._peer_buffers[d][t][row].data_ptr() for _, d, row in self._sends
+            ]
+            nbytes = self._sends[0][0][t].nbytes
+            if nbytes % 4 or any(p % 4 for p in src_ptrs + dst_ptrs):
+                for tensors, dst_rank, row in self._sends:
+                    self._peer_buffers[dst_rank][t][row].copy_(
+                        tensors[t], non_blocking=True
+                    )
+                continue
+            # Pinned staging: a pageable host tensor would make the H2D copy
+            # (and so the launch) wait for the stream.
+            ptrs = async_tensor_h2d(src_ptrs + dst_ptrs, dev, torch.int64)
+            _launch_ptr_copy(ptrs, len(src_ptrs), nbytes)
+
+    def execute_gpu_ordered(self) -> None:
+        """`execute` with no host synchronization (sync EPLB fast
+        path): the two barriers are symmetric-memory GPU barriers on the
+        current stream and the pushes are one SM pointer-copy launch per weight
+        tensor, so a whole rearrangement is enqueued without the host waiting
+        on the device. Same rows to the same buffer rows as `execute`.
+
+        Only for sync rearrangement: every EP rank runs the same sequence of
+        executes on its main stream, after its last forward, so a GPU barrier
+        cannot wait on a peer's cooperative MegaMoE launch."""
+        self._handle.barrier()  # every peer has applied its previous layer
+        self._push_sm()
+        self._handle.barrier()  # every push has landed in its receiver's buffer
+        self._sends.clear()
+
+    def execute_gpu_ordered_rows(
+        self,
+        weights: Sequence[torch.Tensor],
+        src_rows: np.ndarray,
+        dst_ranks: np.ndarray,
+        dst_rows: np.ndarray,
+    ) -> None:
+        """`execute_gpu_ordered` for row sends given as index arrays: push
+        ``weights[t][src_rows[i]]`` into buffer row ``dst_rows[i]`` of rank
+        ``dst_ranks[i]`` for every tensor ``t``. Pointers are computed from
+        the tensors' base addresses (contiguous rows), so no per-row tensor
+        views or Python loops are built; one pinned H2D for all tensors."""
+        self._handle.barrier()  # every peer has applied its previous layer
+        n = int(src_rows.shape[0])
+        if n:
+            if self._peer_base is None:
+                self._peer_base = np.array(
+                    [[b.data_ptr() for b in peer] for peer in self._peer_buffers],
+                    dtype=np.int64,
+                )
+            row_bytes = [b.nbytes // b.shape[0] for b in self._buffer]
+            fast = [
+                w.is_contiguous()
+                and w.nbytes // w.shape[0] == rb
+                and rb % 4 == 0
+                and w.data_ptr() % 4 == 0
+                and not (self._peer_base[:, t] % 4).any()
+                for t, (w, rb) in enumerate(zip(weights, row_bytes))
+            ]
+            ptrs_np = np.empty((len(weights), 2 * n), dtype=np.int64)
+            for t, (w, rb) in enumerate(zip(weights, row_bytes)):
+                ptrs_np[t, :n] = w.data_ptr() + src_rows * rb
+                ptrs_np[t, n:] = self._peer_base[dst_ranks, t] + dst_rows * rb
+            ptrs = async_tensor_h2d(ptrs_np, weights[0].device, torch.int64)
+            for t, (w, rb) in enumerate(zip(weights, row_bytes)):
+                if fast[t]:
+                    _launch_ptr_copy(ptrs[t], n, rb)
+                else:  # rows that are not whole 4-byte words: copy engine
+                    for i in range(n):
+                        self._peer_buffers[int(dst_ranks[i])][t][
+                            int(dst_rows[i])
+                        ].copy_(w[int(src_rows[i])], non_blocking=True)
+        self._handle.barrier()  # every push has landed in its receiver's buffer
+
+    def warmup_gpu_ordered(self) -> None:
+        """Compile the push kernel and initialize the GPU barrier (collective;
+        called once at communicator creation, before serving): a one-row copy
+        of this rank's own buffer row onto itself, between two barriers."""
+        row = self._buffer[0][0]
+        if row.nbytes % 4 == 0 and row.data_ptr() % 4 == 0:
+            ptrs = async_tensor_h2d(
+                [row.data_ptr(), row.data_ptr()], row.device, torch.int64
+            )
+            _launch_ptr_copy(ptrs, 1, row.nbytes)
+        self._handle.barrier()
+        self._handle.barrier()
+
+    def _barrier(self) -> None:
+        with gpu_sync_allowed():
+            torch.accelerator.current_stream().synchronize()
+        self._group_coordinator.cpu_all_reduce_(torch.zeros(1, dtype=torch.int32))
+
+
+_PTR_COPY_KERNEL = None
+
+
+def _launch_ptr_copy(ptrs: torch.Tensor, n: int, nbytes: int) -> None:
+    """Copy `nbytes` from ptrs[i] to ptrs[n + i] for i < n, one launch."""
+    global _PTR_COPY_KERNEL
+    import triton
+    import triton.language as tl
+
+    if _PTR_COPY_KERNEL is None:
+
+        # n and nwords vary per call: no value specialization, so the kernel
+        # compiled at warmup is the one every rearrangement runs
+        # (specializing on n == 1 / nwords % 16 re-JITs 0.2-0.4 s mid-stall).
+        @triton.jit(do_not_specialize=["n", "nwords"])
+        def _ptr_copy(ptrs, n, nwords, BLOCK: tl.constexpr):
+            i = tl.program_id(0)
+            offs = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+            mask = offs < nwords
+            src = tl.load(ptrs + i).to(tl.pointer_type(tl.int32))
+            dst = tl.load(ptrs + n + i).to(tl.pointer_type(tl.int32))
+            v = tl.load(src + offs, mask=mask)
+            tl.store(dst + offs, v, mask=mask)
+
+        _PTR_COPY_KERNEL = _ptr_copy
+    # 4-byte words; every EPLB row length here is a multiple of 4 bytes
+    assert nbytes % 4 == 0, nbytes
+    nwords = nbytes // 4
+    block = 4096  # 16 KiB per program
+    _PTR_COPY_KERNEL[(n, triton.cdiv(nwords, block))](ptrs, n, nwords, BLOCK=block)
+
+
 def create_eplb_communicator(
     group_coordinator: GroupCoordinator,
     backend: str,
     expert_weights: Sequence[Sequence[torch.Tensor]],
-    expert_buffer: Sequence[torch.Tensor],
+    expert_buffer: Sequence[torch.Tensor] | None,
 ) -> EplbCommunicator:
     """Create an EPLB communicator for the given backend.
 
     Args:
         group_coordinator: Process-group coordinator that provides the
             device and CPU communication groups.
-        backend: Communicator backend name (``"torch_nccl"``,
-            ``"torch_gloo"``, ``"pynccl"``, or ``"nixl"``).
-            Falls back to ``"torch_nccl"`` when *None*.
-            Stateless (elastic EP) groups support ``"torch_nccl"``,
-            ``"pynccl"``, and ``"nixl"``; ``"torch_nccl"`` is silently
-            promoted to ``"pynccl"``.  When tensors reside on CPU,
-            ``"torch_gloo"`` or
-            ``"torch_nccl"`` are used via the CPU process group.
+        backend: Communicator backend name (`"torch_nccl"`,
+            `"torch_gloo"`, `"pynccl"`, `"nixl"`, or `"symm_mem"`).
+            Falls back to `"torch_nccl"` when *None*.
+            Stateless (elastic EP) groups support `"torch_nccl"`,
+            `"pynccl"`, and `"nixl"`; `"torch_nccl"` is silently
+            promoted to `"pynccl"`.  When tensors reside on CPU,
+            `"torch_gloo"` or
+            `"torch_nccl"` are used via the CPU process group.
         expert_weights: Expert weight tensors for *all* MoE layers.
-            Shape ``(num_layers)(num_tensors_per_layer)``.
+            Shape `(num_layers)(num_tensors_per_layer)`.
             NixlEplbCommunicator registers all layers with NIXL for
             zero-copy RDMA reads.
         expert_buffer: Pre-allocated receive buffer tensors (one per
-            weight tensor in a single layer).
+            weight tensor in a single layer). `symm_mem` ignores it and
+            uses its own `owned_expert_buffer`.
 
     """
     first_layer = expert_weights[0] if expert_weights else []
@@ -793,7 +1134,9 @@ def create_eplb_communicator(
             backend = "pynccl"
         return _create_pynccl()
 
-    if backend == "nixl":
+    if backend == "symm_mem":
+        return SymmMemEplbCommunicator(group_coordinator, first_layer)
+    elif backend == "nixl":
         if not has_nixl():
             raise RuntimeError(
                 "EPLB communicator 'nixl' requested but NIXL is unavailable."
@@ -803,6 +1146,7 @@ def create_eplb_communicator(
                 "EPLB communicator 'nixl' supports only cuda-like devices "
                 f"(got {tensor_device_type})."
             )
+        assert expert_buffer is not None
         try:
             return NixlEplbCommunicator(
                 cpu_group=group_coordinator.cpu_group,

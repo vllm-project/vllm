@@ -20,6 +20,8 @@ from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
+    eplb_initial_local_expert_ids,
+    LayerExpertIds,
     compute_local_expert_ids,
 )
 from vllm.model_executor.model_loader.weight_utils import (
@@ -89,7 +91,7 @@ class DefaultModelLoader(BaseModelLoader):
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        self.local_expert_ids: set[int] | None = None
+        self.local_expert_ids: set[int] | LayerExpertIds | None = None
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
         self._encoder_only_weights_mapper: WeightsMapper | None = None
@@ -442,12 +444,17 @@ class DefaultModelLoader(BaseModelLoader):
         ):
             return
 
-        # When EPLB is enabled, redundant physical expert slots may map to
-        # logical experts that belong to other ranks in the default partition.
-        # The weight loader needs to see ALL logical expert weights so it can
-        # populate these redundant slots.  Skip the filter entirely.
+        # EPLB starts from the linear arrangement [routed experts, redundant
+        # experts] (EplbState.build_initial_global_physical_to_logical_map): slot p
+        # holds logical p % num_experts, so each rank still needs only the logical
+        # experts of its own physical slots (redundant slots included); later
+        # rearrangements move weights between ranks, never from disk. Anything
+        # else (non-linear placement) loads every expert, as before.
+        eplb_redundant = None
         if parallel_config.enable_eplb:
-            return
+            if parallel_config.expert_placement_strategy != "linear":
+                return
+            eplb_redundant = parallel_config.eplb_config.num_redundant_experts
 
         num_experts = model_config.get_num_experts()
         if num_experts <= 0:
@@ -477,6 +484,25 @@ class DefaultModelLoader(BaseModelLoader):
             ep_rank,
             placement=parallel_config.expert_placement_strategy,
         )
+        # Kimi K3 Rubin MegaMoE pads the experts with redundant slots to a multiple
+        # of the EP size (model.py _rubin_physical_experts): linear physical slots,
+        # slot p holding logical p % num_experts.
+        from vllm.config.kernel import KIMI_K3_MEGA_MOE
+
+        if eplb_redundant is not None:
+            self.local_expert_ids = eplb_initial_local_expert_ids(
+                num_experts, eplb_redundant, ep_size, ep_rank
+            )
+            if self.local_expert_ids is None:
+                return  # not a valid EPLB layout: load all, the model raises
+        elif vllm_config.kernel_config.moe_backend == KIMI_K3_MEGA_MOE:
+            physical = num_experts + (-num_experts) % ep_size
+            if physical != num_experts and physical % ep_size == 0:
+                per_rank = physical // ep_size
+                self.local_expert_ids = {
+                    p % num_experts
+                    for p in range(ep_rank * per_rank, (ep_rank + 1) * per_rank)
+                }
         if self.local_expert_ids is not None:
             logger.info_once(
                 "EP weight filter: ep_size=%d, ep_rank=%d, loading %d/%d experts",
@@ -498,6 +524,11 @@ class DefaultModelLoader(BaseModelLoader):
                 self.load_config.safetensors_load_strategy = "torchao"
 
         self._init_ep_weight_filter(model_config)
+        # A model may hold fewer experts than its EP slice on some layers (e.g.
+        # Kimi K3 expert DWDP): it narrows the filter per layer.
+        restrict = getattr(model, "restrict_local_expert_ids", None)
+        if self.local_expert_ids is not None and callable(restrict):
+            self.local_expert_ids = restrict(self.local_expert_ids)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
         loaded_weights = model.load_weights(self.get_all_weights(model_config, model))

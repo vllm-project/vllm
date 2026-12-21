@@ -130,7 +130,9 @@ class QuantizationConfigArgs:
     regex patterns with a `re:`, or fnmatch-style patterns for online
     quantization, mapping to an online shorthand name (see
     `_ONLINE_SHORTHANDS`). A layer that matches no pattern is left unquantized.
-    Mutually exclusive with `linear` and `moe`.
+    Mutually exclusive with `linear` and `moe` weight specs; composes with
+    activation-only `linear` / `moe` overrides (e.g. MXFP8 activations for an
+    MXFP4 MoE checkpoint).
     """
 
     @field_validator("linear", "moe", mode="before")
@@ -180,7 +182,12 @@ class QuantizationConfigArgs:
     def _validate_targets_exclusivity(self) -> "QuantizationConfigArgs":
         if self.targets is None:
             return self
-        if self.linear is not None or self.moe is not None:
+        # Activation-only `linear`/`moe` specs are overrides for the checkpoint
+        # quant method (e.g. MXFP8 activations for an MXFP4 MoE checkpoint) and
+        # compose with per-layer online `targets`; weight specs do not.
+        if (self.linear is not None and self.linear.weight is not None) or (
+            self.moe is not None and self.moe.weight is not None
+        ):
             raise ValueError(
                 "quantization_config.targets is mutually exclusive with "
                 f"quantization_config.linear/moe, got "

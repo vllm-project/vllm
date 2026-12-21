@@ -22,6 +22,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
+from vllm.v1.attention.backends.utils import dcp_global_to_local_index
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.block_table import get_block_table_width
 
@@ -93,7 +94,13 @@ class ConvertReqIndexToGlobalIndexKernel(
         block_table_stride: int
 
     @staticmethod
-    @triton.jit(do_not_specialize=["max_num_blocks_per_req", "workspace_rank_stride"])
+    # req_id / prefill_request_id are one scalar load per row and arrive as
+    # slices at any row offset (a serving step's prefill rows start mid-batch),
+    # so their alignment is not specialized: one compile serves every offset.
+    @triton.jit(
+        do_not_specialize=["max_num_blocks_per_req", "workspace_rank_stride"],
+        do_not_specialize_on_alignment=["req_id_ptr", "prefill_request_id_ptr"],
+    )
     def sparse_mla_index_remap_kernel(
         req_id_ptr,  # int32 [num_tokens]
         block_table_ptr,  # int32 [num_requests, max_num_blocks_per_req]
@@ -163,11 +170,10 @@ class ConvertReqIndexToGlobalIndexKernel(
         # DCP_SIZE == 1 (and any interleave) owning_rank == 0 == DCP_RANK (never
         # remote) and local_idx == tok, so this reduces to the non-DCP path; with
         # DCP_INTERLEAVE == 1 it reduces to plain round-robin (tok % / // DCP_SIZE).
-        owning_rank = (tok // DCP_INTERLEAVE) % DCP_SIZE
+        owning_rank, local_idx = dcp_global_to_local_index(
+            tok, DCP_SIZE, DCP_INTERLEAVE
+        )
         is_remote = owning_rank != DCP_RANK
-        local_idx = (
-            tok // (DCP_SIZE * DCP_INTERLEAVE)
-        ) * DCP_INTERLEAVE + tok % DCP_INTERLEAVE
 
         # Compute block id and in-block offset
         block_id = local_idx // BLOCK_SIZE
@@ -663,12 +669,17 @@ def triton_filter_and_convert_dcp_index(
     """
     assert dcp_size >= 1
     assert 0 <= dcp_rank < dcp_size
-    # Interleave groups must align to KV blocks (globally enforced by
-    # VllmConfig: block_size % cp_kv_cache_interleave_size == 0); assert the
-    # local invariant so local_idx // BLOCK_SIZE never straddles a group.
-    assert BLOCK_SIZE % cp_kv_cache_interleave_size == 0, (
-        f"BLOCK_SIZE ({BLOCK_SIZE}) must be divisible by "
-        f"cp_kv_cache_interleave_size ({cp_kv_cache_interleave_size})."
+    # Interleave groups and kernel blocks must nest either way. VllmConfig
+    # enforces block_size % cp_kv_cache_interleave_size == 0 on the logical
+    # block, which the slot mapping uses; a kernel block smaller than the
+    # interleave (e.g. 64 under a 896-token block and interleave) still holds
+    # contiguous local positions, so local_idx // BLOCK_SIZE stays exact.
+    assert (
+        BLOCK_SIZE % cp_kv_cache_interleave_size == 0
+        or cp_kv_cache_interleave_size % BLOCK_SIZE == 0
+    ), (
+        f"BLOCK_SIZE ({BLOCK_SIZE}) and cp_kv_cache_interleave_size "
+        f"({cp_kv_cache_interleave_size}) must divide one another."
     )
     assert req_id.dtype == torch.int32
     assert block_table.dtype == torch.int32

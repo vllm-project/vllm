@@ -736,6 +736,62 @@ def test_recoverssm_distinguishes_draftless_decode_from_one_token_prefill():
 
 
 @pytest.mark.parametrize(
+    ("query_lens", "expected_spec_rows"),
+    [
+        pytest.param([3, 3, 4, 4], [0, 1], id="mixed-capture-dummy"),
+        pytest.param([7, 7], [], id="all-wide-capture-dummy"),
+    ],
+)
+def test_recoverssm_routes_rows_wider_than_verify_to_non_spec(
+    query_lens: list[int],
+    expected_spec_rows: list[int],
+):
+    """PIECEWISE capture dummies past max_num_seqs * (k+1) tokens split evenly
+    into non-prefilling rows wider than k+1. They are not verifies: they take the
+    non-spec path, while rows within k+1 stay spec, and nothing hits RecoverSSM's
+    k+1 activation capacity check."""
+    num_reqs = len(query_lens)
+    batch = BatchSpec(seq_lens=list(query_lens), query_lens=list(query_lens))
+    common_attn_metadata = create_common_attn_metadata(
+        batch, BLOCK_SIZE, DEVICE
+    ).replace(is_prefilling=torch.zeros(num_reqs, dtype=torch.bool))
+    draft_tokens = [0 if row in expected_spec_rows else -1 for row in range(num_reqs)]
+    actual = _make_builder(
+        KimiK3KDAMetadataBuilder,
+        num_speculative_tokens=2,
+        full_cuda_graph=False,
+        use_recoverssm=True,
+    ).build(
+        0,
+        common_attn_metadata,
+        num_decode_draft_tokens_cpu=torch.tensor(draft_tokens, dtype=torch.int32),
+        num_accepted_tokens=torch.ones(num_reqs, dtype=torch.int32),
+    )
+
+    num_spec = len(expected_spec_rows)
+    num_wide = num_reqs - num_spec
+    assert actual.num_spec_decodes == num_spec
+    assert actual.num_decodes == 0
+    assert actual.num_prefills == num_wide
+    assert actual.num_prefill_tokens == sum(query_lens[num_spec:])
+    if num_spec == 0:
+        assert actual.recoverssm_commit is None
+        assert actual.spec_query_start_loc is None
+        return
+    spec_ends = torch.tensor(query_lens[:num_spec], dtype=torch.int32).cumsum(0)
+    torch.testing.assert_close(
+        actual.spec_query_start_loc,
+        torch.cat([torch.zeros(1, dtype=torch.int32), spec_ends.to(torch.int32)]),
+    )
+    commit = actual.recoverssm_commit
+    assert commit is not None
+    torch.testing.assert_close(
+        commit.request_indices,
+        torch.tensor(expected_spec_rows, dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize(
     ("seq_len", "expected_has_initial_state"),
     [
         pytest.param(1, False, id="first-token-prefill"),
@@ -1153,3 +1209,54 @@ def test_recoverssm_layer_keeps_records_outside_kv_cache(
     assert records.correction.dtype == torch.float32
     assert records.key_gate.shape == (5, 4, 3, 64)
     assert records.key_gate.dtype == torch.bfloat16
+
+
+_EXPORT_LAYOUT_PROBE = """
+import torch
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
+from vllm.models.kimi_k3.nvidia import kda as nvidia_kda
+
+layer = object.__new__(nvidia_kda.KimiK3DeltaAttention)
+object.__setattr__(layer, "conv_size", 4)
+exporter = layer._make_checkpoint_exporter()
+dim, num_tokens, offset = 8, 32, 16
+x = torch.arange(num_tokens * dim, dtype=torch.float32).view(num_tokens, dim)
+for num_spec in (0, 3, 7):
+    conv_state = torch.zeros(2, dim, 3 + num_spec)
+    exporter.export(
+        MambaPrefillCheckpointMetadata(
+            torch.tensor([offset], dtype=torch.int32),
+            torch.tensor([1], dtype=torch.int32),
+        ),
+        raw_qkv=x,
+        conv_state=conv_state,
+        recurrent_checkpoint=torch.zeros(1, 4),
+        recurrent_state=torch.zeros(2, 4),
+        cu_seqlens=torch.tensor([0, num_tokens], dtype=torch.int32),
+    )
+    # causal_conv1d keeps the last conv_size - 1 inputs in columns 0..2.
+    torch.testing.assert_close(conv_state[1, :, :3], x[offset - 3 : offset].T)
+print("ok")
+"""
+
+
+def test_kda_checkpoint_export_keeps_the_prefill_conv_window():
+    """The exported checkpoint's conv state must hold what a prefill leaves:
+    the last conv_size - 1 inputs in columns 0..2, also when speculative
+    decoding widens the cached conv state. Runs the real Triton exporter on CPU
+    (interpreter, separate process)."""
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, TRITON_INTERPRET="1", VLLM_TARGET_DEVICE="cpu")
+    proc = subprocess.run(
+        [sys.executable, "-c", _EXPORT_LAYOUT_PROBE],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert proc.returncode == 0 and proc.stdout.strip().endswith("ok"), (
+        proc.stdout[-2000:] + proc.stderr[-4000:]
+    )

@@ -11,10 +11,28 @@ Please find at [#12](https://github.com/deepseek-ai/EPLB/issues/12) an example
 on how the EPLB algorithm works.
 """
 
+import os
+
 import numpy as np
 import torch
 
 from .abstract import AbstractEplbPolicy
+
+# Packing form. The vectorized form is exact (equals the
+# per-layer Python loop bitwise; tests/distributed/test_eplb_sync_fast.py).
+# Default: the loop (previous path) unless VLLM_EPLB_SYNC_PATH(_CYCLE) selects
+# gpu_ordered; VLLM_EPLB_REFERENCE_POLICY=1/0 forces loop/vectorized.
+def _reference_packing_default() -> bool:
+    forced = os.environ.get("VLLM_EPLB_REFERENCE_POLICY")
+    if forced is not None:
+        return forced == "1"
+    paths = os.environ.get("VLLM_EPLB_SYNC_PATH", "") + "," + os.environ.get(
+        "VLLM_EPLB_SYNC_PATH_CYCLE", ""
+    )
+    return "gpu_ordered" not in paths
+
+
+REFERENCE_PACKING = _reference_packing_default()
 
 
 class DefaultEplbPolicy(AbstractEplbPolicy):
@@ -45,6 +63,8 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
 
         # Sort and get indices in descending order
         indices = np.argsort(-weight, axis=-1)
+        if not REFERENCE_PACKING:
+            return cls._balanced_packing_layers(weight, indices, num_packs)
 
         pack_index = np.full((num_layers, num_groups), -1, dtype=np.int64)
         rank_in_pack = np.full((num_layers, num_groups), -1, dtype=np.int64)
@@ -69,6 +89,34 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
                     # Mark as unavailable for future selections.
                     weights_row[pack] = np.inf
 
+        return pack_index, rank_in_pack
+
+    @staticmethod
+    def _balanced_packing_layers(
+        weight: np.ndarray, indices: np.ndarray, num_packs: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """`balanced_packing` with the greedy step for every layer at once:
+        item position k of every layer is placed in one numpy step. Each layer
+        sees the same item order (`indices`), the same float64 pack-weight sums
+        in the same order and the same first-minimum tie break, so the result
+        equals the per-layer loop exactly."""
+        num_layers, num_groups = weight.shape
+        groups_per_pack = num_groups // num_packs
+        rows = np.arange(num_layers)
+        pack_index = np.full((num_layers, num_groups), -1, dtype=np.int64)
+        rank_in_pack = np.full((num_layers, num_groups), -1, dtype=np.int64)
+        pack_weights = np.zeros((num_layers, num_packs), dtype=np.float64)
+        pack_items = np.zeros((num_layers, num_packs), dtype=np.int64)
+        for k in range(num_groups):
+            group = indices[:, k]
+            pack = np.argmin(pack_weights, axis=1)
+            pack_index[rows, group] = pack
+            rank_in_pack[rows, group] = pack_items[rows, pack]
+            pack_weights[rows, pack] += weight[rows, group]
+            pack_items[rows, pack] += 1
+            full = pack_items[rows, pack] == groups_per_pack
+            if full.any():
+                pack_weights[rows[full], pack[full]] = np.inf
         return pack_index, rank_in_pack
 
     @classmethod
@@ -269,6 +317,62 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
 
         return post_phy2log
 
+    @staticmethod
+    def bounded_moves(
+        p2l: np.ndarray,
+        load: np.ndarray,
+        num_ranks: int,
+        budget: int,
+        target: float = 0.99,
+    ) -> np.ndarray:
+        """Migration-bounded rebalance of one layer: start from the current
+        placement and repeatedly pair the most- and least-loaded ranks, then
+        either swap one expert between them or overwrite a spare replica
+        (count >= 2) on the cold rank with the hot rank's hottest expert,
+        whichever balances the pair best. At most `budget` physical slots
+        change; stops at `target` balancedness (mean / max rank load) or when
+        no move helps. Every logical expert keeps at least one replica."""
+        p = p2l.astype(np.int64).copy()
+        slots = len(p) // num_ranks
+        n = len(load)
+        changed: set[int] = set()
+        while True:
+            cnt = np.bincount(p, minlength=n)
+            w = load[p] / cnt[p]
+            r = w.reshape(num_ranks, slots).sum(1)
+            if r.max() <= 0 or r.mean() / r.max() >= target:
+                break
+            h, c = int(r.argmax()), int(r.argmin())
+            hs = slice(h * slots, (h + 1) * slots)
+            cs = slice(c * slots, (c + 1) * slots)
+            wh, wc = w[hs], w[cs]
+            m = np.maximum(
+                r[h] - wh[:, None] + wc[None, :], r[c] - wc[None, :] + wh[:, None]
+            )
+            m[p[hs][:, None] == p[cs][None, :]] = np.inf
+            a, b = np.unravel_index(int(np.argmin(m)), m.shape)
+            best, move = m[a, b], ("swap", h * slots + int(a), c * slots + int(b))
+            hot = h * slots + int(np.argmax(wh))
+            for s in range(c * slots, (c + 1) * slots):
+                if cnt[p[s]] >= 2 and p[s] != p[hot]:
+                    q = p.copy()
+                    q[s] = p[hot]
+                    cq = np.bincount(q, minlength=n)
+                    rq = (load[q] / cq[q]).reshape(num_ranks, slots).sum(1)
+                    if max(rq[h], rq[c]) < best and rq.max() <= r.max():
+                        best, move = max(rq[h], rq[c]), ("rep", s, hot)
+            if not best < r[h]:
+                break
+            touched = {move[1], move[2]} if move[0] == "swap" else {move[1]}
+            if len(changed | touched) > budget:
+                break
+            changed |= touched
+            if move[0] == "swap":
+                p[move[1]], p[move[2]] = p[move[2]], p[move[1]]
+            else:
+                p[move[1]] = p[move[2]]
+        return p
+
     @classmethod
     def rebalance_experts(
         cls,
@@ -278,8 +382,13 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
         num_nodes: int,
         num_ranks: int,
         old_global_expert_indices: torch.Tensor | None = None,
+        move_budget: int = 0,
     ) -> torch.Tensor:
         """Entry point for expert-parallelism load balancer.
+
+        ``move_budget`` > 0: rebalance incrementally from
+        ``old_global_expert_indices``, changing at most this many physical slots
+        per layer (``EPLBConfig.resolved_move_budget``).
 
         Args:
             weight: [layers, num_logical_experts], the load statistics for all
@@ -306,6 +415,20 @@ class DefaultEplbPolicy(AbstractEplbPolicy):
             if old_global_expert_indices is not None
             else None
         )
+        if (
+            move_budget > 0
+            and old_phy2log_np is not None
+            and old_phy2log_np.shape[1] == num_replicas
+            and (old_phy2log_np >= 0).all()
+        ):
+            return torch.from_numpy(
+                np.stack(
+                    [
+                        cls.bounded_moves(o, w, num_ranks, move_budget)
+                        for o, w in zip(old_phy2log_np, weight_np)
+                    ]
+                )
+            )
 
         if num_groups % num_nodes == 0:
             # use hierarchical load-balance policy

@@ -334,6 +334,7 @@ def test_worker_methods_delegate_to_store_worker():
     worker = mock_worker_cls.return_value
     worker.get_finished.return_value = ({"req-1"}, {"req-2"})
     worker.get_block_ids_with_load_errors.return_value = {3, 4}
+    worker.poll_finished_recving.return_value = {"req-5"}
     connector.bind_connector_metadata(metadata)
 
     connector.register_kv_caches(kv_caches)
@@ -349,6 +350,7 @@ def test_worker_methods_delegate_to_store_worker():
     assert result == ({"req-1"}, {"req-2"})
     worker.get_block_ids_with_load_errors.assert_called_once_with()
     assert invalid_block_ids == {3, 4}
+    assert connector.poll_finished_recving() == {"req-5"}
 
 
 def test_get_transfer_results_delegates_to_store_worker():
@@ -827,7 +829,13 @@ def test_lookup_key_client_non_block_lookup_async():
     # Release the executor; a later poll returns the hit length.
     gate.set()
     assert _poll_lookup(client, "req1") == 7
-    # Future is consumed (popped) on read.
+    # The result is kept for the rest of the admission attempt: a repeated
+    # query (e.g. a demoted request re-queued in the same step) reuses it
+    # instead of starting a new lookup.
+    assert client.lookup("req1", 128, [], non_block=True).hit_length == 7
+    assert fake_socket.send_multipart.call_count == 1
+    # Admission or finish drops it.
+    client.discard("req1")
     assert "req1" not in client.futures
 
 
@@ -929,6 +937,21 @@ def test_lookup_response_round_trip_preserves_tail_keys():
     assert protocol.decode_lookup_response(protocol.encode_lookup_response(result)) == (
         result
     )
+
+
+def test_lookup_response_round_trip_carries_attn_hit_past_tail_keys():
+    """The store-junction attention-only hit rides a sentinel tail entry: it
+    survives the round trip next to real tail keys and is dropped when it does
+    not run deeper than the reusable hit."""
+    boundary = TailKeyBoundary(group_id=1, num_tokens=20)
+    deeper = MooncakeLookupResult(
+        hit_length=20, tail_key_boundaries=(boundary,), attn_hit_length=36
+    )
+    assert protocol.decode_lookup_response(protocol.encode_lookup_response(deeper)) == (
+        deeper
+    )
+    shallow = MooncakeLookupResult(hit_length=20, attn_hit_length=20)
+    assert protocol.encode_lookup_response(shallow) == (20).to_bytes(4, "big")
 
 
 def test_scheduler_reset_connector_cache_invokes_connector_reset():

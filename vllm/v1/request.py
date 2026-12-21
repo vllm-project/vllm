@@ -14,6 +14,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils import length_from_prompt_token_ids_or_embeds
+from vllm.utils.gc_utils import gc_untrack, untracked_list
 from vllm.v1.engine import (
     EngineCoreEvent,
     EngineCoreEventType,
@@ -80,6 +81,7 @@ class Request:
         reasoning_parser_kwargs: dict[str, Any] | None = None,
         abort_immediately: bool = False,
         kv_hints: KvHintsEnvelope | None = None,
+        seed_block_hashes: list["BlockHash"] | None = None,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -192,6 +194,11 @@ class Request:
         # they should also be updated simultaneously.
         self.output_token_ids = ConstantList(self._output_token_ids)
         self.all_token_ids = ConstantList(self._all_token_ids)
+        # Token id lists hold only ints and grow with the context: hide them
+        # from the cyclic GC. They are only ever mutated in place.
+        gc_untrack(self.prompt_token_ids)
+        gc_untrack(self._all_token_ids)
+        gc_untrack(self._output_token_ids)
         # trace_headers
         self.trace_headers = trace_headers
         self.session_id = session_id
@@ -204,6 +211,10 @@ class Request:
         # in the (sparse) prefix cache; 0 means none. Set at admission for
         # hybrid/Mamba models when a shared prefix is detected (Marconi-style).
         self.shared_prefix_boundary = 0
+        # Extra Mamba "align" checkpoint position before the prompt tail
+        # (``CacheConfig.mamba_extra_tail_checkpoint_tokens``): None until the
+        # scheduler decides at the first prefill chunk, then 0 for none.
+        self.mamba_extra_checkpoint: int | None = None
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0
@@ -222,7 +233,12 @@ class Request:
         # add_request, then observed each verify step); stays None otherwise.
         self.spec_decode_metrics: RequestSpecDecodeMetrics | None = None
 
-        self.block_hashes: list[BlockHash] = []
+        # Hidden from the cyclic GC: it only holds bytes, one per block.
+        self.block_hashes: list[BlockHash] = untracked_list()
+        if seed_block_hashes:
+            # Suffix-only prompt shipment: the hashes of a stored prompt this
+            # prompt extends (exact; see vllm/v1/engine/prompt_ship.py).
+            self.block_hashes.extend(seed_block_hashes)
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
         # immediate garbage collection via reference counting.
@@ -245,6 +261,7 @@ class Request:
         cls,
         request: EngineCoreRequest,
         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
+        seed_block_hashes: list["BlockHash"] | None = None,
     ) -> "Request":
         return cls(
             request_id=request.request_id,
@@ -267,6 +284,7 @@ class Request:
             reasoning_ended=request.reasoning_ended,
             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
             abort_immediately=request.abort_immediately,
+            seed_block_hashes=seed_block_hashes,
         )
 
     def append_output_token_ids(
@@ -287,9 +305,27 @@ class Request:
         if self._block_hasher is not None:
             self.block_hashes.extend(self._block_hasher(self))
 
+    def is_mamba_junction(self, num_tokens: int) -> bool:
+        """Whether a Mamba state at ``num_tokens`` is the shared-prefix
+        junction checkpoint."""
+        return num_tokens > 0 and num_tokens == self.shared_prefix_boundary
+
     @property
     def use_structured_output(self) -> bool:
         return self.structured_output_request is not None
+
+    @property
+    def prefill_token_ids(self) -> list[int]:
+        """All token ids, as the prompt_token_ids object itself while they hold
+        the same tokens, so that pickling both sends them once."""
+        prompt = self.prompt_token_ids
+        if (
+            prompt is not None
+            and self.prompt_is_token_ids is None
+            and len(prompt) == len(self._all_token_ids)
+        ):
+            return prompt
+        return self._all_token_ids
 
     @property
     def num_tokens(self) -> int:

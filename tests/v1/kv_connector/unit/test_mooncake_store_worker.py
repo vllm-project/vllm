@@ -8,6 +8,7 @@ import logging
 import math
 import queue
 import sys
+import struct
 import threading
 import types
 from types import SimpleNamespace
@@ -1799,6 +1800,28 @@ def test_store_recving_thread_reports_failed_block_ids():
     assert thread.get_and_clear_block_ids_with_load_errors() == set()
 
 
+def test_store_recving_thread_debug_fails_same_step_loads():
+    """Test-only fault injection (debug_fail_same_step_loads) fails a key of a
+    same-step load, never one of an async load."""
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.side_effect = [[256, 256, 256], [256]]
+    thread = _make_store_recving_thread(store)
+    thread.debug_fail_same_step_loads = 1.0
+    landed: dict[str, bool] = {}
+    thread.report_same_step_done = landed.__setitem__
+
+    same_step = _make_load_req("req-a", [b"a0", b"a1", b"a2"], token_len=48)
+    assert same_step.load_spec is not None
+    same_step.load_spec.same_step = True
+    thread._handle_request(same_step)
+    assert landed == {"req-a": True}
+    assert thread.get_and_clear_failed_requests() == {"req-a"}
+
+    thread._handle_request(_make_load_req("req-b", [b"b0"], token_len=16))
+    assert thread.get_and_clear_finished_requests() == {"req-a", "req-b"}
+    assert thread.get_and_clear_block_ids_with_load_errors() == set()
+
+
 def test_store_recving_thread_reports_failed_block_ids_after_rotation():
     store = MagicMock()
     store.batch_get_into_multi_buffers.return_value = [256, -5, 256]
@@ -2571,6 +2594,37 @@ def test_requester_worker_init_uses_positional_setup(tmp_path, monkeypatch):
         "10.0.0.7:50051",
     )
     assert w.coord.retention_interval == 0
+
+
+def test_worker_uses_engine_core_hash_block_size(tmp_path, monkeypatch):
+    """Request.block_hashes follow the core's hash unit, not a re-resolution
+    from the worker's (possibly hook-modified) cache_config."""
+    store = MagicMock()
+    store.setup.return_value = 0
+    _install_fake_mooncake(monkeypatch, store)
+    _patch_worker_runtime(monkeypatch)
+    monkeypatch.setenv(
+        "MOONCAKE_CONFIG_PATH",
+        _write_mooncake_config(
+            tmp_path,
+            {
+                "metadata_server": "P2PHANDSHAKE",
+                "local_buffer_size": "64mb",
+                "protocol": "tcp",
+                "device_name": "",
+                "master_server_address": "10.0.0.7:50051",
+            },
+        ),
+    )
+    kv_cache_config = _make_kv_cache_config()
+    kv_cache_config.hash_block_size = 8
+
+    w = worker.MooncakeStoreWorker(_make_vllm_config(), kv_cache_config)
+
+    assert w.block_size == 16
+    assert w.hash_block_size == 8
+    assert w.coord.hash_block_size == 8
+    assert all(db.hash_block_size == 8 for db in w.token_dbs)
 
 
 def test_requester_worker_init_prefers_local_hostname_override(
@@ -3711,6 +3765,7 @@ def _make_bare_worker(
     worker.kv_role = kv_role
     worker.can_put = kv_role in ("kv_producer", "kv_both") or save_decode_cache
     worker._capacity_only = False
+    worker._selective_lease = None
     worker.block_size = block_size
     worker._is_hma_required = False
     worker.tp_rank = 0
@@ -3720,8 +3775,15 @@ def _make_bare_worker(
     worker.kv_recv_threads = []
     worker.num_recv_threads = 1
     worker.recv_request_queue = queue.Queue()
+    worker._recv_poller_active = False
     worker._device_regions = {}
     worker._released_regions = set()
+    worker._same_step_cond = threading.Condition()
+    worker._same_step_landed = {}
+    worker._same_step_failed = set()
+    worker._same_step_unwaited = set()
+    worker._held_finished_recving = set()
+    worker._held_failed_recving = set()
     worker.finished_store_req = set()
     worker.tp_size = 1
     worker.store_tp_size = None
@@ -4216,6 +4278,78 @@ def test_lookup_partial_tail_uses_hash_alignment():
     assert worker.lookup(13, [b"h0", b"h1", b"h2"]).hit_length == 12
 
 
+def _hybrid_partial_worker():
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+
+    worker = _make_bare_worker(block_size=16)
+    full = FullAttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+    )
+    worker._kv_cache_groups = [
+        KVCacheGroupSpec(["full"], full),
+        KVCacheGroupSpec(["mamba"], mamba),
+    ]
+    worker.hash_block_size = 4
+    worker.token_dbs = [
+        ChunkedTokenDatabase(
+            KeyMetadata("test-model", 0, 0, 0, 0, group_id=group_id),
+            block_size=16,
+            hash_block_size=4,
+        )
+        for group_id in range(2)
+    ]
+    worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        worker._kv_cache_groups,
+        scheduler_block_size=16,
+        hash_block_size=4,
+        enable_partial_hash_hits=True,
+    )
+    _refresh_group_tp_replication_factors(worker)
+    return worker
+
+
+def test_lookup_known_prefix_probes_only_above_local_hit():
+    """With a 16-token local hit, units below it are not probed: attention
+    units count as present, state units as absent."""
+    worker = _hybrid_partial_worker()
+    hashes = [f"h{i}".encode() for i in range(9)]  # 36 tokens, hash unit 4
+    # The store holds only what the GPU did not: full units 4..7, mamba at 32.
+    stored = {(0, h.hex()) for h in hashes[4:8]} | {(1, hashes[7].hex())}
+
+    def exists(keys):
+        return [
+            1 if (int(k.split("@group:")[1][0]), k.rsplit("@", 1)[1]) in stored else 0
+            for k in keys
+        ]
+
+    worker.store.batch_is_exist.side_effect = exists
+    assert worker.lookup(37, hashes).hit_length == 0  # units 0..3 are not stored
+
+    result = worker.lookup(37, hashes, known_prefix_tokens=16)
+    assert result.hit_length == 32
+    assert result.known_prefix_tokens == 16
+    probed = worker.store.batch_is_exist.call_args.args[0]
+    assert len(probed) == 2 * 5  # units 4..8, two groups, one namespace
+    assert not any(k.endswith(tuple(h.hex() for h in hashes[:4])) for k in probed)
+
+
+def test_lookup_known_prefix_rounds_down_to_scheduler_block():
+    worker = _hybrid_partial_worker()
+    hashes = [f"h{i}".encode() for i in range(9)]
+    worker.store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    worker.lookup(37, hashes, known_prefix_tokens=20)  # block 16..32 holds 20
+    probed = worker.store.batch_is_exist.call_args.args[0]
+    assert len(probed) == 2 * 5  # still from unit 4 (token 16)
+
+
 def test_lookup_full_hit_reuses_existing_boundary():
     """A full hit is re-derived below the request end without another RPC."""
     worker = _make_bare_worker(block_size=16)
@@ -4577,10 +4711,14 @@ def test_start_load_kv_queues_async_load():
     meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
     meta.add_request(req)
 
-    w.start_load_kv(meta)
+    with patch.object(torch.cuda, "Event") as event_cls:
+        w.start_load_kv(meta)
 
     assert req.load_spec.token_len == 32
     assert w.recv_request_queue.get_nowait() is req
+    # The load is ordered after the GPU work queued before it was issued.
+    event_cls.return_value.record.assert_called_once_with()
+    assert req.load_ready_event is event_cls.return_value
 
 
 def test_putting_consumer_queues_decode_save():
@@ -4642,6 +4780,100 @@ def test_register_kv_caches_shared_storage(layout: KVCacheLayout):
         assert db.kv_caches_base_addr == [raw.data_ptr()]
         assert db.block_stride == [num_layers * spec.page_size_bytes]
     worker.store.register_buffer.assert_called_once_with(raw.data_ptr(), raw.nbytes)
+
+
+def test_register_kv_caches_addresses_packed_slots_by_slot():
+    """A group packed as slots of the shared block-outermost rows (Kimi K3.1's
+    release DSpark draft, ``blocks_per_pool_block``) has slot IDs for block
+    IDs: block ``j`` of that group is slot ``j`` (its 5 layers' pages side by
+    side), not row ``j``. The target's group keeps whole rows."""
+    from vllm.config import CacheConfig
+    from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+    from vllm.v1.kv_cache_interface import SlidingWindowSpec
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    num_rows, slots = 6, 4
+    target = FullAttentionSpec(
+        block_size=64, num_kv_heads=4, head_size=64, dtype=torch.bfloat16
+    )
+    draft = SlidingWindowSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+        sliding_window=64,
+        dcp_sharded=False,
+    )
+    groups = [
+        KVCacheGroupSpec(["t0", "t1"], target),
+        KVCacheGroupSpec(
+            [f"d{i}" for i in range(5)], draft, blocks_per_pool_block=slots
+        ),
+    ]
+    cache_config = CacheConfig(block_size=64)
+    cache_config.kv_cache_layout = "BLHNC"
+    cache_config.num_gpu_blocks_override = num_rows
+    config = SimpleNamespace(
+        cache_config=cache_config,
+        attention_config=SimpleNamespace(hisparse_config=None),
+        scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+    )
+    kv_cache_config = get_kv_cache_config_from_groups(config, groups, 1)
+    views = allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.BLHNC)
+    row_bytes = 2 * target.page_size_bytes
+    assert views["d0"].shape[0] == num_rows * slots
+    assert views["d0"].stride(0) * views["d0"].element_size() == row_bytes // slots
+
+    worker = _make_bare_worker(num_gpu_blocks=num_rows, block_size=64)
+    worker._kv_cache_config = kv_cache_config
+    worker._kv_cache_groups = groups
+    worker.token_dbs = [
+        ChunkedTokenDatabase(
+            KeyMetadata("test-model", 0, 0, 0, 0, group_id=g),
+            block_size=group.kv_cache_spec.block_size,
+            hash_block_size=16,
+        )
+        for g, group in enumerate(groups)
+    ]
+    _refresh_group_tp_replication_factors(worker)
+    _register_with_mocked_threads(worker, views)
+
+    def merged(ranges) -> list[tuple[int, int]]:
+        out: list[tuple[int, int]] = []
+        for start, end in sorted(ranges):
+            if out and start <= out[-1][1]:
+                out[-1] = (out[-1][0], max(out[-1][1], end))
+            else:
+                out.append((start, end))
+        return out
+
+    def pages(layers: list[str], block: int) -> list[tuple[int, int]]:
+        """Bytes of the layers' pages of ``block``."""
+        return merged(
+            (views[name][block].data_ptr(), views[name][block].data_ptr() + size)
+            for name in layers
+            for size in [views[name][block].nbytes]
+        )
+
+    def stored(addrs: list[int], sizes: list[int]) -> list[tuple[int, int]]:
+        return merged((a, a + n) for a, n in zip(addrs, sizes, strict=True))
+
+    target_db, draft_db = worker.token_dbs
+    for row in range(num_rows):
+        assert stored(*target_db.prepare_value_for_block(row)) == pages(
+            ["t0", "t1"], row
+        )
+    draft_layers = groups[1].layer_names
+    for slot in range(num_rows * slots):
+        assert stored(*draft_db.prepare_value_for_block(slot)) == pages(
+            draft_layers, slot
+        )
+    # Chunks of the draft's block table address their slots.
+    addrs, sizes, _ = draft_db.store_layout.prepare_values(
+        [(0, 16), (16, 32)], [9, 2], [0, 0]
+    )
+    for chunk, slot in enumerate((9, 2)):
+        assert stored(addrs[chunk], sizes[chunk]) == pages(draft_layers, slot)
 
 
 def test_register_kv_caches_uses_transfer_group_memory_domain():
@@ -4737,6 +4969,28 @@ def test_register_kv_caches_excludes_nonprefix_cacheable_layers():
     assert registered_caches[0] is full_cache
     worker.store.register_buffer.assert_called_once_with(
         full_cache.data_ptr(), full_cache.untyped_storage().nbytes()
+    )
+
+
+def test_register_kv_caches_uses_committed_block_count():
+    """An extensible KV cache creates the connector with its committed block
+    count while cache_config.num_gpu_blocks still holds the warmup size."""
+    num_blocks = 6
+    worker = _make_bare_worker(num_gpu_blocks=num_blocks)
+    worker.cache_config.num_gpu_blocks = 16
+    store_layout = MagicMock()
+    worker.token_dbs[0].store_layout = store_layout
+    cache = torch.zeros(num_blocks, 4, dtype=torch.float16)
+
+    _register_with_mocked_threads(worker, {"layer0": cache})
+
+    registered_caches, registered_num_blocks = (
+        store_layout.register_kv_caches.call_args.args
+    )
+    assert registered_num_blocks == num_blocks
+    assert registered_caches[0] is cache
+    worker.store.register_buffer.assert_called_once_with(
+        cache.data_ptr(), cache.untyped_storage().nbytes()
     )
 
 
@@ -5246,6 +5500,18 @@ def test_lookup_records_mooncake_metrics():
     assert stats.data["lookup_exists"][0]["num_keys"] == 2
 
 
+def test_lookup_after_close_is_a_recorded_miss():
+    """A lookup that reaches a closed worker (store released) is a miss and a
+    lookup_exists error, as any failed existence check."""
+    worker = _make_bare_worker()
+    worker.close()
+
+    assert worker.lookup(33, [b"a0", b"a1"]).hit_length == 0
+    stats = worker.get_kv_connector_stats()
+    assert stats is not None
+    assert [r["status"] for r in stats.data["lookup_exists"]] == ["error"]
+
+
 def test_store_worker_close_releases_store():
     worker = _make_bare_worker()
     store = worker.store
@@ -5305,3 +5571,510 @@ def test_blob_block_hashes_empty():
     view = BlobBlockHashes(memoryview(b""), 0)
     assert len(view) == 0
     assert list(view) == []
+
+
+def test_resolve_device_name_plain_list_unchanged():
+    assert mooncake_store.parse_numa_device_names("mlx5_0,mlx5_1") is None
+    assert mooncake_store.resolve_device_name("mlx5_0,mlx5_1") == "mlx5_0,mlx5_1"
+    assert mooncake_store.resolve_device_name("") == ""
+
+
+def test_resolve_device_name_numa_table():
+    spec = "numa:0=mlx5_0,mlx5_1;1=mlx5_6,mlx5_7"
+    assert mooncake_store.parse_numa_device_names(spec) == {
+        0: "mlx5_0,mlx5_1",
+        1: "mlx5_6,mlx5_7",
+    }
+    assert mooncake_store.resolve_device_name(spec, numa_node=0) == "mlx5_0,mlx5_1"
+    assert mooncake_store.resolve_device_name(spec, numa_node=1) == "mlx5_6,mlx5_7"
+    with pytest.raises(ValueError, match="no entry for NUMA node 2"):
+        mooncake_store.resolve_device_name(spec, numa_node=2)
+
+
+def test_resolve_device_name_uses_current_device_numa_node(monkeypatch):
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(
+        type(current_platform),
+        "get_all_device_numa_nodes",
+        classmethod(lambda cls: [0, 0, 1, 1]),
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 2)
+    assert mooncake_store.resolve_device_name("numa:0=mlx5_0;1=mlx5_6") == "mlx5_6"
+
+
+@pytest.mark.parametrize("spec", ["numa:", "numa:0", "numa:x=mlx5_0", "numa:0="])
+def test_resolve_device_name_rejects_malformed_tables(spec):
+    with pytest.raises(ValueError):
+        mooncake_store.parse_numa_device_names(spec)
+
+
+def _make_prune_send_thread(store, num_state_groups=1):
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+
+    full = FullAttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
+    mamba = MambaSpec(
+        block_size=16,
+        shapes=((1, 1),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+    )
+    coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        [KVCacheGroupSpec(["full"], full)]
+        + [KVCacheGroupSpec([f"mamba{g}"], mamba) for g in range(num_state_groups)],
+        scheduler_block_size=16,
+        hash_block_size=4,
+        enable_partial_hash_hits=True,
+    )
+    dbs = []
+    for group_id in range(1 + num_state_groups):
+        db = ChunkedTokenDatabase(
+            KeyMetadata("test-model", 0, 0, 0, 0, group_id=group_id),
+            block_size=16,
+            hash_block_size=4,
+        )
+        db.set_kv_caches_base_addr([0x1000 * (group_id + 1)])
+        db.set_block_len([256])
+        dbs.append(db)
+    return _make_store_sending_thread(store, coord=coord, token_databases=dbs)
+
+
+# Four state groups: agentx-sa's KDA states (VLLM_PACKED_KV_STATE_GROUPS=4).
+@pytest.mark.parametrize("num_state_groups", [1, 4])
+@pytest.mark.parametrize(
+    ("resume", "full_units", "state_unit"),
+    [
+        # Sub-block resume point: the partial-tail keys at the resume point
+        # and one hash unit later (speculative margin) plus the state key.
+        (20, [4, 5], 4),
+        # Block-aligned resume point: the aligned attention key is a chain
+        # block and is kept; only the one-unit-later tail key goes.
+        (32, [8], 7),
+    ],
+)
+def test_prune_superseded_removes_resume_point_keys(
+    resume, full_units, state_unit, num_state_groups
+):
+    store = MagicMock()
+    store.batch_remove.side_effect = lambda keys: [0] * len(keys)
+    thread = _make_prune_send_thread(store, num_state_groups)
+    hs = [bytes([i + 1]) * 4 for i in range(12)]
+    req = ReqMeta(
+        req_id="req-a",
+        token_len_chunk=0,
+        block_ids=([1, 2, 3], [5]),
+        block_hashes=hs,
+        can_save=True,
+        prune_resume_tokens=resume,
+    )
+
+    thread.prune_delay_s = 0.0
+    thread._prune_superseded(req)
+    store.batch_remove.assert_not_called()  # queued until the lease runs out
+    thread._drain_prune_queue()
+
+    db_full, *db_states = thread.token_databases
+    assert store.batch_remove.call_args.args[0] == [
+        *[db_full.key_for(BlockHash(hs[u])) for u in full_units],
+        *[db.key_for(BlockHash(hs[state_unit])) for db in db_states],
+    ]
+
+
+def test_prune_superseded_runs_only_after_boundary_puts_succeed():
+    store = MagicMock()
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store.batch_remove.side_effect = lambda keys: [0] * len(keys)
+    thread = _make_prune_send_thread(store)
+    hs = [bytes([i + 1]) * 4 for i in range(12)]
+
+    def req(job):
+        return ReqMeta(
+            req_id=f"req-{job}",
+            token_len_chunk=0,
+            block_ids=([1, 2, 3], [5]),
+            block_hashes=hs,
+            can_save=True,
+            boundary_puts=[(1, 7, 44)],
+            prune_resume_tokens=20,
+        )
+
+    thread.prune_delay_s = 0.0
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [-1] * len(keys)
+    _run_store_req(thread, req(0))
+    _run_store_req(thread, req(1))  # drains the queue first: nothing queued
+    store.batch_remove.assert_not_called()
+
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
+    _run_store_req(thread, req(2))
+    thread._drain_prune_queue()
+    store.batch_remove.assert_called_once()
+
+
+def test_prune_retries_leased_keys_then_gives_up():
+    store = MagicMock()
+    thread = _make_prune_send_thread(store)
+    thread.prune_delay_s = 0.0
+    thread._prune_queue.append((0.0, ["k-leased", "k-gone", "k-ok"], 0))
+    codes = {
+        "k-leased": mooncake_store_worker.MOONCAKE_OBJECT_HAS_LEASE,
+        "k-gone": mooncake_store_worker.MOONCAKE_OBJECT_NOT_FOUND,
+        "k-ok": 0,
+    }
+    store.batch_remove.side_effect = lambda keys: [codes[k] for k in keys]
+
+    thread.prune_max_attempts = 3
+    thread._drain_prune_queue()
+    assert [entry[1:] for entry in thread._prune_queue] == [(["k-leased"], 1)]
+    for _ in range(3):
+        thread._drain_prune_queue()
+    assert not thread._prune_queue
+    assert store.batch_remove.call_count == 3
+
+
+def test_prune_policy_targets_use_their_own_delays():
+    store = MagicMock()
+    store.batch_remove.side_effect = lambda keys: [0] * len(keys)
+    thread = _make_prune_send_thread(store)
+    hs = [bytes([i + 1]) * 4 for i in range(12)]
+    req = ReqMeta(
+        req_id="req-a",
+        token_len_chunk=0,
+        block_ids=([1, 2, 3], [5]),
+        block_hashes=hs,
+        can_save=True,
+        prune_targets=((20, 0.0), (32, 3600.0)),
+    )
+
+    thread._prune_policy_targets(req)
+    thread._drain_prune_queue()
+
+    db_full, db_mamba = thread.token_databases
+    # Each pruned state goes with its lag1 origin object.
+    assert store.batch_remove.call_args.args[0] == [
+        *[db_full.key_for(BlockHash(hs[u])) for u in (4, 5)],
+        db_mamba.key_for(BlockHash(hs[4])),
+        db_mamba.key_for(BlockHash(hs[4])) + "#origin",
+    ]
+    assert [entry[2] for entry in thread._prune_heap] == [
+        [
+            db_full.key_for(BlockHash(hs[8])),
+            db_mamba.key_for(BlockHash(hs[7])),
+            db_mamba.key_for(BlockHash(hs[7])) + "#origin",
+        ]
+    ]
+
+
+def test_lag1_state_origin_objects_are_stored_per_state_boundary():
+    """A request that resumed from 16 records 16 as the origin of every state
+    it stores beyond it, under the state's key plus '#origin'."""
+    store = MagicMock()
+    store.put.return_value = 0
+    thread = _make_prune_send_thread(store)
+    hs = [bytes([i + 1]) * 4 for i in range(12)]
+    req = ReqMeta(
+        req_id="req-a",
+        token_len_chunk=0,
+        block_ids=([1, 2, 3], [5]),
+        block_hashes=hs,
+        can_save=True,
+        # Mamba (group 1) states at 32 and 48; a full-attention tail at 44.
+        boundary_puts=[(1, 5, 32), (1, 6, 48), (0, 3, 44)],
+        state_origin_tokens=16,
+    )
+
+    thread._store_state_origins(req)
+
+    db_mamba = thread.token_databases[1]
+    assert [c.args for c in store.put.call_args_list] == [
+        (db_mamba.key_for(BlockHash(hs[7])) + "#origin", struct.pack("<q", 16)),
+        (db_mamba.key_for(BlockHash(hs[11])) + "#origin", struct.pack("<q", 16)),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected_origin"),
+    [
+        # The producer (another rank) resumed from 20: prune 20 and its origin.
+        (struct.pack("<q", 20), 20),
+        # No origin object (evicted, or the producer resumed from nothing).
+        (b"", None),
+        # A stale or bogus value at or above the resume point is ignored.
+        (struct.pack("<q", 32), None),
+    ],
+)
+def test_lag1_origin_lookup_prunes_the_producers_resume_point(stored, expected_origin):
+    store = MagicMock()
+    store.get.return_value = stored
+    store.batch_remove.side_effect = lambda keys: [0] * len(keys)
+    thread = _make_prune_send_thread(store)
+    hs = [bytes([i + 1]) * 4 for i in range(12)]
+    req = ReqMeta(
+        req_id="req-b",
+        token_len_chunk=0,
+        block_ids=([1, 2, 3], [5]),
+        block_hashes=hs,
+        can_save=True,
+        prune_origin_lookups=((32, 0.0),),
+    )
+
+    thread._prune_origin_lookups(req)
+    thread._drain_prune_queue()
+
+    db_full, db_mamba = thread.token_databases
+    assert store.get.call_args.args[0] == (
+        db_mamba.key_for(BlockHash(hs[7])) + "#origin"
+    )
+    if expected_origin is None:
+        store.batch_remove.assert_not_called()
+    else:
+        assert store.batch_remove.call_args.args[0] == [
+            *[db_full.key_for(BlockHash(hs[u])) for u in (4, 5)],
+            db_mamba.key_for(BlockHash(hs[4])),
+            db_mamba.key_for(BlockHash(hs[4])) + "#origin",
+        ]
+
+
+def test_prune_heap_retries_leased_keys_on_the_heap():
+    store = MagicMock()
+    thread = _make_prune_send_thread(store)
+    thread.prune_delay_s = 0.0
+    thread._queue_prune(["k-leased", "k-ok"], 0.0)
+    store.batch_remove.side_effect = lambda keys: [
+        mooncake_store_worker.MOONCAKE_OBJECT_HAS_LEASE if k == "k-leased" else 0
+        for k in keys
+    ]
+
+    thread._drain_prune_queue()
+
+    assert not thread._prune_queue
+    assert [entry[2:] for entry in thread._prune_heap] == [(["k-leased"], 1)]
+
+
+@pytest.mark.parametrize("ttl_s", [0.0, 1e-9])
+def test_idle_tail_expiry_removes_the_jobs_boundary_states(ttl_s):
+    store = MagicMock()
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store.batch_remove.side_effect = lambda keys: [0] * len(keys)
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *a: [256] * len(keys)
+    thread = _make_prune_send_thread(store)
+    thread.prune_idle_tail_ttl_s = ttl_s
+    hs = [bytes([i + 1]) * 4 for i in range(12)]
+    req = ReqMeta(
+        req_id="req-0",
+        token_len_chunk=0,
+        block_ids=([1, 2, 3], [5]),
+        block_hashes=hs,
+        can_save=True,
+        boundary_puts=[(1, 7, 44)],
+    )
+
+    _run_store_req(thread, req)
+    thread._drain_prune_queue()
+
+    if not ttl_s:
+        assert not thread._prune_heap
+        store.batch_remove.assert_not_called()
+        return
+    _, db_mamba = thread.token_databases
+    store.batch_remove.assert_called_once_with(
+        [db_mamba.key_for(BlockHash(hs[44 // 4 - 1]))]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Early (output-time) reporting of clean loads
+# ---------------------------------------------------------------------------
+
+
+def test_recv_thread_successful_load_is_clean():
+    store = MagicMock()
+    store.batch_get_into_multi_buffers.return_value = [256, 256]
+    thread = _make_store_recving_thread(store)
+
+    thread._handle_request(_make_load_req("req-a", [b"a0", b"a1"], token_len=32))
+
+    # Left to the poller by the in-band report, then drained exactly once.
+    assert thread.get_and_clear_finished_requests(include_clean=False) == set()
+    assert thread.take_clean_finished_requests() == {"req-a"}
+    assert thread.take_clean_finished_requests() == set()
+    assert thread.get_and_clear_finished_requests() == set()
+
+
+@pytest.mark.parametrize("failure", ["partial", "exception", "oversized"])
+@pytest.mark.parametrize("is_hma_required", [False, True])
+def test_recv_thread_failed_load_is_reported_in_band(failure, is_hma_required):
+    store = MagicMock()
+    if failure == "partial":
+        store.batch_get_into_multi_buffers.return_value = [256, -5]
+    elif failure == "exception":
+        store.batch_get_into_multi_buffers.side_effect = RuntimeError("boom")
+    thread = _make_store_recving_thread(
+        store,
+        disk_offload_buffer_budget_bytes=(
+            _DISK_OFFLOAD_BUDGET_TOO_SMALL if failure == "oversized" else None
+        ),
+        is_hma_required=is_hma_required,
+    )
+
+    thread._handle_request(_make_load_req("req-a", [b"a0", b"a1"], token_len=32))
+
+    assert thread.take_clean_finished_requests() == set()
+    # The failure is drained together with the finished report.
+    assert thread.get_and_clear_finished_requests(include_clean=False) == {"req-a"}
+    if is_hma_required:
+        assert thread.get_and_clear_failed_requests() == {"req-a"}
+    else:
+        assert thread.get_and_clear_block_ids_with_load_errors()
+
+
+def test_recv_thread_in_band_drain_keeps_clean_loads_for_the_poller():
+    thread = _make_store_recving_thread(MagicMock())
+    thread.set_finished_request("ok", clean=True)
+    thread.set_finished_request("bad")
+
+    assert thread.get_and_clear_finished_requests(include_clean=False) == {"bad"}
+    assert thread.take_clean_finished_requests() == {"ok"}
+    assert thread.get_and_clear_finished_requests() == set()
+
+    # Before the poller runs, the in-band drain reports clean loads too.
+    thread.set_finished_request("ok2", clean=True)
+    assert thread.get_and_clear_finished_requests() == {"ok2"}
+    assert thread.take_clean_finished_requests() == set()
+
+
+@pytest.mark.parametrize("first_clean", [True, False])
+def test_recv_thread_duplicate_sighting_is_reported_in_band(first_clean):
+    thread = _make_store_recving_thread(MagicMock())
+    thread.set_finished_request("req-a", clean=first_clean)
+    thread.set_finished_request("req-a", clean=True)
+
+    assert thread.take_clean_finished_requests() == set()
+    assert thread.get_and_clear_finished_requests(include_clean=False) == {"req-a"}
+
+
+def test_recv_thread_concurrent_drains_report_each_load_once():
+    thread = _make_store_recving_thread(MagicMock())
+    num_loads = 5000
+    clean = {f"req-{i}" for i in range(num_loads) if i % 3}
+    done = threading.Event()
+    polled: list[set[str]] = []
+    in_band: list[set[str]] = []
+
+    def drain(take, out):
+        while not done.is_set():
+            if taken := take():
+                out.append(taken)
+        out.append(take())
+
+    drainers = [
+        threading.Thread(
+            target=drain, args=(thread.take_clean_finished_requests, polled)
+        ),
+        threading.Thread(
+            target=drain,
+            args=(
+                lambda: thread.get_and_clear_finished_requests(include_clean=False),
+                in_band,
+            ),
+        ),
+    ]
+    for t in drainers:
+        t.start()
+    for i in range(num_loads):
+        req_id = f"req-{i}"
+        thread.set_finished_request(req_id, clean=req_id in clean)
+    done.set()
+    for t in drainers:
+        t.join()
+
+    polled_ids = set().union(*polled)
+    in_band_ids = set().union(*in_band)
+    assert sum(map(len, polled)) == len(polled_ids)
+    assert sum(map(len, in_band)) == len(in_band_ids)
+    assert polled_ids == clean
+    assert in_band_ids == {f"req-{i}" for i in range(num_loads)} - clean
+
+
+def test_poller_takes_over_clean_loads_once_active():
+    w = _make_bare_worker(kv_role="kv_consumer")
+    recv_thread = _make_store_recving_thread(MagicMock())
+    w.kv_recv_threads = [recv_thread]
+    meta = mooncake_store_worker.MooncakeStoreConnectorMetadata(set(), set())
+
+    # Before the first poll every load is reported in-band, as before.
+    recv_thread.set_finished_request("a", clean=True)
+    assert w.get_finished(set(), meta) == (set(), {"a"})
+
+    recv_thread.set_finished_request("b", clean=True)
+    recv_thread.set_finished_request("c")
+    assert w.poll_finished_recving() == {"b"}
+    assert w.get_finished(set(), meta) == (set(), {"c"})
+
+    recv_thread.set_finished_request("d", clean=True)
+    assert w.get_transfer_results(set(), meta).finished_recving == set()
+    assert w.poll_finished_recving() == {"d"}
+    assert w.poll_finished_recving() == set()
+
+    stats = w.get_kv_connector_stats()
+    assert stats is not None
+    reduced = stats.reduce()
+    assert reduced["events_recv_reported_in_band"] == 2
+    assert reduced["events_recv_reported_by_poll"] == 2
+
+
+@pytest.mark.parametrize(
+    ("capacity_only", "load_async"), [(True, True), (False, False)]
+)
+def test_poller_is_inert_without_async_loads(capacity_only, load_async):
+    w = _make_bare_worker(kv_role="kv_consumer")
+    recv_thread = _make_store_recving_thread(MagicMock())
+    w.kv_recv_threads = [recv_thread]
+    w._capacity_only = capacity_only
+    w.load_async = load_async
+    recv_thread.set_finished_request("a", clean=True)
+
+    assert w.poll_finished_recving() == set()
+    assert not w._recv_poller_active
+    assert recv_thread.take_clean_finished_requests() == {"a"}
+
+
+def test_mooncake_store_stats_event_counts_aggregate_reduce():
+    stats = MooncakeStoreConnectorStats()
+    stats.increment("recv_reported_by_poll", 2)
+    other = MooncakeStoreConnectorStats()
+    other.increment("recv_reported_by_poll")
+    other.increment("recv_reported_in_band", 4)
+    other.record_operation("load_get", 0.01, 2, num_bytes=128)
+
+    reduced = stats.aggregate(other).reduce()
+
+    assert reduced["events_recv_reported_by_poll"] == 3
+    assert reduced["events_recv_reported_in_band"] == 4
+    assert reduced["load_get_count"] == 1
+
+
+def test_mooncake_store_prom_metrics_skip_event_counts():
+    from prometheus_client import Counter, Gauge, Histogram
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.metrics import (  # noqa: E501
+        MooncakeStorePromMetrics,
+    )
+
+    metric_cls = MagicMock()
+    prom = MooncakeStorePromMetrics(
+        SimpleNamespace(kv_transfer_config=None),
+        {Gauge: metric_cls, Counter: metric_cls, Histogram: metric_cls},
+        ["model_name", "engine"],
+        {0: ["model", "0"]},
+    )
+    stats = MooncakeStoreConnectorStats()
+    stats.increment("recv_reported_by_poll")
+    stats.record_operation("load_get", 0.01, 2, num_bytes=128)
+
+    prom.observe(stats.data)
+
+    assert list(prom._metric_cache) == [(0, "load_get", "ok")]

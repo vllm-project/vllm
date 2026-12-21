@@ -7,8 +7,11 @@ from typing import Any, Literal
 from pydantic import Field, field_validator
 
 from vllm.config.utils import config
+from vllm.logger import init_logger
 from vllm.v1.attention.backends.mla.prefill.registry import MLAPrefillBackendEnum
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+logger = init_logger(__name__)
 
 IndexerKVDType = Literal["auto", "bf16", "fp8", "mxfp4", "nvfp4"]
 MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
@@ -68,6 +71,16 @@ class AttentionConfig:
     automatic scheduling. Larger values request a split floor and may increase
     workspace memory. Only applies to the TokenSpeed MLA backend."""
 
+    tokenspeed_mla_max_split_kv: int = Field(default=0, ge=0, le=256)
+    """Length-proportional KV splits for TokenSpeed MLA decode (0 = off): each
+    request gets splits in proportion to its length, at most this many, so
+    every CTA walks about the same number of KV tiles however skewed the
+    context lengths (data-parallel decode ranks). With
+    ``tokenspeed_mla_min_split_kv`` > 1 the step keeps that floor's total
+    (min_split_kv x requests) and moves splits to its long requests. Decode
+    without DCP only; needs a tokenspeed_mla with
+    ``tokenspeed_mla_var_split_counts``."""
+
     tq_max_kv_splits_for_cuda_graph: int = 32
     """TurboQuant max NUM_KV_SPLITS for cuda graph decode.
     Fixes the split count so grid dimensions are constant across captures,
@@ -126,9 +139,25 @@ class AttentionConfig:
     for steps whose contexts are too short for the pool to pay; it is not
     enabled by default there."""
 
-    indexer_tp_shard_min_rows: int = Field(default=65536, ge=1)
-    """Minimum total prefill rows for the sparse-attention indexer to split
-    them across TP ranks instead of scoring every row on each rank."""
+    indexer_tp_shard_min_rows: int | None = None
+    """Deprecated and has no effect: TP row sharding of the sparse-attention
+    indexer was replaced by `sparse_mla_shard_q`. It will be removed in
+    v0.34.0."""
+
+    sparse_mla_shard_q: bool = True
+    """Under tensor parallelism, shard sparse-MLA (DSA) prefill by token
+    instead of by head: each TP rank runs the indexer and the sparse attention
+    for its slice of the tokens with all heads, and all-to-all exchanges move
+    the query and the attention output between the layouts. Applies to steps
+    with at least `sparse_mla_shard_q_min_tokens` prefill tokens, without PCP
+    or HiSparse: without DCP, on FlashMLA sparse with an FP8 DeepSeek KV cache;
+    under DCP (TP = DCP, `cp_kv_cache_interleave_size` 1, not on a
+    disaggregated decode instance), on the FlashInfer sparse MLA backend. A
+    mixed step's decode tokens stay sharded by head."""
+
+    sparse_mla_shard_q_min_tokens: int = Field(default=1024, ge=1)
+    """Minimum number of prefill tokens in a step for `sparse_mla_shard_q` to
+    apply."""
 
     minimax_m3_indexer_cp: bool = False
     """MiniMax M3 on ROCm with tensor_parallel_size > 1: score the sparse
@@ -187,6 +216,12 @@ class AttentionConfig:
     versions."""
 
     def __post_init__(self) -> None:
+        if self.indexer_tp_shard_min_rows is not None:
+            logger.warning(
+                "indexer_tp_shard_min_rows is deprecated and has no effect "
+                "since sparse_mla_shard_q replaced indexer TP row sharding. "
+                "It will be removed in v0.34.0."
+            )
         msa_aliases: dict[AttentionBackendEnum, MiniMaxM3MSADecodeBackend] = {
             AttentionBackendEnum.CUTLASS_MSA: "cutlass",
             AttentionBackendEnum.TRITON_MSA: "triton",

@@ -22,6 +22,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
@@ -55,6 +56,12 @@ EOS_TOKEN_ID = 50256
 
 def create_mock_connector() -> Mock:
     connector = Mock()
+    # schedule() drains the connector's late-reported loads first; a bare Mock
+    # attribute is truthy and not iterable (base default: none deferred).
+    connector.take_deferred_recving.return_value = set()
+    connector.take_early_finished_sending.return_value = set()
+    # Likewise no load lands before its step (same-step loads).
+    connector.load_lands_before_step.return_value = False
     connector.get_external_cache_hit_sources.side_effect = lambda request, num_tokens: (
         {CacheHitSource.EXTERNAL_UNSPECIFIED: num_tokens} if num_tokens else {}
     )
@@ -328,6 +335,22 @@ def create_model_runner_output(
         pooler_output=None,
         kv_connector_output=kv_connector_output,
     )
+
+
+class RegistersKVCacheTestConnector(ExampleConnector):
+    """External connector that registers the device KV cache for RDMA."""
+
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        return KVCacheAccess.REGISTERS
+
+
+class ExportsKVCacheTestConnector(ExampleConnector):
+    """External connector that exports the device KV cache to another process."""
+
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        return KVCacheAccess.EXPORTS_FD
 
 
 class TestExampleConnector(ExampleConnector):

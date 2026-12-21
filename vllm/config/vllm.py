@@ -39,7 +39,7 @@ from .ec_transfer import ECTransferConfig
 from .engram import EngramConfig, model_has_engram_layers
 from .kernel import KernelConfig
 from .kv_events import KVEventsConfig
-from .kv_transfer import KVTransferConfig
+from .kv_transfer import KVCacheAccess, KVTransferConfig
 from .load import LoadConfig
 from .logging import LoggingConfig
 from .lora import LoRAConfig
@@ -105,7 +105,7 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
         "InklingForCausalLM",
         "InklingForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
-        "KimiK3MTPModel",
+        "KimiK31ForConditionalGeneration",
         "KimiLinearForCausalLM",
         "MiniMaxM3SparseForCausalLM",
         "MiniMaxM3SparseForConditionalGeneration",
@@ -2110,6 +2110,7 @@ class VllmConfig:
             self._validate_v2_model_runner()
         else:
             self._validate_v1_model_runner()
+        self._resolve_extensible_kv_cache()
 
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
@@ -2890,6 +2891,16 @@ class VllmConfig:
         )
         if not mm_config.allow_missing_mm_embeddings:
             return
+        if not envs.VLLM_MM_EMBEDS_ON_CONSUMERS and not mm_config.enable_mm_embeds:
+            # Opted out: a text-only consumer must not turn on embedding inputs,
+            # which would move the input embedding (and its TP all-reduce) out of
+            # the model runner's CUDA graphs into every step's eager prep.
+            logger.info_once(
+                "EC/KV consumer: VLLM_MM_EMBEDS_ON_CONSUMERS=0, not enabling "
+                "pre-computed-embedding inputs; multimodal requests without "
+                "their tensors are rejected."
+            )
+            return
 
         if not mm_config.enable_mm_embeds:
             # Allowing missing tensors still requires enabling embedding inputs
@@ -3103,6 +3114,99 @@ class VllmConfig:
             unsupported.extend(self._get_dbo_unsupported_features())
 
         return unsupported
+
+    def _resolve_extensible_kv_cache(self) -> None:
+        """Settle `enable_extensible_kv_cache`: on where supported if unset, an
+        error if explicitly requested where unsupported.
+
+        Runs once per model: configs derived for sub-models (`with_hf_config`)
+        may pick a different runner, and must not revisit the decision.
+        """
+        from vllm.platforms import current_platform
+        from vllm.utils.vmm_driver import imex_channel_available
+
+        cache_config = self.cache_config
+        if cache_config._extensible_kv_cache_resolved:
+            return
+        cache_config._extensible_kv_cache_resolved = True
+        requested = cache_config.enable_extensible_kv_cache
+        kv_cache_access = (
+            KVCacheAccess.IN_PROCESS
+            if self.kv_transfer_config is None
+            else self.kv_transfer_config.kv_cache_access()
+        )
+        unsupported = None
+        if not current_platform.is_cuda_alike():
+            unsupported = "it is only supported on CUDA and ROCm"
+        elif cache_config.kv_cache_memory_bytes is not None:
+            unsupported = (
+                "it sizes the KV cache from measured memory, which "
+                "kv_cache_memory_bytes overrides"
+            )
+        elif cache_config.num_gpu_blocks_override is not None:
+            unsupported = (
+                "it sizes the KV cache from measured memory, which "
+                "num_gpu_blocks_override overrides"
+            )
+        elif not self.use_v2_model_runner:
+            unsupported = "it requires the V2 model runner"
+        elif self.parallel_config.enable_elastic_ep:
+            unsupported = (
+                "elastic EP scale-up skips warmup and reuses the profiled KV "
+                "cache size, so no measurement would size the cache"
+            )
+        elif KVCacheAccess.LEGACY_IPC in kv_cache_access:
+            unsupported = (
+                "a KV connector (e.g. LMCacheMPConnector) shares the KV cache "
+                "through legacy CUDA IPC, which cannot export driver-mapped memory"
+            )
+        elif (
+            self.kv_transfer_config is not None
+            and self.kv_transfer_config.uses_custom_mem_pool()
+        ):
+            unsupported = (
+                "custom_mem_pool allocates the KV cache from a connector's "
+                "memory pool, which a driver-mapped cache cannot use"
+            )
+        elif current_platform.is_rocm() and kv_cache_access.needs_single_chunk():
+            # TODO: drop once UCX handles HSA_EXT_POINTER_TYPE_HSA_VMEM and
+            # hsa_amd_portable_export_dmabuf accepts VMM ranges.
+            unsupported = (
+                "on ROCm, UCX and RDMA cannot yet register driver-mapped memory, "
+                "which connectors that register the KV cache (e.g. NIXL, Mooncake, "
+                "MoRIIO, UMBP) require"
+            )
+        exports_fd = KVCacheAccess.EXPORTS_FD in kv_cache_access
+        if exports_fd and (requested is False or unsupported is not None):
+            raise ValueError(
+                "enable_extensible_kv_cache: a KV connector (e.g. "
+                "LMCacheMPConnector with lmcache.mp.use_vmm_api) imports the KV "
+                "cache through POSIX file descriptors, which needs it, but "
+                f"{unsupported or 'it is disabled'}."
+            )
+        # FABRIC handles to driver-mapped memory need an IMEX channel.
+        fabric_unavailable = (
+            KVCacheAccess.EXPORTS_FABRIC in kv_cache_access
+            and not imex_channel_available()
+        )
+        if requested is None:
+            enabled = unsupported is None and (exports_fd or not fabric_unavailable)
+            cache_config.enable_extensible_kv_cache = enabled
+            if unsupported is None and not enabled:
+                logger.info(
+                    "Extensible KV cache off: without an IMEX channel, KV transfers "
+                    "within a host (e.g. NIXL) would lose NVLink and fall back to "
+                    "RDMA or TCP. If transfers only cross hosts, pass "
+                    "--enable-extensible-kv-cache."
+                )
+        elif requested and unsupported is not None:
+            raise ValueError(f"enable_extensible_kv_cache: {unsupported}.")
+        if cache_config.enable_extensible_kv_cache and fabric_unavailable:
+            logger.warning(
+                "No IMEX channel: with the extensible KV cache, KV transfers within "
+                "a host (e.g. NIXL) fall back to TCP. Transfers across hosts use "
+                "RDMA."
+            )
 
     def _get_v1_model_runner_unsupported_features(self) -> list[str]:
         unsupported: list[str] = []
@@ -3456,16 +3560,6 @@ class VllmConfig:
 
     @model_validator(mode="after")
     def validate_nvfp4_kv_cache_with_mla(self) -> "VllmConfig":
-        if (
-            self.cache_config.cache_dtype == "nvfp4_ds_mla"
-            and self.parallel_config.decode_context_parallel_size > 1
-        ):
-            raise ValueError(
-                "nvfp4_ds_mla KV cache is not supported with decode context "
-                "parallelism: the chunked-context prefill gather is not "
-                "validated under DCP. Use decode_context_parallel_size=1 or a "
-                "different --kv-cache-dtype."
-            )
         if self.model_config is None:
             return self
         # The ds_mla layouts are MLA-only by construction; the plain nvfp4
@@ -3506,6 +3600,7 @@ class VllmConfig:
         kda_architectures = (
             "KimiLinearForCausalLM",
             "KimiK3ForConditionalGeneration",
+            "KimiK31ForConditionalGeneration",
         )
         is_kda_model = (
             self.model_config is not None

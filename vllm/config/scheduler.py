@@ -76,6 +76,14 @@ class SchedulerConfig:
     be ``<= max_num_seqs``. ``None`` (default) keeps current behavior.
     """
 
+    max_async_kv_loads_per_step: int | None = Field(default=None, ge=1)
+    """Maximum number of P/D KV pulls (requests with ``do_remote_prefill``)
+    that start in one scheduling step. Each start allocates KV blocks for the
+    whole prompt on the main thread, and with data parallelism every rank waits
+    for the slowest step. Pulls past the limit start on later steps; other
+    waiting requests are not held back. ``None`` (default) means no limit.
+    """
+
     long_prefill_token_threshold: int = Field(default=0, ge=0)
     """For chunked prefill, a request is considered long if the prompt is
     longer than this number of tokens. 0 disables the cap (default).
@@ -88,6 +96,22 @@ class SchedulerConfig:
     the token budget: max_num_batched_tokens divided by the number of
     queued and running requests. Only applies when
     long_prefill_token_threshold is nonzero."""
+
+    prefill_context_cost_c0: int = Field(default=0, ge=0)
+    """Size prefill chunks by cost instead of tokens; 0 disables (default).
+
+    The value is the context length at which a prefill token's context-bound
+    work (a sparse-attention indexer scores every cached token) costs as much
+    as the rest of its work. A chunk of n tokens after c computed ones costs
+    n * (1 + (c + n / 2) / prefill_context_cost_c0) token units, and a step may
+    spend the cost of max_num_batched_tokens tokens after
+    prefill_context_cost_ref_len. Data-parallel ranks wait for each other in
+    every step, so long-context ranks take fewer tokens instead of setting the
+    step time for all of them."""
+
+    prefill_context_cost_ref_len: int = Field(default=0, ge=0)
+    """Context length at which a full max_num_batched_tokens chunk fits one
+    step's cost budget (see prefill_context_cost_c0)."""
 
     max_num_queued_reqs: int | None = Field(default=None, ge=0)
     """Maximum number of requests that can be in-flight (waiting or running)
@@ -199,6 +223,113 @@ class SchedulerConfig:
     helps avoid frequent KV cache eviction and the resulting repeated preemption
     of requests when GPU memory is scarce. Must be in the range [0.0, 1.0); 0.0
     (the default) disables the watermark."""
+
+    prefill_hrrn: bool = False
+    """Admit waiting requests by highest response ratio (wait + service) /
+    service instead of arrival order, with service the uncached prompt tokens
+    left (the KV connector's finished lookup gives the external hit), so short
+    prefills are not stuck behind long ones. FCFS policy only."""
+
+    prefill_hrrn_max_wait_s: float = Field(default=30.0, gt=0)
+    """With ``prefill_hrrn``: a request waiting this long is admitted first,
+    in arrival order, which bounds the wait of long prefills."""
+
+    prefill_small_first_tokens: int = Field(default=0, ge=0)
+    """Schedule the prompt chunks of running requests with more than this
+    many prompt tokens left to compute after smaller work: the running loop
+    skips them, and they take the budget the other running requests and the
+    waiting queue leave (then the DP prefill pull-up, as usual). Without
+    ``prefill_hrrn`` the waiting queue is also ordered small first (uncached
+    tokens left, stable). Uses prompt sizes only, never output lengths.
+    0 disables (default).
+
+    Under a DP lockstep step cap, short prompts then finish in the steps
+    they arrive in instead of queueing behind long prompts' chunks, and long
+    prompts fill the rest of each step. See
+    ``prefill_small_first_max_wait_s`` for the anti-starvation guard."""
+
+    prefill_small_first_max_wait_s: float = Field(default=20.0, gt=0)
+    """With ``prefill_small_first_tokens``: a long prompt that has been in
+    the engine this long (since arrival) is due, and the oldest due long
+    prompt of each step is scheduled in its arrival place (one per step, so
+    an overloaded engine cannot turn back into FCFS all at once). Without
+    ``prefill_hrrn``, every due prompt keeps its arrival place in the waiting
+    queue."""
+
+    prefill_small_first_max_defer_steps: int = Field(default=0, ge=0)
+    """With ``prefill_small_first_tokens``: a long prompt is also due after
+    this many steps in which small-first scheduling cut its chunk below the
+    one it would have had in arrival order. 0 disables (default)."""
+
+    prefill_cp_threshold: int = Field(default=0, ge=0)
+    """Prefill context parallelism across the DP ranks of a DEP prefill group
+    (PFCP): a running prompt with more than this many prompt tokens left is
+    pooled; after the step's DP exchange its next chunk is cut into contiguous
+    16-token-aligned slices that fill the other DP ranks' spare step budget
+    (owner computes the last slice and keeps KV, state and the P->D hand-off).
+    Needs data parallelism with the DP prefill exchange. 0 disables (default).
+    See vllm/v1/core/sched/pf_cp_plan.py."""
+
+    prefill_cp_min_slice: int = Field(default=512, ge=16)
+    """With ``prefill_cp_threshold``: smallest helper slice (tokens)."""
+
+    prefill_cp_max_slices: int = Field(default=16, ge=2)
+    """With ``prefill_cp_threshold``: most slices (ranks) per pooled chunk."""
+
+    prefill_cp_slots: int = Field(default=4, ge=1)
+    """With ``prefill_cp_threshold``: pooled requests per DP rank per step."""
+
+    prefill_cp_gate_base: int = Field(default=1270, ge=0)
+    """With ``prefill_cp_threshold``: the step's fixed time in token-equivalents
+    of the busiest rank's load (pf_cp_plan.CpGate: step time ~ base + busiest
+    tokens). A step runs CP only if it computes more tokens per unit of step
+    time than the same step with the pooled prompts owner-only. Default from
+    DEP16 L24 NVFP4 (11.2 ms at 8.8 us/token)."""
+
+    prefill_cp_gate_fixed: int = Field(default=3900, ge=0)
+    """With ``prefill_cp_threshold``: CP step cost (layer exchanges, eager step,
+    helper transitions) in token-equivalents. Default: DEP16 + CP16 with the
+    prototype exchange (34 ms at 8.8 us/token). 0 here and in
+    ``prefill_cp_gate_base`` / ``prefill_cp_gate_ctx_ppm``: CP whenever a
+    slice plan computes more tokens than owner-only."""
+
+    prefill_cp_helper_no_evict: bool = False
+    """With ``prefill_cp_threshold``: lend helper slices only uncached free KV
+    blocks, so a helper's temporary ctx + slice blocks never evict its prefix
+    cache (default: they may evict its LRU end; the freed blocks are reused
+    first, so the cache is short by at most the live helper footprint)."""
+
+    prefill_cp_gate_ctx_ppm: int = Field(default=24000, ge=0)
+    """With ``prefill_cp_threshold``: extra CP step cost per million context
+    tokens of each multi-slice request (owner -> helper context KV), in
+    token-equivalents (measured ~24K ppm at DEP16, prototype exchange)."""
+
+    prefill_cp_mode: Literal["gated", "pool", "ungated"] = "gated"
+    """With ``prefill_cp_threshold``: "gated" (default) runs CP on the steps the
+    gate (``prefill_cp_gate_*``) prices as a win; "pool" keeps only the pool's
+    ordering (pooled prompts run owner-only after the rank's short prompts, CP
+    never engages; A/B arm P); "ungated" runs CP on every step with a slice
+    plan. A step uses DP rank 0's mode (pf_cp_plan.decode_mode)."""
+
+    prefill_time_cap: bool = False
+    """DEP prefill rank balance: size every DP rank's prefill
+    chunks by step time instead of tokens. Needs ``prefill_context_cost_c0``
+    (the step model's per-token / per-token-x-context cost ratio) and the DP
+    prefill exchange (``long_prefill_token_threshold`` with data parallelism).
+
+    A lockstep step costs its busiest rank, and at long contexts a rank's time
+    is set by attention (tokens x context), not by its token count. At each DP
+    prefill exchange the group also sums its outstanding prompt demand (tokens
+    and tokens x context, each rank clamped at the step budget, pooled PFCP
+    prompts excluded); the next steps' cost budget is the cost of the DP step
+    token cap at that demand-weighted mean context. Every rank trims its chunks
+    to it (the ``prefill_context_cost_c0`` chunk rule), and with PFCP the pooled
+    chunks (owner-only or CP slices) get only the cost each rank has left at
+    the pooled request's context (the exchange carries each rank's used cost).
+    Replaces the static ``prefill_context_cost_ref_len`` budget. Length-blind:
+    prompt tokens and cached context only. In-server A/B: K31_PFCP_AB_FILE arm
+    "T" (pool ordering + time cap) / "U" (gated CP + time cap); the other arms
+    run the token cap. A step uses DP rank 0's arm (it rides in the exchange)."""
 
     prefill_schedule_interval: int = Field(default=1, ge=1)
     """Only admit prefill once every N engine steps, leaving the steps in
@@ -350,6 +481,17 @@ class SchedulerConfig:
                 "* max_model_len (%d). This may lead to unexpected behavior.",
                 self.max_num_batched_tokens,
                 self.max_num_seqs * max_model_len,
+            )
+
+        # prefill_context_cost_c0 combines with long_prefill_token_threshold:
+        # the cost budget scales with the DP lockstep step cap, and the DP
+        # prefill pull-up that the threshold enables keeps each pulled-up
+        # chunk within the step's remaining cost budget.
+
+        if self.prefill_time_cap and not self.prefill_context_cost_c0:
+            raise ValueError(
+                "prefill_time_cap needs prefill_context_cost_c0 (the per-token "
+                "/ per-token-x-context cost ratio of the prefill step model)."
             )
 
         if self.long_prefill_token_threshold > max_model_len:

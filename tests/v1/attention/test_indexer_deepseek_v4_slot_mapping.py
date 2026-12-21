@@ -128,9 +128,9 @@ def test_fused_indexer_decode_metadata(query_lens, padding):
     ]
     out_bt = torch.full((capacity, 69), -99, device=device, dtype=torch.int32)
     outputs = [
-        torch.full((capacity,), -99, device=device, dtype=torch.int32) for _ in range(4)
+        torch.full((capacity,), -99, device=device, dtype=torch.int32) for _ in range(5)
     ]
-    out_seq, out_lens, indices, per_req = outputs
+    out_seq, out_lens, indices, per_req, global_seq = outputs
     grid = max(reqs, tokens + (capacity - tokens + 255) // 256)
     _indexer_decode_metadata_kernel[(grid,)](
         qsl,
@@ -141,11 +141,16 @@ def test_fused_indexer_decode_metadata(query_lens, padding):
         out_lens,
         indices,
         per_req,
+        global_seq,
         reqs,
         tokens,
         capacity,
         bt.stride(0),
         out_bt.stride(0),
+        1,
+        0,
+        1,
+        0,
         BLOCK_COLS=bt.shape[1],
         num_warps=4,
     )
@@ -164,6 +169,7 @@ def test_fused_indexer_decode_metadata(query_lens, padding):
     )
     assert torch.all(out_lens[:tokens] == 1)
     torch.testing.assert_close(per_req[:reqs], lengths)
+    assert torch.all(global_seq == -99)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -441,6 +447,52 @@ def test_indexer_warmup_includes_pcp_normalized_dcp_key(monkeypatch):
     } == {(False, False), (False, True), (True, False), (True, True)}
 
 
+@pytest.mark.parametrize("kv_role", [None, "kv_both", "kv_consumer"])
+@pytest.mark.parametrize("interleave", [1, 1024])
+@pytest.mark.parametrize("sparse_mla_shard_q", [False, True])
+def test_indexer_warmup_includes_dcp_shardq_normalized_key(
+    monkeypatch, sparse_mla_shard_q, interleave, kv_role
+):
+    """DCP ShardQ steps plan their indexer chunks over a gathered, non-DCP
+    context, so they launch the rank 0 / world 1 key. DCP ShardQ needs
+    interleave 1 and an instance that prefills; otherwise only the DCP key
+    compiles."""
+    from vllm.config import KVTransferConfig
+
+    monkeypatch.setattr(
+        "vllm.v1.attention.backends.mla.indexer.get_dcp_group",
+        lambda: SimpleNamespace(rank_in_group=3),
+    )
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace()),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=8,
+            decode_context_parallel_size=8,
+            prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=interleave,
+            dcp_kv_cache_interleave_size=1,
+            _allow_auto_resolve_cp_interleave_size=False,
+            use_ubatching=False,
+        ),
+        attention_config=SimpleNamespace(
+            sparse_mla_shard_q=sparse_mla_shard_q, hisparse_config=None
+        ),
+        compilation_config=SimpleNamespace(cudagraph_mode=None),
+        kv_transfer_config=(
+            None
+            if kv_role is None
+            else KVTransferConfig(kv_connector="NixlConnector", kv_role=kv_role)
+        ),
+    )
+
+    keys = BuildPrefillChunkMetadataKernel().get_warmup_keys(config)
+
+    shardq = sparse_mla_shard_q and interleave == 1 and kv_role != "kv_consumer"
+    expected = {(2, 2)} | ({(16, 1)} if shardq else set())
+    assert {(key.dcp_rank, key.dcp_world) for key in keys} == expected
+
+
 def test_compressed_slot_mapping_warmup_includes_index_kpool():
     config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=256),
@@ -509,6 +561,57 @@ def test_compressed_slot_mapping_dcp_uses_rank_local_state_positions():
             -1,
         )
         assert compressed.tolist() == expected.tolist()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("compress_ratio", [1, 4])
+@pytest.mark.parametrize(("dcp", "interleave"), [(1, 1), (16, 1024)])
+@pytest.mark.parametrize("use_out", [False, True])
+def test_compressed_slot_mapping_pads_as_a_fill_did(
+    compress_ratio, dcp, interleave, use_out
+):
+    """The kernel's PAD programs leave the output, over its whole length, as
+    a -1 fill followed by the request programs left it: graph padding (empty
+    requests and tokens past the last one) and PAD own slots included."""
+    from vllm.v1.attention.backends.mla import compressor_utils
+
+    device = torch.device("cuda")
+    gen = torch.Generator().manual_seed(compress_ratio + dcp)
+    query_lens = [8, 3, 0, 8, 1500, 1, 0]
+    qsl = torch.zeros(len(query_lens) + 1, dtype=torch.int32)
+    qsl[1:] = torch.tensor(query_lens).cumsum(0)
+    num_tokens = int(qsl[-1]) + 5
+    seq_lens = torch.tensor([8, 70000, 0, 9, 1500, 70400, 0], dtype=torch.int32)
+    block_table = torch.randint(
+        0, 1 << 20, (len(query_lens), 1100), generator=gen, dtype=torch.int32
+    ).to(device)
+    slot_mapping = torch.randint(0, 1 << 30, (num_tokens,), generator=gen)
+    slot_mapping[::7] = -1
+    args = (
+        slot_mapping.to(device),
+        qsl.to(device),
+        seq_lens.to(device),
+        block_table,
+        64,
+        compress_ratio,
+    )
+    junk = torch.randint(-(1 << 40), 1 << 40, (num_tokens + 2100,), generator=gen)
+    out = junk.to(device) if use_out else None
+
+    got = get_compressed_slot_mapping(
+        num_tokens,
+        *args,
+        out=out,
+        dcp_world_size=dcp,
+        cp_interleave=interleave,
+    )
+
+    want = torch.full_like(junk if use_out else slot_mapping, -1).to(device)
+    compressor_utils._COMPRESSED_SLOT_MAPPING_KERNEL(want, *args, dcp, interleave, 0)
+    assert torch.equal(got, want[:num_tokens])
+    if use_out:
+        assert got.data_ptr() == out.data_ptr()
+        assert torch.equal(out, want)
 
 
 def test_index_conversion_warmup_uses_physical_block_stride():
@@ -732,6 +835,70 @@ def test_indexer_prefill_budget_matches_compressed_workspace(compress_ratio):
     assert len(chunks) > 1
     for req_slice, _ in chunks:
         assert int(compressed_seq_lens[req_slice].sum()) <= workspace_rows
+
+
+@pytest.mark.parametrize(
+    "topk_backend,logits_dtype,bytes_per_logit",
+    [
+        # Ranks the BF16 logits in place: the reservation holds 3x the budget.
+        ("trtllm_gvr2", torch.bfloat16, 2),
+        # Ranks an FP32 copy of the BF16 logits.
+        ("auto", torch.bfloat16, 2 + 4),
+        # Off SM100 the logits are FP32.
+        ("trtllm_gvr2", torch.float32, 4),
+    ],
+)
+def test_indexer_prefill_chunks_fill_logits_reservation(
+    monkeypatch, topk_backend, logits_dtype, bytes_per_logit
+):
+    """Each prefill chunk's logits (with the top-k's FP32 copy, if it takes
+    one) fit the reservation the memory profile made for one chunk, and with
+    a top-k that ranks 16-bit logits in place the chunks use all of it."""
+    from vllm import envs
+    from vllm.model_executor.layers import sparse_attn_indexer
+
+    monkeypatch.setattr(
+        sparse_attn_indexer, "_prefill_logits_dtype", lambda: (logits_dtype, 384)
+    )
+    monkeypatch.setattr(sparse_attn_indexer, "trtllm_gvr2_host", lambda: object())
+    kv_cache_spec = MLAAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    vllm_config = create_vllm_config(max_model_len=1024)
+    vllm_config.kernel_config.sparse_indexer_topk_backend = topk_backend
+    max_num_blocks = kv_cache_spec.max_num_blocks_per_req(vllm_config, 1024)
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=kv_cache_spec,
+        layer_names=["dummy"],
+        vllm_config=vllm_config,
+        device=torch.device("cpu"),
+        block_table_width=get_block_table_width(max_num_blocks, 64),
+    )
+    reserved = sparse_attn_indexer.prefill_logits_reserved_bytes()
+    budget_elems = builder.max_prefill_logits_bytes // 4
+    assert budget_elems == reserved // bytes_per_logit
+    if (topk_backend, logits_dtype) == ("auto", torch.bfloat16):
+        # The FP32-copy path keeps today's budget.
+        assert builder.max_prefill_logits_bytes == (
+            envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB << 20
+        )
+
+    # A long prompt split by rows, then short requests packed together.
+    seq_lens = torch.tensor([234_368, 9_975, 1_689, 16_384, 40_000])
+    query_lens = torch.tensor([5_564, 3_200, 1_689, 6_409, 3])
+    chunks = builder._split_indexer_prefill_chunks(
+        seq_lens, query_lens, 10**12, builder.max_prefill_logits_bytes
+    )
+    covered = 0
+    for req_slice, query_slice in chunks:
+        rows = query_slice.stop - query_slice.start
+        width = int(seq_lens[req_slice].max())
+        assert rows * width * bytes_per_logit <= reserved
+        covered += rows
+    assert covered == int(query_lens.sum())
+    # The largest chunk is one row short of overflowing the reservation.
+    rows_per_chunk = chunks[0][1].stop - chunks[0][1].start
+    assert (rows_per_chunk + 1) * 234_368 * bytes_per_logit > reserved
 
 
 def test_indexer_expanded_block_table_sized_by_decode_tokens():

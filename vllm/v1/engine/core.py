@@ -19,6 +19,7 @@ from typing import Any, TypeVar, cast, get_args
 
 import msgspec
 import pydantic
+import torch
 import zmq
 
 import vllm.envs as envs
@@ -31,6 +32,7 @@ from vllm.distributed import (
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
+from vllm.distributed.utils import cpu_all_reduce_
 from vllm.envs import enable_envs_cache
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import configure_logging, init_logger
@@ -54,7 +56,9 @@ from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+from vllm.v1.core.dsa_dp_regions import apply_dsa_dp_regions
 from vllm.v1.core.kv_cache_planning import (
+    finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
     get_kv_cache_configs,
 )
@@ -104,8 +108,11 @@ from vllm.v1.kv_cache_interface import (
     get_kv_cache_spec_kind,
     is_full_attention_spec,
 )
+from vllm.v1.metrics import felog
+from vllm.v1.metrics.iterlog import EngineIterLog
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.engine.prompt_ship import CorePromptShip
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
@@ -113,6 +120,32 @@ from vllm.v1.utils import compute_iteration_details
 from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
+
+# DP lockstep step cap: floor when the model has no CUDA-graph capture sizes,
+# and the granularity the cap is rounded up to.
+DP_STEP_TOKEN_FLOOR = 2048
+DP_STEP_TOKEN_ALIGN = 128
+
+
+def dp_step_token_cap(
+    total_demand: int, dp_size: int, max_tokens: int, floor: int
+) -> int | None:
+    """Token budget of a DP rank's next lockstep steps (None = uncapped).
+
+    The steps of an EP group's DP ranks run in lockstep and cost the busiest
+    rank's chunk, while a request's admission and each of its chunks wait for
+    whole steps. The cap is the group's outstanding prompt tokens per rank
+    (rounded up), so the group finishes that work in short steps instead of
+    one rank's full-budget chunk holding every rank; at saturation it reaches
+    the configured budget (no cap). It never goes below ``floor`` (the largest
+    CUDA-graph batch), where shorter steps stop paying off.
+    """
+    floor = min(floor, max_tokens)
+    mean = -(-total_demand // max(dp_size, 1))
+    cap = -(-mean // DP_STEP_TOKEN_ALIGN) * DP_STEP_TOKEN_ALIGN
+    if cap >= max_tokens:
+        return None
+    return max(cap, floor)
 
 
 HANDSHAKE_TIMEOUT_MINS = 5
@@ -127,6 +160,7 @@ class EngineCore:
     # object.__new__.
     _checkpoint_state = CheckpointState.RUNNING
     _checkpoint_error: str | None = None
+    _kv_cache_reclaimable = False
 
     def __init__(
         self,
@@ -220,6 +254,19 @@ class EngineCore:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
             self.batch_queue = deque(maxlen=self.batch_queue_size)
 
+        # Runtime spec-mode switch (synthetic <-> standard / block rejection
+        # sampling), armed only by VLLM_SPEC_MODE_SWITCH=1 (or VLLM_SPEC_MODE_FILE)
+        # on a synthetic-mode server.
+        from vllm.v1.spec_decode import spec_mode
+
+        self._spec_mode_armed = spec_mode.enabled(vllm_config.speculative_config)
+        self._spec_mode_steps = 0
+        self._spec_mode_watcher: spec_mode.SpecModeWatcher | None = None
+        if self._spec_mode_armed and spec_mode.control_file() is not None:
+            self._spec_mode_watcher = spec_mode.SpecModeWatcher(
+                spec_mode.control_file(), self.set_spec_mode
+            )
+
         self.is_mm_encoder_only = vllm_config.is_mm_encoder_only
         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
 
@@ -239,6 +286,14 @@ class EngineCore:
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
+        # Per-iteration log (VLLM_ITERLOG_DIR); None when off.
+        self.iterlog = EngineIterLog.maybe_create(vllm_config)
+        if self.iterlog is not None:
+            set_kv_fetch_log = getattr(self.scheduler, "set_kv_fetch_log", None)
+            if set_kv_fetch_log is not None:
+                set_kv_fetch_log(self.iterlog.kv_fetch)
+        if felog.ON:  # GC / RSS log of this process (VLLM_FELOG_DIR)
+            felog.install_process_hooks("engine")
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
 
         self.aborts_queue = queue.Queue[list[str]]()
@@ -290,6 +345,12 @@ class EngineCore:
         # capture full cudagraphs initialize a minimal KV cache during it.
         # Attention-free models resolve the default so layout reads never precede
         # resolution.
+        if vllm_config.cache_config.enable_extensible_kv_cache:
+            # Disable it, everywhere, where it cannot be used.
+            executor = self.model_executor
+            reason = executor.extensible_kv_cache_unsupported_reason(kv_cache_specs)
+            if reason is not None:
+                executor.disable_extensible_kv_cache(reason)
         layout = resolve_kv_cache_layout(
             vllm_config,
             self.model_executor.get_supported_kv_cache_layouts(),
@@ -339,6 +400,21 @@ class EngineCore:
             self.collective_rpc("update_max_model_len", args=(max_model_len_after,))
 
         scheduler_kv_cache_config = generate_scheduler_kv_cache_config(kv_cache_configs)
+        # DSA-DP per-card DSA KV (layout policy: Kimi K3 DSA, TP > 1, no CP; also
+        # sets the engine core's DSA-DP flags for the scheduler); no-op otherwise.
+        apply_dsa_dp_regions(
+            vllm_config, kv_cache_specs, kv_cache_configs, scheduler_kv_cache_config
+        )
+        if vllm_config.cache_config.enable_extensible_kv_cache and any(
+            getattr(c, "dsa_dp_region_blocks", 0) > 0
+            for c in [*kv_cache_configs, scheduler_kv_cache_config]
+        ):
+            # K3.1 dev: the per-card DSA regions are sized from num_blocks; the
+            # post-warmup shrink does not re-split them.
+            raise ValueError(
+                "enable_extensible_kv_cache: DSA-DP per-card KV regions are not "
+                "supported; disable the extensible KV cache or DSA-DP."
+            )
         vllm_config.cache_config.num_gpu_blocks = scheduler_kv_cache_config.num_blocks
         kv_cache_groups = scheduler_kv_cache_config.kv_cache_groups
         if kv_cache_groups:
@@ -356,6 +432,10 @@ class EngineCore:
                 if participating
                 else [g.kv_cache_spec.block_size for g in kv_cache_groups]
             )
+        # With an extensible KV cache, `num_blocks` is the reserved capacity
+        # until the post-warmup measurement below.
+        extensible = vllm_config.cache_config.enable_extensible_kv_cache
+        if kv_cache_groups and not extensible:
             update_kv_cache_capacity(vllm_config, scheduler_kv_cache_config)
 
         vllm_config.validate_block_size()
@@ -377,6 +457,19 @@ class EngineCore:
             kv_cache_config.cache_hit_alignment_tokens = cache_hit_alignment_tokens
 
         self.model_executor.initialize_from_config(kv_cache_configs)
+        if extensible:
+            compilation_times = []
+            if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+                compilation_times = self.model_executor.compile_or_warm_up_model()
+            num_blocks = finalize_extensible_kv_cache(
+                vllm_config,
+                kv_cache_configs,
+                scheduler_kv_cache_config,
+                compilation_times,
+            )
+            self.model_executor.extend_kv_cache(num_blocks)
+        # Under the extensible KV cache, workers create the connector in
+        # `extend_kv_cache`, so ask for its block count only afterwards.
         kv_transfer_config = vllm_config.kv_transfer_config
         if (
             kv_transfer_config is not None
@@ -392,7 +485,8 @@ class EngineCore:
             vllm_config.cache_config.simple_cpu_offload_num_blocks = (
                 aligned_num_cpu_blocks
             )
-        if not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+        if not extensible and not envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
+            # K3.1 dev: unchanged order with the extensible KV cache off.
             self.model_executor.compile_or_warm_up_model()
 
         elapsed = time.time() - start
@@ -563,6 +657,8 @@ class EngineCore:
             )
 
         self.scheduler.add_request(request)
+        if self.iterlog is not None:
+            self.iterlog.add_request(request)
         if request.abort_immediately:
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.
@@ -574,6 +670,8 @@ class EngineCore:
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
         self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
+        if self.iterlog is not None:
+            self.iterlog.abort(request_ids)
 
     @contextmanager
     def log_error_detail(self, scheduler_output: SchedulerOutput):
@@ -681,8 +779,17 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
+        iterlog = self.iterlog
+        if iterlog is not None:
+            t0 = time.perf_counter()
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        if iterlog is not None:
+            t1 = time.perf_counter()
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
+        if iterlog is not None:
+            iterlog.on_schedule(
+                scheduler_output, t0, t1, time.perf_counter(), self.scheduler
+            )
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
             self.capture_iteration_details(scheduler_output) as iteration_details,
@@ -692,12 +799,18 @@ class EngineCore:
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
 
+        if iterlog is not None:
+            t3 = time.perf_counter()
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        if iterlog is not None:
+            iterlog.on_update(
+                scheduler_output, t3, time.perf_counter(), engine_core_outputs
+            )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
@@ -738,8 +851,13 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
+        iterlog = self.iterlog
         if self.scheduler.has_requests():
+            if iterlog is not None:
+                t0 = time.perf_counter()
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            if iterlog is not None:
+                t1 = time.perf_counter()
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -764,6 +882,10 @@ class EngineCore:
                     # We need to defer sampling until we have processed the model output
                     # from the prior step.
                     deferred_scheduler_output = scheduler_output
+            if iterlog is not None:
+                iterlog.on_schedule(
+                    scheduler_output, t0, t1, time.perf_counter(), self.scheduler
+                )
 
             if not deferred_scheduler_output:
                 # Add this step's future to the queue.
@@ -794,12 +916,18 @@ class EngineCore:
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
 
+        if iterlog is not None:
+            t3 = time.perf_counter()
         # Before processing the model output, process any aborts that happened
         # during the model execution.
         self._process_aborts_queue()
         engine_core_outputs = self.scheduler.update_from_output(
             scheduler_output, model_output
         )
+        if iterlog is not None:
+            iterlog.on_update(
+                scheduler_output, t3, time.perf_counter(), engine_core_outputs
+            )
         self._attach_iteration_details(engine_core_outputs, iteration_details)
         self._attach_weight_version(engine_core_outputs)
 
@@ -886,6 +1014,28 @@ class EngineCore:
 
         self.model_executor.reset_mm_cache()
 
+    def set_spec_mode(
+        self, mode: str, acceptance_length: float | None = None
+    ) -> list[str]:
+        """Runtime spec-mode switch (vllm/v1/spec_decode/spec_mode.py): runs in the
+        engine-core loop between two steps and applies on every worker before it
+        returns; returns each rank's 'SPEC-MODE switched ...' line."""
+        from vllm.v1.spec_decode import spec_mode
+
+        if not getattr(self, "_spec_mode_armed", False):
+            raise RuntimeError(
+                "spec-mode switch not armed: launch in synthetic mode with "
+                f"{spec_mode.ENV_ARM}=1 (or {spec_mode.ENV})"
+            )
+        k = self.vllm_config.speculative_config.num_speculative_tokens
+        spec_mode.validate(mode, acceptance_length, k)
+        step = self._spec_mode_steps
+        lines = self.collective_rpc(
+            "set_spec_mode", args=(mode, acceptance_length, step)
+        )
+        logger.info("SPEC-MODE engine switched to %s at engine step %d", mode, step)
+        return list(lines)
+
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
@@ -961,6 +1111,7 @@ class EngineCore:
             self.model_executor.collective_rpc("synchronize_device")
             if clear_cache:
                 self._reset_caches()
+                self._set_kv_cache_reclaimable(True)
             if preparing:
                 self.release_kv_cache_memory()
                 self.collective_rpc("checkpoint_prepare")
@@ -1008,9 +1159,21 @@ class EngineCore:
                 f"Cannot resume scheduling while the checkpoint state is "
                 f"{self._checkpoint_state}"
             )
+        self._set_kv_cache_reclaimable(False)
         self.scheduler.set_pause_state(PauseState.UNPAUSED)
         if self._checkpoint_state == CheckpointState.RESTORING:
             self._checkpoint_state = CheckpointState.RUNNING
+
+    def _set_kv_cache_reclaimable(self, reclaimable: bool) -> None:
+        """Tell the workers whether their extensible KV cache holds nothing to
+        keep, as from a pause that cleared it until the resume, so that a weight
+        reload may borrow its memory."""
+        if reclaimable == self._kv_cache_reclaimable:
+            return
+        self._kv_cache_reclaimable = reclaimable
+        executor = self.model_executor
+        if executor.vllm_config.cache_config.enable_extensible_kv_cache:
+            executor.collective_rpc("set_kv_cache_reclaimable", args=(reclaimable,))
 
     def is_scheduler_paused(self) -> bool:
         """Return whether the scheduler is in any pause state."""
@@ -1165,7 +1328,11 @@ class EngineCore:
         """Return the latest committed weight version."""
         return self._weight_version
 
-    def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
+    def preprocess_add_request(
+        self,
+        request: EngineCoreRequest,
+        seed_block_hashes: list | None = None,
+    ) -> tuple[Request, int]:
         """Preprocess the request.
 
         This function could be directly used in input processing thread to allow
@@ -1179,7 +1346,9 @@ class EngineCore:
                 request.mm_features
             )
 
-        req = Request.from_engine_core_request(request, self.request_block_hasher)
+        req = Request.from_engine_core_request(
+            request, self.request_block_hasher, seed_block_hashes
+        )
         if req.use_structured_output:
             # Note on thread safety: no race condition.
             # `grammar_init` is only invoked in input processing thread. For
@@ -1187,7 +1356,16 @@ class EngineCore:
             # grammar compilation is async. Scheduler always checks grammar
             # compilation status before scheduling request.
             self.structured_output_manager.grammar_init(req)
+        # Let the KV connector start per-request work (e.g. its cache lookup)
+        # while the busy loop waits on the running step; see
+        # KVConnectorBase_V1.on_request_arrival for the threading contract.
+        if (connector := self.scheduler.get_kv_connector()) is not None:
+            connector.on_request_arrival(req)
         return req, request.current_wave
+
+    def _kv_connector_arrival_handled(self, request: Request) -> None:
+        if (connector := self.scheduler.get_kv_connector()) is not None:
+            connector.on_request_arrival_handled(request)
 
     def _eep_scale_up_before_kv_init(self):
         raise NotImplementedError
@@ -1695,6 +1873,11 @@ class EngineCoreProc(EngineCore):
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
         waited = False
+        idle_t0 = (
+            time.perf_counter()
+            if self.iterlog is not None and not self.has_work()
+            else None
+        )
         while not self.has_work() and self.is_running():
             # Notify callbacks waiting for engine to become idle.
             self._notify_idle_state_callbacks()
@@ -1717,6 +1900,8 @@ class EngineCoreProc(EngineCore):
 
         if waited:
             logger.debug("EngineCore loop active.")
+        if idle_t0 is not None:
+            self.iterlog.idle(idle_t0, time.perf_counter())
 
         # Handle any more client requests.
         while not self.input_queue.empty():
@@ -1726,6 +1911,12 @@ class EngineCoreProc(EngineCore):
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
         get_watch_dog().feed()
+
+        if self._spec_mode_armed:
+            self._spec_mode_steps += 1
+            if self._spec_mode_watcher is not None:
+                # File fallback of the runtime spec-mode switch (between two steps).
+                self._spec_mode_watcher.poll()
 
         # Step the engine core.
         outputs, model_executed = self.step_fn()
@@ -1804,9 +1995,14 @@ class EngineCoreProc(EngineCore):
             return
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
-            if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(req):
-                return
-            self.add_request(req, request_wave)
+            try:
+                if self._reject_add_in_shutdown(req) or self._reject_add_while_paused(
+                    req
+                ):
+                    return
+                self.add_request(req, request_wave)
+            finally:
+                self._kv_connector_arrival_handled(req)
         elif request_type == EngineCoreRequestType.ABORT:
             self.abort_requests(request)
         elif request_type == EngineCoreRequestType.UTILITY:
@@ -2000,6 +2196,8 @@ class EngineCoreProc(EngineCore):
             EngineCoreRequest, oob_tensor_provider=self.tensor_ipc_receiver
         )
         generic_decoder = MsgpackDecoder(oob_tensor_provider=self.tensor_ipc_receiver)
+        # Suffix-only prompt shipment mirror (this thread only).
+        prompt_ship = CorePromptShip()
 
         with ExitStack() as stack, zmq.Context() as ctx:
             input_sockets = [
@@ -2059,7 +2257,18 @@ class EngineCoreProc(EngineCore):
                     if request_type == EngineCoreRequestType.ADD:
                         req: EngineCoreRequest = add_request_decoder.decode(data_frames)
                         try:
-                            request = self.preprocess_add_request(req)
+                            ship = (
+                                prompt_ship.restore(req)
+                                if req.prompt_ship is not None
+                                else None
+                            )
+                            request = self.preprocess_add_request(
+                                req, ship[1] if ship else None
+                            )
+                            if ship is not None:
+                                CorePromptShip.record_hashes(
+                                    ship[0], request[0].block_hashes
+                                )
                         except MultiModalCacheMissError as e:
                             # P0/P1 shadow drift -- return a retryable signal (P0
                             # drops the stale entry, client resends with data).
@@ -2419,6 +2628,29 @@ class DPEngineCoreProc(EngineCoreProc):
 
         self.eep_scaling_state: ElasticEPScalingState | None = None
 
+        # DP prefill pull-up (see Scheduler.set_dp_prefill_exchange): whenever
+        # prompts are chunked per request, a rank lighter than the step's busiest
+        # DP peer runs more of its own chunked prompts in that step. Elastic EP
+        # swaps the DP group between steps, which this per-step exchange does
+        # not follow, so it is not used there.
+        self.dp_prefill_pull_up = (
+            scheduler_config.long_prefill_token_threshold > 0
+            and not vllm_config.parallel_config.enable_elastic_ep
+        )
+        self._dp_prefill_exchanged = False
+        # DP lockstep step cap floor: the largest captured CUDA-graph batch
+        # (steps up to it replay a graph), never above the token budget.
+        self._dp_step_token_floor = min(
+            vllm_config.compilation_config.max_cudagraph_capture_size
+            or DP_STEP_TOKEN_FLOOR,
+            scheduler_config.max_num_batched_tokens,
+        )
+        if (
+            scheduler_config.long_prefill_token_threshold > 0
+            and not self.dp_prefill_pull_up
+        ):
+            logger.info("DP prefill pull-up is not used with elastic EP.")
+
         # Initialize the engine.
         dp_rank = vllm_config.parallel_config.data_parallel_rank
         super().__init__(
@@ -2593,7 +2825,7 @@ class DPEngineCoreProc(EngineCoreProc):
                 elif not state.commit_requested and state.is_ready_for_switch():
                     self.process_input_queue_block = True
 
-            executed = self._process_engine_step()
+            executed = self._process_engine_step_dp()
             self._maybe_publish_request_counts()
 
             local_unfinished_reqs = self.scheduler.has_unfinished_requests()
@@ -2652,6 +2884,125 @@ class DPEngineCoreProc(EngineCoreProc):
                 )
 
         raise SystemExit
+
+    def _process_engine_step_dp(self) -> bool:
+        """One engine step; while the DP engines run, with exactly one DP
+        prefill pull-up exchange (every DP rank runs one real or dummy forward
+        per running iteration, so the exchange rides on the same lockstep)."""
+        if not (self.dp_prefill_pull_up and self.engines_running):
+            return self._process_engine_step()
+        self._dp_prefill_exchanged = False
+        pfcp = getattr(self.scheduler, "pfcp", None)
+        if pfcp is not None:
+            # PFCP: an idle rank schedules too (it may host helper slices).
+            pfcp.helper_ready = True
+        self.scheduler.set_dp_prefill_exchange(self._exchange_dp_prefill_tokens)
+        executed = self._process_engine_step()
+        self.scheduler.set_dp_prefill_exchange(None)
+        if pfcp is not None:
+            pfcp.helper_ready = False
+        if not self._dp_prefill_exchanged:
+            # No schedule() this step (no local requests): take part with 0
+            # tokens, before this rank's dummy forward.
+            self._exchange_dp_prefill_tokens(
+                0,
+                self.scheduler.dp_prefill_demand({}),
+                self.scheduler.pfcp_idle_section() if pfcp is not None else None,
+                in_sched=False,
+            )
+        return executed
+
+    def _exchange_dp_prefill_tokens(
+        self,
+        num_tokens: int,
+        demand: int = 0,
+        cp_section: list[int] | None = None,
+        in_sched: bool = True,
+        bal: tuple[int, int, int, int] | None = None,
+    ) -> int | tuple[int, list[int], list[int]]:
+        """All-reduce this step's scheduled token count and the prompt tokens
+        still to compute over the engine DP group; returns the largest count of
+        any DP rank (DP prefill pull-up) and sets the DP lockstep step cap of
+        the next steps from the group's outstanding prefill work."""
+        self._dp_prefill_exchanged = True
+        size = self.dp_group.size()
+        # PFCP: every rank appends its pool section (summed: each rank writes
+        # only its own slice of the vector), so the step keeps one exchange.
+        pfcp = getattr(self.scheduler, "pfcp", None)
+        sec = pfcp.section_size() if pfcp is not None else 0
+        # Time-unit step cap (SchedulerConfig.prefill_time_cap): per rank
+        # [used cost, demand tokens, demand tokens x context] + rank 0's arm.
+        tcap = bool(getattr(self.scheduler, "time_cap", False))
+        tc0 = 2 * size + 1 + size * sec
+        counts = torch.zeros(tc0 + (3 * size + 1 if tcap else 0), dtype=torch.int64)
+        counts[self.dp_group.rank()] = num_tokens
+        counts[size + self.dp_group.rank()] = demand
+        if tcap:
+            if bal is None:
+                bal = self.scheduler.time_cap_stats({})
+            me = self.dp_group.rank()
+            counts[tc0 + me] = bal[0]
+            counts[tc0 + size + me] = bal[1]
+            counts[tc0 + 2 * size + me] = bal[2]
+            if me == 0:
+                counts[tc0 + 3 * size] = bal[3]
+        want_cp = cp_section is not None and in_sched
+        if sec:
+            if cp_section is None:
+                cp_section = self.scheduler.pfcp_idle_section()
+            r0 = 2 * size + 1 + self.dp_group.rank() * sec
+            counts[r0 : r0 + sec] = torch.tensor(cp_section, dtype=torch.int64)
+        # Every rank adds 1: a collective paired with a different one on some
+        # rank shows up here instead of returning a wrong count.
+        counts[2 * size] = 1
+        t_xchg0 = time.perf_counter()
+        cpu_all_reduce_(
+            counts,
+            self.dp_group,
+            timeout=self.vllm_config.parallel_config.cpu_distributed_timeout,
+        )
+        if self.iterlog is not None:
+            self.iterlog.dp_exchange(
+                t_xchg0,
+                time.perf_counter(),
+                num_tokens,
+                demand,
+                int(counts[:size].max()),
+                in_sched,
+            )
+        if int(counts[2 * size]) != size:
+            raise RuntimeError(
+                "DP prefill pull-up exchange is out of step across DP ranks "
+                f"({int(counts[2 * size])} of {size} ranks)."
+            )
+        next_cap = dp_step_token_cap(
+            # A rank runs at most the budget per step, so a long cold
+            # prompt counts as one full step, not all of its tokens.
+            int(
+                counts[size : 2 * size]
+                .clamp(max=self.scheduler.max_num_scheduled_tokens)
+                .sum()
+            ),
+            size,
+            self.scheduler.max_num_scheduled_tokens,
+            self._dp_step_token_floor,
+        )
+        self.scheduler.set_dp_step_token_cap(next_cap)
+        if tcap:
+            self.scheduler.set_dp_time_cap(
+                bool(int(counts[tc0 + 3 * size])),
+                next_cap,
+                int(counts[tc0 + size : tc0 + 2 * size].sum()),
+                int(counts[tc0 + 2 * size : tc0 + 3 * size].sum()),
+                [float(x) for x in counts[tc0 : tc0 + size].tolist()],
+            )
+        if sec and want_cp:
+            return (
+                int(counts[:size].max()),
+                counts[:size].tolist(),
+                counts[2 * size + 1 : tc0].tolist(),
+            )
+        return int(counts[:size].max())
 
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.

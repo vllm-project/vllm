@@ -29,6 +29,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+# ds_mla layouts pack NoPE + RoPE + scales into one opaque per-token blob,
+# so the page size is not derivable from head_size.
+DS_MLA_STATE_CONTENT_BYTES = {"fp8_ds_mla": 656, "nvfp4_ds_mla": 352}
+
 _SpecT = TypeVar("_SpecT", bound="KVCacheSpec")
 
 
@@ -1100,6 +1104,9 @@ class MambaSpec(KVCacheSpec):
     num_speculative_blocks: int = 0
     num_prefill_checkpoint_blocks: int = 0
     prefill_checkpoint_alignment: int | None = None
+    # The backend exports a prefill snapshot at the column from
+    # ``get_mamba_prefill_snapshot_col`` (CacheConfig.mamba_internal_snapshot).
+    prefill_snapshot: bool = False
     num_heads: int = 1
     tokens_per_state: int = -1
     # False: the state is sharded across TP ranks (e.g. GDN). True: every TP
@@ -1186,6 +1193,53 @@ def get_mamba_prefill_checkpoint_position(
     return max(checkpoint_position, 0)
 
 
+def get_mamba_extra_tail_checkpoint_position(
+    num_prompt_tokens: int,
+    resume_tokens: int,
+    hash_block_size: int,
+    mamba_block_size: int,
+    drop_eagle_block: bool,
+    offset_tokens: int,
+    min_span_tokens: int,
+) -> int:
+    """Return an extra Mamba checkpoint ``offset_tokens`` before the prompt
+    tail, or 0 for none.
+
+    The position is floored to ``mamba_block_size`` so its state is an
+    ordinary committed "align" snapshot (the slot holds the state after exactly
+    that many tokens). It applies only to prefills that compute at least
+    ``min_span_tokens`` past ``resume_tokens`` (their prefix-cache hit) and only
+    when it lies past that hit.
+    """
+    if offset_tokens <= 0:
+        return 0
+    tail = get_mamba_prefill_checkpoint_position(
+        num_prompt_tokens, hash_block_size, drop_eagle_block
+    )
+    if tail - resume_tokens < min_span_tokens:
+        return 0
+    position = (tail - offset_tokens) // mamba_block_size * mamba_block_size
+    return position if position > resume_tokens else 0
+
+
+def get_mamba_prefill_checkpoint_col(
+    query_start: int, query_end: int, mamba_block_size: int
+) -> int:
+    """Block-table column a query exports its internal prefill checkpoint to.
+
+    A query that starts mid-block resumes from the state in that block's
+    column. It is not a block-boundary state, so the request owns it privately
+    (a CoW copy of a partial hit, a connector-loaded block, or its own running
+    slot), and the worker copies it into the running slot before the forward.
+    The checkpoint reuses that column. A block-aligned start resumes from a
+    cacheable boundary state, so its checkpoint takes the column before the
+    running slot instead.
+    """
+    if query_start % mamba_block_size != 0:
+        return (query_start - 1) // mamba_block_size
+    return cdiv(query_end, mamba_block_size) - 2
+
+
 def is_mamba_prefill_checkpoint_valid(
     query_start: int,
     query_end: int,
@@ -1199,15 +1253,67 @@ def is_mamba_prefill_checkpoint_valid(
         return False
     assert checkpoint_alignment > 0
 
+    # Only columns at or past the initial state's are this step's on the
+    # worker, whose block table is append-only: earlier ones may be stale.
     initial_state_col = (query_start - 1) // mamba_block_size
-    checkpoint_col = cdiv(query_end, mamba_block_size) - 2
+    running_col = cdiv(query_end, mamba_block_size) - 1
+    checkpoint_col = get_mamba_prefill_checkpoint_col(
+        query_start, query_end, mamba_block_size
+    )
     return (
         query_start % hash_block_size == 0
-        and checkpoint_col > initial_state_col
+        and initial_state_col <= checkpoint_col < running_col
+        and (checkpoint_col > initial_state_col or query_start % mamba_block_size != 0)
         and query_start + hash_block_size <= checkpoint_position
         and query_start < checkpoint_position < query_end
         and (checkpoint_position - query_start) % checkpoint_alignment == 0
     )
+
+
+def get_mamba_prefill_snapshot_col(
+    query_start: int,
+    query_end: int,
+    checkpoint_position: int,
+    hash_block_size: int,
+    mamba_block_size: int,
+    checkpoint_alignment: int | None,
+) -> int:
+    """Block-table column of a request's first-chunk prefill snapshot, or -1.
+
+    Extends ``is_mamba_prefill_checkpoint_valid`` to a query that crosses at
+    most one mamba block boundary (CacheConfig.mamba_internal_snapshot). There
+    the regular checkpoint column, ``cdiv(query_end, mamba_block_size) - 2``,
+    aliases or precedes the initial-state column, so the snapshot goes one
+    column below the initial state instead. That column is a null placeholder
+    in the scheduler's block table (local hits and external loads pad with
+    nulls; a running request retires the columns below its running state), so
+    the KV cache manager can place a fresh block there. On a request's first
+    scheduled chunk the worker receives the whole table. A running request's
+    worker table is append-only and may hold a stale id in the column, so the
+    worker uses it only after the scheduler rewrites it
+    (SchedulerOutput.block_table_writes).
+    """
+    if checkpoint_alignment is None:
+        return -1
+    if is_mamba_prefill_checkpoint_valid(
+        query_start=query_start,
+        query_end=query_end,
+        checkpoint_position=checkpoint_position,
+        hash_block_size=hash_block_size,
+        mamba_block_size=mamba_block_size,
+        checkpoint_alignment=checkpoint_alignment,
+    ):
+        return -1
+    initial_state_col = (query_start - 1) // mamba_block_size
+    if (
+        query_start % hash_block_size == 0
+        and initial_state_col >= 1
+        and query_start + hash_block_size <= checkpoint_position
+        and query_start < checkpoint_position < query_end
+        and (checkpoint_position - query_start) % checkpoint_alignment == 0
+    ):
+        return initial_state_col - 1
+    return -1
 
 
 @dataclass(frozen=True)
@@ -1493,6 +1599,10 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    # Blocks this tensor addresses when its group packs several blocks into
+    # each pool block (``KVCacheGroupSpec.blocks_per_pool_block``); None: one
+    # per pool block.
+    num_blocks: int | None = None
 
 
 class KVCacheGroupRole(str, Enum):
@@ -1520,6 +1630,10 @@ class KVCacheGroupSpec:
     # source group after a connector load.
     enable_kv_transfer: bool = True
     role: KVCacheGroupRole = KVCacheGroupRole.DEFAULT
+    # Blocks of this group one block-outermost pool block holds. Above 1, the
+    # group's blocks are equal slots of pool blocks it takes from the shared
+    # pool on demand, so its block IDs index slots (pool block = ID // this).
+    blocks_per_pool_block: int = 1
 
 
 @dataclass
@@ -1557,6 +1671,20 @@ class KVCacheConfig:
 
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
+
+    dsa_dp_group_ids: tuple[int, ...] = ()
+    """DSA-DP (models/kimi_k3/nvidia/ops/dsa_dp.py): groups in per-card regions."""
+
+    dsa_dp_shared_blocks: int = 0
+    """DSA-DP: block ids ``[0, S)`` shared by every card (``num_blocks`` on the
+    scheduler side)."""
+
+    dsa_dp_region_blocks: int = 0
+    """DSA-DP: blocks per card region ``D``; card ``c`` owns ids
+    ``[S + c * D, S + (c + 1) * D)`` at its local pages ``[S, S + D)``. 0: off."""
+
+    dsa_dp_num_regions: int = 0
+    """DSA-DP: number of regions (the TP size)."""
 
     @cached_property
     def transfer_group_ids(self) -> tuple[int, ...]:
@@ -1621,6 +1749,8 @@ class KVCacheConfig:
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing ``tensor``."""
+        if tensor.num_blocks is not None:
+            return tensor.num_blocks
         if not tensor.host_resident:
             return self.num_blocks
         assert self.hisparse_host_num_blocks is not None

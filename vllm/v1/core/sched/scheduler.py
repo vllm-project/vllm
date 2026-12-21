@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import contextlib
 import itertools
+import math
+import os
 import time
 from collections import defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
+from importlib.metadata import entry_points
 from typing import Any
 
+from vllm import envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -32,14 +37,16 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
+from vllm.utils.hashing import get_hash_fn_by_name
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.block_pool import BLOCK_FREE_CLOCK, SlotBlockPool
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
 )
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_cache_utils import KVCacheBlock, export_block_hashes
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -48,8 +55,10 @@ from vllm.v1.core.sched.output import (
     NewRequestData,
     ScheduledEncoderInputStats,
     SchedulerOutput,
+    trim_new_request_data,
 )
 from vllm.v1.core.sched.request_queue import (
+    FCFSRequestQueue,
     RequestQueue,
     SchedulingPolicy,
     create_request_queue,
@@ -59,7 +68,9 @@ from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutp
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
+    get_mamba_extra_tail_checkpoint_position,
     get_mamba_prefill_checkpoint_position,
+    get_mamba_prefill_snapshot_col,
     is_mamba_prefill_checkpoint_valid,
 )
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
@@ -74,6 +85,8 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
+
+from vllm.v1.sample.logits_processor import LOGITSPROCS_GROUP
 from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
@@ -81,6 +94,81 @@ from vllm.v1.structured_output.utils import strip_speculative_padding
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+# K31_LPT_COMPUTABLE=1 (opt-in): the adaptive long-prefill cap counts only the
+# requests a step can run.
+_K31_LPT_COMPUTABLE = os.environ.get("K31_LPT_COMPUTABLE") == "1"
+# K31_PREFILL_SPF=1 (opt-in): strict shortest-prefill-first over waiting and
+# kv_holding_waiting, with a starvation guard in scheduled tokens.
+_K31_PREFILL_SPF = os.environ.get("K31_PREFILL_SPF") == "1"
+_K31_PREFILL_SPF_GUARD_TOKENS = int(
+    os.environ.get("K31_PREFILL_SPF_GUARD_TOKENS", "3300000")
+)
+
+# A waiting request whose KV connector lookup stays pending this long is
+# admitted without the external hit (recomputed), so a stalled lookup can never
+# hold it forever.
+KV_CONNECTOR_LOOKUP_TIMEOUT_S = float(
+    os.getenv("VLLM_KV_CONNECTOR_LOOKUP_TIMEOUT_S", "10")
+)
+# Load-ahead (waiting loop): at most this many fresh waiting requests hold an
+# async KV load started while the step's token budget was used up.
+LOAD_AHEAD_MAX_REQS = 8
+# WAITING_FOR_REMOTE_KVS for this long logs a warning (the load cannot be
+# abandoned: a late transfer may still write the request's blocks).
+KV_CONNECTOR_LOAD_WARN_S = 60.0
+# K31 prefill KV wedge fix (both on by default; "0" restores the old paths for
+# A/B reads on one binary).
+# VLLM_K31_ADMIT_INVARIANT: every fresh prefill admission (async load or not)
+# keeps free - alloc >= the remaining blocks of every in-flight prefill,
+# its own remainder included, so admitted prefills can always finish.
+_K31_ADMIT_INVARIANT = os.environ.get("VLLM_K31_ADMIT_INVARIANT", "1") != "0"
+# VLLM_K31_KV_LIVENESS: a KV-holding waiting request that cannot allocate is
+# skipped instead of ending the pass (every remote load behind it is still
+# checked for completion), and when nothing runs the newest loaded waiting
+# requests give their blocks back to the prefix cache until the head fits.
+_K31_KV_LIVENESS = os.environ.get("VLLM_K31_KV_LIVENESS", "1") != "0"
+
+
+def new_req_token_trim_supported(vllm_config: VllmConfig) -> bool:
+    """Whether new requests may ship only the token ids v2 workers read.
+
+    False when an engine-wide worker-side reader of a request's earlier token
+    ids may be active: M-RoPE position setup, n-gram drafting, watermarking and
+    custom logits processors (configured or installed as plugins). The
+    per-request readers are checked by `trim_new_request_data`.
+    """
+    if not envs.VLLM_TRIM_NEW_REQUEST_TOKEN_IDS:
+        return False
+    model_config = vllm_config.model_config
+    speculative_config = vllm_config.speculative_config
+    return not (
+        model_config.uses_mrope
+        or getattr(vllm_config, "watermark_config", None) is not None
+        or (
+            speculative_config is not None
+            and speculative_config.method in ("ngram", "ngram_gpu")
+        )
+        or bool(model_config.logits_processors)
+        or len(entry_points(group=LOGITSPROCS_GROUP)) > 0
+    )
+
+
+def _log_bucket(n: int) -> int:
+    return n.bit_length() if n < 1024 else 10 + n // 1024
+
+
+def _stop_mamba_chunk_at_block_end(
+    request: Request, start: int, num_new_tokens: int, block_size: int
+) -> int:
+    """Only a chunk that finishes the prefill exports its checkpoint into the
+    column of the mid-block state it resumes from. A chunk starting mid-block
+    that a stop or cap ends short of the prefill must stop at the block's end:
+    otherwise that column's full-block hash names the wrong state."""
+    prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+    if start % block_size and start + num_new_tokens < prefill_end:
+        num_new_tokens = min(num_new_tokens, block_size - start % block_size)
+    return num_new_tokens
 
 
 class Scheduler(SchedulerInterface):
@@ -141,9 +229,40 @@ class Scheduler(SchedulerInterface):
             if self.scheduler_config.max_num_scheduled_tokens is not None
             else self.scheduler_config.max_num_batched_tokens
         )
+        # Cost-sized prefill chunks (SchedulerConfig.prefill_context_cost_c0).
+        self.ctx_cost_c0 = self.scheduler_config.prefill_context_cost_c0
+        self.ctx_cost_budget = (
+            self._ctx_cost(
+                self.max_num_scheduled_tokens,
+                self.scheduler_config.prefill_context_cost_ref_len,
+            )
+            if self.ctx_cost_c0
+            else 0.0
+        )
+        # Time-unit DP step cap (SchedulerConfig.prefill_time_cap).
+        self.time_cap = bool(
+            getattr(self.scheduler_config, "prefill_time_cap", False)
+            and self.ctx_cost_c0
+        )
+        self._time_cap_c0 = self.ctx_cost_c0
+        # This rank's A/B arm (only DP rank 0's rides in the exchange).
+        self._time_cap_on = self.time_cap
+        # Set at each DP exchange for the NEXT steps (the same on every rank):
+        # rank 0's arm and the cost budget T*; promoted at schedule() start.
+        self._time_cap_next: tuple[bool, float | None] = (False, None)
+        # This step's (promoted) arm and cost budget.
+        self._time_cap_step = False
+        self._step_cost_cap: float | None = None
+        # This step's per-rank used cost from its exchange (PFCP plan).
+        self._dp_cost_used: list[float] | None = None
         self.adaptive_long_prefill_threshold = (
             self.scheduler_config.long_prefill_token_threshold_adaptive
         )
+        # request id -> time its KV connector lookup was first found pending.
+        self._connector_lookup_pending_since: dict[str, float] = {}
+        self._connector_lookup_timed_out: set[str] = set()
+        # request id -> time it entered WAITING_FOR_REMOTE_KVS (warn once).
+        self._remote_kv_wait_since: dict[str, float] = {}
         self.max_model_len = vllm_config.model_config.max_model_len
         self.enable_kv_cache_events = (
             self.kv_events_config is not None
@@ -238,6 +357,13 @@ class Scheduler(SchedulerInterface):
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
         self.running: list[Request] = []
+        # DP prefill pull-up: set by the DP engine core before each step (see
+        # set_dp_prefill_exchange) and consumed by that step's schedule().
+        self._dp_prefill_exchange: Callable[[int, int], int] | None = None
+        # DP lockstep step cap: the token budget of this rank's next steps, set
+        # by the DP engine core from the DP group's outstanding prefill work at
+        # each exchange (see set_dp_step_token_cap). None = no cap.
+        self._dp_step_token_cap: int | None = None
 
         # The request IDs that are finished in between the previous and the
         # current steps. This is used to notify the workers about the finished
@@ -255,6 +381,16 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
+        # Requests computing in their admission step over a connector load that
+        # lands before the forward (load_lands_before_step), until that step's
+        # output.
+        self._same_step_loads: set[str] = set()
+        # Same-step loads whose step output arrived or whose request finished:
+        # the workers also list them in finished_recving, which skips them.
+        self._same_step_landed: set[str] = set()
+        # Requests preempted by a failed same-step load since the last
+        # schedule(): admitted again only after their workers drop them.
+        self._same_step_preempted: set[str] = set()
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -348,6 +484,12 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
+        # The block hash function, to hand prompt hashes to a KV consumer.
+        self.block_hash_fn: Callable[[Any], bytes] | None = (
+            get_hash_fn_by_name(self.cache_config.prefix_caching_hash_algo)
+            if vllm_config.kv_transfer_config is not None
+            else None
+        )
         self.kv_cache_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
@@ -367,6 +509,16 @@ class Scheduler(SchedulerInterface):
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
+            mamba_low_priority_snapshot_prompt_len=(
+                self.cache_config.mamba_low_priority_snapshot_prompt_len
+            ),
+            mamba_conversation_max_turns=(
+                self.cache_config.mamba_conversation_max_turns
+            ),
+            prefix_cache_policy=self.cache_config.prefix_cache_policy,
+            mamba_conversation_max_turns_mode=(
+                self.cache_config.mamba_conversation_max_turns_mode
+            ),
         )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
@@ -379,6 +531,26 @@ class Scheduler(SchedulerInterface):
             for manager in self.kv_cache_manager.coordinator.single_type_managers
             if not isinstance(manager.kv_cache_spec, MambaSpec)
         )
+        # Load-ahead keeps one full step chunk of token blocks free beyond the
+        # in-flight reservations (Mamba managers reserve their state blocks).
+        self._load_ahead_reserve_blocks = sum(
+            cdiv(self.max_num_scheduled_tokens, manager.block_size)
+            for manager in self.kv_cache_manager.coordinator.single_type_managers
+            if not isinstance(manager.kv_cache_spec, MambaSpec)
+        )
+        # DSA-DP prefix-hit owner choice (dsa_dp.PREFIX_OWNER, per-card
+        # regions): queued DSA prompt cost per owner card, kept incrementally.
+        self._dsa_load: list[int] | None = None
+        # DSA-DP: running prompts whose chunk was charged at the step's start.
+        self._dsa_prepaid: set[str] = set()
+        self._dsa_step_has_prompt = False
+        if self.kv_cache_manager.dsa_regions is not None:
+            from vllm.models.kimi_k3.nvidia.ops import dsa_dp
+
+            if dsa_dp.PREFIX_OWNER and self._dsa_dp_tp():
+                self._dsa_load = [0] * self._dsa_dp_tp()
+                self._dsa_live = [0] * self._dsa_dp_tp()
+                self._dsa_admits = [0] * self._dsa_dp_tp()
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
@@ -386,6 +558,11 @@ class Scheduler(SchedulerInterface):
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
         self._pending_encoder_input_ids: dict[str, set[int]] = {}
+        # v2 model runner: a new request ships its token ids to the workers
+        # only from the first position they read (`trim_new_request_data`).
+        self.trim_new_req_token_ids = new_req_token_trim_supported(vllm_config)
+        self.num_new_reqs_trimmed = 0
+        self.num_new_reqs_untrimmed = 0
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -426,11 +603,44 @@ class Scheduler(SchedulerInterface):
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
+        self._admit_invariant = _K31_ADMIT_INVARIANT
+        self._kv_liveness = _K31_KV_LIVENESS
+        # Liveness releases so far (requests, blocks freed), for logs/tests.
+        self.num_liveness_released_reqs = 0
+        self.num_liveness_released_blocks = 0
+        # In-server A/B of the KV wedge fix: VLLM_K31_WEDGEFIX_AB_FILE holds "1"
+        # (both fixes on) or "0" (both off = the old paths); polled at most once
+        # a second; each switch logs the flags and the release counters.
+        self._wf_ab_file = os.environ.get("VLLM_K31_WEDGEFIX_AB_FILE") or None
+        self._wf_ab_next = 0.0
+        self._wf_ab_mtime = -1.0
+        logger.info(
+            "K31 KV wedge fix: admit_invariant=%d kv_liveness=%d",
+            int(self._admit_invariant),
+            int(self._kv_liveness),
+        )
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align"
+        )
+        # The Mamba checkpoint unit: the Mamba groups' block, which the Mamba
+        # manager and the worker use. cache_config.block_size is the smallest
+        # prefix-cacheable group's block (EngineCore), which a smaller group
+        # (e.g. a slot-packed draft window) drags below the Mamba block.
+        mamba_block_sizes = {
+            group.kv_cache_spec.block_size
+            for group in kv_cache_config.kv_cache_groups
+            if isinstance(group.kv_cache_spec, MambaSpec)
+        }
+        assert len(mamba_block_sizes) <= 1, (
+            f"Mamba groups with different block sizes: {sorted(mamba_block_sizes)}"
+        )
+        self.mamba_block_size = (
+            mamba_block_sizes.pop()
+            if mamba_block_sizes
+            else self.cache_config.block_size
         )
         # TODO: Support models with multiple Mamba specs that require different
         # prefill checkpoint alignments instead of selecting the first one.
@@ -447,6 +657,30 @@ class Scheduler(SchedulerInterface):
             or group.kv_cache_spec.num_prefill_checkpoint_blocks > 0
             for group in kv_cache_config.kv_cache_groups
         )
+        # CacheConfig.mamba_internal_snapshot: a prefill's last chunk may also
+        # export its prompt checkpoint when it crosses at most one mamba block
+        # boundary, into a fresh block below its initial state. Every mamba
+        # group's backend must declare the snapshot column.
+        self.mamba_internal_snapshot = (
+            self.cache_config.mamba_internal_snapshot
+            and self.has_mamba_layers
+            and self.cache_config.mamba_cache_mode == "align"
+            and self.mamba_has_prefill_checkpoint_blocks
+            and all(
+                not isinstance(group.kv_cache_spec, MambaSpec)
+                or group.kv_cache_spec.prefill_snapshot
+                for group in kv_cache_config.kv_cache_groups
+            )
+        )
+        if (
+            self.cache_config.mamba_internal_snapshot
+            and not self.mamba_internal_snapshot
+        ):
+            logger.warning_once(
+                "mamba_internal_snapshot is ignored: it needs Mamba prefix caching "
+                "in align mode, the V2 model runner and a backend that declares the "
+                "prefill snapshot (FlashKDA)."
+            )
         # Fine-grained hits reuse the prompt's hash-aligned Mamba checkpoint.
         # Split there only if the backend cannot save it within the final chunk.
         self.mamba_partial_cache_hit = (
@@ -461,6 +695,15 @@ class Scheduler(SchedulerInterface):
         self.mamba_shared_prefix_checkpoint = (
             self.mamba_partial_cache_hit
             and self.kv_cache_manager.mamba_shared_prefix_checkpoint
+        )
+        # Opt-in: also end a chunk at a block-aligned checkpoint shortly before
+        # the prompt tail (0 = off), for requests that later diverge a little
+        # before this prompt's end.
+        self.mamba_extra_tail_checkpoint_tokens = (
+            self.cache_config.mamba_extra_tail_checkpoint_tokens
+            if self.need_mamba_block_aligned_split
+            and self.cache_config.enable_prefix_caching
+            else 0
         )
 
         # Counts of non-empty steps scheduled / processed. update_from_output
@@ -491,9 +734,86 @@ class Scheduler(SchedulerInterface):
         # In-flight requests still prefilling (prefill chunks + in-progress
         # async KV loads). Their remaining-block reservation gates async loads.
         self._inflight_prefills: set[Request] = set()
+        # Load-ahead: fresh waiting requests whose async KV load was started
+        # while the step's token budget was used up (see the waiting loop).
+        self._load_ahead: set[Request] = set()
+        # SchedulerConfig.prefill_hrrn: request id -> external hit last seen
+        # (kept when its lookup result is dropped before admission).
+        self._hrrn_hits: dict[str, int] = {}
+        # K31_PREFILL_SPF: scheduled tokens so far, and that count when each
+        # request was first ranked.
+        self._k31_spf_proc = 0
+        self._k31_spf_mark: dict[str, int] = {}
+        # SchedulerConfig.prefill_small_first_tokens: request id -> steps in
+        # which small-first scheduling cut its prompt chunk.
+        self.small_first_tokens = self.scheduler_config.prefill_small_first_tokens
+        self._small_first_cut_steps: dict[str, int] = {}
+        # SchedulerConfig.prefill_cp_threshold: prefill context parallelism
+        # across the DP ranks (v1/core/sched/pfcp.py); None = off.
+        self.pfcp = None
+        if (
+            self.scheduler_config.prefill_cp_threshold
+            and self.parallel_config.data_parallel_size > 1
+        ):
+            from vllm.v1.core.sched.pf_cp_plan import CpGate
+            from vllm.v1.core.sched.pfcp import PfcpState
+
+            self.pfcp = PfcpState(
+                gate=CpGate(
+                    base=self.scheduler_config.prefill_cp_gate_base,
+                    fixed=self.scheduler_config.prefill_cp_gate_fixed,
+                    ctx_ppm=self.scheduler_config.prefill_cp_gate_ctx_ppm,
+                ),
+                threshold=self.scheduler_config.prefill_cp_threshold,
+                min_slice=self.scheduler_config.prefill_cp_min_slice,
+                max_slices=self.scheduler_config.prefill_cp_max_slices,
+                slots=self.scheduler_config.prefill_cp_slots,
+                dp_rank=self.parallel_config.data_parallel_rank,
+                dp_size=self.parallel_config.data_parallel_size,
+                total_align=(
+                    self.mamba_block_size
+                    if self.need_mamba_block_aligned_split
+                    else 1
+                ),
+            )
+            # SchedulerConfig.prefill_cp_mode: this rank's initial gate mode (the
+            # K31_PFCP_AB_FILE A/B toggle can still switch it at run time).
+            from vllm.v1.core.sched.pf_cp_plan import config_mode
+
+            self.pfcp.mode = config_mode(self.scheduler_config.prefill_cp_mode)[0]
+        # This step's PFCP output (set by _dp_prefill_pull_up) and the helper
+        # pseudo requests to add to the step's new requests.
+        self._pfcp_out = None
+        self._pfcp_new: list[Request] = []
+        # In-server A/B of the prefill policy: the file named by
+        # K31_PF_AB_FILE holds "A" (small-first and cost-sized chunks off) or "B"
+        # (as configured); polled at most once a second. Per rank: the DP exchange
+        # is unchanged, so ranks switching a step apart stay in lockstep.
+        self._pf_ab_file = os.environ.get("K31_PF_AB_FILE") or None
+        self._pf_ab_cfg = (self.small_first_tokens, self.ctx_cost_c0)
+        self._pf_ab_arm = "B"
+        self._pf_ab_next = 0.0
+        self._pf_ab_mtime = -1.0
+        # In-server A/B of PFCP: K31_PFCP_AB_FILE holds
+        # "A" (this rank pools nothing: stock chunks; it still hosts helper
+        # slices of other ranks' plans), "P" (pool ordering only: pooled prompts
+        # run owner-only after the rank's short prompts, CP never engages), "B"
+        # (CP as configured, gated) or "C" (CP with the gate off). Per rank,
+        # polled at most once a second. Ranks switching a step apart stay
+        # consistent: pooling is carried by the exchange, and the gate mode of
+        # a step is DP rank 0's (pf_cp_plan.decode_mode).
+        self._pfcp_ab_file = os.environ.get("K31_PFCP_AB_FILE") or None
+        self._pfcp_ab_arm = "B"
+        if self.pfcp is not None:
+            from vllm.v1.core.sched.pf_cp_plan import config_mode
+
+            self._pfcp_ab_arm = config_mode(self.scheduler_config.prefill_cp_mode)[1]
+        self._pfcp_ab_next = 0.0
+        self._pfcp_ab_mtime = -1.0
 
         # Requests with an async KV load, by stage (KV_FETCH_STAGES).
         # None when not tracked (stats disabled or no KV connector).
+        self._kv_fetch_log: Callable[[Request, str | None], None] | None = None
         self._kv_fetch_stages: dict[Request, str] | None = (
             {} if self.log_stats and self.connector is not None else None
         )
@@ -569,7 +889,7 @@ class Scheduler(SchedulerInterface):
         if start >= prefill_end:
             return num_new_tokens
 
-        block_size = self.cache_config.block_size
+        block_size = self.mamba_block_size
         # The last block-aligned position whose state can be cached. With
         # Eagle, FullAttn prunes the last matching block, so back off one
         # block to avoid a Mamba cache miss.
@@ -584,6 +904,26 @@ class Scheduler(SchedulerInterface):
         )
 
         end = start + num_new_tokens
+        extra_tail_tokens = getattr(self, "mamba_extra_tail_checkpoint_tokens", 0)
+        if extra_tail_tokens:
+            if request.mamba_extra_checkpoint is None:
+                # Decided once, at the first prefill chunk, from its resume point.
+                request.mamba_extra_checkpoint = (
+                    get_mamba_extra_tail_checkpoint_position(
+                        request.num_prompt_tokens,
+                        start,
+                        self.hash_block_size,
+                        block_size,
+                        self.use_eagle_block_drop,
+                        extra_tail_tokens,
+                        self.cache_config.mamba_extra_tail_checkpoint_min_span,
+                    )
+                )
+            if start < request.mamba_extra_checkpoint < end:
+                # Never run past the extra checkpoint. The chunk is then not the
+                # prompt's last, so the rules below treat it as an intermediate
+                # chunk (block-aligned end, no internal tail checkpoint).
+                end = request.mamba_extra_checkpoint
         checkpoint_position = get_mamba_prefill_checkpoint_position(
             prefill_end,
             ckpt_block_size,
@@ -602,6 +942,32 @@ class Scheduler(SchedulerInterface):
                 checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
             )
         )
+        if (
+            not use_internal_checkpoint
+            and getattr(self, "mamba_internal_snapshot", False)
+            and end >= prefill_end
+        ):
+            # The chunk crosses at most one block boundary (a small turn, or the
+            # last chunk of a chunked one), so the checkpoint goes to the
+            # snapshot column below the initial state. A running request's
+            # worker gets that column as a block-table write.
+            snapshot_col = get_mamba_prefill_snapshot_col(
+                query_start=start,
+                query_end=end,
+                checkpoint_position=checkpoint_position,
+                hash_block_size=self.hash_block_size,
+                mamba_block_size=block_size,
+                checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
+            )
+            # The KV cache manager must be able to place the block, or the chunk
+            # would run past the checkpoint without caching it (async
+            # scheduling: the column can still hold the in-flight chunk's
+            # initial state). Then stop at the checkpoint as before.
+            kv_cache_manager = getattr(self, "kv_cache_manager", None)
+            use_internal_checkpoint = snapshot_col >= 0 and (
+                kv_cache_manager is None
+                or kv_cache_manager.mamba_snapshot_col_available(request, snapshot_col)
+            )
         if use_internal_checkpoint:
             last_cache_position = 0
         # Invariant: slot p holds the state after exactly (p + 1) * block_size
@@ -611,12 +977,25 @@ class Scheduler(SchedulerInterface):
         # and re-aligns at the next boundary.
         if end < prefill_end:
             max_prefill_tokens = self.max_num_scheduled_tokens
+            # getattr: the split is also called on bare scheduler stand-ins
+            # (unit tests), like the other optional attributes it reads.
+            step_cap = getattr(self, "_dp_step_token_cap", None)
+            if step_cap is not None:
+                max_prefill_tokens = min(max_prefill_tokens, step_cap)
             long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
             if long_prefill_threshold > 0:
                 max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
             aligned_end = end // block_size * block_size
             if aligned_end > start or block_size <= max_prefill_tokens:
                 end = aligned_end
+            elif self.mamba_partial_cache_hit:
+                # A sub-block end, e.g. a budget cut: keep it on the hash grid,
+                # so that the next chunk, starting there, can export the prompt
+                # checkpoint internally (`is_mamba_prefill_checkpoint_valid` and
+                # the snapshot need a hash-aligned query start).
+                grid_end = end // self.hash_block_size * self.hash_block_size
+                if grid_end > start:
+                    end = grid_end
 
         next_block_boundary = (start // block_size + 1) * block_size
         tail_boundary = (
@@ -659,7 +1038,9 @@ class Scheduler(SchedulerInterface):
         )
         # Stop at the earliest mandatory position strictly inside the chunk.
         end = min((s for s in stops if start < s < end), default=end)
-        return max(end - start, 0)
+        return _stop_mamba_chunk_at_block_end(
+            request, start, max(end - start, 0), block_size
+        )
 
     def _get_local_prefix_cache_hit(
         self, request: Request, max_cache_hit_length: int | None = None
@@ -696,8 +1077,147 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    def _pf_ab_poll(self) -> None:
+        now = time.monotonic()
+        if now < self._pf_ab_next:
+            return
+        self._pf_ab_next = now + 1.0
+        try:
+            mtime = os.stat(self._pf_ab_file).st_mtime
+            if mtime == self._pf_ab_mtime:
+                return
+            with open(self._pf_ab_file) as f:
+                arm = f.read().strip()[:1].upper()
+        except OSError:
+            return
+        self._pf_ab_mtime = mtime
+        if arm not in ("A", "B") or arm == self._pf_ab_arm:
+            return
+        self._pf_ab_arm = arm
+        sf, c0 = self._pf_ab_cfg
+        self.small_first_tokens = sf if arm == "B" else 0
+        self.ctx_cost_c0 = c0 if arm == "B" else 0
+        logger.info(
+            "PFAB arm %s at %.3f (small_first_tokens=%d, prefill_context_cost_c0=%d)",
+            arm,
+            time.time(),
+            self.small_first_tokens,
+            self.ctx_cost_c0,
+        )
+
+    def _wf_ab_poll(self) -> None:
+        now = time.monotonic()
+        if now < self._wf_ab_next:
+            return
+        self._wf_ab_next = now + 1.0
+        try:
+            mtime = os.stat(self._wf_ab_file).st_mtime
+            if mtime == self._wf_ab_mtime:
+                return
+            with open(self._wf_ab_file) as f:
+                arm = f.read().strip()[:1]
+        except OSError:
+            return
+        self._wf_ab_mtime = mtime
+        if arm not in ("0", "1"):
+            return
+        on = arm == "1"
+        self._admit_invariant = self._kv_liveness = on
+        logger.info(
+            "K31 KV wedge fix A/B: admit_invariant=%d kv_liveness=%d at %.3f "
+            "released_reqs %d released_blocks %d",
+            int(on),
+            int(on),
+            time.time(),
+            self.num_liveness_released_reqs,
+            self.num_liveness_released_blocks,
+        )
+
+    def _pfcp_ab_poll(self) -> None:
+        now = time.monotonic()
+        if now < self._pfcp_ab_next or (self.pfcp is None and not self.time_cap):
+            return
+        self._pfcp_ab_next = now + 1.0
+        try:
+            mtime = os.stat(self._pfcp_ab_file).st_mtime
+            if mtime == self._pfcp_ab_mtime:
+                return
+            with open(self._pfcp_ab_file) as f:
+                text = f.read().strip().upper()
+        except OSError:
+            return
+        self._pfcp_ab_mtime = mtime
+        arm = text[:1]
+        # Prefill rank-balance A/B: "T<c0>" / "U<c0>" (e.g. T400000) also sets the
+        # time cap's context cost c0 at run time (T* and the cost-sized chunks;
+        # every rank reads the same file, so ranks agree within one poll).
+        c0 = int(text[1:]) if text[1:].isdigit() and int(text[1:]) > 0 else None
+        if arm not in ("A", "P", "B", "C", "T", "U"):
+            return
+        if arm in ("T", "U") and not self.time_cap:
+            return
+        if c0 is not None and arm in ("T", "U") and c0 != self._time_cap_c0:
+            self._time_cap_c0 = self.ctx_cost_c0 = c0
+            logger.info("PFCPAB time cap c0 %d at %.3f", c0, time.time())
+        if arm == self._pfcp_ab_arm:
+            return
+        if self.pfcp is None:
+            # Time cap without PFCP (pool off): T/U = time cap on, any other
+            # arm = the token step cap. The step's arm is DP rank 0's.
+            self._pfcp_ab_arm = arm
+            self._time_cap_on = arm in ("T", "U")
+            logger.info("PFCPAB arm %s at %.3f (time cap %s)", arm, time.time(),
+                        self._time_cap_on)
+            return
+        from vllm.v1.core.sched import pf_cp_plan as PP
+
+        self._pfcp_ab_arm = arm
+        self.pfcp.enabled = arm != "A"
+        self.pfcp.mode = {
+            "P": PP.MODE_NEVER,
+            "T": PP.MODE_NEVER,
+            "C": PP.MODE_UNGATED,
+        }.get(arm, PP.MODE_GATED)
+        # Rank-balance arms: T = pool + time cap, U = gated CP + time cap.
+        self._time_cap_on = arm in ("T", "U")
+        logger.info(
+            "PFCPAB arm %s at %.3f (rank %d, stats %s)",
+            arm,
+            time.time(),
+            self.pfcp.rank,
+            self.pfcp.stats,
+        )
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        if self._pf_ab_file is not None:
+            self._pf_ab_poll()
+        if self._pfcp_ab_file is not None:
+            self._pfcp_ab_poll()
+        if self._wf_ab_file is not None:
+            self._wf_ab_poll()
+        # Frees from here until this call returns are "recent" for connector
+        # loads issued during the next call (BlockFreeClock).
+        BLOCK_FREE_CLOCK.tick()
+        if self.connector is not None and (
+            deferred := self.connector.take_deferred_recving()
+        ):
+            # Loads the connector reported finished late (e.g. NIXL DCP pair
+            # mode, once their block exchange is queued).
+            self._update_from_kv_xfer_finished(
+                KVConnectorOutput(finished_recving=deferred)
+            )
+        if self.connector is not None and (
+            early := self.connector.take_early_finished_sending()
+        ):
+            # Sends every remote reader has finished reading, reported off the
+            # step loop (NIXL early release): free them before this step
+            # admits anything. The connector drops them from later
+            # finished_sending reports, so each request is freed once.
+            for req_id in early:
+                req = self.requests.get(req_id)
+                if req is not None and req.is_finished():
+                    self._free_blocks(req)
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -717,6 +1237,28 @@ class Scheduler(SchedulerInterface):
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
+        if self._dp_step_token_cap is not None:
+            token_budget = min(token_budget, self._dp_step_token_cap)
+        # DSA-DP: each owner card of the TP group gets an equal share of the step's
+        # tokens, so the cards' DSA work (owned rows only) stays balanced.
+        owner_left = self._dsa_owner_budgets(token_budget)
+        # Cost-sized prefill chunks; DSA-DP sizes them per owner card instead.
+        ctx_left = (
+            self.ctx_cost_budget if self.ctx_cost_c0 and owner_left is None else None
+        )
+        if ctx_left is not None and token_budget < self.max_num_scheduled_tokens:
+            # DP lockstep step cap: a capped step spends the same fraction of
+            # the cost budget as of the token budget.
+            ctx_left *= token_budget / self.max_num_scheduled_tokens
+        if self.time_cap and owner_left is None:
+            # Time-unit step cap: this step's arm and cost budget are the ones
+            # the last DP exchange set (identical on every rank); the token
+            # cap arm runs without cost-sized chunks.
+            self._time_cap_step, self._step_cost_cap = self._time_cap_next
+            self._dp_cost_used = None
+            ctx_left = None
+            if self._time_cap_step and self._step_cost_cap is not None:
+                ctx_left = self._step_cost_cap
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         input_budget = self.scheduler_config.max_num_batched_tokens
@@ -756,6 +1298,10 @@ class Scheduler(SchedulerInterface):
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
         num_eligible_reqs = num_running + num_waiting
+        if _K31_LPT_COMPUTABLE and num_eligible_reqs > 1:
+            # Requests still waiting on their KV lookup or load cannot run in
+            # this step: they starve nobody, so they do not shrink the cap.
+            num_eligible_reqs -= self._k31_num_blocked_waiting()
         long_prefill_token_threshold = (
             self.scheduler_config.long_prefill_token_threshold
             if num_eligible_reqs > 1
@@ -767,6 +1313,11 @@ class Scheduler(SchedulerInterface):
             long_prefill_token_threshold = max(
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
+        if owner_left is not None and long_prefill_token_threshold > 0:
+            # DSA-DP: small pieces, so the per-owner cost caps can be met closely.
+            from vllm.models.kimi_k3.nvidia.ops import dsa_dp
+
+            long_prefill_token_threshold = dsa_dp.CHUNK
 
         # Local prefill cadence: hold prefill until the interval since the last
         # prefill-carrying step has elapsed, so decode runs in longer
@@ -789,6 +1340,41 @@ class Scheduler(SchedulerInterface):
             and any(not r.is_prefill_chunk for r in self.running)
         ):
             defer_prefills = True
+
+        # DP prefill pull-up: the running prefill chunks cut by the long-prefill
+        # threshold get their KV slots after the waiting queue, once the token
+        # counts of every DP rank's step are known (see _dp_prefill_pull_up).
+        dp_exchange = self._dp_prefill_exchange
+        self._dp_prefill_exchange = None
+        dp_pull_reqs: dict[str, tuple[Request, int]] = {}
+        defer_dp_pull = (
+            dp_exchange is not None
+            and long_prefill_token_threshold > 0
+            and self._dp_pull_kv_headroom()
+        )
+
+        # Budget the running prompt chunks leave for KV-holding waiting
+        # requests that are ready to admit (e.g. finished P->D loads).
+        loaded_kv_reserve = self._loaded_kv_admission_reserve(token_budget)
+
+        # Small-first: running long prompts skipped by the running loop, with
+        # (token budget when skipped, cost budget when skipped); they are
+        # scheduled after the waiting queue (_small_first_fill).
+        small_first_later: list[tuple[Request, int, float | None]] = []
+        small_first = bool(self.small_first_tokens) and owner_left is None
+        small_first_due = self._small_first_due_running() if small_first else None
+
+        # PFCP: pooled long prompts are skipped by the running loop; their
+        # chunks are planned across the DP ranks after the exchange.
+        pfcp_pool: set[str] = set()
+        self._pfcp_out = None
+        self._pfcp_new = []
+        if (
+            self.pfcp is not None
+            and dp_exchange is not None
+            and owner_left is None
+        ):
+            pfcp_pool = self.pfcp.begin_step(self.running)
 
         # First, schedule the RUNNING requests.
         req_index = 0
@@ -825,6 +1411,23 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            if pfcp_pool and request.request_id in pfcp_pool:
+                # PFCP: planned after the DP exchange (_pfcp_apply).
+                req_index += 1
+                continue
+
+            if (
+                small_first
+                and request is not small_first_due
+                and self._small_first_long(request)
+                and request.request_id not in pfcp_pool
+            ):
+                # Small-first: this long prompt's chunk goes after the other
+                # running requests and the waiting queue.
+                small_first_later.append((request, token_budget, ctx_left))
+                req_index += 1
+                continue
+
             if (
                 self.ec_connector is not None
                 and request.mm_features
@@ -841,11 +1444,37 @@ class Scheduler(SchedulerInterface):
                 + request.num_output_placeholders
                 - request.num_computed_tokens
             )
+            num_unclipped_tokens = num_new_tokens
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
+            if (
+                owner_left is not None
+                and request.num_computed_tokens < request.num_prompt_tokens
+            ):
+                # Prompt chunks only: decodes never wait for an owner's share.
+                num_new_tokens = self._dsa_owner_take(
+                    owner_left, request, request.num_computed_tokens, num_new_tokens
+                )
+            if ctx_left is not None:
+                num_new_tokens = min(
+                    num_new_tokens,
+                    self._ctx_cost_tokens(
+                        ctx_left, request.num_computed_tokens, not num_scheduled_tokens
+                    ),
+                )
+            if (
+                loaded_kv_reserve > 0
+                and request.num_computed_tokens < request.num_prompt_tokens
+            ):
+                # A prompt chunk (e.g. a recompute) must not take the budget of
+                # requests whose KV is already loaded: starved, their leases
+                # expire and they fall back to recompute too.
+                num_new_tokens = min(
+                    num_new_tokens, max(0, token_budget - loaded_kv_reserve)
+                )
 
             # Make sure the input position does not exceed the max model len.
             # This is necessary when using spec decoding.
@@ -887,6 +1516,14 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = self._reserve_prefill_lookahead(
                 request, request.num_computed_tokens, num_new_tokens
             )
+            if self.need_mamba_block_aligned_split:
+                # The caps above can cut a final chunk short.
+                num_new_tokens = _stop_mamba_chunk_at_block_end(
+                    request,
+                    request.num_computed_tokens,
+                    num_new_tokens,
+                    self.mamba_block_size,
+                )
 
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
@@ -905,6 +1542,36 @@ class Scheduler(SchedulerInterface):
                 # NOTE(woosuk): Here, by doing `continue` instead of `break`,
                 # we do not strictly follow the FCFS scheduling policy and
                 # allow the lower-priority requests to be scheduled.
+                req_index += 1
+                continue
+
+            if (
+                defer_dp_pull
+                and num_unclipped_tokens > long_prefill_token_threshold
+                and not request.spec_token_ids
+                and not request.has_encoder_inputs
+            ):
+                # DP prefill pull-up: book the stock chunk now (same budgets and
+                # order as stock); its KV slots, and any pulled-up tokens, are
+                # allocated in _dp_prefill_pull_up after the waiting queue.
+                request_id = request.request_id
+                scheduled_running_reqs.append(request)
+                prefill_scheduled |= request.is_prefill_chunk
+                req_to_new_blocks[request_id] = (
+                    self.kv_cache_manager.empty_kv_cache_blocks
+                )
+                num_scheduled_tokens[request_id] = num_new_tokens
+                token_budget -= num_new_tokens
+                if owner_left is not None:
+                    self._dsa_owner_charge(
+                        owner_left, request, request.num_computed_tokens, num_new_tokens
+                    )
+                if ctx_left is not None:
+                    ctx_left -= self._ctx_cost(
+                        num_new_tokens, request.num_computed_tokens
+                    )
+                input_budget -= num_new_tokens + draft_slots
+                dp_pull_reqs[request_id] = (request, num_unclipped_tokens)
                 req_index += 1
                 continue
 
@@ -929,13 +1596,16 @@ class Scheduler(SchedulerInterface):
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
+                    # DSA-DP: a full DSA region only frees up by preempting a
+                    # request of the same owner card.
+                    victims = self._dsa_region_victims(request)
                     if self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(
-                            self.running,
+                            victims,
                             key=lambda r: (r.priority, r.arrival_time),
                         )
                     else:
-                        preempted_req = self.running[-1]
+                        preempted_req = victims[-1]
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
@@ -952,6 +1622,10 @@ class Scheduler(SchedulerInterface):
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
                             token_budget += restored
+                            if ctx_left is not None:
+                                ctx_left += self._ctx_cost(
+                                    restored, preempted_req.num_computed_tokens
+                                )
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
@@ -966,8 +1640,12 @@ class Scheduler(SchedulerInterface):
                                     for i in preempted_encoder_inputs
                                 )
                                 encoder_compute_budget += num_embeds_to_restore
-                    else:
+                    elif preempted_req is self.running[-1]:
                         preempted_req = self.running.pop()
+                    else:
+                        # DSA-DP: the last running request of the full region's
+                        # owner, at or after ``req_index`` (not yet scheduled).
+                        self.running.remove(preempted_req)
 
                     self._preempt_request(
                         preempted_req,
@@ -980,6 +1658,12 @@ class Scheduler(SchedulerInterface):
                         break
 
             if new_blocks is None:
+                if self.kv_cache_manager.dsa_region_full_owner is not None:
+                    # DSA-DP: only this owner's region is full; the other
+                    # owners' requests may still fit.
+                    if request.status != RequestStatus.PREEMPTED:
+                        req_index += 1
+                    continue
                 if (
                     self.policy == SchedulingPolicy.PRIORITY
                     and request.status == RequestStatus.PREEMPTED
@@ -1000,6 +1684,12 @@ class Scheduler(SchedulerInterface):
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
+            if owner_left is not None:
+                self._dsa_owner_charge(
+                    owner_left, request, request.num_computed_tokens, num_new_tokens
+                )
+            if ctx_left is not None:
+                ctx_left -= self._ctx_cost(num_new_tokens, request.num_computed_tokens)
             input_budget -= num_new_tokens + draft_slots
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
@@ -1059,13 +1749,57 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
-            while token_budget > 0:
-                # Requests holding KV blocks are always drained first, and are
-                # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
-                request_queue = self.kv_holding_waiting
-                if not request_queue and self._pause_state == PauseState.UNPAUSED:
+            num_kv_pulls = 0
+            max_kv_pulls = self.scheduler_config.max_async_kv_loads_per_step
+            # K31 liveness: first KV-holding request of this pass that could not
+            # allocate (it is skipped, not a reason to end the pass).
+            kv_blocked_head: Request | None = None
+            owner_decodes = self._dsa_owner_decodes()
+            if _K31_PREFILL_SPF:
+                self._k31_spf_order()
+            elif self.scheduler_config.prefill_hrrn:
+                self._hrrn_order_waiting()
+            elif self.small_first_tokens:
+                self._small_first_order_waiting()
+            load_ahead = False
+            load_ahead_left = LOAD_AHEAD_MAX_REQS - len(self._load_ahead)
+            while True:
+                if token_budget <= 0 or input_budget <= draft_slots:
+                    # Load-ahead: the step's compute budget is used up, but an
+                    # async KV load takes none of it. Start the loads of the
+                    # next fresh waiting requests (scheduler order) now so the
+                    # KV is resident when compute frees up; a request with
+                    # nothing to load waits for budget as before.
+                    if (
+                        self.connector is None
+                        or self._pause_state != PauseState.UNPAUSED
+                        or load_ahead_left <= 0
+                        or not self.waiting
+                    ):
+                        break
+                    head = self.waiting.peek_request()
+                    if head.status != RequestStatus.WAITING or head.num_computed_tokens:
+                        break
+                    load_ahead = True
+                    load_ahead_left -= 1
                     request_queue = self.waiting
-                if not request_queue or input_budget <= draft_slots:
+                else:
+                    # Requests holding KV blocks are always drained first, and
+                    # are the only ones admitted under PAUSED_NEW (e.g. async
+                    # KV loads).
+                    request_queue = self.kv_holding_waiting
+                    if (
+                        not request_queue
+                        and self._pause_state == PauseState.UNPAUSED
+                    ):
+                        request_queue = self.waiting
+                    elif _K31_PREFILL_SPF:
+                        request_queue = self._k31_spf_pick(request_queue)
+                    if not request_queue:
+                        break
+                if kv_blocked_head is not None and request_queue is self.waiting:
+                    # A KV-holding request is short of blocks: fresh requests
+                    # must not take blocks ahead of it.
                     break
                 # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
                 # in `running` but still hold a model-runner request slot.
@@ -1075,6 +1809,16 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if (
+                    owner_decodes is not None
+                    and _decodes_here(request)
+                    and owner_decodes[getattr(request, "dsa_owner", 0)]
+                    >= owner_decodes[-1]
+                ):
+                    # DSA-DP: this owner card holds its share of max_num_seqs.
+                    skip_request(request_queue)
+                    continue
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1088,6 +1832,12 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
+                if request_id in self._same_step_preempted:
+                    # This step's preempted_req_ids drops it from the workers,
+                    # as after a preemption in schedule().
+                    skip_request(request_queue)
+                    continue
+
                 # Check that adding the request still respects the max_loras constraint.
                 if (
                     self.lora_config
@@ -1098,6 +1848,19 @@ class Scheduler(SchedulerInterface):
                     )
                 ):
                     # Scheduling would exceed max_loras, skip.
+                    skip_request(request_queue)
+                    continue
+
+                pulls_remote_kv = request.num_computed_tokens == 0 and bool(
+                    (request.kv_transfer_params or {}).get("do_remote_prefill")
+                )
+                if (
+                    pulls_remote_kv
+                    and max_kv_pulls is not None
+                    and num_kv_pulls >= max_kv_pulls
+                ):
+                    # Past --max-async-kv-loads-per-step: start this P/D pull
+                    # on a later step; local requests behind it still run.
                     skip_request(request_queue)
                     continue
 
@@ -1144,11 +1907,34 @@ class Scheduler(SchedulerInterface):
                             ext_tokens, load_kv_async = 0, False
 
                         if ext_tokens is None:
-                            # The request cannot be scheduled because
-                            # the KVConnector couldn't determine
-                            # the number of matched tokens.
-                            skip_request(request_queue)
-                            continue
+                            pending_since = (
+                                self._connector_lookup_pending_since.setdefault(
+                                    request_id, time.monotonic()
+                                )
+                            )
+                            waited = time.monotonic() - pending_since
+                            if waited < KV_CONNECTOR_LOOKUP_TIMEOUT_S:
+                                # The request cannot be scheduled because
+                                # the KVConnector couldn't determine
+                                # the number of matched tokens.
+                                skip_request(request_queue)
+                                continue
+                            # Bounded wait: admit without the external hit.
+                            if request_id not in self._connector_lookup_timed_out:
+                                self._connector_lookup_timed_out.add(request_id)
+                                logger.warning(
+                                    "KV connector lookup for request %s pending "
+                                    "for %.1f s; recomputing without the "
+                                    "external hit.",
+                                    request_id,
+                                    waited,
+                                )
+                            # Keep the mark: until the lookup resolves, later
+                            # admission attempts fall back at once.
+                            ext_tokens, load_kv_async = 0, False
+                        else:
+                            self._connector_lookup_pending_since.pop(request_id, None)
+                            self._connector_lookup_timed_out.discard(request_id)
 
                         if self.prefix_replay_tokens and not (
                             ext_tokens and self._load_restores_replay_window(request)
@@ -1272,6 +2058,33 @@ class Scheduler(SchedulerInterface):
                         skip_request(request_queue)
                         continue
 
+                # A load that lands before this step's forward lets the request
+                # compute now. Only a prefill-only request (max_tokens 1) that
+                # finishes its prompt in this step does, so a failed load only
+                # costs this step's output (_handle_failed_recving); any other
+                # request, or one admitted without compute budget (load-ahead,
+                # deferred prefill step), takes the async path.
+                same_step_load = (
+                    not load_kv_async
+                    and num_external_computed_tokens > 0
+                    and self.connector is not None
+                    and self.connector.load_lands_before_step(request)
+                )
+                if same_step_load and (
+                    request.max_tokens != 1
+                    or owner_left is not None
+                    or request.has_encoder_inputs
+                    or self.prefix_replay_tokens
+                    or load_ahead
+                    or defer_prefills
+                ):
+                    load_kv_async, same_step_load = True, False
+
+                if load_ahead and not load_kv_async:
+                    # Nothing to load ahead: it waits for compute budget.
+                    skip_request(request_queue)
+                    continue
+
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
                 duplicate_encoder_inputs = []
@@ -1293,6 +2106,30 @@ class Scheduler(SchedulerInterface):
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
+                    if owner_left is not None:
+                        request_token_budget = self._dsa_owner_take(
+                            owner_left,
+                            request,
+                            num_computed_tokens,
+                            request_token_budget,
+                            # A chunk that ends the request is not cut back to
+                            # a Mamba block end.
+                            rem=request.num_tokens - num_computed_tokens,
+                        )
+                        if request_token_budget <= 0:
+                            # This owner card's share of the step is full.
+                            skip_request(request_queue)
+                            continue
+                    if ctx_left is not None:
+                        request_token_budget = min(
+                            request_token_budget,
+                            self._ctx_cost_tokens(
+                                ctx_left, num_computed_tokens, not num_scheduled_tokens
+                            ),
+                        )
+                        if request_token_budget <= 0:
+                            # The step's cost budget is spent.
+                            break
                     if did_prefix_cache_lookup:
                         # Fresh admission: local and/or sync external hit.
                         num_replay_tokens = self._mark_prefix_replay(
@@ -1324,6 +2161,12 @@ class Scheduler(SchedulerInterface):
                             <= self.max_model_len
                         ):
                             if padded_num_tokens > request_token_budget:
+                                if owner_left is not None and padded_num_tokens <= min(
+                                    token_budget, input_budget - draft_slots
+                                ):
+                                    # DSA-DP: only this owner's share is short.
+                                    skip_request(request_queue)
+                                    continue
                                 # Prefer to not schedule than schedule un-padded.
                                 break
                             num_new_tokens = padded_num_tokens
@@ -1390,12 +2233,28 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens = self._reserve_prefill_lookahead(
                         request, num_computed_tokens, num_new_tokens
                     )
+                    if self.need_mamba_block_aligned_split:
+                        # The caps above can cut a final chunk short.
+                        num_new_tokens = _stop_mamba_chunk_at_block_end(
+                            request,
+                            num_computed_tokens,
+                            num_new_tokens,
+                            self.mamba_block_size,
+                        )
 
                     if num_new_tokens == 0:
                         # The request cannot be scheduled. Requeue it so it does
                         # not stall the requests behind it.
                         skip_request(request_queue)
                         continue
+                    if (
+                        same_step_load
+                        and num_computed_tokens + num_new_tokens < request.num_tokens
+                    ):
+                        # The prompt does not finish in this step: load async.
+                        load_kv_async, same_step_load = True, False
+                        num_new_tokens = 0
+                        pad_spec_decode = False
 
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
@@ -1418,38 +2277,74 @@ class Scheduler(SchedulerInterface):
                     )
 
                 reserved_blocks = 0
-                if load_kv_async:
+                if (
+                    load_kv_async
+                    and self.kv_cache_manager.coordinator.dsa_regions is not None
+                    and not self._dsa_region_load_fits(request)
+                ):
+                    # DSA-DP: this owner's region is spoken for.
+                    skip_request(request_queue)
+                    continue
+                full_sequence_must_fit = self.scheduler_reserve_full_isl
+                # K31 admission invariant: a fresh admission (it holds no
+                # blocks yet), async or not, must leave room for its own full
+                # sequence beside every in-flight prefill's remainder.
+                fresh_admission = (
+                    self._admit_invariant and request.num_computed_tokens == 0
+                )
+                if load_kv_async or fresh_admission:
                     # An async load holds its blocks for the whole transfer with
                     # no forward progress and isn't preemptible here. Admit it
                     # only if it fits in (free - other in-flight reservations)
                     # plus its own spec decode step blocks, to avoid deadlock and
                     # predictable preemptions.
                     reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks()
+                        self._inflight_prefill_reserved_blocks(exclude=request)
                         + self._spec_decode_step_blocks
                     )
+                    if load_ahead:
+                        # Keep one full chunk of blocks free beyond every
+                        # in-flight reservation: loads started ahead never
+                        # take the blocks a step's compute needs.
+                        reserved_blocks += self._load_ahead_reserve_blocks
+                    if fresh_admission:
+                        full_sequence_must_fit = True
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
-                new_blocks = self.kv_cache_manager.allocate_slots(
-                    request,
-                    num_tokens_past_hit,
-                    num_new_computed_tokens=num_new_local_computed_tokens,
-                    new_computed_blocks=new_computed_blocks,
-                    num_lookahead_tokens=effective_lookahead_tokens,
-                    num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
-                    skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids(request)
-                        if load_kv_async and self.connector is not None
-                        else ()
-                    ),
-                    num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
-                    reserved_blocks=reserved_blocks,
-                    has_scheduled_reqs=bool(self.running),
-                )
+                # An async load's blocks must be unused by the step still in
+                # flight, else the connector's early load (issued from
+                # schedule(), outside the GPU stream order) must wait for that
+                # step: take them from settled free blocks (BlockFreeClock).
+                with (
+                    BLOCK_FREE_CLOCK.settled()
+                    if load_kv_async or same_step_load
+                    else contextlib.nullcontext()
+                ):
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_tokens_past_hit,
+                        num_new_computed_tokens=num_new_local_computed_tokens,
+                        new_computed_blocks=new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        num_external_computed_tokens=num_external_computed_tokens,
+                        # A same-step load lands before the step zeroes new
+                        # blocks; its blocks are cached once its step's output
+                        # arrives (update_from_output).
+                        delay_cache_blocks=load_kv_async or same_step_load,
+                        skip_zeroing_group_ids=(
+                            self.connector.get_loaded_kv_cache_group_ids(request)
+                            if (load_kv_async or same_step_load)
+                            and self.connector is not None
+                            else ()
+                        ),
+                        num_encoder_tokens=num_encoder_tokens,
+                        full_sequence_must_fit=full_sequence_must_fit,
+                        reserved_blocks=reserved_blocks,
+                        has_scheduled_reqs=bool(self.running),
+                        reserve_full_sequence=fresh_admission,
+                    )
 
                 if new_blocks is None:
                     # The request cannot be scheduled.
@@ -1458,6 +2353,19 @@ class Scheduler(SchedulerInterface):
                     # manager
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
+                    if self.kv_cache_manager.dsa_region_full_owner is not None:
+                        # DSA-DP: only this owner's region is full.
+                        skip_request(request_queue)
+                        continue
+                    if self._kv_liveness and self._holds_kv_blocks(request):
+                        # A KV-holding request short of blocks must not end the
+                        # pass: the requests behind it may fit (they hold their
+                        # reservations), and every remote load behind it must
+                        # still be checked for completion.
+                        if kv_blocked_head is None:
+                            kv_blocked_head = request
+                        skip_request(request_queue)
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
@@ -1479,6 +2387,9 @@ class Scheduler(SchedulerInterface):
                             connector_prefix_cache_hits,
                         )
                     else:
+                        if same_step_load:
+                            self.connector.confirm_load_before_step(request)
+                            self._same_step_loads.add(request_id)
                         self.connector.update_state_after_alloc(
                             request,
                             self.kv_cache_manager.get_blocks(request_id),
@@ -1521,6 +2432,8 @@ class Scheduler(SchedulerInterface):
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                    if pulls_remote_kv:
+                        num_kv_pulls += 1
                     # Set num_computed_tokens even though KVs are not yet loaded.
                     # request.num_computed_tokens will not be used anywhere until
                     # the request finished the KV transfer.
@@ -1535,18 +2448,25 @@ class Scheduler(SchedulerInterface):
                     # _update_waiting_for_remote_kv will then cache
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
+                    if self._dsa_load is not None:
+                        self._dsa_load_update(request)
                     if self.aux_output_connector is not None:
                         self.aux_output_connector.request_loading(
                             request, num_computed_tokens
                         )
                     self._inflight_prefills.add(request)
+                    if load_ahead:
+                        self._load_ahead.add(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
                     skip_request(request_queue)
                     continue
 
                 request = request_queue.pop_request()
                 self.deferred_waiting.discard(request)
+                self._load_ahead.discard(request)
                 self.running.append(request)
+                if owner_decodes is not None and _decodes_here(request):
+                    owner_decodes[getattr(request, "dsa_owner", 0)] += 1
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
@@ -1568,6 +2488,12 @@ class Scheduler(SchedulerInterface):
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
+                if owner_left is not None:
+                    self._dsa_owner_charge(
+                        owner_left, request, num_computed_tokens, num_new_tokens
+                    )
+                if ctx_left is not None:
+                    ctx_left -= self._ctx_cost(num_new_tokens, num_computed_tokens)
                 input_budget -= num_new_tokens + draft_slots
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
@@ -1603,11 +2529,23 @@ class Scheduler(SchedulerInterface):
                         duplicate_encoder_inputs,
                     )
 
+            liveness_released: list[Request] = []
+            if kv_blocked_head is not None and not self.running:
+                # Nothing runs and a KV-holding request cannot allocate: only
+                # a release frees blocks (waiting requests are not preempted).
+                liveness_released = self._release_loaded_for_liveness(
+                    kv_blocked_head, step_skipped_kv_holding
+                )
+
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
             if step_skipped_waiting:
                 self.waiting.prepend_requests(step_skipped_waiting)
+            if liveness_released:
+                # Oldest first at the head of the waiting queue.
+                liveness_released.sort(key=lambda r: r.arrival_time, reverse=True)
+                self.waiting.prepend_requests(liveness_released)
 
             # DP prefill balancing: on a step that admitted prefills (release),
             # record whether it was capacity-bound.
@@ -1615,9 +2553,51 @@ class Scheduler(SchedulerInterface):
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
 
+        if small_first_later:
+            token_budget, input_budget, ctx_left, sf_prefill, sf_drafts = (
+                self._small_first_fill(
+                    small_first_later,
+                    scheduled_running_reqs,
+                    num_scheduled_tokens,
+                    req_to_new_blocks,
+                    dp_pull_reqs,
+                    token_budget,
+                    input_budget,
+                    ctx_left,
+                    draft_slots,
+                    long_prefill_token_threshold,
+                    defer_dp_pull,
+                )
+            )
+            prefill_scheduled |= sf_prefill
+            drafts_needed = drafts_needed or sf_drafts
+
+        if dp_exchange is not None:
+            # Exactly one exchange per armed step, also when nothing is deferred:
+            # every DP rank takes part in it.
+            token_budget, input_budget, pulled_drafts_needed = self._dp_prefill_pull_up(
+                dp_exchange,
+                dp_pull_reqs,
+                scheduled_running_reqs,
+                num_scheduled_tokens,
+                req_to_new_blocks,
+                token_budget,
+                input_budget,
+                draft_slots,
+                owner_left=owner_left,
+                ctx_left=ctx_left,
+            )
+            drafts_needed = drafts_needed or pulled_drafts_needed
+
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+        if _K31_PREFILL_SPF:
+            self._k31_spf_proc += total_num_scheduled_tokens
+        if total_num_scheduled_tokens == 0:
+            self._no_progress_preempt(scheduled_timestamp, preempted_reqs)
+        else:
+            self._no_progress_since = None
         # Count this step before stamping the cadence below, so that
         # last_prefill_step includes the step that carried the prefill.
         if total_num_scheduled_tokens > 0:
@@ -1646,7 +2626,7 @@ class Scheduler(SchedulerInterface):
                 NewRequestData.from_request(
                     req,
                     req_to_new_blocks[req.request_id].get_block_ids(),
-                    req._all_token_ids,
+                    req.prefill_token_ids,
                     uses_mrope=self.model_uses_mrope,
                 )
                 for req in scheduled_new_reqs
@@ -1669,6 +2649,13 @@ class Scheduler(SchedulerInterface):
                 scheduled_spec_decode_tokens,
                 req_to_new_blocks,
             )
+
+        if self._pfcp_out is not None:
+            # Owner: the runner computes the last slice, from ctx + skip.
+            for i, req_id in enumerate(cached_reqs_data.req_ids):
+                own = self._pfcp_out.owner.get(req_id)
+                if own is not None:
+                    cached_reqs_data.num_computed_tokens[i] += own[1]
 
         # Record the request ids that were scheduled in this step (MRV1-only).
         if not self.use_v2_model_runner:
@@ -1705,6 +2692,14 @@ class Scheduler(SchedulerInterface):
             # have run.
             self._free_cow_retained_blocks(cow_retained_blocks, self.sched_step_seq + 1)
         pending_kv_cache_block_copies = kv_cache_block_copies or None
+        block_table_writes = self.kv_cache_manager.take_block_table_writes()
+        # Only a running request places its snapshot as a write (a new one gets
+        # it in its whole table), and a request preempted later in the step had
+        # its write dropped with its blocks.
+        assert all(
+            req_id in num_scheduled_tokens and req_id in cached_reqs_data.req_ids
+            for req_id in block_table_writes
+        ), block_table_writes
 
         # Dynamic speculative decoding: compute optimal K
         num_spec_tokens_to_schedule = self.num_spec_tokens
@@ -1743,11 +2738,13 @@ class Scheduler(SchedulerInterface):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
             kv_cache_block_copies=pending_kv_cache_block_copies,
+            block_table_writes=block_table_writes or None,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
         )
+        scheduler_output.pfcp = self._pfcp_out
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -1774,14 +2771,56 @@ class Scheduler(SchedulerInterface):
         # Connector-only block state must not be dispatched to workers.
         scheduler_output.kv_connector_block_state = None
 
+        # After every engine-side consumer of the full new-request data. The
+        # V1 model runner reads the prompt list; only v2 workers are trimmed.
+        if self.use_v2_model_runner and self.trim_new_req_token_ids and new_reqs_data:
+            self._trim_new_reqs_for_workers(new_reqs_data, scheduled_new_reqs)
+
         # Advance the fence only for non-empty steps (those that actually
         # write KV and have their output processed later in update_from_output).
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
 
+        # PFCP helper pseudo requests go to the workers only: added after every
+        # engine-side consumer of the new-request list (encoder updates, KV
+        # connector metadata), which look requests up in self.requests.
+        for req in self._pfcp_new:
+            scheduler_output.scheduled_new_reqs.append(
+                NewRequestData.from_request(
+                    req,
+                    req_to_new_blocks[req.request_id].get_block_ids(),
+                    uses_mrope=self.model_uses_mrope,
+                )
+            )
+
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if total_num_scheduled_tokens > 0:
+            # This step may now be in flight: later frees are recent.
+            BLOCK_FREE_CLOCK.step_built()
         return scheduler_output
+
+    def _trim_new_reqs_for_workers(
+        self, new_reqs_data: list[NewRequestData], requests: list[Request]
+    ) -> None:
+        """Ship new requests' token ids to the workers from the first position
+        they read on: the engine pickles and every worker unpickles and stages
+        whatever the step's data holds, in the step's critical path."""
+        num_before = self.num_new_reqs_trimmed + self.num_new_reqs_untrimmed
+        for new_req, request in zip(new_reqs_data, requests, strict=True):
+            if trim_new_request_data(new_req, request):
+                self.num_new_reqs_trimmed += 1
+            else:
+                self.num_new_reqs_untrimmed += 1
+        num_after = self.num_new_reqs_trimmed + self.num_new_reqs_untrimmed
+        # Log at 1, 2, 4, ..., 1024 new requests, then every 1024.
+        if _log_bucket(num_before) != _log_bucket(num_after):
+            logger.info(
+                "New requests sent to the workers: %d with only their uncomputed "
+                "token ids, %d with all of them.",
+                self.num_new_reqs_trimmed,
+                self.num_new_reqs_untrimmed,
+            )
 
     def _build_kv_connector_meta(
         self, connector: KVConnectorBase_V1, scheduler_output: SchedulerOutput
@@ -1795,6 +2834,58 @@ class Scheduler(SchedulerInterface):
         if not self.needs_kv_cache_zeroing:
             return None
         return new_block_ids_to_zero or None
+
+    # No-progress preemption (seen as a DEP8+DWDP prefill livelock): with the
+    # KV pool nearly full of partially prefilled long prompts, every running chunk
+    # can resolve to 0 tokens (a chunk clamp, not an allocation failure), so the
+    # allocation-failure preemption never fires and the rank schedules nothing
+    # for good. After this long with zero scheduled tokens, partial prefills
+    # running and the pool above the usage bar, preempt the newest partial
+    # prefill (recompute: its blocks return to the pool); one per interval.
+    NO_PROGRESS_PREEMPT_S = 2.0
+    NO_PROGRESS_KV_USAGE = 0.85
+
+    def _no_progress_preempt(
+        self, timestamp: float, preempted_reqs: list[Request]
+    ) -> None:
+        stuck = [
+            r
+            for r in self.running
+            if r.status == RequestStatus.RUNNING
+            and 0 < r.num_computed_tokens < r.num_prompt_tokens
+            and r.num_output_placeholders == 0
+        ]
+        if not stuck or self.kv_cache_manager.usage < self.NO_PROGRESS_KV_USAGE:
+            self._no_progress_since = None
+            return
+        since = getattr(self, "_no_progress_since", None)
+        if since is None:
+            self._no_progress_since = timestamp
+            return
+        if timestamp - since < self.NO_PROGRESS_PREEMPT_S:
+            return
+        victim = stuck[-1]
+        done = victim.num_computed_tokens
+        self.running.remove(victim)
+        self._preempt_request(
+            victim, timestamp, drop_stale_output=self.requires_kv_delivery
+        )
+        preempted_reqs.append(victim)
+        self.num_no_progress_preemptions = (
+            getattr(self, "num_no_progress_preemptions", 0) + 1
+        )
+        logger.warning(
+            "No scheduling progress for %.1f s (%d partial prefills running, KV "
+            "usage %.3f): preempted %s (%d of %d prompt tokens computed; total %d).",
+            timestamp - since,
+            len(stuck),
+            self.kv_cache_manager.usage,
+            victim.request_id,
+            done,
+            victim.num_prompt_tokens,
+            self.num_no_progress_preemptions,
+        )
+        self._no_progress_since = timestamp
 
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
@@ -1818,8 +2909,16 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
+        self._load_ahead.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
+        if self.pfcp is not None:
+            # PFCP: a pooled request preempted in this step leaves the pool, or
+            # the CP plan / unoffered fallback schedules it although it is no
+            # longer running (scheduled > running assert, prefill EngineCore).
+            self.pfcp.drop(request.request_id)
+        if self._dsa_load is not None:
+            self._dsa_load_update(request)
         if request.spec_token_ids:
             request.spec_token_ids = []
         # Async scheduling: mark all in-flight output as stale. Its tokens are
@@ -1853,10 +2952,20 @@ class Scheduler(SchedulerInterface):
         # 3. If some tokens (e.g. spec tokens) are rejected later, the number of
         #    computed tokens will be adjusted in update_from_output.
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        pfcp_out = getattr(scheduler_output, "pfcp", None)
         for req_id, num_scheduled_token in num_scheduled_tokens.items():
+            if pfcp_out is not None:
+                if req_id in pfcp_out.helpers:
+                    continue  # helper pseudo request (freed with the output)
+                own = pfcp_out.owner.get(req_id)
+                if own is not None:
+                    # Owner: the whole chunk is computed this step.
+                    num_scheduled_token = own[2]
             request = self.requests[req_id]
             request.num_computed_tokens += num_scheduled_token
             request.num_in_flight_tokens += num_scheduled_token
+            if self._dsa_load is not None:
+                self._dsa_load_update(request)
             if self.defer_block_free:
                 # Record the in-flight step, to fence deferred block freeing.
                 request.last_sched_seq = self.sched_step_seq
@@ -1875,6 +2984,7 @@ class Scheduler(SchedulerInterface):
         # the scheduler output.
         self.finished_req_ids = set()
         self.reset_preempted_req_ids = set()
+        self._same_step_preempted.clear()
 
     def _update_request_as_session(
         self, session: Request, update: StreamingUpdate
@@ -2281,6 +3391,8 @@ class Scheduler(SchedulerInterface):
             self.processed_step_seq += 1
             self._drain_deferred_frees()
             self._drain_deferred_loads()
+        # PFCP helper pseudo requests of this step: their slices are done.
+        self._pfcp_release(scheduler_output)
 
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():
@@ -2304,6 +3416,22 @@ class Scheduler(SchedulerInterface):
                     num_scheduled_tokens,
                 )
             )
+        if self.connector is not None and self._same_step_loads:
+            # This step's same-step loads that did not fail have landed.
+            for req_id in [
+                r for r in self._same_step_loads if r in num_scheduled_tokens
+            ]:
+                self._same_step_loads.discard(req_id)
+                # The workers also list it in this output's finished_recving.
+                self._same_step_landed.add(req_id)
+                # Its blocks were allocated uncached (delay_cache_blocks): cache
+                # them now, as its next allocation would. A prefill-only request
+                # finishes in this step and never allocates again.
+                request = self.requests.get(req_id)
+                if request is not None and request.status == RequestStatus.RUNNING:
+                    self.kv_cache_manager.cache_blocks(
+                        request, min(request.num_computed_tokens, request.num_tokens)
+                    )
         # NOTE(woosuk): As len(num_scheduled_tokens) can be up to 1K or more,
         # the below loop can be a performance bottleneck. We should do our best
         # to avoid expensive operations inside the loop.
@@ -2694,6 +3822,36 @@ class Scheduler(SchedulerInterface):
             RequestStatus.WAITING_FOR_STREAMING_REQ,
         )
 
+    def _loaded_kv_admission_reserve(self, token_budget: int) -> int:
+        """Tokens that KV-holding waiting requests ready to admit need this
+        step (their KV is loaded or held, so usually one token each), up to
+        the free running slots and half of ``token_budget``.
+
+        The waiting loop drains these requests first, but only with the budget
+        the running requests leave; running prompt chunks alone can take all
+        of it, step after step, so the loaded requests would wait until their
+        remote KV leases expire.
+        """
+        if token_budget <= 0 or not self.kv_holding_waiting:
+            return 0
+        free_slots = (
+            self.max_num_active_reqs
+            - len(self.running)
+            - self.num_waiting_for_streaming_input
+        )
+        reserve = 0
+        for request in self.kv_holding_waiting:
+            if free_slots <= 0:
+                break
+            if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+                if request.request_id not in self.finished_recving_kv_req_ids:
+                    continue
+            elif self._is_blocked_waiting_status(request.status):
+                continue
+            reserve += max(1, request.num_tokens - request.num_computed_tokens)
+            free_slots -= 1
+        return min(reserve, token_budget // 2)
+
     @staticmethod
     def _holds_kv_blocks(request: Request) -> bool:
         # Whether a request currently has kv blocks allocated.
@@ -2792,8 +3950,10 @@ class Scheduler(SchedulerInterface):
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
         for req_id in scheduled:
-            request = self.requests[req_id]
             pending = self._pending_encoder_input_ids.get(req_id)
+            if pending is None:
+                continue  # also PFCP helper pseudo requests (not in self.requests)
+            request = self.requests[req_id]
             if pending is None:
                 continue
             encoding = scheduled_encoder_inputs.get(req_id, ())
@@ -2919,12 +4079,957 @@ class Scheduler(SchedulerInterface):
         """Returns (num_running_reqs, num_waiting_reqs)."""
         return len(self.running), len(self.waiting) + len(self.kv_holding_waiting)
 
+    def set_dp_step_token_cap(self, cap: int | None) -> None:
+        """Token budget of the next steps (DP lockstep step cap), None for none.
+
+        Every DP rank of an EP group waits in each MoE layer for the rank with
+        the most tokens, so a lockstep step costs the busiest rank's chunk, and
+        every request's admission (prefix lookup, connector load, its report)
+        and each of its prefill chunks waits for whole steps. While the DP
+        group's outstanding prefill work is small, steps capped near its mean
+        per rank finish the same work in shorter steps; the DP engine core sets
+        the cap from that work at each exchange (it reaches the configured
+        budget once the group is saturated).
+        """
+        self._dp_step_token_cap = cap
+
+    def dp_prefill_demand(self, num_scheduled_tokens: dict[str, int]) -> int:
+        """Prompt tokens this rank can compute after this step's schedule:
+        running prefills plus waiting requests whose prefix hit is known and
+        in place (resumed, or loaded by a KV connector). Requests whose prefix
+        lookup or connector load is still in flight count once it completes:
+        until then no step can run them."""
+        demand = 0
+        for request in self.running:
+            left = request.num_prompt_tokens - request.num_computed_tokens
+            if left > 0:
+                demand += max(left - num_scheduled_tokens.get(request.request_id, 0), 0)
+        for queue in (self.kv_holding_waiting, self.waiting):
+            for request in queue:
+                if request.num_computed_tokens > 0 and (
+                    request.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+                    or request.request_id in self.finished_recving_kv_req_ids
+                ):
+                    demand += max(
+                        request.num_prompt_tokens
+                        - request.num_computed_tokens
+                        - num_scheduled_tokens.get(request.request_id, 0),
+                        0,
+                    )
+        return demand
+
+    def time_cap_stats(
+        self, num_scheduled_tokens: dict[str, int]
+    ) -> tuple[int, int, int, int]:
+        """This rank's part of the time-unit step cap exchange
+        (SchedulerConfig.prefill_time_cap): (cost of this step's schedule so
+        far, outstanding prompt tokens and tokens x context after it (clamped
+        at the step budget, pooled PFCP prompts excluded), this rank's A/B arm).
+        The demand walk mirrors dp_prefill_demand."""
+        c0 = self._time_cap_c0
+        used = 0.0
+        for rid, n in num_scheduled_tokens.items():
+            req = self.requests.get(rid)
+            if req is not None and n > 0:
+                used += n * (1.0 + (req.num_computed_tokens + 0.5 * n) / c0)
+        pooled = self.pfcp.pool_ids if self.pfcp is not None else ()
+        left = self.max_num_scheduled_tokens
+        n_sum = nctx_sum = 0
+
+        def take(request) -> bool:
+            nonlocal left, n_sum, nctx_sum
+            sched = num_scheduled_tokens.get(request.request_id, 0)
+            rem = request.num_prompt_tokens - request.num_computed_tokens - sched
+            if rem <= 0 or request.request_id in pooled:
+                return left > 0
+            n = min(rem, left)
+            n_sum += n
+            nctx_sum += n * (request.num_computed_tokens + sched)
+            left -= n
+            return left > 0
+
+        go = True
+        for request in self.running:
+            if not (go := take(request)):
+                break
+        if go:
+            for queue in (self.kv_holding_waiting, self.waiting):
+                for request in queue:
+                    if request.num_computed_tokens > 0 and (
+                        request.status != RequestStatus.WAITING_FOR_REMOTE_KVS
+                        or request.request_id in self.finished_recving_kv_req_ids
+                    ):
+                        if not (go := take(request)):
+                            break
+                if not go:
+                    break
+        return int(used), int(n_sum), int(nctx_sum), int(self._time_cap_on)
+
+    def set_dp_time_cap(
+        self,
+        arm: bool,
+        cap_tokens: int | None,
+        n_sum: int,
+        nctx_sum: int,
+        used: list[float],
+    ) -> None:
+        """From the DP exchange (identical on every rank): DP rank 0's arm and
+        the group's demand set the next steps' cost budget T* = cost of the
+        step token cap at the demand-weighted mean context; ``used`` is each
+        rank's cost of this step so far (the PFCP plan's free cost)."""
+        budget = cap_tokens or self.max_num_scheduled_tokens
+        ref = nctx_sum / n_sum if n_sum > 0 else 0.0
+        c0 = self._time_cap_c0
+        tstar = budget * (1.0 + (ref + 0.5 * budget) / c0)
+        floor = min(2048, budget)
+        tstar = max(tstar, floor * (1.0 + 0.5 * floor / c0))
+        self._time_cap_next = (bool(arm), tstar)
+        self._dp_cost_used = used
+        self.time_cap_last = (bool(arm), tstar, ref)
+
+    def set_dp_prefill_exchange(
+        self, exchange: Callable[[int, int], int] | None
+    ) -> None:
+        """DP prefill pull-up for the next schedule() only.
+
+        Every DP rank of an EP group waits in each MoE layer for the rank with the
+        most tokens, so a step costs the busiest rank's work. With `exchange`
+        set, the next schedule() books its stock schedule, calls
+        `exchange(own scheduled tokens)` exactly once (it returns the largest
+        count over the DP ranks; the DP engine core all-reduces it), and lets the
+        running prefill chunks that the long-prefill threshold cut take up to the
+        difference, in scheduling order. The step's busiest rank is unchanged,
+        no request gets fewer tokens than stock, and nothing is taken from the
+        waiting queue: only where this rank's long prompts are chunked moves.
+        """
+        self._dp_prefill_exchange = exchange
+
+    def _dp_pull_kv_headroom(self) -> bool:
+        """Whether the free KV blocks cover every allocation one step can make,
+        so allocating the pull-up chunks after the waiting queue (instead of in
+        running order) cannot change any allocation outcome."""
+        max_reqs = self.max_num_running_reqs
+        lookahead = self.num_lookahead_tokens
+        needed = self.kv_cache_manager.watermark_blocks
+        for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            # Token blocks of the whole step, plus per request: a partial block,
+            # lookahead slots and Mamba state / checkpoint / spec blocks.
+            group_needed = cdiv(self.max_num_scheduled_tokens, manager.block_size)
+            group_needed += max_reqs * (4 + cdiv(lookahead, manager.block_size))
+            if isinstance(pool := manager.block_pool, SlotBlockPool):
+                # Slots share pool blocks: at most one partly used new block.
+                group_needed = cdiv(group_needed, pool.slots_per_block) + 1
+            needed += group_needed
+        return self.kv_cache_manager.block_pool.get_num_free_blocks() >= needed
+
+    def _dp_pull_chunk(
+        self, request: Request, num_new_tokens: int, token_room: int
+    ) -> int:
+        """The running loop's clamps of a chunk, for a pull-up chunk (no
+        encoder inputs, no spec tokens: see the running loop)."""
+        num_new_tokens = min(num_new_tokens, token_room)
+        num_new_tokens = min(
+            num_new_tokens,
+            self.max_model_len
+            - request.num_computed_tokens
+            - self.num_sampled_tokens_per_step,
+        )
+        if self.need_mamba_block_aligned_split:
+            num_new_tokens = self._mamba_block_aligned_split(request, num_new_tokens)
+        num_new_tokens = self._reserve_prefill_lookahead(
+            request, request.num_computed_tokens, num_new_tokens
+        )
+        if self.need_mamba_block_aligned_split:
+            num_new_tokens = _stop_mamba_chunk_at_block_end(
+                request,
+                request.num_computed_tokens,
+                num_new_tokens,
+                self.mamba_block_size,
+            )
+        return num_new_tokens
+
+    def _dp_prefill_pull_up(
+        self,
+        exchange: Callable[[int], int],
+        pull_reqs: dict[str, tuple[Request, int]],
+        scheduled_running_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+        token_budget: int,
+        input_budget: int,
+        draft_slots: int,
+        owner_left: list[float] | None = None,
+        ctx_left: float | None = None,
+    ) -> tuple[int, int, bool]:
+        """Exchange this step's token count with the DP peers, then allocate the
+        deferred running prefill chunks, pulled up toward the busiest rank's
+        count. Returns the updated (token_budget, input_budget, drafts_needed).
+
+        Under DSA-DP the exchanged quantity is the step's largest per-card DSA
+        cost (the EP group waits for that card), and each owner card's chunks are
+        pulled up toward it. With cost-sized chunks (``ctx_left``: the step's
+        remaining cost budget) a chunk is pulled up only within that budget."""
+        from vllm.models.kimi_k3.nvidia.ops import dsa_dp
+
+        drafts_needed = False
+        if owner_left is not None:
+            cap = self._dsa_step_cap
+            used = [cap - left for left in owner_left]
+            busiest = exchange(int(max(used)), self.dp_prefill_demand(num_scheduled_tokens))
+            room_o = [max(busiest - u, 0.0) for u in used]
+            extra = 1 << 62
+            if dsa_dp.PROF:
+                dsa_dp.sched_stat(cap, used, busiest)
+        elif self.pfcp is not None:
+            # PFCP: the exchange also carries this rank's pool section; every
+            # rank derives the same slice plan, then pulls up toward the
+            # busiest rank's count including the CP slices.
+            num_tokens = sum(num_scheduled_tokens.values())
+            bal = (
+                {"bal": self.time_cap_stats(num_scheduled_tokens)}
+                if self.time_cap
+                else {}
+            )
+            busiest, counts, cp_vec = exchange(
+                num_tokens,
+                self.dp_prefill_demand(num_scheduled_tokens),
+                self._pfcp_section(),
+                **bal,
+            )
+            cp_tokens, token_budget, input_budget, cp_cost = self._pfcp_apply(
+                counts,
+                cp_vec,
+                scheduled_running_reqs,
+                num_scheduled_tokens,
+                req_to_new_blocks,
+                token_budget,
+                input_budget,
+            )
+            if ctx_left is not None:
+                ctx_left -= cp_cost
+            busiest = max(c + t for c, t in zip(counts, cp_tokens))
+            extra = max(busiest - num_tokens - cp_tokens[self.pfcp.rank], 0)
+            extra = min(extra, token_budget)
+        else:
+            num_tokens = sum(num_scheduled_tokens.values())
+            bal = (
+                {"bal": self.time_cap_stats(num_scheduled_tokens)}
+                if self.time_cap
+                else {}
+            )
+            extra = max(
+                exchange(
+                    num_tokens, self.dp_prefill_demand(num_scheduled_tokens), **bal
+                )
+                - num_tokens,
+                0,
+            )
+        for request_id, (request, num_unclipped) in pull_reqs.items():
+            if request_id not in num_scheduled_tokens:
+                # Preempted later in the step (priority policy); its booking was
+                # already returned.
+                continue
+            num_stock = num_scheduled_tokens[request_id]
+            num_new_tokens = num_stock
+            if extra > 0:
+                want = num_stock + min(extra, num_unclipped - num_stock)
+                if owner_left is not None:
+                    o = getattr(request, "dsa_owner", 0)
+                    ctx = request.num_computed_tokens
+                    want = min(
+                        want,
+                        dsa_dp.max_tokens_for_cost(
+                            dsa_dp.chunk_cost(num_stock, ctx) + room_o[o], ctx
+                        ),
+                    )
+                if ctx_left is not None:
+                    ctx = request.num_computed_tokens
+                    want = min(
+                        want,
+                        max(
+                            num_stock,
+                            self._ctx_cost_tokens(
+                                ctx_left + self._ctx_cost(num_stock, ctx), ctx, False
+                            ),
+                        ),
+                    )
+                # The stock clamps decide the pulled chunk too; both it and the
+                # stock chunk are chunks the stock rules can produce.
+                pulled = self._dp_pull_chunk(
+                    request,
+                    want,
+                    num_stock + min(token_budget, input_budget),
+                )
+                num_new_tokens = max(pulled, num_stock)
+                if owner_left is not None and num_new_tokens > num_stock:
+                    room_o[o] -= dsa_dp.chunk_cost(
+                        num_new_tokens, ctx
+                    ) - dsa_dp.chunk_cost(num_stock, ctx)
+            new_blocks = self.kv_cache_manager.allocate_slots(
+                request,
+                num_new_tokens,
+                num_lookahead_tokens=self.num_lookahead_tokens,
+            )
+            if new_blocks is None and num_new_tokens > num_stock:
+                num_new_tokens = num_stock
+                new_blocks = self.kv_cache_manager.allocate_slots(
+                    request,
+                    num_new_tokens,
+                    num_lookahead_tokens=self.num_lookahead_tokens,
+                )
+            if new_blocks is None:
+                # Unreachable with _dp_pull_kv_headroom; like a stock allocation
+                # failure, the request waits for a later step.
+                logger.warning(
+                    "DP prefill pull-up: no KV blocks for %s; it waits a step.",
+                    request_id,
+                )
+                scheduled_running_reqs.remove(request)
+                del num_scheduled_tokens[request_id]
+                del req_to_new_blocks[request_id]
+                token_budget += num_stock
+                input_budget += num_stock + draft_slots
+                continue
+            req_to_new_blocks[request_id] = new_blocks
+            num_scheduled_tokens[request_id] = num_new_tokens
+            token_budget -= num_new_tokens - num_stock
+            input_budget -= num_new_tokens - num_stock
+            extra -= num_new_tokens - num_stock
+            if ctx_left is not None:
+                ctx = request.num_computed_tokens
+                ctx_left -= self._ctx_cost(num_new_tokens, ctx) - self._ctx_cost(
+                    num_stock, ctx
+                )
+            drafts_needed = drafts_needed or not self._drafts_unused(
+                request, request.num_computed_tokens, num_new_tokens
+            )
+        return token_budget, input_budget, drafts_needed
+
+    # -- PFCP (prefill context parallelism across DP ranks) --------------------
+    def _pfcp_tokens_per_block(self) -> tuple[float, int]:
+        """(KV tokens per shared-pool block a chunk consumes, margin blocks).
+
+        Every token-proportional KV cache group holds its own blocks of the one
+        shared pool: a group of block size b takes one pool block per b tokens,
+        a slot-packed group (SlotBlockPool) one per b x slots_per_block. A chunk
+        of T tokens therefore takes T x sum_g 1 / tokens_per_pool_block(g)
+        blocks. Mamba groups take a fixed few blocks per request (running state,
+        checkpoint / snapshot), not per token: they go to the margin, as do a
+        partial block at each end of the chunk for every token group.
+
+        (The former min(block_size) x free // groups mixed a
+        slot-packed group's small block size with the 16384-token pool blocks of
+        a hybrid Mamba layout and priced ~2.3K tokens of room on an empty cache;
+        Mamba-aligned offers then rounded to 0 and the pooled prompts livelocked.)
+        """
+        from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+        mgrs = self.kv_cache_manager.coordinator.single_type_managers
+        inv = 0.0
+        margin = 0
+        for m in mgrs:
+            if isinstance(m, MambaManager):
+                margin += 3
+                continue
+            tpb = m.block_size
+            if isinstance(m.block_pool, SlotBlockPool):
+                tpb *= m.block_pool.slots_per_block
+            inv += 1.0 / max(tpb, 1)
+            margin += 2
+        if inv <= 0.0:
+            return float(self.cache_config.block_size), margin
+        return 1.0 / inv, margin
+
+    def _pfcp_room(self) -> int:
+        """KV tokens this rank can still allocate this step (helper slices or
+        its own pooled chunks): free pool blocks less the watermark and a
+        per-group margin, converted with the pool blocks a token costs over all
+        KV cache groups (_pfcp_tokens_per_block), 10 % held back."""
+        mgr = self.kv_cache_manager
+        tpb, margin = self._pfcp_tokens_per_block()
+        free = mgr.block_pool.get_num_free_blocks() - mgr.watermark_blocks - margin
+        return max(int(free * tpb * 9 // 10), 0)
+
+    def _pfcp_helper_room(self, room: int) -> int:
+        """Helper room. Helper slices take temporary blocks for ctx + start + n
+        tokens; blocks beyond the uncached free ones evict the LRU end of this
+        rank's prefix cache. With ``prefill_cp_helper_no_evict`` the room is
+        capped to the uncached free blocks (no eviction; CP then mostly
+        declines once the cache is full)."""
+        if not self.scheduler_config.prefill_cp_helper_no_evict:
+            return room
+        mgr = self.kv_cache_manager
+        tpb, margin = self._pfcp_tokens_per_block()
+        unc = mgr.block_pool.get_num_uncached_free_blocks()
+        unc -= mgr.watermark_blocks + margin
+        return min(room, max(int(unc * tpb * 9 // 10), 0))
+
+    def _pfcp_section(self) -> list[int]:
+        assert self.pfcp is not None
+        room = self._pfcp_room()
+        # One budget for both roles: a rank that owns pooled requests offers
+        # what it can allocate for them and lends room to helpers only if it
+        # offers nothing (conservative).
+        return self.pfcp.section(
+            self._pfcp_helper_room(room), room, lend_if_offering=False
+        )
+
+    def pfcp_idle_section(self) -> list[int]:
+        """The section of a rank that does not schedule this step."""
+        assert self.pfcp is not None
+        self.pfcp.pool = []
+        return self.pfcp.section(0, 0)
+
+    def _pfcp_apply(
+        self,
+        counts: list[int],
+        cp_vec: list[int],
+        scheduled_running_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+        token_budget: int,
+        input_budget: int,
+    ) -> tuple[list[int], int, int, float]:
+        """Derive the step's CP plan and schedule this rank's part of it.
+        Returns (cp tokens per rank, token_budget, input_budget, cost of this
+        rank's slices in chunk_cost units (time cap; 0 otherwise))."""
+        from vllm.v1.core.sched import pf_cp_plan as PP
+        from vllm.v1.core.sched.pfcp import PfcpStepOutput
+
+        assert self.pfcp is not None
+        budget = self.max_num_scheduled_tokens
+        if self._dp_step_token_cap is not None:
+            budget = min(budget, self._dp_step_token_cap)
+        free_cost = None
+        c0 = 0
+        if (
+            self.time_cap
+            and self._time_cap_step
+            and self._step_cost_cap is not None
+            and self._dp_cost_used is not None
+        ):
+            c0 = self._time_cap_c0
+            free_cost = [self._step_cost_cap - u for u in self._dp_cost_used]
+        plan = self.pfcp.plan(budget, counts, cp_vec, free_cost, c0)
+        my_cost = 0.0
+        if c0:
+            for r in plan.reqs:
+                for sl in r.slices:
+                    if sl.rank == self.pfcp.rank:
+                        my_cost += PP.chunk_cost(sl.tokens, r.ctx + sl.start, c0)
+        if not plan.reqs:
+            return self._pfcp_unoffered(
+                list(plan.cp_tokens),
+                scheduled_running_reqs,
+                num_scheduled_tokens,
+                req_to_new_blocks,
+                token_budget,
+                input_budget,
+                my_cost,
+                free_cost,
+                c0,
+            )
+        out = PfcpStepOutput(plan)
+        me = self.pfcp.rank
+        for ri, r in enumerate(plan.reqs):
+            for p, sl in enumerate(r.slices):
+                if sl.rank != me:
+                    continue
+                if r.owner == me and not r.multi:
+                    # Owner-only chunk (CP not worth it this step, or no slice
+                    # plan fits): a stock local chunk within the planned
+                    # tokens, with the running loop's clamps (Mamba split).
+                    request = self.pfcp.pooled_request(r.slot)
+                    assert request.num_computed_tokens == r.ctx
+                    n = self._dp_pull_chunk(request, sl.tokens, sl.tokens)
+                    new_blocks = None
+                    if n > 0:
+                        new_blocks = self.kv_cache_manager.allocate_slots(
+                            request,
+                            n,
+                            num_lookahead_tokens=self.num_lookahead_tokens,
+                        )
+                    if new_blocks is None:
+                        continue  # waits a step, like a stock allocation miss
+                    req_to_new_blocks[request.request_id] = new_blocks
+                    num_scheduled_tokens[request.request_id] = n
+                    scheduled_running_reqs.append(request)
+                    token_budget -= n
+                    input_budget -= n
+                    continue
+                if r.owner == me:
+                    request = self.pfcp.pooled_request(r.slot)
+                    assert request.num_computed_tokens == r.ctx
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        r.tokens,
+                        num_lookahead_tokens=self.num_lookahead_tokens,
+                    )
+                    if new_blocks is None:
+                        # The plan is global: every rank already counts on
+                        # this chunk. _pfcp_room bounds the offer, so this is
+                        # a bookkeeping bug, not load.
+                        raise RuntimeError(
+                            f"PFCP: owner cannot allocate {r.tokens} tokens for "
+                            f"{request.request_id}"
+                        )
+                    req_to_new_blocks[request.request_id] = new_blocks
+                    num_scheduled_tokens[request.request_id] = sl.tokens
+                    scheduled_running_reqs.append(request)
+                    out.owner[request.request_id] = (ri, sl.start, r.tokens)
+                    self.pfcp.stats["cp_tokens"] += r.tokens
+                else:
+                    helper = self._pfcp_helper_request(r, sl)
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        helper, r.ctx + sl.start + sl.tokens, delay_cache_blocks=True
+                    )
+                    if new_blocks is None:
+                        raise RuntimeError(
+                            f"PFCP: helper cannot allocate "
+                            f"{r.ctx + sl.start + sl.tokens} tokens for "
+                            f"{helper.request_id}"
+                        )
+                    helper.num_computed_tokens = r.ctx + sl.start
+                    req_to_new_blocks[helper.request_id] = new_blocks
+                    num_scheduled_tokens[helper.request_id] = sl.tokens
+                    self._pfcp_new.append(helper)
+                    self.pfcp.inflight_helpers[helper.request_id] = helper
+                    out.helpers[helper.request_id] = (ri, p)
+                    self.pfcp.stats["helper_tokens"] += sl.tokens
+                token_budget -= sl.tokens
+                input_budget -= sl.tokens
+        self._pfcp_out = out
+        return self._pfcp_unoffered(
+            list(plan.cp_tokens),
+            scheduled_running_reqs,
+            num_scheduled_tokens,
+            req_to_new_blocks,
+            max(token_budget, 0),
+            max(input_budget, 0),
+            my_cost,
+            free_cost,
+            c0,
+        )
+
+    def _pfcp_unoffered(
+        self,
+        cp_tokens: list[int],
+        scheduled_running_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+        token_budget: int,
+        input_budget: int,
+        my_cost: float = 0.0,
+        free_cost: list[float] | None = None,
+        c0: int = 0,
+    ) -> tuple[list[int], int, int, float]:
+        """Progress guarantee: a pooled request whose section
+        offer was 0 (its chunk does not fit the KV room at the Mamba block
+        alignment, or nothing fits) is absent from the exchange, so no plan can
+        schedule it, while the running loop skipped it as pooled. It runs a
+        stock local chunk here instead, in this rank's leftover budget (after
+        its short prompts, as pool ordering intends), with the running loop's
+        clamps and a stock allocation (a miss waits a step, like the running
+        loop). Under the time cap (rtpf merge) the chunk also fits this rank's
+        free step cost and its cost is booked in my_cost. Only this rank's token count grows: no CP collective is
+        involved, and the pull-up below sees the tokens through cp_tokens."""
+        from vllm.v1.core.sched import pf_cp_plan as PP
+
+        assert self.pfcp is not None
+        me = self.pfcp.rank
+        offers = self.pfcp._offers
+        for slot, request in enumerate(self.pfcp.pool):
+            if slot < len(offers) and offers[slot] > 0:
+                continue
+            if request.request_id in num_scheduled_tokens:
+                continue
+            room = min(token_budget, input_budget)
+            if c0 and free_cost is not None:
+                cost_room = PP.cost_tokens(
+                    free_cost[me] - my_cost, request.num_computed_tokens, c0
+                )
+                if cp_tokens[me] == 0 and not any(num_scheduled_tokens.values()):
+                    # Nothing else runs on this rank this step (e.g. every
+                    # running prompt is pooled): the running loop's first-chunk
+                    # guarantee applies, up to the next Mamba block end, or the
+                    # rank schedules 0 tokens step after step (DEP12 stall).
+                    cost_room = max(
+                        cost_room,
+                        self._ctx_cost_tokens(0.0, request.num_computed_tokens, True),
+                    )
+                room = min(room, cost_room)
+            if room <= 0:
+                break
+            n = self._dp_pull_chunk(
+                request, request.num_prompt_tokens - request.num_computed_tokens, room
+            )
+            if n <= 0:
+                continue
+            new_blocks = self.kv_cache_manager.allocate_slots(
+                request, n, num_lookahead_tokens=self.num_lookahead_tokens
+            )
+            if new_blocks is None:
+                continue
+            req_to_new_blocks[request.request_id] = new_blocks
+            num_scheduled_tokens[request.request_id] = n
+            scheduled_running_reqs.append(request)
+            token_budget -= n
+            input_budget -= n
+            cp_tokens[me] += n
+            if c0:
+                my_cost += PP.chunk_cost(n, request.num_computed_tokens, c0)
+            self.pfcp.stats["unoffered_tokens"] = (
+                self.pfcp.stats.get("unoffered_tokens", 0) + n
+            )
+        return cp_tokens, token_budget, input_budget, my_cost
+
+    def _pfcp_helper_request(self, r, sl) -> Request:
+        """A pseudo request for a helper slice: placeholder prompt ids (the
+        runner takes the owner's ids on device), one more prompt token than the
+        slice ends at so it never samples, a cache salt of its own so its
+        blocks never match a real prompt."""
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.core.sched.pf_cp_plan import pseudo_request_id
+
+        n = r.ctx + sl.start + sl.tokens + 1
+        return Request(
+            request_id=pseudo_request_id(r.owner, r.slot)
+            + f"-{self.current_step}",
+            prompt_token_ids=[0] * n,
+            sampling_params=SamplingParams(max_tokens=1),
+            pooling_params=None,
+            cache_salt=f"pfcp-{r.owner}-{r.slot}-{self.current_step}",
+        )
+
+    def _pfcp_release(self, scheduler_output: SchedulerOutput) -> None:
+        """Free a step's helper pseudo requests once its output arrived."""
+        out = getattr(scheduler_output, "pfcp", None)
+        if out is None or self.pfcp is None:
+            return
+        for rid in out.helpers:
+            req = self.pfcp.inflight_helpers.pop(rid, None)
+            if req is not None:
+                self.kv_cache_manager.free(req)
+                self.finished_req_ids.add(rid)
+
     def get_kv_cache_usage(self) -> float:
         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
         return self.kv_cache_manager.usage
 
     def has_request(self, request_id: str) -> bool:
         return request_id in self.requests
+
+    def _dsa_owner_decodes(self) -> list[int] | None:
+        """DSA-DP: running requests that decode here per owner card, then the cap
+        per card, max_num_seqs / tp (a DEP rank's share). Decode steps pad every
+        card's segment to the busiest owner, and their full CUDA graphs hold at
+        most max_num_seqs requests."""
+        tp = self._dsa_dp_tp()
+        if not tp:
+            return None
+        counts = [0] * tp + [max(1, self.max_num_running_reqs // tp)]
+        for r in self.running:
+            if _decodes_here(r):
+                counts[getattr(r, "dsa_owner", 0)] += 1
+        return counts
+
+    def _dsa_dp_tp(self) -> int:
+        """TP size when DSA-DP is on (models/kimi_k3/nvidia/ops/dsa_dp.py), else 0."""
+        from vllm.models.kimi_k3.nvidia.ops import dsa_dp
+
+        pc = self.vllm_config.parallel_config
+        if (
+            dsa_dp.ENABLED
+            and pc.tensor_parallel_size > 1
+            and pc.decode_context_parallel_size == 1
+        ):
+            return pc.tensor_parallel_size
+        return 0
+
+    def _dsa_owner_budgets(self, token_budget: int) -> list[float] | None:
+        """DSA-DP: per-owner DSA cost budgets of this step, or None.
+
+        A step waits for the owner card with the most DSA work, and that work grows
+        with context (the indexer scores every cached token). Every owner gets the
+        same cost cap T, the largest one whose greedy fill of the owners' queued
+        chunks still fits the token budget: the step is filled and the busiest
+        card does as little DSA work as that fill allows.
+        """
+        from vllm.models.kimi_k3.nvidia.ops import dsa_dp
+
+        tp = self._dsa_dp_tp()
+        if not tp:
+            return None
+        thr = (
+            dsa_dp.CHUNK
+            if self.scheduler_config.long_prefill_token_threshold
+            else token_budget
+        )
+        work: list[list[tuple[int, int]]] = [[] for _ in range(tp)]
+        for r in itertools.chain(self.running, self.kv_holding_waiting, self.waiting):
+            o = getattr(r, "dsa_owner", 0)
+            if len(work[o]) >= 24 or _loads_remote_kv(r):
+                continue
+            rem = (
+                r.num_tokens_with_spec
+                + r.num_output_placeholders
+                - r.num_computed_tokens
+            )
+            if rem > 0:
+                work[o].append((rem, r.num_computed_tokens))
+
+        def fill(cap: float) -> int:
+            total = 0
+            for w in work:
+                left = cap
+                for rem, ctx in w:
+                    n = self._dsa_cut(left, ctx, min(rem, thr), rem)
+                    if n <= 0:
+                        continue
+                    total += n
+                    left -= dsa_dp.chunk_cost(n, ctx)
+            return total
+
+        lo, hi = (
+            0.0,
+            dsa_dp.chunk_cost(
+                token_budget, max((ctx for w in work for _, ctx in w), default=0)
+            ),
+        )
+        if fill(hi) > token_budget:
+            for _ in range(16):
+                mid = (lo + hi) / 2
+                if fill(mid) <= token_budget:
+                    lo = mid
+                else:
+                    hi = mid
+            hi = lo
+        self._dsa_step_cap = hi
+        self._dsa_step_has_prompt = False
+        left = [hi] * tp
+        # A running prompt that yielded its owner's share last step goes first:
+        # its chunk comes out of that share before any other request's.
+        self._dsa_prepaid = set()
+        for r in self.running:
+            if (
+                getattr(r, "dsa_yield_step", -1) == self.current_step - 1
+                and r.num_computed_tokens < r.num_prompt_tokens
+            ):
+                rem = r.num_prompt_tokens - r.num_computed_tokens
+                left[getattr(r, "dsa_owner", 0)] -= dsa_dp.chunk_cost(
+                    min(rem, thr), r.num_computed_tokens
+                )
+                self._dsa_prepaid.add(r.request_id)
+        return left
+
+    def _dsa_owner_take(
+        self,
+        owner_left: list[float],
+        request: Request,
+        ctx: int,
+        num_new_tokens: int,
+        rem: int | None = None,
+    ) -> int:
+        """Tokens (at most ``num_new_tokens``) of the request's ``rem`` remaining
+        ones (default ``num_new_tokens``) that fit its owner's share.
+
+        The shares only balance the owners: until the step holds a prompt chunk,
+        a chunk is taken whole (within the step's token budget) whatever its
+        owner's share, so the step never stalls on an estimate of the shares."""
+        o = getattr(request, "dsa_owner", 0)
+        if request.request_id in self._dsa_prepaid:
+            return num_new_tokens
+        rem = num_new_tokens if rem is None else rem
+        n = self._dsa_cut(owner_left[o], ctx, num_new_tokens, rem)
+        if n <= 0 and not self._dsa_step_has_prompt:
+            n = self._dsa_cut(None, ctx, num_new_tokens, rem)
+        if n <= 0 and request.status == RequestStatus.RUNNING:
+            request.dsa_yield_step = self.current_step
+        return n
+
+    def _dsa_cut(self, left: float | None, ctx: int, want: int, rem: int) -> int:
+        """Tokens of a chunk (at most ``want`` of ``rem`` remaining) that fit an
+        owner's remaining DSA cost ``left`` (None: no cost bound). Prompt chunks
+        other than the last end on Mamba blocks: a cost cut goes to the nearest
+        block end (not the one below), so an owner lands within half a block of
+        its cap."""
+        from vllm.models.kimi_k3.nvidia.ops import dsa_dp
+
+        n = want if left is None else min(want, dsa_dp.max_tokens_for_cost(left, ctx))
+        if n < want and self.need_mamba_block_aligned_split:
+            bs = self.cache_config.block_size
+            up = -(-(ctx + n) // bs) * bs - ctx
+            if up - n <= bs // 2 and up <= want:
+                n = up
+        if n < rem and self.need_mamba_block_aligned_split:
+            bs = self.cache_config.block_size
+            n = max(0, (ctx + n) // bs * bs - ctx)
+        return n
+
+    def _ctx_cost(self, num_tokens: int, ctx: int) -> float:
+        """Cost in token units of ``num_tokens`` tokens after ``ctx`` computed
+        ones (SchedulerConfig.prefill_context_cost_c0)."""
+        return num_tokens * (1.0 + (ctx + 0.5 * num_tokens) / self.ctx_cost_c0)
+
+    def _ctx_cost_tokens(self, cost_left: float, ctx: int, first: bool) -> int:
+        """Most tokens after ``ctx`` computed ones that fit ``cost_left``; for
+        the step's first request at least the tokens that reach the next chunk
+        end the Mamba alignment keeps, so every step makes progress.
+
+        A first chunk that stops short of the next Mamba block end is aligned
+        down to 0 tokens by ``_mamba_block_aligned_split``. At long contexts one
+        block costs more than the time cap's step budget, so with only "at least
+        one token" every DP rank whose first runnable request is such a prompt
+        scheduled nothing, step after step (seen as a DEP12 replay stall)."""
+        a = 0.5 / self.ctx_cost_c0
+        b = 1.0 + ctx / self.ctx_cost_c0
+        n = int((math.sqrt(b * b + 4 * a * max(cost_left, 0.0)) - b) / (2 * a))
+        if not first:
+            return max(n, 0)
+        n = max(n, 1)
+        if getattr(self, "need_mamba_block_aligned_split", False):
+            bs = self.mamba_block_size
+            n = max(n, bs - ctx % bs)
+        return n
+
+    def _dsa_owner_charge(
+        self, owner_left: list[float], request: Request, ctx: int, num_new_tokens: int
+    ) -> None:
+        from vllm.models.kimi_k3.nvidia.ops import dsa_dp
+
+        if num_new_tokens > 0 and ctx < request.num_prompt_tokens:
+            self._dsa_step_has_prompt = True
+        if request.request_id in self._dsa_prepaid:
+            return
+        owner_left[getattr(request, "dsa_owner", 0)] -= dsa_dp.chunk_cost(
+            num_new_tokens, ctx
+        )
+
+    def _dsa_region_victims(self, request: Request) -> list[Request]:
+        """Preemption candidates (in running order) after ``request`` failed to
+        allocate: all running requests, or under DSA-DP with a full DSA region
+        the running requests of that owner (``request`` is one of them)."""
+        owner = self.kv_cache_manager.dsa_region_full_owner
+        if owner is None:
+            return self.running
+        return [r for r in self.running if getattr(r, "dsa_owner", 0) == owner]
+
+    def _dsa_local_hit_tokens(self, request: Request) -> int:
+        """Local prefix-cache hit of the request's current (salted) hashes."""
+        self.kv_cache_manager.dsa_bind(request)
+        _, n, _ = self.kv_cache_manager.coordinator.find_longest_cache_hit(
+            request.block_hashes, max(request.num_prompt_tokens - 1, 0)
+        )
+        return n
+
+    def _assign_dsa_owner(self, request: Request) -> None:
+        """DSA-DP (models/kimi_k3/nvidia/ops/dsa_dp.py): pick the owner card of the
+        request in its TP group and salt its prefix-cache hashes with it, so it only
+        reuses KV its owner wrote. A request whose prefix sits in some card's local
+        cache (a long one: at least 32K tokens or half the prompt) goes to that card;
+        any other goes to the card with the least queued DSA work."""
+        from vllm.models.kimi_k3.nvidia.ops import dsa_dp
+
+        tp = self._dsa_dp_tp()
+        if not tp:
+            return
+        if self._dsa_load is not None:
+            self._assign_dsa_owner_by_prefix(request, tp)
+            return
+        base_salt = request.cache_salt or ""
+        owner, best = -1, 0
+        sid = getattr(request, "session_id", None)
+        if sid:
+            owner = dsa_dp.owner_of(sid, tp)
+            dsa_dp.count_admission(True)
+            request.dsa_owner = owner
+            request.cache_salt = f"{base_salt}|dsadp{owner}"
+            request.block_hashes = []
+            request.update_block_hashes()
+            self.kv_cache_manager.dsa_bind(request)
+            return
+        if self.kv_cache_manager.enable_caching:
+            for o in range(tp):
+                request.cache_salt = f"{base_salt}|dsadp{o}"
+                request.block_hashes = []
+                request.update_block_hashes()
+                request.dsa_owner = o
+                hit = self._dsa_local_hit_tokens(request)
+                if hit > best:
+                    owner, best = o, hit
+        if owner < 0 or best < min(32768, request.num_prompt_tokens // 2):
+            load = [0.0] * tp
+            for r in self.requests.values():
+                rem = r.num_prompt_tokens - r.num_computed_tokens
+                if rem > 0:
+                    load[getattr(r, "dsa_owner", 0)] += dsa_dp.chunk_cost(
+                        rem, r.num_computed_tokens
+                    )
+            owner = min(range(tp), key=load.__getitem__)
+            dsa_dp.count_admission(False)
+        else:
+            dsa_dp.count_admission(True)
+        request.dsa_owner = owner
+        request.cache_salt = f"{base_salt}|dsadp{owner}"
+        request.block_hashes = []
+        request.update_block_hashes()
+        self.kv_cache_manager.dsa_bind(request)
+
+    def _assign_dsa_owner_by_prefix(self, request: Request, tp: int) -> None:
+        """``dsa_dp.PREFIX_OWNER`` (per-card DSA regions): DEP-like
+        owner choice. DSA KV does not depend on the card holding it, so the hashes
+        are not salted and Mooncake keys are owner-independent: any owner reuses a
+        prefix through the shared store. The owner is the card with the least
+        queued DSA prompt cost (``_dsa_load``), then the fewest live requests; a
+        GPU prefix hit does not pull a request onto a card (AgentX sessions share
+        prefixes, which would pile them onto one card)."""
+        params = request.kv_transfer_params or {}
+        remote = params.get("remote_dsa_owner")
+        load = self._dsa_load
+        assert load is not None
+        # Live requests break ties: on a decode engine (P/D) every prompt cost is
+        # 0 once its KV is loaded, and decode steps pad every card to the busiest
+        # owner's request count.
+        live = self._dsa_live
+        if remote is not None:
+            # P/D: only the card paired with the prefiller's owner pulls its DSA KV.
+            owner = int(remote) * tp // int(params.get("tp_size", tp))
+        else:
+            # Equal cards (e.g. an idle prefiller) take turns, not card 0 first.
+            start = sum(self._dsa_admits)
+            owner = min(range(tp), key=lambda o: (load[o], live[o], (o - start) % tp))
+        admits = self._dsa_admits
+        admits[owner] += 1
+        if sum(admits) % 500 == 0:
+            logger.info(
+                "DSA-DP owner: admissions per card %s, queued DSA cost per card %s",
+                admits,
+                load,
+            )
+        request.dsa_owner = owner
+        self.kv_cache_manager.dsa_bind(request)
+        self._dsa_load_update(request)
+
+    def _dsa_load_update(self, request: Request) -> None:
+        """Re-book ``request``'s queued DSA prompt cost (the cost of its
+        remaining prompt, 0 once finished) in its owner's ``_dsa_load``."""
+        from vllm.models.kimi_k3.nvidia.ops import dsa_dp
+
+        rem = request.num_prompt_tokens - request.num_computed_tokens
+        cost = (
+            0
+            if rem <= 0 or request.is_finished()
+            else int(dsa_dp.chunk_cost(rem, request.num_computed_tokens))
+        )
+        old = getattr(request, "dsa_load", 0)
+        if cost != old:
+            assert self._dsa_load is not None
+            self._dsa_load[request.dsa_owner] += cost - old
+            request.dsa_load = cost
+        live = 0 if request.is_finished() else 1
+        if live != getattr(request, "dsa_live", 0):
+            self._dsa_live[request.dsa_owner] += live - getattr(request, "dsa_live", 0)
+            request.dsa_live = live
 
     def add_request(self, request: Request) -> None:
         existing = self.requests.get(request.request_id)
@@ -2943,8 +5048,10 @@ class Scheduler(SchedulerInterface):
         else:
             if request.resumable:
                 request.streaming_queue = deque()
+            self._assign_dsa_owner(request)
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
+            self.kv_cache_manager.prepare_conversation_turn(request)
             if self.spec_decode_metrics_level != "none":
                 request.spec_decode_metrics = RequestSpecDecodeMetrics.new(
                     self.num_spec_tokens
@@ -3026,14 +5133,288 @@ class Scheduler(SchedulerInterface):
 
         return valid_requests
 
+    # Service floor of the HRRN ratio: any admission costs about one chunk.
+    _HRRN_MIN_SERVICE_TOKENS = 512
+
+    def _k31_spf_key(self, r: Request) -> tuple[int, float, float]:
+        """K31_PREFILL_SPF: admission rank, smaller first.
+
+        Past the token guard: (0, arrival); otherwise (1, remaining non-hit
+        prompt tokens, arrival)."""
+        mark = self._k31_spf_mark.setdefault(r.request_id, self._k31_spf_proc)
+        if self._k31_spf_proc - mark >= _K31_PREFILL_SPF_GUARD_TOKENS:
+            return (0, r.arrival_time, 0.0)
+        if self._holds_kv_blocks(r):
+            left = r.num_tokens - r.num_computed_tokens
+        else:
+            hit = (
+                self.connector.peek_external_hit(r)
+                if self.connector is not None
+                else None
+            )
+            if hit is not None:
+                self._hrrn_hits[r.request_id] = hit
+            else:
+                hit = self._hrrn_hits.get(r.request_id, 0)
+            left = r.num_tokens - max(r.num_computed_tokens, hit)
+        return (1, float(max(left, 1)), r.arrival_time)
+
+    def _k31_spf_order(self) -> None:
+        """K31_PREFILL_SPF: sort waiting and kv_holding_waiting by _k31_spf_key.
+
+        Every request gets its guard mark on its first ranking."""
+        for queue in (self.waiting, self.kv_holding_waiting):
+            if not isinstance(queue, FCFSRequestQueue) or not queue:
+                continue
+            ordered = sorted(queue, key=self._k31_spf_key)
+            queue.clear()
+            queue.extend(ordered)
+
+    def _k31_spf_pick(self, request_queue):
+        """K31_PREFILL_SPF: admit from whichever of kv_holding_waiting / waiting
+        has the head that ranks first.
+
+        Without SPF kv_holding_waiting always goes first; PAUSED_NEW keeps
+        kv-holding requests only."""
+        if (
+            request_queue is self.kv_holding_waiting
+            and request_queue
+            and self.waiting
+            and self._pause_state == PauseState.UNPAUSED
+            and self._k31_spf_key(self.waiting.peek_request())
+            < self._k31_spf_key(request_queue.peek_request())
+        ):
+            return self.waiting
+        return request_queue
+
+    def _k31_num_blocked_waiting(self) -> int:
+        """K31_LPT_COMPUTABLE: waiting requests no step can compute yet (an
+        async KV lookup in flight, or a connector load not finished)."""
+        n = 0
+        finished = self.finished_recving_kv_req_ids
+        for r in self.kv_holding_waiting:
+            if (
+                r.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                and r.request_id not in finished
+            ):
+                n += 1
+        connector = self.connector
+        in_flight = (
+            getattr(connector, "lookup_in_flight", None)
+            if connector is not None
+            else None
+        )
+        if in_flight is not None:
+            for r in self.waiting:
+                if in_flight(r):
+                    n += 1
+        return n
+
+    def _hrrn_order_waiting(self) -> None:
+        """Order the waiting queue by HRRN (SchedulerConfig.prefill_hrrn):
+        highest wait / uncached work first (the response ratio
+        (wait + service) / service is monotonic in it), arrival order among
+        ties; requests past ``prefill_hrrn_max_wait_s`` lead in arrival order,
+        which bounds the wait of long prefills."""
+        waiting = self.waiting
+        if len(waiting) < 2 or not isinstance(waiting, FCFSRequestQueue):
+            return
+        now = time.time()
+        max_wait = self.scheduler_config.prefill_hrrn_max_wait_s
+        hits = self._hrrn_hits
+
+        def key(r: Request) -> tuple[int, float, float]:
+            wait = max(0.0, now - r.arrival_time)
+            if wait >= max_wait:
+                return (0, r.arrival_time, 0.0)
+            hit = (
+                self.connector.peek_external_hit(r)
+                if self.connector is not None
+                else None
+            )
+            if hit is not None:
+                hits[r.request_id] = hit
+            else:
+                hit = hits.get(r.request_id, 0)
+            left = r.num_tokens - max(r.num_computed_tokens, hit)
+            return (
+                1,
+                -wait / max(left, self._HRRN_MIN_SERVICE_TOKENS),
+                r.arrival_time,
+            )
+
+        ordered = sorted(waiting, key=key)
+        waiting.clear()
+        waiting.extend(ordered)
+
+    def _small_first_long(self, request: Request) -> bool:
+        """Whether a running request is a long prompt for small-first
+        scheduling: a prompt chunk (no drafts, no encoder inputs) with more
+        than ``prefill_small_first_tokens`` prompt tokens left."""
+        return (
+            request.num_prompt_tokens - request.num_computed_tokens
+            > self.small_first_tokens
+            and not request.spec_token_ids
+            and not request.has_encoder_inputs
+        )
+
+    def _small_first_is_due(self, request: Request, now: float) -> bool:
+        cfg = self.scheduler_config
+        if now - request.arrival_time >= cfg.prefill_small_first_max_wait_s:
+            return True
+        max_steps = cfg.prefill_small_first_max_defer_steps
+        return (
+            max_steps > 0
+            and self._small_first_cut_steps.get(request.request_id, 0) >= max_steps
+        )
+
+    def _small_first_due_running(self) -> Request | None:
+        """The oldest running long prompt that is due (anti-starvation): it is
+        scheduled in its running-queue place this step. At most one per step,
+        so an overloaded engine does not fall back to FCFS for every long
+        prompt at once."""
+        now = time.time()
+        due = [
+            r
+            for r in self.running
+            if self._small_first_long(r) and self._small_first_is_due(r, now)
+        ]
+        return min(due, key=lambda r: r.arrival_time) if due else None
+
+    def _small_first_order_waiting(self) -> None:
+        """Small-first without HRRN: stable order of the waiting queue with
+        requests of at most ``prefill_small_first_tokens`` uncached prompt
+        tokens (the KV connector's peeked hit counts as cached) and due
+        requests first."""
+        waiting = self.waiting
+        if len(waiting) < 2 or not isinstance(waiting, FCFSRequestQueue):
+            return
+        now = time.time()
+        hits = self._hrrn_hits
+
+        def deferred(r: Request) -> bool:
+            hit = (
+                self.connector.peek_external_hit(r)
+                if self.connector is not None
+                else None
+            )
+            if hit is not None:
+                hits[r.request_id] = hit
+            else:
+                hit = hits.get(r.request_id, 0)
+            left = r.num_tokens - max(r.num_computed_tokens, hit)
+            return left > self.small_first_tokens and not self._small_first_is_due(
+                r, now
+            )
+
+        ordered = sorted(waiting, key=deferred)
+        waiting.clear()
+        waiting.extend(ordered)
+
+    def _small_first_fill(
+        self,
+        later: list[tuple[Request, int, float | None]],
+        scheduled_running_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+        dp_pull_reqs: dict[str, tuple[Request, int]],
+        token_budget: int,
+        input_budget: int,
+        ctx_left: float | None,
+        draft_slots: int,
+        long_prefill_token_threshold: int,
+        defer_dp_pull: bool,
+    ) -> tuple[int, int, float | None, bool, bool]:
+        """Schedule the long prompts the running loop skipped (small-first)
+        with the budget left after the waiting queue, in running order, with
+        the running loop's chunk rules (long-prefill threshold, cost budget,
+        Mamba alignment, prefill lookahead) and its DP pull-up booking. No
+        preemption: a chunk whose KV slots do not fit waits a step. Returns
+        (token_budget, input_budget, ctx_left, prefill_scheduled,
+        drafts_needed)."""
+        prefill_scheduled = drafts_needed = False
+        for request, budget_then, ctx_then in later:
+            if request.status != RequestStatus.RUNNING or (
+                request.request_id in num_scheduled_tokens
+            ):
+                continue  # preempted later in the step
+            ctx = request.num_computed_tokens
+            num_unclipped = (
+                request.num_tokens_with_spec + request.num_output_placeholders - ctx
+            )
+            num_stock = num_unclipped
+            if 0 < long_prefill_token_threshold < num_stock:
+                num_stock = long_prefill_token_threshold
+
+            def chunk(n: int, tokens: int, cost: float | None, room: int) -> int:
+                n = min(n, tokens, room)
+                if cost is not None:
+                    n = min(
+                        n, self._ctx_cost_tokens(cost, ctx, not num_scheduled_tokens)
+                    )
+                return self._dp_pull_chunk(request, n, tokens) if n > 0 else 0
+
+            num_new_tokens = chunk(
+                num_stock, token_budget, ctx_left, input_budget - draft_slots
+            )
+            # Its chunk in running order (the budgets when it was skipped).
+            if num_new_tokens < chunk(num_stock, budget_then, ctx_then, budget_then):
+                rid = request.request_id
+                self._small_first_cut_steps[rid] = (
+                    self._small_first_cut_steps.get(rid, 0) + 1
+                )
+            if num_new_tokens <= 0:
+                continue
+            request_id = request.request_id
+            if defer_dp_pull and num_unclipped > long_prefill_token_threshold:
+                # DP prefill pull-up booking, as in the running loop.
+                req_to_new_blocks[request_id] = (
+                    self.kv_cache_manager.empty_kv_cache_blocks
+                )
+                dp_pull_reqs[request_id] = (request, num_unclipped)
+            else:
+                new_blocks = self.kv_cache_manager.allocate_slots(
+                    request,
+                    num_new_tokens,
+                    num_lookahead_tokens=self.num_lookahead_tokens,
+                )
+                if new_blocks is None:
+                    continue
+                req_to_new_blocks[request_id] = new_blocks
+            scheduled_running_reqs.append(request)
+            prefill_scheduled |= request.is_prefill_chunk
+            num_scheduled_tokens[request_id] = num_new_tokens
+            token_budget -= num_new_tokens
+            input_budget -= num_new_tokens + draft_slots
+            if ctx_left is not None:
+                ctx_left -= self._ctx_cost(num_new_tokens, ctx)
+            drafts_needed = drafts_needed or not self._drafts_unused(
+                request, ctx, num_new_tokens
+            )
+        return token_budget, input_budget, ctx_left, prefill_scheduled, drafts_needed
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        if request.request_id in self._same_step_loads:
+            self._same_step_loads.discard(request.request_id)
+            # Its step's output still lists the load in finished_recving.
+            self._same_step_landed.add(request.request_id)
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)
+        if self._dsa_load is not None:
+            self._dsa_load_update(request)
         self._inflight_prefills.discard(request)
+        self._load_ahead.discard(request)
+        self.kv_cache_manager.finish_conversation_turn(request)
+        self._connector_lookup_pending_since.pop(request.request_id, None)
+        self._connector_lookup_timed_out.discard(request.request_id)
+        self._hrrn_hits.pop(request.request_id, None)
+        self._k31_spf_mark.pop(request.request_id, None)
+        self._small_first_cut_steps.pop(request.request_id, None)
+        self._remote_kv_wait_since.pop(request.request_id, None)
         self._set_kv_fetch_stage(request, None)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
 
@@ -3084,7 +5465,12 @@ class Scheduler(SchedulerInterface):
         pool when an in-flight GPU step may still write them.
         """
         if self._request_blocks_can_be_freed(request):
-            self.kv_cache_manager.free(request)
+            if self.defer_block_free:
+                # Its last step has been processed: no GPU user is left.
+                with BLOCK_FREE_CLOCK.fenced():
+                    self.kv_cache_manager.free(request)
+            else:
+                self.kv_cache_manager.free(request)
             return
         blocks = self.kv_cache_manager.pop_blocks_for_free(request)
         if blocks:
@@ -3096,8 +5482,12 @@ class Scheduler(SchedulerInterface):
         """Release CoW copy retentions, deferring their return to the block
         pool while the step that runs the copy may still be in flight.
         """
-        if not self.defer_block_free or fence_seq <= self.processed_step_seq:
+        if not self.defer_block_free:
             self.kv_cache_manager.block_pool.free_blocks(blocks)
+            return
+        if fence_seq <= self.processed_step_seq:
+            with BLOCK_FREE_CLOCK.fenced():
+                self.kv_cache_manager.block_pool.free_blocks(blocks)
             return
         self.deferred_frees.append((fence_seq, blocks[::-1]))
 
@@ -3114,7 +5504,8 @@ class Scheduler(SchedulerInterface):
                 break
             _, blocks = self.deferred_frees.popleft()
             # Free in reverse order so that the tail blocks are evicted first.
-            self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+            with BLOCK_FREE_CLOCK.fenced():
+                self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
 
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""
@@ -3177,6 +5568,12 @@ class Scheduler(SchedulerInterface):
                 self.ec_connector is not None
                 and self.ec_connector.has_pending_push_work()
             )
+            # PFCP: while the DP engines run, an idle rank still schedules (it
+            # may host helper slices), and in-flight helpers need their output.
+            or (
+                self.pfcp is not None
+                and (self.pfcp.helper_ready or bool(self.pfcp.inflight_helpers))
+            )
         )
 
     def reset_prefix_cache(
@@ -3237,7 +5634,13 @@ class Scheduler(SchedulerInterface):
             )
             return True
 
-        if self.connector.reset_cache() is False:
+        reset_ok = self.connector.reset_cache()
+        # A connector reset may drop kept lookups (Mooncake store drops all of
+        # them, even when the reset RPC fails): restart the bounded lookup wait
+        # of every waiting request from its next, fresh lookup.
+        self._connector_lookup_pending_since.clear()
+        self._connector_lookup_timed_out.clear()
+        if reset_ok is False:
             return False
 
         if self.log_stats:
@@ -3397,6 +5800,19 @@ class Scheduler(SchedulerInterface):
             delay_free, kv_xfer_params = self.connector.request_finished_all_groups(
                 request, block_ids
             )
+        if (
+            kv_xfer_params
+            and self.block_hash_fn is not None
+            and kv_xfer_params.get("do_remote_prefill")
+        ):
+            # Hand the consumer this request's prompt block hashes, so it adopts
+            # them (after verifying) instead of hashing the prompt again.
+            kv_xfer_params = {
+                **kv_xfer_params,
+                **export_block_hashes(
+                    request, self.hash_block_size, self.block_hash_fn
+                ),
+            }
         return delay_free or partial_tail_delay, kv_xfer_params
 
     def _request_remaining_blocks(self, request: Request) -> int:
@@ -3415,9 +5831,21 @@ class Scheduler(SchedulerInterface):
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            # DSA-DP: a reservation in the shared pool; the request's own DSA
+            # region is checked when it allocates.
+            check_dsa_region=False,
         )
 
+    def set_kv_fetch_log(
+        self, log: Callable[[Request, str | None], None] | None
+    ) -> None:
+        """Observer of KV connector fetch stage changes (per-iteration log only;
+        it does not change scheduling)."""
+        self._kv_fetch_log = log
+
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
+        if self._kv_fetch_log is not None:
+            self._kv_fetch_log(request, stage)
         kv_fetch_stages = self._kv_fetch_stages
         if kv_fetch_stages is not None:
             prev_stage = kv_fetch_stages.pop(request, None)
@@ -3427,11 +5855,107 @@ class Scheduler(SchedulerInterface):
                 kv_fetch_stages[request] = stage
                 self._kv_fetch_counts[stage] += 1
 
-    def _inflight_prefill_reserved_blocks(self) -> int:
-        """Num blocks in-flight prefills still need to finish (their reservation)."""
+    def _dsa_region_load_fits(self, request: Request) -> bool:
+        """DSA-DP: whether ``request``'s owner region holds its whole sequence on
+        top of what the owner's in-flight loads still need. An async load that
+        is admitted into a region it cannot finish in would hold its blocks
+        while waiting for blocks that only another (equally stuck) load frees."""
+        coordinator = self.kv_cache_manager.coordinator
+        regions = coordinator.dsa_regions
+        owner = getattr(request, "dsa_owner", 0)
+        need = 0
+        others = (req for req in self._inflight_prefills if req is not request)
+        for req in itertools.chain((request,), others):
+            if req is request or getattr(req, "dsa_owner", 0) == owner:
+                self._request_remaining_blocks(req)
+                need += coordinator.last_num_region_blocks
+        return need <= regions.get_num_free_blocks_of(owner)
+
+    def _inflight_prefill_reserved_blocks(self, exclude: Request | None = None) -> int:
+        """Num blocks in-flight prefills other than ``exclude`` still need to
+        finish (their reservation)."""
         return sum(
-            self._request_remaining_blocks(req) for req in self._inflight_prefills
+            self._request_remaining_blocks(req)
+            for req in self._inflight_prefills
+            if req is not exclude
         )
+
+    def _release_loaded_for_liveness(
+        self, head: Request, skipped_kv_holding: deque[Request]
+    ) -> list[Request]:
+        """K31 liveness backstop. Nothing runs and ``head`` (KV-holding) cannot
+        allocate: give the newest loaded waiting requests' blocks back until
+        ``head``'s whole remainder fits. Their loaded KV was cached when the load
+        finished, so a later admission re-hits it (bitwise the same KV).
+        Requests still loading are never released (a late transfer may write
+        their blocks). Returns the released requests, removed from both queues.
+        """
+        pool = self.kv_cache_manager.block_pool
+        # The modelled need can undercount (hybrid / slot groups): the head's
+        # failed allocation is the ground truth, so at least one request is
+        # released per stalled step even when the count says it should fit.
+        need = self._request_remaining_blocks(head) + self._spec_decode_step_blocks
+        free = pool.get_num_free_blocks()
+        candidates = [
+            r
+            for r in itertools.chain(skipped_kv_holding, self.kv_holding_waiting)
+            if r is not head
+            and r.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and r.num_computed_tokens > 0
+            and r.num_in_flight_tokens == 0
+            and r.request_id not in self._same_step_preempted
+        ]
+        candidates.sort(key=lambda r: r.arrival_time, reverse=True)
+        released: list[Request] = []
+        free_before = free
+        for r in candidates:
+            if released and free >= need:
+                break
+            self._release_loaded_request(r)
+            released.append(r)
+            free = pool.get_num_free_blocks()
+        if released:
+            ids = {id(r) for r in released}
+            kept = [r for r in skipped_kv_holding if id(r) not in ids]
+            skipped_kv_holding.clear()
+            skipped_kv_holding.extend(kept)
+            in_queue = [r for r in self.kv_holding_waiting if id(r) in ids]
+            if in_queue:
+                self.kv_holding_waiting.remove_requests(in_queue)
+            self.num_liveness_released_reqs += len(released)
+            self.num_liveness_released_blocks += free - free_before
+            logger.warning(
+                "K31 KV liveness released %d loaded waiting requests (%d blocks) "
+                "so %s can run (need %d, free %d -> %d, running 0).",
+                len(released),
+                free - free_before,
+                head.request_id,
+                need,
+                free_before,
+                free,
+            )
+        return released
+
+    def _release_loaded_request(self, request: Request) -> None:
+        """Free a loaded (not running) waiting request's blocks; it re-enters
+        as a fresh request (like a preemption, which only running requests get).
+        """
+        if self.aux_output_connector is not None:
+            self.aux_output_connector.request_finished(request)
+        self._free_request_blocks(request)
+        self.encoder_cache_manager.free(request)
+        self._pending_encoder_input_ids.pop(request.request_id, None)
+        self._inflight_prefills.discard(request)
+        self._load_ahead.discard(request)
+        self.deferred_waiting.discard(request)
+        self._remote_kv_wait_since.pop(request.request_id, None)
+        self._set_kv_fetch_stage(request, None)
+        request.num_computed_tokens = 0
+        request.replay_start = 0
+        if self.pfcp is not None:
+            self.pfcp.drop(request.request_id)
+        if self._dsa_load is not None:
+            self._dsa_load_update(request)
 
     def _load_restores_replay_window(self, request: Request) -> bool:
         """Whether the KV connector's load for ``request`` restores every DSV41
@@ -3491,6 +6015,11 @@ class Scheduler(SchedulerInterface):
                 # (Freed blocks are re-recorded for zeroing when
                 # reallocated, so the skipped blocks need no handling.)
                 self.kv_cache_manager.free(request)
+                # It holds nothing now, so it no longer reserves the blocks of
+                # an in-flight prefill: kept in the set, its full sequence would
+                # be reserved against every later async load, its own retry
+                # included, and they could never be admitted.
+                self._inflight_prefills.discard(request)
 
             self.failed_recving_kv_req_ids.remove(request.request_id)
         else:
@@ -3522,7 +6051,19 @@ class Scheduler(SchedulerInterface):
             request_id = request.request_id
             if request_id not in self.finished_recving_kv_req_ids:
                 logger.debug("%s is still in WAITING_FOR_REMOTE_KVS state.", request_id)
+                now = time.monotonic()
+                since = self._remote_kv_wait_since.setdefault(request_id, now)
+                if since > 0 and now - since > KV_CONNECTOR_LOAD_WARN_S:
+                    # Warn once (a negative mark): no silent wait.
+                    self._remote_kv_wait_since[request_id] = -1.0
+                    logger.warning(
+                        "Request %s has waited %.0f s for its KV connector load "
+                        "(no finished/failed report yet).",
+                        request_id,
+                        now - since,
+                    )
                 return False
+            self._remote_kv_wait_since.pop(request_id, None)
             # Promote request to waiting or preempted.
             self._update_waiting_for_remote_kv(request)
             if request.num_preemptions:
@@ -3565,6 +6106,10 @@ class Scheduler(SchedulerInterface):
 
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
+            if req_id in self._same_step_landed:
+                # A same-step load: its request already computed over it.
+                self._same_step_landed.discard(req_id)
+                continue
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
             req = self.requests[req_id]
@@ -3686,7 +6231,30 @@ class Scheduler(SchedulerInterface):
     def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique."""
         affected_req_ids: set[str] = set()
-        for req_id in failed_req_ids:
+        # A request computed in its admission step over a load that failed: drop
+        # that step's output; with recompute, preempt it. Its workers already
+        # hold it at the end of its prompt (their num_computed_tokens, Mamba
+        # running state and token ids from the hit on), so it cannot continue
+        # from its local hit as a running request: like a failed async load, it
+        # is admitted again, as a new request.
+        same_step_failed: set[str] = set()
+        for req_id in failed_req_ids & self._same_step_loads:
+            self._same_step_loads.discard(req_id)
+            request = self.requests.get(req_id)
+            if request is None or request.status != RequestStatus.RUNNING:
+                continue
+            same_step_failed.add(req_id)
+            self._same_step_landed.add(req_id)
+            if self.recompute_kv_load_failures:
+                logger.warning(
+                    "Same-step KV load of request %s failed: preempting it to "
+                    "recompute",
+                    req_id,
+                )
+                self.running.remove(request)
+                self._preempt_request(request, time.monotonic(), drop_stale_output=True)
+                self._same_step_preempted.add(req_id)
+        for req_id in failed_req_ids - same_step_failed:
             request = self.requests.get(req_id)
             if (
                 request is not None
@@ -3696,7 +6264,9 @@ class Scheduler(SchedulerInterface):
                 if self.recompute_kv_load_failures:
                     request.num_computed_tokens = 0
                     self.failed_recving_kv_req_ids.add(req_id)
-        return set() if self.recompute_kv_load_failures else affected_req_ids
+        if self.recompute_kv_load_failures:
+            return same_step_failed
+        return affected_req_ids | same_step_failed
 
     def _handle_invalid_blocks(
         self, invalid_block_ids: set[int], num_scheduled_tokens: dict[str, int]
@@ -3779,3 +6349,16 @@ class Scheduler(SchedulerInterface):
         self.failed_recving_kv_req_ids |= async_failed_req_ids
         # Return sync affected IDs to skip in update_from_output
         return sync_failed_req_ids
+
+
+def _loads_remote_kv(request: Request) -> bool:
+    """Whether the request's prompt KV is (to be) loaded, not computed, here."""
+    return request.status == RequestStatus.WAITING_FOR_REMOTE_KVS or (
+        request.num_computed_tokens == 0
+        and bool((request.kv_transfer_params or {}).get("do_remote_prefill"))
+    )
+
+
+def _decodes_here(request: Request) -> bool:
+    """Whether the request's decode runs on this engine (not P/D remote decode)."""
+    return not (request.kv_transfer_params or {}).get("do_remote_decode")

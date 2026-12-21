@@ -15,6 +15,7 @@ forward ...`, one process per GPU.
 
 import argparse
 import json
+import math
 import os
 import socket
 from dataclasses import asdict
@@ -181,6 +182,7 @@ def run_case(runner, case: BenchCase, args: argparse.Namespace) -> dict[str, Any
         rng,
         dcp_size,
         lookahead,
+        kv_config=kv_config,
     )
     zero_kv_blocks(kv_caches, attn_groups, batch, kv_config.num_blocks)
     profile_prefix = None
@@ -278,6 +280,11 @@ def main(args: argparse.Namespace) -> None:
                 f"eager rel rms {rank0['graph_vs_eager']['relative_rms']:.1e}",
                 flush=True,
             )
+            rel_rms = rank0["graph_vs_eager"]["relative_rms"]
+            if not math.isfinite(rel_rms):
+                # Non-finite outputs change data-dependent kernel timing (routing,
+                # top-k): this case's latency is not a valid measurement.
+                print(f"[forward] {case.name}: INVALID non-finite output", flush=True)
             if profile := rank0.get("profile"):
                 from vllm.benchmarks.forward.profile import format_summary
 

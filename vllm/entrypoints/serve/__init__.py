@@ -39,6 +39,16 @@ def register_vllm_serve_api_routers(app: FastAPI):
 
     attach_tokenize_router(app)
 
+    from vllm.v1.spec_decode.spec_mode import armed_env
+
+    if armed_env():
+        # Runtime spec-mode switch (synthetic <-> standard): POST /v1/spec_mode.
+        from vllm.entrypoints.serve.spec_mode.api_router import (
+            attach_router as attach_spec_mode_router,
+        )
+
+        attach_spec_mode_router(app)
+
 
 def register_vllm_dev_api_routers(app: FastAPI):
     logger.warning(

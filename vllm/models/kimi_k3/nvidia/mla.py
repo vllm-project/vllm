@@ -35,7 +35,6 @@ import math
 from typing import TYPE_CHECKING, cast
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from vllm import _custom_ops as ops
@@ -77,7 +76,7 @@ from vllm.model_executor.layers.quantization import (
 from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding, get_rope
 from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
 from vllm.models.common.ops import fused_q_kv_rmsnorm
-from vllm.models.kimi_k3.nvidia.low_latency_gemm import try_low_latency_gemm
+from vllm.models.kimi_k3.nvidia.low_latency_gemm import low_latency_linear
 from vllm.models.kimi_k3.nvidia.ops.fused_mla_key_concat_kv_cache import (
     fused_mla_decode_q_concat_kv_cache_insert,
     fused_mla_key_concat_ds_mla_insert,
@@ -156,6 +155,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         self.kv_lora_rank = kv_lora_rank
         self.use_output_gate = use_output_gate
         self.non_causal_multi_token_decode = non_causal_multi_token_decode
+        # DSpark drafter layers under the specialized decode: the fast DCP attention
+        # (specialized_decode.cutedsl.draft.attention), set after the weights load.
+        self.draft_dcp = None
         # Latent "head" seen by the attention kernel / KV cache.
         self.head_size = kv_lora_rank + qk_rope_head_dim
         self.scale = self.qk_head_dim**-0.5
@@ -380,9 +382,17 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 and self.kv_cache_dtype != "fp8_ds_mla"
                 else dtype
             )
+            device = next(self.kv_b_proj.parameters()).device
+            if device.type == "meta":
+                # Online quantization creates the weights on meta; the DCP
+                # symmetric-memory buffers need the real device.
+                device = torch.device(
+                    current_platform.device_type,
+                    torch.accelerator.current_device_index(),
+                )
             self.dcp_manager = MLADCPManager(
                 vllm_config=vllm_config,
-                device=next(self.kv_b_proj.parameters()).device,
+                device=device,
                 num_heads=self.num_local_heads,
                 query_head_dim=self.head_size,
                 output_head_dim=self.kv_lora_rank,
@@ -414,6 +424,8 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]
         self.kv_cache = kv_cache.squeeze(1)
+        if self.draft_dcp is not None:  # the DSpark drafter's fast DCP attention
+            self.draft_dcp.bind(self._attn_read_kv_cache())
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend
@@ -435,6 +447,11 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             state_content_bytes=656 if self.kv_cache_dtype == "fp8_ds_mla" else None,
             non_causal_multi_token_decode=self.non_causal_multi_token_decode,
         )
+
+    def dwdp_resident_linears(self) -> list[nn.Module]:
+        """``process_weights_after_loading`` reads ``kv_b_proj`` whole: construction-
+        time non-expert DWDP keeps it resident."""
+        return [self.kv_b_proj]
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
         """Absorb ``kv_b_proj`` into decode-time ``W_UK_T`` / ``W_UV`` bmm weights.
@@ -507,12 +524,6 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
     # ------------------------------------------------------------------
     # Forward
     # ------------------------------------------------------------------
-    def _unquantized_gemm(
-        self, hidden_states: torch.Tensor, weight: torch.Tensor
-    ) -> torch.Tensor:
-        out = try_low_latency_gemm(hidden_states, weight)
-        return out if out is not None else F.linear(hidden_states, weight)
-
     def _apply_q_lora_attention(
         self,
         positions: torch.Tensor,
@@ -522,6 +533,12 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
         """Expand q-LoRA output and run attention."""
         q_lora_rank = self.q_lora_rank
         assert q_lora_rank is not None
+        if self.draft_dcp is not None:
+            # DSpark drafter layers under the specialized decode: the fused query
+            # kernel from the in-projection rows (None: not covered).
+            attn_out = self.draft_dcp.attend_projected(self, positions, qkv_lora)
+            if attn_out is not None:
+                return attn_out
         q_c, kv_c, k_pe = qkv_lora.split(
             [q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
         )
@@ -567,9 +584,9 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 lambda: self._apply_q_lora_attention(
                     positions,
                     hidden_states,
-                    self._unquantized_gemm(hidden_states, qkv_a_weight),
+                    low_latency_linear(hidden_states, qkv_a_weight),
                 ),
-                lambda: self._unquantized_gemm(hidden_states, gate_weight),
+                lambda: low_latency_linear(hidden_states, gate_weight),
                 start_event,
                 end_event,
                 self.aux_stream,
@@ -630,7 +647,10 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
             attn_out = _gate_sigmoid_mul(attn_out, gate)
 
         if self.gemm_rs_ar is not None and self.gemm_rs_ar.should_run(attn_out):
-            return self.gemm_rs_ar.apply(attn_out, self.o_proj)
+            # Hand back the workspace view (bitwise; no copy): the decoder layer
+            # consumes it before the next GEMM-AR, and copies it only where it
+            # keeps it (AttnRes block-write layers).
+            return self.gemm_rs_ar.apply(attn_out, self.o_proj, copy_out=False)
 
         return self.o_proj(attn_out)[0]
 
@@ -712,6 +732,10 @@ class MultiHeadLatentAttention(nn.Module, AttentionLayerBase):
                 cos_sin_cache,
                 slot_mapping[:num_mqa_tokens],
             )
+            if self.draft_dcp is not None and self.draft_dcp.attend(
+                self, mqa_q, attn_metadata, attn_out[:num_mqa_tokens]
+            ):
+                return
             if self.dcp_world_size > 1:
                 assert self.dcp_manager is not None
                 assert self.dcp_manager.query_gather is not None

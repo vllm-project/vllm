@@ -456,6 +456,14 @@ class TritonAttentionImpl(AttentionImpl):
         k_scale_off_f32 = base_off_f32 + to_f32_units(hs)
         v_scale_off_f32 = base_off_f32 + to_f32_units(padded_hs + hs)
 
+        # K3.1 dev: initialized to 1.0 as before unless the extensible KV cache
+        # is on (it backs only a prefix of num_blocks during warmup; upstream
+        # drops the fill, each scale is written with its token before any
+        # unmasked read).
+        from vllm.config import get_current_vllm_config
+
+        cache_config = get_current_vllm_config().cache_config
+        fill_scales = not cache_config.enable_extensible_kv_cache
         # K scales (first content half)
         self._k_scale_cache = torch.as_strided(
             base_f32,
@@ -463,7 +471,8 @@ class TritonAttentionImpl(AttentionImpl):
             stride=(block_f32, slot_f32, head_f32),
             storage_offset=k_scale_off_f32,
         )
-        self._k_scale_cache.fill_(1.0)
+        if fill_scales:
+            self._k_scale_cache.fill_(1.0)
 
         # V scales (second content half)
         self._v_scale_cache = torch.as_strided(
@@ -472,7 +481,8 @@ class TritonAttentionImpl(AttentionImpl):
             stride=(block_f32, slot_f32, head_f32),
             storage_offset=v_scale_off_f32,
         )
-        self._v_scale_cache.fill_(1.0)
+        if fill_scales:
+            self._v_scale_cache.fill_(1.0)
 
     def fused_output_quant_supported(self, quant_key: QuantKey):
         return quant_key == kFp8StaticTensorSym

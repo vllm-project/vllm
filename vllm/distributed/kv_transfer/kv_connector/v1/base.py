@@ -48,6 +48,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -194,6 +195,16 @@ class KVConnectorBase_V1(ABC):
         """
         return False
 
+    @classmethod
+    def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
+        """How the connector's workers reach the device KV cache, as
+        `KVCacheAccess` flags, which decide how the extensible KV cache
+        allocates it, or whether it can be used: e.g. `REGISTERS` if they
+        register it with a UCX or RDMA engine, which requires each segment to
+        be backed by a single physical allocation. Defaults to `IN_PROCESS`.
+        """
+        return KVCacheAccess.IN_PROCESS
+
     @property
     def requires_kv_delivery(self) -> bool:
         """Whether this connector hands off KV that must be reliably delivered.
@@ -329,6 +340,18 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def finalize_loaded_kv(self, metadata: KVConnectorMetadata) -> None:
+        """Finish, in place and on the current stream, loads that completed in
+        earlier steps. The V2 model runner calls it at the top of every
+        non-dummy step, before it zeroes new blocks, applies copy-on-write
+        copies and runs the forward.
+
+        Args:
+            metadata: This step's connector metadata.
+
+        """
+        return
+
     @abstractmethod
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         """Start loading the KV cache from the connector to vLLM's paged
@@ -443,6 +466,26 @@ class KVConnectorBase_V1(ABC):
         """
         return set()
 
+    def poll_finished_recving(self) -> set[str]:
+        """Drain async loads that finished cleanly since the last drain.
+
+        Called by the worker right before it sends a step's output, possibly
+        from an output thread concurrently with `get_transfer_results()`, so
+        the scheduler sees a finished load on the earliest output. Executors
+        may never call it: until it is first called, an implementation must
+        keep reporting every load through `get_transfer_results()`.
+
+        Must be thread-safe, non-blocking, free of CUDA calls, must not raise
+        and must not read the bound connector metadata. Each load is reported
+        exactly once per worker, here or in-band, never both. A load with any
+        failure is not reported here; it stays in-band with its load errors.
+
+        Returns:
+            IDs of requests whose async load fully finished without error.
+
+        """
+        return set()
+
     def shutdown(self):
         """Shutdown the connector. This is called when the worker process
         is shutting down to ensure that all the async operations are
@@ -490,7 +533,11 @@ class KVConnectorBase_V1(ABC):
     def bind_kv_cache_manager(self, kv_cache_manager: "KVCacheManager") -> None:
         """Bind the scheduler's cache manager after it has been constructed."""
         self._kv_cache_manager = kv_cache_manager
-        self.bind_gpu_block_pool(kv_cache_manager.block_pool)
+        # DSA-DP KV regions: block ids span the shared pool and every region.
+        regions = getattr(kv_cache_manager, "dsa_regions", None)
+        self.bind_gpu_block_pool(
+            kv_cache_manager.block_pool if regions is None else regions.by_block_id
+        )
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         """Bind the GPU block pool to the connector for per-GPU block status tracking.
@@ -511,6 +558,11 @@ class KVConnectorBase_V1(ABC):
         every transfer group.
         """
         return self._kv_cache_config.prefix_cacheable_group_ids
+
+    def peek_external_hit(self, request: "Request") -> int | None:
+        """External-hit tokens of ``request``'s finished lookup, if one is at
+        hand; never starts, consumes or drops a lookup (a scheduling hint)."""
+        return None
 
     @abstractmethod
     def get_num_new_matched_tokens(
@@ -610,6 +662,31 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def on_request_arrival(self, request: "Request") -> None:
+        """Called when a new request arrives at the engine core, before the
+        scheduler has it (``EngineCore.preprocess_add_request``).
+
+        In a multiprocess engine this runs on the engine core's input thread,
+        concurrently with ``schedule()`` and every other scheduler-side
+        method, so an override must be thread-safe, must not block, and must
+        not touch scheduler state. It lets a connector start work for the
+        request (e.g. a cache lookup) while the engine core is busy. Every
+        call is followed on the scheduler thread by ``on_new_request`` if the
+        scheduler takes the request in, and then always by
+        ``on_request_arrival_handled``. Raising rejects the request. The
+        default implementation is a no-op.
+        """
+        return
+
+    def on_request_arrival_handled(self, request: "Request") -> None:
+        """Called on the scheduler thread once an arrived request was handled:
+        added (``on_new_request`` ran first), rejected, or merged into an
+        existing request. A connector releases here whatever
+        ``on_request_arrival`` set up for a request that ``on_new_request``
+        never saw. The default implementation is a no-op.
+        """
+        return
+
     def on_new_request(self, request: "Request") -> None:
         """Called by the scheduler when a new request is added.
 
@@ -626,6 +703,43 @@ class KVConnectorBase_V1(ABC):
                 connectors output.
 
         """
+        return
+
+
+    def load_lands_before_step(self, request: "Request") -> bool:
+        """Whether the synchronous load ``get_num_new_matched_tokens`` just
+        reported for ``request`` starts at admission and lands before its step's
+        forward (the worker waits for it in ``start_load_kv``). The scheduler
+        then computes ``request`` in that step and calls
+        ``confirm_load_before_step``, or, if it cannot, schedules the load as an
+        async one instead (no confirmation). A failed load is reported in
+        ``failed_recving`` of that step.
+        """
+        return False
+
+    def confirm_load_before_step(self, request: "Request") -> None:
+        """``request`` computes in its admission step (see
+        ``load_lands_before_step``). Called before ``update_state_after_alloc``."""
+        return
+
+    def take_deferred_recving(self) -> set[str]:
+        """Scheduler side, at the start of each schedule(): requests whose
+        finished loads this connector withheld from an earlier
+        ``update_connector_output`` and now reports finished. Default: none."""
+        return set()
+
+    def take_early_finished_sending(self) -> set[str]:
+        """Scheduler side, at the start of each schedule(): finished requests
+        whose delayed-free blocks every remote reader has finished reading,
+        learned off the step loop (NIXL early release). The scheduler frees
+        them now; the connector drops them from any later ``finished_sending``
+        so each request is freed exactly once. Default: none."""
+        return set()
+
+    def veto_early_release(self, request_id: str) -> None:
+        """Scheduler side: another connector also delays freeing
+        ``request_id``'s blocks, so they may only be freed on the regular
+        ``finished_sending`` path. Default: nothing to veto."""
         return
 
     def request_finished(

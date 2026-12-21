@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from typing import Any, cast
 
 from vllm.config import VllmConfig
@@ -17,6 +18,7 @@ from vllm.utils.async_utils import make_async
 from .base import BaseRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
+from .kimi_k3_tokcache import maybe_install as _maybe_install_tokcache
 from .params import ChatParams
 
 # Keep the original image mode (including the alpha channel) for K3 instead of
@@ -24,6 +26,14 @@ from .params import ChatParams
 # and request-level media_io_kwargs still take precedence over this default.
 _K3_MEDIA_IO_DEFAULTS: dict[str, dict[str, Any]] = {"image": {"image_mode": None}}
 _K3_THINKING_EFFORTS = ("low", "high", "max")
+_K31_THINKING_EFFORTS = ("low", "medium", "high", "max")
+# VLLM_K3_SKIP_ID_VALIDATION=1: mark prompts whose ids this renderer produced with
+# the server's tokenizer, so the input processor skips its O(prompt) out-of-vocab
+# scan for them (user-supplied token ids are still checked).
+_MARK_SERVER_TOKENIZED = os.environ.get("VLLM_K3_SKIP_ID_VALIDATION", "0") not in (
+    "",
+    "0",
+)
 
 
 def _merge_k3_media_io_kwargs(
@@ -44,7 +54,9 @@ def _dump_k3_template_value(value: Any) -> Any:
     return value
 
 
-def _apply_k3_thinking_kwargs(kwargs: dict[str, Any]) -> None:
+def _apply_k3_thinking_kwargs(
+    kwargs: dict[str, Any], thinking_efforts: tuple[str, ...]
+) -> None:
     if (enable_thinking := kwargs.pop("enable_thinking", None)) is not None:
         kwargs.setdefault("thinking", enable_thinking)
 
@@ -55,10 +67,10 @@ def _apply_k3_thinking_kwargs(kwargs: dict[str, Any]) -> None:
         kwargs.setdefault("thinking_effort", reasoning_effort)
 
     thinking_effort = kwargs.get("thinking_effort")
-    if thinking_effort is not None and thinking_effort not in _K3_THINKING_EFFORTS:
-        supported = ", ".join(_K3_THINKING_EFFORTS)
+    if thinking_effort is not None and thinking_effort not in thinking_efforts:
+        supported = ", ".join(thinking_efforts)
         raise VLLMValidationError(
-            f"Kimi K3 supports thinking_effort values: {supported}",
+            f"This model supports thinking_effort values: {supported}",
             parameter="thinking_effort",
             value=thinking_effort,
         )
@@ -151,6 +163,14 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
     def __init__(self, config: VllmConfig, tokenizer: HfTokenizer | None) -> None:
         super().__init__(config, tokenizer)
 
+        self._thinking_efforts = (
+            _K31_THINKING_EFFORTS
+            if self.model_config.hf_config.model_type == "kimi_k31"
+            else _K3_THINKING_EFFORTS
+        )
+        # Exact tokenizer speedups (VLLM_K3_FAST_SPLIT, VLLM_K3_TOKCACHE_BYTES).
+        if tokenizer is not None:
+            _maybe_install_tokcache(tokenizer)
         self._apply_chat_template_async = make_async(
             self._apply_chat_template, executor=self._executor
         )
@@ -164,7 +184,7 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
         # user/tool text as ordinary tokens, so we cannot defer to a plain
         # re-tokenization of the rendered string downstream.
         kwargs = params.get_apply_chat_template_kwargs()
-        _apply_k3_thinking_kwargs(kwargs)
+        _apply_k3_thinking_kwargs(kwargs, self._thinking_efforts)
         if params.tool_choice not in (None, "auto"):
             kwargs["tool_choice"] = _dump_k3_template_value(params.tool_choice)
         if params.response_format is not None:
@@ -189,6 +209,8 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
         prompt = parse_dec_only_prompt(
             self._apply_chat_template(rendered_conversation, params)
         )
+        if _MARK_SERVER_TOKENIZED:
+            cast(dict, prompt)["server_tokenized"] = True
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
         if mm_uuids is not None:
@@ -212,6 +234,8 @@ class KimiK3Renderer(BaseRenderer[HfTokenizer]):
         rendered_conversation = _normalize_k3_tool_messages(conversation)
         token_ids = await self._apply_chat_template_async(rendered_conversation, params)
         prompt = parse_dec_only_prompt(token_ids)
+        if _MARK_SERVER_TOKENIZED:
+            cast(dict, prompt)["server_tokenized"] = True
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
         if mm_uuids is not None:

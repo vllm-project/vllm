@@ -20,6 +20,7 @@ from typing import Any
 import torch
 
 from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_events import (
     BlockStored,
     KVCacheEvent,
@@ -44,7 +45,7 @@ from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.block_pool import BlockPool
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
@@ -130,6 +131,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     """KV connector using MooncakeDistributedStore as shared KV pool."""
 
     @classmethod
+    def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
+        # Registers the device KV cache with an RDMA engine.
+        return KVCacheAccess.REGISTERS
+
+    @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
         config = MooncakeStoreConfig.load_from_config()
         if (
@@ -205,6 +211,8 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
 
         self.connector_scheduler: MooncakeStoreScheduler | None = None
         self.connector_worker: MooncakeStoreWorker | None = None
+        # Worker side: the bound metadata whose loads were issued at bind.
+        self._loads_issued_for: MooncakeStoreConnectorMetadata | None = None
 
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = MooncakeStoreScheduler(
@@ -232,6 +240,26 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     # Scheduler-side methods
     # ============================================================
 
+    def on_request_arrival(self, request: Request) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_request_arrival(request)
+
+    def on_new_request(self, request: Request) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_new_request(request)
+
+    def on_request_arrival_handled(self, request: Request) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_request_arrival_handled(request)
+
+    def peek_external_hit(self, request: Request) -> int | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.peek_external_hit(request)
+
+    def lookup_in_flight(self, request: Request) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.lookup_in_flight(request)
+
     def get_num_new_matched_tokens(
         self,
         request: Request,
@@ -253,9 +281,27 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             request, blocks, num_external_tokens
         )
 
+    def load_lands_before_step(self, request: Request) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.load_lands_before_step(request)
+
+    def confirm_load_before_step(self, request: Request) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.confirm_load_before_step(request)
+
     def bind_gpu_block_pool(self, gpu_block_pool: BlockPool) -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.bind_gpu_block_pool(gpu_block_pool)
+
+    def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.bind_group_block_pools(
+            [
+                manager.block_pool
+                for manager in kv_cache_manager.coordinator.single_type_managers
+            ]
+        )
 
     def has_pending_push_work(self) -> bool:
         assert self.connector_scheduler is not None
@@ -365,11 +411,44 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         self.connector_worker.restore_kv_caches()
 
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        """Bind the step's metadata and issue its async loads right away.
+
+        The model runner binds right before it launches the step's forward;
+        start_load_kv() is called after that launch. Issuing here starts the
+        loads about one step earlier. The worker orders them after all GPU
+        work queued so far (MooncakeStoreWorker.start_load_kv).
+
+        The RDMA write can now overlap this step's whole forward (before, only
+        its tail). That relies on the invariant stock deferred-free relies on:
+        a block freed in this step's schedule() (preemption,
+        remove_skipped_blocks for SWA or mamba-align state) and handed to a
+        loading request in the same step is not read by this step's forward.
+        """
+        super().bind_connector_metadata(connector_metadata)
+        if self.connector_worker is None:
+            return
+        assert isinstance(connector_metadata, MooncakeStoreConnectorMetadata)
+        if connector_metadata is self._loads_issued_for:
+            # Re-bound for the same step: its loads are already queued.
+            return
+        self.connector_worker.start_load_kv(connector_metadata)
+        self._loads_issued_for = connector_metadata
+
+    def clear_connector_metadata(self) -> None:
+        super().clear_connector_metadata()
+        self._loads_issued_for = None
+
     def start_load_kv(self, forward_context: ForwardContext, **kwargs: Any) -> None:
         assert self.connector_worker is not None
         metadata = self._get_connector_metadata()
+        # Issued when the metadata was bound (bind_connector_metadata).
+        assert metadata is self._loads_issued_for, (
+            "Mooncake store loads must be issued when the metadata is bound"
+        )
         assert isinstance(metadata, MooncakeStoreConnectorMetadata)
-        self.connector_worker.start_load_kv(metadata)
+        # Runs before the forward when the step has synchronous loads.
+        self.connector_worker.wait_same_step_loads(metadata.same_step_load_ids)
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         # No layerwise support - no-op
@@ -410,6 +489,11 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def get_block_ids_with_load_errors(self) -> set[int]:
         assert self.connector_worker is not None
         return self.connector_worker.get_block_ids_with_load_errors()
+
+    def poll_finished_recving(self) -> set[str]:
+        if self.connector_worker is None:
+            return set()
+        return self.connector_worker.poll_finished_recving()
 
     def get_kv_connector_kv_cache_events(
         self,

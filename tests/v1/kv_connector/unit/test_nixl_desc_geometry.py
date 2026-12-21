@@ -23,6 +23,7 @@ import pytest
 import torch
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import page_zeroer
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
 )
@@ -32,6 +33,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
 )
+from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerBackend
+from vllm.v1.attention.backends.mla.indexer import Glm5NextIndexerBackend
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
@@ -351,6 +354,7 @@ def test_local_descriptors_follow_each_region_pool_capacity():
     )
 
     worker = object.__new__(NixlConnectorWorker)
+    worker._sub_block_peers = {}
     worker.transfer_topo = MagicMock()
     worker.device_id = 0
     worker.block_len_per_layer = [16, 16]
@@ -443,6 +447,7 @@ def _register_overlaid_mla_worker(
     worker.src_xfer_handles_by_block_size = {}
     worker.kv_caches_base_addr = defaultdict(dict)
     worker._mamba_ssm_size = (0, 0)
+    worker._mamba_state_geometry = None
     worker.kv_cache_layout = "LBNHC"
     worker.host_buffer_kv_cache_layout = "LBNHC"
     worker._physical_blocks_per_logical_kv_block = 1
@@ -743,11 +748,19 @@ def test_mla_hybrid_groups_read_only_their_own_regions(kda_only_tensor):
 
 
 @pytest.mark.cpu_test
-def test_nixl_keeps_packed_sparse_mla_manager_block():
+@pytest.mark.parametrize(
+    ("indexer_backend", "tokens_per_state"),
+    [
+        # GLM-5.3-Flash: a compressed kpool indexer.
+        (Glm5NextIndexerBackend, 4),
+        # Kimi-K3.1: a token indexer, written at kernel slots.
+        (KimiK3IndexerBackend, 1),
+    ],
+)
+def test_nixl_keeps_packed_sparse_mla_manager_block(indexer_backend, tokens_per_state):
     """Like the worker, NIXL keeps packed sparse MLA + indexer manager blocks."""
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
     from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
-    from vllm.v1.attention.backends.mla.indexer import Glm5NextIndexerBackend
     from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs
 
     specs = {
@@ -755,10 +768,14 @@ def test_nixl_keeps_packed_sparse_mla_manager_block():
             1152, num_kv_heads=1, head_size=512, dtype=torch.bfloat16
         ),
         "indexer": MLAAttentionSpec(
-            1152, num_kv_heads=1, head_size=128, dtype=torch.uint8, tokens_per_state=4
+            1152,
+            num_kv_heads=1,
+            head_size=128,
+            dtype=torch.uint8,
+            tokens_per_state=tokens_per_state,
         ),
     }
-    backends = {"mla": FlashMLASparseBackend, "indexer": Glm5NextIndexerBackend}
+    backends = {"mla": FlashMLASparseBackend, "indexer": indexer_backend}
     layers = {
         name: MagicMock(spec=AttentionLayerBase, **{"get_attn_backend.return_value": b})
         for name, b in backends.items()
@@ -920,6 +937,30 @@ def test_hetero_ppl_multi_read_writes_stay_within_request_blocks():
     assert total > 0
 
 
+def _cpu_page_zeroer(worker):
+    """The worker's PageZeroer over this fixture's caches.
+
+    _build_page_zeroer covers device caches only, and the fixture's are CPU
+    tensors standing in for them: build the same table over every attention
+    group's caches.
+    """
+    caches_by_group, flat_page_bytes = {}, {}
+    for g, group in enumerate(worker.kv_cache_config.transfer_groups):
+        if not bw._is_attention_spec(worker._group_spec_types[g]):
+            continue
+        caches_by_group[g] = [worker.device_kv_caches[n] for n in group.layer_names]
+        flat_page_bytes[g] = (
+            group.kv_cache_spec.page_size_bytes
+            // worker._physical_blocks_per_logical_kv_block
+        )
+    return page_zeroer.PageZeroer(caches_by_group, flat_page_bytes)
+
+
+def _cpu_h2d(data, device, dtype):
+    # PageZeroer stages block ids in pinned memory, which CPU-only hosts lack.
+    return torch.tensor(data, dtype=dtype, device=device)
+
+
 def _resolve(
     desc_arr,
     idx,
@@ -1010,11 +1051,16 @@ def _run_hetero_case(
     )
     worker._recving_metadata["req-b"] = meta
 
+    worker._page_zeroer = _cpu_page_zeroer(worker)
+
     # Sentinel-fill the local KV so untouched bytes are detectable.
     for t in worker._test_tensors:
         t.fill_(0xAA)
 
     worker._read_blocks_for_req("req-b", meta)
+    # As start_load_kv: one zeroing launch once every read of the step is posted.
+    with patch.object(page_zeroer, "async_tensor_h2d", _cpu_h2d):
+        worker._flush_unwritten_zeroing()
 
     # Invariant 1: all local writes within the request's own blocks.
     owned = _owned_byte_ranges(worker, local_ids)
@@ -1084,8 +1130,9 @@ def _run_hetero_case(
     # excludes the blocks covering the matched tokens from alloc-time KV
     # zeroing (the zeroing would race the RDMA write), so every byte of
     # those blocks must be either written by the transfer or zeroed by the
-    # receive post-process. Stale bytes surface as mid-response garbage
-    # once decode grows into the untransferred tail.
+    # pull (whole unwritten blocks when the reads are posted, a partly
+    # covered block's token tail at receive completion). Stale bytes surface
+    # as mid-response garbage once decode grows into the untransferred tail.
     for op, lh, lids, rh, rids in nixl.xfers:
         larr = nixl.dlists[lh]
         for li in lids:
@@ -1095,7 +1142,8 @@ def _run_hetero_case(
                 if 0 <= off < t.numel():
                     t[off : off + length] = 0  # simulate the RDMA write
                     break
-    done_sending, done_recving = worker.get_finished()
+    with patch.object(page_zeroer, "async_tensor_h2d", _cpu_h2d):
+        done_sending, done_recving = worker.get_finished()
     assert "req-b" in done_recving
     n_excluded = -(-matched // local_block)
     stale = []
@@ -1840,3 +1888,177 @@ def test_shared_base_regions_with_distinct_block_lens_stay_separate():
     np.testing.assert_array_equal(
         descs[:, 0], [base[0], base[0] + 256, base[0], base[0] + 256]
     )
+
+
+@pytest.mark.parametrize(
+    ("layout", "transfer_block_size"),
+    [(KVCacheLayout.BLHNC, 1024), (KVCacheLayout.LBNHC, 64)],
+)
+def test_packed_blocks_transfer_whole_for_small_kernel_block_drafts(
+    monkeypatch, layout, transfer_block_size
+):
+    """A Kimi-K3.1 DSpark draft's FLASHINFER_MLA takes 32/64-token kernel
+    blocks. In a packed layout it views them inside each block, so transfers
+    keep whole blocks; otherwise its block size splits them."""
+    from vllm.distributed.kv_transfer.kv_connector import utils as kv_utils
+    from vllm.v1.attention.backends.mla.flashinfer_mla import FlashInferMLABackend
+    from vllm.v1.worker.utils import select_common_block_size
+
+    spec = MLAAttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=576, dtype=torch.uint8
+    )
+    layer = SimpleNamespace(get_attn_backend=lambda: FlashInferMLABackend)
+    monkeypatch.setattr(
+        kv_utils, "get_layers_from_vllm_config", lambda *_: {"draft": layer}
+    )
+    vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(get_resolved_kv_cache_layout=lambda: layout)
+    )
+    kv_cache_config = SimpleNamespace(
+        transfer_groups=[KVCacheGroupSpec(["draft"], spec)]
+    )
+
+    backends, specs = kv_utils.get_current_attn_backends_and_specs(
+        vllm_config, kv_cache_config, [FlashInferMLABackend]
+    )
+
+    assert select_common_block_size(1024, backends, specs) == transfer_block_size
+
+
+def _run_padded_split_case(num_tokens, local_hits, split=4, remote_pad=2):
+    # A 16-token local page (192 bytes) holds the 112-byte KDA state.
+    """Pull from a remote whose blocks are ``split`` local blocks of padded rows
+    (page stride ``remote_pad`` x page, as K3.1's packed MLA rows: a TP1
+    prefiller's KDA state needs 4x the block of a TP4 decoder's). Returns the
+    (local token, remote token) pairs of the attention units and the SSM pairs.
+    """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+        NixlConnectorMetadata,
+    )
+
+    local_block = 16
+    matched = num_tokens - 1  # mamba N-1 rule
+    n_local_total = -(-matched // local_block)
+    remote_block = split * local_block
+    n_remote = -(-matched // remote_block)
+    worker = _make_mla_hybrid_worker(
+        local_block_size=local_block,
+        kernel_block_size=local_block,
+        num_logical_blocks=2 * n_local_total + 6,
+    )
+    worker.vllm_config.cache_config.enable_prefix_caching = True
+    page = worker.block_len_per_layer[0]
+    remote_page = page * split
+    remote_stride = remote_page * remote_pad
+    remote_rows = 2 * n_remote + 4
+    remote_bases = [0x10_000_000, 0x20_000_000]
+    meta_r = NixlAgentMetadata(
+        engine_id="remote-engine",
+        agent_metadata=b"remote-agent-meta",
+        device_id=0,
+        kv_caches_base_addr=list(remote_bases),
+        num_blocks=remote_rows,
+        block_lens=[remote_page, remote_page],
+        block_strides=[remote_stride, remote_stride],
+        kv_cache_layout=worker.kv_cache_layout,
+        block_size=remote_block,
+        ssm_sizes=(48, 64),
+        attn_backend_name=worker.backend_name,
+        physical_blocks_per_logical_kv_block=1,
+    )
+    _register_remote_agents(worker, meta_r, 1)
+    assert worker._remote_block_split["remote-engine"] == (split, True)
+
+    # The local list starts after the prefix hit; D holds one more block for
+    # the token it recomputes when ``num_tokens`` starts a new block.
+    n_local_alloc = -(-num_tokens // local_block)
+    local_attn = [2 * i + 1 for i in range(local_hits, n_local_alloc)]
+    remote_attn = [2 * i + 2 for i in range(n_remote)]
+    local_ids = (local_attn, [0], [2 * n_local_total + 2])
+    remote_ids = [remote_attn, [1], [0]]
+    metadata = NixlConnectorMetadata()
+    metadata.add_new_req_to_recv(
+        request_id="req-b",
+        local_block_ids=local_ids,
+        kv_transfer_params={
+            "remote_block_ids": remote_ids,
+            "remote_engine_id": "remote-engine",
+            "remote_request_id": "prefill-req-b",
+            "remote_host": "remote-host",
+            "remote_port": 1234,
+            "tp_size": 1,
+            "remote_num_tokens": matched,
+        },
+        local_num_computed_blocks=(local_hits, 0, 0),
+    )
+    meta = metadata.reqs_to_recv["req-b"]
+    meta.local_physical_block_ids = worker._logical_to_kernel_block_ids(
+        meta.local_block_ids, worker._physical_blocks_per_logical_kv_block
+    )
+    worker._recving_metadata["req-b"] = meta
+    worker._read_blocks_for_req("req-b", meta)
+
+    nixl = worker.nixl_wrapper
+    local_bases = [t.data_ptr() for t in worker._test_tensors]
+    local_page = worker._test_unified_page
+    local_fa_descs = len(local_bases) * worker.dst_num_blocks[worker.engine_id]
+    remote_fa_descs = len(remote_bases) * remote_rows * split
+    attn_pairs, ssm_pairs = [], []
+    for _, lh, lids, rh, rids in nixl.xfers:
+        larr, rarr = nixl.dlists[lh], nixl.dlists[rh]
+        for li, ri in zip(lids, rids):
+            laddr, llen, _ = (int(x) for x in larr[int(li)])
+            raddr, rlen, _ = (int(x) for x in rarr[int(ri)])
+            assert llen == rlen
+            lreg = next(
+                k
+                for k, t in enumerate(worker._test_tensors)
+                if 0 <= laddr - t.data_ptr() < t.numel()
+            )
+            rreg = next(
+                k
+                for k, b in enumerate(remote_bases)
+                if 0 <= raddr - b < remote_rows * remote_stride
+            )
+            assert lreg == rreg
+            loff, roff = laddr - local_bases[lreg], raddr - remote_bases[rreg]
+            row, in_row = divmod(roff, remote_stride)
+            if int(li) < local_fa_descs:
+                assert int(ri) < remote_fa_descs
+                block, in_page = divmod(loff, local_page)
+                assert in_page == 0 and llen == page
+                assert in_row % page == 0 and in_row < remote_page
+                local_tok = local_attn.index(block) * local_block
+                local_tok += local_hits * local_block
+                remote_tok = remote_attn.index(row) * remote_block + in_row // page * (
+                    local_block
+                )
+                attn_pairs.append((lreg, local_tok, remote_tok))
+            else:
+                assert int(ri) >= remote_fa_descs
+                assert in_row + rlen <= remote_stride
+                ssm_pairs.append((loff // local_page, row, in_row, llen))
+    return attn_pairs, ssm_pairs, matched
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("local_hits", [0, 1, 5])
+@pytest.mark.parametrize(
+    "num_tokens", [2, 17, 18, 33, 64, 65, 66, 129, 130, 191, 192, 193]
+)
+def test_padded_remote_rows_split_into_local_blocks(num_tokens, local_hits):
+    """D's 16-token blocks pull from P's padded 64-token rows (block size
+    ratio 1/4, local prefix hits on D): every attention unit pairs by token
+    position, the partial last remote row contributes only its filled units,
+    and the SSM state slots are read within the remote row."""
+    matched = num_tokens - 1
+    if local_hits * 16 >= matched:
+        pytest.skip("the prefix hit covers the transfer")
+    attn_pairs, ssm_pairs, matched = _run_padded_split_case(num_tokens, local_hits)
+    assert all(lt == rt for _, lt, rt in attn_pairs), attn_pairs
+    # Each unit once per region, from the first uncached block to the block
+    # holding the last matched token.
+    expected = list(range(local_hits * 16, (matched - 1) // 16 * 16 + 1, 16))
+    for region in (0, 1):
+        assert sorted(lt for r, lt, _ in attn_pairs if r == region) == expected
+    assert ssm_pairs

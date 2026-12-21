@@ -2371,6 +2371,43 @@ def test_deep_select_topk(
 
 
 @requires_sm100
+@pytest.mark.parametrize(
+    "rows,cols",
+    [(8192, 57344), (8192, 237568), (3584, 11776), (5, 11781), (24, 131072)],
+)
+@torch.inference_mode()
+def test_deep_select_topk_prefill_shapes(rows: int, cols: int) -> None:
+    """The DSA indexer's prefill calls (bf16 logits, causal row ends over a long
+    context, short odd chunks, top-k 2048): every sampled row selects torch.topk's
+    values (ties aside), inside its end, -1 after short rows. Rows longer than the
+    top-k take the TMA scan; on sm_107a it needs a CUTLASS with SM107 TMA (>= 4.8),
+    else the loads are compiled out and the kernel traps."""
+    from vllm.model_executor.layers import indexer_topk
+
+    set_random_seed(0)
+    top_k = 2048
+    align = indexer_topk.get_deep_select_stride_requirement()[0] // 2
+    stride = -(-cols // align) * align
+    logits = torch.randn(rows, stride, device="cuda").to(torch.bfloat16)[:, :cols]
+    row_ends = (
+        torch.arange(rows, device="cuda", dtype=torch.int32) + (cols - rows + 1)
+    ).clamp(1, cols)
+    indices = indexer_topk.deep_select_topk(logits, top_k, end=row_ends)
+    torch.accelerator.synchronize()
+    checked = sorted({0, rows // 3, rows // 2, rows - 1, *range(0, rows, 512)})
+    for i in checked:
+        end = int(row_ends[i])
+        k = min(top_k, end)
+        got = indices[i, :k]
+        assert torch.all((got >= 0) & (got < end)), f"row {i}: index outside its end"
+        assert torch.all(indices[i, k:] == -1), f"row {i}: expected -1 fill"
+        want = logits[i, :end].float().topk(k).values.sort().values
+        assert torch.equal(logits[i, got.long()].float().sort().values, want), (
+            f"row {i} (end {end}): DeepSelect values differ from torch.topk"
+        )
+
+
+@requires_sm100
 @torch.inference_mode()
 def test_deep_select_topk_preallocated_output() -> None:
     """DeepSelect writes into a preallocated aligned buffer (no `end`)."""
@@ -2414,6 +2451,45 @@ def _has_flashinfer_topk() -> bool:
     return importlib.util.find_spec("flashinfer") is not None
 
 
+def _has_flashinfer_gvr2() -> bool:
+    """FlashInfer with the gvr_2 top_k_varlen backend (SM100 family only).
+    Probes the package tree so collection does not import flashinfer."""
+    if not _has_flashinfer_topk() or not current_platform.is_device_capability_family(
+        100
+    ):
+        return False
+    import importlib.util
+    import os
+
+    spec = importlib.util.find_spec("flashinfer")
+    assert spec is not None and spec.submodule_search_locations
+    return any(
+        os.path.exists(os.path.join(p, "topk_varlen", "kernels", "gvr2_topk_host.py"))
+        for p in spec.submodule_search_locations
+    )
+
+
+requires_flashinfer_gvr2 = pytest.mark.skipif(
+    not _has_flashinfer_gvr2(), reason="requires flashinfer gvr_2 top-k on SM100"
+)
+
+
+def _has_trtllm_gvr2() -> bool:
+    """The vendored TensorRT-LLM GVR V2 engine needs the SM100 family and the
+    CuTe DSL; probed without importing either at collection."""
+    import importlib.util
+
+    return (
+        current_platform.is_device_capability_family(100)
+        and importlib.util.find_spec("cutlass") is not None
+    )
+
+
+requires_trtllm_gvr2 = pytest.mark.skipif(
+    not _has_trtllm_gvr2(), reason="requires the CuTe DSL GVR V2 top-k on SM100"
+)
+
+
 SPARSE_INDEXER_EXPLICIT_BACKENDS = [
     pytest.param(
         "per_row",
@@ -2441,7 +2517,9 @@ SPARSE_INDEXER_EXPLICIT_BACKENDS = [
             not _has_flashinfer_topk(), reason="requires flashinfer top-k"
         ),
     ),
+    pytest.param("flashinfer_gvr2", marks=requires_flashinfer_gvr2),
     pytest.param("deep_select", marks=requires_sm100),
+    pytest.param("trtllm_gvr2", marks=requires_trtllm_gvr2),
 ]
 
 
@@ -2516,7 +2594,9 @@ def test_sparse_indexer_decode_topk_explicit_backends(
                 not _has_flashinfer_topk(), reason="requires flashinfer top-k"
             ),
         ),
+        pytest.param("flashinfer_gvr2", marks=requires_flashinfer_gvr2),
         pytest.param("deep_select", marks=requires_sm100),
+        pytest.param("trtllm_gvr2", marks=requires_trtllm_gvr2),
     ],
 )
 @torch.inference_mode()
@@ -2558,7 +2638,7 @@ def test_sparse_indexer_decode_topk_short_seq_lens(
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="requires CUDA")
 @torch.inference_mode()
 def test_sparse_indexer_topk_backend_resolution() -> None:
-    """Auto heuristic chain and fail-fast validation of explicit backends."""
+    """Auto chain and fail-fast validation of explicit backends."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
 
@@ -2572,21 +2652,58 @@ def test_sparse_indexer_topk_backend_resolution() -> None:
 
     def resolve(
         backend: str,
-        t: torch.Tensor = logits,
+        t: torch.Tensor | None = None,
         k: int = 2048,
         num_rows: int = 64,
     ) -> str:
         cfg = VllmConfig(kernel_config={"sparse_indexer_topk_backend": backend})
         with set_current_vllm_config(cfg):
-            return SparseIndexerTopk().resolve_backend(t, k, num_rows)
+            return SparseIndexerTopk().resolve_backend(
+                logits if t is None else t, k, num_rows
+            )
 
     is_sm100 = current_platform.is_device_capability_family(100)
     has_coop = _has_cooperative_topk()
     has_fi = _has_flashinfer_topk()
+    has_gvr2 = _has_flashinfer_gvr2()
+
+    if has_gvr2:
+        assert resolve("flashinfer_gvr2", num_rows=1) == "flashinfer_gvr2"
+        with pytest.raises(RuntimeError, match="topk_tokens must be in"):
+            resolve("flashinfer_gvr2", k=3000)
+        with pytest.raises(RuntimeError, match="fp32"):
+            resolve("flashinfer_gvr2", logits.to(torch.bfloat16))
+        # Row pitch not a multiple of 4 (float4 loads).
+        odd_pitch = torch.randn(64, 131074, dtype=torch.float32, device="cuda")[
+            :, :131072
+        ]
+        with pytest.raises(RuntimeError, match="multiple of 4"):
+            resolve("flashinfer_gvr2", odd_pitch)
+        # A strided view whose last row ends at its width cannot be read as
+        # [rows, stride]; as_fp32_logits output always can.
+        from vllm.model_executor.layers.sparse_attn_indexer import as_fp32_logits
+
+        def short_tail(dtype):
+            return torch.empty_strided(
+                (64, 131072), (131328, 1), dtype=dtype, device="cuda"
+            )
+
+        with pytest.raises(RuntimeError, match="full stride"):
+            resolve("flashinfer_gvr2", short_tail(torch.float32))
+        upcast = as_fp32_logits(
+            short_tail(torch.bfloat16),
+            torch.full((64,), 131072, dtype=torch.int32, device="cuda"),
+        )
+        assert upcast.stride(0) == 131328
+        assert resolve("flashinfer_gvr2", upcast) == "flashinfer_gvr2"
+    else:
+        with pytest.raises(RuntimeError, match="gvr_2|SM100|CUDA"):
+            resolve("flashinfer_gvr2")
 
     # "auto" is the chain cooperative -> persistent -> per_row, with the
     # cooperative/persistent switch at cooperative_topk's cluster-wave row
-    # limit. It must never select the opt-in backends by itself.
+    # limit. It must never select the opt-in backends (gvr_2 included, whose
+    # latency is data-dependent) by itself, even on wide rows.
     if has_coop:
         from vllm.model_executor.layers.indexer_topk import (
             AUTO_COOPERATIVE_MAX_ROWS,
@@ -2624,7 +2741,7 @@ def test_sparse_indexer_topk_backend_resolution() -> None:
         assert resolve("cooperative") == "cooperative"
     if has_fi:
         assert resolve("flashinfer") == "flashinfer"
-    if is_sm100:
+    if is_sm100 and hasattr(torch.ops.deep_select, "get_alignment_requirement"):
         # Explicit deep_select has no row-count requirement.
         assert resolve("deep_select", num_rows=1) == "deep_select"
         with pytest.raises(RuntimeError, match="constraints"):
@@ -2778,3 +2895,250 @@ def test_sparse_indexer_topk_aiter_expands_mtp_row_ends(monkeypatch) -> None:
 
     assert recorded["next_n"] == 1
     assert recorded["row_ends"] == [99, 100, 199, 200]
+
+
+@requires_flashinfer_gvr2
+@pytest.mark.parametrize("top_k", [512, 2048])
+@pytest.mark.parametrize(
+    "q_lens,ctx_lens,row_relative,backend",
+    [
+        ([2048], [0], True, "flashinfer_gvr2"),
+        ([1536], [40000], True, "flashinfer_gvr2"),
+        ([1024, 700, 300], [0, 33000, 1500], True, "flashinfer_gvr2"),
+        ([96], [40000], True, "per_row"),
+        ([1024, 700, 300], [0, 33000, 1500], False, "per_row"),
+    ],
+)
+@torch.inference_mode()
+def test_sparse_indexer_prefill_topk_gvr2(
+    top_k: int,
+    q_lens: list[int],
+    ctx_lens: list[int],
+    row_relative: bool,
+    backend: str,
+) -> None:
+    """Explicit flashinfer_gvr2 runs prefill top-k on gvr_2 only for chunks
+    of >= GVR2_PREFILL_MIN_ROWS row-relative rows (row_starts None); small
+    chunks and logits with per-row starts fall back. Row r selects over
+    logits[r, ks[r]:ke[r]] (uncleaned outside) with indices relative to ks[r],
+    matching torch.topk."""
+    set_random_seed(0)
+    ks, ke, k_off = [], [], 0
+    for q, c in zip(q_lens, ctx_lens):
+        for i in range(q):
+            ks.append(k_off)
+            ke.append(k_off + c + i + 1)
+        k_off += c + q
+    row_starts = torch.tensor(ks, dtype=torch.int32, device="cuda")
+    row_ends = torch.tensor(ke, dtype=torch.int32, device="cuda")
+    if row_relative:
+        row_ends -= row_starts
+        row_starts.zero_()
+    num_rows, width = len(ks), int(row_ends.max())
+    pitch = (width + 255) // 256 * 256
+    logits = torch.randn(num_rows, pitch, device="cuda")[:, :width]
+    cols = torch.arange(width, device="cuda")
+    outside = (cols < row_starts[:, None]) | (cols >= row_ends[:, None])
+    logits[outside] = 1e30
+    reference = logits.masked_fill(outside, float("-inf"))
+
+    topk = _make_topk("flashinfer_gvr2")
+    starts = None if row_relative else row_starts
+    assert topk.resolve_prefill_backend(logits, top_k, starts) == backend
+    indices = torch.full((num_rows, top_k), 7, dtype=torch.int32, device="cuda")
+    topk.forward_prefill(logits, starts, row_ends, indices, top_k)
+
+    lens = (row_ends - row_starts)[:, None]
+    valid = torch.arange(top_k, device="cuda")[None, :] < lens
+    assert ((indices == -1) | ((indices >= 0) & (indices < lens))).all()
+    assert torch.equal((indices >= 0).sum(1), valid.sum(1))
+    picked = reference.gather(
+        1, (indices.long() + row_starts[:, None]).clamp(0, width - 1)
+    ).masked_fill(indices < 0, 0)
+    expected = reference.topk(top_k, dim=1).values.masked_fill(~valid, 0)
+    torch.testing.assert_close(picked.sort(1).values, expected.sort(1).values)
+
+
+def _assert_topk_values(
+    reference: torch.Tensor,
+    indices: torch.Tensor,
+    row_starts: torch.Tensor,
+    row_ends: torch.Tensor,
+    top_k: int,
+) -> None:
+    """Indices are local to each row's start, -1 padded past its length, and
+    select torch.topk's values (tie-aware: 16-bit logits tie often)."""
+    width = reference.shape[1]
+    lens = (row_ends - row_starts)[:, None]
+    valid = torch.arange(top_k, device="cuda")[None, :] < lens
+    assert ((indices == -1) | ((indices >= 0) & (indices < lens))).all()
+    assert torch.equal((indices >= 0).sum(1), valid.sum(1))
+    picked = reference.gather(
+        1, (indices.long() + row_starts[:, None]).clamp(0, width - 1)
+    ).masked_fill(indices < 0, 0)
+    expected = reference.topk(top_k, dim=1).values.masked_fill(~valid, 0)
+    assert torch.equal(picked.sort(1).values, expected.sort(1).values)
+
+
+@requires_sm100
+@torch.inference_mode()
+def test_sparse_indexer_prefill_topk_trtllm_gvr2_no_fallback() -> None:
+    """Under trtllm_gvr2 the prefill top-k is DeepSelect (exact, deterministic)
+    or an error: the 16-bit GVR V2 prefill engine and the FP32 kernels change
+    cutoff ties / row order per call, so nothing falls back."""
+    from vllm.model_executor.layers.indexer_topk import (
+        deep_select_prefill_unsupported,
+    )
+    from vllm.model_executor.layers.sparse_attn_indexer import _prefill_topk
+
+    set_random_seed(0)
+    top_k, rows, pitch = 2048, 64, 8192
+    logits = torch.randn(rows, pitch, device="cuda", dtype=torch.bfloat16)
+    row_ends = torch.full((rows,), pitch, dtype=torch.int32, device="cuda")
+    indices = torch.full((rows, top_k), 7, dtype=torch.int32, device="cuda")
+    assert deep_select_prefill_unsupported(top_k, 1 << 20) is None
+    assert deep_select_prefill_unsupported(8192, 1 << 20) is not None
+    # DeepSelect takes these rows: exact.
+    _prefill_topk(logits, None, row_ends, indices, top_k, "trtllm_gvr2")
+    _assert_topk_values(
+        logits.float(), indices, torch.zeros_like(row_ends), row_ends, top_k
+    )
+    # Rows DeepSelect declines (per-row starts, unaligned stride): an error.
+    with pytest.raises(RuntimeError, match="DeepSelect cannot rank"):
+        _prefill_topk(
+            logits, torch.zeros_like(row_ends), row_ends, indices, top_k, "trtllm_gvr2"
+        )
+    unaligned = torch.randn(rows, pitch + 8, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="DeepSelect cannot rank"):
+        _prefill_topk(
+            unaligned[:, :pitch], None, row_ends, indices, top_k, "trtllm_gvr2"
+        )
+    with pytest.raises(RuntimeError, match="has no prefill top-k"):
+        _make_topk("trtllm_gvr2").forward_prefill(
+            logits, None, row_ends, indices, top_k
+        )
+
+
+def test_trtllm_gvr2_nondet_routing(monkeypatch) -> None:
+    """The DSA top-k: "trtllm_gvr2" keeps DeepSelect for decode and prefill;
+    "trtllm_gvr2_nondet" opts into the GVR V2 engines for both (decode at DCP1
+    only), on the 16-bit logits (no FP32 copy)."""
+    from vllm.model_executor.layers import sparse_attn_indexer as sai
+
+    assert sai._decode_topk_backend("trtllm_gvr2", 1) == "deep_select"
+    assert sai._decode_topk_backend("trtllm_gvr2", 8) == "deep_select"
+    assert sai._decode_topk_backend("trtllm_gvr2_nondet", 1) == "trtllm_gvr2"
+    assert sai._decode_topk_backend("trtllm_gvr2_nondet", 8) == "deep_select"
+
+    calls: list[tuple[str, torch.dtype]] = []
+
+    class _Recorder:
+        def __init__(self, backend: str) -> None:
+            self.backend = backend
+
+        def forward_prefill(self, logits, row_starts, row_ends, idx, k) -> None:
+            calls.append((self.backend, logits.dtype))
+
+    monkeypatch.setattr(sai, "get_indexer_topk", _Recorder)
+    monkeypatch.setattr(sai, "is_deep_select_available", lambda *a: True)
+    monkeypatch.setattr(
+        sai,
+        "deep_select_topk",
+        lambda logits, *a, **kw: calls.append(("deep_select", logits.dtype)),
+    )
+    logits = torch.zeros(4, 4096, dtype=torch.bfloat16)
+    row_ends = torch.full((4,), 4096, dtype=torch.int32)
+    idx = torch.empty(4, 2048, dtype=torch.int32)
+    for backend in ("trtllm_gvr2", "trtllm_gvr2_nondet"):
+        sai._prefill_topk(logits, None, row_ends, idx, 2048, backend)
+    assert calls == [
+        ("deep_select", torch.bfloat16),
+        ("trtllm_gvr2_nondet", torch.bfloat16),
+    ]
+
+
+@requires_trtllm_gvr2
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize(
+    "q_lens,ctx_lens,row_relative",
+    [
+        ([96], [40000], True),
+        ([1024, 700, 300], [0, 33000, 1500], True),
+        ([1024, 700, 300], [0, 33000, 1500], False),
+    ],
+)
+@torch.inference_mode()
+def test_sparse_indexer_prefill_topk_trtllm_gvr2_nondet(
+    dtype: torch.dtype, q_lens: list[int], ctx_lens: list[int], row_relative: bool
+) -> None:
+    """trtllm_gvr2_nondet ranks 16-bit prefill logits with the GVR V2 engine
+    for every chunk (no FP32 copy, no row minimum, row-relative or per-row
+    starts), selecting logits[r, ks[r]:ke[r]] into indices relative to ks[r];
+    exact by value."""
+    from vllm.model_executor.layers.sparse_attn_indexer import _prefill_topk
+
+    set_random_seed(0)
+    top_k = 2048
+    ks, ke, k_off = [], [], 0
+    for q, c in zip(q_lens, ctx_lens):
+        for i in range(q):
+            ks.append(k_off)
+            ke.append(k_off + c + i + 1)
+        k_off += c + q
+    row_starts = torch.tensor(ks, dtype=torch.int32, device="cuda")
+    row_ends = torch.tensor(ke, dtype=torch.int32, device="cuda")
+    if row_relative:
+        row_ends -= row_starts
+        row_starts.zero_()
+    num_rows, width = len(ks), int(row_ends.max())
+    pitch = (width + 255) // 256 * 256
+    logits = torch.randn(num_rows, pitch, device="cuda", dtype=dtype)[:, :width]
+    cols = torch.arange(width, device="cuda")
+    outside = (cols < row_starts[:, None]) | (cols >= row_ends[:, None])
+    logits[outside] = torch.finfo(dtype).max
+    reference = logits.float().masked_fill(outside, float("-inf"))
+
+    starts = None if row_relative else row_starts
+    indices = torch.full((num_rows, top_k), 7, dtype=torch.int32, device="cuda")
+    _make_topk("trtllm_gvr2_nondet").forward_prefill(
+        logits, starts, row_ends, indices, top_k
+    )
+    _assert_topk_values(reference, indices, row_starts, row_ends, top_k)
+    indices.fill_(7)
+    _prefill_topk(logits, starts, row_ends, indices, top_k, "trtllm_gvr2_nondet")
+    _assert_topk_values(reference, indices, row_starts, row_ends, top_k)
+
+
+@requires_trtllm_gvr2
+@pytest.mark.parametrize("next_n", [1, 4])
+@torch.inference_mode()
+def test_sparse_indexer_decode_topk_trtllm_gvr2_bf16(next_n: int, workspace_init):
+    """trtllm_gvr2 ranks BF16 decode logits natively: each row restricted to
+    its seq_len (dirty tail never selected), matching torch.topk's values."""
+    from vllm.model_executor.layers.indexer_topk import trtllm_gvr2_supported
+
+    set_random_seed(0)
+    top_k, batch_size = 2048, 4
+    num_rows = batch_size * next_n
+    row_ends = torch.randint(4000, 160000, (num_rows,), dtype=torch.int32)
+    row_ends = row_ends.cuda()
+    max_seq_len = int(row_ends.max())
+    stride = (max_seq_len + 255) // 256 * 256
+    logits = torch.randn(num_rows, stride, device="cuda", dtype=torch.bfloat16)
+    cols = torch.arange(stride, device="cuda")
+    tail = cols[None, :] >= row_ends[:, None]
+    logits[tail] = torch.finfo(torch.bfloat16).max
+    reference = logits.float().masked_fill(tail, float("-inf"))
+    assert trtllm_gvr2_supported(logits, top_k)
+
+    indices = torch.full((num_rows, top_k), -2, dtype=torch.int32, device="cuda")
+    _make_topk("trtllm_gvr2")(
+        logits,
+        row_ends.reshape(batch_size, next_n),
+        next_n,
+        indices,
+        top_k,
+        max_seq_len,
+    )
+    zeros = torch.zeros_like(row_ends)
+    _assert_topk_values(reference, indices, zeros, row_ends, top_k)
