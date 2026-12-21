@@ -1019,18 +1019,22 @@ mod tests {
             [
                 TokenAttribution {
                     token_id: 999,
+                    position: 0,
                     anchor: TokenAnchor::ZeroWidth { byte_offset: 0 }
                 },
                 TokenAttribution {
                     token_id: 1,
+                    position: 1,
                     anchor: TokenAnchor::Visible { byte_offset: 0 }
                 },
                 TokenAttribution {
                     token_id: 999,
+                    position: 2,
                     anchor: TokenAnchor::ZeroWidth { byte_offset: 1 }
                 },
                 TokenAttribution {
                     token_id: 2,
+                    position: 3,
                     anchor: TokenAnchor::Visible { byte_offset: 1 }
                 },
             ]
