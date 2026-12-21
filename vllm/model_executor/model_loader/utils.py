@@ -68,6 +68,9 @@ def get_draft_load_config(vllm_config: VllmConfig) -> LoadConfig:
             }
         }
         if load_config.load_format == "ipc_cache"
+        # Serving engines export only the target, never a draft group.
+        and not load_config.model_loader_extra_config.get("primary_socket_dir")
+        and not load_config.model_loader_extra_config.get("relay_socket_dir")
         and is_draft_model_cacheable(speculative_config)
         # No daemon draft group for this method; load from disk instead of
         # hitting the target daemon with a mismatching fingerprint.

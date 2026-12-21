@@ -192,6 +192,11 @@ class IpcWeightCacheLoader(BaseModelLoader):
         # An unsupported platform or role is a permanent misconfiguration
         # rather than a transient daemon outage, so it is raised even when
         # fallback is on.
+        if self.primary_socket_dir is not None and model_config.enable_cumem_allocator:
+            raise ValueError(
+                "primary_socket_dir cannot export CuMem allocations via torch_ipc. "
+                "Disable the CuMem allocator and sleep mode."
+            )
         check_weight_cache_loader_support(
             vllm_config, model_config, is_draft=self.is_draft
         )

@@ -724,6 +724,7 @@ Start consumers with the same load format and
 Keep the primary alive until all consumers exit. Use this only within a
 single trust boundary. CUDA IPC can expose the allocator block containing
 a weight, including unrelated data. Do not mutate or reload the model.
+Disable sleep mode and the CuMem allocator on the primary.
 Pinned host weights require a separate preload daemon. Each engine keeps
 its own KV cache, activation buffers and CUDA graphs.
 
@@ -742,6 +743,10 @@ The relay keeps the original allocation alive even after the daemon exits.
 It does not replace the daemon socket, elect a new owner or restart a daemon.
 Starting a fresh daemon still allocates another copy. Use only for immutable
 target weights among mutually trusted workers on the same GPU.
+
+Both export roles load speculative drafts from disk by default. Consumers
+using EAGLE should set an explicit disk draft load configuration because
+these sockets serve only the target.
 
 ## Daemon lifecycle
 
