@@ -39,7 +39,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     is_mamba_prefill_checkpoint_valid,
 )
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
@@ -790,6 +790,69 @@ PREFILL_SPLIT_SPECS: tuple[PrefillSplitSpec, ...] = (
         expected_mamba_cached=(96, 128),
     ),
 )
+
+
+def test_running_spec_decode_does_not_starve_mamba_prefill(tmp_path):
+    """ReplaySSM + DFlash can make one Mamba block equal the token budget.
+
+    A running spec decode then leaves less than one block for waiting prefills.
+    """
+    (tmp_path / "config.json").write_text(
+        '{"architectures": ["OPTForCausalLM"], "model_type": "opt", '
+        '"max_position_embeddings": 8192}'
+    )
+    block_size = 2048
+    num_spec_tokens = 7
+    scheduler = create_scheduler(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        max_num_seqs=8,
+        max_num_batched_tokens=block_size,
+        max_model_len=8192,
+        enable_prefix_caching=True,
+        block_size=block_size,
+        num_speculative_tokens=num_spec_tokens,
+        mamba_layer_config=mamba_layer(
+            MambaSpec(
+                block_size=block_size,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+            ),
+            enable_prefix_caching=True,
+            num_speculative_blocks=0,
+        ),
+    )
+    requests = create_requests(
+        num_requests=8,
+        num_tokens=block_size,
+        block_size=block_size,
+        max_tokens=64,
+    )
+    for request in requests:
+        scheduler.add_request(request)
+
+    first = scheduler.schedule()
+    assert first.num_scheduled_tokens == {requests[0].request_id: block_size}
+    scheduler.update_from_output(
+        first,
+        ModelRunnerOutput(
+            req_ids=[requests[0].request_id],
+            sampled_token_ids=[[100]],
+        ),
+    )
+    scheduler.update_draft_token_ids(
+        DraftTokenIds(
+            [requests[0].request_id],
+            [list(range(1, num_spec_tokens + 1))],
+        )
+    )
+
+    second = scheduler.schedule()
+    assert second.num_scheduled_tokens == {
+        requests[0].request_id: 1 + num_spec_tokens,
+        requests[1].request_id: block_size - (1 + num_spec_tokens),
+    }
+    assert scheduler.get_request_counts() == (2, 6)
 
 
 @pytest.fixture(scope="module")

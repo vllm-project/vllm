@@ -3914,10 +3914,10 @@ def test_spec_decode_padding_dropped_when_recurrent_alignment_clips(
     scheduler.need_mamba_block_aligned_split = True
     original_split = scheduler._mamba_block_aligned_split
 
-    def align_prompt_tail(request, num_new_tokens, *args):
+    def align_prompt_tail(request, num_new_tokens, *args, **kwargs):
         if request is r2:
             return aligned_tokens
-        return original_split(request, num_new_tokens, *args)
+        return original_split(request, num_new_tokens, *args, **kwargs)
 
     scheduler._mamba_block_aligned_split = (  # type: ignore[method-assign]
         align_prompt_tail

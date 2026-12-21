@@ -656,14 +656,20 @@ class Scheduler(SchedulerInterface):
         num_new_tokens: int,
         num_new_local_computed_tokens: int = 0,
         num_external_computed_tokens: int = 0,
+        *,
+        allow_sub_block: bool = False,
     ) -> int:
         """Clip a prefill chunk so it ends where Mamba state must be cached.
 
         With prefix caching, reusable SSM states are materialized at block
         boundaries, plus mandatory early stops (the prompt's partial-tail hash
         boundary, a detected shared-prefix junction). If a block is larger
-        than the configured prefill chunk limit, intermediate chunks keep
+        than the available chunk, intermediate chunks keep
         private running state until they reach the next cacheable position.
+
+        `allow_sub_block` permits that sub-block progress even when the block
+        fits in a fresh step budget, because other running requests have
+        already consumed part of this step's budget.
         """
         start = (
             request.num_computed_tokens
@@ -711,16 +717,21 @@ class Scheduler(SchedulerInterface):
         # Invariant: slot p holds the state after exactly (p + 1) * block_size
         # tokens. State is written at chunk ends, so chunk ends must be block
         # aligned. Exempt: the prompt's last chunk, whose slot decode advances
-        # to the boundary. A block too wide for one chunk advances sub-block
-        # and re-aligns at the next boundary.
+        # to the boundary. A chunk that cannot reach the next boundary advances
+        # sub-block and re-aligns there instead of returning zero forever.
         if end < prefill_end:
-            max_prefill_tokens = self.max_num_scheduled_tokens
-            long_prefill_threshold = self.scheduler_config.long_prefill_token_threshold
-            if long_prefill_threshold > 0:
-                max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
             aligned_end = end // block_size * block_size
-            if aligned_end > start or block_size <= max_prefill_tokens:
+            if aligned_end > start:
                 end = aligned_end
+            elif not allow_sub_block:
+                max_prefill_tokens = self.max_num_scheduled_tokens
+                long_prefill_threshold = (
+                    self.scheduler_config.long_prefill_token_threshold
+                )
+                if long_prefill_threshold > 0:
+                    max_prefill_tokens = min(max_prefill_tokens, long_prefill_threshold)
+                if block_size <= max_prefill_tokens:
+                    end = aligned_end
 
         next_block_boundary = (start // block_size + 1) * block_size
         tail_boundary = (
@@ -841,6 +852,7 @@ class Scheduler(SchedulerInterface):
             token_budget = 0
         if self.pp_microbatch_cap is not None and token_budget > 0:
             token_budget = self.pp_microbatch_cap.apply(token_budget)
+        initial_token_budget = token_budget
 
         # Encoder-related.
         scheduled_encoder_inputs: dict[str, list[int]] = {}
@@ -934,7 +946,9 @@ class Scheduler(SchedulerInterface):
             # Apply Mamba alignment before encoder caps.
             if self.need_mamba_block_aligned_split:
                 num_new_tokens = self._mamba_block_aligned_split(
-                    request, num_new_tokens
+                    request,
+                    num_new_tokens,
+                    allow_sub_block=token_budget < initial_token_budget,
                 )
 
             # Schedule encoder inputs.
@@ -1185,6 +1199,8 @@ class Scheduler(SchedulerInterface):
 
         if self.lora_config and self.ec_connector is not None:
             self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
+
+        running_consumed_budget = token_budget < initial_token_budget
 
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
@@ -1561,6 +1577,7 @@ class Scheduler(SchedulerInterface):
                             num_new_tokens,
                             num_new_local_computed_tokens,
                             num_external_computed_tokens,
+                            allow_sub_block=running_consumed_budget,
                         )
                         if num_new_tokens == 0:
                             break
