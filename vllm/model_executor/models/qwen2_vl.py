@@ -1330,7 +1330,7 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
             "cap_pixels_per_frame",
             getattr(video_processor, "cap_pixels_per_frame", None),
         )
-        if cap_enabled:
+        if cap_enabled and video_processor is not None:
             # Mirrors HF `Qwen2VLVideoProcessor.resize`: a video never exceeds 90%
             # of max_video_tokens (read from the instance), so a larger dummy
             # video would over-reserve activation memory.
