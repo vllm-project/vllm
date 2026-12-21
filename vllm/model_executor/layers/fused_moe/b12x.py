@@ -24,7 +24,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
     kNvfp4Static,
 )
-from vllm.model_executor.utils import set_weight_attrs
+from vllm.model_executor.utils import refill_derived, set_weight_attrs
 from vllm.platforms import current_platform
 from vllm.utils.b12x import (
     B12X_BLOCK_CODECS,
@@ -504,7 +504,17 @@ class B12xExperts(mk.FusedMoEExpertsModular):
 
         self.quant_config._w1.alpha_or_gscale = layer.w13_weight_scale_2
         self.quant_config._w2.alpha_or_gscale = layer.w2_weight_scale_2
-        if self._quant_mode in ("nvfp4", "w4a8_nvfp4"):
+        if self._quant_mode == "nvfp4" and not self._csf_scales:
+            if not hasattr(layer, "_b12x_unit_scales"):
+                layer._b12x_unit_scales = self._unit_scales
+            self._unit_scales = layer._b12x_unit_scales
+            self.quant_config._a1.alpha_or_gscale = refill_derived(
+                layer, "_b12x_a1_gscale", 1.0 / layer.w13_input_scale
+            )
+            self.quant_config._a2.alpha_or_gscale = refill_derived(
+                layer, "_b12x_a2_gscale", 1.0 / layer.w2_input_scale
+            )
+        elif self._quant_mode in ("nvfp4", "w4a8_nvfp4"):
             self.quant_config._a1.alpha_or_gscale = 1.0 / layer.w13_input_scale
             self.quant_config._a2.alpha_or_gscale = 1.0 / layer.w2_input_scale
 
