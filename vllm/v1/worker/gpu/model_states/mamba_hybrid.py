@@ -83,6 +83,8 @@ class MambaHybridAttnMetadata(ModelSpecificAttnMetadata):
 class MambaHybridModelState(DefaultModelState):
     """Model state for hybrid attention + Mamba / linear-attention models."""
 
+    supports_spec_tree_verify = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
