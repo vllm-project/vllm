@@ -176,6 +176,12 @@ quantization:
 vllm serve <mxfp4-model> --quantization-config.linear.activation int8_per_group_32
 ```
 
+For NVFP4 checkpoints, `null` runs W4A4 linear layers weight-only:
+
+```bash
+vllm serve <nvfp4-model> --quantization-config '{"linear":{"activation":null}}'
+```
+
 Likewise, for int4 (GPTQ, AWQ, compressed-tensors WNA16) MoE checkpoints on
 RDNA3/RDNA3.5 (gfx11), `int8_per_group_32` selects the `rdna3_int4_int8` MoE
 backend, which decodes batches of up to 64 tokens with int8 activations;
@@ -363,6 +369,10 @@ leave room for it with `--kv-cache-memory-bytes`. `draft_lm_head` sets
 `draft_lm_head_quantization` in `--speculative-config`, which also takes
 `"fp8"` for `fp8_per_channel` and `"nvfp4"` for `nvfp4_weight_only`; set only
 one of them.
+
+On NVIDIA GPUs without FP8 GEMMs (SM80/SM86, e.g. A100 or RTX 3090),
+`fp8_per_channel` raises an error. Use the weight-only
+`{"weight": "fp8_per_channel_static", "activation": null}` instead.
 
 ### Separate Schemes for Dense and MoE Layers
 

@@ -296,6 +296,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Dynamic,
+    kNvfp4Static,
 )
 from vllm.platforms import PlatformEnum, current_platform
 from vllm.scalar_type import scalar_types
@@ -733,8 +734,8 @@ def _check_activation_fallback(
 
 def _quant_scheme_check(
     weight_key: QuantKey, activation_key: QuantKey | None
-) -> Callable[[type[MxFp4LinearKernel | Mxfp8LinearKernel]], str | None]:
-    def check(kernel_cls: type[MxFp4LinearKernel | Mxfp8LinearKernel]) -> str | None:
+) -> Callable[[type[_LinearKernelT]], str | None]:
+    def check(kernel_cls: type[_LinearKernelT]) -> str | None:
         if kernel_cls._supports_quant_scheme(weight_key, activation_key):
             return None
         return f"quantization scheme {weight_key}x{activation_key} not supported"
@@ -1384,13 +1385,15 @@ def init_wfp8_a16_linear_kernel(
 
 
 def init_nvfp4_linear_kernel(
-    use_a16: bool = False, act_dtype: torch.dtype | None = None
+    activation_quant_key: QuantKey | None = kNvfp4Dynamic,
+    act_dtype: torch.dtype | None = None,
 ) -> NvFp4LinearKernel:
     """Select and instantiate the best NVFP4 linear kernel for the
     current platform.
 
     Args:
-        use_a16: Weight-only (W4A16) instead of W4A4.
+        activation_quant_key: `kNvfp4Dynamic` for W4A4, `None` for
+            weight-only (W4A16).
         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
             kernels are skipped for FP16 models. None if unknown.
 
@@ -1403,7 +1406,19 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
-    config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+    checkpoint_a16 = activation_quant_key is None
+    activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
+    use_a16 = activation_quant_key is None
+    if checkpoint_a16 and not use_a16:
+        raise ValueError(
+            f"quantization_config.linear.activation={activation_quant_key} "
+            "is not supported on weight-only NVFP4 layers"
+        )
+    scheme_check = _quant_scheme_check(kNvfp4Static, activation_quant_key)
+
+    config = NvFp4LinearLayerConfig(
+        act_dtype=act_dtype, activation_quant_key=activation_quant_key
+    )
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
         FlashInferCuteDslNvFp4W4A16LinearKernel,
@@ -1467,16 +1482,16 @@ def init_nvfp4_linear_kernel(
     if force_kernel is not None:
         if use_a16 and force_kernel not in a16_kernels:
             raise ValueError(f"{force_kernel.__name__} does not support W4A16")
-        is_supported, reason = force_kernel.is_supported()
-        if is_supported:
-            is_supported, reason = force_kernel.can_implement(config)
-        if not is_supported:
+        kernel_cls, failure_reasons = _first_usable_kernel(
+            [force_kernel], config, activation_quant_key, scheme_check
+        )
+        if kernel_cls is None:
             raise ValueError(
                 f"Forced NVFP4 kernel {force_kernel.__name__} is not "
-                f"supported: {reason}"
+                f"supported: {'; '.join(failure_reasons)}"
             )
-        logger.debug_once("Using %s for NVFP4 GEMM", force_kernel.__name__)
-        return force_kernel(config)
+        logger.debug_once("Using %s for NVFP4 GEMM", kernel_cls.__name__)
+        return kernel_cls(config)
 
     # Auto-select from registry (or --linear-backend filtered).
     platform = current_platform._enum
@@ -1492,7 +1507,7 @@ def init_nvfp4_linear_kernel(
     )
 
     kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, None if use_a16 else kNvfp4Dynamic
+        possible, config, activation_quant_key, scheme_check
     )
     if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:
