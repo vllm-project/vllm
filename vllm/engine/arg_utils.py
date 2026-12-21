@@ -6,7 +6,6 @@ import copy
 import dataclasses
 import functools
 import json
-import os
 import sys
 from collections.abc import Callable
 from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass
@@ -2292,34 +2291,27 @@ class EngineArgs:
         if len(set(ids)) != len(ids):
             raise ValueError(f"--device-ids must not contain duplicates: {ids}")
         if all(isinstance(i, str) for i in ids):
-            return [
+            physical_ids = [
                 current_platform.device_control_id_to_physical_device_id(i)
                 for i in cast(list[str], ids)
             ]
-        if any(isinstance(i, str) for i in ids):
+        elif all(isinstance(i, int) for i in ids):
+            try:
+                physical_ids = [
+                    current_platform.visible_device_id_to_physical_device_id(i)
+                    for i in cast(list[int], ids)
+                ]
+            except IndexError as e:
+                raise ValueError(f"--device-ids: {e}") from e
+        else:
             raise ValueError("--device-ids must not mix integer IDs and UUIDs")
-        int_ids = cast(list[int], ids)
-        # Compose with CUDA_VISIBLE_DEVICES: if CVD is set, treat
-        # --device-ids values as indices into the CVD-visible set.
-        cvd = getattr(
-            envs,
-            current_platform.device_control_env_var,
-            os.environ.get(current_platform.device_control_env_var),
-        )
-        if cvd:
-            cvd_ids = [
-                current_platform.device_control_id_to_physical_device_id(x)
-                for x in cvd.split(",")
-            ]
-            for i in int_ids:
-                if not 0 <= i < len(cvd_ids):
-                    raise ValueError(
-                        f"--device-ids index {i} is out of range for "
-                        f"{current_platform.device_control_env_var}"
-                        f"={cvd} ({len(cvd_ids)} devices visible)"
-                    )
-            return [cvd_ids[i] for i in int_ids]
-        return int_ids
+
+        # Different UUID prefixes can identify the same physical GPU.
+        if len(set(physical_ids)) != len(physical_ids):
+            raise ValueError(
+                f"--device-ids resolve to duplicates: {ids} -> {physical_ids}"
+            )
+        return physical_ids
 
     def create_diffusion_config(self) -> DiffusionConfig | None:
         if self.diffusion_config is None:

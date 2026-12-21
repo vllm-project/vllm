@@ -1023,6 +1023,31 @@ def test_cloud_storage_tokenizer_skips_get_model_path(monkeypatch):
 
 
 class TestDeviceIds:
+    @pytest.fixture(autouse=True)
+    def rocm_inventory(self, monkeypatch):
+        """The masks below assume physical devices 4 and 5 exist."""
+        import torch
+
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_rocm():
+            yield
+            return
+
+        from vllm.platforms.rocm import RocmPlatform
+
+        monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+        monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        monkeypatch.setattr(torch.cuda, "_raw_device_count_amdsmi", lambda: 6)
+        monkeypatch.setattr(
+            torch.cuda,
+            "_raw_device_uuid_amdsmi",
+            lambda: ["00", "01", "02", "03", "abcd1234", "ef567890"],
+        )
+        RocmPlatform._rocr_device_ids.cache_clear()
+        yield
+        RocmPlatform._rocr_device_ids.cache_clear()
+
     @pytest.mark.parametrize("device_ids", [[0, 2], [-1]])
     def test_device_ids_with_cvd_out_of_range(self, monkeypatch, device_ids):
         """--device-ids index beyond the CVD set raises ValueError."""
@@ -1043,20 +1068,21 @@ class TestDeviceIds:
         args = EngineArgs(model="m", device_ids=[0, 1])
         assert args._resolve_device_ids() == [4, 5]
 
-    def test_device_ids_with_uuid_cvd_resolve_to_physical_ids(self, monkeypatch):
-        """--device-ids support UUID CVD values resolved by the platform."""
+    @pytest.fixture
+    def uuid_cvd(self, monkeypatch):
         from vllm.platforms import current_platform
 
-        key = current_platform.device_control_env_var
-        monkeypatch.setenv(key, "GPU-abcd1234,GPU-ef567890")
-        monkeypatch.setattr(
-            type(current_platform),
-            "device_control_id_to_physical_device_id",
-            classmethod(
-                lambda cls, device_id: {"GPU-abcd1234": 4, "GPU-ef567890": 5}[device_id]
-            ),
-        )
+        ids = {"GPU-abcd1234": 4, "GPU-ef567890": 5}
+        monkeypatch.setenv(current_platform.device_control_env_var, ",".join(ids))
+        if not current_platform.is_rocm():
+            monkeypatch.setattr(
+                type(current_platform),
+                "device_control_id_to_physical_device_id",
+                classmethod(lambda cls, device_id: ids[device_id]),
+            )
 
+    def test_device_ids_with_uuid_cvd_resolve_to_physical_ids(self, uuid_cvd):
+        """--device-ids support UUID CVD values resolved by the platform."""
         args = EngineArgs(model="m", device_ids=[0, 1])
         assert args._resolve_device_ids() == [4, 5]
 
@@ -1113,24 +1139,14 @@ class TestDeviceIds:
         assert current_platform.logical_device_id_to_visible_device_id(0) == 0
         assert current_platform.logical_device_id_to_visible_device_id(1) == 1
 
-    def test_assigned_physical_gpu_ids_map_to_visible_uuid_cvd(self, monkeypatch):
+    def test_assigned_physical_gpu_ids_map_to_visible_uuid_cvd(
+        self, monkeypatch, uuid_cvd
+    ):
         """Physical IDs map back to visible ordinals when CVD uses UUIDs."""
         import vllm.platforms.interface as platform_interface
         from vllm.platforms import current_platform
 
         monkeypatch.setattr(platform_interface, "_assigned_physical_gpu_ids", [5])
-        monkeypatch.setenv(
-            current_platform.device_control_env_var,
-            "GPU-abcd1234,GPU-ef567890",
-        )
-        monkeypatch.setattr(
-            type(current_platform),
-            "device_control_id_to_physical_device_id",
-            classmethod(
-                lambda cls, device_id: {"GPU-abcd1234": 4, "GPU-ef567890": 5}[device_id]
-            ),
-        )
-
         assert current_platform.logical_device_id_to_visible_device_id(0) == 1
 
     def test_device_ids_reject_duplicates(self):

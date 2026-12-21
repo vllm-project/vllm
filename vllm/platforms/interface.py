@@ -294,6 +294,13 @@ class Platform:
                 f"{cls.device_name}."
             ) from e
 
+    @classmethod
+    def get_visible_device_ids(cls) -> list[str] | None:
+        """Device-control IDs in visible order, or None for an identity mapping."""
+        # Ray can set an empty mask in a CPU-only placement group.
+        mask = os.environ.get(cls.device_control_env_var)
+        return mask.split(",") if mask else None
+
     # GPU device IDs can refer to three distinct namespaces:
     # - logical: vLLM-local IDs such as local ranks. These index
     #   assigned_physical_gpu_ids when it is set.
@@ -321,18 +328,7 @@ class Platform:
                     f"({len(_assigned_physical_gpu_ids)} devices assigned)"
                 )
             return _assigned_physical_gpu_ids[device_id]
-        # Treat empty device control env var as unset. This is a valid
-        # configuration in Ray setups where the engine is launched in
-        # a CPU-only placement group located on a GPU node.
-        if (
-            cls.device_control_env_var in os.environ
-            and os.environ[cls.device_control_env_var] != ""
-        ):
-            device_ids = os.environ[cls.device_control_env_var].split(",")
-            physical_device_id = device_ids[device_id]
-            return cls.device_control_id_to_physical_device_id(physical_device_id)
-        else:
-            return device_id
+        return cls.visible_device_id_to_physical_device_id(device_id)
 
     @classmethod
     def logical_device_id_to_visible_device_id(cls, device_id: int) -> int:
@@ -344,19 +340,18 @@ class Platform:
         translation needed by APIs such as `torch.device("cuda:N")`.
         """
         physical_device_id = cls.device_id_to_physical_device_id(device_id)
-        device_control_env = os.environ.get(cls.device_control_env_var, "")
-        if not device_control_env:
+        device_ids = cls.get_visible_device_ids()
+        if device_ids is None:
             return physical_device_id
 
         visible_physical_device_ids = [
             cls.device_control_id_to_physical_device_id(physical_id)
-            for physical_id in device_control_env.split(",")
+            for physical_id in device_ids
         ]
         if physical_device_id not in visible_physical_device_ids:
             raise RuntimeError(
                 f"Physical device {physical_device_id} for logical device "
-                f"{device_id} is not visible in {cls.device_control_env_var}="
-                f"{device_control_env}"
+                f"{device_id} is not visible in {device_ids}"
             )
         return visible_physical_device_ids.index(physical_device_id)
 
@@ -369,18 +364,14 @@ class Platform:
         logical_device_id_to_visible_device_id() and is independent of any
         logical-to-physical mapping set via set_assigned_physical_gpu_ids().
         """
-        device_control_env = os.environ.get(cls.device_control_env_var, "")
-        if not device_control_env:
+        device_ids = cls.get_visible_device_ids()
+        if device_ids is None:
             return device_id
-        visible_device_ids = device_control_env.split(",")
-        if device_id >= len(visible_device_ids):
+        if not 0 <= device_id < len(device_ids):
             raise IndexError(
-                f"visible device ordinal {device_id} is out of range for "
-                f"{cls.device_control_env_var}={device_control_env}"
+                f"visible device ordinal {device_id} is out of range for {device_ids}"
             )
-        return cls.device_control_id_to_physical_device_id(
-            visible_device_ids[device_id]
-        )
+        return cls.device_control_id_to_physical_device_id(device_ids[device_id])
 
     @classmethod
     def import_kernels(cls) -> None:

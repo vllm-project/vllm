@@ -85,36 +85,8 @@ _ROCM_DEVICE_ID_NAME_MAP: dict[str, str] = {
 }
 
 
-@lru_cache(maxsize=8)
-def _rocm_device_count_stateless(cuda_visible_devices: str | None = None) -> int:
-    """Get number of ROCm devices, caching based on the value of CUDA_VISIBLE_DEVICES
-    at the time of call.
-
-    This should be used instead of torch.accelerator.device_count() unless
-    CUDA_VISIBLE_DEVICES has already been set to the desired value.
-
-    # This can be removed and simply replaced with torch.cuda.get_device_count
-    # after https://github.com/pytorch/pytorch/pull/122815 is released."""
-    # Note: cuda_visible_devices is not used, but we keep it as an argument for
-    # LRU Cache purposes.
-
-    # Code below is based on
-    # https://github.com/pytorch/pytorch/blob/
-    # c1cd946818442aca8c7f812b16d187ce1586c3bc/
-    # torch/cuda/__init__.py#L831C1-L831C17
-    import torch.cuda
-
-    if not torch.cuda._is_compiled():
-        return 0
-    # ROCm uses amdsmi instead of nvml for stateless device count
-    # This requires a sufficiently modern version of Torch 2.4.0
-    raw_count = (
-        torch.cuda._device_count_amdsmi()
-        if (hasattr(torch.cuda, "_device_count_amdsmi"))
-        else -1
-    )
-    r = torch._C._cuda_getDeviceCount() if raw_count < 0 else raw_count
-    return r
+class _AmdSmiUnavailable(RuntimeError):
+    """HIP can count visible devices but cannot recover their physical IDs."""
 
 
 @cache
@@ -1383,9 +1355,125 @@ class RocmPlatform(Platform):
         pg._register_backend(device, backend_type, backend_class)
         return pg
 
+    @staticmethod
+    def _gpu_serials() -> list[str]:
+        # ROCr exposes ASIC serials, not AMD SMI device UUIDs.
+        try:
+            serials = torch.cuda._raw_device_uuid_amdsmi()
+        except (OSError, AttributeError):
+            serials = None
+        if serials is None:
+            raise _AmdSmiUnavailable("Cannot query GPU serials via AMD SMI")
+        return serials
+
+    @classmethod
+    @lru_cache(maxsize=8)
+    def _rocr_device_ids(cls, mask: str | None) -> tuple[int, ...]:
+        """Physical IDs in ROCr order, before HIP applies its mask."""
+        if mask == "":
+            return ()
+        try:
+            count = torch.cuda._raw_device_count_amdsmi()
+        except (OSError, AttributeError):
+            count = -1  # Match PyTorch's AMD SMI discovery failure sentinel.
+        if count < 0:
+            raise _AmdSmiUnavailable("Cannot verify physical GPU IDs via AMD SMI")
+        if mask is None:
+            return tuple(range(count))
+
+        devices: list[int] = []
+        for token in mask.split(","):
+            token = token.strip().upper()
+            if token.startswith("GPU-"):
+                # ROCr requires a unique, case-insensitive UUID prefix.
+                matches = [
+                    i
+                    for i, serial in enumerate(cls._gpu_serials())
+                    if f"GPU-{serial.upper()}".startswith(token)
+                ]
+                if len(matches) != 1 or token == "GPU-":
+                    break
+                index = matches[0]
+            # ROCr uses strtol(..., 0), including leading-zero octal.
+            elif re.fullmatch(r"[+-]?0[0-7]*", token):
+                index = int(token, 8)
+            elif re.fullmatch(r"[+-]?(?:0X[0-9A-F]+|[1-9][0-9]*)", token):
+                try:
+                    index = int(token, 0)
+                except ValueError:
+                    break
+            else:
+                break
+            if not 0 <= index < count or index in devices:
+                break
+            devices.append(index)
+        return tuple(devices)
+
+    @classmethod
+    def _hip_ordinal(cls, token: str, devices: tuple[int, ...]) -> int | None:
+        # HIP takes the first case-sensitive match in ROCr order.
+        if token.startswith("GPU-"):
+            serials = cls._gpu_serials()
+            for ordinal, physical in enumerate(devices):
+                if f"GPU-{serials[physical]}".startswith(token):
+                    return ordinal
+        else:
+            for ordinal in range(len(devices)):
+                if str(ordinal) == token:
+                    return ordinal
+        return None
+
+    @classmethod
+    def device_control_id_to_physical_device_id(cls, device_id: str) -> int:
+        # Ray returns HIP mask entries directly. Only ROCr remains to be applied.
+        rocr = os.environ.get("ROCR_VISIBLE_DEVICES")
+        if rocr is None and device_id.isdecimal():
+            return int(device_id)
+        devices = cls._rocr_device_ids(rocr)
+        ordinal = cls._hip_ordinal(device_id, devices)
+        if ordinal is None:
+            raise ValueError(
+                f"HIP device {device_id} out of range for ROCR_VISIBLE_DEVICES={rocr}"
+            )
+        return devices[ordinal]
+
+    @classmethod
+    def get_visible_device_ids(cls) -> list[str] | None:
+        rocr = os.environ.get("ROCR_VISIBLE_DEVICES")
+        hip = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get(
+            cls.device_control_env_var
+        )
+        if rocr is None and not hip:
+            return None
+        try:
+            devices = cls._rocr_device_ids(rocr)
+        except _AmdSmiUnavailable:
+            if rocr is not None or not hip or "GPU-" in hip:
+                raise
+            # HIP counts distinct ordinals before the first invalid entry.
+            count = torch._C._cuda_getDeviceCount()
+            return list(dict.fromkeys(hip.split(",")))[:count]
+        if not hip or not devices:
+            return [str(i) for i in range(len(devices))]
+
+        visible: list[str] = []
+        for token in hip.split(","):
+            ordinal = cls._hip_ordinal(token, devices)
+            if ordinal is None:
+                break
+            if str(ordinal) not in visible:
+                visible.append(str(ordinal))
+        return visible
+
     @classmethod
     def device_count(cls) -> int:
-        return _rocm_device_count_stateless(getattr(envs, cls.device_control_env_var))
+        try:
+            visible = cls.get_visible_device_ids()
+            if visible is None:
+                return len(cls._rocr_device_ids(None))
+            return len(visible)
+        except _AmdSmiUnavailable:
+            return torch._C._cuda_getDeviceCount()
 
     @classmethod
     def check_if_supports_dtype(cls, dtype: torch.dtype):
