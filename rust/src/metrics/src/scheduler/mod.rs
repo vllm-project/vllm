@@ -18,6 +18,7 @@ use prometheus_client::registry::Registry;
 
 use crate::buckets::BucketConfig;
 
+mod cudagraph;
 mod engine_state;
 mod kv_cache_residency;
 mod kv_connector;
@@ -27,6 +28,9 @@ mod prefix_cache;
 mod spec_decode;
 mod state;
 
+pub use cudagraph::{
+    CudagraphHandles, CudagraphLabels, CudagraphMetrics, CudagraphRuntimeMode, CudagraphStats,
+};
 pub use engine_state::{
     EngineSleepStateHandles, EngineSleepStateLabels, EngineStateMetrics, LoraAdapterNames,
     LoraInfoExporter, LoraInfoLabels, SLEEP_STATES,
@@ -37,13 +41,11 @@ pub use kv_cache_residency::{
 pub use kv_connector::KvConnectorHandles;
 use kv_connector::KvConnectorMetrics;
 pub use kv_connector::{
-    HiSparseStats, KvConnectorStats, MooncakeRecord, MooncakeStats, MooncakeTransferStats,
-    MultiConnectorStats, NixlStats, OffloadingSample, OffloadingStats, SimpleCpuOffloadData,
-    SimpleCpuOffloadStats, UmbpOperationCounts, UmbpStats,
+    Hf3fsStats, HiSparseStats, KvConnectorStats, MooncakeRecord, MooncakeStats,
+    MooncakeTransferStats, MultiConnectorStats, NixlStats, OffloadingSample, OffloadingStats,
+    SimpleCpuOffloadData, SimpleCpuOffloadStats, UmbpOperationCounts, UmbpStats,
 };
-pub use log_stats::{
-    CudagraphLogKey, CudagraphStats, SchedulerLogStatsAccumulator, SchedulerLogStatsInterval,
-};
+pub use log_stats::{SchedulerLogStatsAccumulator, SchedulerLogStatsInterval};
 pub use perf::{DebugPerfStats, PerfHandles, PerfMetrics, PerfStats};
 pub use prefix_cache::{
     BaseCacheStats, CacheHitSourceLabels, CachedTokensBySource, PrefixCacheHandles,
@@ -82,6 +84,7 @@ pub struct SchedulerMetrics {
     pub prefix_cache: PrefixCacheMetrics,
     pub spec_decode: SpecDecodeMetrics,
     pub perf: PerfMetrics,
+    pub cudagraph: CudagraphMetrics,
     pub kv_cache_residency: KvCacheResidencyMetrics,
     kv_connector: KvConnectorMetrics,
 
@@ -102,6 +105,7 @@ impl SchedulerMetrics {
             prefix_cache: PrefixCacheMetrics::register(registry),
             spec_decode: SpecDecodeMetrics::register(registry),
             perf: PerfMetrics::register(registry),
+            cudagraph: CudagraphMetrics::register(registry, buckets),
             kv_cache_residency: KvCacheResidencyMetrics::register(registry, buckets),
             kv_connector: KvConnectorMetrics::register(registry, buckets),
             log_stats: Family::default(),
@@ -141,6 +145,7 @@ impl SchedulerMetrics {
             spec_decode: self.spec_decode.resolve(&labels),
             log_stats: self.log_stats.get_or_create_owned(&labels),
             perf: self.perf.resolve(&labels),
+            cudagraph: self.cudagraph.resolve(&labels),
             kv_cache_residency: config
                 .kv_cache_metrics
                 .then(|| self.kv_cache_residency.resolve(&labels)),
@@ -160,6 +165,7 @@ pub struct SchedulerStatsHandles {
     pub prefix_cache: PrefixCacheHandles,
     pub spec_decode: SpecDecodeHandles,
     pub perf: PerfHandles,
+    pub cudagraph: CudagraphHandles,
     /// Only with `--kv-cache-metrics`, without which the engine samples no
     /// evictions.
     pub kv_cache_residency: Option<KvCacheResidencyHandles>,

@@ -1430,13 +1430,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "fslock"
-version = "0.2.1"
+name = "fs-err"
+version = "3.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04412b8935272e3a9bae6f48c7bfff74c2911f60525404edfdd28e49884c3bfb"
+checksum = "b5c95b673b8f6f7235229ae11c5642d81b04c2e64c1e2fb417bc0cf73ca45f29"
 dependencies = [
- "libc",
- "winapi",
+ "autocfg",
 ]
 
 [[package]]
@@ -2001,6 +2000,7 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "qoi",
  "tiff",
  "zune-core",
  "zune-jpeg",
@@ -2301,8 +2301,8 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "llm-multimodal"
-version = "1.16.0"
-source = "git+https://github.com/smg-project/smg?rev=f23bf087be275375580718c57067d5ad5e66fc49#f23bf087be275375580718c57067d5ad5e66fc49"
+version = "2.0.2"
+source = "git+https://github.com/smg-project/smg?rev=1ca0bd4993d1f38e59f220ebb217e7d548e76d89#1ca0bd4993d1f38e59f220ebb217e7d548e76d89"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2312,12 +2312,14 @@ dependencies = [
  "cc",
  "fast_image_resize",
  "futures",
+ "gif",
  "image",
  "libloading",
  "multiversion",
  "ndarray",
  "once_cell",
  "pkg-config",
+ "rand 0.10.3",
  "rayon",
  "reqwest 0.13.4",
  "rustfft",
@@ -3361,6 +3363,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "qoi"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
+dependencies = [
+ "bytemuck",
+]
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4153,7 +4164,6 @@ version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "911bd979bf1070a3f3aa7b691a3b3e9968f339ceeec89e08c280a8a22207a32f"
 dependencies = [
- "fslock",
  "futures-executor",
  "futures-util",
  "log",
@@ -5373,6 +5383,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "fs-err",
  "futures",
  "hf-hub",
  "image",
@@ -5401,6 +5412,7 @@ dependencies = [
  "vllm-engine-core-client",
  "vllm-llm",
  "vllm-managed-engine",
+ "vllm-mm-cache",
  "vllm-text",
  "vllm-tracing",
 ]
@@ -5420,6 +5432,7 @@ dependencies = [
  "clap",
  "easy-ext",
  "expect-test",
+ "fs-err",
  "futures",
  "half",
  "image",
@@ -5437,7 +5450,6 @@ dependencies = [
  "serde-json-fmt",
  "serde_json",
  "serde_with",
- "serial_test",
  "strum",
  "subenum",
  "tempfile",
@@ -5565,6 +5577,7 @@ dependencies = [
  "uuid",
  "vllm-engine-core-client",
  "vllm-metrics",
+ "vllm-mm-cache",
  "zeromq",
 ]
 
@@ -5609,6 +5622,7 @@ dependencies = [
  "tracing",
  "uuid",
  "vllm-engine-core-client",
+ "vllm-metrics",
  "vllm-shm-object-storage",
 ]
 
@@ -5784,6 +5798,7 @@ dependencies = [
  "easy-ext",
  "enum-as-inner",
  "expect-test",
+ "fs-err",
  "futures",
  "hf-hub",
  "itertools 0.14.0",
@@ -5792,7 +5807,6 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
- "serial_test",
  "tempfile",
  "thiserror 2.0.18",
  "thiserror-ext",
@@ -5814,6 +5828,7 @@ dependencies = [
  "base64 0.22.1",
  "criterion",
  "fastokens",
+ "fs-err",
  "hf-hub",
  "json5",
  "reqwest 0.12.28",
@@ -6058,33 +6073,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
 
 [[package]]
-name = "win_uds"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dd30a1a28a3799479cbf4e17284a220ea9ff6bad098a9d0224543a5d1efe1da"
-dependencies = [
- "async-io",
- "futures-io",
- "socket2",
-]
-
-[[package]]
-name = "winapi"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
-dependencies = [
- "winapi-i686-pc-windows-gnu",
- "winapi-x86_64-pc-windows-gnu",
-]
-
-[[package]]
-name = "winapi-i686-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
-
-[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6092,12 +6080,6 @@ checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "winapi-x86_64-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows-core"
@@ -6451,9 +6433,11 @@ checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
 
 [[package]]
 name = "zeromq"
-version = "0.6.0"
-source = "git+https://github.com/zeromq/zmq.rs?rev=67dcba97559ebe8e8206dab753710d8b9cb07591#67dcba97559ebe8e8206dab753710d8b9cb07591"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55b31ad37d1aad854ddc8c4f16b637259ce95f757f6c32f05447279c68ed9e2a"
 dependencies = [
+ "async-io",
  "async-trait",
  "asynchronous-codec",
  "bytes",
@@ -6470,7 +6454,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
- "win_uds",
 ]
 
 [[package]]

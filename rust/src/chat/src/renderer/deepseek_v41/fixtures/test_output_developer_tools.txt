@@ -1,6 +1,6 @@
 <｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)
 
-<｜User｜>question<｜User｜>policy
+<｜User｜>question<｜System｜>policy
 
 ## Tools
 
