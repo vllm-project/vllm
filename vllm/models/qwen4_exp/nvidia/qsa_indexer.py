@@ -182,6 +182,13 @@ class QSAIndexer(nn.Module):
             raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
 
         self.tp_prefill_sharding = _tp_prefill_sharding_supported(vllm_config)
+        # A long cached sequence can make a batch of short queries look large.
+        self.min_prefill_query_len = (
+            4096
+            if vllm_config.parallel_config.tensor_parallel_size == 4
+            and current_platform.is_device_capability(89)
+            else 0
+        )
         self.layer_id = int(layer_id)
         self.index_n_heads = int(config.indexer_n_heads)
         self.index_kv_heads = int(config.indexer_kv_heads)
@@ -528,7 +535,8 @@ class QSAIndexer(nn.Module):
             prefill_q = q[prefill_slice]
             tp_group = None
             if _use_tp_prefill_sharding(
-                self.tp_prefill_sharding,
+                self.tp_prefill_sharding
+                and compressed_metadata.max_query_len >= self.min_prefill_query_len,
                 prefill_q,
                 compressed_metadata.max_seq_len,
                 self.token_topk,

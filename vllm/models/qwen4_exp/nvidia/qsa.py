@@ -312,7 +312,7 @@ class Qwen4ExpQSAImpl(
         self,
         metadata: Qwen4ExpQSANvidiaMetadata | Qwen4ExpQSAHiSparseMetadata,
         output: torch.Tensor,
-        indexer: QSAIndexer | None = None,
+        indexer: QSAIndexer,
     ) -> bool:
         sharding = self.prefill_sharding
         if sharding is None or self.index_group is not None:
@@ -321,12 +321,10 @@ class Qwen4ExpQSAImpl(
         return (
             metadata.flashinfer_prefill is None
             and prefill_tokens >= 4096
+            and metadata.max_query_len >= indexer.min_prefill_query_len
             and (
                 metadata.max_seq_len >= 65536
-                or (
-                    indexer is not None
-                    and indexer.should_shard_early(prefill_tokens, metadata.max_seq_len)
-                )
+                or indexer.should_shard_early(prefill_tokens, metadata.max_seq_len)
             )
             and output.is_contiguous()
         )

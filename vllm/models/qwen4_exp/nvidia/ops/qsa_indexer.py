@@ -760,7 +760,8 @@ def qsa_select_paged_prefill(
         local_rows = triton.cdiv(rows, tp_group.world_size)
         first = tp_group.rank_in_group * local_rows
         last = min(first + local_rows, rows)
-        local_indices = block_indices.new_empty((local_rows, block_indices.shape[1]))
+        # Reuse the destination until the out-of-place gather completes.
+        local_indices = block_indices[:local_rows]
 
     for query_start in range(first, last, rows_per_chunk):
         query_end = min(query_start + rows_per_chunk, last)
@@ -787,8 +788,10 @@ def qsa_select_paged_prefill(
             topk_backend,
             prefill=True,
         )
+        del logits
 
     if tp_group is not None:
+        del logits_workspace, topk_workspace
         block_indices.copy_(tp_group.all_gather(local_indices, dim=0)[:rows])
 
 

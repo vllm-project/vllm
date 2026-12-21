@@ -632,10 +632,13 @@ handles context parallelism, full mixed-batch graphs, batch-invariant execution,
 and configurations with disabled PyNccl or NCCL symmetric memory.
 
 By default, both options are off. Each enabled path requires at least 4,096
-prefill rows and a longest sequence of at least 65,536 tokens in the same
-scheduling step. On SM89 TP4/TP8 and SM90 TP8, when both paths are enabled
-and eligible, they can start earlier. They still require at least 4,096 prefill
-rows. They start together if the step has at least 12,288 prefill rows or
+prefill rows in a scheduling step. On SM89 TP4, at least one request must
+contribute 4,096 rows in that step. This avoids exchanging many short queries
+just because one request has a long cached prefix.
+
+The longest sequence normally needs to reach 65,536 tokens in the same step.
+On SM89 TP4/TP8 and SM90 TP8, when both paths are enabled and eligible,
+they can start together if the step has at least 12,288 prefill rows or
 if `prefill_rows * max_seq_len >= 12288**2`. The product estimates indexer
 work using the longest sequence in the batch. It can overestimate work
 for mixed lengths. Steps that reuse Top-K keep the original thresholds.
