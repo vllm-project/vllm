@@ -111,9 +111,22 @@ def recompute_w_u_fwd(
     H = v.shape[-2]
     BT = A.shape[-1]
 
+    if (
+        k.numel() == 0
+        or v.numel() == 0
+        or beta.numel() == 0
+        or g_cumsum.numel() == 0
+        or A.numel() == 0
+        or BT == 0
+        or (cu_seqlens is not None and cu_seqlens.numel() == 0)
+        or (chunk_indices is not None and chunk_indices.numel() == 0)
+    ):
+        return k.new_zeros(B, T, H, K), torch.zeros_like(v)
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = triton.cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
+    if NT == 0:
+        return k.new_zeros(B, T, H, K), torch.zeros_like(v)
     BK = 64
     BV = 64
     u = torch.empty_like(v)
