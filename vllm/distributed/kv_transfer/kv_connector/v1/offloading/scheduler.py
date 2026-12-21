@@ -517,7 +517,12 @@ class OffloadingConnectorScheduler:
         """Return the end index (in `keys`) of the last run of
         `sliding_window_size` consecutive hits, scanning from the end.
         The first run may need a larger window for a partial rightmost chunk.
+        A zero initial window is a full hit.
         Returns 0 on miss, None if a lookup has not converged."""
+        if initial_window_size == 0:
+            # A chunked-local hit that ends on an attention chunk boundary
+            # reads none of these chunks.
+            return len(keys)
         defer_lookup = False
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
@@ -751,7 +756,7 @@ class OffloadingConnectorScheduler:
                 )
                 start_chunk_idx = num_computed_tokens // tokens_per_chunk
                 if sliding_window_size_in_chunks is not None:
-                    # Not offload_keys[-window:]: a chunked-local window can be 0.
+                    # A chunked-local window can be 0.
                     start_chunk_idx = max(
                         start_chunk_idx, num_chunks - sliding_window_size_in_chunks
                     )

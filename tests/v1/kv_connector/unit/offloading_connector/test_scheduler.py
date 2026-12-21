@@ -570,6 +570,26 @@ def test_chunked_local_lookup_skips_chunks_before_the_attention_chunk(before):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("num_local_stored", [0, 4])
+def test_chunked_local_lookup_on_an_attention_chunk_boundary_needs_no_chunks(
+    num_local_stored,
+):
+    """A hit that ends on an attention chunk boundary reads no chunked-local
+    chunk, so its zero load window is a full hit whatever the tier holds."""
+    manager, new_scheduler = _chunked_local_tier()
+    scheduler = new_scheduler()
+    request, full, local = _chunked_local_request(scheduler, 128)
+    # Nothing of the local group, or only its first attention chunk local[:4].
+    _store_chunks(manager, full + local[:num_local_stored])
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (128, True)
+    committed = scheduler._req_status[request.request_id].load_sources
+    assert set(committed) == set(full)
+    load_keys = _chunked_local_load_keys(scheduler, request, 128)
+    assert set(load_keys) == set(full)
+
+
+@pytest.mark.cpu_test
 def test_chunked_local_hit_survives_eviction_of_unread_chunks():
     """A load refreshes only the chunks it reads, so the CPU tier evicts the
     chunks before the attention chunk first. The next lookup of the same
