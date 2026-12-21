@@ -10,8 +10,10 @@ import json
 import os
 import pathlib
 import textwrap
+import weakref
 from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import MISSING, field, fields, is_dataclass
+from functools import partial
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, get_type_hints, overload
 
@@ -298,7 +300,17 @@ class SupportsCompileFactors(Protocol):
     def compile_factors(self) -> CompileFactors: ...
 
 
-_config_hash_cache: dict[int, str] = {}
+_config_hash_cache: dict[int, tuple[weakref.ReferenceType[Any], str]] = {}
+
+
+def _evict_config_hash(
+    cache: dict[int, tuple[weakref.ReferenceType[Any], str]],
+    key: int,
+    ref: weakref.ReferenceType[Any],
+) -> None:
+    entry = cache.get(key)
+    if entry is not None and entry[0] is ref:
+        cache.pop(key, None)
 
 
 def hash_config(config: SupportsCompileFactors) -> str:
@@ -309,17 +321,28 @@ def hash_config(config: SupportsCompileFactors) -> str:
 def hash_config_cached(config: SupportsCompileFactors) -> str:
     """Cache `hash_config(config)` by object identity.
 
-    Config objects (ModelConfig, etc.) are long-lived singletons that never
-    mutate after construction, but hashing them is expensive (JSON
-    serialization + SHA-256).  This utility avoids recomputing the hash on
-    every forward pass while keeping a single consistent key type for all
-    lookup paths.
+    Intended for long-lived config objects whose `compile_factors()` are
+    treated as a stable snapshot for the lifetime of the registration (e.g.,
+    `ModelConfig` in EPLB), avoiding repeated JSON serialization and SHA-256
+    hashing on every forward pass while keeping a single consistent key type
+    for all lookup paths.
+
+    Entries are tied to each config instance via a weak reference so ordinary
+    garbage collection evicts stale entries and prevents `id()` reuse
+    collisions. Objects that do not support weak references are hashed without
+    caching.
     """
+    cache = _config_hash_cache
     key = id(config)
-    result = _config_hash_cache.get(key)
-    if result is None:
-        result = hash_config(config)
-        _config_hash_cache[key] = result
+    entry = cache.get(key)
+    if entry is not None and entry[0]() is config:
+        return entry[1]
+    result = hash_config(config)
+    try:
+        ref = weakref.ref(config, partial(_evict_config_hash, cache, key))
+    except TypeError:
+        return result
+    cache[key] = (ref, result)
     return result
 
 
