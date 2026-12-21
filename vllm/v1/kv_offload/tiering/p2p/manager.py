@@ -1053,8 +1053,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
-            for job_id in close_result.failed_stores:
-                self._finished_jobs.append(JobResult(job_id=job_id, success=False))
+            for sr in close_result.stores:
+                self._finished_jobs.append(
+                    JobResult(job_id=sr.job_id, success=sr.success)
+                )
             self._retain(pid, close_result.retained)
             # Fail every live client-side request bound to the dead session so
             # lookup()/submit_load() return MISS/failed instead of retrying or
@@ -1286,8 +1288,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for job_id in close_result.failed_jobs:
                 self._load_job_to_req_id.pop(job_id, None)
                 self._finished_jobs.append(JobResult(job_id=job_id, success=False))
-            for job_id in close_result.failed_stores:
-                self._finished_jobs.append(JobResult(job_id=job_id, success=False))
+            for sr in close_result.stores:
+                self._finished_jobs.append(
+                    JobResult(job_id=sr.job_id, success=sr.success)
+                )
             self._retain(pid, close_result.retained)
             self._fail_requests_for_session(session)
             self._failed_serve_ctxs.extend(close_result.failed_serves)
