@@ -199,6 +199,9 @@ class ServingRender(BaseServing):
         request_id = (
             f"chatcmpl-{self._base_request_id(raw_request, request.request_id)}"
         )
+        # Name the adapter chat completions would apply, including a default
+        # multimodal LoRA, which generate cannot infer without the messages.
+        lora_request = self._maybe_get_adapters(request, supports_default_mm_loras=True)
 
         return RenderedGenerateRequest(
             request_id=request_id,
@@ -209,7 +212,7 @@ class ServingRender(BaseServing):
             sampling_params=params,
             kv_transfer_params=kv_transfer_params,
             ec_transfer_params=ec_transfer_params,
-            model=request.model,
+            model=lora_request.lora_name if lora_request else request.model,
             reasoning_ended=reasoning_ended,
             reasoning_parser_kwargs=reasoning_parser_kwargs,
             stream=bool(request.stream),
