@@ -19,6 +19,11 @@ policies:
   is reported late (the consumer-invalidation walk);
 - a request whose evidence failed closed is never re-consulted for
   an external hit (the unbounded-re-attempt guard);
+- structured reports on a multi-group layout reject the whole step at
+  the boundary, before any output is consumed or published;
+- the TP=1 and TP=2 transport tests drive the real connector getter and
+  CPU worker output assembly; TP=2 aggregation preserves rank 0/1 and
+  the TP=1 stamp applies only on the UniProc path;
 - a healthy step is byte-identical with the channel idle.
 """
 
@@ -102,6 +107,86 @@ def _structured_report(scheduler, r1, failed_block_idx=96, **overrides):
     )
     fields.update(overrides)
     return KVLoadFailureReport(**fields)
+
+
+def make_multi_group_scheduler(
+    policy: str = "recompute", async_scheduling: bool = False
+) -> Scheduler:
+    """A valid two-group KV cache layout: both groups allocate and cache."""
+    import torch
+
+    from tests.v1.kv_connector.unit.utils import make_kv_cache_group
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+
+    vllm_config = create_vllm_config(
+        kv_load_failure_policy=policy,
+        max_num_batched_tokens=4096,
+    )
+    vllm_config.scheduler_config.async_scheduling = async_scheduling
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    return create_scheduler(
+        vllm_config,
+        kv_cache_config=KVCacheConfig(
+            num_blocks=10000,
+            kv_cache_tensors=[],
+            kv_cache_groups=[
+                make_kv_cache_group(["layer_a"], spec),
+                make_kv_cache_group(["layer_b"], spec),
+            ],
+        ),
+    )
+
+
+def make_multi_group_shared_pair(policy: str = "recompute"):
+    """Two live, already matched requests sharing the same allocated block
+    in every KV cache group of a valid multi-group layout.
+
+    r1 prefills 512 tokens; r2 has the identical prompt and matches r1's
+    cached prefix, so both are RUNNING and scheduled to emit in the next
+    step. Returns (scheduler, r1, r2, out, shared_block_ids).
+    """
+    scheduler = make_multi_group_scheduler(policy, async_scheduling=False)
+    r1 = create_request(request_id=1, num_tokens=512)
+    scheduler.add_request(r1)
+    out1 = scheduler.schedule()
+    assert r1.request_id in out1.num_scheduled_tokens
+    deliver(scheduler, out1, [r1])
+    assert r1.num_output_tokens == 1
+    r2 = create_request(request_id=1, num_tokens=512)
+    r2.request_id = "id-2"
+    scheduler.add_request(r2)
+    out = scheduler.schedule()
+    assert r2.num_computed_tokens == 512
+    assert r1.request_id in out.num_scheduled_tokens
+    assert r2.request_id in out.num_scheduled_tokens
+    groups1 = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    groups2 = scheduler.kv_cache_manager.get_block_ids(r2.request_id)
+    assert len(groups1) == len(groups2) == 2
+    shared = []
+    for g, (b1, b2) in enumerate(zip(groups1, groups2)):
+        common = [bid for bid in b1 if bid in set(b2)]
+        assert common, f"no shared block in KV cache group {g}"
+        mgr = scheduler.kv_cache_manager.coordinator.single_type_managers[g]
+        for bid in common:
+            assert mgr.block_pool.blocks[bid].ref_cnt >= 2
+        shared.append(common[0])
+    return scheduler, r1, r2, out, shared
+
+
+def _multi_group_report(r1, shared_block_ids):
+    return KVLoadFailureReport(
+        request_id=r1.request_id,
+        failed_block_ids=[shared_block_ids[0]],
+        token_span=(16, 32),
+        rollback_boundary=16,
+        observed_failed_layers=[3],
+        healthy_above_span=True,
+        restored_extent=512,
+        source_rank=0,
+    )
+
 
 
 def deliver(scheduler, out, reqs, reports=(), finished_recving=None):
@@ -403,117 +488,148 @@ def test_queued_output_healthy_control_without_reports():
     assert r1.num_stale_output_tokens == 0
 
 
-def test_reports_on_multi_group_layouts_fail_closed_without_crash():
-    """Hybrid (multi-group) layouts are outside the single-group
-    reporting contract: the structured-report path is rejected up front
-    as unsupported for the layout (a named refusal, not a single-group
-    fail-closed claim) and the reporting request still fails closed --
-    never an unpack crash on the scheduler path."""
-    import torch
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_multi_group_shared_block_report_rejects_step(policy):
+    """A structured report on a valid multi-group layout must reject the
+    whole step at the boundary -- before consuming or publishing outputs --
+    even when the reporter and a neighbor share the failed block and are
+    both eligible to emit. State stays untouched; the same fixture without
+    a report emits normally (positive control)."""
+    # Positive control: the same fixture emits for both requests.
+    scheduler, r1, r2, out, shared = make_multi_group_shared_pair(policy)
+    _, results = deliver(scheduler, out, [r1, r2])
+    emitted = {
+        o.request_id
+        for ec in results.values()
+        for o in ec.outputs
+        if o.new_token_ids
+    }
+    assert emitted == {r1.request_id, r2.request_id}
+    assert r1.num_output_tokens == 2
+    assert r2.num_output_tokens == 1
 
-    from tests.v1.kv_connector.unit.utils import make_kv_cache_group
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+    # Failure: the report names the actual shared block ID.
+    scheduler, r1, r2, out, shared = make_multi_group_shared_pair(policy)
+    before = (
+        r1.num_output_tokens,
+        r2.num_output_tokens,
+        r1.num_computed_tokens,
+        r2.num_computed_tokens,
+        list(r1.output_token_ids),
+        list(r2.output_token_ids),
+        r1.status,
+        r2.status,
+        scheduler.kv_cache_manager.get_block_ids(r1.request_id),
+        scheduler.kv_cache_manager.get_block_ids(r2.request_id),
+    )
+    report = _multi_group_report(r1, shared)
+    with pytest.raises(RuntimeError, match="multiple KV cache groups"):
+        deliver(scheduler, out, [r1, r2], reports=[report])
+    after = (
+        r1.num_output_tokens,
+        r2.num_output_tokens,
+        r1.num_computed_tokens,
+        r2.num_computed_tokens,
+        list(r1.output_token_ids),
+        list(r2.output_token_ids),
+        r1.status,
+        r2.status,
+        scheduler.kv_cache_manager.get_block_ids(r1.request_id),
+        scheduler.kv_cache_manager.get_block_ids(r2.request_id),
+    )
+    assert after == before
+    assert r1.status == r2.status == RequestStatus.RUNNING
+    assert r1.request_id not in scheduler._untrusted_external_reqs
+    assert r2.request_id not in scheduler._untrusted_external_reqs
 
-    vllm_config = create_vllm_config(
-        kv_load_failure_policy="recompute",
-        max_num_batched_tokens=4096,
-    )
-    vllm_config.scheduler_config.async_scheduling = False
-    spec = AttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
-    )
-    scheduler = create_scheduler(
-        vllm_config,
-        kv_cache_config=KVCacheConfig(
-            num_blocks=10000,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(["layer_a"], spec),
-                make_kv_cache_group(["layer_b"], spec),
-            ],
-        ),
-    )
-    r1 = create_request(num_tokens=3072)
+
+@pytest.mark.parametrize("policy", ["fail", "recompute"])
+def test_multi_group_report_rejects_step_with_queued_async_output(policy):
+    """Async scheduling: the report arrives while a later step's output is
+    already queued. The rejection raises at the step boundary before any
+    output is consumed, leaving token history, placeholders and blocks
+    untouched; a healthy queued control still publishes normally."""
+    # Failure path.
+    scheduler = make_multi_group_scheduler(policy, async_scheduling=True)
+    r1 = create_request(request_id=1, num_tokens=512)
     scheduler.add_request(r1)
     out1 = scheduler.schedule()
-    groups = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
-    assert len(groups) == 2
-    report = KVLoadFailureReport(
-        request_id=r1.request_id,
-        failed_block_ids=[groups[0][1]],
-        token_span=(16, 32),
-        rollback_boundary=16,
-        observed_failed_layers=[3],
-        healthy_above_span=True,
-        restored_extent=3072,
-    )
-    deliver(scheduler, out1, [r1], reports=[report])
-    assert r1.num_computed_tokens == 0
-    assert r1.request_id in scheduler._untrusted_external_reqs
-    assert scheduler.schedule() is not None
-
-
-def test_multi_group_rejection_with_matched_consumer():
-    """Negative control: on a multi-group layout, a second request
-    (potential consumer of shared prefix blocks) coexists with the
-    reporting request's refusal; the structured report is rejected as
-    unsupported up front, the reporter fails closed, and the engine
-    keeps serving. Group-aware consumer rewind stays explicitly out
-    of scope: the report channel itself refuses rather than claiming
-    fail-closed coverage. (A non-HMA connector cannot even schedule
-    external hits on multi-group layouts -- upstream's own single-group
-    assertion -- which is the deeper enforcement point.)"""
-    import torch
-
-    from tests.v1.kv_connector.unit.utils import make_kv_cache_group
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
-
-    vllm_config = create_vllm_config(
-        kv_load_failure_policy="recompute",
-        max_num_batched_tokens=4096,
-    )
-    vllm_config.scheduler_config.async_scheduling = False
-    spec = AttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32
-    )
-    scheduler = create_scheduler(
-        vllm_config,
-        kv_cache_config=KVCacheConfig(
-            num_blocks=10000,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(["layer_a"], spec),
-                make_kv_cache_group(["layer_b"], spec),
-            ],
-        ),
-    )
-    r1 = create_request(num_tokens=3072)
-    scheduler.add_request(r1)
-    scheduler.schedule()
-    # A second request is scheduled beside the reporter (the real
-    # connector offers it no external hits: local compute only).
+    deliver(scheduler, out1, [r1])
     r2 = create_request(request_id=1, num_tokens=512)
     r2.request_id = "id-2"
     scheduler.add_request(r2)
     out2 = scheduler.schedule()
+    out3 = scheduler.schedule()  # queued ahead while out2 is pending
     assert r2.request_id in out2.num_scheduled_tokens
-    report = KVLoadFailureReport(
-        request_id=r1.request_id,
-        failed_block_ids=[0],
-        token_span=(16, 32),
-        rollback_boundary=16,
-        observed_failed_layers=[3],
-        healthy_above_span=True,
-        restored_extent=3072,
+    assert r1.request_id in out3.num_scheduled_tokens
+    assert r2.request_id in out3.num_scheduled_tokens
+    groups1 = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    groups2 = scheduler.kv_cache_manager.get_block_ids(r2.request_id)
+    shared0 = next(bid for bid in groups1[0] if bid in set(groups2[0]))
+    report = _multi_group_report(r1, [shared0])
+    before = (
+        r1.num_output_tokens,
+        r2.num_output_tokens,
+        r1.num_computed_tokens,
+        r2.num_computed_tokens,
+        list(r1.output_token_ids),
+        list(r2.output_token_ids),
+        r1.num_output_placeholders,
+        r2.num_output_placeholders,
     )
-    # The rejection is explicit (unsupported layout) and the reporter
-    # fails closed; the engine and the neighbor survive.
-    _, results = deliver(scheduler, out2, [r1, r2], reports=[report])
-    assert r1.num_computed_tokens == 0
-    assert r1.request_id in scheduler._untrusted_external_reqs
+    with pytest.raises(RuntimeError, match="multiple KV cache groups"):
+        deliver(scheduler, out2, [r1, r2], reports=[report])
+    after = (
+        r1.num_output_tokens,
+        r2.num_output_tokens,
+        r1.num_computed_tokens,
+        r2.num_computed_tokens,
+        list(r1.output_token_ids),
+        list(r2.output_token_ids),
+        r1.num_output_placeholders,
+        r2.num_output_placeholders,
+    )
+    assert after == before
+    assert not r1.drop_stale_output and not r2.drop_stale_output
+    assert r1.num_stale_output_tokens == 0 and r2.num_stale_output_tokens == 0
+
+    # Healthy control: same shape without a report publishes both steps.
+    scheduler = make_multi_group_scheduler(policy, async_scheduling=True)
+    r1 = create_request(request_id=1, num_tokens=512)
+    scheduler.add_request(r1)
+    out1 = scheduler.schedule()
+    deliver(scheduler, out1, [r1])
+    r2 = create_request(request_id=1, num_tokens=512)
+    r2.request_id = "id-2"
+    scheduler.add_request(r2)
+    out2 = scheduler.schedule()
     out3 = scheduler.schedule()
-    assert out3 is not None
-    assert r2.request_id in out3.num_scheduled_tokens or r2.is_finished()
+    _, results2 = deliver(scheduler, out2, [r1, r2])
+    emitted2 = {
+        o.request_id
+        for ec in results2.values()
+        for o in ec.outputs
+        if o.new_token_ids
+    }
+    assert emitted2 == {r1.request_id, r2.request_id}
+    assert r1.num_output_tokens == 2
+    assert r2.num_output_tokens == 1
+    _, results3 = deliver(scheduler, out3, [r1, r2])
+    emitted3 = {
+        o.request_id
+        for ec in results3.values()
+        for o in ec.outputs
+        if o.new_token_ids
+    }
+    assert emitted3 == {r1.request_id, r2.request_id}
+    assert r1.num_output_tokens == 3
+    assert r2.num_output_tokens == 2
+    assert not r1.drop_stale_output and not r2.drop_stale_output
+
+
+
+
+
 
 
 def test_multi_group_legacy_flat_channel_guard_unchanged():
@@ -572,51 +688,200 @@ def test_repeated_report_delivery_is_idempotent():
     assert scheduler.schedule() is not None
 
 
-def test_report_travels_connector_worker_aggregator_to_scheduler():
-    """End-to-end CPU fixture: a connector (worker side) producing a
-    report, the KVOutputAggregator gathering two TP ranks, the UniProc
-    TP=1 source-rank stamp, and the scheduler consuming the result --
-    the report reaches the handler and the request is rewound."""
-    from vllm.distributed.kv_transfer.kv_connector.utils import (
-        KVOutputAggregator,
-    )
-    from vllm.v1.executor.uniproc_executor import _stamp_tp1_source_rank
-    from vllm.v1.outputs import ModelRunnerOutput
+class _FakeWorkerConnector:
+    """Real-connector stand-in for the CPU worker output assembly: only the
+    report getter carries evidence, every other hook returns the default."""
+
+    def __init__(self, reports):
+        self._reports = list(reports)
+        self.cleared = 0
+
+    def register_kv_caches(self, kv_caches):
+        pass
+
+    def set_host_xfer_buffer_ops(self, copy_operation):
+        pass
+
+    def wait_for_save(self):
+        pass
+
+    def get_transfer_results(self, finished_req_ids):
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+            KVConnectorTransferResults,
+        )
+
+        return KVConnectorTransferResults()
+
+    def get_block_ids_with_load_errors(self):
+        return set()
+
+    def get_load_failure_reports(self):
+        return list(self._reports)
+
+    def get_kv_connector_stats(self):
+        return None
+
+    def get_kv_connector_kv_cache_events(self):
+        return None
+
+    def build_connector_worker_meta(self):
+        return None
+
+    def clear_connector_metadata(self):
+        self.cleared += 1
+
+
+def _worker_kv_connector_output(vllm_config, reports):
+    """Production CPU worker output assembly (ActiveKVConnector.post_forward)
+    driven with the actual connector report getter."""
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.v1.worker.cpu.kv_connector import ActiveKVConnector
+
+    fake = _FakeWorkerConnector(reports)
+    old_agent = kv_transfer_state._KV_CONNECTOR_AGENT
+    kv_transfer_state._KV_CONNECTOR_AGENT = fake
+    try:
+        worker = ActiveKVConnector(vllm_config, {})
+        output = worker.post_forward(finished_req_ids=set())
+    finally:
+        kv_transfer_state._KV_CONNECTOR_AGENT = old_agent
+    assert output is not None
+    assert fake.cleared == 1
+    return output
+
+
+def test_tp1_uniproc_report_reaches_scheduler_rank_zero():
+    """TP=1: the deployed UniProc branch stamps source_rank=0 on the worker
+    output assembled from the connector getter, and the scheduler consumes
+    the report."""
+    from concurrent.futures import Future
+
+    from vllm.v1.executor.uniproc_executor import _SourceRankStampedFuture
 
     scheduler = make_scheduler(kv_load_failure_policy="recompute")
     r1 = create_request(num_tokens=3328)
     scheduler.add_request(r1)
     admit_sync_external_hit(scheduler, r1, 3072)
     out1 = scheduler.schedule()
-
-    # Worker side: the connector hands its reports to the output.
-
-    def worker_output(rank: int) -> ModelRunnerOutput:
-        output = create_model_runner_output(reqs=[r1], use_eos=False)
-        # Rank 1's copy carries the impersonation value the stamp must
-        # overwrite; rank 0 reports the fault as every rank does.
-        report = _structured_report(scheduler, r1, source_rank=rank)
-        output.kv_connector_output = KVConnectorOutput(
-            load_failure_reports=[report],
-        )
-        return output
-
-    # Executor side: the TP output aggregator merges both ranks.
-    aggregator = KVOutputAggregator(expected_finished_count=2)
-    aggregated = aggregator.aggregate(
-        [worker_output(0), worker_output(1)]
-    )
-    assert aggregated is not None
-    reports = aggregated.kv_connector_output.load_failure_reports
-    assert len(reports) == 2
-
-    # UniProcExecutor's TP=1 stamp (the authoritative rank attribution).
-    stamped = _stamp_tp1_source_rank(aggregated)
-    for report in stamped.kv_connector_output.load_failure_reports:
-        assert report.source_rank == 0
-
-    # Scheduler side: the report is consumed and the request rewound.
+    report = _structured_report(scheduler, r1, source_rank=None)
+    kv_output = _worker_kv_connector_output(scheduler.vllm_config, [report])
+    (worker_report,) = kv_output.load_failure_reports
+    assert worker_report.request_id == r1.request_id
+    assert worker_report.source_rank is None
+    model_output = create_model_runner_output(reqs=[r1], use_eos=False)
+    model_output.kv_connector_output = kv_output
+    inner = Future()
+    inner.set_result(model_output)
+    stamped = _SourceRankStampedFuture(inner).result()
+    assert stamped is not None
+    (stamped_report,) = stamped.kv_connector_output.load_failure_reports
+    assert stamped_report.source_rank == 0
+    assert stamped_report.request_id == r1.request_id
     scheduler.update_from_output(out1, stamped)
     assert r1.num_computed_tokens == 0
     assert r1.request_id in scheduler._untrusted_external_reqs
+    assert scheduler.schedule() is not None
+
+
+def test_tp1_worker_assembly_no_report_control_stays_healthy():
+    """TP=1 no-report control: the same worker assembly and UniProc stamp
+    with an empty report list leaves the scheduler on the healthy path."""
+    from concurrent.futures import Future
+
+    from vllm.v1.executor.uniproc_executor import _SourceRankStampedFuture
+
+    scheduler = make_scheduler(kv_load_failure_policy="recompute")
+    r1 = create_request(num_tokens=3328)
+    scheduler.add_request(r1)
+    admit_sync_external_hit(scheduler, r1, 3072)
+    out1 = scheduler.schedule()
+    kv_output = _worker_kv_connector_output(scheduler.vllm_config, [])
+    assert not kv_output.load_failure_reports
+    model_output = create_model_runner_output(reqs=[r1], use_eos=False)
+    model_output.kv_connector_output = kv_output
+    inner = Future()
+    inner.set_result(model_output)
+    stamped = _SourceRankStampedFuture(inner).result()
+    assert stamped is not None
+    scheduler.update_from_output(out1, stamped)
+    assert r1.request_id not in scheduler._untrusted_external_reqs
+    assert r1.num_computed_tokens > 0
+    assert scheduler.schedule() is not None
+
+
+def test_tp2_aggregated_reports_preserve_rank_and_scheduler_consumes():
+    """TP=2: two worker outputs with distinct evidence are merged by
+    KVOutputAggregator, which authoritatively stamps rank 0 and rank 1
+    (the TP=1 stamp is never applied on this path); the scheduler consumes
+    the aggregated result."""
+    from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+
+    scheduler = make_scheduler(kv_load_failure_policy="recompute")
+    r1 = create_request(num_tokens=3328)
+    scheduler.add_request(r1)
+    admit_sync_external_hit(scheduler, r1, 3072)
+    out1 = scheduler.schedule()
+    (bids,) = scheduler.kv_cache_manager.get_block_ids(r1.request_id)
+    report0 = KVLoadFailureReport(
+        request_id=r1.request_id,
+        failed_block_ids=[bids[96]],
+        token_span=(96 * BS, 97 * BS),
+        rollback_boundary=96 * BS,
+        observed_failed_layers=[3],
+        healthy_above_span=True,
+        restored_extent=3072,
+        source_rank=7,
+    )
+    report1 = KVLoadFailureReport(
+        request_id=r1.request_id,
+        failed_block_ids=[bids[96]],
+        token_span=(96 * BS, 97 * BS),
+        rollback_boundary=96 * BS,
+        observed_failed_layers=[4],
+        healthy_above_span=False,
+        restored_extent=3056,
+        source_rank=7,
+    )
+    outputs = []
+    for report in (report0, report1):
+        kv_output = _worker_kv_connector_output(scheduler.vllm_config, [report])
+        model_output = create_model_runner_output(reqs=[r1], use_eos=False)
+        model_output.kv_connector_output = kv_output
+        outputs.append(model_output)
+    aggregated = KVOutputAggregator(expected_finished_count=2).aggregate(outputs)
+    assert aggregated is not None
+    reports = aggregated.kv_connector_output.load_failure_reports
+    assert [r.source_rank for r in reports] == [0, 1]
+    assert [r.observed_failed_layers for r in reports] == [[3], [4]]
+    assert [r.healthy_above_span for r in reports] == [True, False]
+    assert [r.restored_extent for r in reports] == [3072, 3056]
+    assert [r.failed_block_ids for r in reports] == [[bids[96]], [bids[96]]]
+    scheduler.update_from_output(out1, aggregated)
+    assert r1.num_computed_tokens == 0
+    assert r1.request_id in scheduler._untrusted_external_reqs
+    assert scheduler.schedule() is not None
+
+
+def test_tp2_aggregated_no_report_control_stays_healthy():
+    """TP=2 no-report control: aggregating two worker outputs with empty
+    report lists leaves the scheduler on the healthy path."""
+    from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
+
+    scheduler = make_scheduler(kv_load_failure_policy="recompute")
+    r1 = create_request(num_tokens=3328)
+    scheduler.add_request(r1)
+    admit_sync_external_hit(scheduler, r1, 3072)
+    out1 = scheduler.schedule()
+    outputs = []
+    for _ in range(2):
+        kv_output = _worker_kv_connector_output(scheduler.vllm_config, [])
+        model_output = create_model_runner_output(reqs=[r1], use_eos=False)
+        model_output.kv_connector_output = kv_output
+        outputs.append(model_output)
+    aggregated = KVOutputAggregator(expected_finished_count=2).aggregate(outputs)
+    assert aggregated is not None
+    assert not aggregated.kv_connector_output.load_failure_reports
+    scheduler.update_from_output(out1, aggregated)
+    assert r1.request_id not in scheduler._untrusted_external_reqs
+    assert r1.num_computed_tokens > 0
     assert scheduler.schedule() is not None
