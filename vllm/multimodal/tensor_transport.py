@@ -333,16 +333,36 @@ async def run_in_read_slot(
     thread keeps running.
     """
     await semaphore.acquire()
+    return await asyncio.shield(_start(fn, reservation, executor, semaphore))
+
+
+async def run_in_executor_holding(
+    fn: Callable[[], _T],
+    reservation: MMTensorReservation | None,
+    executor: Executor | None = None,
+) -> _T:
+    """Run `fn` in `executor`, holding `reservation` until `fn` returns."""
+    return await asyncio.shield(_start(fn, reservation, executor))
+
+
+def _start(
+    fn: Callable[[], _T],
+    reservation: MMTensorReservation | None,
+    executor: Executor | None,
+    taken_slot: asyncio.Semaphore | None = None,
+) -> asyncio.Future[_T]:
     try:
         future = asyncio.get_running_loop().run_in_executor(executor, fn)
     except BaseException:
-        semaphore.release()
+        if taken_slot is not None:
+            taken_slot.release()
         raise
     if reservation is not None:
         reservation.hold()
 
     def release(done: asyncio.Future[_T]) -> None:
-        semaphore.release()
+        if taken_slot is not None:
+            taken_slot.release()
         if reservation is not None:
             reservation.release()
         if not done.cancelled():
@@ -350,11 +370,30 @@ async def run_in_read_slot(
             done.exception()
 
     future.add_done_callback(release)
-    return await asyncio.shield(future)
+    return future
+
+
+class MMTensorReadSlots(asyncio.Semaphore):
+    """A semaphore whose next release can be awaited without queueing."""
+
+    def __init__(self, value: int) -> None:
+        super().__init__(value)
+        self._next_release: asyncio.Future[None] | None = None
+
+    def release(self) -> None:
+        super().release()
+        if self._next_release is not None:
+            self._next_release.set_result(None)
+            self._next_release = None
+
+    def next_release(self) -> asyncio.Future[None]:
+        if self._next_release is None:
+            self._next_release = asyncio.get_running_loop().create_future()
+        return self._next_release
 
 
 async def run_in_read_slots(
-    semaphore: asyncio.Semaphore,
+    slots: MMTensorReadSlots,
     fns: Sequence[Callable[[], _T]],
     reservation: MMTensorReservation | None = None,
     executor: Executor | None = None,
@@ -368,28 +407,17 @@ async def run_in_read_slots(
     fail, no further ones start, and the first failure in order is raised
     after the started ones finish.
     """
-    tasks: list[asyncio.Future[_T]] = []
-    try:
-        while len(tasks) < len(fns):
-            if any(t.done() and t.exception() is not None for t in tasks):
-                break
-            running = [t for t in tasks if not t.done()]
-            if running and semaphore.locked():
-                await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
-                continue
-            fn = fns[len(tasks)]
-            tasks.append(
-                asyncio.ensure_future(
-                    run_in_read_slot(semaphore, fn, reservation, executor)
-                )
+    reads: list[asyncio.Future[_T]] = []
+    for fn in fns:
+        while (running := [r for r in reads if not r.done()]) and slots.locked():
+            await asyncio.wait(
+                [*running, slots.next_release()], return_when=asyncio.FIRST_COMPLETED
             )
-            # Let it take its slot before deciding on the next one.
-            await asyncio.sleep(0)
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-    except BaseException:
-        for task in tasks:
-            task.cancel()
-        raise
+        if any(r.done() and r.exception() is not None for r in reads):
+            break
+        await slots.acquire()
+        reads.append(_start(fn, reservation, executor, slots))
+    results = await asyncio.gather(*map(asyncio.shield, reads), return_exceptions=True)
     items: list[_T] = []
     for result in results:
         if isinstance(result, BaseException):

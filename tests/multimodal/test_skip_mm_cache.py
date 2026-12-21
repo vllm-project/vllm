@@ -212,7 +212,11 @@ class TestBuildEngineInputSkipMmCache:
                 return_value=64,
             ),
             patch(
-                f"{SERVING_MOD}.run_in_read_slot",
+                f"{SERVING_MOD}.run_in_read_slots",
+                new=AsyncMock(return_value=[referenced_elem]),
+            ),
+            patch(
+                f"{SERVING_MOD}.run_in_executor_holding",
                 new=AsyncMock(return_value=fake_mm_kwargs),
             ),
             patch(

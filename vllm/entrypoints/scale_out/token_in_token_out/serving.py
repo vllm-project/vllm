@@ -69,10 +69,12 @@ from vllm.multimodal.s3_transport import S3MMReader
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
     MMTensorReader,
+    MMTensorReadSlots,
     MMTensorReservation,
     MMTensorTransportError,
     MultiStoreMMReader,
     ReleasingStream,
+    run_in_executor_holding,
     run_in_read_slots,
     validate_mm_tensor_request_size,
 )
@@ -157,7 +159,7 @@ class _MMTensorRefs:
         if config.azure_allowed_uri_prefix:
             readers["az"] = AzureBlobMMReader(config)
         self.reader: MMTensorReader = MultiStoreMMReader(readers)
-        self.read_slots = asyncio.Semaphore(config.max_concurrent_reads)
+        self.read_slots = MMTensorReadSlots(config.max_concurrent_reads)
         # Own threads, so slow reads don't hold the loop's default executor.
         self.read_executor = ThreadPoolExecutor(
             max_workers=config.max_concurrent_reads,
@@ -783,8 +785,14 @@ class ServingTokens(GenerateBaseServing):
                         id(ref): item
                         for (_, ref), item in zip(modality_refs, items, strict=True)
                     }
-                    mm_kwargs = mm_kwargs_from_features(
-                        features, reference_loader=lambda _, ref: loaded[id(ref)]
+                    mm_kwargs = await run_in_executor_holding(
+                        partial(
+                            mm_kwargs_from_features,
+                            features,
+                            reference_loader=lambda _, ref: loaded[id(ref)],
+                        ),
+                        reservation,
+                        tensor_refs.read_executor,
                     )
                 except ValueError as exc:
                     raise VLLMValidationError(str(exc), parameter="features") from exc

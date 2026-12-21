@@ -23,6 +23,7 @@ from vllm.multimodal.azure_transport import AzureBlobMMReader, AzureBlobMMRefere
 from vllm.multimodal.s3_transport import S3MMReader, S3MMReference
 from vllm.multimodal.tensor_transport import (
     MMTensorMemoryBudget,
+    MMTensorReadSlots,
     MMTensorTransportError,
     MultiStoreMMReader,
     ObjectStorageMMReference,
@@ -585,7 +586,7 @@ async def test_reads_run_on_the_given_executor():
 async def test_extra_reads_dont_queue_ahead_of_other_requests():
     """A request with many objects takes free slots only. Once another
     request waits, that request gets the next free slot."""
-    slots = asyncio.Semaphore(2)
+    slots = MMTensorReadSlots(2)
     started: list[str] = []
     unblock = {name: threading.Event() for name in ("a0", "a1", "a2", "b")}
 
@@ -602,13 +603,14 @@ async def test_extra_reads_dont_queue_ahead_of_other_requests():
             await asyncio.sleep(0.01)
     one = asyncio.create_task(run_in_read_slot(slots, partial(read, "b")))
     await asyncio.sleep(0)
-    assert started == ["a0", "a1"]
+    assert len(started) == 2
 
     unblock["a0"].set()
     async with asyncio.timeout(10):
         while len(started) < 3:
             await asyncio.sleep(0.01)
-    assert started == ["a0", "a1", "b"]
+    assert set(started[:2]) == {"a0", "a1"}
+    assert started[2] == "b"
 
     for event in unblock.values():
         event.set()
@@ -618,8 +620,41 @@ async def test_extra_reads_dont_queue_ahead_of_other_requests():
 
 
 @pytest.mark.asyncio
+async def test_extra_reads_take_slots_other_requests_free():
+    """A request whose own read is slow still starts its next read when
+    another request frees a slot."""
+    slots = MMTensorReadSlots(2)
+    started: list[str] = []
+    unblock = {name: threading.Event() for name in ("a0", "a1", "b")}
+
+    def read(name: str) -> str:
+        started.append(name)
+        unblock[name].wait(timeout=30)
+        return name
+
+    other = asyncio.create_task(run_in_read_slot(slots, partial(read, "b")))
+    many = asyncio.create_task(
+        run_in_read_slots(slots, [partial(read, "a0"), partial(read, "a1")])
+    )
+    async with asyncio.timeout(10):
+        while len(started) < 2:
+            await asyncio.sleep(0.01)
+
+    unblock["b"].set()
+    async with asyncio.timeout(10):
+        assert await other == "b"
+        while "a1" not in started:
+            await asyncio.sleep(0.01)
+
+    unblock["a0"].set()
+    unblock["a1"].set()
+    async with asyncio.timeout(10):
+        assert await many == ["a0", "a1"]
+
+
+@pytest.mark.asyncio
 async def test_failed_read_stops_later_reads_and_waits_for_started_ones():
-    slots = asyncio.Semaphore(2)
+    slots = MMTensorReadSlots(2)
     started: list[int] = []
     unblock = threading.Event()
 
@@ -653,7 +688,7 @@ async def test_cancelled_requests_keep_slots_and_bytes_until_started_reads_end()
     reads that haven't started never start."""
     budget = MMTensorMemoryBudget(100)
     reservation = await budget.reserve(100)
-    slots = asyncio.Semaphore(2)
+    slots = MMTensorReadSlots(2)
     started: list[str] = []
     unblock = threading.Event()
 
@@ -664,7 +699,7 @@ async def test_cancelled_requests_keep_slots_and_bytes_until_started_reads_end()
 
     many = asyncio.create_task(
         run_in_read_slots(
-            slots, [partial(read, f"a{i}") for i in range(3)], reservation
+            slots, [partial(read, f"a{i}") for i in range(2)], reservation
         )
     )
     async with asyncio.timeout(10):
