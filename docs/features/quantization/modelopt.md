@@ -51,12 +51,14 @@ following `quantization.quant_algo` values:
   BF16 activations. Routed experts use the b12x MoE backend, which supports
   tensor parallelism without expert parallelism.
 
-With `--allow-disaggregated-quantization`, compatible ModelOpt kernels can
-choose between BF16 and NVFP4 activations on the same weights. For example,
-use `{"quant_algo": "W4A16_NVFP4", "group_size": 16, "input_quant_algo": "NVFP4"}`
-with a calibrated `input_scale`. Kernels use NVFP4 for prefill-only batches and
-BF16 for the whole batch if it contains any decode tokens. Graph padding does
-not affect this decision. This optimization can reduce accuracy.
+With `--allow-disaggregated-quantization`, eligible layers use `input_quant_algo`
+for prompt-only batches. Any decode token selects the activation format from
+`quant_algo` for the entire batch. Padding does not affect this decision.
+
+For example, `W4A16_NVFP4` with `input_quant_algo: NVFP4` uses NVFP4 for
+prefill and BF16 otherwise. A dense `NVFP4` layer with `input_quant_algo: BF16`
+reverses the pair. Both require a calibrated `input_scale`. This optimization
+can reduce accuracy.
 B12X requires [FlashInfer activation overrides](https://github.com/flashinfer-ai/flashinfer/pull/11087).
 The flag preserves backend priority. Kernels without this optimization keep
 their usual precision. By default, vLLM ignores `input_quant_algo`.

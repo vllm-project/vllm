@@ -39,8 +39,9 @@ def _cutedsl_dynamic_nvfp4(
     global_scale: torch.Tensor,
     input_scale_inv: torch.Tensor,
     alpha: torch.Tensor,
+    prefill_quantized: bool,
 ) -> torch.Tensor:
-    if not is_prefill_only():
+    if is_prefill_only() != prefill_quantized:
         from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
 
         return flashinfer_mm_bf16_fp4(x, weight, scale, global_scale)
@@ -55,16 +56,17 @@ def _cutedsl_dynamic_nvfp4(
 
 
 @_cutedsl_dynamic_nvfp4.register_fake
-def _cutedsl_dynamic_nvfp4_fake(x, weight, scale, global_scale, input_scale_inv, alpha):
+def _cutedsl_dynamic_nvfp4_fake(
+    x, weight, scale, global_scale, input_scale_inv, alpha, prefill_quantized
+):
     return x.new_empty((x.shape[0], weight.shape[0]))
 
 
 class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
     """BF16 x NVFP4 GEMM via FlashInfer's CuTe-DSL backend."""
 
-    @classmethod
-    def _supports_disagg_quant(cls) -> bool:
-        return current_platform.is_device_capability_family(100)
+    def _dual_mode_kernel(self):
+        return type(self) if current_platform.is_device_capability_family(100) else None
 
     @classmethod
     def is_supported(
@@ -138,7 +140,7 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
         from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
 
-        if self.disagg_quant:
+        if self.prefill_quantized is not None:
             out = _cutedsl_dynamic_nvfp4(
                 x_2d,
                 layer.weight,
@@ -146,6 +148,7 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
                 layer.weight_global_scale,
                 layer.input_global_scale_inv,
                 layer.alpha,
+                self.prefill_quantized,
             )
         else:
             out = flashinfer_mm_bf16_fp4(
@@ -162,6 +165,9 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
 class FlashInferCuteDslNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via FlashInfer's cutedsl backend."""
+
+    def _dual_mode_kernel(self):
+        return FlashInferCuteDslNvFp4W4A16LinearKernel
 
     def input_quant_key(self) -> QuantKey | None:
         return kNvfp4Dynamic

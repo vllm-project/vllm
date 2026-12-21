@@ -311,8 +311,8 @@ class ModelConfig:
     Auto-populated from the matching online shorthand when `quantization` is
     one of the values in `ONLINE_QUANT_SHORTHAND_NAMES`."""
     allow_disaggregated_quantization: bool = False
-    """Allow compatible kernels to use NVFP4 activations for prompt-only batches
-    and BF16 for any batch with decode tokens. Requires input_quant_algo."""
+    """Allow supported layers to use input_quant_algo for prompt-only batches.
+    Mixed and decode batches keep the activation format from quant_algo."""
     allow_deprecated_quantization: bool = False
     """Whether to allow deprecated quantization methods."""
     enforce_eager: bool = False

@@ -141,10 +141,15 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         """Whether the kernel handles `config`, and if not, why."""
         raise NotImplementedError
 
-    @classmethod
-    def _supports_disagg_quant(cls) -> bool:
-        """Whether the selected kernel can switch activation precision."""
-        return False
+    def with_prefill_activation(
+        self,
+        prefill: QuantKey | None,
+        default: QuantKey | None,
+        dtype: torch.dtype,
+        group_size: int | None,
+    ) -> "LinearKernel | None":
+        """Return a same-backend kernel for this ordered pair, if supported."""
+        return None
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:

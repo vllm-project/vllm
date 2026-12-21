@@ -15,6 +15,7 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     pad_nvfp4_activation_for_cutlass,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
     kNvfp4Dynamic,
 )
 
@@ -43,7 +44,34 @@ class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
     match for the current hardware.
     """
 
-    disagg_quant = False
+    prefill_quantized: bool | None = None
+
+    @property
+    def disagg_quant(self) -> bool:
+        return self.prefill_quantized is not None
+
+    def _dual_mode_kernel(self) -> type["NvFp4LinearKernel"] | None:
+        return None
+
+    def with_prefill_activation(
+        self,
+        prefill: QuantKey | None,
+        default: QuantKey | None,
+        dtype: torch.dtype,
+        group_size: int | None,
+    ) -> "NvFp4LinearKernel | None":
+        if (
+            dtype != torch.bfloat16
+            or group_size != 16
+            or {prefill, default} != {None, kNvfp4Dynamic}
+        ):
+            return None
+        cls = self._dual_mode_kernel()
+        if cls is None or not cls.is_supported()[0]:
+            return None
+        kernel = cls(self.config)
+        kernel.prefill_quantized = prefill == kNvfp4Dynamic
+        return kernel
 
     def prepare_input(
         self,

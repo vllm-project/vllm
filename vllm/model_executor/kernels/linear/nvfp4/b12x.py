@@ -33,6 +33,7 @@ def _b12x_disagg_mm(
     input_scale: torch.Tensor,
     scale_kind: str,
     handle: int,
+    prefill_quantized: bool,
 ) -> torch.Tensor:
     # Keep the precision decision inside the op across torch.compile traces.
     from b12x.gemm.blockscaled._ops import _functional
@@ -46,18 +47,18 @@ def _b12x_disagg_mm(
         scale_kind,
         None,
         handle,
-        "quantized" if is_prefill_only() else "a16",
+        "quantized" if is_prefill_only() == prefill_quantized else "a16",
     )
 
 
 @_b12x_disagg_mm.register_fake
 def _b12x_disagg_mm_fake(
-    x, values, scales, global_scale, input_scale, scale_kind, handle
+    x, values, scales, global_scale, input_scale, scale_kind, handle, prefill_quantized
 ):
     return x.new_empty((x.shape[0], values.shape[0]))
 
 
-def b12x_disagg_mm(x, packed, plan, input_scale, bias=None):
+def b12x_disagg_mm(x, packed, plan, input_scale, bias=None, *, prefill_quantized=True):
     from b12x.gemm.blockscaled._a16 import _weight_parts
 
     values, scales, global_scale, _ = _weight_parts(packed)
@@ -69,6 +70,7 @@ def b12x_disagg_mm(x, packed, plan, input_scale, bias=None):
         input_scale,
         packed.global_scale_kind,
         plan.handle,
+        prefill_quantized,
     )
     return out if bias is None else out + bias
 
@@ -107,6 +109,9 @@ def _apply_b12x_nvfp4_linear(
 
 class B12xNvFp4LinearKernel(NvFp4LinearKernel):
     """ModelOpt NVFP4 linear through the native B12X SM120 dense GEMM."""
+
+    def _dual_mode_kernel(self):
+        return B12xNvFp4W4A16LinearKernel
 
     @classmethod
     def is_supported(
@@ -198,10 +203,6 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
     """BF16 x NVFP4 GEMM without activation quantization."""
 
     @classmethod
-    def _supports_disagg_quant(cls) -> bool:
-        return True
-
-    @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
         act_dtype = config.act_dtype if config is not None else None
         if act_dtype not in (None, torch.bfloat16):
@@ -274,7 +275,7 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                         layer.b12x_nvfp4_packed_weight,
                         plan=plan,
                         activation_global_scale=layer.input_global_scale_inv,
-                        required_mode="quantized",
+                        required_mode="quantized" if self.prefill_quantized else "a16",
                     )
 
         return B12xWarmupUnit(
@@ -312,7 +313,12 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
         plan = layer.b12x_nvfp4_plan
         if self.disagg_quant:
             output = b12x_disagg_mm(
-                x_2d, packed, plan, layer.input_global_scale_inv, bias
+                x_2d,
+                packed,
+                plan,
+                layer.input_global_scale_inv,
+                bias,
+                prefill_quantized=self.prefill_quantized,
             )
         else:
             output = blockscaled.mm(

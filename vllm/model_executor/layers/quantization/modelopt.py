@@ -22,6 +22,7 @@ from vllm.model_executor.kernels.linear import (
     init_nvfp4_linear_kernel,
     init_wfp8_a16_linear_kernel,
 )
+from vllm.model_executor.kernels.linear.base import LinearKernel
 from vllm.model_executor.kernels.linear.fp8 import (
     CutlassFp8LinearKernel,
 )
@@ -242,6 +243,7 @@ class ModelOptQuantConfigBase(QuantizationConfig):
 
     FusedMoEMethodCls: type = FusedMoEMethodBase
     KVCacheMethodCls: type = BaseKVCacheMethod
+    input_quant_algo: str | None = None
 
     def __init__(
         self,
@@ -323,7 +325,14 @@ class ModelOptQuantConfigBase(QuantizationConfig):
 
         # now, the layer is quantized, handle it here
         if isinstance(layer, (LinearBase, ParallelLMHead)):
-            return build_linear_method(self, self.quant_method, prefix)
+            return build_linear_method(
+                self,
+                self.quant_method,
+                prefix,
+                self.input_quant_algo
+                if self.allow_disaggregated_quantization
+                else None,
+            )
         elif isinstance(layer, RoutedExperts):
             return self.FusedMoEMethodCls(
                 quant_config=self, moe_config=layer.moe_config
@@ -468,13 +477,17 @@ class ModelOptQuantConfigBase(QuantizationConfig):
                 "`hf_quant_config.json` file for your model's "
                 "quant configuration."
             )
-        return cls._from_config(
+        result = cls._from_config(
             quant_method=quant_method,
             kv_cache_quant_method=kv_cache_quant_method,
             exclude_modules=exclude_modules,
             group_size=group_size,
             original_config=config,
         )
+        result.input_quant_algo = config.get("quantization", config).get(
+            "input_quant_algo"
+        )
+        return result
 
 
 class ModelOptFp8Config(ModelOptQuantConfigBase):
@@ -3457,17 +3470,15 @@ class ModelOptLinearMethod(LinearMethodBase):
             # Register it before processed tensors are attached so the daemon's
             # runtime handle has a destination in the meta model as well.
             layer.register_parameter("w_zp", marlin_make_empty(layer.weight.device))
-        if (
-            self.input_algo is not None
-            and isinstance(self.kernel, NvFp4LinearKernel)
-            and {self.spec.activation, input_quant_key(self.input_algo)}
-            == {None, kNvfp4Dynamic}
-            and params_dtype == torch.bfloat16
-            and self.ctx.group_size == 16
-            and self.kernel._supports_disagg_quant()
-        ):
-            self.kernel.disagg_quant = True
-            self.akey = SCHEME_FOR[kNvfp4Dynamic]
+        alternate = None
+        if self.input_algo is not None and isinstance(self.kernel, LinearKernel):
+            prefill = input_quant_key(self.input_algo)
+            alternate = self.kernel.with_prefill_activation(
+                prefill, self.spec.activation, params_dtype, self.ctx.group_size
+            )
+        if alternate is not None:
+            self.kernel = alternate
+            self.akey = SCHEME_FOR[prefill or self.spec.activation]
             self.fmt = FormatScheme()
             layer.requires_unquantized_input = True
         else:
