@@ -34,7 +34,6 @@ from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
-from vllm.platforms import current_platform
 from vllm.utils import host_memory
 from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
@@ -821,14 +820,9 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
     )
     region = _FakeSharedHostRegion()
     registered = torch.empty(4096, dtype=torch.int8)
-    cudart = MagicMock()
-    cudart.cudaHostUnregister.return_value = 0
+    unregister = MagicMock(return_value=0)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-    monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
-    unregister = cudart.cudaHostUnregister
-    if current_platform.is_xpu():
-        unregister = MagicMock(return_value=True)
-        monkeypatch.setattr(torch.ops._C, "xpu_host_unregister", unregister)
+    monkeypatch.setattr(host_memory, "unregister_host_range", unregister)
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
