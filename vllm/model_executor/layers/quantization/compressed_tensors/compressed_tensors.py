@@ -1293,7 +1293,8 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
         """Initialize placeholder scales and zero points to enable loading of
         quantized params from compressed-tensors checkpoints.
         """
-        quant_config = cast(CompressedTensorsConfig, self.quant_config)
+        quant_config = self.quant_config
+        assert isinstance(quant_config, CompressedTensorsConfig)
         kv_cache_scheme = quant_config.kv_cache_scheme
         strategy = None  # for backward compatibility
         if kv_cache_scheme is not None:

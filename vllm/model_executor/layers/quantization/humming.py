@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from math import gcd
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import regex as re
 import torch
@@ -413,7 +413,7 @@ class HummingLinearMethod(LinearMethodBase):
                     for name, _ in list(layer.named_parameters()):
                         if name != "bias":
                             delattr(layer, name)
-                    cast(LinearMethodBase, self).__class__ = UnquantizedLinearMethod
+                    self.__class__ = UnquantizedLinearMethod
                     tensor = torch.empty(
                         (
                             layer.output_partition_sizes_sum,

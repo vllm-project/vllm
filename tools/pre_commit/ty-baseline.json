@@ -6671,6 +6671,14 @@
         "lineCount": 1
       }
     ],
+    "vllm/model_executor/layers/quantization/humming.py": [
+      {
+        "rule": "invalid-assignment",
+        "startColumn": 37,
+        "endColumn": 60,
+        "lineCount": 1
+      }
+    ],
     "vllm/model_executor/layers/quantization/inc/inc_linear.py": [
       {
         "rule": "incompatible-property-override",
