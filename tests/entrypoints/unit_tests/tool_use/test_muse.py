@@ -26,7 +26,6 @@ a real tokenizer live in `test_muse_parse_delta.py`.
 """
 
 import json
-from contextlib import suppress
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock
@@ -758,7 +757,7 @@ def test_channel_boundaries_match_streaming(raw, reasoning, content):
 def test_string_parameter_schema_preserves_raw_text(
     monkeypatch, value, request_kind, parser_class, nullable
 ):
-    """String schemas disambiguate ATEM values; Glimmer keeps legacy decoding."""
+    """String schemas disambiguate ATEM values for both Muse parsers."""
     walks = MagicMock(wraps=schema_types.parameter_types)
     monkeypatch.setattr(schema_types, "parameter_types", walks)
     text_schema: dict = {"type": "string"}
@@ -789,9 +788,6 @@ def test_string_parameter_schema_preserves_raw_text(
         "</atem:invoke></atem:function_calls><|eot|>"
     )
     expected_text = None if nullable and value == "null" else value
-    if parser_class is MuseGlimmerToolParser:
-        with suppress(ValueError):
-            expected_text = json.loads(value)
     expected = {"text": expected_text, "count": 25, "items": [1, 2]}
     parser = parser_class(object(), request.tools)
     calls = parser.extract_tool_calls(raw, request).tool_calls
@@ -813,8 +809,8 @@ def test_string_parameter_schema_preserves_raw_text(
         name, arguments = _fn_of(calls[0])
         assert name == "echo"
         assert json.loads(arguments) == expected
-    # One schema walk per parser on first use, none on construction or for Glimmer.
-    assert walks.call_count == (4 if parser_class is MuseToolParser else 0)
+    # One schema walk per parser on first use, none on construction.
+    assert walks.call_count == 4
 
 
 # --------------------------------------------------- reasoning token counting
