@@ -1139,6 +1139,10 @@ class ECCPUScheduler:
         return (size_bytes + block_size - 1) // block_size
 
     def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
+        # Prompt embeddings bypass the encoder and have no encoder output width.
+        if feature.modality == "prompt_embeds":
+            return
+
         mm_hash = feature.identifier
         if self._is_producer and self._cache.get(mm_hash) is None:
             shape = (
