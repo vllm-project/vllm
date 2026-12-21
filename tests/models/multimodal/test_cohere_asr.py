@@ -3,7 +3,6 @@
 
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 from torch import nn
@@ -12,10 +11,8 @@ from vllm.config import SpeechToTextConfig
 from vllm.model_executor.models.cohere_asr import (
     CohereAsrForConditionalGeneration,
     CohereASRModel,
-    CohereASRProcessingInfo,
     RelPositionMultiHeadAttention,
 )
-from vllm.multimodal.parse import AudioProcessorItems
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 
