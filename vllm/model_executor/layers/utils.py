@@ -495,13 +495,27 @@ def rocm_unquantized_gemm_impl(
 
         return linear_batch_invariant(x, weight, bias)
 
-    from vllm.platforms.rocm import on_gfx1x, on_gfx9, on_gfx11, on_gfx950, on_rdna4
+    from vllm.platforms.rocm import (
+        on_gfx1x,
+        on_gfx9,
+        on_gfx11,
+        on_gfx950,
+        on_gfx1153,
+        on_rdna4,
+    )
 
     n = x.numel() // x.size(-1)
     m = weight.shape[0]
     k = weight.shape[1]
 
     cu_count = num_compute_units()
+    if on_gfx1153():
+        # HIP reports work-group processors (2 CUs each) on RDNA, so
+        # multi_processor_count is half the physical CU count. The skinny GEMM
+        # kernels size their grid per CU, so pass the physical count; with the
+        # reported value they launch a half-width grid and leave CUs idle.
+        # Only validated on gfx1153 (4 CUs, reported as 2).
+        cu_count *= 2
 
     _, fits_wvsplitkrc = wvsplitkrc_dispatch(n, k, m, cu_count)
 
