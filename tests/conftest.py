@@ -519,6 +519,7 @@ class HfRunner:
 
         self.config = AutoConfig.from_pretrained(
             model_name,
+            revision=revision,
             trust_remote_code=trust_remote_code,
         )
         # HF runner should use the HF config so that it's consistent with the HF model
@@ -528,6 +529,7 @@ class HfRunner:
             del CONFIG_MAPPING._extra_content[self.config.model_type]
             self.config = AutoConfig.from_pretrained(
                 model_name,
+                revision=revision,
                 trust_remote_code=trust_remote_code,
             )
         self.device = self.get_default_device()
