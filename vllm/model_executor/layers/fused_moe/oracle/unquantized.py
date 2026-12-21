@@ -210,9 +210,21 @@ def map_unquantized_backend(runner_backend: MoEBackend) -> UnquantizedMoeBackend
     }
     if backend := mapping.get(runner_backend):
         return backend
+    oot_backends = {
+        name: classes
+        for name, classes in UnquantizedMoEKernelOracle.get_oot_backends().items()
+        if any(
+            experts_cls._supports_quant_scheme(
+                None, experts_cls.executed_activation_key(None, None)
+            )
+            for experts_cls in classes
+        )
+    }
+    if runner_backend in oot_backends:
+        return UnquantizedMoeBackend.OOT
     raise ValueError(
         f"moe_backend='{runner_backend}' is not supported for unquantized MoE. "
-        f"Expected one of {list(mapping.keys())}."
+        f"Expected one of {[*mapping, *oot_backends]}."
     )
 
 
@@ -257,25 +269,40 @@ def select_unquantized_moe_backend(
     if current_platform.is_tpu():
         return UnquantizedMoeBackend.TPU, None
 
+    oracle = UnquantizedMoEKernelOracle(moe_config, None, None)
+    has_unquant_oot = oracle.has_eligible_oot_candidates()
+
+    if not has_unquant_oot and current_platform.is_out_of_tree():
+        return UnquantizedMoeBackend.OOT, None
+
+    # The Punica LoRA path is token-major: it re-aligns `topk_ids` per adapter
+    # and needs the token->LoRA mapping for the tokens this rank owns, which
+    # only the Standard-format DP/EP prepare/finalize forwards after dispatch
+    # (NaiveDPEPPrepareAndFinalize.set_lora_context). No BatchedExperts
+    # implementation supports LoRA at all.
+    if (
+        moe_config.is_lora_enabled
+        and moe_config.activation_format != mk.FusedMoEActivationFormat.Standard
+    ):
+        raise ValueError(
+            "MoE LoRA requires a Standard activation layout, but this "
+            "deployment produces "
+            f"'{moe_config.activation_format.value[0]}' "
+            "(all2all_backend="
+            f"'{moe_config.moe_parallel_config.all2all_backend}', "
+            f"moe_backend='{moe_config.moe_backend}'). Disable LoRA or "
+            "select a backend that produces the Standard layout."
+        )
+
+    if has_unquant_oot:
+        oot_selection = oracle.select_oot_backend()
+        if oot_selection is not None:
+            return oot_selection
+
     if current_platform.is_out_of_tree():
         return UnquantizedMoeBackend.OOT, None
 
     if moe_config.is_lora_enabled:
-        # The Punica path is token-major: it re-aligns `topk_ids` per adapter
-        # and needs the token->LoRA mapping for the tokens this rank owns,
-        # which only the Standard-format DP/EP prepare/finalize forwards after
-        # dispatch (NaiveDPEPPrepareAndFinalize.set_lora_context). No
-        # BatchedExperts implementation supports LoRA at all.
-        if moe_config.activation_format != mk.FusedMoEActivationFormat.Standard:
-            raise ValueError(
-                "MoE LoRA requires a Standard activation layout, but this "
-                "deployment produces "
-                f"'{moe_config.activation_format.value[0]}' "
-                "(all2all_backend="
-                f"'{moe_config.moe_parallel_config.all2all_backend}', "
-                f"moe_backend='{moe_config.moe_backend}'). Disable LoRA or "
-                "select a backend that produces the Standard layout."
-            )
         if _trtllm_bf16_lora_supported(moe_config):
             from vllm.model_executor.layers.fused_moe.experts.trtllm_lora_moe import (
                 TrtLlmBf16LoRAExperts,
@@ -291,13 +318,12 @@ def select_unquantized_moe_backend(
         # forced by --moe-backend triton.
         if current_platform.is_xpu() and moe_config.moe_backend != "triton":
             backend = UnquantizedMoeBackend.XPU
-            oracle = UnquantizedMoEKernelOracle(moe_config, None, None)
             kernel_cls, _ = oracle.try_backend(backend)
             if kernel_cls is not None:
                 logger.debug_once(oracle.make_log_backend(backend, is_lora=True))
                 return backend, kernel_cls
 
-        return UnquantizedMoEKernelOracle(moe_config, None, None).return_or_raise(
+        return oracle.return_or_raise(
             UnquantizedMoeBackend.TRITON,
             [UnquantizedMoeBackend.TRITON],
             is_lora=True,
@@ -309,7 +335,6 @@ def select_unquantized_moe_backend(
     # NOTE(rob): We need to peak into the P/F selection to determine
     # if we are using the batched or standard expert format, which
     # if not ideal. Once we unify TP + DP/EP, we can select P/F first.
-    oracle = UnquantizedMoEKernelOracle(moe_config, None, None)
 
     # MoonEP owns the expert layout (expert-grouped [NvS, H] + cu_seqlens),
     # so it is not interchangeable with the token-major experts backends.
@@ -317,11 +342,14 @@ def select_unquantized_moe_backend(
         return oracle.return_or_raise(UnquantizedMoeBackend.MOONEP, AVAILABLE_BACKENDS)
 
     runner_backend = moe_config.moe_backend
-    # 'humming', 'marlin' and the RDNA3 int4 backends are quantization-only; an
-    # unquantized layer (e.g. excluded via modules_to_not_convert, or an
-    # unquantized MTP draft of a quantized model) falls through to auto instead
-    # of erroring.
-    if runner_backend not in ["auto", "humming", "marlin", "rdna3", "rdna3_int4_int8"]:
+    # 'humming', 'marlin', RDNA3 int4, and quantization-only OOT backends have
+    # no unquantized kernel; an unquantized layer (e.g. excluded via
+    # modules_to_not_convert, or an unquantized MTP draft of a quantized model)
+    # falls through to auto instead of erroring.
+    if (
+        runner_backend not in ["auto", "humming", "marlin", "rdna3", "rdna3_int4_int8"]
+        and runner_backend not in UnquantizedMoEKernelOracle.get_oot_backends()
+    ):
         requested_backend = map_unquantized_backend(runner_backend)
         if (
             moe_config.activation_format.is_batched
@@ -517,6 +545,9 @@ def convert_to_unquantized_kernel_format(
         # BlockMajorK views at dispatch without changing the underlying storage.
         return w13_weight, w2_weight
 
+    if unquantized_backend == UnquantizedMoeBackend.OOT:
+        return w13_weight, w2_weight
+
     if (
         unquantized_backend == UnquantizedMoeBackend.TRITON
         and current_platform.is_rocm()
@@ -568,6 +599,9 @@ class UnquantizedMoEKernelOracle(MoEKernelOracle[UnquantizedMoeBackend]):
 
     name = "Unquantized"
     placeholder_backend = UnquantizedMoeBackend.NONE
+    oot_backend = UnquantizedMoeBackend.OOT
+    fallback_on_unclaimed_oot = True
+    skip_unclaimed_oot_in_auto = True
 
     def backend_enum_cls(self) -> type[UnquantizedMoeBackend]:
         return UnquantizedMoeBackend
