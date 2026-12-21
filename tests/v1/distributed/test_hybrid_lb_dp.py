@@ -12,8 +12,7 @@ import pytest_asyncio
 import requests
 
 from tests.utils import RemoteOpenAIServer
-from tests.v1.utils import check_request_balancing
-from vllm.platforms import current_platform
+from tests.v1.utils import check_request_balancing, server_device_env
 
 MODEL_NAME = "ibm-research/PowerMoE-3b"
 
@@ -98,10 +97,7 @@ class HybridLBServerManager:
                         auto_port=False,
                         env_dict={
                             "VLLM_SERVER_DEV_MODE": "1",
-                            current_platform.device_control_env_var: ",".join(
-                                str(current_platform.device_id_to_physical_device_id(i))
-                                for i in range(gpu_start, gpu_end)
-                            ),
+                            **server_device_env(range(gpu_start, gpu_end)),
                         },
                     )
                     server.__enter__()

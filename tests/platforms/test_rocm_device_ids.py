@@ -43,6 +43,20 @@ def test_rocr_device_ids(rocr_mask, monkeypatch, mask):
     assert platform.visible_device_id_to_physical_device_id(0) == expected[0]
 
 
+@pytest.mark.parametrize("hip, expected", [(None, 2), ("1,0", 3)])
+def test_dp_server_inherits_rocr_mask(rocr_mask, monkeypatch, hip, expected):
+    from tests.v1.utils import server_device_env
+
+    if hip:
+        monkeypatch.setenv("HIP_VISIBLE_DEVICES", hip)
+    env = server_device_env(range(1))
+    assert env["HIP_VISIBLE_DEVICES"] == env["CUDA_VISIBLE_DEVICES"]
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert platform.device_count() == 1
+    assert platform.device_id_to_physical_device_id(0) == expected
+
+
 @pytest.mark.parametrize("uuid", ["GPU-ef01", "gpu-ef01", "  Gpu-Ef01 "])
 def test_rocr_uuid(rocr_mask, monkeypatch, uuid):
     monkeypatch.setattr(torch.cuda, "_raw_device_uuid_amdsmi", lambda: ["abcd", "ef01"])
@@ -96,10 +110,20 @@ def test_rocr_unknown_device_count(rocr_mask, monkeypatch):
         EngineArgs(model="m", device_ids=[1])._resolve_device_ids()
 
 
-def test_hip_ordinals_without_amdsmi(rocr_mask, monkeypatch):
+@pytest.mark.parametrize("enumeration_error", [False, True])
+def test_hip_ordinals_without_amdsmi(rocr_mask, monkeypatch, enumeration_error):
+    from vllm.platforms import rocm
+
+    def unavailable():
+        if enumeration_error:
+            # The optional AMD SMI bindings may be absent.
+            error = getattr(rocm, "AmdSmiException", AttributeError)
+            raise error("Cannot enumerate processor handles")
+        return -1
+
     monkeypatch.delenv("ROCR_VISIBLE_DEVICES")
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "5,5,1,9,0")
-    monkeypatch.setattr(torch.cuda, "_raw_device_count_amdsmi", lambda: -1)
+    monkeypatch.setattr(torch.cuda, "_raw_device_count_amdsmi", unavailable)
     monkeypatch.setattr(torch._C, "_cuda_getDeviceCount", lambda: 2, raising=False)
     assert platform.device_count() == 2
     assert EngineArgs(model="m", device_ids=[0, 1])._resolve_device_ids() == [5, 1]

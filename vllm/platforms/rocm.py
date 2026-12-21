@@ -38,6 +38,7 @@ _KV_CACHE_DTYPE_REASON = "kv_cache_dtype not supported"
 _TURBOQUANT_LAYOUT_REASON = "no KV cache layout in common with TURBOQUANT"
 _ULTRAQUANT_LAYOUT_REASON = "no KV cache layout in common with ULTRAQUANT"
 
+_AMDSMI_DISCOVERY_ERRORS: tuple[type[Exception], ...] = (OSError, AttributeError)
 try:
     from amdsmi import (
         AmdSmiException,
@@ -53,6 +54,8 @@ try:
     )
 except ImportError as e:
     logger.warning("Failed to import from amdsmi with %r", e)
+else:
+    _AMDSMI_DISCOVERY_ERRORS += (AmdSmiException,)
 
 # import custom ops, trigger op registration
 try:
@@ -1360,7 +1363,7 @@ class RocmPlatform(Platform):
         # ROCr exposes ASIC serials, not AMD SMI device UUIDs.
         try:
             serials = torch.cuda._raw_device_uuid_amdsmi()
-        except (OSError, AttributeError):
+        except _AMDSMI_DISCOVERY_ERRORS:
             serials = None
         if serials is None:
             raise _AmdSmiUnavailable("Cannot query GPU serials via AMD SMI")
@@ -1374,7 +1377,7 @@ class RocmPlatform(Platform):
             return ()
         try:
             count = torch.cuda._raw_device_count_amdsmi()
-        except (OSError, AttributeError):
+        except _AMDSMI_DISCOVERY_ERRORS:
             count = -1  # Match PyTorch's AMD SMI discovery failure sentinel.
         if count < 0:
             raise _AmdSmiUnavailable("Cannot verify physical GPU IDs via AMD SMI")

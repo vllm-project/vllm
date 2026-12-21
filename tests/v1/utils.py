@@ -5,6 +5,23 @@ import regex as re
 import requests
 
 from tests.utils import RemoteOpenAIServer
+from vllm.platforms import current_platform
+
+
+def server_device_env(ordinals: range) -> dict[str, str]:
+    """Restrict a child server to a subset of the parent's visible GPUs."""
+    if current_platform.is_rocm():
+        # Children inherit ROCR_VISIBLE_DEVICES. Slice the HIP ordinals
+        # and override both aliases so an inherited HIP mask cannot win.
+        visible = current_platform.get_visible_device_ids()
+        mask = ",".join(visible[i] if visible is not None else str(i) for i in ordinals)
+        return {"HIP_VISIBLE_DEVICES": mask, "CUDA_VISIBLE_DEVICES": mask}
+
+    mask = ",".join(
+        str(current_platform.device_id_to_physical_device_id(i)) for i in ordinals
+    )
+    return {current_platform.device_control_env_var: mask}
+
 
 # Prometheus metrics utilities for testing
 
