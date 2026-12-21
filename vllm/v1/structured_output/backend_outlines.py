@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from re import _constants, _parser  # type: ignore[attr-defined]
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 from regex import escape as regex_escape
 
@@ -81,7 +82,9 @@ class OutlinesBackend(StructuredOutputBackend):
         )
         return OutlinesGrammar(
             vocab_size=self.vocab_size,
-            eos_token_id=self.vocabulary.inner.get_eos_token_id(),
+            stop_token_ids=frozenset(
+                {self.vocabulary.inner.get_eos_token_id(), *(stop_token_ids or ())}
+            ),
             guide=oc.Guide(index, max_rollback=max_rollback_tokens),
         )
 
@@ -92,7 +95,9 @@ class OutlinesBackend(StructuredOutputBackend):
 @dataclass
 class OutlinesGrammar(StructuredOutputGrammar):
     vocab_size: int
-    eos_token_id: int
+    # outlines_core only knows the tokenizer's EOS, so the request's other stop
+    # tokens are masked here until the grammar can end, and end it like EOS.
+    stop_token_ids: frozenset[int]
     guide: oc.Guide = field(hash=False)
     num_processed_tokens: int = field(
         default_factory=lambda: 0, repr=False, hash=False, init=False
@@ -100,23 +105,23 @@ class OutlinesGrammar(StructuredOutputGrammar):
 
     # outlines_core signals done on DFA accept and never advances on EOS
     # (its mask allows only EOS in a final state, but advance(EOS) fails),
-    # so accepting EOS in a final state is tracked here instead.
+    # so accepting a stop token in a final state is tracked here instead.
     _is_terminated: bool = field(default=False, init=False, repr=False, hash=False)
 
     def accept_tokens(self, request_id: str, tokens: list[int]) -> bool:
         """Accepts a list of tokens and advances the FSM.
 
         Returns True if all grammar-constrained tokens were accepted.
-        Tokens after termination (EOS) are ignored. Returns False if the FSM
+        Tokens after termination (a stop token) are ignored. Returns False if the FSM
         failed to advance.
         """
         if self._is_terminated:
             return True
-        eos_index = next(
-            (i for i, t in enumerate(tokens) if t == self.eos_token_id), None
+        stop_index = next(
+            (i for i, t in enumerate(tokens) if t in self.stop_token_ids), None
         )
-        if eos_index is not None:
-            tokens = tokens[:eos_index]
+        if stop_index is not None:
+            tokens = tokens[:stop_index]
         # Advance can fail when the next state reached after advancing with
         # the current tokens is a dead state. This is because Guide.accepts_tokens()
         # only checks whether the current tokens can be accepted,
@@ -127,7 +132,7 @@ class OutlinesGrammar(StructuredOutputGrammar):
             return False
         for t in tokens:
             self.guide.advance(t)
-        if eos_index is not None:
+        if stop_index is not None:
             if not self.guide.is_finished():
                 if tokens:
                     self.guide.rollback_state(len(tokens))
@@ -151,7 +156,7 @@ class OutlinesGrammar(StructuredOutputGrammar):
             return []
         accepted: list[int] = []
         for tok in tokens:
-            if tok == self.eos_token_id:
+            if tok in self.stop_token_ids:
                 if self._is_finished_after(accepted):
                     accepted.append(tok)
                 break
@@ -173,6 +178,14 @@ class OutlinesGrammar(StructuredOutputGrammar):
     def fill_bitmask(self, bitmask: torch.Tensor, idx: int) -> None:
         mask = bitmask[idx]
         self.guide.write_mask_into(mask.data_ptr(), mask.numel(), mask.element_size())
+        words = mask.numpy().view(np.uint32)
+        finished = self.guide.is_finished()
+        for token_id in self.stop_token_ids:
+            word, bit = divmod(token_id, 32)
+            if finished:
+                words[word] |= np.uint32(1 << bit)
+            else:
+                words[word] &= ~np.uint32(1 << bit)
 
     def is_terminated(self) -> bool:
         return self._is_terminated
