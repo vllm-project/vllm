@@ -14,6 +14,9 @@ mod inkling;
 mod kimi_k3;
 mod muse;
 
+use std::sync::Arc;
+
+use auto_impl::auto_impl;
 pub use beam::BeamUnifiedParser;
 pub use combined::CombinedParser;
 pub use ergo::ErgoUnifiedParser;
@@ -39,8 +42,9 @@ pub type Result<T> = std::result::Result<T, UnifiedParserError>;
 /// One parsed event emitted by a unified parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnifiedParserEvent {
-    /// Normal assistant-visible text.
-    Text(String),
+    /// Normal assistant-visible text, with the attributions of the generated
+    /// tokens that produced it.
+    Text(DecodedText),
     /// Reasoning text hidden from the normal content stream.
     ///
     /// Carries the attributions of the generated tokens that produced it, so
@@ -59,16 +63,16 @@ pub struct UnifiedParserOutput {
 }
 
 impl UnifiedParserOutput {
-    /// Append one visible text event if `delta` is non-empty.
-    pub fn push_text(&mut self, delta: impl AsRef<str> + Into<String>) {
-        if delta.as_ref().is_empty() {
+    /// Append one visible text event if its text is non-empty.
+    pub fn push_text(&mut self, delta: DecodedText) {
+        if delta.text.is_empty() {
             return;
         }
         if let Some(UnifiedParserEvent::Text(last_text)) = self.events.last_mut() {
-            last_text.push_str(delta.as_ref());
+            last_text.append(delta);
             return;
         }
-        self.events.push(UnifiedParserEvent::Text(delta.into()));
+        self.events.push(UnifiedParserEvent::Text(delta));
     }
 
     /// Append one reasoning text event if `delta` is non-empty.
@@ -76,7 +80,7 @@ impl UnifiedParserOutput {
     /// A piece with empty text but non-empty attributions (zero-width tokens
     /// only) is still kept: the tokens count as reasoning.
     pub fn push_reasoning(&mut self, delta: DecodedText) {
-        if delta.is_empty() {
+        if delta.is_fully_empty() {
             return;
         }
         if let Some(UnifiedParserEvent::Reasoning(last_text)) = self.events.last_mut() {
@@ -123,9 +127,9 @@ mod tests {
     #[test]
     fn unified_parser_output_coalesces_adjacent_text_events() {
         let mut output = UnifiedParserOutput::default();
-        output.push_text("hello");
-        output.push_text(" ");
-        output.push_text("world");
+        output.push_text(DecodedText::unattributed("hello"));
+        output.push_text(DecodedText::unattributed(" "));
+        output.push_text(DecodedText::unattributed("world"));
         output.push_reasoning(DecodedText::unattributed("think"));
         output.push_reasoning(DecodedText::unattributed("ing"));
         output.push_call(ToolCallDelta {
@@ -133,19 +137,19 @@ mod tests {
             name: Some("lookup".to_string()),
             arguments: "{}".to_string(),
         });
-        output.push_text("!");
+        output.push_text(DecodedText::unattributed("!"));
 
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Text("hello world".to_string()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("hello world")),
                 UnifiedParserEvent::Reasoning(DecodedText::unattributed("thinking")),
                 UnifiedParserEvent::ToolCall(ToolCallDelta {
                     tool_index: 0,
                     name: Some("lookup".to_string()),
                     arguments: "{}".to_string(),
                 }),
-                UnifiedParserEvent::Text("!".to_string()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("!")),
             ]
         );
     }
@@ -153,25 +157,25 @@ mod tests {
     #[test]
     fn unified_parser_output_append_coalesces_adjacent_events() {
         let mut output = UnifiedParserOutput::default();
-        output.push_text("hello");
+        output.push_text(DecodedText::unattributed("hello"));
 
         let mut other = UnifiedParserOutput::default();
-        other.push_text(" ");
-        other.push_text("world");
+        other.push_text(DecodedText::unattributed(" "));
+        other.push_text(DecodedText::unattributed("world"));
         other.push_reasoning(DecodedText::unattributed("think"));
         output.append(other);
 
         let mut after_reasoning = UnifiedParserOutput::default();
         after_reasoning.push_reasoning(DecodedText::unattributed("ing"));
-        after_reasoning.push_text("!");
+        after_reasoning.push_text(DecodedText::unattributed("!"));
         output.append(after_reasoning);
 
         assert_eq!(
             output.events,
             vec![
-                UnifiedParserEvent::Text("hello world".to_string()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("hello world")),
                 UnifiedParserEvent::Reasoning(DecodedText::unattributed("thinking")),
-                UnifiedParserEvent::Text("!".to_string()),
+                UnifiedParserEvent::Text(DecodedText::unattributed("!")),
             ]
         );
     }
@@ -183,6 +187,7 @@ mod tests {
             text: "think".to_string(),
             attributions: [TokenAttribution {
                 token_id: 1,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -192,6 +197,7 @@ mod tests {
             text: "ing".to_string(),
             attributions: [TokenAttribution {
                 token_id: 2,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -202,6 +208,7 @@ mod tests {
             text: String::new(),
             attributions: [TokenAttribution {
                 token_id: 3,
+                position: 0,
                 anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
             }]
             .into_iter()
@@ -215,14 +222,17 @@ mod tests {
                 attributions: [
                     TokenAttribution {
                         token_id: 1,
+                        position: 0,
                         anchor: TokenAnchor::Visible { byte_offset: 0 },
                     },
                     TokenAttribution {
                         token_id: 2,
+                        position: 0,
                         anchor: TokenAnchor::Visible { byte_offset: 5 },
                     },
                     TokenAttribution {
                         token_id: 3,
+                        position: 0,
                         anchor: TokenAnchor::ZeroWidth { byte_offset: 8 },
                     },
                 ]
@@ -233,13 +243,27 @@ mod tests {
     }
 }
 
-/// Incremental parser that extracts reasoning and tool-call events from assistant output.
-pub trait UnifiedParser: Send {
-    /// Construct a boxed parser instance for one request stream.
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static;
+/// Inputs for building one request's unified parser. Built per request:
+/// tools and the response template are borrowed, the tokenizer is an `Arc`.
+///
+/// A registry builds each registered parser from this, once per request
+/// stream, with the `create` function it was registered with: by
+/// convention the parser type's inherent
+/// `create(ctx) -> Result<Box<dyn UnifiedParser>>`.
+/// [`UnifiedParser`] has only the per-stream methods, so parsers assembled
+/// from other parts need not be constructible from a context.
+pub struct UnifiedParserContext<'a> {
+    /// The request's tools.
+    pub tools: &'a [Tool],
+    /// The model's tokenizer.
+    pub tokenizer: DynTokenizer,
+    /// The checkpoint's `response_template`, or why it is unavailable.
+    pub response_template: &'a std::result::Result<Arc<ResponseTemplate>, HfTemplateError>,
+}
 
+/// Incremental parser that extracts reasoning and tool-call events from assistant output.
+#[auto_impl(Box)]
+pub trait UnifiedParser: Send {
     /// Initialize parser state from prompt token IDs before output deltas arrive.
     fn initialize(&mut self, _prompt_token_ids: &[u32]) -> Result<()> {
         Ok(())
@@ -257,14 +281,21 @@ pub trait UnifiedParser: Send {
     }
 
     /// Build the request output grammar after prompt-based initialization.
+    ///
+    /// The default builds none, so the request's own constraint applies
+    /// unchanged, and refuses an answer constraint that would have to be
+    /// composed with tool calls.
     fn build_output_grammar(
         &self,
-        _ctx: &OutputGrammarContext<'_>,
+        ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
+        output_grammar::refuse_answer_without_tool_grammar(ctx)?;
         Ok(None)
     }
 
-    /// Return the parser-provided ID for a tool call by index, if the model emitted one.
+    /// Return the ID a tool call must carry, by index: one the model emitted,
+    /// or one the parser assigned because its chat format accepts no other
+    /// form. `None` leaves the ID to the caller.
     fn tool_call_id(&self, _tool_index: usize) -> Option<&str> {
         None
     }
@@ -278,8 +309,8 @@ pub trait UnifiedParser: Send {
     }
 
     /// Clear parser state and return currently uncommitted buffered text.
-    fn reset(&mut self) -> String {
-        String::new()
+    fn reset(&mut self) -> DecodedText {
+        DecodedText::default()
     }
 }
 
@@ -287,13 +318,9 @@ pub trait UnifiedParser: Send {
 #[derive(Debug, Error, Macro)]
 #[thiserror_ext(macro(path = "crate::unified", mangle))]
 pub enum UnifiedParserError {
-    /// The parser is built from inputs other than tools and a tokenizer, so
-    /// [`UnifiedParser::create`] cannot construct it.
-    #[error("the `{parser}` unified parser is built from {built_from}, not by name")]
-    NoNamedConstructor {
-        parser: &'static str,
-        built_from: &'static str,
-    },
+    /// The checkpoint's `response_template` cannot drive the parser.
+    #[error(transparent)]
+    ResponseTemplate(#[from] HfTemplateError),
     #[error("tokenizer is missing unified parser token `{token}`")]
     MissingToken { token: String },
     #[error("unified parser parsing failed: {message}")]

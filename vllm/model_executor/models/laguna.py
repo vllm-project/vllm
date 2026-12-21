@@ -57,17 +57,6 @@ from vllm.sequence import IntermediateTensors
 logger = init_logger(__name__)
 
 
-def get_mlp_layer_types(config) -> list[str]:
-    """Return which layers are MoE, rejecting configs predating Transformers support."""
-    mlp_layer_types = getattr(config, "mlp_layer_types", None)
-    if mlp_layer_types is None:
-        raise ValueError(
-            "Laguna requires the `LagunaConfig` from Transformers, which is "
-            "available from v5.17.0. Please update Transformers to run this model."
-        )
-    return mlp_layer_types
-
-
 class LagunaMLP(nn.Module):
     """Dense MLP for Laguna."""
 
@@ -516,8 +505,7 @@ class LagunaDecoderLayer(nn.Module):
         )
 
         self.is_moe_layer = (
-            get_mlp_layer_types(config)[layer_idx] == "sparse"
-            and config.num_experts > 0
+            config.mlp_layer_types[layer_idx] == "sparse" and config.num_experts > 0
         )
 
         if self.is_moe_layer:

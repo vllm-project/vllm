@@ -16,7 +16,7 @@ from vllm.v1.attention.backends.cpu_attn import (
     CPUAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadataBuilder
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVQuantMode
 
 requires_cpu = pytest.mark.skipif(
     not current_platform.is_cpu(), reason="CPU attention backend"
@@ -56,7 +56,10 @@ def _build(
     vllm_config.model_config.get_num_attention_heads.return_value = MODEL_WIDE_NUM_HEADS
     vllm_config.cache_config.cache_dtype = cache_dtype
     kv_cache_spec = SimpleNamespace(
-        num_kv_heads=num_kv_heads, head_size=head_size, block_size=block_size
+        num_kv_heads=num_kv_heads,
+        head_size=head_size,
+        head_size_v=head_size,
+        block_size=block_size,
     )
 
     with (
@@ -209,6 +212,7 @@ def test_flash_attention_geometry_comes_from_the_group():
         num_kv_heads=2,
         head_size=64,
         dtype=torch.bfloat16,
+        kv_quant_mode=KVQuantMode.NONE,
         dcp_sharded=True,
     )
 

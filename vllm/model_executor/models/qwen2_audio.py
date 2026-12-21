@@ -24,6 +24,8 @@
 """Inference-only Qwen2-Audio model compatible with HuggingFace weights."""
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from operator import index
 from typing import Annotated, Any, Literal, TypeAlias
 
 import numpy as np
@@ -38,10 +40,12 @@ from transformers.models.qwen2_audio import (
 )
 from transformers.models.whisper import WhisperFeatureExtractor
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import get_tensor_model_parallel_world_size
-from vllm.inputs import ModalityData, MultiModalDataDict
+from vllm.exceptions import VLLMValidationError
+from vllm.inputs import ModalityData, MultiModalDataDict, MultiModalInput
 from vllm.model_executor.layers.activation import get_act_fn
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.linear import (
@@ -52,8 +56,10 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import BaseMultiModalProcessorCache
 from vllm.multimodal.inputs import (
     AudioItem,
+    HfAudioItem,
     MultiModalFieldConfig,
     MultiModalKwargsItems,
 )
@@ -68,12 +74,17 @@ from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
     BaseProcessingInfo,
+    ProcessorInputs,
     PromptReplacement,
     PromptUpdate,
+    PromptUpdateDetails,
+    TimingContext,
 )
+from vllm.multimodal.processing.context import is_profiling_media
 from vllm.multimodal.processing.processor import HFMultiModalInputs
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -539,7 +550,7 @@ class Qwen2AudioProcessingInfo(BaseProcessingInfo):
 
     def get_feature_extractor(self, **kwargs: object) -> WhisperFeatureExtractor:
         hf_processor = self.get_hf_processor(**kwargs)
-        feature_extractor = hf_processor.feature_extractor  # type: ignore
+        feature_extractor = hf_processor.feature_extractor
         assert isinstance(feature_extractor, WhisperFeatureExtractor)
         return feature_extractor
 
@@ -612,7 +623,155 @@ class Qwen2AudioDummyInputsBuilder(BaseDummyInputsBuilder[Qwen2AudioProcessingIn
         }
 
 
+def audio_int_option(
+    options: Mapping[str, Any], key: str, default: int, *, minimum: int = 0
+) -> int:
+    value = options.get(key)
+    if value is None:
+        return default
+    try:
+        result = index(value)
+    except TypeError as exc:
+        raise VLLMValidationError(
+            f"{key} must be an integer.", parameter="mm_processor_kwargs"
+        ) from exc
+    if result < minimum:
+        raise VLLMValidationError(
+            f"{key} must be at least {minimum}.", parameter="mm_processor_kwargs"
+        )
+    return result
+
+
+def audio_padding(
+    options: Mapping[str, object], default_length: int
+) -> tuple[int, int]:
+    length = audio_int_option(options, "max_length", default_length)
+    multiple = audio_int_option(options, "pad_to_multiple_of", 1, minimum=1)
+    return round_up(length or default_length, multiple), multiple
+
+
+@dataclass(slots=True, kw_only=True)
+class _AudioPromptUpdate(PromptUpdateDetails):
+    # Prompt updates are retained even by metadata-only sender caches.
+    num_samples: int
+
+
+def audio_prompt_update(
+    mm_items: MultiModalDataItems, item_idx: int, tokens: list[int]
+) -> PromptUpdateDetails:
+    items = mm_items.get("audio")
+    if isinstance(items, AudioProcessorItems):
+        return _AudioPromptUpdate(
+            full=tokens, num_samples=items.get_audio_length(item_idx)
+        )
+    return PromptUpdateDetails(full=tokens)
+
+
+def audio_lengths(
+    audios: Sequence[HfAudioItem | None],
+    cache: BaseMultiModalProcessorCache | None = None,
+    hashes: Sequence[str] = (),
+) -> list[int]:
+    lengths: list[int] = []
+    missing: list[str] = []
+    for i, audio in enumerate(audios):
+        if cache is not None and hashes:
+            updates = cache.get_cached_prompt_updates(hashes[i])
+            if updates and isinstance(update := updates[0].content, _AudioPromptUpdate):
+                lengths.append(update.num_samples)
+                continue
+        if audio is None:
+            missing.append(str(i))
+        else:
+            lengths.append(len(audio))
+    if missing:
+        indices = ", ".join(missing)
+        raise ValueError(
+            f"Cache miss for audio at index {indices} but data is not provided."
+        )
+    return lengths
+
+
+def prepare_audio_budget_inputs(
+    info: BaseProcessingInfo, inputs: ProcessorInputs, timing_ctx: TimingContext
+) -> tuple[ProcessorInputs, list[int]]:
+    """Count the full prompt before the cache removes hits from the HF batch."""
+    cache = inputs.cache
+    items = inputs.mm_data_items.get("audio")
+    if cache is None or not isinstance(items, AudioProcessorItems):
+        return inputs, []
+
+    uuids = (inputs.mm_uuid_items or {}).get("audio", ())
+    hashes = inputs.mm_hashes_override
+    if not hashes and any(u is not None for u in uuids):
+        with timing_ctx.record("get_mm_hashes"):
+            hashes = inputs.get_mm_hashes(
+                info.model_id, info.ctx.get_mm_config().mm_hasher_algorithm
+            )
+        inputs = replace(inputs, mm_hashes_override=hashes)
+    return inputs, audio_lengths(
+        items.get_all(), cache, hashes["audio"] if hashes else ()
+    )
+
+
 class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessingInfo]):
+    def apply(
+        self, inputs: ProcessorInputs, timing_ctx: TimingContext
+    ) -> MultiModalInput:
+        inputs, lengths = prepare_audio_budget_inputs(self.info, inputs, timing_ctx)
+        if lengths:
+            self._validate_audio_preprocessing_budget(
+                lengths,
+                dict(inputs.hf_processor_mm_kwargs, truncation=True),
+            )
+        return super().apply(inputs, timing_ctx)
+
+    def _validate_audio_preprocessing_budget(
+        self, lengths: list[int], hf_kwargs: Mapping[str, object]
+    ) -> None:
+        limit = envs.VLLM_MAX_MEDIA_PREPROCESSING_BYTES
+        if limit <= 0 or is_profiling_media():
+            return
+
+        processor = self.info.get_hf_processor(**hf_kwargs)
+        extractor = processor.feature_extractor
+        options = self.info.ctx.get_hf_processor_kwargs(
+            processor, hf_kwargs, scope="audio_kwargs"
+        )
+        # Qwen2-Audio always pads the batch to max_length.
+        padded_samples, _ = audio_padding(options, extractor.n_samples)
+        if not options.get("truncation", True):
+            padded_samples = max(padded_samples, max(lengths, default=0))
+        frames = padded_samples // extractor.hop_length
+        bins = extractor.n_fft // 2 + 1
+        fixed_bytes = (extractor.n_fft + bins * extractor.feature_size) * 4
+        feature_bytes = frames * extractor.feature_size * 4
+        spectrum_bytes = (frames + 1) * bins * 16
+        # The HF extractor computes the spectrogram for the full batch.
+        estimated_bytes = (
+            fixed_bytes
+            + sum(lengths) * 4
+            + len(lengths) * (padded_samples * 8 + spectrum_bytes + 3 * feature_bytes)
+        )
+        if estimated_bytes > limit:
+            raise VLLMValidationError(
+                "Qwen2-Audio preprocessing exceeds "
+                f"VLLM_MAX_MEDIA_PREPROCESSING_BYTES={limit}.",
+                parameter="audio",
+            )
+
+    def _call_hf_processor(
+        self,
+        hf_data: Mapping[str, object],
+        hf_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        audios = hf_data.get("audio")
+        if audios:
+            assert isinstance(audios, list)
+            self._validate_audio_preprocessing_budget(audio_lengths(audios), hf_kwargs)
+
+        return super()._call_hf_processor(hf_data, hf_kwargs)
+
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
 
@@ -682,7 +841,9 @@ class Qwen2AudioMultiModalProcessor(BaseMultiModalProcessor[Qwen2AudioProcessing
                     "to be represented inside the model"
                 )
 
-            return [audio_token_id] * num_features
+            return audio_prompt_update(
+                mm_items, item_idx, [audio_token_id] * num_features
+            )
 
         return [
             PromptReplacement(

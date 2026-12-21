@@ -10,7 +10,7 @@
 # ]
 # ///
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 
 import msgpack
@@ -414,12 +414,13 @@ def engine_output_wire(
     request_id: str,
     *,
     new_prompt_logprobs_tensors=None,
+    pooling_output=None,
 ):
     return [
         request_id,
         [7, 8],
         new_prompt_logprobs_tensors,
-        None,
+        pooling_output,
         int(FinishReason.LENGTH),
     ]
 
@@ -450,6 +451,17 @@ multipart_logprobs = engine_outputs_wire(
         np.array([1, 2], dtype=np.int64),
         [0],
     ),
+)
+
+multipart_pooling_output = engine_outputs_wire(
+    engine_output_wire(
+        "embed-1",
+        pooling_output=(
+            "float32",
+            [2],
+            np.array([0.25, -0.5], dtype=np.float32).tobytes(),
+        ),
+    )
 )
 
 
@@ -579,8 +591,13 @@ class EngineCoreReadyResponse:
     supports_prompt_logprobs: bool = True
     allow_missing_mm_embeddings: bool = False
     is_kv_consumer: bool = False
+    writes_aux_objects: bool = False
     max_mm_embeds_per_request: int | None = None
     device_type: str | None = None
+    kv_connectors: list[str] = field(default_factory=list)
+    kv_cache_metrics: bool = False
+    supported_tasks: tuple[str, ...] = ()
+    pooling_task: str | None = None
 
 
 ready_response = EngineCoreReadyResponse(
@@ -601,6 +618,8 @@ ready_response = EngineCoreReadyResponse(
     instance_id="test-instance",
     supports_lora=True,
     max_loras=8,
+    supported_tasks=("generate", "embed"),
+    pooling_task="embed",
     weight_transfer_backend="nccl",
     enable_sleep_mode=True,
     supports_draft_weight_updates=True,
@@ -633,8 +652,11 @@ ready_response = EngineCoreReadyResponse(
     supports_prompt_logprobs=False,
     allow_missing_mm_embeddings=True,
     is_kv_consumer=True,
+    writes_aux_objects=True,
     max_mm_embeds_per_request=16384,
     device_type="cpu",
+    kv_connectors=["NixlConnector", "OffloadingConnector"],
+    kv_cache_metrics=True,
 )
 
 nixl_stats = {
@@ -731,6 +753,25 @@ kv_offload_stats = {
         }
     ],
 }
+# `HiSparseKVConnectorStats.data`: worker counter snapshots and the scheduler's
+# host-tier levels and eviction samples, merged as `aggregate` does.
+hisparse_stats = {
+    "cache_hits": [10, 5],
+    "cache_misses": [2, 1],
+    "host_to_device_bytes": [8192, 4096],
+    "host_cache_usage_perc": [0.5],
+    "pending_page_transfers": [3],
+    "host_block_lifetime_seconds": [12.0],
+    "host_block_idle_before_evict_seconds": [3.0],
+    "host_block_reuse_gap_seconds": [1.0, 2.0],
+}
+hf3fs_stats = {
+    "save_duration": [0.25, 0.5],
+    "load_duration": [0.125],
+    "num_failed_save": 1,
+    "num_failed_load": 2,
+    "num_transfer_task": 5,
+}
 multi_connector_stats = {
     "NixlConnector": nixl_stats,
     "MooncakeConnector": mooncake_transfer_stats,
@@ -738,6 +779,8 @@ multi_connector_stats = {
     "UMBPStoreConnector": umbp_stats,
     "SimpleCPUOffloadConnector": simple_cpu_offload_stats,
     "OffloadingConnector": kv_offload_stats,
+    "HiSparseConnector": hisparse_stats,
+    "HF3FSKVConnector": hf3fs_stats,
     "UnsupportedConnector": {"sample_count": 1},
 }
 
@@ -765,12 +808,20 @@ print(msgspec.msgpack.encode(mooncake_stats).hex())
 print(msgspec.msgpack.encode(mooncake_transfer_stats).hex())
 print(msgspec.msgpack.encode(umbp_stats).hex())
 print(msgspec.msgpack.encode(multi_connector_stats).hex())
+print(
+    " ".join(
+        frame.hex()
+        for frame in encode_output_frames(multipart_pooling_output, size_threshold=1)
+    )
+)
 print(msgspec.msgpack.encode(ready_response).hex())
 print(extended_outputs_bytes.hex())
 print(msgspec.msgpack.encode(lora_request).hex())
 print(msgspec.msgpack.encode(inplace_lora_request).hex())
 print(msgspec.msgpack.encode(simple_cpu_offload_stats).hex())
 print(msgspec.msgpack.encode(kv_offload_stats).hex())
+print(msgspec.msgpack.encode(hisparse_stats).hex())
+print(msgspec.msgpack.encode(hf3fs_stats).hex())
 print(
     " ".join(
         frame.hex() for frame in encode_output_frames(packed_logprobs_outputs_wire())
