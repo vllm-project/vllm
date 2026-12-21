@@ -335,15 +335,17 @@ def _launch(
     GROUP_SIZE = NUM_QUERY_HEADS // num_kv_heads
     partial_output = partial_lse = out
     if NUM_SPLITS > 1:
-        partial_output, partial_lse = (
-            TritonWarmupTensor(torch.float32, shape=shape)
-            if warmup
-            else torch.empty(shape, dtype=torch.float32, device=q.device)
-            for shape in (
-                (NUM_SPLITS, *q.shape),
-                (NUM_SPLITS, num_rows, NUM_QUERY_HEADS),
+        if warmup:
+            partial_output = TritonWarmupTensor(
+                torch.float32, shape=(NUM_SPLITS, *q.shape)
             )
-        )
+            partial_lse = TritonWarmupTensor(
+                torch.float32, shape=(NUM_SPLITS, num_rows, NUM_QUERY_HEADS)
+            )
+        else:
+            from .qsa import alloc_qsa_splitk_partials
+
+            partial_output, partial_lse = alloc_qsa_splitk_partials(NUM_SPLITS, q)
 
     def launcher(kernel, grid):
         return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
