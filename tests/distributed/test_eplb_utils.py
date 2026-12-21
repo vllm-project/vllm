@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -1129,9 +1130,13 @@ def test_drain_waits_for_the_submitted_job_and_applies_nothing(async_eplb):
     """Elastic EP follows a drain with a full rearrange, so a drain only waits
     for the submitted job; no other layer is transferred or applied."""
     run = async_eplb
+    run.gated.add((0, 0))
     start_async_rearrangement(run.state)
+    assert run.at_gate.wait(ASYNC_JOB_TIMEOUT_S)
 
+    threading.Timer(0.1, run.gate.set).start()
     run.state.drain_async()
+    assert run.gate.is_set()
     assert not async_layers_pending(run.state)
     assert run.transfers == [(0, 0)]
     assert run.applied == []
