@@ -5863,6 +5863,7 @@ def test_fa4_sparse_gate(monkeypatch, config, expected):
             device_capability=DeviceCapability(10, 0),
             attn_type="decoder",
             use_dcp=dcp > 1,
+            mla_dims=get_mla_dims(vllm_config.model_config),
         )
 
     if expected is None:

@@ -17,6 +17,7 @@ from vllm.config import (
 )
 from vllm.config.attention import HiSparseConfig
 from vllm.config.cache import CacheDType
+from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.platforms import current_platform
 from vllm.platforms.cpu import CpuPlatform
 from vllm.platforms.interface import DeviceCapability
@@ -309,6 +310,46 @@ def test_supported_backend_preserves_dcp_eligibility(backend_name, default_vllm_
     invalid_without_dcp = backend_cls.validate_configuration(**kwargs)
     kwargs["use_dcp"] = True
     assert backend_cls.validate_configuration(**kwargs) == invalid_without_dcp
+
+
+def _mla_dims(qk_nope_head_dim: int, qk_rope_head_dim: int = 64) -> MLADims:
+    return MLADims(
+        q_lora_rank=None,
+        kv_lora_rank=512,
+        qk_nope_head_dim=qk_nope_head_dim,
+        qk_rope_head_dim=qk_rope_head_dim,
+        v_head_dim=128,
+    )
+
+
+def test_mla_selection_is_per_layer_dims(default_vllm_config):
+    """Layers of one KV row size but different dims must not share a selection."""
+    dims = [_mla_dims(64), _mla_dims(192)]
+    backend = AttentionBackendEnum.TRITON_MLA.get_path()
+    with patch("vllm.platforms.current_platform") as platform:
+        platform.get_attn_backend_cls.return_value = backend
+        for layer_dims in dims:
+            get_attn_backend(
+                576, torch.bfloat16, None, use_mla=True, mla_dims=layer_dims
+            )
+
+    calls = platform.get_attn_backend_cls.call_args_list
+    assert [c.kwargs["attn_selector_config"].mla_dims for c in calls] == dims
+
+
+@pytest.mark.parametrize(
+    "backend_name,supported,unsupported",
+    [
+        ("FLASHINFER_MLA", _mla_dims(64), _mla_dims(256)),
+        ("TOKENSPEED_MLA", _mla_dims(128), _mla_dims(192)),
+        ("FLASHINFER_MLA_SPARSE", _mla_dims(192), _mla_dims(64)),
+        ("FLASHINFER_MLA_SPARSE", _mla_dims(256, 0), _mla_dims(192, 0)),
+    ],
+)
+def test_backend_rejects_unsupported_mla_dims(backend_name, supported, unsupported):
+    backend_cls = AttentionBackendEnum[backend_name].get_class()
+    assert backend_cls.supports_mla_dims(supported) is None
+    assert backend_cls.supports_mla_dims(unsupported) is not None
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda", "hip"])

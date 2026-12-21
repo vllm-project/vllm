@@ -573,6 +573,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 use_sparse=use_sparse,
                 num_heads=self.num_heads,
                 has_sliding_window=sliding_window is not None,
+                mla_dims=MLADims.from_layer(self),
             )
 
         normalized_kv_cache_dtype = _canonicalize_sparse_mla_kv_cache_dtype(
@@ -2296,7 +2297,7 @@ M = TypeVar("M", bound=MLACommonMetadata)
 A = TypeVar("A", bound=AttentionMetadata)
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class MLADims:
     q_lora_rank: int | None
     kv_lora_rank: int
