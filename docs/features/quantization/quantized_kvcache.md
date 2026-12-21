@@ -41,6 +41,31 @@ You can configure how the quantization scales are computed in vLLM using three d
 - `kv_cache_dtype="fp8_e5m2"`: Supported on CUDA 11.8+
 - `kv_cache_dtype="nvfp4"` on dense MLA models: see [NVFP4 KV Cache for Dense MLA](#nvfp4-kv-cache-for-dense-mla)
 - `kv_cache_dtype="nvfp4_swa_fp8"` / `"nvfp4_4over6_swa_fp8"`: NVFP4 for full-attention layers and FP8 for sliding-window layers; see [Hybrid NVFP4/FP8 KV Cache for Sliding-Window Models](#hybrid-nvfp4fp8-kv-cache-for-sliding-window-models-nvfp4_swa_fp8)
+- `kv_cache_dtype="fp8_inc"`: FP8 (E4M3) KV cache for Intel Gaudi (HPU)
+- `kv_cache_dtype="nvfp4"` on non-MLA models: packed FP4 values with FP8 block scales, on the FlashInfer backend. Runs on SM100 with the FlashInfer TRT-LLM attention kernels, or on SM80, SM90 and SM120 through FlashInfer's FA2 path; the FA2 path does not support `head_size=64` or attention sinks
+- `kv_cache_dtype="nvfp4_4over6"`: the NVFP4 layout, but each block of 16 values picks a max/6 or max/4 scale, whichever reconstructs it with less squared error. Requires SM100 with the FlashInfer TRT-LLM attention kernels; the FA2 path supports plain `nvfp4` only
+
+##### Per-token-head dtypes
+
+`int8_per_token_head`, `fp8_per_token_head` and `int4_per_token_head` compute a separate scale for every (token, KV head) pair at runtime, so they need no calibration. They are finer-grained than the per-tensor and per-attention-head schemes above, and run on the `TRITON_ATTN` backend.
+
+- `kv_cache_dtype="int8_per_token_head"`: INT8 values with dynamic per-token-head scales
+- `kv_cache_dtype="fp8_per_token_head"`: FP8 values with dynamic per-token-head scales. Like the other `fp8*` dtypes on the Triton backend, it requires compute capability 8.9 or newer
+- `kv_cache_dtype="int4_per_token_head"`: INT4 values packed two per byte, with a random Hadamard rotation applied before quantization and an asymmetric zero point. Supports causal attention only
+
+##### TurboQuant and UltraQuant
+
+These packed formats store a token's K and V together in one slot per KV head, served by their own attention backends. On dense models, both automatically keep the first and last two attention layers in the native dtype (they are added to `--kv-cache-dtype-skip-layers`); hybrid attention/Mamba models get no such boundary layers. Both also set `flash_attn_version` to 2, since they are not yet compatible with FlashAttention 3.
+
+- `kv_cache_dtype="turboquant_k8v4"`, `"turboquant_4bit_nc"`, `"turboquant_k3v4_nc"`, `"turboquant_3bit_nc"`: TurboQuant presets on the `TURBOQUANT` backend (CUDA and ROCm). Keys get a Hadamard rotation followed by Lloyd-Max scalar quantization (`k8` stores FP8 keys instead), and values are uniformly quantized. The name gives the key and value bits; `_nc` presets add norm correction
+- `kv_cache_dtype="ultraquant_4bit"`: 4-bit FP4 (E2M1) codes with a power-of-two (UE8M0) scale per group of 32 values and Hadamard-rotated keys, on the `ULTRAQUANT` backend. ROCm only
+
+##### Formats for specific MLA backends
+
+- `kv_cache_dtype="fp8_ds_mla"`: the packed FP8 cache format of DeepSeek's sparse MLA backends. The byte layout depends on the model. On `FLASHMLA_SPARSE`, `fp8` is an alias for this format, and some models (e.g. DeepSeek-V3.2) default `fp8` to it
+- `kv_cache_dtype="nvfp4_ds_mla"`: NVFP4 for DeepSeek sparse MLA with the DeepSeek-V3.2 geometry, 352 bytes per token (NVFP4 NoPE values, unscaled FP8 RoPE values, FP8 block scales). SM100 only, on `FLASHMLA_SPARSE` or on `FLASHINFER_MLA_SPARSE` with FlashInfer's `prims_ts` kernel
+- `kv_cache_dtype="mxfp4_mla"`: OCP MXFP4 (E2M1 values, one E8M0 scale per 32) for the MLA latent, on the ROCm AITER sparse MLA backend: 272 bytes for a 512-wide latent. Requires a rope-free (NoPE) model, since only the latent is stored, and `kv_lora_rank` to be a power of two of at least 128
+- `kv_cache_dtype="octave_k3v4"`, `"octave_k3v3"`, `"octave_k3v3_compact"`: see the [ROCm Octave design doc](../../design/rocm_octave.md)
 
 ### NVFP4 KV Cache for Dense MLA
 
