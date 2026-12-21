@@ -109,8 +109,6 @@ class MooncakeECConfig:
         read_buffer_bytes = _positive_int(
             "store_read_buffer_bytes", get("store_read_buffer_bytes", 128 * 1024**2)
         )
-        if get("store_prefetch_backend", "memfd") != "memfd":
-            raise ValueError("Only memfd payload prefetch is supported")
         prefetch = get("store_prefetch", False)
         if not isinstance(prefetch, bool):
             raise ValueError("store_prefetch must be a boolean")
