@@ -676,6 +676,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         )
         self.token_sharded_groups: frozenset[ParallelGroup] = frozenset()
         self.shardq_index_entry_bytes = 0
+        indexer_cache = getattr(indexer, "k_cache", None)
         impl.use_shardq = shardq_eligible and impl.use_shardq
         if impl.use_shardq:
             self.parallel_group = ParallelGroup.ATTENTION
@@ -688,7 +689,6 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 sizes[ParallelGroup.ATTENTION],
                 ", ".join(sorted(self.token_sharded_groups)),
             )
-            indexer_cache = getattr(indexer, "k_cache", None)
             if indexer_cache is not None:
                 indexer_cache.token_sharded_groups = self.token_sharded_groups
                 if impl.dcp_world_size > 1:
