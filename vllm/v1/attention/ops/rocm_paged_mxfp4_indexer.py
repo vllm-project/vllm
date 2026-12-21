@@ -623,6 +623,7 @@ def _remap_compact_topk_kernel(
     idx_stride,
     pos_ptr,
     pos_stride,
+    num_blocks,
     K: tl.constexpr,
     BLOCK: tl.constexpr,
     PADDED_K: tl.constexpr,
@@ -633,12 +634,14 @@ def _remap_compact_topk_kernel(
     slot = tl.load(idx_ptr + row * idx_stride + cols, mask=live, other=-1)
     hit = slot >= 0
     slot = tl.where(hit, slot, 0)
+    block_id = slot // BLOCK
+    valid = hit & (block_id < num_blocks)
     start = tl.load(
-        pos_ptr + row * pos_stride + slot // BLOCK, mask=live & hit, other=0
+        pos_ptr + row * pos_stride + block_id, mask=live & valid, other=0
     )
     tl.store(
         idx_ptr + row * idx_stride + cols,
-        tl.where(hit, start + slot % BLOCK, -1).to(tl.int32),
+        tl.where(valid, start + slot % BLOCK, -1).to(tl.int32),
         mask=live,
     )
 
@@ -647,15 +650,26 @@ def _remap_compact_topk(
     indices: torch.Tensor, positions: torch.Tensor, block: int
 ) -> None:
     """Candidate slots to context positions, in place: slot j sits in pool
-    block j // block, which starts at positions[j // block]."""
+    block j // block, which starts at positions[j // block]. Slots whose block
+    is outside positions are invalidated to -1."""
     rows, k = indices.shape
     if rows == 0:
         return
+    if block < 1:
+        raise ValueError(f"block must be positive, got {block}")
+    if positions.dim() != 2 or positions.shape[0] < rows:
+        raise ValueError(
+            "positions must be [rows, blocks], got "
+            f"{tuple(positions.shape)} for {rows} rows"
+        )
+    if positions.stride(1) != 1:
+        raise ValueError("positions must have unit column stride")
     _remap_compact_topk_kernel[(rows,)](
         indices,
         indices.stride(0),
         positions,
         positions.stride(0),
+        positions.shape[1],
         K=k,
         BLOCK=block,
         PADDED_K=triton.next_power_of_2(k),

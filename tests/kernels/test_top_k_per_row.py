@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 
 import numpy as np
 import pytest
@@ -3510,3 +3511,55 @@ def test_sparse_indexer_candidate_topk_remap_gfx950(width: int) -> None:
         remap(logits, ends[:4], out, positions, block)
     with pytest.raises(RuntimeError, match="block start"):
         remap(logits, ends, out, positions[:, :1], 2**31)
+
+
+requires_triton_device = pytest.mark.skipif(
+    not current_platform.is_cuda_alike()
+    and os.environ.get("TRITON_INTERPRET") != "1",
+    reason="requires a CUDA-like accelerator or TRITON_INTERPRET=1",
+)
+
+
+@requires_triton_device
+def test_remap_compact_topk_bounds_candidate_slots() -> None:
+    """Slots past the positions row are invalidated, not gathered in place."""
+    from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import _remap_compact_topk
+
+    device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
+    block, num_blocks = 2, 2
+    backing = torch.tensor(
+        [[10, 20, 55, 55], [30, 40, 66, 66]], dtype=torch.int32, device=device
+    )
+    positions = backing[:, :num_blocks]
+    indices = torch.tensor(
+        [[0, 1, 4, 5, -1], [2, 3, 6, 4, -1]], dtype=torch.int32, device=device
+    )
+    _remap_compact_topk(indices, positions, block)
+    expected = torch.tensor(
+        [[10, 11, -1, -1, -1], [40, 41, -1, -1, -1]],
+        dtype=torch.int32,
+        device=device,
+    )
+    assert torch.equal(indices, expected)
+
+
+@requires_triton_device
+def test_remap_compact_topk_rejects_bad_positions_metadata() -> None:
+    from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import _remap_compact_topk
+
+    device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
+    indices = torch.zeros((2, 4), dtype=torch.int32, device=device)
+    with pytest.raises(ValueError, match="positions must be"):
+        _remap_compact_topk(
+            indices, torch.zeros((1, 2), dtype=torch.int32, device=device), 2
+        )
+    with pytest.raises(ValueError, match="unit column stride"):
+        _remap_compact_topk(
+            indices,
+            torch.zeros((2, 4), dtype=torch.int32, device=device)[:, ::2],
+            2,
+        )
+    with pytest.raises(ValueError, match="block must be positive"):
+        _remap_compact_topk(
+            indices, torch.zeros((2, 2), dtype=torch.int32, device=device), 0
+        )
