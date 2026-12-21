@@ -702,10 +702,12 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
+        # A commit that never reached prepare_load (an abort, say) is released
+        # here.
+        self._release_commit_pins(req_context.req_id)
         state = self._finalize_request_access(req_context)
         if state is None:
             self._retention.on_request_finished(req_context, ())
-            self._release_commit_pins(req_context.req_id)
             return
         stored_chunks = state.stored_chunks
         # Keys a request-scoped invalidate drops are not retained.
@@ -717,9 +719,6 @@ class CPUOffloadingManager(OffloadingManager):
             # An expired lease keeps no key, even before on_schedule_end sweeps it.
             self._retention.sweep_expired()
             self._invalidate(stored_chunks.items())
-        # A commit that never reached prepare_load (an abort, say) is released
-        # here.
-        self._release_commit_pins(req_context.req_id)
 
     def _finalize_request_access(
         self, req_context: ReqContext
