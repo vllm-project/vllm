@@ -269,9 +269,6 @@ def get_supported_lora_modules(model: nn.Module) -> list[str]:
         if isinstance(module, (LinearBase, MoERunner)):
             supported_lora_modules.add(name.split(".")[-1])
 
-    if not getattr(model, "supports_moe_lora", True):
-        supported_lora_modules.discard("experts")
-
     return list(supported_lora_modules)
 
 

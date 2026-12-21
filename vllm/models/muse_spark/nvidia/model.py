@@ -49,7 +49,7 @@ except (ImportError, AttributeError):  # pragma: no cover - optional FlashInfer 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
 from vllm.compilation.decorators import ignore_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, LoRAConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
     get_pp_group,
@@ -1986,8 +1986,18 @@ class MuseSparkModel(LlamaModel):
         return output
 
 
+class MuseSparkWeightsMapper(WeightsMapper):
+    def map_name(self, key: str) -> str | None:
+        if key.endswith(
+            (".lora_A.weight", ".lora_B.weight")
+        ) and "experts" in key.split("."):
+            raise ValueError(
+                f"Muse Spark does not support routed expert LoRA weights: {key}"
+            )
+        return super().map_name(key)
+
+
 class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
-    supports_moe_lora = False
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
     supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (
@@ -2004,7 +2014,18 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
-    hf_to_vllm_mapper = WeightsMapper()
+    hf_to_vllm_mapper = MuseSparkWeightsMapper()
+
+    @staticmethod
+    def _configure_lora_targets(lora_config: LoRAConfig) -> None:
+        if lora_config.target_modules is None:
+            lora_config.target_modules = ["qkv_proj", "o_proj"]
+            logger.warning_once(
+                "Muse Spark does not support routed expert LoRA. "
+                "Defaulting --lora-target-modules to qkv_proj o_proj."
+            )
+        elif any("experts" in name.split(".") for name in lora_config.target_modules):
+            raise ValueError("Muse Spark does not support routed expert LoRA.")
 
     def __init__(
         self,
@@ -2031,6 +2052,9 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
             )
         if layer_type is None:
             layer_type = self.decoder_layer_cls
+
+        if vllm_config.lora_config is not None:
+            self._configure_lora_targets(vllm_config.lora_config)
 
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=layer_type)
 
