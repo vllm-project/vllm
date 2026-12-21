@@ -139,8 +139,8 @@ class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
     def is_supported(
         cls, compute_capability: int | None = None
     ) -> tuple[bool, str | None]:
-        if not current_platform.is_rocm():
-            return False, "requires ROCm."
+        if not (current_platform.is_rocm() or current_platform.is_xpu()):
+            return False, "requires ROCm or XPU."
 
         if not _supports_torch_fp8_scaled_mm():
             return False, "requires platform with torch FP8 scaled-MM support."
@@ -154,9 +154,9 @@ class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
         )
         per_tensor_weight_scales = c.weight_quant_key.scale.group_shape.is_per_tensor()
 
-        if c.out_dtype == torch.float16:
+        if c.out_dtype == torch.float16 and current_platform.is_rocm():
             # hipblaslt rowwise _scaled_mm only supports BFloat16
-            return False, "supports BFloat16 output data type only."
+            return False, "supports BFloat16 output data type only on ROCm."
 
         if per_tensor_activation_scales or per_tensor_weight_scales:
             return False, "cannot be used with per tensor activation and weight scales."
@@ -180,7 +180,7 @@ class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
         output_shape: list,
     ) -> torch.Tensor:
         #  Note:
-        #  For now it has only been validated on ROCm platform.
+        #  Validated on ROCm (hipBLASLt) and XPU (oneDNN).
         #  fp8 rowwise scaling in torch._scaled_mm is introduced in
         #  https://github.com/pytorch/pytorch/pull/144432 using
         #  hipBLASLt and ROCm 6.3, which only exists in torch 2.7 and above.

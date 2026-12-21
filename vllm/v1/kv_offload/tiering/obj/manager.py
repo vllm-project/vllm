@@ -488,10 +488,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
                             removed=False,
                             locality=self.locality,
                             req_id=job.req_context.req_id,
-                            positions=[
-                                job.req_context.get_offload_key_position(k)
-                                for k in keys
-                            ],
+                            positions=[job.positions.get(k) for k in keys],
                         )
                     )
             # Mark only the keys that did not load as a miss; the request
