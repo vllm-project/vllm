@@ -299,3 +299,18 @@ def test_instance_built_before_decoration_keeps_plain_call():
 
     torch.testing.assert_close(trainer_model(x), expected)
     assert len(calls) == 2
+
+
+def test_init_takes_typed_positional_args():
+    @support_torch_compile
+    class Block(nn.Module):
+        def __init__(self, config: CacheConfig, layer_idx: int) -> None:
+            super().__init__()
+            self.layer_idx = layer_idx
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    config = VllmConfig(compilation_config=CompilationConfig(mode=CompilationMode.NONE))
+    with set_current_vllm_config(config):
+        assert Block(CacheConfig(), 3).layer_idx == 3
