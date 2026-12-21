@@ -49,6 +49,13 @@ def _active_d2h():
         has_inflight_d2h()
 
 
+def _lease_slot(arr: np.ndarray):
+    cur = arr.base
+    while isinstance(cur, np.ndarray):
+        cur = cur.base
+    return getattr(cur, "_slot", None)
+
+
 def _make_sampler_output(
     sampled: torch.Tensor,
     num_sampled: torch.Tensor,
@@ -75,7 +82,7 @@ def test_async_copy_to_np_idle_stays_on_standard_path():
     out = async_copy_to_np(t)
     torch.accelerator.synchronize()
     assert out.tolist() == [[i] for i in range(32)]
-    assert getattr(out.base, "_slot", None) is None
+    assert _lease_slot(out) is None
 
     pool_after = async_utils._UVA_D2H_POOLS.get(
         (dev_idx, async_utils._UVA_D2H_SMALL_BUCKET)
@@ -121,26 +128,37 @@ def test_async_copy_to_np_uva_dtypes_shapes_and_fallbacks():
 
 def test_async_copy_to_np_uva_lease_tracks_views_and_non_aliasing():
     buf = torch.arange(16, dtype=torch.int64, device="cuda").reshape(4, 4)
+    dev_idx = torch.accelerator.current_device_index()
     with _active_d2h():
         arr1 = async_copy_to_np(buf)
+        pool = async_utils._UVA_D2H_POOLS[(dev_idx, async_utils._UVA_D2H_SMALL_BUCKET)]
+        slot1 = _lease_slot(arr1)
+        assert slot1 is not None
         # Keep only a row slice alive (mirrors spec_decode/utils.py per-req rows).
         row2 = arr1[2]
         del arr1
+        gc.collect()
+        assert slot1 not in pool._free
 
         # Overwrite source GPU buffer and issue another copy while `row2` is still live.
         buf.fill_(999)
         arr2 = async_copy_to_np(buf)
+        slot2 = _lease_slot(arr2)
+        assert slot2 is not None and slot2 is not slot1
         torch.accelerator.synchronize()
 
         assert row2.tolist() == [8, 9, 10, 11]
         assert arr2[2].tolist() == [999, 999, 999, 999]
+        assert slot1 not in pool._free
 
         # Once all views drop, slots return to the pool without unbounded growth.
-        dev_idx = torch.accelerator.current_device_index()
-        pool = async_utils._UVA_D2H_POOLS[(dev_idx, async_utils._UVA_D2H_SMALL_BUCKET)]
         before = pool._allocated
-        del row2, arr2
+        del row2
         gc.collect()
+        assert slot1 in pool._free
+        del arr2
+        gc.collect()
+        assert slot2 in pool._free
         for i in range(64):
             buf.fill_(i)
             snap = async_copy_to_np(buf)
@@ -161,7 +179,7 @@ def test_async_copy_to_np_uva_falls_back_when_uva_unavailable(monkeypatch):
         got = async_copy_to_np(tensor)
     torch.accelerator.synchronize()
     assert got.tolist() == [[10, 20], [30, 40]]
-    assert getattr(got.base, "_slot", None) is None
+    assert _lease_slot(got) is None
 
 
 def test_inflight_d2h_concurrent_register_and_drain():
@@ -246,10 +264,20 @@ def test_dma_copy_backend_marks_store_pending_before_copy(monkeypatch):
         backend.shutdown()
 
 
-def test_async_copy_to_np_bypasses_d2h_copy_engine_hol():
-    """Verify small control-plane D2H overtakes an in-flight bulk D2H DMA
-    submitted through `CudaRuntime` D2H copy engine."""
+def test_async_copy_to_np_bypasses_d2h_copy_engine_hol(monkeypatch):
+    """Verify small control-plane D2H (including the EP fault flag) overtakes
+    an in-flight bulk D2H DMA submitted through `CudaRuntime` D2H copy engine."""
     dev = torch.device("cuda")
+    fault_flag = torch.zeros((), dtype=torch.bool, device=dev)
+
+    class _FakeEpManager:
+        def query_fault(self) -> torch.Tensor:
+            return fault_flag
+
+        def query_active_mask(self) -> torch.Tensor:
+            return torch.zeros(1, dtype=torch.int32, device=dev)
+
+    monkeypatch.setattr(async_utils, "get_ep_all2all_manager", lambda: _FakeEpManager())
     main_stream = torch.accelerator.current_stream()
     copy_stream = torch.Stream(dev)
 
@@ -288,7 +316,7 @@ def test_async_copy_to_np_bypasses_d2h_copy_engine_hol():
             num_sampled,
             main_stream=main_stream,
             copy_stream=copy_stream,
-            check_ep_fault=False,
+            check_ep_fault=True,
             pending_aux_output=None,
         )
         warm.get_output()
@@ -306,7 +334,7 @@ def test_async_copy_to_np_bypasses_d2h_copy_engine_hol():
         num_sampled,
         main_stream=main_stream,
         copy_stream=copy_stream,
-        check_ep_fault=False,
+        check_ep_fault=True,
         pending_aux_output=None,
     )
     readback_done.record(copy_stream)
@@ -321,6 +349,7 @@ def test_async_copy_to_np_bypasses_d2h_copy_engine_hol():
 
     # Once the offload completes, the in-flight tracker drains back to idle.
     assert not has_inflight_d2h()
+    assert out._has_fault is not None and _lease_slot(out._has_fault) is not None
     assert result.sampled_token_ids == [[i] for i in range(32)]
     assert overtake_margin_ms > 0.0, (
         "AsyncOutput D2H stalled behind the in-flight bulk D2H Copy Engine transfer "
@@ -620,4 +649,4 @@ def test_async_copy_to_np_uva_checks_capture_on_tensor_device(monkeypatch):
     assert checked_devices == [tensor_dev]
     assert active_dev == other_dev
     assert got.tolist() == [1, 2, 3, 4]
-    assert getattr(got.base, "_slot", None) is None
+    assert _lease_slot(got) is None
