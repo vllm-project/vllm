@@ -101,6 +101,23 @@ def get_hisparse_kv_cache_groups(
     regular_groups = (
         get_kv_cache_groups(vllm_config, other_specs) if other_specs else []
     )
+    if other_specs and vllm_config.cache_config.kv_cache_layout is not None:
+        # Grouped with one attention layer, the other layers split to fit its
+        # blocks instead of setting the block alone.
+        host_specs, _ = _partition_hisparse_specs(
+            {name: lc.spec for name, lc in sparse_layers.items()}
+        )
+        anchor, anchor_spec = next(iter(host_specs.items()))
+        dense_anchor = replace(
+            sparse_layers[anchor], spec=replace(anchor_spec, cache_role=None)
+        )
+        packed_groups = get_kv_cache_groups(
+            vllm_config, other_specs | {anchor: dense_anchor}
+        )
+        if any(group.layer_names == [anchor] for group in packed_groups):
+            regular_groups = [
+                group for group in packed_groups if group.layer_names != [anchor]
+            ]
     return _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
 
 
