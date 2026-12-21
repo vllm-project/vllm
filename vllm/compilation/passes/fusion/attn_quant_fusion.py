@@ -417,6 +417,20 @@ class AttnQuantFusionPass(VllmFusionPatternMatcherPass):
     def __init__(self, config: VllmConfig) -> None:
         super().__init__(config, "attn_quant_fusion")
 
+        # Speculative tree verification dispatches a Dual-Plane Triton kernel
+        # that does not fuse post-attention output quantization. Keep the
+        # standalone output quantizer instead of registering wildcard patterns.
+        if (
+            config.speculative_config is not None
+            and config.speculative_config.tree_num_drafts is not None
+        ):
+            logger.info(
+                "Skipping attention output quantization fusion while "
+                "speculative tree verification is enabled."
+            )
+            self.dump_patterns(config, self.pm_pass)
+            return
+
         dtype = config.model_config.dtype
         layers = list(get_layers_from_vllm_config(config, Attention).values())
 
