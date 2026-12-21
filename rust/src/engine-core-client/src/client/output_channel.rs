@@ -82,12 +82,10 @@ impl OutputSender {
     /// delivered immediately, the latter together with any held-back outputs.
     pub fn send(&mut self, output: EngineCoreStreamOutput) {
         let finished = output.finished();
-        // Holding a progress-only output back would keep the worker's view of
-        // its remaining work from the consumer.
-        let progress_only = output.output.remaining_prefill_tokens.is_some()
-            && output.output.new_token_ids.is_empty();
-        // Progress does not take the first-output credit.
-        if progress_only {
+        // Deliver progress at once, since holding it back would keep the
+        // worker's remaining work from the consumer. It does not count as the
+        // first output, so the first token is still delivered on its own.
+        if output.is_progress_only() {
             self.flush();
             self.deliver(Delivery::One(output));
             return;

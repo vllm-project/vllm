@@ -248,12 +248,10 @@ pub async fn decoded_text_event_stream(
         let mut output = next?;
         prompt_cache_usage.merge(output.prompt_cache_usage);
 
+        let progress_only = output.is_progress_only();
         if let Some(remaining) = output.remaining_prefill_tokens.take() {
             y.yield_ok(DecodedTextEvent::PrefillProgress(remaining)).await;
-            if output.prompt_info.is_none()
-                && output.token_ids.is_empty()
-                && output.finish_reason.is_none()
-            {
+            if progress_only {
                 continue;
             }
         }
