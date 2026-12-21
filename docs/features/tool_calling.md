@@ -126,6 +126,9 @@ When a structural tag applies, each tool's declared parameter schema is enforced
 
 For parsers using schema-derived JSON constraints, required and named calls continue to enforce the declared parameter schemas.
 
+!!! note
+    Responses API custom tools' `format` schema is currently not enforced. Custom tools only receive broad syntax constraints even with strict level `parameter`.
+
 ### Strict Mode
 
 Structural-tag constraints have two layers. The tool-call *envelope* (markup and function name) is constrained whenever a structural tag applies: always for `tool_choice="required"` and named function calling, and for `tool_choice="auto"` once at least one tool sets `strict: true` or the server raises the floor. The *argument schema* of an individual tool is pinned only when that tool sets `strict: true` (or under `--tool-strict-level parameter`); a tool that omits `strict` keeps its arguments unconstrained, even when another tool in the same request is strict. The `strict` field is supported across all three API surfaces: Chat Completion, Responses, and Anthropic Messages.
@@ -156,7 +159,7 @@ Most OpenAI-compatible clients and agent frameworks never set `strict` on their 
 vllm serve ... --tool-strict-level function
 ```
 
-When the option is unset, the tool parser's default level applies: `function` for `glm47`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
+When the option is unset, the tool parser's default level applies: `function` for `ergo` and `glm47`, `auto` for the other parsers. Passing `--tool-strict-level auto` overrides a parser default.
 
 The floor never relaxes a constraint the request would already receive: tools the client marked `strict: true` keep their schemas at every level. With `tool_choice="auto"`, the grammar does not force a tool call; a plain text response stays valid. `VLLM_ENFORCE_STRICT_TOOL_CALLING=false` disables structural tags entirely and takes precedence over this option.
 
@@ -372,15 +375,6 @@ Known issues:
 
 Recommended flags: `--tool-call-parser internlm --chat-template examples/tool_chat_template_internlm2_tool.jinja`
 
-### Jamba Models (`jamba`)
-
-AI21's Jamba-1.5 models are supported.
-
-* `ai21labs/AI21-Jamba-1.5-Mini`
-* `ai21labs/AI21-Jamba-1.5-Large`
-
-Flags: `--tool-call-parser jamba`
-
 ### xLAM Models (`xlam`)
 
 The xLAM tool parser is designed to support models that generate tool calls in various JSON formats. It detects function calls in several different output styles:
@@ -428,6 +422,31 @@ Supported models:
 
 Flags: `--tool-call-parser deepseek_v31 --chat-template {see_above}`
 
+### DeepSeek-V3.2 Models (`deepseek_v32`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V3.2`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v32 --reasoning-parser deepseek_v3`
+
+### DeepSeek-V4 Models (`deepseek_v4`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V4-Flash`
+* `deepseek-ai/DeepSeek-V4-Pro`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v4 --reasoning-parser deepseek_v4`
+
+### DeepSeek-V4.1 Models (`deepseek_v41`)
+
+Supported models:
+
+* `deepseek-ai/DeepSeek-V4.1-Flash`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser deepseek_v41 --reasoning-parser deepseek_v41`
+
 ### OpenAI OSS Models (`openai`)
 
 Supported models:
@@ -445,6 +464,14 @@ Supported models:
 
 Flags: `--tool-call-parser kimi_k2`
 
+### Kimi-K3 Models (`kimi_k3`)
+
+Supported models:
+
+* `moonshotai/Kimi-K3`
+
+Flags: `--enable-auto-tool-choice --tool-call-parser kimi_k3 --reasoning-parser kimi_k3`
+
 ### Kolibri 1 Models (`hf`)
 
 Supported models:
@@ -456,6 +483,51 @@ Flags: `--tool-call-parser hf --reasoning-parser hf --enable-auto-tool-choice`
 
 The `hf` parsers read Kolibri 1's output format from the [checkpoint response template](#checkpoint-response-templates-hf), so the limits of the `hf` parser apply.
 Kolibri 1 emits Hermes-style tool calls, so `--tool-call-parser hermes --reasoning-parser qwen3` also works, for example for tool choices the `hf` parser rejects.
+
+### INTELLECT-4 Models (`intellect4`)
+
+INTELLECT-4 has no Jinja chat template: the `intellect4` tokenizer mode renders chat
+messages directly to token ids, and the `intellect4` parser splits the output into
+reasoning, content and tool calls.
+The checkpoints are `DeepseekV4ForCausalLM`, so the mode is not selected automatically.
+The tokenizer must be the INTELLECT-4 tokenizer, in which every tag of the format is a
+special added token (the renderer checks this at startup), and `<｜return｜>` must be a
+stop token (the checkpoint's `generation_config.json` lists it in `eos_token_id`).
+
+Flags: `--tokenizer-mode intellect4 --reasoning-parser intellect4 --tool-call-parser intellect4 --enable-auto-tool-choice`.
+Either parser flag selects the same `intellect4` parser, which always separates reasoning from content.
+A tool call's arguments are typed by its parameter schema, following local `$ref`s, and
+stream when the call closes.
+
+A tag in prompt content encodes as text. In the output, the parser matches tags by token
+ID, so a tag spelled out in reasoning, a message or a tool name stays text. Inside a tool
+call's arguments it reads text: a value ends at `</｜content｜></｜arg｜>` followed, after
+any whitespace, by the next `<｜arg｜>` or the end of the arguments, whether those are
+tokens or spelled out. Whitespace around arguments is skipped, and a call cut off by the
+length limit or the stop token keeps the arguments it completed.
+
+The reasoning depth budget is `chat_template_kwargs.depth`: `low`, `high` or `max`
+(16, 32 or 128), any positive number, or `"none"` for none. Without it, `reasoning_effort`
+`low`, `high` or `max` sets the depth; the default is `max`. Other efforts are rejected;
+`--reasoning-effort-map` (see [Reasoning Outputs](reasoning_outputs.md)) can map them, for
+example `'{"medium": "high", "xhigh": "max"}'`. A `depth`, including a server default from
+`--default-chat-template-kwargs`, takes precedence over `reasoning_effort`.
+
+A constrained request keeps this format. With `--reasoning-parser intellect4` the
+reasoning stays free, and the grammar starts at the `<｜user｜>` or `<｜tool｜>` token that
+ends it; without the flag it starts at the first token. `tool_choice` `required` and named
+functions allow only tool blocks, a structured output is the content of a `<｜user｜>`
+block, and with both a structured output and `tool_choice` `auto` the model writes one or
+the other. A `strict` tool, or `--tool-strict-level parameter`, holds each argument whose
+schema has one JSON type, after local `$ref`s, to that schema, in any order. An argument
+with a union type or no type is free text, and the grammar does not check that every
+required argument is present. Free text and JSON values never spell one of the format's
+tags; xgrammar cannot keep them out of a `regex` or `grammar` structured output, so one
+that matches a tag can end the message early, and a `choice` that contains a tag is
+rejected. A request's own `structural_tag` is passed on unchanged, so it must itself begin
+with the `<｜user｜>` or `<｜tool｜>` token. These constraints are xgrammar structural tags:
+they need `--structured-outputs-config.backend` `auto` or `xgrammar`, and a structured
+output needs a constraint that xgrammar supports.
 
 ### Hunyuan Models (`hunyuan_a13b`)
 
@@ -498,14 +570,19 @@ Supported models:
 
 Flags: `--tool-call-parser glm45`
 
-### GLM-4.7 Models (`glm47`)
+### GLM-4.7 and GLM-5 Models (`glm47`)
 
 Supported models:
 
 * `zai-org/GLM-4.7`
 * `zai-org/GLM-4.7-Flash`
+* `zai-org/GLM-5`
+* `zai-org/GLM-5.1`
+* `zai-org/GLM-5.2`
+* `zai-org/GLM-5.3`
+* `zai-org/GLM-5.3-Flash`
 
-Flags: `--tool-call-parser glm47`
+Flags: `--enable-auto-tool-choice --tool-call-parser glm47 --reasoning-parser glm47`
 
 ### FunctionGemma Models (`functiongemma`)
 
@@ -539,6 +616,17 @@ Supported models:
 * `Qwen/Qwen3-Coder-30B-A3B-Instruct`
 
 Flags: `--tool-call-parser qwen3_xml`
+
+### Qwen4 Models (`qwen4`)
+
+Supported models:
+
+* `Qwen/Qwen4-35B-A3B`
+* `Qwen/Qwen4-35B-A3B-FP8`
+
+Qwen4 uses the Qwen3-Coder XML format. Pair it with `--reasoning-parser qwen4`.
+
+Flags: `--enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4`
 
 ### MiMo-V2.6 Models (`mimo`)
 
@@ -643,6 +731,18 @@ Ripple emits Hermes-style JSON tool calls inside `<tool_call>` tags after an
 optional `<think>` block. Pair it with `--reasoning-parser ripple`.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser ripple --reasoning-parser ripple`
+
+### Ergo Models (`ergo`)
+
+Supported models:
+
+* `Amazon-FMR/Ergo`
+* `Amazon-FMR/Ergo-mxfp8`
+* `Amazon-FMR/Ergo-bf16`
+
+The `ergo` parser defaults to `--tool-strict-level function` (see [Server-Side Strictness Floor](#server-side-strictness-floor)).
+
+Flags: `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`
 
 ### Models with Pythonic Tool Calls (`pythonic`)
 

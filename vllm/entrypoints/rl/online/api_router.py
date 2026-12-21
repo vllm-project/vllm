@@ -47,7 +47,9 @@ async def pause_generation(
             - `"wait"`: Wait for in-flight requests to complete.
             - `"keep"`: Freeze requests in queue; they resume on /resume.
         clear_cache: DEPRECATED. Whether to clear KV/prefix caches after
-            draining. Ignored when mode="keep".
+            draining. With `mode="keep"`, `clear_cache=True` preempts the
+            running requests, which are recomputed on resume, and
+            `clear_cache=False` leaves them in place.
 
     """
     engine = engine_client(raw_request)
@@ -176,6 +178,18 @@ async def shutdown_weight_transfer_engine(raw_request: Request):
     with weight_operation_metrics().record("shutdown"):
         await engine_client(raw_request).shutdown_weight_transfer_engine()
     return JSONResponse(content={"message": "Weight transfer shut down"})
+
+
+@router.post("/stage_weights")
+async def stage_weights(
+    raw_request: Request,
+    update_info: Annotated[WeightTransferUpdatePayload, Body(embed=True)],
+):
+    with weight_operation_metrics().record("stage"):
+        await engine_client(raw_request).stage_weights(
+            request=WeightTransferUpdateRequest(update_info=update_info)
+        )
+    return JSONResponse(content={"message": "Weights staged"})
 
 
 @router.post("/start_weight_update")
