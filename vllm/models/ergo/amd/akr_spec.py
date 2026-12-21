@@ -76,11 +76,17 @@ VOCAB_SHARD = VOCAB // TP
 # -- ergo_lm_head ---------------------------------------------------------------
 
 
+# An FP32 head's calls above this many rows run the stock GEMM on a row-major
+# copy of the shard, kept where a decode step can form them (`_max_head_rows`).
+STOCK_ABOVE_ROWS = 288
+
+
 class ErgoShuffledLmHeadMethod(UnquantizedEmbeddingMethod):
     """The lm_head's quant method with route `ergo_lm_head`: after loading, the
     weight is permuted in place into `gemm.bf16_gemm`'s shuffled layout and
-    every projection runs that GEMM. Where the weight did not take the layout
-    (no package for its shape) it is the stock method."""
+    projections run that GEMM, except those on the row-major copy
+    (`refresh_lm_head_rows`). Where the weight did not take the layout (no
+    package for its shape) it is the stock method."""
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
@@ -134,27 +140,31 @@ class ErgoShuffledLmHeadMethod(UnquantizedEmbeddingMethod):
         x2 = x.reshape(-1, x.shape[-1])
         if not x2.is_contiguous():
             x2 = x2.contiguous()
-        out = x2.new_empty(x2.shape[0], w.shape[0], dtype=out_dtype or x.dtype)
-        reason = (
-            "a bias"
-            if bias is not None
-            else bf16_gemm_blocker(x2, w, out, shuffled=True)
-        )
-        if reason is None:
-            bf16_gemm(x2, w, out, shuffled=True)
-            return out.view(*x.shape[:-1], w.shape[0])
-        # Correct but slow: the weight is not in row layout any more.
-        logger.warning_once(
-            "amd_kernels ergo_lm_head: a call the shuffled GEMM declines (%s) "
-            "unshuffles the lm_head weight per call",
-            reason,
-        )
-        from amd_kernels.gemm.bf16_n32768_k8192.host import unshuffle_weight
+        out_dtype = out_dtype or x.dtype
+        rows = getattr(layer, "akr_rows_weight", None)
+        if rows is None or x2.shape[0] <= STOCK_ABOVE_ROWS:
+            out = x2.new_empty(x2.shape[0], w.shape[0], dtype=out_dtype)
+            reason = (
+                "a bias"
+                if bias is not None
+                else bf16_gemm_blocker(x2, w, out, shuffled=True)
+            )
+            if reason is None:
+                bf16_gemm(x2, w, out, shuffled=True)
+                return out.view(*x.shape[:-1], w.shape[0])
+        if rows is None:
+            # Correct but slow: the weight is not in row layout any more.
+            logger.warning_once(
+                "amd_kernels ergo_lm_head: a call the shuffled GEMM declines (%s) "
+                "unshuffles the lm_head weight per call",
+                reason,
+            )
+            from amd_kernels.gemm.bf16_n32768_k8192.host import unshuffle_weight
 
-        rows = unshuffle_weight(w)
-        if out.dtype == x.dtype:
+            rows = unshuffle_weight(w)
+        if out_dtype == x.dtype:
             return torch.nn.functional.linear(x, rows, bias)
-        out = torch.mm(x2, rows.t(), out_dtype=out.dtype)
+        out = torch.mm(x2, rows.t(), out_dtype=out_dtype)
         if bias is not None:
             out += bias.to(out.dtype)
         return out.view(*x.shape[:-1], w.shape[0])
@@ -172,11 +182,39 @@ class ErgoLogitsProcessor(LogitsProcessor):
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
 
 
+def refresh_lm_head_rows(lm_head: torch.nn.Module) -> None:
+    """The FP32 head's row-major copy for calls above `STOCK_ABOVE_ROWS` rows,
+    refreshed in place on reloads (captured graphs keep their pointer)."""
+    if not getattr(lm_head, "akr_shuffled", False):
+        return
+    rows = getattr(lm_head, "akr_rows_weight", None)
+    if rows is None and not (
+        _head_dtype() == torch.float32 and _max_head_rows() > STOCK_ABOVE_ROWS
+    ):
+        return
+    from amd_kernels.gemm.bf16_n32768_k8192.host import unshuffle_weight
+
+    if rows is None:
+        lm_head.akr_rows_weight = unshuffle_weight(lm_head.weight.data)
+    else:
+        rows.copy_(unshuffle_weight(lm_head.weight.data))
+
+
 def _head_dtype() -> torch.dtype | None:
     from vllm.config import get_current_vllm_config_or_none
 
     cfg = get_current_vllm_config_or_none()
     return getattr(getattr(cfg, "model_config", None), "head_dtype", None)
+
+
+def _max_head_rows() -> int:
+    """The most rows a decode step projects at once (verify or draft)."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    cfg = get_current_vllm_config_or_none()
+    if cfg is None:
+        return 0
+    return cfg.scheduler_config.max_num_seqs * (1 + cfg.num_speculative_tokens)
 
 
 def lm_head_blocker(layer: torch.nn.Module) -> str | None:

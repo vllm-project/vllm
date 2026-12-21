@@ -52,6 +52,7 @@ from .akr_spec import (
     ErgoLogitsProcessor,
     install_lm_head_method,
     model_state_cls,
+    refresh_lm_head_rows,
     register_drafter,
 )
 from .attention import ErgoAttention
@@ -593,6 +594,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
     def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """This TP rank's vocab shard of `compute_logits`, not gathered."""
         return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
+    def process_weights_after_loading(self) -> None:
+        refresh_lm_head_rows(self.lm_head)
 
     @staticmethod
     def _transpose_in_out(
