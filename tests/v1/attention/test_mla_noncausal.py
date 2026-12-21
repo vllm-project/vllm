@@ -9,6 +9,7 @@ import torch
 from vllm.model_executor.layers.attention.mla_attention import (
     MLACommonMetadata,
     MLACommonMetadataBuilder,
+    QueryLenSupport,
 )
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -29,6 +30,7 @@ class _DraftMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
 
 
 class _DcpCapableMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
+    query_len_support = QueryLenSupport.UNIFORM
     supports_non_causal_multi_token_decode = True
     supports_non_causal_multi_token_dcp = True
 
@@ -81,7 +83,10 @@ def _mla_layer(*, non_causal: bool = False) -> SimpleNamespace:
         qk_nope_head_dim=128,
         qk_rope_head_dim=64,
         v_head_dim=128,
-        prefill_backend=SimpleNamespace(clone=lambda: None),
+        kv_cache_dtype="auto",
+        prefill_backend=SimpleNamespace(
+            get_name=lambda: "FLASH_ATTN", clone=lambda: None
+        ),
     )
 
 
@@ -96,10 +101,14 @@ def _mla_spec() -> MLAAttentionSpec:
 
 def _dspark_dcp_vllm_config(
     static_forward_context: dict[str, SimpleNamespace],
+    num_speculative_tokens: int | None = None,
+    method: str = "dspark",
 ) -> SimpleNamespace:
     return SimpleNamespace(
         speculative_config=SimpleNamespace(
-            method="dspark", num_speculative_tokens=None
+            method=method,
+            num_speculative_tokens=num_speculative_tokens,
+            max_num_new_slots_for_drafting=0,
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=2,
@@ -144,6 +153,21 @@ def test_group_capability_keeps_runtime_causality_per_step():
     assert torch.equal(metadata.decode.block_table, common_metadata.block_table_tensor)
     assert torch.equal(metadata.decode.seq_lens, common_metadata.seq_lens)
     assert not metadata.causal
+
+
+@pytest.mark.parametrize("pcp_partitioned", [False, True])
+def test_builder_forwards_pcp_layout_of_each_step(pcp_partitioned):
+    """The MLA cache writer gathers PCP inputs from this flag, so the builder
+    must forward each step's layout unchanged."""
+    common_metadata = _metadata([0, 1, 2], causal=True)
+    common_metadata.is_prefilling = torch.zeros(
+        common_metadata.num_reqs, dtype=torch.bool
+    )
+    common_metadata.pcp_partitioned = pcp_partitioned
+
+    metadata = _builder().build(0, common_metadata)
+
+    assert metadata.pcp_partitioned is pcp_partitioned
 
 
 def test_noncausal_support_is_explicit_and_uniform():
@@ -236,3 +260,35 @@ def test_shared_group_does_not_mark_a_target_only_builder():
             device,
             supports_dcp_with_varlen=True,
         )
+
+
+def test_dcp_noncausal_group_keeps_spec_decode_reorder_threshold():
+    # Full-cudagraph capture asserts the draft block fits the threshold, and a
+    # non-causal block needs no causal varlen support on the DCP shard.
+    vllm_config = _dspark_dcp_vllm_config(
+        {"draft": _mla_layer(non_causal=True)}, num_speculative_tokens=7
+    )
+    builder = _DcpCapableMLAMetadataBuilder(
+        _mla_spec(),
+        ["draft"],
+        vllm_config,
+        torch.device("cpu"),
+        supports_dcp_with_varlen=False,
+    )
+    assert builder.reorder_batch_threshold == 8
+
+
+def test_dcp_causal_group_without_varlen_support_stays_single_token():
+    # A causal multi-token block under DCP must keep running as prefill on a
+    # backend without causal varlen support, even one with the non-causal flag.
+    vllm_config = _dspark_dcp_vllm_config(
+        {"target": _mla_layer()}, num_speculative_tokens=7, method="mtp"
+    )
+    builder = _DcpCapableMLAMetadataBuilder(
+        _mla_spec(),
+        ["target"],
+        vllm_config,
+        torch.device("cpu"),
+        supports_dcp_with_varlen=False,
+    )
+    assert builder.reorder_batch_threshold == 1
