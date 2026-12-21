@@ -16,7 +16,7 @@ use tracing::{info, warn};
 use crate::byte_level_decode::{ByteLevelTable, byte_level_token_bytes, decode_byte_level};
 use crate::hf::added_tokens::load_tokenizer_json_with_extra_tokens;
 use crate::incremental::{ByteDecodeStream, DecodeStream};
-use crate::{AddedTokens, IncrementalDecoder, Result, Tokenizer};
+use crate::{AddedTokens, EncodingWithSpecialTokensMask, IncrementalDecoder, Result, Tokenizer};
 
 mod added_tokens;
 
@@ -291,7 +291,7 @@ impl Tokenizer for HuggingFaceTokenizer {
         }
     }
 
-    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<(Vec<u32>, Vec<bool>)> {
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<EncodingWithSpecialTokensMask> {
         let (token_ids, mask) = match &self.backend {
             Backend::Hf { tokenizer, .. } => {
                 let encoding = tokenizer
@@ -309,10 +309,10 @@ impl Tokenizer for HuggingFaceTokenizer {
                 (encoding.ids, encoding.special_tokens_mask)
             }
         };
-        Ok((
+        Ok(EncodingWithSpecialTokensMask {
             token_ids,
-            mask.into_iter().map(|added| added == 1).collect(),
-        ))
+            special_tokens_mask: mask.into_iter().map(|added| added == 1).collect(),
+        })
     }
 
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
@@ -639,10 +639,13 @@ mod tests {
             HuggingFaceTokenizer::new_hf,
         ] {
             let tokenizer = constructor(&path).expect("load tokenizer");
-            let (token_ids, mask) = tokenizer.encode_with_special_tokens_mask(&text).unwrap();
-            assert_eq!(token_ids, tokenizer.encode(&text, true).unwrap());
-            assert_eq!(token_ids[3..], [257, 257]);
-            assert_eq!(mask, [true, false, false, false, true]);
+            let encoding = tokenizer.encode_with_special_tokens_mask(&text).unwrap();
+            assert_eq!(encoding.token_ids, tokenizer.encode(&text, true).unwrap());
+            assert_eq!(encoding.token_ids[3..], [257, 257]);
+            assert_eq!(
+                encoding.special_tokens_mask,
+                [true, false, false, false, true]
+            );
         }
     }
 

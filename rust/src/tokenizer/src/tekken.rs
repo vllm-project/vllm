@@ -6,7 +6,7 @@ use std::path::Path;
 use tekken::Tekkenizer;
 use tracing::info;
 
-use crate::{AddedTokens, Result, Tokenizer};
+use crate::{AddedTokens, EncodingWithSpecialTokensMask, Result, Tokenizer};
 
 /// Mistral Tekken tokenizer from a `tekken.json` file.
 pub struct TekkenTokenizer {
@@ -42,12 +42,15 @@ impl Tokenizer for TekkenTokenizer {
             .map_err(|error| backend!("encoding failed: {error}"))
     }
 
-    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<(Vec<u32>, Vec<bool>)> {
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<EncodingWithSpecialTokensMask> {
         // Tekken adds only BOS, ahead of the text.
         let token_ids = self.encode(text, true)?;
-        let mut mask = vec![false; token_ids.len()];
-        mask[0] = true;
-        Ok((token_ids, mask))
+        let mut special_tokens_mask = vec![false; token_ids.len()];
+        special_tokens_mask[0] = true;
+        Ok(EncodingWithSpecialTokensMask {
+            token_ids,
+            special_tokens_mask,
+        })
     }
 
     fn decode(&self, token_ids: &[u32], skip_special_tokens: bool) -> Result<String> {
@@ -141,10 +144,13 @@ mod tests {
     fn special_tokens_mask_marks_only_the_added_bos() {
         let tokenizer = test_tokenizer();
         let text = "hi <s>";
-        let (token_ids, mask) = tokenizer.encode_with_special_tokens_mask(text).unwrap();
+        let encoding = tokenizer.encode_with_special_tokens_mask(text).unwrap();
 
-        assert_eq!(token_ids, tokenizer.encode(text, true).unwrap());
-        assert_eq!(token_ids[0], tokenizer.token_to_id("<s>").unwrap());
-        assert_eq!(mask, [true, false, false, false, false, false, false]);
+        assert_eq!(encoding.token_ids, tokenizer.encode(text, true).unwrap());
+        assert_eq!(encoding.token_ids[0], tokenizer.token_to_id("<s>").unwrap());
+        assert_eq!(
+            encoding.special_tokens_mask,
+            [true, false, false, false, false, false, false]
+        );
     }
 }

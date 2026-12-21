@@ -120,8 +120,8 @@ impl TextRequestProcessor {
         let (mut prompt_token_ids, special_tokens_mask) = match prompt {
             // Truncation keeps the special tokens the tokenizer adds.
             Prompt::Text(text) if add_special_tokens && prompt_truncation.is_some() => {
-                let (token_ids, mask) = tokenizer.encode_with_special_tokens_mask(&text)?;
-                (token_ids, Some(mask))
+                let encoding = tokenizer.encode_with_special_tokens_mask(&text)?;
+                (encoding.token_ids, Some(encoding.special_tokens_mask))
             }
             Prompt::Text(text) => (tokenizer.encode(&text, add_special_tokens)?, None),
             // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark

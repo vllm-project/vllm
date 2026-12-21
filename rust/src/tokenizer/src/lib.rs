@@ -40,6 +40,16 @@ pub enum AddedTokens {
     None,
 }
 
+/// The token IDs of `encode(text, true)` with their special tokens mask.
+#[derive(Debug, Clone)]
+pub struct EncodingWithSpecialTokensMask {
+    pub token_ids: Vec<u32>,
+    /// One entry per token: `true` for each token the tokenizer added around
+    /// the text, such as BOS, `[CLS]`, `[SEP]` or EOS, and `false` for the
+    /// text's own tokens, including special tokens spelled in it.
+    pub special_tokens_mask: Vec<bool>,
+}
+
 pub trait Tokenizer: Send + Sync {
     /// Encode one prompt string into token IDs, matching only the
     /// `added_tokens` entries of the added vocabulary.
@@ -62,15 +72,16 @@ pub trait Tokenizer: Send + Sync {
     }
 
     /// Equivalent to `encode(text, true)`, also returning the special tokens
-    /// mask: `true` for each token the tokenizer added around the text, such
-    /// as BOS, `[CLS]`, `[SEP]` or EOS, and `false` for the text's own tokens,
-    /// including special tokens spelled in it.
+    /// mask of the tokens the tokenizer added around the text.
     ///
     /// The default marks no tokens, which is right for backends that add none.
-    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<(Vec<u32>, Vec<bool>)> {
+    fn encode_with_special_tokens_mask(&self, text: &str) -> Result<EncodingWithSpecialTokensMask> {
         let token_ids = self.encode(text, true)?;
-        let mask = vec![false; token_ids.len()];
-        Ok((token_ids, mask))
+        let special_tokens_mask = vec![false; token_ids.len()];
+        Ok(EncodingWithSpecialTokensMask {
+            token_ids,
+            special_tokens_mask,
+        })
     }
 
     /// Decode one token sequence into text.
