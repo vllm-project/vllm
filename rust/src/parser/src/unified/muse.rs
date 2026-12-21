@@ -32,11 +32,18 @@
 //! otherwise. A parameter repeated within one invoke keeps its first value,
 //! which may already be on the wire.
 //!
+//! Structure is recognized by token identity: `<|start|>`, `<|message|>`,
+//! `<|eom|>`, and `<|eot|>` delimit segments only when their special tokens
+//! produced them, so the parser expects token-attributed input from the
+//! incremental detokenizer. Text that spells them with ordinary tokens, such
+//! as a format example in the reasoning, stays body text. The recipient
+//! (`to=NAME`) and the ATEM tags are ordinary text, parsed by spelling.
+//!
 //! The model sometimes opens the next segment without closing the current one
 //! with `<|eom|>`, e.g. writing `to=FUNCTION<|message|>` straight after its
-//! reasoning when calling a tool with empty arguments. Since `<|start|>` and
-//! `<|message|>` never occur inside a body, either one also ends the current
-//! segment and starts the next. It sometimes omits the last
+//! reasoning when calling a tool with empty arguments. Since the `<|start|>`
+//! and `<|message|>` tokens never occur inside a body, either one also ends the
+//! current segment and starts the next. It sometimes omits the last
 //! `</atem:parameter>` too, so a parameter value can also end where its invoke
 //! closes.
 //!
@@ -46,25 +53,24 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
-use vllm_tokenizer::{DecodedText, DynTokenizer};
+use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
 use winnow::ascii::{multispace0 as ws0, multispace1 as ws1};
 use winnow::combinator::{alt, delimited, eof, opt, peek, preceded, seq};
 use winnow::error::{ContextError, ErrMode, ModalResult, StrContext};
 use winnow::prelude::*;
-use winnow::stream::Partial;
 use winnow::token::{literal, rest, take_till, take_until, take_while};
 
 use super::{
     Phase, Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput,
-    token_id,
+    marker_token, token_id,
 };
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext};
 use crate::schema::{JsonType, OptionSource, SchemaRoot};
 use crate::tool::{JsonStyle, OpenToolCall, Tool};
 use crate::unified::parsing_failed;
 use crate::utils::{
-    MarkerScanState, parse_buffered_event, safe_text_len_mul, take_until_marker,
-    take_until_marker_mul,
+    Attributed, AttributedExt as _, Marker, MarkerScanState, parse_buffered_event_attributed,
+    safe_text_len_mul, take_until_marker, take_until_marker_mul,
 };
 
 mod grammar;
@@ -74,7 +80,7 @@ const MESSAGE: &str = "<|message|>";
 const EOM: &str = "<|eom|>";
 const EOT: &str = "<|eot|>";
 
-const ASSISTANT_START: &str = "<|start|>assistant";
+const ASSISTANT: &str = "assistant";
 const RECIPIENT_PREFIX: &str = "to=";
 const ATEM_OPEN: &str = "<atem:function_calls>";
 const ATEM_CLOSE: &str = "</atem:function_calls>";
@@ -82,10 +88,6 @@ const INVOKE_OPEN: &str = "<atem:invoke";
 const INVOKE_CLOSE: &str = "</atem:invoke>";
 const PARAMETER_OPEN: &str = "<atem:parameter";
 const PARAMETER_CLOSE: &str = "</atem:parameter>";
-
-/// Markers that end a segment body run: the boundary markers, or the possible
-/// start of the next segment's header when `<|eom|>` is missing.
-const BODY_MARKERS: &[&str] = &[EOM, EOT, START, MESSAGE, RECIPIENT_PREFIX];
 
 /// Markers that end a parameter value: its close tag, or the invoke close that
 /// ends a last value missing it, after one separating newline the value drops.
@@ -95,7 +97,46 @@ const VALUE_END_MARKERS: &[&str] = &[PARAMETER_CLOSE, "\n</atem:invoke>", INVOKE
 /// valid assistant recipient.
 const DEVELOPER_RECIPIENT: &str = "developer";
 
-type MuseInput<'i> = Partial<&'i str>;
+type MuseInput<'i> = Attributed<'i, Markers>;
+
+/// The Muse structural markers, with their tokens guarded by the active
+/// tokenizer's IDs.
+#[derive(Debug)]
+struct Markers {
+    start: Marker,
+    /// `<|start|>assistant`, which opens a full segment header.
+    assistant_start: Marker,
+    message: Marker,
+    eom: Marker,
+    eot: Marker,
+    /// Markers that end a segment body run: the boundary markers, or the
+    /// possible start of the next segment's header when `<|eom|>` is missing.
+    body_ends: [Marker; 5],
+}
+
+impl Markers {
+    fn new(tokenizer: &dyn Tokenizer) -> Result<Self> {
+        let start = Marker::token(&marker_token(tokenizer, START)?);
+        let message = Marker::token(&marker_token(tokenizer, MESSAGE)?);
+        let eom = Marker::token(&marker_token(tokenizer, EOM)?);
+        let eot = Marker::token(&marker_token(tokenizer, EOT)?);
+
+        Ok(Self {
+            assistant_start: start.clone().then_text(ASSISTANT),
+            body_ends: [
+                eom.clone(),
+                eot.clone(),
+                start.clone(),
+                message.clone(),
+                Marker::text(RECIPIENT_PREFIX),
+            ],
+            start,
+            message,
+            eom,
+            eot,
+        })
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MuseEvent {
@@ -221,6 +262,7 @@ impl Default for MuseMode {
 pub struct MuseUnifiedParser {
     buffer: DecodedText,
     mode: MuseMode,
+    markers: Markers,
     /// Names of the tools registered on the request.
     tool_names: HashSet<String>,
     parameters: HashMap<String, Value>,
@@ -230,7 +272,7 @@ pub struct MuseUnifiedParser {
     /// followed it: the next visible segment of that phase joins it.
     text_phase: Option<Phase>,
     /// Token IDs of the markers the output grammar writes.
-    markers: grammar::MarkerIds,
+    marker_ids: grammar::MarkerIds,
     /// Token IDs of `<|eom|>` and `<|eot|>`, which end a message.
     message_end_ids: [u32; 2],
     /// Whether the prompt ended after a message rather than with the
@@ -239,18 +281,19 @@ pub struct MuseUnifiedParser {
 }
 
 impl MuseUnifiedParser {
-    /// Create a Muse parser.
+    /// Create a Muse parser expecting token-attributed input.
     pub fn new(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Self> {
-        let markers = grammar::MarkerIds {
+        let marker_ids = grammar::MarkerIds {
             start: token_id(tokenizer.as_ref(), START)?,
             message: token_id(tokenizer.as_ref(), MESSAGE)?,
             eom: token_id(tokenizer.as_ref(), EOM)?,
         };
-        let message_end_ids = [markers.eom, token_id(tokenizer.as_ref(), EOT)?];
+        let message_end_ids = [marker_ids.eom, token_id(tokenizer.as_ref(), EOT)?];
 
         Ok(Self {
             buffer: DecodedText::default(),
             mode: MuseMode::default(),
+            markers: Markers::new(tokenizer.as_ref())?,
             tool_names: tools.iter().map(|tool| tool.name.clone()).collect(),
             parameters: tools
                 .iter()
@@ -258,7 +301,7 @@ impl MuseUnifiedParser {
                 .collect(),
             emitted_call_count: 0,
             text_phase: None,
-            markers,
+            marker_ids,
             message_end_ids,
             prompt_ended_message: false,
         })
@@ -402,8 +445,8 @@ impl UnifiedParser for MuseUnifiedParser {
         self.reset();
         let last_boundary = prompt_token_ids
             .iter()
-            .rfind(|&&id| id == self.markers.start || self.message_end_ids.contains(&id));
-        self.prompt_ended_message = last_boundary.is_some_and(|&id| id != self.markers.start);
+            .rfind(|&&id| id == self.marker_ids.start || self.message_end_ids.contains(&id));
+        self.prompt_ended_message = last_boundary.is_some_and(|&id| id != self.marker_ids.start);
         Ok(())
     }
 
@@ -415,15 +458,17 @@ impl UnifiedParser for MuseUnifiedParser {
         &self,
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
-        grammar::build_output_grammar(ctx, &self.markers, self.prompt_ended_message)
+        grammar::build_output_grammar(ctx, &self.marker_ids, self.prompt_ended_message)
     }
 
     fn parse_into(&mut self, delta: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {
         self.buffer.append(delta);
 
-        while let Some((event, consumed_len)) = parse_buffered_event(&self.buffer.text, |input| {
-            parse_next_muse_event(input, &mut self.mode)
-        })? {
+        while let Some((event, consumed_len)) =
+            parse_buffered_event_attributed(&self.buffer, &self.markers, |input| {
+                parse_next_muse_event(input, &mut self.mode)
+            })?
+        {
             let piece = self.buffer.drain_prefix(consumed_len);
             self.apply_event(event, piece, output)?;
         }
@@ -495,9 +540,10 @@ fn normalize_tool_name(name: String, tool_names: &HashSet<String>) -> String {
 
 /// Parse one Muse event from buffered streaming input.
 fn parse_next_muse_event(input: &mut MuseInput<'_>, mode: &mut MuseMode) -> ModalResult<MuseEvent> {
+    let markers = input.markers();
     match mode {
         MuseMode::Header { scan } => alt((
-            literal(EOT).value(MuseEvent::TurnEnd),
+            markers.eot.value(MuseEvent::TurnEnd),
             |input: &mut MuseInput<'_>| header_event(input, scan),
         ))
         .parse_next(input),
@@ -509,14 +555,17 @@ fn parse_next_muse_event(input: &mut MuseInput<'_>, mode: &mut MuseMode) -> Moda
     }
 }
 
-/// Parse one segment routing header up to and including `<|message|>`.
+/// Parse one segment routing header up to and including `<|message|>`,
+/// with its `<|start|>assistant` if the model wrote it.
 fn header_event<'i>(
     input: &mut MuseInput<'i>,
     scan: &mut MarkerScanState,
 ) -> ModalResult<MuseEvent> {
+    let markers = input.markers();
     let (header,) = seq!(
-        take_until_marker(MESSAGE, scan),
-        _: literal(MESSAGE),
+        _: opt(&markers.assistant_start),
+        take_until_marker(&markers.message, scan),
+        _: &markers.message,
     )
     .parse_next(input)?;
     let recipient = parse_segment_recipient(header)?;
@@ -526,9 +575,10 @@ fn header_event<'i>(
 
 /// Parse an event inside a segment body, emitting body text as `body`.
 fn body_event(input: &mut MuseInput<'_>, body: MuseEvent) -> ModalResult<MuseEvent> {
+    let markers = input.markers();
     alt((
-        literal(EOM).value(MuseEvent::SegmentEnd),
-        literal(EOT).value(MuseEvent::TurnEnd),
+        markers.eom.value(MuseEvent::SegmentEnd),
+        markers.eot.value(MuseEvent::TurnEnd),
         inline_header_event,
         // A `to=` not followed by `NAME<|message|>` is ordinary body text.
         literal(RECIPIENT_PREFIX).value(body.clone()),
@@ -539,26 +589,27 @@ fn body_event(input: &mut MuseInput<'_>, body: MuseEvent) -> ModalResult<MuseEve
 
 /// Parse safe body text before the next body marker.
 fn safe_body_event(input: &mut MuseInput<'_>) -> ModalResult<usize> {
-    safe_text_len_mul(input, BODY_MARKERS)
+    safe_text_len_mul(input, &input.markers().body_ends)
 }
 
 /// Parse the header of a segment opened inside a body whose `<|eom|>` is
 /// missing: `<|start|>assistant to=NAME<|message|>`, a bare
 /// `to=NAME<|message|>`, or a recipient-less `<|message|>`.
 fn inline_header_event(input: &mut MuseInput<'_>) -> ModalResult<MuseEvent> {
+    let markers = input.markers();
     alt((
-        preceded(peek(literal(START)), |input: &mut MuseInput<'_>| {
+        preceded(peek(&markers.start), |input: &mut MuseInput<'_>| {
             header_event(input, &mut MarkerScanState::default())
         }),
         delimited(
             literal(RECIPIENT_PREFIX),
             take_while(1.., is_recipient_char),
-            literal(MESSAGE),
+            &markers.message,
         )
         .map(|recipient: &str| MuseEvent::SegmentHeader {
             recipient: Some(recipient.to_string()),
         }),
-        literal(MESSAGE).value(MuseEvent::SegmentHeader { recipient: None }),
+        markers.message.value(MuseEvent::SegmentHeader { recipient: None }),
     ))
     .parse_next(input)
 }
@@ -664,14 +715,13 @@ fn parse_done_event(input: &mut MuseInput<'_>) -> ModalResult<MuseEvent> {
     rest.value(MuseEvent::Skip).parse_next(input)
 }
 
-/// Parse a complete segment routing header into its recipient name, or `None`
-/// for a header without recipient.
+/// Parse a complete segment routing header, after any `<|start|>assistant`,
+/// into its recipient name, or `None` for a header without recipient.
 ///
-/// Accepted shapes: ` to=NAME` (generation-prompt continuation) and
-/// `<|start|>assistant to=NAME` (full segment start), each optionally without
-/// the recipient.
+/// Accepted shapes: ` to=NAME` (generation-prompt continuation or full segment
+/// start), optionally without the recipient.
 fn parse_segment_recipient(header: &str) -> ModalResult<Option<String>> {
-    let header = header.strip_prefix(ASSISTANT_START).unwrap_or(header).trim();
+    let header = header.trim();
     if header.is_empty() {
         return Ok(None);
     }
@@ -791,7 +841,8 @@ mod tests {
     use expect_test::expect;
     use serde_json::{Value, json};
     use thiserror_ext::AsReport;
-    use vllm_tokenizer::{DecodedText, test_utils::TestTokenizer};
+    use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks, decode_ids};
+    use vllm_tokenizer::{DecodedText, Tokenizer as _};
 
     use super::{EOM, EOT, MESSAGE, MuseUnifiedParser, START, convert_parameter_value};
     use crate::tool::{Tool, ToolCallDelta};
@@ -813,9 +864,10 @@ mod tests {
     }
 
     impl UnifiedParserTestExt for MuseUnifiedParser {
+        /// Parse `chunk`, attributed as the detokenizer delivers its encoding.
         fn parse_chunk(&mut self, chunk: &str) -> super::Result<UnifiedParserOutput> {
             let mut output = UnifiedParserOutput::default();
-            self.parse_into(DecodedText::unattributed(chunk), &mut output)?;
+            self.parse_into(decoded(chunk), &mut output)?;
             Ok(output)
         }
 
@@ -889,17 +941,67 @@ mod tests {
         }
     }
 
+    /// `events` without the token attributions of their text, for snapshots.
+    fn unattributed(events: Vec<UnifiedParserEvent>) -> Vec<UnifiedParserEvent> {
+        events
+            .into_iter()
+            .map(|event| match event {
+                UnifiedParserEvent::Text { text, phase } => UnifiedParserEvent::Text {
+                    text: DecodedText::unattributed(text.text),
+                    phase,
+                },
+                UnifiedParserEvent::Reasoning(piece) => {
+                    UnifiedParserEvent::Reasoning(DecodedText::unattributed(piece.text))
+                }
+                call @ UnifiedParserEvent::ToolCall(_) => call,
+            })
+            .collect()
+    }
+
     fn test_parser() -> MuseUnifiedParser {
         MuseUnifiedParser::new(&[], Arc::new(tokenizer())).unwrap()
     }
 
-    fn collect_stream(parser: &mut MuseUnifiedParser, chunks: &[&str]) -> UnifiedParserOutput {
+    /// Decode `text` as generated tokens, with each marker spelled in full
+    /// produced by its special token.
+    fn decoded(text: &str) -> DecodedText {
+        decode_ids(&tokenizer(), &tokenizer().encode(text, false).unwrap())
+    }
+
+    /// Token IDs that spell `text` with ordinary tokens only, as a model
+    /// writing a marker's characters does.
+    fn ordinary(text: &str) -> Vec<u32> {
+        tokenizer().encode_ordinary(text).unwrap()
+    }
+
+    /// Token IDs of `text`, with markers spelled in full as special tokens.
+    fn special(text: &str) -> Vec<u32> {
+        tokenizer().encode(text, false).unwrap()
+    }
+
+    /// Stream `pieces` and finish.
+    fn collect_pieces(
+        parser: &mut MuseUnifiedParser,
+        pieces: Vec<DecodedText>,
+    ) -> UnifiedParserOutput {
         let mut output = UnifiedParserOutput::default();
-        for chunk in chunks {
-            output.append(parser.parse_chunk(chunk).unwrap());
+        for piece in pieces {
+            parser.parse_into(piece, &mut output).unwrap();
         }
         output.append(parser.finish().unwrap());
         output
+    }
+
+    /// Stream `chunks`, attributed as the detokenizer delivers the encoding of
+    /// their concatenation, and finish.
+    fn collect_stream(parser: &mut MuseUnifiedParser, chunks: &[&str]) -> UnifiedParserOutput {
+        collect_pieces(parser, decode_chunks(&tokenizer(), chunks))
+    }
+
+    /// Split `decoded` back into the consecutive `texts` that spell it.
+    fn split_decoded(decoded: &DecodedText, texts: &[impl AsRef<str>]) -> Vec<DecodedText> {
+        let mut rest = decoded.clone();
+        texts.iter().map(|text| rest.drain_prefix(text.as_ref().len())).collect()
     }
 
     /// Split `text` into small chunks to stress marker-split handling.
@@ -1428,11 +1530,18 @@ mod tests {
     /// Stream `text` under every two-way split and several fixed chunk sizes,
     /// asserting each run emits the same events as one batch parse.
     fn assert_streaming_matches_batch(text: &str) {
-        let batch = test_parser().parse_complete(text).unwrap();
+        assert_decoded_streaming_matches_batch(&decoded(text));
+    }
+
+    /// [`assert_streaming_matches_batch`] for already decoded output.
+    fn assert_decoded_streaming_matches_batch(decoded: &DecodedText) {
+        let text = &decoded.text;
+        let batch = collect_pieces(&mut test_parser(), vec![decoded.clone()]);
 
         // Exhaustive two-way splits cover every marker cut at every boundary.
         for (first, second) in two_way_splits(text) {
-            let output = collect_stream(&mut test_parser(), &[&first, &second]);
+            let pieces = split_decoded(decoded, &[&first, &second]);
+            let output = collect_pieces(&mut test_parser(), pieces);
             assert_eq!(
                 output.merged_events(),
                 batch.merged_events(),
@@ -1442,9 +1551,8 @@ mod tests {
 
         // Small fixed-size chunks split longer markers across 3+ chunks.
         for size in 1..=9 {
-            let chunks = char_chunks(text, size);
-            let chunk_refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
-            let output = collect_stream(&mut test_parser(), &chunk_refs);
+            let pieces = split_decoded(decoded, &char_chunks(text, size));
+            let output = collect_pieces(&mut test_parser(), pieces);
             assert_eq!(
                 output.merged_events(),
                 batch.merged_events(),
@@ -1566,7 +1674,11 @@ mod tests {
     #[test]
     fn muse_reset_returns_buffered_text() {
         let mut parser = test_parser();
-        let mut output = parser.parse_chunk(&format!(" to=user{MESSAGE}answer<|eo")).unwrap();
+        // Output holdback delivered only the first bytes of the `<|eom|>` token.
+        let head = format!(" to=user{MESSAGE}answer<|eo");
+        let [head, _] = decode_chunks(&tokenizer(), &[&head, "m|>"]).try_into().unwrap();
+        let mut output = UnifiedParserOutput::default();
+        parser.parse_into(head, &mut output).unwrap();
         assert_eq!(output.normal_text(), "answer");
 
         let raw = parser.reset();
@@ -1627,6 +1739,65 @@ mod tests {
         assert_eq!(output.reasoning_text(), "send it to=user later, too");
         assert_eq!(output.normal_text(), "auto to=x");
         assert_streaming_matches_batch(&text);
+    }
+
+    #[test]
+    fn muse_markers_spelled_by_ordinary_tokens_are_text() {
+        // Models copy the format into their output, e.g. while planning a call.
+        let spelled = format!(
+            "{EOM}{START}assistant to=get_weather{MESSAGE}<atem:function_calls>{MESSAGE}{EOT}"
+        );
+        let ids = [
+            special(&format!(" to=self{MESSAGE}")),
+            ordinary(&format!("plan {spelled}")),
+            special(&format!("{EOM}{START}assistant to=commentary{MESSAGE}")),
+            ordinary(&format!("note {spelled}")),
+            special(&format!("{EOM}{START}assistant to=user{MESSAGE}")),
+            ordinary(&format!("answer {spelled}")),
+            special(EOT),
+        ]
+        .concat();
+        let decoded = decode_ids(&tokenizer(), &ids);
+
+        let output = collect_pieces(&mut test_parser(), vec![decoded.clone()]);
+
+        assert_eq!(output.reasoning_text(), format!("plan {spelled}"));
+        assert_eq!(
+            output.normal_text(),
+            format!("note {spelled}answer {spelled}")
+        );
+        assert!(output.calls().is_empty());
+        assert_decoded_streaming_matches_batch(&decoded);
+    }
+
+    #[test]
+    fn muse_spelled_call_header_in_commentary_json_stays_text() {
+        // Under a grammar that constrains commentary to JSON, Muse Glimmer 1.5
+        // wrote a call header into a JSON string, then made the real call.
+        let commentary = format!(
+            "{{\"city\": \"Paris\", \"temp_c\": 18, \"comment\": \
+             \"The city you want weather for is Paris. to=get_weather{MESSAGE}{{ \" \t}}"
+        );
+        let call = atem(&[("get_weather", &[("city", "Paris")][..])]);
+        let ids = [
+            special(&format!(" to=commentary{MESSAGE}")),
+            ordinary(&commentary),
+            special(&format!(
+                "{EOM}{START}assistant to=get_weather{MESSAGE}{call}{EOM}"
+            )),
+        ]
+        .concat();
+        let decoded = decode_ids(&tokenizer(), &ids);
+
+        let output = collect_pieces(&mut test_parser(), vec![decoded.clone()]);
+
+        assert_eq!(output.normal_text(), commentary);
+        assert!(serde_json::from_str::<Value>(&commentary).is_ok());
+        let calls = output.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(calls[0].arguments, r#"{"city": "Paris"}"#);
+        assert_decoded_streaming_matches_batch(&decoded);
     }
 
     #[test]
@@ -1766,7 +1937,7 @@ mod tests {
                 },
             ]
         "#]]
-        .assert_debug_eq(&output.merged_events());
+        .assert_debug_eq(&unattributed(output.merged_events()));
         assert_streaming_matches_batch(text);
     }
 
