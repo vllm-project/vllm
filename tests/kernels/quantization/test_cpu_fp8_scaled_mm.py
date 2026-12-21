@@ -704,10 +704,11 @@ def dequantize_mxfp4(packed: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     not ops._supports_cpu_mxfp4_w4a16, reason="mxfp4_scaled_mm_cpu op not available"
 )
 @pytest.mark.parametrize("M", [1, 33, 128])
-@pytest.mark.parametrize("N,K", [(32, 64), (4096, 2560)])
+@pytest.mark.parametrize("N,K", [(32, 64), (80, 64), (4096, 2560)])
 @pytest.mark.parametrize("use_bias", [False, True])
 def test_cpu_mxfp4_linear_kernel(M: int, N: int, K: int, use_bias: bool):
-    """CPUMxFp4LinearKernel against a dequantized reference."""
+    """CPUMxFp4LinearKernel against a dequantized reference, including N not a
+    multiple of the 32-row tile (e.g. a vocab-parallel lm_head shard)."""
     torch.manual_seed(0)
     out_dtype = torch.bfloat16
     x = torch.randn(M, K, dtype=out_dtype)
@@ -725,6 +726,7 @@ def test_cpu_mxfp4_linear_kernel(M: int, N: int, K: int, use_bias: bool):
         MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic)
     )
     layer = torch.nn.Module()
+    layer.output_size_per_partition = N
     layer.register_parameter(
         "weight", torch.nn.Parameter(packed.clone(), requires_grad=False)
     )
@@ -739,6 +741,8 @@ def test_cpu_mxfp4_linear_kernel(M: int, N: int, K: int, use_bias: bool):
     kernel_out = kernel.apply_weights(layer, x, layer.bias)
 
     assert kernel_out.dtype == out_dtype
+    # TP gathers the output (e.g. lm_head logits), which needs it contiguous.
+    assert kernel_out.is_contiguous()
     torch.testing.assert_close(kernel_out, ref_out, rtol=0.02, atol=0.05)
 
 
