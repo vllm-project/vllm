@@ -28,8 +28,7 @@ pub mod names {
     pub const MUSE: &str = "muse";
     /// Alias of [`MUSE`]: the parser name of the original Muse Spark plugin.
     pub const MUSE_SPARK: &str = "musespark";
-    /// Muse Glimmer variant of [`MUSE`]: bare `<|message|>` segments route to
-    /// content rather than reasoning.
+    /// Alias of [`MUSE`]: Python's Muse Glimmer parser name.
     pub const MUSE_GLIMMER: &str = "muse_glimmer";
     /// Harmony (gpt-oss), under Python's reasoning parser name.
     pub const OPENAI_GPTOSS: &str = "openai_gptoss";
@@ -65,7 +64,7 @@ pub(crate) fn register_builtin(registry: &mut UnifiedParserRegistry) {
     registry.register(names::KIMI_K3, KimiK3UnifiedParser::create);
     registry.register(names::MUSE, MuseUnifiedParser::create);
     registry.alias(names::MUSE_SPARK, names::MUSE);
-    registry.register(names::MUSE_GLIMMER, MuseUnifiedParser::create_glimmer);
+    registry.alias(names::MUSE_GLIMMER, names::MUSE);
     registry.register(names::OPENAI_GPTOSS, HarmonyUnifiedParser::create);
     registry.alias(names::OPENAI, names::OPENAI_GPTOSS);
     registry.register(names::BEAM, BeamUnifiedParser::create);
