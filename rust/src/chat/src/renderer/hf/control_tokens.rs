@@ -297,7 +297,6 @@ mod tests {
     /// sanitize_control_tokens=True)` with Qwen3, whose `<think>` and
     /// `<tool_call>` are control tokens without being special.
     #[tokio::test]
-    #[serial_test::file_serial(hf_qwen3)]
     async fn qwen3_client_text_encodes_like_transformers() {
         let renderer = load_renderer(QWEN3, sanitizing(), None).await;
         // Special and non-special spellings, and a forged turn.
@@ -355,7 +354,6 @@ mod tests {
     /// Text after a marked spelling encodes without the prefix space that
     /// SentencePiece adds at the start of a string, as in Transformers.
     #[tokio::test]
-    #[serial_test::file_serial(hf_mistral)]
     async fn sentencepiece_pieces_get_no_prefix_space() {
         let renderer =
             load_renderer("mistralai/Mistral-7B-Instruct-v0.3", sanitizing(), None).await;
@@ -371,7 +369,6 @@ mod tests {
     /// `sanitize_control_tokens` in the template kwargs overrides the
     /// checkpoint's.
     #[tokio::test]
-    #[serial_test::file_serial(hf_qwen3)]
     async fn template_kwarg_overrides_the_checkpoint() {
         let request = |sanitize: serde_json::Value| {
             let mut request = ChatRequest {
@@ -413,7 +410,6 @@ mod tests {
     /// request renders with: here `<think>` is one only for requests with
     /// tools, whose template writes it.
     #[tokio::test]
-    #[serial_test::file_serial(hf_qwen3)]
     async fn control_tokens_are_the_rendered_templates() {
         let templates = json!([
             {"name": "default", "template": "{{ messages[0].content }}"},
@@ -448,7 +444,6 @@ mod tests {
     /// Media placeholders the template writes stay tokens. In the `string`
     /// content format they are written into client text, so media is rejected.
     #[tokio::test]
-    #[serial_test::file_serial(hf_qwen3)]
     async fn media_placeholders_stay_tokens_in_openai_content() {
         let request = ChatRequest {
             messages: vec![ChatMessage::user(vec![
@@ -488,7 +483,6 @@ mod tests {
     /// token, with tools, a tool call, reasoning and a tool result in Qwen3's
     /// template.
     #[tokio::test]
-    #[serial_test::file_serial(hf_qwen3)]
     async fn sanitizing_text_without_spellings_changes_nothing() {
         let tool = ChatTool {
             name: "weather".to_string(),
