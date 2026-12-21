@@ -134,6 +134,9 @@ class KVTransferConfig:
         return {}
 
     def __post_init__(self) -> None:
+        # Measured after worker startup, outside the serialized connector config.
+        self.mrope_position_limit: int | None = None
+
         if self.engine_id is None:
             self.engine_id = str(uuid.uuid4())
 
