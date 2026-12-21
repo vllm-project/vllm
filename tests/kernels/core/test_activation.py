@@ -565,3 +565,35 @@ def test_humming_activation_matches_framework(
         atol=get_default_atol(expected),
         rtol=get_default_rtol(expected),
     )
+
+
+def test_swiglustep_and_mul_triton_empty_inputs_skip_launch(monkeypatch) -> None:
+    import vllm.model_executor.layers.activation as activation_module
+
+    launches = []
+
+    class _RecordingKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append(tuple(grid(kwargs)))
+
+            return launch
+
+    monkeypatch.setattr(
+        activation_module, "_swiglustep_and_mul_kernel", _RecordingKernel()
+    )
+
+    # Zero-sized inputs/outputs must return before launching the kernel.
+    for shape, out_shape in [
+        ((0, 16), (0, 8)),
+        ((4, 0), (4, 0)),
+        ((4, 16), (0, 8)),
+    ]:
+        swiglustep_and_mul_triton(
+            torch.empty(out_shape), torch.empty(shape), limit=7.0
+        )
+    assert launches == []
+
+    # Non-empty inputs still launch with the expected grid.
+    swiglustep_and_mul_triton(torch.empty(3, 8), torch.randn(3, 16), limit=7.0)
+    assert launches == [(3, 1)]

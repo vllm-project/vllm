@@ -54,6 +54,8 @@ def swiglustep_and_mul_triton(
     assert input.ndim == 2
     assert n % 2 == 0
     d = n // 2
+    if input.numel() == 0 or output.numel() == 0:
+        return
 
     def grid(meta):
         return (b, triton.cdiv(d, meta["BLOCK_SIZE"]))
