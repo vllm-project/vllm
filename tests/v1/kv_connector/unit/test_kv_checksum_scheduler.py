@@ -38,7 +38,10 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -547,6 +550,24 @@ def test_partial_producer_coverage_fails_closed_unit(sent_start, sent_values):
         _Unverified, match="producer checksums do not cover all loaded blocks"
     ):
         sched._compare_group(pending, expected, 0, skipped=False)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("prefix", [0, 16])
+@pytest.mark.parametrize(("end", "last"), [(21, 2), (24, 2), (25, 3)])
+def test_ring_checksums_follow_the_last_logical_block(prefix, end, last):
+    """The same ring page holds the last block, even after a local prefix hit."""
+    config = _kv_cache_config(HEADS, LAYERS)
+    ring = AttentionSpec(
+        block_size=8, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
+    )
+    config.kv_cache_groups.append(
+        make_kv_cache_group([EXTRA_LAYER], ring, CircularBufferManager)
+    )
+    paged = [KVCacheBlock(block_id=1), KVCacheBlock(block_id=2)]
+    blocks = KVCacheBlocks((paged, [KVCacheBlock(block_id=3)]))
+    selected = _cpu_scheduler(config)._blocks(blocks, prefix, end)
+    assert selected.groups[1] == (last, [3])
 
 
 @pytest.mark.cpu_test

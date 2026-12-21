@@ -71,6 +71,11 @@ what may differ.
 
 <sup>6</sup> HMA (required by hybrid models) does not support different remote block sizes.
 
+For CSA-linear models such as Qwen3.8-Flash-Next, P and D can use different
+TP sizes even when one rank holds several KV heads on one side and only one
+on the other. Models with circular buffers require matching P/D block sizes.
+If the defaults differ, set the same `--block-size` on both instances.
+
 ## Configuration Notes
 
 ### What must match between P and D
@@ -111,7 +116,7 @@ By default, a **compatibility hash** is checked during handshake. P and D instan
 ### KV cache layout
 
 - NixlConnector defaults to **`LBHNC`** (head-major, formerly `HND`) layout for optimal transfer performance (non-MLA models).
-- `LBNHC` (token-major, formerly `NHD`) layout is supported but does **not** allow heterogeneous TP head splitting.
+- Splitting heads across TP ranks with a token-major layout (e.g. `LBNHC`, formerly `NHD`) can require a separate transfer descriptor per token and head.
 - Experimental `LBHNC` ↔ `LBNHC` permute: enable via `--kv-transfer-config '{"enable_permute_local_kv": true}'`. Not supported with HMA.
 
 ### Pipeline parallelism
