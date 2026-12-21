@@ -207,6 +207,40 @@ def test_remap_topk_ids_to_local_requires_contiguous_topk_ids():
         remap_topk_to_local(topk_ids, expert_map)
 
 
+@pytest.mark.parametrize("out_dtype", [torch.int32, torch.int64])
+def test_remap_topk_ids_to_local_out_of_range_ids(out_dtype: torch.dtype):
+    device = current_platform.device_type
+    num_experts = 6
+    # Back the map with a larger buffer whose tail holds a valid local id, so
+    # a missing upper bound maps out-of-range ids to that id instead of -1.
+    backing = torch.full((num_experts * 4,), 3, dtype=torch.int32, device=device)
+    backing[:num_experts] = torch.tensor(
+        [-1, 0, -1, 1, -1, 2], dtype=torch.int32, device=device
+    )
+    expert_map = backing[:num_experts]
+    topk_ids = torch.tensor(
+        [
+            [1, 3, num_experts, num_experts + 1],
+            [0, 5, 2 * num_experts - 1, 100128],
+            [-1, 4, 2, -7],
+        ],
+        dtype=torch.int32,
+        device=device,
+    )
+    expected = torch.tensor(
+        [
+            [0, 1, -1, -1],
+            [-1, 2, -1, -1],
+            [-1, -1, -1, -1],
+        ],
+        dtype=out_dtype,
+        device=device,
+    )
+
+    actual = remap_topk_to_local(topk_ids, expert_map, out_dtype=out_dtype)
+    torch.testing.assert_close(actual, expected)
+
+
 def test_cutlass_fp4_moe_supports_expert_parallel_config():
     ep_config = FusedMoEParallelConfig(
         tp_size=1,
