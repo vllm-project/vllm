@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -250,6 +251,23 @@ class Scheduler(SchedulerInterface):
             raise ValueError(
                 f"Unknown scheduling policy: {self.scheduler_config.policy}"
             ) from e
+        # Read once, here, so a malformed value fails the engine at startup
+        # with a message naming the variable. Reading it inside schedule()
+        # raises a bare ValueError from within the engine loop instead.
+        raw_timeout = os.environ.get("VLLM_WAITING_QUEUE_TIMEOUT_SECONDS")
+        try:
+            self.waiting_queue_timeout = envs.VLLM_WAITING_QUEUE_TIMEOUT_SECONDS
+        except ValueError as exc:
+            raise ValueError(
+                "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS must be a whole number "
+                f"of seconds, got {raw_timeout!r}."
+            ) from exc
+
+        # Requests the deadline aborted, waiting to be reported to their
+        # clients. The scheduler cannot reach the output queue, so the
+        # engine drains this after each schedule() and sends the 503.
+        self._expired_waiting_reqs: list[Request] = []
+
         # Running summary of the waiting requests, read by make_stats().
         self.queued_workload_tally: QueuedWorkloadTally | None = None
         if collect_stats and self.observability_config.enable_logging_iteration_details:
@@ -2917,6 +2935,10 @@ class Scheduler(SchedulerInterface):
             self.queued_workload_tally.refresh(request)
 
     def _enqueue_waiting_request(self, request: Request) -> None:
+        if request.waiting_since is None:
+            # First entry only: a re-enqueued request keeps its original
+            # stamp, so repeated preemption cannot refresh its deadline.
+            request.waiting_since = time.time()
         if self._is_blocked_waiting_status(request.status):
             self.deferred_waiting.add(request)
         if self._holds_kv_blocks(request):
@@ -2933,7 +2955,7 @@ class Scheduler(SchedulerInterface):
         else:
             self.waiting.add_request(request)
 
-    def _reap_expired_waiting_requests(self) -> None:
+    def _reap_expired_waiting_requests(self) -> list[Request]:
         """Abort requests that have sat in the waiting queue too long.
 
         With a priority policy the waiting queue is ordered on
@@ -2943,41 +2965,65 @@ class Scheduler(SchedulerInterface):
         the caller is left with no answer and no refusal.
 
         VLLM_WAITING_QUEUE_TIMEOUT_SECONDS gives such a request a deadline,
-        measured from arrival. Only RequestStatus.WAITING is considered, so
-        this can never drop work that has already started: a preempted
-        request carries PREEMPTED, and the WAITING_FOR_* statuses are
-        waiting on something other than a scheduling slot and have their
-        own handling.
+        measured from when the scheduler first queued it.
+
+        Only self.waiting is swept. A request that holds KV blocks or has
+        an async KV load in flight sits in kv_holding_waiting or
+        async_kv_waiting, and _holds_kv_blocks routes on
+        num_computed_tokens rather than on status, so those queues do hold
+        requests that are still RequestStatus.WAITING but have already had
+        work done on them. Sweeping them would drop started work. The
+        num_computed_tokens check below states that invariant directly
+        rather than relying on the routing to keep holding.
 
         Runs before the capacity gate in schedule(), not inside the waiting
         loop. When every slot is taken the loop can stop before it reaches
         an expired request, which is exactly when the deadline matters.
         """
-        timeout = envs.VLLM_WAITING_QUEUE_TIMEOUT_SECONDS
+        timeout = self.waiting_queue_timeout
         if timeout <= 0:
-            return
-        cutoff = time.time() - timeout
+            return []
+        now = time.time()
+        cutoff = now - timeout
         expired = [
             request
-            for request in itertools.chain(
-                self.waiting, self.kv_holding_waiting, self.async_kv_waiting
-            )
-            if request.status == RequestStatus.WAITING and request.arrival_time < cutoff
+            for request in self.waiting.unordered()
+            if request.status == RequestStatus.WAITING
+            and request.num_computed_tokens == 0
+            and request.waiting_since is not None
+            and request.waiting_since < cutoff
         ]
         if not expired:
-            return
-        for request in expired:
-            logger.warning(
-                "Request %s waited %.1fs to be scheduled, over the %ds "
-                "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS deadline; aborting it.",
-                request.request_id,
-                time.time() - request.arrival_time,
-                timeout,
-            )
+            return []
+        shown = ", ".join(request.request_id for request in expired[:5])
+        logger.warning(
+            "Aborting %d request(s) held past the %ds "
+            "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS deadline, the longest for "
+            "%.1fs: %s%s",
+            len(expired),
+            timeout,
+            max(now - request.waiting_since for request in expired),
+            shown,
+            ", ..." if len(expired) > 5 else "",
+        )
         self.finish_requests(
             [request.request_id for request in expired],
             RequestStatus.FINISHED_ABORTED,
         )
+        # finish_requests frees the request but tells the caller nothing.
+        # Without this the client waits for an answer that never comes.
+        self._expired_waiting_reqs.extend(expired)
+        return expired
+
+    def take_expired_waiting_requests(self) -> list[Request]:
+        """Hand over the requests the deadline aborted, and forget them.
+
+        The engine calls this after schedule() to send each one a refusal.
+        """
+        if not self._expired_waiting_reqs:
+            return []
+        expired, self._expired_waiting_reqs = self._expired_waiting_reqs, []
+        return expired
 
     def _reorder_waiting_by_cached_prefix(self) -> None:
         """Move waiting requests with a cached prefix to the front of the window.

@@ -68,6 +68,17 @@ class RequestQueue(ABC):
         pass
 
     @abstractmethod
+    def unordered(self) -> Iterable[Request]:
+        """Visit every request without imposing the queue's ordering.
+
+        __iter__ yields in scheduling order, which for a priority queue
+        costs a copy of the heap and a pop per request. A caller that only
+        needs to see each request once must use this instead, because it
+        may run on every engine step.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
     def __iter__(self) -> Iterator[Request]:
         """Iterate over the queue according to the policy."""
         pass
@@ -123,6 +134,10 @@ class FCFSRequestQueue(deque[Request], RequestQueue):
     def __len__(self) -> int:
         """Get number of requests in queue."""
         return super().__len__()
+
+    def unordered(self) -> Iterable[Request]:
+        """Deque iteration is already O(n) with no copy."""
+        return self
 
     def __iter__(self) -> Iterator[Request]:
         """Iterate over the queue according to FCFS policy."""
@@ -191,6 +206,10 @@ class PriorityRequestQueue(RequestQueue):
         """Get number of requests in queue."""
         return len(self._heap)
 
+    def unordered(self) -> Iterable[Request]:
+        """The raw heap: every request exactly once, in no useful order."""
+        return self._heap
+
     def __iter__(self) -> Iterator[Request]:
         """Iterate over the queue according to priority policy."""
         heap_copy = self._heap[:]
@@ -242,6 +261,9 @@ class TalliedRequestQueue(RequestQueue):
 
     def __len__(self) -> int:
         return len(self._queue)
+
+    def unordered(self) -> Iterable[Request]:
+        return self._queue.unordered()
 
     def __iter__(self) -> Iterator[Request]:
         return iter(self._queue)

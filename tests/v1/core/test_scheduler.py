@@ -10027,8 +10027,10 @@ def test_waiting_queue_timeout_aborts_a_request_that_never_started(monkeypatch):
     assert requests[0].status == RequestStatus.RUNNING
     assert requests[1].status == RequestStatus.WAITING
 
-    # Age it past the deadline, as a busy engine would.
-    requests[1].arrival_time = time.time() - 31
+    # Age it past the deadline, as a busy engine would. waiting_since is
+    # stamped by the scheduler; arrival_time comes from the caller and no
+    # longer drives the deadline.
+    requests[1].waiting_since = time.time() - 31
 
     scheduler.schedule()
 
@@ -10047,7 +10049,7 @@ def test_waiting_queue_timeout_leaves_a_request_inside_the_deadline(monkeypatch)
         scheduler.add_request(request)
 
     scheduler.schedule()
-    requests[1].arrival_time = time.time() - 5
+    requests[1].waiting_since = time.time() - 5
 
     scheduler.schedule()
 
@@ -10098,3 +10100,101 @@ def test_waiting_queue_timeout_spares_a_preempted_request(monkeypatch):
 
     assert preempted.status == RequestStatus.PREEMPTED
     assert preempted.request_id in scheduler.requests
+
+
+def test_waiting_queue_timeout_ignores_a_skewed_arrival_time(monkeypatch):
+    """A caller-supplied arrival_time cannot trip the deadline.
+
+    arrival_time is an optional parameter on add_request, so a skewed
+    clock or a replayed value would otherwise abort a request on its
+    first step. The deadline runs on the scheduler's own stamp.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+
+    # An hour of skew, but the scheduler only queued it moments ago.
+    requests[1].arrival_time = time.time() - 3600
+
+    scheduler.schedule()
+
+    assert requests[1].status == RequestStatus.WAITING
+    assert scheduler.take_expired_waiting_requests() == []
+
+
+def test_waiting_queue_timeout_spares_started_work_holding_kv(monkeypatch):
+    """A request that has computed tokens is never dropped.
+
+    _holds_kv_blocks routes on num_computed_tokens rather than status, so
+    kv_holding_waiting and async_kv_waiting carry requests that are still
+    RequestStatus.WAITING but have had work done. Sweeping those would
+    throw that work away.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+
+    started = requests[1]
+    started.waiting_since = time.time() - 31
+    started.num_computed_tokens = 8  # partially prefilled, still WAITING
+    assert started.status == RequestStatus.WAITING
+
+    scheduler.schedule()
+
+    assert started.status == RequestStatus.WAITING
+    assert started.request_id in scheduler.requests
+    assert scheduler.take_expired_waiting_requests() == []
+
+
+def test_waiting_queue_timeout_hands_the_request_to_the_engine(monkeypatch):
+    """An expired request is handed up so the client can be told.
+
+    finish_requests() frees the request but sends no output, so without
+    this the caller waits for an answer that never arrives.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    requests[1].waiting_since = time.time() - 31
+
+    scheduler.schedule()
+
+    expired = scheduler.take_expired_waiting_requests()
+    assert [request.request_id for request in expired] == [requests[1].request_id]
+    # Drained, not replayed on the next step.
+    assert scheduler.take_expired_waiting_requests() == []
+
+
+def test_waiting_queue_timeout_rejects_a_non_integer_env(monkeypatch):
+    """A bad value fails at construction, not inside the engine loop."""
+    monkeypatch.setenv("VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", "0.5")
+    with pytest.raises(ValueError, match="VLLM_WAITING_QUEUE_TIMEOUT_SECONDS"):
+        create_scheduler(max_num_seqs=1)
+
+
+def test_waiting_queue_timeout_error_renders_as_503():
+    """The refusal reaches the client as 503, not 500.
+
+    vLLM already answers 503 when max_num_queued_reqs refuses a request at
+    admission (QueueOverflowError), so a request refused after waiting
+    inside must not report a different status for the same condition.
+    """
+    from http import HTTPStatus
+
+    from vllm.outputs import RequestError
+
+    error = RequestError(
+        code="waiting_queue_timeout",
+        message="The engine is currently busy.",
+        retryable=True,
+    )
+    assert error.to_exception().status_code == HTTPStatus.SERVICE_UNAVAILABLE

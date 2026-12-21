@@ -718,6 +718,7 @@ class EngineCore:
         if not self.scheduler.has_requests():
             return {}, False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        self._send_queue_timeout_outputs()
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
@@ -797,6 +798,7 @@ class EngineCore:
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            self._send_queue_timeout_outputs()
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -2635,6 +2637,36 @@ class EngineCoreProc(EngineCore):
         self, req_ids: list[str], client_index: int
     ) -> None:
         self._send_finish_outputs_to_client(req_ids, client_index, FinishReason.ERROR)
+
+    def _send_queue_timeout_outputs(self) -> None:
+        """Refuse the requests the waiting-queue deadline aborted.
+
+        Sent as FinishReason.ERROR carrying a retryable RequestError, which
+        the serving layer renders as 503 Service Unavailable - the same
+        status vLLM already returns when max_num_queued_reqs refuses a
+        request at admission, so a client sees one contract for "this
+        instance is too busy" whether it is refused at the door or after
+        waiting inside.
+        """
+        expired = self.scheduler.take_expired_waiting_requests()
+        if not expired:
+            return
+        error = RequestError(
+            code="waiting_queue_timeout",
+            message=(
+                "The engine is currently busy and could not schedule this "
+                "request in time. Please try again later or on a different "
+                "instance."
+            ),
+            retryable=True,
+        )
+        by_client = defaultdict[int, list[str]](list)
+        for request in expired:
+            by_client[request.client_index].append(request.request_id)
+        for client_index, req_ids in by_client.items():
+            self._send_finish_outputs_to_client(
+                req_ids, client_index, FinishReason.ERROR, error
+            )
 
     def _send_abort_outputs(self, aborted_reqs: list[Request]) -> None:
         # TODO(nick) this will be moved inside the scheduler
