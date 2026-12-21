@@ -15,7 +15,9 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     pad_nvfp4_activation_for_cutlass,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
     kNvfp4Dynamic,
+    kNvfp4Static,
 )
 
 from ..base import LinearKernel
@@ -29,9 +31,11 @@ class NvFp4LinearLayerConfig:
     byte), FP8-E4M3 per-block weight scales (group size 16), and scalar global
     scales for both weights and activations. `act_dtype` is the activation
     dtype of weight-only layers, when the caller knows it.
+    `activation_quant_key` is `kNvfp4Dynamic` for W4A4, `None` for W4A16.
     """
 
     act_dtype: torch.dtype | None = None
+    activation_quant_key: QuantKey | None = kNvfp4Dynamic
 
 
 class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
@@ -39,9 +43,19 @@ class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
 
     Each subclass implements a specific GEMM backend (CUTLASS, Marlin, etc).
     The kernel selection mechanism iterates over registered subclasses in
-    priority order,calling `is_supported` and `can_implement` to find the best
-    match for the current hardware.
+    priority order, calling `is_supported`, `_supports_quant_scheme` and
+    `can_implement` to find the best match for the current hardware.
     """
+
+    @classmethod
+    def _supports_quant_scheme(
+        cls,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        """NVFP4 weights with FP4 activations (quantized with the checkpoint's
+        static input global scale) or unquantized activations."""
+        return weight_key == kNvfp4Static and activation_key in (None, kNvfp4Dynamic)
 
     def prepare_input(
         self,

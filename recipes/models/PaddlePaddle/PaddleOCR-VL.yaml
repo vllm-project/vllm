@@ -17,7 +17,6 @@ model:
   active_parameters: "0.9B"
   context_length: 131072
   base_args:
-    - "--trust-remote-code"
     - "--max-num-batched-tokens"
     - "16384"
     - "--no-enable-prefix-caching"
