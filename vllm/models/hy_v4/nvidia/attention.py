@@ -267,9 +267,9 @@ class HYV4MLAAttention(nn.Module):
     (https://arxiv.org/abs/2405.04434). HY V4 additionally supports an output
     gate (`gated_mla`) and a per-head learnable attention sink.
 
-    The sink is applied by binding the sink-capable backend from
-    `.flashmla_sparse`; if no backend on this platform can consume sinks, the
-    weight is still loaded but the bias is disabled with a warning.
+    The sink is applied by the backend that `_resolve_sink_backend` binds; if
+    none can consume sinks, the weight is still loaded but the bias is disabled
+    with a warning.
     """
 
     def __init__(

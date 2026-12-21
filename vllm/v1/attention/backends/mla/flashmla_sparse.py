@@ -1709,8 +1709,9 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 f"Padding num_heads from {actual_num_heads} to "
                 f"{padded_num_heads} for BF16 sparse prefill kernel"
             )
+            # NaNs in the padding would leak into the real heads.
             if out is None:
-                q_padded = q.new_empty((q.shape[0], padded_num_heads, q.shape[2]))
+                q_padded = q.new_zeros((q.shape[0], padded_num_heads, q.shape[2]))
             else:
                 *_, q_padded, _, _ = current_workspace_manager().get_simultaneous(
                     *self.workspace_specs
