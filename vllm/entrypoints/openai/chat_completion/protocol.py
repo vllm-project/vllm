@@ -1046,7 +1046,18 @@ class ChatCompletionRequest(OpenAIBaseModel):
                 f" in `tool_choice`! {correct_usage_message}",
                 parameter="tool_choice.function.name",
             )
-        if any(tool["function"]["name"] == function_name for tool in tools):
+        # `tools` is still unvalidated here (mode="before"); malformed entries
+        # must not leak KeyError/TypeError. Skip anything that is not a
+        # well-formed function tool so field validation can reject it with 400.
+        def _tool_name_matches(tool):
+            if not isinstance(tool, dict):
+                return False
+            tool_function = tool.get("function")
+            if not isinstance(tool_function, dict):
+                return False
+            return tool_function.get("name") == function_name
+
+        if isinstance(tools, list) and any(_tool_name_matches(t) for t in tools):
             return data
         raise VLLMValidationError(
             f"The tool `{function_name}` specified in `tool_choice` does not"
