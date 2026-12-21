@@ -289,3 +289,61 @@ class TestApplyTraceToVerified:
             [7, 8, 9],
             [10, 11, 12],
         ]
+
+
+def test_empty_batch_skips_launch(monkeypatch):
+    from vllm.v1.worker.gpu.sample import trace_replay
+
+    class _RecordingKernel:
+        def __init__(self):
+            self.grids = []
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                self.grids.append(tuple(grid))
+
+            return launch
+
+    replay = _RecordingKernel()
+    verified = _RecordingKernel()
+    monkeypatch.setattr(trace_replay, "_trace_replay_kernel", replay)
+    monkeypatch.setattr(trace_replay, "_trace_replay_verified_kernel", verified)
+
+    empty_i64 = torch.empty(0, dtype=torch.int64, device=DEVICE)
+    empty_i32 = torch.empty(0, dtype=torch.int32, device=DEVICE)
+    empty_trace = torch.empty((0, 8), dtype=torch.int32, device=DEVICE)
+    apply_trace_tokens(
+        empty_i64, empty_i32, empty_trace, empty_i32, empty_i32, empty_i32
+    )
+    apply_trace_tokens_to_verified(
+        torch.empty((0, 4), dtype=torch.int64, device=DEVICE),
+        empty_i32,
+        empty_i64,
+        _i32([0]),
+        empty_i32,
+        empty_trace,
+        empty_i32,
+        empty_i32,
+        empty_i32,
+    )
+    assert replay.grids == []
+    assert verified.grids == []
+
+    sampled = torch.zeros(2, dtype=torch.int64, device=DEVICE)
+    trace = torch.zeros((2, 8), dtype=torch.int32, device=DEVICE)
+    lens = torch.zeros(2, dtype=torch.int32, device=DEVICE)
+    idx = _i32([0, 1])
+    apply_trace_tokens(sampled, idx, trace, lens, lens, lens)
+    apply_trace_tokens_to_verified(
+        torch.zeros((2, 4), dtype=torch.int64, device=DEVICE),
+        torch.zeros(2, dtype=torch.int32, device=DEVICE),
+        torch.zeros(10, dtype=torch.int64, device=DEVICE),
+        torch.zeros(3, dtype=torch.int32, device=DEVICE),
+        idx,
+        trace,
+        lens,
+        lens,
+        lens,
+    )
+    assert replay.grids == [(2,)]
+    assert verified.grids == [(2,)]

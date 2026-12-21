@@ -382,7 +382,6 @@ def combine_topk_swa_indices(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if (left_visible is None) != (right_visible is None):
         raise ValueError("left_visible and right_visible must be provided together")
-    topk_indices = topk_indices.reshape(topk_indices.shape[0], -1).contiguous()
     num_tokens = topk_indices.shape[0]
     num_reqs = seq_lens.shape[0]
     has_image = left_visible is not None
@@ -403,6 +402,9 @@ def combine_topk_swa_indices(
     combined_lens = torch.empty(
         num_tokens, dtype=torch.int32, device=topk_indices.device
     )
+    if num_tokens == 0 or num_reqs == 0:
+        return combined_indices, combined_lens
+    topk_indices = topk_indices.reshape(num_tokens, -1).contiguous()
 
     num_workers = 128
     _combine_topk_swa_indices_kernel[(num_reqs, num_workers)](

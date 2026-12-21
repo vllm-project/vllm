@@ -173,6 +173,39 @@ def test_keylist_matches_torch_reference(ratio):
     assert torch.equal(kt.cpu(), ref_kt)
 
 
+@pytest.mark.parametrize("ratio", [0, 4])
+def test_keylist_empty_batch_skips_launch(monkeypatch, ratio):
+    from vllm.models.deepseek_v41.amd.mono import keylist
+    from vllm.models.deepseek_v41.amd.mono.attention.plan import TOPK, WINDOW
+
+    launches = []
+
+    class _RecordingKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append(tuple(grid))
+
+            return launch
+
+    monkeypatch.setattr(keylist, "_keylist_kernel", _RecordingKernel())
+    empty_i32 = torch.empty(0, dtype=torch.int32)
+    topk = torch.empty((0, TOPK), dtype=torch.int32) if ratio else None
+    bt = torch.zeros((1, 4), dtype=torch.int32) if ratio else None
+    keylist.launch(
+        empty_i32,
+        empty_i32,
+        torch.empty(0, dtype=torch.int64),
+        torch.empty(0, dtype=torch.int64),
+        torch.empty((0, 1, WINDOW), dtype=torch.int32),
+        empty_i32,
+        empty_i32,
+        ratio,
+        topk,
+        bt,
+    )
+    assert launches == []
+
+
 # Entry seam
 
 

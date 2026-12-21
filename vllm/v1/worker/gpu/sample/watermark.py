@@ -334,6 +334,8 @@ def repeated_context_mask(
             "local_positions and positive num_speculative_steps must be "
             "provided together"
         )
+    if len(req_indices) == 0:
+        return torch.empty(0, dtype=torch.bool, device=contexts.device)
     if all_token_ids.device.type == "cpu":
         repeated = _repeated_context_mask_cpu(
             all_token_ids,

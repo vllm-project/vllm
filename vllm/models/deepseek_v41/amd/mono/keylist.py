@@ -91,6 +91,8 @@ def launch(
     comp_block: int = 1,  # the compressed cache's rows a block
 ) -> None:
     S = slot_mapping.shape[0]
+    if S == 0:
+        return
     assert swa_indices.stride(0) == WINDOW, swa_indices.stride()
     if ratio:
         assert topk is not None and comp_block_table is not None

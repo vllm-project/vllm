@@ -122,6 +122,8 @@ def apply_trace_tokens(
 ) -> None:
     """Overwrite `sampled` in place with trace tokens for the current step."""
     num_reqs = idx_mapping.shape[0]
+    if num_reqs == 0:
+        return
     _trace_replay_kernel[(num_reqs,)](
         sampled,
         idx_mapping,
@@ -198,6 +200,8 @@ def apply_trace_tokens_to_verified(
     """Replace verified tokens with the trace, accepting each draft only if it
     equals the trace token at its position."""
     num_reqs = idx_mapping.shape[0]
+    if num_reqs == 0:
+        return
     _trace_replay_verified_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),

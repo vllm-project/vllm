@@ -659,3 +659,33 @@ def test_draft_budget_kernel_admits_exact_budget_on_ties():
     survival = torch.empty(num_reqs * num_steps, dtype=torch.int32, device="cuda")
     assign_draft_token_budget(confidence_probs, idx_mapping, capacities, 800, survival)
     assert capacities.tolist() == [3] * 266 + [2] + [0] * 33
+
+
+def test_empty_batch_skips_draft_budget_launch(monkeypatch):
+    class _RecordingKernel:
+        def __init__(self):
+            self.grids = []
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                self.grids.append(tuple(grid))
+
+            return launch
+
+    kernel = _RecordingKernel()
+    monkeypatch.setattr(adaptive_module, "_assign_draft_token_budget_kernel", kernel)
+    empty = torch.empty(0, dtype=torch.int32)
+    assign_draft_token_budget(
+        torch.empty((0, 2), dtype=torch.float32), empty, empty, 0, empty
+    )
+    assert kernel.grids == []
+
+    capacities = torch.full((2,), 2, dtype=torch.int32)
+    assign_draft_token_budget(
+        torch.rand((2, 2)),
+        torch.arange(2, dtype=torch.int32),
+        capacities,
+        1,
+        torch.empty(4, dtype=torch.int32),
+    )
+    assert kernel.grids == [(1,)]

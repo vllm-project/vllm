@@ -2277,3 +2277,44 @@ def test_dspark_target_only_watermarking_leaves_drafts_unwatermarked(monkeypatch
     )
 
     assert torch.equal(sampled, torch.tensor([3, 4]))
+
+
+def test_repeated_context_mask_empty_batch_skips_launch(monkeypatch):
+    from vllm.v1.worker.gpu.sample import watermark as watermark_module
+
+    class _RecordingKernel:
+        def __init__(self):
+            self.grids = []
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                self.grids.append(tuple(grid))
+
+            return launch
+
+    kernel = _RecordingKernel()
+    monkeypatch.setattr(watermark_module, "_repeated_context_mask_kernel", kernel)
+    # Meta tensors take the device branch without running a device kernel.
+    meta = torch.device("meta")
+    empty_i32 = torch.empty(0, dtype=torch.int32, device=meta)
+    out = repeated_context_mask(
+        torch.empty((0, 16), dtype=torch.int32, device=meta),
+        empty_i32,
+        empty_i32,
+        empty_i32,
+        torch.empty((0, 4), dtype=torch.int32, device=meta),
+    )
+    assert kernel.grids == []
+    assert out.shape == (0,)
+    assert out.dtype == torch.bool
+
+    lens = torch.zeros(2, dtype=torch.int32, device=meta)
+    out = repeated_context_mask(
+        torch.empty((2, 16), dtype=torch.int32, device=meta),
+        torch.zeros(2, dtype=torch.int32, device=meta),
+        lens,
+        lens,
+        torch.zeros((2, 4), dtype=torch.int32, device=meta),
+    )
+    assert kernel.grids == [(2,)]
+    assert out.shape == (2,)

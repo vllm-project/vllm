@@ -147,6 +147,9 @@ def assign_draft_token_budget(
     when `draft_budget < capacities.sum()`, so every winner is a real draft slot.
     `survival` is int32 scratch with room for `num_reqs * num_steps` slots.
     """
+    num_reqs = idx_mapping.shape[0]
+    if num_reqs == 0:
+        return
     num_steps = confidence_probs.shape[1]
     _assign_draft_token_budget_kernel[(1,)](
         confidence_probs,
@@ -154,7 +157,7 @@ def assign_draft_token_budget(
         idx_mapping,
         capacities,
         survival,
-        idx_mapping.shape[0],
+        num_reqs,
         draft_budget,
         NUM_STEPS=num_steps,
         BLOCK_REQS=256,

@@ -3316,3 +3316,56 @@ def test_sparse_mla_backend_forward_mqa_fp8_ds_mla_merged_cache() -> None:
 
     err = (output.float() - ref).abs()
     assert err.max().item() < 0.02, f"max abs err {err.max().item()}"
+
+
+def test_combine_topk_swa_indices_empty_batch_skips_launch(monkeypatch):
+    from vllm.models.deepseek_v4.amd import rocm as ds4_rocm
+
+    launches = []
+
+    class _RecordingKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append(tuple(grid))
+
+            return launch
+
+    monkeypatch.setattr(
+        ds4_rocm, "_combine_topk_swa_indices_kernel", _RecordingKernel()
+    )
+    kwargs = dict(window_size=128, compress_ratio=4, topk=8, M=2, N=8)
+    # Empty token dimension (0 tokens, 0 requests).
+    indices, lens = ds4_rocm.combine_topk_swa_indices(
+        torch.empty((0, 8), dtype=torch.int32),
+        torch.zeros(1, dtype=torch.int32),
+        torch.empty(0, dtype=torch.int32),
+        torch.empty(0, dtype=torch.int32),
+        **kwargs,
+    )
+    assert launches == []
+    assert indices.shape == (0, 256)
+    assert lens.shape == (0,)
+
+    # Empty request dimension with non-empty token rows.
+    indices, lens = ds4_rocm.combine_topk_swa_indices(
+        torch.zeros((2, 8), dtype=torch.int32),
+        torch.tensor([0, 2], dtype=torch.int32),
+        torch.empty(0, dtype=torch.int32),
+        torch.empty(0, dtype=torch.int32),
+        **kwargs,
+    )
+    assert launches == []
+    assert indices.shape == (2, 256)
+    assert lens.shape == (2,)
+
+    # Non-empty control still launches once.
+    indices, lens = ds4_rocm.combine_topk_swa_indices(
+        torch.zeros((2, 8), dtype=torch.int32),
+        torch.tensor([0, 2], dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int32),
+        **kwargs,
+    )
+    assert launches == [(1, 128)]
+    assert indices.shape == (2, 256)
+    assert lens.shape == (2,)
