@@ -7,8 +7,8 @@
 experts, FP8-block W8A8 attention and shared experts, BF16 remainder. Both
 quantize with vLLM's module names, so serving it exercises the direct scheme
 matching end to end: the pre-quantized stacked `[E, out, in]` experts without
-load-time transposition, the FP8 shared expert, and the decomposed fused-MoE
-backend that Ergo's route re-finalization hook requires.
+load-time transposition, the FP8 shared expert, and Ergo's route
+re-finalization hook on the TRT-LLM NVFP4 experts.
 
 The toy model only reproduces its training data, so a correct load scores a
 perplexity near one on a memorized line; corrupted expert weights, scales or
