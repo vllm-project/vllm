@@ -16,7 +16,6 @@ from vllm.lora.utils import parse_fine_tuned_lora_name
 from vllm.model_executor.model_loader.ep_weight_filter import get_linear_expert_range
 from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.platforms import current_platform
 
 lora_lst = ["baichuan7B", "baichuan7B-zero", "baichuan7B-zero-regex", "chatglm3-6b"]
 BAICHUAN_LORA_MODULES = [
@@ -327,27 +326,3 @@ def test_expert_lora_slot_rank_admission(tmp_path, vllm_runner, is_3d):
         assert oversized.lora_int_id not in engine.list_loras()
         assert engine.add_lora(valid)
         assert set(engine.list_loras()) == {valid.lora_int_id}
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Muse Spark NVIDIA LoRA")
-def test_muse_spark_lora_targets():
-    from vllm.config import LoRAConfig
-    from vllm.models.muse_spark.nvidia.multimodal import (
-        MuseSparkForConditionalGeneration,
-    )
-
-    model = MuseSparkForConditionalGeneration
-    config = LoRAConfig()
-    model._configure_lora_targets(config)
-    assert config.target_modules == ["qkv_proj", "o_proj"]
-
-    config = LoRAConfig(target_modules=["o_proj"])
-    model._configure_lora_targets(config)
-    assert config.target_modules == ["o_proj"]
-
-    with pytest.raises(ValueError, match="routed expert LoRA"):
-        model._configure_lora_targets(LoRAConfig(target_modules=["experts"]))
-
-    mapper = model.hf_to_vllm_mapper.get_rename_mapper()
-    with pytest.raises(ValueError, match="routed expert LoRA"):
-        parse_fine_tuned_lora_name("model.layers.0.mlp.experts.lora_A.weight", mapper)

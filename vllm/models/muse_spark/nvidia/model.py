@@ -1986,17 +1986,6 @@ class MuseSparkModel(LlamaModel):
         return output
 
 
-class MuseSparkWeightsMapper(WeightsMapper):
-    def map_name(self, key: str) -> str | None:
-        if key.endswith(
-            (".lora_A.weight", ".lora_B.weight")
-        ) and "experts" in key.split("."):
-            raise ValueError(
-                f"Muse Spark does not support routed expert LoRA weights: {key}"
-            )
-        return super().map_name(key)
-
-
 class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
@@ -2014,7 +2003,7 @@ class MuseSparkForCausalLM(LlamaForCausalLM, SupportsLoRA, MixtureOfExperts):
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
 
-    hf_to_vllm_mapper = MuseSparkWeightsMapper()
+    hf_to_vllm_mapper = WeightsMapper()
 
     @staticmethod
     def _configure_lora_targets(lora_config: LoRAConfig) -> None:
