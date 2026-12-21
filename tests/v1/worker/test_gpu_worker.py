@@ -1404,7 +1404,7 @@ def test_model_runner_load_model_scopes_weights_and_runtime_pools(monkeypatch):
 
 
 def test_release_and_recapture_cuda_graphs(monkeypatch):
-    """The worker's graph release and re-capture follow the elastic-EP sequence."""
+    """Release and re-capture run in order and refuse the extensible KV cache."""
     calls = []
     old_pool, new_pool = object(), object()
     manager = SimpleNamespace(
@@ -1420,6 +1420,7 @@ def test_release_and_recapture_cuda_graphs(monkeypatch):
     fake = SimpleNamespace(
         model_runner=runner,
         vllm_config=SimpleNamespace(),
+        cache_config=SimpleNamespace(enable_extensible_kv_cache=False),
         randomize_dummy_inputs=False,
         compile_or_warm_up_model=lambda: calls.append("capture"),
     )
@@ -1434,6 +1435,10 @@ def test_release_and_recapture_cuda_graphs(monkeypatch):
     monkeypatch.setattr(
         gpu_worker, "preserve_serving_state", lambda runner: nullcontext()
     )
+    workspace = SimpleNamespace(unlock=lambda: calls.append("unlock"))
+    monkeypatch.setattr(gpu_worker, "current_workspace_manager", lambda: workspace)
+    for cls in (gpu_worker.CUDAGraphWrapper, gpu_worker.BreakableCUDAGraphWrapper):
+        monkeypatch.setattr(cls, "clear_all_graphs", lambda: calls.append("clear"))
     platform_cls = type(gpu_worker.current_platform)
     monkeypatch.setattr(platform_cls, "_global_graph_pool", old_pool)
     monkeypatch.setattr(
@@ -1441,9 +1446,20 @@ def test_release_and_recapture_cuda_graphs(monkeypatch):
     )
 
     gpu_worker.Worker.release_cuda_graphs(fake)
-    assert calls == ["release", "reset", "reset_wrapper"]
+    assert calls == ["release", "clear", "clear", "reset", "reset_wrapper"]
     assert manager.pool is new_pool  # re-capture goes into the fresh pool
 
     calls.clear()
     gpu_worker.Worker.recapture_cuda_graphs(fake)
-    assert calls == ["warm", "capture"]
+    assert calls == ["unlock", "warm", "capture"]  # capture locks it again
+
+    # Both refuse the extensible KV cache before anything changes.
+    fake.cache_config.enable_extensible_kv_cache = True
+    calls.clear()
+    for method in (
+        gpu_worker.Worker.release_cuda_graphs,
+        gpu_worker.Worker.recapture_cuda_graphs,
+    ):
+        with pytest.raises(RuntimeError, match="no-enable-extensible-kv-cache"):
+            method(fake)
+    assert calls == []

@@ -442,7 +442,6 @@ class ElasticEPScalingExecutor:
         self._staged_moe_quant_methods.clear()
 
     def _release_cuda_graphs(self) -> None:
-        """Release graphs and compiled artifacts: the worker's generalized method."""
         self.worker.release_cuda_graphs()
 
     def switch_and_remove(self) -> None:
@@ -684,16 +683,12 @@ class ElasticEPScalingExecutor:
             self.warm_and_capture()
 
     def warm_and_capture(self) -> None:
-        # Not at module level: the frontend imports this module too.
-        from vllm.v1.worker.gpu.warmup import preserve_serving_state
-
         # _ensure_workspace_size allocates a fresh tensor on grow, leaving
         # any captured CUDA graph with a stale data pointer; drop graphs
         # before re-warm so captures realign with the resized buffer.
-        self.worker.release_cuda_graphs()
+        self._release_cuda_graphs()
         unlock_workspace()
 
-        runner = self.worker.model_runner
         all2all_manager = get_ep_all2all_manager()
         reuse_kernel = self._can_reuse_fused_moe_kernel()
         with (
@@ -701,14 +696,7 @@ class ElasticEPScalingExecutor:
             all2all_manager.mask_remote_ranks() if reuse_kernel else nullcontext(),
             self._disable_flashinfer_autotune() if reuse_kernel else nullcontext(),
             self._suppress_eplb(),
-            preserve_serving_state(runner),
         ):
-            runner._dummy_run(
-                runner.max_num_tokens,
-                is_profile=True,
-                skip_eplb=True,
-                randomize_inputs=self.worker.randomize_dummy_inputs,
-            )
-            self.worker.compile_or_warm_up_model()
+            self.worker.recapture_cuda_graphs()
 
         lock_workspace()

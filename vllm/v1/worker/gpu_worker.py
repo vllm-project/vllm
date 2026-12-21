@@ -23,6 +23,7 @@ from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import (
+    CacheConfig,
     CUDAGraphMode,
     VllmConfig,
     set_current_vllm_config,
@@ -178,6 +179,16 @@ def _min_across_ranks(value: int) -> int:
     """Minimum of value over the world group: every rank of this engine and of
     those that run in lockstep with it (MoE data parallel, external launcher)."""
     return all_reduce_int(get_world_group().cpu_group, value)
+
+
+def _refuse_extensible_kv_cache(cache_config: CacheConfig) -> None:
+    # Warm-up shrinks an extensible KV cache to re-measure free memory, and only
+    # startup grows it back.
+    if cache_config.enable_extensible_kv_cache:
+        raise RuntimeError(
+            "Re-capturing CUDA graphs does not support the extensible KV cache; "
+            "start vLLM with --no-enable-extensible-kv-cache."
+        )
 
 
 def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
@@ -1171,12 +1182,13 @@ class Worker(WorkerBase):
             self.model_runner.profile_adaptive_verification()
 
     def release_cuda_graphs(self) -> None:
-        """Release every captured CUDA graph and compiled artifact.
+        """Release captured CUDA graphs and reset compiled code.
 
         A runtime change that invalidates captured graphs — a kernel swap, an
         elastic-EP reshuffle — starts here; `recapture_cuda_graphs` re-records
-        them. Generalized from the elastic-EP executor, which calls this.
+        them. Both raise `RuntimeError` while the extensible KV cache is on.
         """
+        _refuse_extensible_kv_cache(self.cache_config)
         runner = self.model_runner
         manager = runner.cudagraph_manager
         if manager is not None:
@@ -1185,6 +1197,10 @@ class Worker(WorkerBase):
         for attr in vars(speculator).values() if speculator else ():
             if isinstance(attr, CudaGraphManager):
                 attr.release_graphs()
+        # Clear every wrapper too: compiled modules that reset_compile_wrapper
+        # misses (e.g. a VLM's language_model) still hold piecewise graphs.
+        CUDAGraphWrapper.clear_all_graphs()
+        BreakableCUDAGraphWrapper.clear_all_graphs()
 
         torch.compiler.reset()
         with set_current_vllm_config(self.vllm_config):
@@ -1221,6 +1237,10 @@ class Worker(WorkerBase):
 
     def recapture_cuda_graphs(self) -> None:
         """Warm eagerly and re-capture the graphs a `release_cuda_graphs` dropped."""
+        _refuse_extensible_kv_cache(self.cache_config)
+        # Capture adds workspace per capture stream (e.g. Marlin's locks), then
+        # locks it again, as at startup.
+        current_workspace_manager().unlock()
         with preserve_serving_state(self.model_runner):
             self.model_runner._dummy_run(
                 self.model_runner.max_num_tokens,
