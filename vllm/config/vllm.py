@@ -2341,6 +2341,15 @@ class VllmConfig:
             self.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
 
         if self.cache_config.kv_sharing_fast_prefill:
+            if self.model_config and self.model_config.runner_type == "pooling":
+                raise ValueError(
+                    "Fast prefill optimization for KV sharing is not "
+                    "compatible with pooling models as pooling may require "
+                    "hidden states for all prompt tokens while fast prefill "
+                    "only computes final-layer hidden states at logits "
+                    "positions."
+                )
+
             if (
                 self.speculative_config is not None
                 and self.speculative_config.uses_target_hidden_states
