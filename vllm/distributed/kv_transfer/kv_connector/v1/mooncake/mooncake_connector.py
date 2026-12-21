@@ -280,11 +280,11 @@ def _tp_slices(
     )
     if remote_tp_rank not in pairs:
         return []
-    # Replicated MLA groups can overlay the same page. Bytes past the first
-    # layer's view may hold live state for another group.
-    if local.group_index == _SHARED_REGION_GROUP_ID:
+    # Identical views replicate whole pages, including padding. Shared MLA
+    # pages can hold another group's live bytes past the first layer's view.
+    if local_views == remote_views or local.group_index == _SHARED_REGION_GROUP_ID:
         if local.kv_block_len != remote.kv_block_len:
-            raise ValueError(f"Shared page length mismatch for {local.layer_name}")
+            raise ValueError(f"Replicated page length mismatch for {local.layer_name}")
         return [(0, 0, local.kv_block_len)]
     return coalesce_byte_ranges(sorted(contiguous_byte_ranges(pairs[remote_tp_rank])))
 

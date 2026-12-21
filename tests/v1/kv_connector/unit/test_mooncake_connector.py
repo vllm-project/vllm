@@ -3797,10 +3797,15 @@ def test_tp_split_kv_planes(p_tp, d_tp):
 
 @pytest.mark.cpu_test
 @pytest.mark.asyncio
-async def test_tp_packed_mla_coalesces_blocks():
+@pytest.mark.parametrize("head_size", [64, 56], ids=["dense", "padded"])
+async def test_tp_packed_mla_coalesces_blocks(head_size):
     """A replicated packed row still moves as one contiguous block run."""
     spec = MLAAttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=64, dtype=torch.uint8
+        block_size=16,
+        num_kv_heads=1,
+        head_size=head_size,
+        dtype=torch.uint8,
+        alignment=1024,
     )
     groups = [make_kv_cache_group([_layer_name(i) for i in range(8)], spec)]
     producer = _tp_worker(groups, KVCacheLayout.BLNHC, 1)
