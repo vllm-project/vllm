@@ -920,6 +920,12 @@ def context_attention_fwd(
 
     assert batch + 1 == len(b_start_loc)
 
+    # Derive the M extent from the packed query layout so an underreported
+    # max_input_len cannot leave the tail of any request unwritten.
+    query_lens = b_start_loc[1:] - b_start_loc[:-1]
+    if query_lens.numel():
+        max_input_len = max(max_input_len, int(query_lens.max()))
+
     # 0 means "disable"
     if sliding_window is None or sliding_window <= 0:
         sliding_window = 0

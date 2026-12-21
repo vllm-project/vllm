@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import itertools
 import math
 import random
 import time
@@ -11,6 +12,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+import vllm.v1.attention.ops.prefix_prefill as prefix_prefill
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, set_random_seed
 from vllm.v1.attention.ops.chunked_prefill_paged_decode import (
@@ -1340,3 +1342,90 @@ def test_qwen3_nonstandard_block_size(
         op=op,
         interleave_v=interleave_v,
     )
+
+
+class _LaunchCapture:
+    """Records the resolved grid in place of the paged prefill kernels."""
+
+    def __init__(self) -> None:
+        self.launches = []
+
+    def __getitem__(self, grid):
+        def record(*args, **kwargs) -> None:
+            resolved = grid(kwargs) if callable(grid) else grid
+            self.launches.append((resolved, kwargs))
+
+        return record
+
+
+def _paged_context_attention_fwd(
+    query_lens: list[int], max_input_len: int, alibi_slopes=None
+) -> None:
+    num_heads, num_kv_heads, head_size, block_size = 4, 2, 64, 16
+    x = 16 // torch.float16.itemsize
+    total = sum(query_lens)
+    q = torch.zeros(total, num_heads, head_size, dtype=torch.float16)
+    k = torch.zeros(total, num_kv_heads, head_size, dtype=torch.float16)
+    v = torch.zeros_like(k)
+    o = torch.zeros_like(q)
+    key_cache = torch.zeros(
+        8, num_kv_heads, head_size // x, block_size, x, dtype=torch.float16
+    )
+    value_cache = torch.zeros(
+        8, num_kv_heads, head_size, block_size, dtype=torch.float16
+    )
+    b_start_loc = torch.tensor(
+        [0, *itertools.accumulate(query_lens)], dtype=torch.int32
+    )
+    b_seq_len = torch.tensor(query_lens, dtype=torch.int32)
+    b_loc = torch.zeros(len(query_lens), 2, dtype=torch.int32)
+    scale = torch.tensor(1.0, dtype=torch.float32)
+    context_attention_fwd(
+        q=q,
+        k=k,
+        v=v,
+        o=o,
+        kv_cache_dtype="auto",
+        k_cache=key_cache,
+        v_cache=value_cache,
+        b_loc=b_loc,
+        b_start_loc=b_start_loc,
+        b_seq_len=b_seq_len,
+        max_seq_len=max(query_lens),
+        max_input_len=max_input_len,
+        k_scale=scale,
+        v_scale=scale,
+        alibi_slopes=alibi_slopes,
+    )
+
+
+@pytest.mark.parametrize(
+    ("query_lens", "max_input_len", "effective_max"),
+    [
+        ([200, 200, 17], 128, 200),
+        ([200, 1, 1], 128, 200),
+        ([200, 200, 17], 512, 512),
+    ],
+)
+def test_context_attention_fwd_grid_covers_max_input_len(
+    monkeypatch, query_lens, max_input_len: int, effective_max: int
+) -> None:
+    capture = _LaunchCapture()
+    monkeypatch.setattr(prefix_prefill, "_fwd_kernel", capture)
+    _paged_context_attention_fwd(query_lens, max_input_len)
+    assert len(capture.launches) == 1
+    grid, kwargs = capture.launches[0]
+    block_m = kwargs["BLOCK_M"]
+    assert grid[2] == (effective_max + block_m - 1) // block_m
+
+
+def test_context_attention_fwd_alibi_grid_covers_max_input_len(monkeypatch) -> None:
+    capture = _LaunchCapture()
+    monkeypatch.setattr(prefix_prefill, "_fwd_kernel_alibi", capture)
+    _paged_context_attention_fwd(
+        [200, 200, 17], 128, alibi_slopes=torch.ones(4, dtype=torch.float32)
+    )
+    assert len(capture.launches) == 1
+    grid, kwargs = capture.launches[0]
+    block_m = kwargs["BLOCK_M"]
+    assert grid[2] == (200 + block_m - 1) // block_m

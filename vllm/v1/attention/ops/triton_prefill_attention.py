@@ -353,6 +353,11 @@ def context_attention_fwd(
     if sinks is not None:
         assert sinks.shape[0] == head, "Sinks must be num_query_heads size"
 
+    # Derive the M extent from the sequence lengths so an underreported
+    # max_input_len cannot leave tail query rows unwritten.
+    if batch:
+        max_input_len = max(max_input_len, int(b_seq_len.max()))
+
     grid = (batch, head, triton.cdiv(max_input_len, BLOCK))
     num_warps = 4 if Lk <= 64 else 8
 

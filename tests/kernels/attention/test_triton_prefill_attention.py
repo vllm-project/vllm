@@ -288,7 +288,7 @@ def _capture_tile_config(
         )
         return wide[..., :dim]
 
-    seq_lens = torch.empty(2, dtype=torch.int32, device="meta")
+    seq_lens = torch.full((2,), 256, dtype=torch.int32)
     context_attention_fwd(
         meta(256, 8, head_dim),
         meta(256, 2, head_dim),
@@ -493,3 +493,32 @@ def test_narrow_tile_needs_the_alignment_hint(monkeypatch) -> None:
     assert capture.kwargs["BLOCK_DMODEL_TAIL"] == 16, "still a 64 + 16 split"
     assert capture.kwargs["HEAD_STRIDE_ALIGNED_8"] is False
     assert capture.kwargs["BLOCK_N"] == 32
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "max_input_len", "effective_max"),
+    [
+        ([200, 200, 25], 128, 200),
+        ([200, 1, 1], 128, 200),
+        ([200, 200, 25], 512, 512),
+    ],
+)
+def test_grid_covers_underreported_max_input_len(
+    monkeypatch, seq_lens, max_input_len: int, effective_max: int
+) -> None:
+    capture = _LaunchCapture()
+    monkeypatch.setattr(prefill_ops, "_fwd_kernel", capture)
+    seq_len_t = torch.tensor(seq_lens, dtype=torch.int32)
+    b_start_loc = torch.zeros(len(seq_lens), dtype=torch.int32)
+    b_start_loc[1:] = torch.cumsum(seq_len_t[:-1], dim=0)
+    total = int(seq_len_t.sum())
+    q = torch.zeros(total, 2, 32, dtype=torch.float32)
+    k = torch.zeros(total, 1, 32, dtype=torch.float32)
+    v = torch.zeros_like(k)
+    o = torch.zeros_like(q)
+    context_attention_fwd(
+        q, k, v, o, b_start_loc, seq_len_t, max_input_len, is_causal=False
+    )
+    block_m = capture.kwargs["BLOCK_M"]
+    expected = (effective_max + block_m - 1) // block_m
+    assert capture.grid[2] == expected
