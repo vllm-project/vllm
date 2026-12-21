@@ -1839,6 +1839,59 @@ def test_thp_region_aligns_base_and_segment_starts(iid, monkeypatch):
         assert region._mmap_offset % PAGE_SIZE == 0
 
 
+def test_thp_worker_and_scheduler_views_share_logical_byte_zero(iid, monkeypatch):
+    """A nonzero mmap offset must not shift worker/canonical views into padding."""
+    path = f"/dev/shm/vllm_offload_{iid}.mmap"
+    kwargs = dict(
+        engine_id=iid,
+        num_chunks=4,
+        kv_bytes_per_chunk=PAGE_SIZE,
+        cpu_page_size=PAGE_SIZE,
+        num_segments=1,
+        unlink_owner=False,
+        populate=False,
+        mmap_path=path,
+        use_thp=True,
+    )
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: (offset, total_size),
+    )
+
+    scheduler = worker = None
+    for alignment in (6 << 20, 4 << 20, 3 * PAGE_SIZE, 5 * PAGE_SIZE):
+        monkeypatch.setattr(
+            region_module, "_thp_pmd_size", lambda a=alignment: a
+        )
+        scheduler = SharedOffloadRegion(rank=None, **kwargs)
+        worker = SharedOffloadRegion(rank=0, **kwargs)
+        if scheduler._mmap_offset and worker._mmap_offset:
+            break
+        worker.cleanup()
+        scheduler.cleanup()
+        _cleanup_file(path)
+        scheduler = worker = None
+    assert scheduler is not None and worker is not None
+    assert scheduler._mmap_offset != 0
+    assert worker._mmap_offset != 0
+
+    try:
+        worker_view = worker.create_next_worker_view(PAGE_SIZE)
+        scheduler_view = scheduler.create_kv_memoryview()
+        assert worker_view.data_ptr() == worker.base_tensor.data_ptr()
+        worker_view[0, 0] = 42
+        assert scheduler_view[0, 0] == 42
+
+        canonical_view = worker.create_next_canonical_view(PAGE_SIZE)
+        canonical_view[0, 0] = 43
+        assert scheduler_view[0, 0] == 43
+    finally:
+        worker.cleanup()
+        scheduler.cleanup()
+        _cleanup_file(path)
+
+
 def test_region_does_not_request_thp_by_default(iid, monkeypatch):
     monkeypatch.setattr(
         region_module,

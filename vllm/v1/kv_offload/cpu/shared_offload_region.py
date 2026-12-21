@@ -705,7 +705,7 @@ class SharedOffloadRegion:
             self._base,
             size=(self.num_chunks, tensor_page_size),
             stride=(self._row_stride, 1),
-            storage_offset=self._worker_offset,
+            storage_offset=self._base.storage_offset() + self._worker_offset,
         )
         self._worker_offset = new_offset
         self._views.append(worker_layer_view)
@@ -750,7 +750,7 @@ class SharedOffloadRegion:
             self._base,
             size=(self.num_chunks, tensor_page_size),
             stride=(self._row_stride, 1),
-            storage_offset=self._canonical_offset,
+            storage_offset=self._base.storage_offset() + self._canonical_offset,
         )
         self._canonical_offset = new_offset
         self._views.append(view)
