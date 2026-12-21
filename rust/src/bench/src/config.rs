@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::cli::{
     BackendKind, BenchServeArgs, DatasetName, LoraAssignment, RampUpStrategy, SpeedBenchConfig,
 };
-use crate::datasets::random_mm::{MmBucketKey, MmLimitPerPrompt};
+use crate::datasets::random_mm::{MmBucketKey, MmLimitPerPrompt, RandomMmShareConfig};
 use crate::error::{BenchError, Result};
 
 /// Parsed goodput SLO configuration.
@@ -214,6 +214,7 @@ pub struct BenchConfig {
     pub random_mm_num_mm_items_range_ratio: f64,
     pub random_mm_limit: MmLimitPerPrompt,
     pub random_mm_buckets: Vec<(MmBucketKey, f64)>,
+    pub random_mm_image_share: Option<RandomMmShareConfig>,
     /// Datasets that support it pre-build the chat `messages` array
     /// (text + multimodal parts) instead of prompt + separate mm content.
     pub enable_multimodal_chat: bool,
@@ -566,6 +567,7 @@ impl BenchConfig {
         };
 
         // Random-MM validation and config parsing
+        let random_mm_image_share = args.random_mm_share.resolve()?;
         let (random_mm_limit, random_mm_buckets) = if args.dataset_name == DatasetName::RandomMm {
             if args.backend != BackendKind::OpenaiChat {
                 return Err(BenchError::Config(
@@ -918,6 +920,7 @@ impl BenchConfig {
             random_mm_num_mm_items_range_ratio: args.random_mm_num_mm_items_range_ratio,
             random_mm_limit,
             random_mm_buckets,
+            random_mm_image_share,
             enable_multimodal_chat: args.enable_multimodal_chat,
             lora_modules,
             lora_assignment: args.lora_assignment,
@@ -1784,5 +1787,23 @@ mod tests {
         assert_eq!(rr.output_bounds(1).0, 1); // clamped
         let fixed = RangeRatio::parse("0.0").unwrap();
         assert_eq!(fixed.input_bounds(8192), (8192, 8192));
+    }
+
+    #[test]
+    fn test_random_mm_share_args_wired_into_config() {
+        let parse = |s: &str| BenchConfig::from_args(&parse_args(s.split_whitespace()));
+        let cfg = parse(
+            "vllm-bench --model m --backend openai-chat --dataset-name random-mm \
+             --random-mm-share-image --random-mm-share-image-uuid --random-mm-hit-rate 0.5",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.random_mm_image_share,
+            Some(RandomMmShareConfig {
+                hit_rate: 0.5,
+                with_uuid: true
+            })
+        );
+        assert!(parse("vllm-bench --model m --random-mm-share-image-uuid").is_err());
     }
 }

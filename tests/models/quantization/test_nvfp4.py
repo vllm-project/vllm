@@ -111,6 +111,8 @@ SM_100_NVFP4_BACKENDS = [
     "cutlass",
 ]
 
+SM_10X_ONLY_NVFP4_BACKENDS = ["flashinfer_cutedsl", "flashinfer_trtllm", "torch"]
+
 
 @pytest.mark.parametrize("model", ["nvidia/Llama-3.1-8B-Instruct-NVFP4"])
 @pytest.mark.parametrize("eager", EAGER)
@@ -127,10 +129,10 @@ SM_100_NVFP4_BACKENDS = [
     ],
 )
 def test_nvfp4(vllm_runner, model, eager, backend):
-    if backend == "flashinfer_cutedsl" and not (
+    if backend in SM_10X_ONLY_NVFP4_BACKENDS and not (
         current_platform.is_device_capability_family(100)
     ):
-        pytest.skip("The flashinfer_cutedsl backend is only supported on SM10x")
+        pytest.skip(f"The {backend} backend is only supported on SM10x")
 
     if (
         not current_platform.has_device_capability(100)
@@ -199,8 +201,9 @@ def test_quip_nvfp4_runs_checkpoint_activation_through_humming(
         down_proj = model.model.layers[0].mlp.down_proj
         assert isinstance(down_proj.scheme.kernel, HummingHadamardNvFp4LinearKernel)
         assert down_proj.requires_unquantized_input
-        assert down_proj.weight_schema.hadamard_block_size == 16
-        assert down_proj.scheme.kernel.layer_config.input_quant_mode.should_quantize
+        humming = down_proj.scheme.kernel.humming
+        assert humming.hadamard_block_size == 16
+        assert humming.layer_config.input_quant_mode.should_quantize
 
     with vllm_runner("nm-testing/Llama-3.2-1B-Instruct-quipv16-nvfp4") as llm:
         llm.apply_model(check_model)

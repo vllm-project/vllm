@@ -9,26 +9,28 @@ import json
 import ssl
 from collections.abc import Sequence
 from dataclasses import field
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
 import vllm.envs as envs
 from vllm.config import config
 from vllm.config.mm_tensor_refs import MMTensorRefsConfig
+from vllm.config.utils import get_from_deprecated_env_if_set
 from vllm.engine.arg_utils import AsyncEngineArgs, optional_type
 from vllm.entrypoints.anthropic.protocol import (
     AnthropicDisabledThinkingEffortOption,
 )
 from vllm.entrypoints.launchers.utils.constants import (
+    ENDPOINT_PLUGIN_STOP_TIMEOUT_DEFAULT,
     H11_MAX_HEADER_COUNT_DEFAULT,
     H11_MAX_INCOMPLETE_EVENT_SIZE_DEFAULT,
 )
 from vllm.entrypoints.openai.models.protocol import LoRAModulePath
 from vllm.logger import init_logger
-from vllm.renderers import ReasoningEffort
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormatOption,
     validate_chat_template,
 )
+from vllm.renderers.params import validate_reasoning_effort_map
 from vllm.tool_parsers import ToolParserManager
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevelName
 from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -102,6 +104,11 @@ class BaseFrontendArgs:
     and `media_io_kwargs`). If False, the server rejects non-empty values
     because they can change multimodal preprocessing resource usage. Only
     enable this when API clients are trusted."""
+    enable_prompt_token_ids: bool = False
+    """Whether to honor `kv_transfer_params.prompt_token_ids` without a KV
+    transfer connector. Disabled by default, so aggregated servers render
+    `messages` instead. Only enable this for callers trusted to supply ids
+    matching the model tokenizer and rendered prompt."""
     default_chat_template_kwargs: dict[str, Any] | None = None
     """Default keyword arguments to pass to the chat template renderer.
     These will be merged with request-level chat_template_kwargs,
@@ -223,6 +230,11 @@ class BaseFrontendArgs:
     Has no effect on `vllm launch render` or `vllm serve --tokens-only` which
     always register their required endpoints regardless of this flag.
     """
+    skip_model_name_validation: bool = False
+    """If set, accept any model name in the `model` field of requests, served
+    by the base model unless it names a loaded LoRA adapter. Useful behind
+    proxies and gateways that send other names. Replaces the deprecated
+    `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable."""
     fingerprint_mode: Literal["full", "hash", "custom", "none"] = "full"
     """Controls the `system_fingerprint` field on responses.
 
@@ -313,9 +325,10 @@ class FrontendArgs(BaseFrontendArgs):
     `'{"azure_allowed_uri_prefix": "az://container/prefix"}'`."""
     grpc_port: int | None = None
     """Enable the Rust frontend's additional gRPC Inference and Control services
-    on this port. Requires `VLLM_USE_RUST_FRONTEND=1 vllm serve`; HTTP remains on
-    `--port`. Binds on `--host`, or 127.0.0.1 with `--uds`. Cannot be combined
-    with the Python gRPC server's `--grpc` flag."""
+    on this port, which makes `vllm serve` choose the Rust frontend; not available
+    with `VLLM_USE_RUST_FRONTEND=0`. HTTP remains on `--port`. Binds on `--host`,
+    or 127.0.0.1 with `--uds`. Cannot be combined with the Python gRPC server's
+    `--grpc` flag."""
     data_parallel_supervisor_port: int = 9256
     """HTTP port for aggregated health endpoints in multi-port external LB
     mode."""
@@ -402,6 +415,14 @@ class FrontendArgs(BaseFrontendArgs):
     When disabled, the setting is also propagated to the engine's
     `PoolerConfig`, so the engine-side scorer uses the reference MaxSim
     path instead of the fused Triton kernel."""
+    endpoint_plugin_stop_timeout: int = ENDPOINT_PLUGIN_STOP_TIMEOUT_DEFAULT
+    """Total seconds the API server waits for all endpoint plugin `stop` hooks
+    during shutdown. Must be positive."""
+    keep_alive_on_engine_death: bool = False
+    """If set, the API server keeps running (returning errors for new
+    requests) after the engine becomes permanently unhealthy, instead of
+    shutting down. Replaces the deprecated `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`
+    environment variable."""
 
     @classmethod
     def _customize_cli_kwargs(
@@ -433,6 +454,34 @@ class FrontendArgs(BaseFrontendArgs):
             del frontend_kwargs["disable_access_log_for_endpoints"]["nargs"]
 
         return frontend_kwargs
+
+
+def resolve_skip_model_name_validation(value: bool) -> bool:
+    """Resolve `--skip-model-name-validation`, including the deprecated env.
+
+    The env var still skips the validation when the flag is off.
+    """
+    if get_from_deprecated_env_if_set(
+        "VLLM_SKIP_MODEL_NAME_VALIDATION",
+        removal_version="v0.36.0",
+        field_name="--skip-model-name-validation",
+    ):
+        return value or envs.VLLM_SKIP_MODEL_NAME_VALIDATION
+    return value
+
+
+def resolve_keep_alive_on_engine_death(value: bool) -> bool:
+    """Resolve `--keep-alive-on-engine-death`, including the deprecated env.
+
+    The env var still enables keep-alive when the flag is off.
+    """
+    if get_from_deprecated_env_if_set(
+        "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
+        removal_version="v0.36.0",
+        field_name="--keep-alive-on-engine-death",
+    ):
+        return value or envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
+    return value
 
 
 def resolve_default_chat_template_kwargs(
@@ -518,7 +567,11 @@ def validate_grpc_port_arg(args: argparse.Namespace) -> None:
             "--port for the Python gRPC server, or VLLM_USE_RUST_FRONTEND=1 "
             "with --grpc-port for the Rust frontend."
         )
-    if not envs.VLLM_USE_RUST_FRONTEND or getattr(args, "subparser", None) != "serve":
+    # `auto` passes: `--grpc-port` makes it choose the Rust frontend.
+    if (
+        envs.VLLM_USE_RUST_FRONTEND is False
+        or getattr(args, "subparser", None) != "serve"
+    ):
         raise ValueError("--grpc-port requires VLLM_USE_RUST_FRONTEND=1 vllm serve")
     if args.headless or (
         args.api_server_count is not None and args.api_server_count <= 0
@@ -539,31 +592,20 @@ def validate_grpc_port_arg(args: argparse.Namespace) -> None:
         raise ValueError("--grpc-port must differ from --port when HTTP uses TCP")
 
 
-def validate_reasoning_effort_map(effort_map: Any) -> None:
-    if effort_map is None:
-        return
-
-    efforts = get_args(ReasoningEffort)
-    if not isinstance(effort_map, dict) or not all(
-        isinstance(value, str) for value in effort_map.values()
-    ):
-        raise ValueError(
-            "Error: --reasoning-effort-map must be a JSON object mapping "
-            "reasoning efforts to strings."
-        )
-    if unknown := sorted(set(effort_map) - set(efforts)):
-        raise ValueError(
-            f"Error: --reasoning-effort-map has unknown efforts {unknown}; "
-            f"keys must be one of {list(efforts)}."
-        )
-
-
 def validate_parsed_serve_args(args: argparse.Namespace):
     """Quick checks for model serve args that raise prior to loading."""
     # `vllm launch <component>` builds its parser with make_arg_parser too (see
     # LaunchSubcommandBase.add_cli_args), so its args are serve args as well.
     if hasattr(args, "subparser") and args.subparser not in ("serve", "launch"):
         return
+
+    # The engine config later resolves a model's default parser into
+    # `args.structured_outputs_config`. The render fingerprint records the
+    # parser as the operator set it, so keep that value here.
+    if not hasattr(args, "_configured_reasoning_parser"):
+        args._configured_reasoning_parser = (
+            args.reasoning_parser or args.structured_outputs_config.reasoning_parser
+        )
 
     # Ensure that the chat template is valid; raises if it likely isn't
     validate_chat_template(args.chat_template)
@@ -598,6 +640,9 @@ def validate_parsed_serve_args(args: argparse.Namespace):
             "Error: --sse-keep-alive-interval must be a non-negative integer "
             "(0 disables keep-alive comments)."
         )
+
+    if getattr(args, "endpoint_plugin_stop_timeout", 1) <= 0:
+        raise ValueError("Error: --endpoint-plugin-stop-timeout must be positive.")
 
     if getattr(args, "enable_per_request_metrics", False) and getattr(
         args, "disable_log_stats", False
