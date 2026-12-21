@@ -656,7 +656,7 @@ def test_internal_checkpoint_uses_partial_hash_lifecycle():
     assert num_computed == 112
 
 
-def test_detached_sub_block_checkpoint_outlives_earlier_table_state():
+def test_detached_sub_block_checkpoint_evicted_before_earlier_table_state():
     manager = make_full_mamba_manager(
         dcp_world_size=1,
         hash_block_size=16,
@@ -691,7 +691,7 @@ def test_detached_sub_block_checkpoint_outlives_earlier_table_state():
     manager.free(request)
 
     queue = pool.free_block_queue.get_all_free_blocks()
-    assert queue.index(earlier) < queue.index(later)
+    assert queue.index(later) < queue.index(earlier)
 
 
 @pytest.mark.parametrize("usable_blocks", [6, 7])

@@ -749,6 +749,19 @@ class SingleTypeKVCacheManager(ABC):
         self._partial_hit_reqs.pop(request_id, None)
         return req_blocks
 
+    def pop_retained_blocks_for_free(
+        self, request_id: str
+    ) -> list[tuple[int, KVCacheBlock]]:
+        """Detach the request's extra references outside its block table
+        without releasing them.
+
+        Returns:
+            `(num_tokens, block)` per extra reference, where `num_tokens` is
+            the token position of the block's state.
+
+        """
+        return []
+
     def cache_retained_blocks(self, request: Request) -> None:
         """Cache blocks retained until the request stops computing."""
         return None
@@ -2856,8 +2869,16 @@ class MambaManager(SingleTypeKVCacheManager):
             return None
         return self.kv_cache_group_id, source_block, boundary_tokens
 
-    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+    def pop_retained_blocks_for_free(
+        self, request_id: str
+    ) -> list[tuple[int, KVCacheBlock]]:
+        # The retained checkpoint's extra reference, at the token position of
+        # its state: in the table (next to its slot) or detached, possibly
+        # inside a block.
         retained = self._retained_checkpoints.pop(request_id, None)
+        return [] if retained is None else [retained]
+
+    def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
         self._num_prompt_tokens.pop(request_id, None)
         if self.prefix_caching:
             self._allocated_block_reqs.discard(request_id)
@@ -2885,29 +2906,7 @@ class MambaManager(SingleTypeKVCacheManager):
             ) is not None:
                 self.block_pool._maybe_evict_cached_block(pending_ckpt[1])
                 self.block_pool.free_blocks([pending_ckpt[1]])
-        blocks = super().pop_blocks_for_free(request_id)
-        if not self.prefix_caching:
-            return blocks
-        # (token position of the block's state, block). A cached block records
-        # its exact position in its hash; an unhashed table block holds the
-        # state at the end of its slot.
-        entries = [
-            (block.block_hash_num_tokens or (i + 1) * self.block_size, block)
-            for i, block in enumerate(blocks)
-        ]
-        if retained is not None:
-            # The retained checkpoint's extra reference goes back with the
-            # request's blocks, under the same fence, at the token position of
-            # its state, in the table (next to its slot) or detached, possibly
-            # inside a block.
-            entries.append(retained)
-        # Unlike attention blocks, Mamba states are self-contained: a later
-        # state is reusable without the earlier ones. Return them latest first:
-        # the coordinator frees each group's list in reverse order, so earlier
-        # states are evicted first and the latest one, which a next turn
-        # resumes from, stays cached the longest.
-        entries.sort(key=lambda entry: entry[0], reverse=True)
-        return [block for _, block in entries]
+        return super().pop_blocks_for_free(request_id)
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Get the number of tokens whose mamba state are not needed anymore. Mamba only

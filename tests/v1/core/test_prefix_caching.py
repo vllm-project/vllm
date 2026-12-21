@@ -8581,10 +8581,11 @@ def test_mamba_resumed_request_retains_only_prompt_checkpoints(
 
 
 @pytest.mark.parametrize("detached", [False, True])
-def test_mamba_checkpoints_evicted_earliest_first(detached):
-    """On free, a request's recurrent states are evicted earliest first, so the
-    latest one stays cached the longest, whether the retained checkpoint is
-    still in the request's table or a detached block."""
+def test_mamba_checkpoints_evicted_tail_first(detached):
+    """On free, a request's recurrent states are evicted tail first, like its
+    attention blocks, whether the retained checkpoint is still in the
+    request's table or a detached block. Reclaiming the tail keeps the shared
+    attention + Mamba prefix hit at the earlier state."""
     manager = _make_checkpoint_manager(detached, retention_interval=None)
     if detached:
         # A prefix hit at 32 in the table, and a detached checkpoint at 48
@@ -8613,9 +8614,18 @@ def test_mamba_checkpoints_evicted_earliest_first(detached):
 
     req.status = RequestStatus.FINISHED_ABORTED
     manager.free(req)
-    queue = manager.block_pool.free_block_queue.get_all_free_blocks()
+    pool = manager.block_pool
+    queue = pool.free_block_queue.get_all_free_blocks()
     for old, new in zip(earlier, latest):
-        assert queue.index(old) < queue.index(new)
+        assert queue.index(new) < queue.index(old)
+
+    # Reclaim up to the @48 tail: the @32 prefix stays hittable in every group.
+    reclaimed = pool.get_new_blocks(max(queue.index(b) for b in latest) + 1)
+    assert not any(block in reclaimed for block in earlier)
+    follow_up = make_request("2", prompt, _CKPT_BLOCK, sha256)
+    _, num_hit, _ = manager.get_computed_blocks(follow_up)
+    assert num_hit == 32
+    pool.free_blocks(reclaimed)
 
 
 def _ckpt_steps_all(manager: KVCacheManager, reqs: list[Request], end: int) -> None:
@@ -8727,13 +8737,16 @@ def test_mamba_checkpoint_sharing_preserves_free_blocks(already_retained):
     reclaimed = pool.get_new_blocks(1)
     assert reclaimed == [cached]
     pool.free_blocks(reclaimed)
-    pool.free_blocks(mamba.pop_blocks_for_free(request.request_id))
+    request.status = RequestStatus.FINISHED_STOPPED
+    manager.free(request)
+    assert own.ref_cnt == 0
     _assert_ref_cnts_balanced(manager)
 
 
 def test_mamba_decode_checkpoint_outlives_retained_prompt_checkpoint():
     """After decode has retired (nulled) the leading table slots, the latest
-    state is still evicted after the earlier retained prompt checkpoint."""
+    state is still evicted before the earlier retained prompt checkpoint, at
+    its table position."""
     manager = _make_checkpoint_manager(detached=False)
     prompt = [i for i in range(3) for _ in range(_CKPT_BLOCK)] + [3] * 4  # 52
     req = make_request("0", prompt, _CKPT_BLOCK, sha256)
@@ -8750,7 +8763,7 @@ def test_mamba_decode_checkpoint_outlives_retained_prompt_checkpoint():
     decode_ckpt = _checkpoint_blocks(manager, req, 64)
     queue = manager.block_pool.free_block_queue.get_all_free_blocks()
     for old, new in zip(prompt_ckpt, decode_ckpt):
-        assert queue.index(old) < queue.index(new)
+        assert queue.index(new) < queue.index(old)
 
 
 def test_mamba_retained_checkpoint_not_shared_inside_a_block():
