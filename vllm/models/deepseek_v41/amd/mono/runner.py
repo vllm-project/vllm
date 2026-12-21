@@ -27,7 +27,7 @@ from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
-from .common.arch import GFX942
+from .common.arch import GFX942, k2_ctas
 from .common.grid import BLOCKS
 from .common.numa import numa_k
 from .layer import (
@@ -47,6 +47,7 @@ from .layer import (
 )
 from .stages.dims import Dims as MoeDims
 from .stages.moe_shape import EXPERTS, TOPK
+from .weights942 import check_fold_bases, folded
 
 __all__ = ["BLOCKS", "MAX_TOKENS", "AttnWeights", "DSV41MonoLayer", "MonoLayerWeights"]
 
@@ -184,6 +185,8 @@ class MonoLayerWeights:
     sgu_s: torch.Tensor  # [2 inter / 32, 160] E8M0
     sw2: torch.Tensor  # shared down [5120, inter] e4m3
     sw2_s: torch.Tensor
+    # gfx942: the fold bases of a folded w13 (`weights942.fold_copy`)
+    w13_bases: torch.Tensor | None = None
 
     def check(self, tp: int, experts: int = EXPERTS) -> None:
         """The MoE's tensors: `experts` routed experts (384; the DSpark draft's
@@ -213,9 +216,12 @@ class MonoLayerWeights:
         """The MoE's tensors on gfx942, at TP4 or TP8, which are the copies that
         `weights942` makes. The routed experts have their real intermediate
         width without the loader's padding, as FP4 bytes in `fp4_tile_major`
-        order and E8M0 codes a row each. The shared expert is FNUZ bytes from
-        `linear_copy`, with K padded to a multiple of 128. `experts` is 384
-        for the target layers and 128 for the DSpark draft layers."""
+        order and E8M0 codes a row each. A whole layer's folded w13
+        (`weights942.folded`) has its fold bases right past its codes, where
+        K2 reads them; no other layer has any. The shared expert is FNUZ
+        bytes from `linear_copy`, with K padded to a multiple of 128.
+        `experts` is 384 for the target layers and 128 for the DSpark draft
+        layers."""
         d, u8 = MoeDims(tp), torch.uint8
         inter, kp = d.inter_real, -(-d.sh_inter // 128) * 128
         want = {
@@ -230,7 +236,14 @@ class MonoLayerWeights:
             "sw2": ((HIDDEN, kp), u8),
             "sw2_s": ((HIDDEN // 32, kp // 32), u8),
         }
+        # K2 reads the fold encoding; an FFN launch's layer keeps the plain copy
+        if self.attn is not None and folded(inter):
+            assert self.w13_bases is not None, "MoE w13: K2 reads the folded copy"
+        else:
+            assert self.w13_bases is None, "MoE w13: a folded copy, want the plain one"
         _check_tensors(self, "MoE", want)
+        if self.w13_bases is not None:
+            check_fold_bases(self.w13_s, self.w13_bases)
 
 
 class DSV41MonoLayer:
@@ -253,7 +266,7 @@ class DSV41MonoLayer:
         merge_widths: tuple[int, ...] = (),
     ):
         _ensure_writable_flydsl_cache()
-        from .common.peer_memory import PeerBuffer
+        from .common.peer_memory import MonoUnsupported, PeerBuffer, tp_agree
 
         self.tp, self.rank = tp, rank
         # A timeline runner builds K1 and K2 with clock stamps. Each CTA
@@ -262,7 +275,29 @@ class DSV41MonoLayer:
         # a profiling script reads them after a step.
         self.timeline = timeline
         self.tl1 = torch.zeros(BLOCKS, FRONT_POINTS, dtype=torch.int64, device=device)
-        self.tl2 = torch.zeros(BLOCKS, K2_POINTS, dtype=torch.int64, device=device)
+        # a record a CTA of K2 (`arch.k2_ctas`)
+        ctas = k2_ctas(tp)
+        # K2's grid follows this rank's GPUs (`plan.one_cta_a_cu`: every one
+        # it is given an MI300X), and the fast build's attention all-reduce
+        # is its own: every rank has it or none. Ranks given the same GPUs
+        # agree; this refuses a group whose ranks are given different ones.
+        fast = ctas != BLOCKS
+        if (
+            GFX942
+            and tp == 8
+            and not (tp_agree(fast, group) or tp_agree(not fast, group))
+        ):
+            raise MonoUnsupported(
+                "the TP ranks' GPUs differ: K2's one-CTA-a-CU build needs "
+                "an MI300X on every rank or on none"
+            )
+        if ctas != BLOCKS:
+            logger.info_once(
+                "DSv4.1 mono decode: K2 on %d CTAs, one a CU (the gfx942 TP8 "
+                "fast build)",
+                ctas,
+            )
+        self.tl2 = torch.zeros(ctas, K2_POINTS, dtype=torch.int64, device=device)
         # The FFN launch uses K2's record layout from the seam point on, plus
         # its own start at point 0.
         self.tl3 = torch.zeros(BLOCKS, K2_POINTS, dtype=torch.int64, device=device)
@@ -279,7 +314,7 @@ class DSV41MonoLayer:
         self.plain_fp8_kv = plain_fp8_kv
         self.d = Dims(tp)
         dev = self.device = torch.device(device)
-        self._scratch: dict[tuple[int, bool, bool, int], torch.Tensor] = {}
+        self._scratch: dict[tuple[int, bool, bool, int, int], torch.Tensor] = {}
         # [epoch, -, -, -, a mark per CTA, the MoE's counters]
         self.epoch = torch.zeros(EPOCH_WORDS, dtype=torch.int32, device=dev)
         # K1's rotated q, K2's input: bf16 rows, or with plain_fp8_kv e4m3 rows of
@@ -389,14 +424,17 @@ class DSV41MonoLayer:
         tuned: bool = False,
         front: bool = False,
         ug_groups: int | None = None,
+        ctas: int = 0,
     ) -> torch.Tensor:
         """Step width `tokens`'s scratch: a width's layout has memory of its own
         (`layer.scratch_layout`), and so has a tuned build's. Allocated at the
         width's first step, which is eager: vLLM runs every graph's batch
         eagerly before capturing it. `ug_groups`: the build's FP4 groups an ug
-        task (its layout's; default the width's)."""
+        task (its layout's; default the width's). `ctas`: the build's
+        (`MonoBuild.ctas`; default K2's)."""
         ug = self.ug_of(tokens) if ug_groups is None else ug_groups
-        key = (tokens, tuned, front, ug)
+        ctas = ctas or k2_ctas(self.tp)
+        key = (tokens, tuned, front, ug, ctas)
         buf = self._scratch.get(key)
         if buf is None:
             if torch.cuda.is_current_stream_capturing():
@@ -405,7 +443,7 @@ class DSV41MonoLayer:
                     "a CUDA graph capture"
                 )
             n = scratch_bytes(
-                tokens, self.tp, self.experts, self.topk, ug, tuned, front
+                tokens, self.tp, self.experts, self.topk, ug, tuned, front, ctas
             )
             buf = torch.zeros(n + DUAL_EXTRA, dtype=torch.uint8, device=self.device)
             _calibrate_numa(buf, n)
@@ -810,7 +848,7 @@ class DSV41MonoLayer:
             w.sw2.data_ptr(),
             w.sw2_s.data_ptr(),
             out.data_ptr(),
-            self.scratch(M, ug_groups=2).data_ptr(),
+            self.scratch(M, ug_groups=2, ctas=BLOCKS).data_ptr(),
             self.peer.local,
             self.peer.addresses.data_ptr(),
             self.rank,

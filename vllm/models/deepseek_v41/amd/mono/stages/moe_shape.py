@@ -12,8 +12,9 @@ from dataclasses import dataclass, field
 
 import flydsl.expr as fx
 
+from vllm.models.deepseek_v41.amd.mono.common.arch import GFX942
 from vllm.models.deepseek_v41.amd.mono.common.grid import BLOCKS
-from vllm.models.deepseek_v41.amd.mono.common.plan import WAVES
+from vllm.models.deepseek_v41.amd.mono.common.plan import FAST_CTAS, WAVES
 from vllm.models.deepseek_v41.amd.mono.stages import moe_plan as mplan
 from vllm.models.deepseek_v41.amd.mono.stages.dims import UG_PART, Dims
 from vllm.models.deepseek_v41.amd.mono.stages.gemv import ROWS, TILE, token_tiles
@@ -56,6 +57,8 @@ class MoeBuild:
     ug_groups: int = 2
     # a tuned build's paths (``layer.MonoBuild.tuned``)
     tuned: bool = False
+    # the launch's CTAs (``layer.MonoBuild.ctas``)
+    ctas: int = BLOCKS
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +80,7 @@ class RouteShape:
     # the target's (48 rows +3 us; the runners pick)
     ug_groups: int = 2
     tuned: bool = False  # ``MoeBuild.tuned``
+    ctas: int = BLOCKS  # ``MoeBuild.ctas``
 
     @property
     def tp4_tuned(self) -> bool:
@@ -91,6 +95,12 @@ class RouteShape:
     def down_y(self) -> bool:
         """Down by queue units (`mplan.down_y`, `moe.run_down_y`)."""
         return mplan.down_y(self.tp, self.tokens, self.experts)
+
+    @property
+    def fast(self) -> bool:
+        """gfx942's fast build (`layer.MonoBuild.fast`): the MoE's paths for
+        its grid; w13 in the fold encoding (`weights942.moe_copies`)."""
+        return GFX942 and self.tp == 8 and self.ctas == FAST_CTAS
 
     @property
     def ug_parts(self) -> int:
@@ -247,5 +257,5 @@ class RouteShape:
 
 def route_shape(key: MoeBuild) -> RouteShape:
     return RouteShape(
-        key.experts, key.topk, key.tokens, key.tp, key.ug_groups, key.tuned
+        key.experts, key.topk, key.tokens, key.tp, key.ug_groups, key.tuned, key.ctas
     )

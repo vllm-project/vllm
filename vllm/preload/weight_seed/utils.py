@@ -56,7 +56,8 @@ def build_manifest(
             "shape": list(tensor.shape),
             "stride": list(tensor.stride()),
             "dtype": str(tensor.dtype).removeprefix("torch."),
-            "is_param": kinds[name] == "param",
+            "is_param": kinds[name] != "buffer",
+            "deferrable": kinds[name] == "deferrable_param",
         }
     manifest = {
         "storages": [

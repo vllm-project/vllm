@@ -171,15 +171,14 @@ pub struct RenderArgs {
     /// Public model names accepted by the API.
     #[arg(long, num_args = 0..)]
     served_model_name: Vec<String>,
-    /// Accept any requested model name. Like Python, it is set only through
-    /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
+    /// Accept any requested model name. Replaces the deprecated
+    /// `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0"
+        default_missing_value = "true",
+        num_args = 0..=1
     )]
     skip_model_name_validation: bool,
     /// Select the tool-call parser. Use `auto` to infer from the model or
@@ -431,15 +430,14 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub override_generation_config: Map<String, Value>,
 
-    /// Maximum time to wait for the expected engines to register on the
-    /// frontend transport.
+    /// Maximum time to wait for each engine startup stage, model loading
+    /// included. No limit when not set.
     #[arg(
         long = "engine-ready-timeout-secs",
-        env = "VLLM_ENGINE_READY_TIMEOUT_S",
-        default_value_t = default_engine_ready_timeout_secs()
+        env = "VLLM_ENGINE_READY_TIMEOUT_S"
     )]
-    #[serde(default = "default_engine_ready_timeout_secs")]
-    pub engine_ready_timeout_secs: u64,
+    #[serde(default)]
+    pub engine_ready_timeout_secs: Option<u64>,
 
     /// Select the tool call parser depending on the model that you're using.
     /// Use `auto` to infer from the model or `none` to disable parsing.
@@ -822,11 +820,10 @@ pub struct SharedRuntimeArgs {
     pub disable_request_id_randomization: bool,
 
     /// Keep the API server running after the engine becomes permanently
-    /// unhealthy. Like Python, it is set only through
-    /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`.
+    /// unhealthy. Replaces the deprecated
+    /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         action = ArgAction::Set,
         value_parser = parse_int_flag,
@@ -849,15 +846,14 @@ pub struct SharedRuntimeArgs {
     pub http_max_request_body_size: Option<usize>,
 
     /// Accept any requested model name, served by the base model unless it
-    /// names a loaded LoRA adapter. Like Python, it is set only through
-    /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
+    /// names a loaded LoRA adapter. Replaces the deprecated
+    /// `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0"
+        default_missing_value = "true",
+        num_args = 0..=1,
     )]
     #[serde(default)]
     pub skip_model_name_validation: bool,
@@ -1036,10 +1032,9 @@ impl FrontendConfig {
 }
 
 impl SharedRuntimeArgs {
-    /// Maximum time to wait for the expected engines to register on the
-    /// frontend transport.
-    pub fn ready_timeout(&self) -> Duration {
-        Duration::from_secs(self.engine_ready_timeout_secs)
+    /// Maximum time to wait for each engine startup stage, if set.
+    pub fn ready_timeout(&self) -> Option<Duration> {
+        self.engine_ready_timeout_secs.map(Duration::from_secs)
     }
 
     /// Maximum time to wait for active requests to drain during shutdown.
@@ -1370,10 +1365,6 @@ pub enum FingerprintModeArg {
     Hash,
     Custom,
     None,
-}
-
-fn default_engine_ready_timeout_secs() -> u64 {
-    600
 }
 
 fn default_enable_log_deltas() -> bool {
@@ -1740,13 +1731,17 @@ impl ServeArgs {
     /// resolve `--max-model-len`, the frontend parses it itself, so `auto` is
     /// rejected.
     pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
-        self.managed_engine
-            .max_model_len
-            .as_deref()
+        let max_model_len = self.managed_engine.max_model_len.as_deref();
+        max_model_len
             .and_then(parse_human_readable_int)
             .and_then(|n| u32::try_from(n).ok())
             .and_then(NonZeroU32::new)
-            .context("remote --max-model-len must be a positive token count")
+            .with_context(|| {
+                format!(
+                    "remote --max-model-len must be a positive token count, got `{}`",
+                    max_model_len.unwrap_or_default()
+                )
+            })
     }
 
     pub(super) fn to_engine_core_config(
