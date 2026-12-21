@@ -11,12 +11,17 @@ def _min_p_kernel(
     logits_stride,
     expanded_idx_mapping_ptr,
     min_p_ptr,
+    num_req_states,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
-    min_p = tl.load(min_p_ptr + req_state_idx).to(tl.float32)
+    in_bounds = (req_state_idx >= 0) & (req_state_idx < num_req_states)
+    req_state_idx = tl.where(in_bounds, req_state_idx, 0)
+    min_p = tl.load(
+        min_p_ptr + req_state_idx, mask=in_bounds, other=0.0
+    ).to(tl.float32)
     if min_p == 0.0:
         return
 
@@ -55,6 +60,7 @@ def apply_min_p(
         logits.stride(0),
         expanded_idx_mapping,
         min_p,
+        min_p.shape[0],
         vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
     )
