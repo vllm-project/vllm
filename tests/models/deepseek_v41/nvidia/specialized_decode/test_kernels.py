@@ -252,6 +252,39 @@ def _fma_finalize(rows: torch.Tensor, permuted: torch.Tensor, weights: torch.Ten
     return out.to(torch.bfloat16)
 
 
+@pytest.mark.parametrize("rows", [8, 16])
+def test_deferred_experts_padded_replay(experts, rows):
+    """Changing the number of live rows on replay must preserve logical slots."""
+    gemm = _gemm(experts)
+    generator = torch.Generator().manual_seed(rows)
+    x = torch.randn(rows, HIDDEN, generator=generator).to(DEVICE, torch.bfloat16)
+    ids = _routing(rows, generator)
+    weights = torch.randn(rows, TOP_K, generator=generator).softmax(-1).to(DEVICE)
+    graph, out = _capture(lambda: gemm.try_run_deferred(x, ids, weights))
+    assert out is not None
+    for live in (rows - 1, rows):
+        ids.copy_(_routing(rows, generator))
+        ids[live:] = -1
+        weights.copy_(torch.randn(rows, TOP_K, generator=generator).softmax(-1))
+        weights[live:] = 0
+        graph.replay()
+        assert torch.all(out.expanded_idx_to_permuted_idx[live:] == -1)
+        reference = gemm.route(x[:live], ids[:live], weights[:live])
+        actual = out.gemm2_permuted[out.expanded_idx_to_permuted_idx[:live].long()]
+        assert torch.equal(actual, _flashinfer_experts(experts, reference))
+        assert torch.equal(out.expert_weights, weights)
+
+
+def test_deferred_experts_decline_incompatible_router(experts):
+    gemm = _gemm(experts)
+    x = torch.zeros(8, HIDDEN, device=DEVICE, dtype=torch.bfloat16)
+    ids = torch.zeros(8, TOP_K, device=DEVICE, dtype=torch.int32)
+    weights = torch.ones_like(ids, dtype=torch.float32)
+    assert gemm.try_run_deferred(x, ids, weights.bfloat16()) is None
+    assert gemm.try_run_deferred(x, ids[:, :-1], weights[:, :-1]) is None
+    assert gemm.try_run_deferred(x, ids, weights.T.contiguous().T) is None
+
+
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
 @pytest.mark.parametrize(
     ("rows", "pool_size"),

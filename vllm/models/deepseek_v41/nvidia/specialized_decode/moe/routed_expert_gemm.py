@@ -213,6 +213,22 @@ class RoutedExpertGemm:
             and runner.routed_experts.w13_weight.data_ptr() == self.w13.data_ptr()
         )
 
+    def try_run_deferred(
+        self,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> UnfinalizedMoEOutput | None:
+        # The mHC boundary reads a dense FP32 weight for each routed slot.
+        if (
+            topk_ids.shape != (x.size(0), self.top_k)
+            or topk_weights.shape != topk_ids.shape
+            or topk_weights.dtype != torch.float32
+            or not topk_weights.is_contiguous()
+        ):
+            return None
+        return self.gemms(self.route(x, topk_ids, topk_weights))
+
     def route(
         self,
         x: torch.Tensor,
