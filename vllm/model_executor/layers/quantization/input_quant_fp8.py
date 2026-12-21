@@ -6,6 +6,7 @@ import torch.nn.functional as F
 
 from vllm import _custom_ops as ops
 from vllm._aiter_ops import rocm_aiter_ops
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
@@ -122,6 +123,8 @@ class QuantFP8(CustomOp):
             and scale_ub.numel() == 1
         )
 
+        if scale is None:
+            scale = self._padding_masked_scale(x)
         return ops.scaled_fp8_quant(
             x,
             scale,
@@ -151,6 +154,8 @@ class QuantFP8(CustomOp):
         if use_aiter_per_group_quant:
             return rocm_aiter_ops.group_fp8_quant(x, self.group_size)
         if use_aiter_per_tensor_quant:
+            if scale is None:
+                scale = self._padding_masked_scale(x)
             return rocm_aiter_ops.per_tensor_quant(x, _FP8_DTYPE, scale)
         if use_aiter_per_token_quant:
             return rocm_aiter_ops.per_token_quant(x, _FP8_DTYPE, scale)
@@ -200,32 +205,15 @@ class QuantFP8(CustomOp):
         )
 
         if scale is None:
+            scale = self._padding_masked_scale(x)
+        if scale is None:
             if self.group_shape == GroupShape.PER_TOKEN:
                 x_max = x.abs().amax(dim=-1)
                 x_max = x_max.unsqueeze(-1).to(torch.float32)
                 if scale_ub is not None:
                     x_max = x_max.clamp(max=scale_ub)
             else:
-                # Max over non-padding rows only for dynamic per-tensor FP8.
-                from vllm.model_executor.layers.fused_moe.router.base_router import (
-                    get_moe_padding_mask,
-                )
-
-                num_tokens = x.numel() // x.shape[-1]
-                row_is_padding = get_moe_padding_mask(num_tokens)
-                if row_is_padding is None:
-                    x_max = x.abs().max().unsqueeze(-1).to(torch.float32)
-                else:
-                    # masked_fill keeps a static shape (torch.compile-safe)
-                    # and zeros NaN/Inf padding without NaN*0.
-                    rows = x.reshape(num_tokens, x.shape[-1])
-                    x_max = (
-                        rows.masked_fill(row_is_padding.unsqueeze(-1), 0.0)
-                        .abs()
-                        .max()
-                        .unsqueeze(-1)
-                        .to(torch.float32)
-                    )
+                x_max = x.abs().max().unsqueeze(-1).to(torch.float32)
 
             scale = (x_max / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR)
         else:
@@ -248,6 +236,21 @@ class QuantFP8(CustomOp):
             out = F.pad(out, (0, 0, 0, padding), "constant", 0.0)
 
         return out, scale
+
+    def _padding_masked_scale(self, x: torch.Tensor) -> torch.Tensor | None:
+        """Dynamic per-tensor scale over the non-padding rows of x.
+
+        CUDA graph padding rows hold undefined values, which must not set the
+        scale shared with the real tokens. None when no padding mask matches x.
+        """
+        if not self.group_shape.is_per_tensor() or not is_forward_context_available():
+            return None
+        is_padding = get_forward_context().is_padding
+        if is_padding is None or is_padding.shape[0] != x.shape[0]:
+            return None
+        row_max = torch.linalg.vector_norm(x, float("inf"), dim=-1)
+        x_max = row_max.masked_fill(is_padding, 0.0).max().to(torch.float32)
+        return (x_max / _FP8_MAX).clamp(min=_FP8_MIN_SCALING_FACTOR).view(1)
 
     def _quantize_group_native(
         self, x: torch.Tensor

@@ -811,8 +811,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C, ops) {
 
   // Compute dynamic-per-tensor FP8 quantized tensor and scaling factor.
   ops.def(
-      "dynamic_scaled_fp8_quant(Tensor! result, Tensor input, Tensor! scale, "
-      "Tensor? row_is_padding=None) -> "
+      "dynamic_scaled_fp8_quant(Tensor! result, Tensor input, Tensor! scale) "
+      "-> "
       "()");
 
   // Compute dynamic-per-token FP8 quantized tensor and scaling factor.
