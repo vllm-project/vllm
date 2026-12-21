@@ -367,7 +367,7 @@ Mooncake RDMA and requires `--seed-token`.
 `--load-format model_share` copies a running `vllm serve` engine's weights
 over Mooncake RDMA without a daemon. Setting `--model-share-config.peers`
 auto-selects `model_share` when `--load-format` is `auto`; engines export
-after loading (`export=true`) on `port + device_index` by default (or
+after warmup (`export=true`) on `port + device_index` by default (or
 `port + (rank % ranks_per_node)` when `ranks_per_node` is set).
 
 ```bash

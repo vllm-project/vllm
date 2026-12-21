@@ -696,12 +696,10 @@ class Worker(WorkerBase):
             )
 
         if not load_dummy_weights and self.vllm_config.model_share_config is not None:
-            model = self.model_runner.get_model()
             engine = ModelShareEngine.from_config(self.vllm_config)
-            engine.pull_warmup_caches(model)
+            engine.pull_warmup_caches(self.model_runner.get_model())
             if self.vllm_config.model_share_config.export:
                 self.model_share_engine = engine
-                self.model_share_engine.share(model)
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
@@ -1320,7 +1318,9 @@ class Worker(WorkerBase):
         wait_for_async_model_load(self.model_runner.model)
 
         if model_share_engine := getattr(self, "model_share_engine", None):
-            model_share_engine.push_warmup_caches(self.model_runner.model)
+            model = self.model_runner.get_model()
+            model_share_engine.push_warmup_caches(model)
+            model_share_engine.share(model)
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
