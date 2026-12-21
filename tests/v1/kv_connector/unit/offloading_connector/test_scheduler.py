@@ -10311,7 +10311,12 @@ def test_sibling_loaded_prefix_starts_store_after_prefix(request_runner):
     # The first two prompt chunks were computed on the prefill instance and
     # loaded here by a sibling connector, not by this connector's lookup.
     req.num_computed_tokens = 2 * tokens_per_chunk
-    req_status.num_locally_computed_tokens = 0
+    assert req.prefill_stats is not None
+    req.prefill_stats.set(
+        num_prompt_tokens=prompt_chunks * tokens_per_chunk,
+        num_local_cached_tokens=0,
+        num_external_cached_tokens=2 * tokens_per_chunk,
+    )
     group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
 
     output = SchedulerOutput.make_empty()
