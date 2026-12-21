@@ -689,6 +689,20 @@ class SingleTypeKVCacheManager(ABC):
         self.num_cached_block[request.request_id] = num_full_blocks
 
     @classmethod
+    def lookup_block_window(
+        cls,
+        manager_config: ManagerConfig,
+        block_size: int,
+        alignment_tokens: int | None,
+        retention_interval: int | None,
+    ) -> range | None:
+        """Return the suffix of each alignment interval to probe, in blocks.
+
+        `block_size` includes DCP scaling. `None` means probe all blocks.
+        """
+        return None
+
+    @classmethod
     def reachable_block_mask(
         cls,
         start_block: int,
@@ -1316,6 +1330,25 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
                     computed.pop()
         hit_length = len(computed_blocks[0]) * block_size
         return computed_blocks, hit_length
+
+    @classmethod
+    def lookup_block_window(
+        cls,
+        manager_config: ManagerConfig,
+        block_size: int,
+        alignment_tokens: int | None,
+        retention_interval: int | None,
+    ) -> range | None:
+        if (
+            retention_interval != 0
+            or alignment_tokens is None
+            or alignment_tokens % block_size
+        ):
+            return None
+        # Replay and shared-prefix boundaries round down to the alignment.
+        period = alignment_tokens // block_size
+        need = cdiv(cls.sliding_window_reach(manager_config), block_size)
+        return range(period - need, period) if need < period else None
 
     @classmethod
     def reachable_block_mask(

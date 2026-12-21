@@ -132,6 +132,8 @@ class ConnectMsg:
             on, keyed by wire name (see
             DataTransport.connect_compat_fields). A key absent from the dict
             means the peer runs that field's absent_default.
+        RETENTION_INTERVAL: Optional prefix cache retention interval in tokens.
+            Missing or null means the peer may store any chunk.
     """
 
     TYPE = "connect"
@@ -143,6 +145,7 @@ class ConnectMsg:
     CONFIG_FINGERPRINT = "config_fingerprint"
     HASH_SEED = "hash_seed"
     TRANSPORT_COMPAT = "transport_compat"
+    RETENTION_INTERVAL = "retention_interval_v1"
 
     @staticmethod
     def validate(msg: dict) -> None:
@@ -155,6 +158,9 @@ class ConnectMsg:
         _require(msg, ConnectMsg.HASH_SEED, str)
         if ConnectMsg.TRANSPORT_COMPAT in msg:
             _require(msg, ConnectMsg.TRANSPORT_COMPAT, dict)
+        interval = msg.get(ConnectMsg.RETENTION_INTERVAL)
+        if interval is not None and (type(interval) is not int or interval < 0):
+            raise ValueError(f"invalid retention interval: {interval!r}")
 
 
 class ConnectAckMsg:

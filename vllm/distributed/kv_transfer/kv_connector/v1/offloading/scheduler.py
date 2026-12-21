@@ -62,6 +62,7 @@ from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     GPULoadStoreSpec,
     LoadStoreSpec,
+    LookupPolicy,
     LookupResult,
     OffloadingEvent,
     OffloadingManager,
@@ -313,6 +314,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Bound by the connector once the scheduler's KV cache manager exists.
         self._core_block_ids: Callable[[ReqId], tuple[list[int], ...]] | None = None
         self._lookup_groups = self._full_attention_groups + self._sliding_window_groups
+        self._lookup_windows = tuple(
+            group.manager_cls.lookup_block_window(
+                group.manager_config,
+                group.tokens_per_block,
+                self.config.alignment_tokens,
+                self.config.retention_interval,
+            )
+            for group in self.config.kv_group_configs
+        )
         self._mamba_align_size: int | None = resolve_mamba_align_size(
             spec, kv_cache_config
         )
@@ -557,6 +567,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         initial_window_size: int | None = None,
         *,
         probe: _LookupProbe,
+        start_chunk_idx: int = 0,
+        lookup_window: range | None = None,
     ) -> int | None:
         """Return the end index (in `keys`) of the last run of
         `sliding_window_size` consecutive hits, scanning from the end.
@@ -565,7 +577,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
         defer_lookup = False
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
-        for idx in range(len(keys) - 1, -1, -1):
+        first_run_start = len(keys) - required_window
+        idx = len(keys)
+        while idx > 0:
+            idx -= 1
+            if lookup_window is not None and idx < first_run_start:
+                # Skip only whole chunks in the gap before the next window.
+                # A chunk straddling either edge must still be probed.
+                blocks = self.config.blocks_per_chunk
+                offset = (start_chunk_idx + idx + 1) * blocks % lookup_window.stop
+                if blocks <= offset <= lookup_window.start:
+                    consecutive_hits = 0
+                    required_window = sliding_window_size
+                    idx -= offset // blocks
+                    if idx < 0:
+                        break
             match _manager_lookup(self, keys[idx], req_context, probe=probe):
                 case LookupResult.HIT:
                     probe.readable_keys.add(keys[idx])
@@ -635,6 +661,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_hit_tokens: int = 0
         defer_lookup = False
         lookup_groups = self._lookup_groups
+        lookup_policy = req_status.offloading_context.lookup_policy
         for state in req_status.group_states:
             state.lookup_hit_end_chunk_idx = 0
 
@@ -742,6 +769,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         req_context,
                         initial_window,
                         probe=probe,
+                        start_chunk_idx=start_chunk_idx,
+                        lookup_window=(
+                            self._lookup_windows[config_group_idx]
+                            if lookup_policy is LookupPolicy.LOCAL_RETENTION
+                            else None
+                        ),
                     )
                 if num_hit_chunks == 0:
                     return 0, full_attention_hit_boundary

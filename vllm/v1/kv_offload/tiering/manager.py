@@ -36,6 +36,7 @@ from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     LoadStoreSpec,
+    LookupPolicy,
     LookupResult,
     OffloadingEvent,
     OffloadingManager,
@@ -1831,11 +1832,14 @@ class TieringOffloadingManager(OffloadingManager):
         Record request-level and cascade opt-out decisions separately.
         """
         state = RequestState(req_context=req_context)
+        lookup_policy = LookupPolicy.LOCAL_RETENTION
         self._metrics.on_new_request(req_context)
         for tier_idx, tier in enumerate(self.secondary_tiers):
             if tier_idx == exclude_tier_idx:
                 continue
             tier_ctx = tier.on_new_request(req_context)
+            if tier_ctx.lookup_policy is LookupPolicy.ALL:
+                lookup_policy = LookupPolicy.ALL
             if not tier_ctx.receives_stores:
                 if state.skip_cascade_tiers is None:
                     state.skip_cascade_tiers = set()
@@ -1852,7 +1856,7 @@ class TieringOffloadingManager(OffloadingManager):
             if state.request_level_tiers
             else OffloadPolicy.CHUNK_LEVEL
         )
-        return RequestOffloadingContext(policy=policy)
+        return RequestOffloadingContext(policy=policy, lookup_policy=lookup_policy)
 
     @override
     def on_request_finished(

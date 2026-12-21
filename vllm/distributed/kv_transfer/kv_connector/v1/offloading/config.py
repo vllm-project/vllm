@@ -355,6 +355,7 @@ def build_offloading_config(
         cache=OffloadingCacheConfig(
             tokens_per_hash=tokens_per_hash,
             blocks_per_chunk=blocks_per_chunk,
+            retention_interval=vllm_config.cache_config.prefix_cache_retention_interval,
         ),
         parallel=OffloadingParallelConfig(
             rank=parallel_config.rank,

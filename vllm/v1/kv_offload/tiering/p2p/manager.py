@@ -20,6 +20,7 @@ import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import get_none_hash_seed
 from vllm.v1.kv_offload.base import (
+    LookupPolicy,
     LookupResult,
     OffloadKey,
     OffloadPolicy,
@@ -363,6 +364,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # before init_none_hash runs, and a non-cryptographic hash algorithm
         # seeds NONE_HASH randomly, so the value is only known afterwards.
         self._hash_seed: str | None = None
+        self._retention_interval = offloading_spec.config.cache.retention_interval
         if host is None:
             host = envs.VLLM_P2P_SIDE_CHANNEL_HOST
         if port is None:
@@ -537,10 +539,18 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             )
             if session is None:
                 self._failed_req_ids.add(req_context.req_id)
+            # A pending handshake or an older peer cannot confirm retention.
+            if (
+                session is None
+                or not session.ready
+                or session.peer_retention_interval != self._retention_interval
+            ):
+                context.lookup_policy = LookupPolicy.ALL
         dest = _parse_dest(req_context.kv_transfer_params)
         if dest is not None and dest.kv_request_id:
-            return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
-        return SecondaryTierRequestContext(receives_stores=dest is not None)
+            context.policy = OffloadPolicy.REQUEST_LEVEL
+        context.receives_stores = dest is not None
+        return context
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:
@@ -944,6 +954,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 transport=self._data,
                 local_block_len=self._data.block_len,
                 local_hash_seed=self._get_hash_seed(),
+                retention_interval=self._retention_interval,
                 conn=conn,
             )
         except Exception:
@@ -1014,6 +1025,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                     transport=self._data,
                     local_block_len=self._data.block_len,
                     local_hash_seed=self._get_hash_seed(),
+                    retention_interval=self._retention_interval,
                     conn=conn,
                 )
                 logger.info(
