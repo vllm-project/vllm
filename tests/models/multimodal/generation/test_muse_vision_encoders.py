@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from functools import partial
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -14,13 +15,23 @@ from transformers import MuseGlimmerConfig
 
 import vllm.utils.gpu_sync_debug as gpu_sync_debug
 from vllm.model_executor.models.muse_glimmer import (
+    _MAX_VIDEO_GROUPS_PER_CHUNK,
     MuseGlimmerForCausalLM,
+    MuseGlimmerMultiModalProcessor,
+    MuseGlimmerVisionAdapter,
     MuseGlimmerVisionEncoder,
 )
 from vllm.models.muse_spark.common.vision import (
     NaViT,
     _get_sparse_attention_perm,
     _seqlens_to_cu_seqlens,
+)
+from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
+    MultiModalFieldElem,
+    MultiModalFlatField,
+    MultiModalKwargsItem,
+    PlaceholderRange,
 )
 from vllm.platforms import current_platform
 from vllm.sampling_params import SamplingParams
@@ -434,3 +445,197 @@ def test_navit_has_no_gpu_sync(monkeypatch, default_vllm_config, dist_init) -> N
     features = _check_without_gpu_sync(monkeypatch, navit, visions)
 
     assert features.shape == (60 // 4 + 2 * 16 // 4, 32)
+
+
+def _make_glimmer_split_processor(
+    merge_size: int = 2,
+    video_compression_ratio: int = 1,
+) -> MuseGlimmerMultiModalProcessor:
+    config = MuseGlimmerConfig(
+        vision_config=dict(
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            merge_size=merge_size,
+            pos_emb_height=4,
+            pos_emb_width=4,
+        ),
+        out_hidden_size=64 * merge_size**2,
+        projector_hidden_size=32,
+    )
+    pool_factor = int(video_compression_ratio**0.5)
+    info = SimpleNamespace(
+        get_hf_config=lambda: config,
+        get_video_compression_ratio=lambda: (video_compression_ratio, pool_factor),
+        _get_effective_mm_processor_kwargs=lambda _: {
+            "videos_kwargs": {"max_video_frame_tokens": 256}
+        },
+        ctx=SimpleNamespace(
+            get_mm_config=lambda: SimpleNamespace(mm_hasher_algorithm="blake3")
+        ),
+    )
+    proc = MuseGlimmerMultiModalProcessor.__new__(MuseGlimmerMultiModalProcessor)
+    proc.info = info
+    return proc
+
+
+def test_glimmer_split_video_item_preserves_placeholders_and_hashes() -> None:
+    proc = _make_glimmer_split_processor(merge_size=2, video_compression_ratio=1)
+    num_groups = _MAX_VIDEO_GROUPS_PER_CHUNK * 2 + 4
+    grid_h, grid_w = 4, 4
+    patches_per_group = grid_h * grid_w
+    tokens_per_group = patches_per_group // 4
+
+    pv = torch.arange(num_groups * patches_per_group * 8, dtype=torch.bfloat16).view(
+        num_groups * patches_per_group, 8
+    )
+    grid_thw = torch.tensor([num_groups, grid_h, grid_w], dtype=torch.long)
+    timestamps = torch.arange(num_groups, dtype=torch.float32) * 0.5
+    item = MultiModalKwargsItem(
+        {
+            "pixel_values_videos": MultiModalFieldElem(
+                data=pv,
+                field=MultiModalFlatField(slices=[slice(0, pv.shape[0])]),
+            ),
+            "video_grid_thw": MultiModalFieldElem(
+                data=grid_thw,
+                field=MultiModalBatchedField(keep_on_cpu=True),
+            ),
+            "video_group_timestamps": MultiModalFieldElem(
+                data=timestamps,
+                field=MultiModalFlatField(
+                    slices=[slice(0, timestamps.shape[0])], keep_on_cpu=True
+                ),
+            ),
+        }
+    )
+
+    # Simulate [<|vid_start|>, (Time: X.Xs, <video>*T, <|sep|>) * G]
+    mask: list[bool] = [False]
+    for _ in range(num_groups):
+        mask.extend([False, False])
+        mask.extend([True] * tokens_per_group)
+        mask.append(False)
+    placeholder = PlaceholderRange(
+        offset=10,
+        length=len(mask),
+        is_embed=torch.tensor(mask, dtype=torch.bool),
+    )
+
+    chunks = proc._split_mm_item("video", item, "parent_hash", placeholder)
+    assert chunks is not None
+    assert len(chunks) == 3
+    assert [int(c[0]["video_grid_thw"].data[0]) for c in chunks] == [
+        _MAX_VIDEO_GROUPS_PER_CHUNK,
+        _MAX_VIDEO_GROUPS_PER_CHUNK,
+        4,
+    ]
+
+    # Concatenated slices reproduce original tensors and don't alias parent storage.
+    rebuilt_pv = torch.cat([c[0]["pixel_values_videos"].data for c in chunks], dim=0)
+    rebuilt_ts = torch.cat([c[0]["video_group_timestamps"].data for c in chunks], dim=0)
+    assert torch.equal(rebuilt_pv, pv)
+    assert torch.equal(rebuilt_ts, timestamps)
+    assert chunks[0][0]["pixel_values_videos"].data.untyped_storage().data_ptr() != (
+        pv.untyped_storage().data_ptr()
+    )
+
+    # Hashes are distinct and deterministic.
+    hashes = [c[1] for c in chunks]
+    assert len(set(hashes)) == len(hashes)
+    chunks_again = proc._split_mm_item("video", item, "parent_hash", placeholder)
+    assert chunks_again is not None
+    assert [c[1] for c in chunks_again] == hashes
+
+    # Absolute embedding positions match the unsplit placeholder exactly.
+    orig_positions = [placeholder.offset + idx for idx, flag in enumerate(mask) if flag]
+    chunk_positions: list[int] = []
+    for _, _, rng in chunks:
+        chunk_mask = (
+            rng.is_embed.tolist() if rng.is_embed is not None else [True] * rng.length
+        )
+        chunk_positions.extend(
+            rng.offset + idx for idx, flag in enumerate(chunk_mask) if flag
+        )
+    assert chunk_positions == orig_positions
+
+    # Short video (<= _MAX_VIDEO_GROUPS_PER_CHUNK) is not split.
+    short_item = chunks[0][0]
+    assert proc._split_mm_item("video", short_item, "short_hash", chunks[0][2]) is None
+
+    # Unresized large-spatial groups (> max_video_frame_tokens per group)
+    # shrink groups_per_chunk so each chunk stays <= 8 * 256 = 2048 tokens.
+    large_h, large_w = 32, 64  # 2048 patches / 4 = 512 tokens/group -> 4 groups/chunk
+    large_groups = 10
+    large_pv = torch.zeros(large_groups * large_h * large_w, 8, dtype=torch.bfloat16)
+    large_item = MultiModalKwargsItem(
+        {
+            "pixel_values_videos": MultiModalFieldElem(
+                data=large_pv,
+                field=MultiModalFlatField(slices=[slice(0, large_pv.shape[0])]),
+            ),
+            "video_grid_thw": MultiModalFieldElem(
+                data=torch.tensor([large_groups, large_h, large_w], dtype=torch.long),
+                field=MultiModalBatchedField(keep_on_cpu=True),
+            ),
+        }
+    )
+    large_ph = PlaceholderRange(
+        offset=0, length=large_groups * (large_h * large_w // 4), is_embed=None
+    )
+    large_chunks = proc._split_mm_item("video", large_item, "large_hash", large_ph)
+    assert large_chunks is not None
+    assert [int(c[0]["video_grid_thw"].data[0]) for c in large_chunks] == [4, 4, 2]
+    assert all(c[2].get_num_embeds() <= 2048 for c in large_chunks)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_glimmer_split_video_chunks_match_unchunked_embeddings(
+    default_vllm_config, dist_init
+) -> None:
+    config = MuseGlimmerConfig(
+        vision_config=dict(
+            hidden_size=64,
+            intermediate_size=128,
+            num_attention_heads=4,
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            pos_emb_height=4,
+            pos_emb_width=4,
+        ),
+        out_hidden_size=256,
+        projector_hidden_size=32,
+    )
+    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
+        encoder = MuseGlimmerVisionEncoder(config)
+        adapter = MuseGlimmerVisionAdapter(config)
+        projection = torch.nn.Linear(config.projector_hidden_size, 128, bias=False)
+    host = MuseGlimmerForCausalLM.__new__(MuseGlimmerForCausalLM)
+    torch.nn.Module.__init__(host)
+    host.vision_encoder = encoder
+    host.vision_adapter = adapter
+    host.vision_projection = projection
+    host.text_config = SimpleNamespace(rms_norm_eps=1e-6)
+
+    num_groups = _MAX_VIDEO_GROUPS_PER_CHUNK * 2 + 2
+    grid_thw = torch.tensor([[num_groups, 4, 4]])
+    pv = _pixel_values(grid_thw, encoder)
+
+    with torch.no_grad():
+        unchunked = host._encode_pixel_values(pv, grid_thw)[0]
+        chunk_outputs = []
+        off = 0
+        for g_start in range(0, num_groups, _MAX_VIDEO_GROUPS_PER_CHUNK):
+            n_g = min(_MAX_VIDEO_GROUPS_PER_CHUNK, num_groups - g_start)
+            n_p = n_g * 16
+            chunk_outputs.append(
+                host._encode_pixel_values(
+                    pv[off : off + n_p], torch.tensor([[n_g, 4, 4]])
+                )[0]
+            )
+            off += n_p
+        chunked = torch.cat(chunk_outputs, dim=0)
+
+    torch.testing.assert_close(chunked, unchunked, rtol=1e-3, atol=1e-3)

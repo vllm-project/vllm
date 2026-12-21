@@ -1111,6 +1111,14 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         self.info = info
         self.dummy_inputs = dummy_inputs
+        # (id(cache), parent_hash) -> (prompt_updates, chunk_plan)
+        self._split_plan_cache: dict[
+            tuple[int, str],
+            tuple[
+                Sequence[ResolvedPromptUpdate],
+                list[tuple[str, int, int, torch.Tensor | None]],
+            ],
+        ] = {}
 
         self.data_parser = self.info.get_data_parser()
 
@@ -1520,9 +1528,14 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_data_items: MultiModalDataItems,
         mm_hashes: MultiModalHashes,
     ) -> tuple[MultiModalIsCached, MultiModalDataItems]:
-        mm_is_cached = {
-            modality: cache.is_cached(hashes) for modality, hashes in mm_hashes.items()
-        }
+        mm_is_cached = {}
+        for modality, hashes in mm_hashes.items():
+            if self._supports_mm_item_splitting(modality):
+                mm_is_cached[modality] = [
+                    self._is_split_item_cached(cache, item_hash) for item_hash in hashes
+                ]
+            else:
+                mm_is_cached[modality] = cache.is_cached(hashes)
 
         mm_missing_idxs = {
             modality: [
@@ -1789,6 +1802,15 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_missing_kwargs: MultiModalKwargsItems,
         mm_missing_prompt_updates: MultiModalPromptUpdates,
     ) -> tuple[MultiModalKwargsOptionalItems, MultiModalPromptUpdates]:
+        if any(self._supports_mm_item_splitting(m) for m in mm_hashes):
+            return self._merge_mm_kwargs_for_split(
+                cache,
+                mm_hashes=mm_hashes,
+                mm_is_cached=mm_is_cached,
+                mm_missing_kwargs=mm_missing_kwargs,
+                mm_missing_prompt_updates=mm_missing_prompt_updates,
+            )
+
         # A request can exceed the cache capacity. Retain local payloads before
         # inserting misses can evict hits that occur later in this request.
         cached_items = {
@@ -1855,6 +1877,76 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_prompt_updates = dict(merged_prompt_updates)
 
         return mm_kwargs, mm_prompt_updates
+
+    def _is_split_item_cached(
+        self,
+        cache: BaseMultiModalProcessorCache,
+        parent_hash: str,
+    ) -> bool:
+        entry = self._split_plan_cache.get((id(cache), parent_hash))
+        if entry is None:
+            return False
+        _, chunk_plan = entry
+        return all(cache.is_cached_item(ch) for ch, _, _, _ in chunk_plan)
+
+    def _record_split_plan(
+        self,
+        cache: BaseMultiModalProcessorCache,
+        parent_hash: str,
+        prompt_updates: Sequence[ResolvedPromptUpdate],
+        chunk_plan: list[tuple[str, int, int, torch.Tensor | None]],
+    ) -> None:
+        key = (id(cache), parent_hash)
+        self._split_plan_cache.pop(key, None)
+        self._split_plan_cache[key] = (prompt_updates, chunk_plan)
+        if len(self._split_plan_cache) > 4096:
+            self._split_plan_cache.pop(next(iter(self._split_plan_cache)))
+
+    def _merge_mm_kwargs_for_split(
+        self,
+        cache: BaseMultiModalProcessorCache,
+        mm_hashes: MultiModalHashes,
+        mm_is_cached: MultiModalIsCached,
+        mm_missing_kwargs: MultiModalKwargsItems,
+        mm_missing_prompt_updates: MultiModalPromptUpdates,
+    ) -> tuple[MultiModalKwargsOptionalItems, MultiModalPromptUpdates]:
+        """Defer all cache writes to a single coordinated pass in `apply()`
+        after item splitting so sender and receiver caches observe the same
+        prompt-order LRU eviction across mixed modalities.
+        """
+        merged_kwargs: dict[str, list[MultiModalKwargsItem | None]] = {
+            modality: [None] * len(hashes)
+            for modality, hashes in mm_hashes.items()
+            if hashes
+        }
+        merged_prompt_updates: dict[str, list[Sequence[ResolvedPromptUpdate]]] = {
+            modality: [()] * len(hashes)
+            for modality, hashes in mm_hashes.items()
+            if hashes
+        }
+
+        for modality, hashes in mm_hashes.items():
+            is_split = self._supports_mm_item_splitting(modality)
+            missing_items = zip(
+                mm_missing_kwargs.get(modality, []),
+                mm_missing_prompt_updates.get(modality, []),
+            )
+            for item_idx, item_hash in enumerate(hashes):
+                if mm_is_cached[modality][item_idx]:
+                    if is_split:
+                        updates = self._split_plan_cache[(id(cache), item_hash)][0]
+                    else:
+                        _, updates = cache.get_and_update_item(
+                            cache.get_cached_item(item_hash), item_hash
+                        )
+                else:
+                    kwargs, updates = next(missing_items)
+                    merged_kwargs[modality][item_idx] = kwargs
+                merged_prompt_updates[modality][item_idx] = [
+                    self._recompute_cached_prompt_update(u, item_idx) for u in updates
+                ]
+
+        return MultiModalKwargsItems(merged_kwargs), dict(merged_prompt_updates)
 
     def _apply_hf_processor(
         self,
@@ -2430,12 +2522,173 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
             for modality, placeholders in mm_placeholders.items()
         }
 
+        has_passthrough_data = any(
+            len(items.get_passthrough_data()) > 0
+            for items in inputs.mm_data_items.values()
+        )
+        split_cache = None if has_passthrough_data else inputs.cache
+        mm_kwargs, mm_hashes, mm_placeholder_ranges = self._maybe_split_mm_items(
+            mm_res.kwargs,
+            mm_res.hashes,
+            mm_res.prompt_updates,
+            mm_placeholder_ranges,
+            split_cache,
+        )
+
         return mm_input(
             prompt_token_ids=prompt_ids,
-            mm_kwargs=mm_res.kwargs,
-            mm_hashes=mm_res.hashes,
+            mm_kwargs=mm_kwargs,
+            mm_hashes=mm_hashes,
             mm_placeholders=mm_placeholder_ranges,
         )
+
+    def _supports_mm_item_splitting(self, modality: str) -> bool:
+        """Whether items of `modality` may be split into multiple independently
+        schedulable chunks at the end of `apply()`.
+        """
+        return False
+
+    def _split_mm_item(
+        self,
+        modality: str,
+        item: MultiModalKwargsItem,
+        mm_hash: str,
+        placeholder: PlaceholderRange,
+    ) -> list[tuple[MultiModalKwargsItem, str, PlaceholderRange]] | None:
+        """Optionally split one processed item into multiple independently
+        schedulable chunks. Return `None` to keep the item unsplit.
+        """
+        return None
+
+    def _maybe_split_mm_items(
+        self,
+        mm_kwargs: MultiModalKwargsOptionalItems,
+        mm_hashes: MultiModalHashes,
+        mm_prompt_updates: MultiModalPromptUpdates,
+        mm_placeholder_ranges: dict[str, list[PlaceholderRange]],
+        cache: BaseMultiModalProcessorCache | None,
+    ) -> tuple[
+        MultiModalKwargsOptionalItems,
+        MultiModalHashes,
+        dict[str, list[PlaceholderRange]],
+    ]:
+        split_modalities = [
+            modality
+            for modality in mm_kwargs
+            if self._supports_mm_item_splitting(modality)
+        ]
+        if not split_modalities:
+            return mm_kwargs, mm_hashes, mm_placeholder_ranges
+
+        new_kwargs: dict[str, list[MultiModalKwargsItem | None]] = {
+            modality: list(items) for modality, items in mm_kwargs.items()
+        }
+        new_hashes: dict[str, list[str]] = {
+            modality: list(hashes) for modality, hashes in mm_hashes.items()
+        }
+        new_placeholders: dict[str, list[PlaceholderRange]] = {
+            modality: list(ranges) for modality, ranges in mm_placeholder_ranges.items()
+        }
+        # Track prompt updates per output entry so non-split modalities preserve
+        # their prompt updates in cache when writing in the coordinated pass.
+        new_updates: dict[str, list[Sequence[ResolvedPromptUpdate]]] = {
+            modality: list(mm_prompt_updates.get(modality, [()] * len(items)))
+            for modality, items in new_kwargs.items()
+        }
+
+        for modality in split_modalities:
+            out_items: list[MultiModalKwargsItem | None] = []
+            out_hashes: list[str] = []
+            out_ranges: list[PlaceholderRange] = []
+            out_updates: list[Sequence[ResolvedPromptUpdate]] = []
+            mod_updates = mm_prompt_updates.get(
+                modality, [()] * len(new_kwargs[modality])
+            )
+            for item, item_hash, placeholder, item_updates in zip(
+                new_kwargs[modality],
+                new_hashes[modality],
+                new_placeholders[modality],
+                mod_updates,
+                strict=True,
+            ):
+                if item is None:
+                    # Cache hit reconstructed from split plan.
+                    assert cache is not None
+                    _, chunk_plan = self._split_plan_cache[(id(cache), item_hash)]
+                    for chunk_hash, rel_off, length, is_embed in chunk_plan:
+                        out_items.append(None)
+                        out_hashes.append(chunk_hash)
+                        out_ranges.append(
+                            PlaceholderRange(
+                                offset=placeholder.offset + rel_off,
+                                length=length,
+                                is_embed=is_embed,
+                            )
+                        )
+                        out_updates.append(())
+                    continue
+
+                resolved = self._split_mm_item(
+                    modality, item, item_hash, placeholder
+                ) or [(item, item_hash, placeholder)]
+                chunk_plan: list[tuple[str, int, int, torch.Tensor | None]] = []
+                for chunk_item, chunk_hash, chunk_range in resolved:
+                    out_items.append(chunk_item)
+                    out_hashes.append(chunk_hash)
+                    out_ranges.append(chunk_range)
+                    out_updates.append(())
+                    chunk_plan.append(
+                        (
+                            chunk_hash,
+                            chunk_range.offset - placeholder.offset,
+                            chunk_range.length,
+                            chunk_range.is_embed,
+                        )
+                    )
+                if cache is not None:
+                    self._record_split_plan(cache, item_hash, item_updates, chunk_plan)
+            new_kwargs[modality] = out_items
+            new_hashes[modality] = out_hashes
+            new_placeholders[modality] = out_ranges
+            new_updates[modality] = out_updates
+
+        if cache is not None:
+            # Single coordinated cache pass across all modalities in prompt-offset
+            # order so sender/receiver LRU caches stay synced on mixed requests.
+            all_entries = [
+                (new_placeholders[m][i].offset, m, i, new_hashes[m][i])
+                for m in new_hashes
+                for i in range(len(new_hashes[m]))
+            ]
+            all_entries.sort(key=lambda e: e[0])
+
+            is_cached_map = {
+                (m, i): cache.is_cached_item(h) for _, m, i, h in all_entries
+            }
+            cached_payloads = {
+                h: cache.get_cached_item(h) for _, _, _, h in all_entries
+            }
+            for _, _, _, h in all_entries:
+                cache.touch_sender_cache_item(h)
+            try:
+                for _, m, i, h in all_entries:
+                    if is_cached_map[(m, i)]:
+                        cached_item, _ = cache.get_and_update_item(
+                            cached_payloads.get(h), h
+                        )
+                        new_kwargs[m][i] = cached_item
+                for _, m, i, h in all_entries:
+                    if not is_cached_map[(m, i)]:
+                        payload = new_kwargs[m][i]
+                        assert payload is not None
+                        cached_item, _ = cache.get_and_update_item(
+                            (payload, new_updates[m][i]), h
+                        )
+                        new_kwargs[m][i] = cached_item
+            finally:
+                cache.release_sender_touches()
+
+        return MultiModalKwargsItems(new_kwargs), new_hashes, new_placeholders
 
 
 class EncDecMultiModalProcessor(BaseMultiModalProcessor[_I]):

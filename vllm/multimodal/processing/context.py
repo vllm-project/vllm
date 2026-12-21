@@ -850,6 +850,16 @@ class BaseProcessingInfo:
         """
         return None
 
+    def get_mm_max_chunks_per_item(
+        self,
+        seq_len: int,
+        modality: str,
+    ) -> int:
+        """Maximum number of independently scheduled chunks one logical item of
+        `modality` may split into during multimodal processing. Default 1 (no split).
+        """
+        return 1
+
     def get_dummy_seq_len(
         self,
         seq_len: int,

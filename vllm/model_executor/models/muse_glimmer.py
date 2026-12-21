@@ -34,7 +34,7 @@ adapter/projection stack.
 import bisect
 import itertools
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from functools import cached_property
 from itertools import islice
 from typing import Annotated, Any, Literal
@@ -79,7 +79,14 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
+from vllm.multimodal.hasher import MultiModalHasher
+from vllm.multimodal.inputs import (
+    MultiModalFieldConfig,
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    MultiModalKwargsItems,
+    PlaceholderRange,
+)
 from vllm.multimodal.parse import ImageSize, MultiModalDataItems, VideoProcessorItems
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
@@ -156,7 +163,11 @@ def _get_canvas_with_most_tokens(
 
 IMAGE_TOKEN = "<|patch|>"
 VIDEO_TOKEN = "<|video|>"
+# Bound ViT activation memory across batched images and videos.
 _VISION_MAX_PATCHES_PER_CHUNK = 16384
+# Bound independently schedulable video items to 2,048 encoder tokens at max
+# resolution while amortizing per-item metadata/cache overhead.
+_MAX_VIDEO_GROUPS_PER_CHUNK = 8
 
 
 def _video_timestamp_text(group_idx: int, temporal_patch_size: int, fps: float) -> str:
@@ -332,13 +343,46 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
             self.get_hf_processor().video_processor.num_frames
         ) // int(video_kwargs["temporal_patch_size"])
         whole_groups = max(1, min(processor_groups, budget // max_group_tokens))
+        logical_video_tokens = max(
+            num_groups * tokens_per_group,
+            min(whole_groups * max_group_tokens, budget - text_tokens[1]),
+        )
+        overrides = self.ctx.get_mm_config().limit_per_prompt.get("video")
+        if video_kwargs["do_resize"] or _has_size_hint(overrides):
+            max_video_tokens = min(
+                logical_video_tokens,
+                _MAX_VIDEO_GROUPS_PER_CHUNK * max_group_tokens,
+            )
+        else:
+            # Unresized videos can have single groups larger than
+            # max_video_frame_tokens; keep the existing logical bound.
+            max_video_tokens = logical_video_tokens
         return {
             "image": int(mm_kwargs["images_kwargs"]["max_image_tokens"]),
-            "video": max(
-                num_groups * tokens_per_group,
-                min(whole_groups * max_group_tokens, budget - text_tokens[1]),
-            ),
+            "video": max_video_tokens,
         }
+
+    def get_mm_max_chunks_per_item(
+        self,
+        seq_len: int,
+        modality: str,
+    ) -> int:
+        if modality != "video":
+            return 1
+        mm_kwargs = self._get_effective_mm_processor_kwargs({})
+        video_kwargs = mm_kwargs["videos_kwargs"]
+        _, max_groups, text_tokens = self._get_video_limits(seq_len, 1, video_kwargs)
+        # Bound by the maximum number of groups whose timestamp + 1 video token
+        # fit in seq_len (covers low-resolution videos with many groups).
+        true_max_groups = max(1, min(max_groups, len(text_tokens) - 1))
+        return cdiv(true_max_groups, _MAX_VIDEO_GROUPS_PER_CHUNK)
+
+    def get_extra_profiled_modalities(
+        self, modalities: Collection[str]
+    ) -> Collection[str]:
+        # Video chunks have fewer output tokens than max images (2048 vs 4096)
+        # but 4x more ViT patches per token due to video_compression_ratio=4.
+        return ("video",) if "video" in modalities else ()
 
     def get_image_size_with_most_features(self) -> ImageSize:
         image_kwargs = self._get_effective_mm_processor_kwargs({})["images_kwargs"]
@@ -357,20 +401,27 @@ class MuseGlimmerProcessingInfo(BaseProcessingInfo):
         seq_len: int,
         max_encoder_tokens: int | None = None,
     ) -> int:
-        max_tokens = self.get_mm_max_tokens_per_item(seq_len, {"video": 1})["video"]
-        if max_encoder_tokens is None or max_encoder_tokens >= max_tokens:
-            return seq_len
+        chunk_max_tokens = self.get_mm_max_tokens_per_item(seq_len, {"video": 1})[
+            "video"
+        ]
+        target_tokens = (
+            chunk_max_tokens
+            if max_encoder_tokens is None
+            else min(max_encoder_tokens, chunk_max_tokens)
+        )
         video_kwargs = self._get_effective_mm_processor_kwargs({})["videos_kwargs"]
         _, _, text_tokens = self._get_video_limits(seq_len, 1, video_kwargs)
         max_group_tokens = int(video_kwargs["max_video_frame_tokens"])
         overrides = self.ctx.get_mm_config().limit_per_prompt.get("video")
-        num_groups = -(-max_encoder_tokens // max_group_tokens)
+        num_groups = min(
+            _MAX_VIDEO_GROUPS_PER_CHUNK, -(-target_tokens // max_group_tokens)
+        )
         if not (video_kwargs["do_resize"] or _has_size_hint(overrides)):
             num_groups = 1
         if num_groups >= len(text_tokens):
             return seq_len
         num_text_tokens = text_tokens[num_groups]
-        return min(seq_len, max_encoder_tokens + num_text_tokens)
+        return min(seq_len, target_tokens + num_text_tokens)
 
     @cached_property
     def _video_text_tokens(self) -> list[int]:
@@ -774,6 +825,117 @@ class MuseGlimmerMultiModalProcessor(
                 replacement=video_replacement,
             ),
         ]
+
+    def _supports_mm_item_splitting(self, modality: str) -> bool:
+        return modality == "video"
+
+    def _split_mm_item(
+        self,
+        modality: str,
+        item: MultiModalKwargsItem,
+        mm_hash: str,
+        placeholder: PlaceholderRange,
+    ) -> list[tuple[MultiModalKwargsItem, str, PlaceholderRange]] | None:
+        if (
+            modality != "video"
+            or "pixel_values_videos" not in item
+            or "video_grid_thw" not in item
+        ):
+            return None
+
+        pv_elem = item["pixel_values_videos"]
+        grid_elem = item["video_grid_thw"]
+        pv = pv_elem.data
+        grid_thw = grid_elem.data
+        if not isinstance(pv, torch.Tensor) or not isinstance(grid_thw, torch.Tensor):
+            return None
+
+        num_groups = int(grid_thw[0])
+        grid_h, grid_w = int(grid_thw[1]), int(grid_thw[2])
+        patches_per_group = grid_h * grid_w
+        config = self.info.get_hf_config()
+        video_compression_ratio, _ = self.info.get_video_compression_ratio()
+        video_merge_length = (
+            config.vision_config.merge_size**2
+        ) * video_compression_ratio
+        tokens_per_group = patches_per_group // video_merge_length
+        max_group_tokens = int(
+            self.info._get_effective_mm_processor_kwargs({})["videos_kwargs"][
+                "max_video_frame_tokens"
+            ]
+        )
+        max_chunk_tokens = _MAX_VIDEO_GROUPS_PER_CHUNK * max_group_tokens
+        groups_per_chunk = max(
+            1, min(_MAX_VIDEO_GROUPS_PER_CHUNK, max_chunk_tokens // tokens_per_group)
+        )
+        if num_groups <= groups_per_chunk:
+            return None
+
+        is_embed = (
+            placeholder.is_embed
+            if placeholder.is_embed is not None
+            else torch.ones(placeholder.length, dtype=torch.bool)
+        )
+        true_indices = torch.nonzero(is_embed, as_tuple=False).squeeze(-1)
+        if int(true_indices.numel()) != num_groups * tokens_per_group:
+            return None
+
+        ts_elem = item.get("video_group_timestamps")
+        ts = (
+            ts_elem.data
+            if ts_elem is not None and isinstance(ts_elem.data, torch.Tensor)
+            else None
+        )
+        algorithm = self.info.ctx.get_mm_config().mm_hasher_algorithm
+
+        chunks: list[tuple[MultiModalKwargsItem, str, PlaceholderRange]] = []
+        for g_start in range(0, num_groups, groups_per_chunk):
+            g_end = min(g_start + groups_per_chunk, num_groups)
+            n_groups = g_end - g_start
+
+            # Clone slices so each chunk owns only its own storage and the
+            # full-video tensor can be freed immediately after splitting.
+            pv_chunk = pv[
+                g_start * patches_per_group : g_end * patches_per_group
+            ].clone()
+            grid_chunk = grid_thw.clone()
+            grid_chunk[0] = n_groups
+
+            chunk_elems = {
+                "pixel_values_videos": MultiModalFieldElem(
+                    data=pv_chunk,
+                    field=pv_elem.field,
+                ),
+                "video_grid_thw": MultiModalFieldElem(
+                    data=grid_chunk,
+                    field=grid_elem.field,
+                ),
+            }
+            if ts_elem is not None and ts is not None:
+                chunk_elems["video_group_timestamps"] = MultiModalFieldElem(
+                    data=ts[g_start:g_end].clone(),
+                    field=ts_elem.field,
+                )
+
+            chunk_item = MultiModalKwargsItem(chunk_elems)
+            chunk_hash = MultiModalHasher.hash_kwargs(
+                algorithm,
+                mm_hash=mm_hash,
+                video_group_start=g_start,
+                video_group_end=g_end,
+            )
+
+            rel_start = int(true_indices[g_start * tokens_per_group])
+            rel_end = int(true_indices[g_end * tokens_per_group - 1]) + 1
+            chunk_is_embed = is_embed[rel_start:rel_end].clone()
+            chunk_placeholder = PlaceholderRange(
+                offset=placeholder.offset + rel_start,
+                length=rel_end - rel_start,
+                is_embed=None if bool(chunk_is_embed.all()) else chunk_is_embed,
+            )
+            chunks.append((chunk_item, chunk_hash, chunk_placeholder))
+
+        return chunks
 
 
 class MuseGlimmerVisionAttention(nn.Module):
