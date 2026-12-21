@@ -3,13 +3,12 @@
 
 //! Protobuf media adaptation into the shared multimodal preparation boundary.
 
-use llm_multimodal::tracker::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS};
 use serde::Deserialize;
 use thiserror_ext::AsReport as _;
 use tonic::Status;
 use url::Url;
 use vllm_chat::MediaContentPart;
-use vllm_chat::multimodal::MultimodalInput;
+use vllm_chat::multimodal::{MAX_SAMPLE_FPS, MIN_SAMPLE_FPS, MultimodalInput};
 use vllm_engine_core_client::protocol::multimodal::{MmFeatureSpec, MmModality, PlaceholderRange};
 use vllm_engine_core_client::protocol::tensor::WireTensor;
 
@@ -242,6 +241,7 @@ fn raw_parts_from_proto(
                 pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
             ) => MediaContentPart::VideoUrl {
                 url: url.into(),
+                detail: None,
                 uuid,
                 fps: video_fps,
                 max_long_side_pixel: None,
@@ -364,6 +364,7 @@ mod tests {
             [
                 VideoUrl {
                     url: "https://example.com/clip.mp4",
+                    detail: None,
                     uuid: None,
                     fps: Some(
                         1.0,
