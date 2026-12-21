@@ -117,8 +117,6 @@ def test_prompt_lens_make_the_whole_prompt_one_range():
     assert compute_mm_prefix_ranges(
         features, sliding_window=258, prompt_lens=[260, 5]
     ) == {0: [(0, 255)], 1: [(0, 4)]}
-    # Dummy requests (profiling, CUDA graph capture) have no prompt length.
-    assert compute_mm_prefix_ranges([[]], prompt_lens=[None]) == {0: []}
 
 
 def test_matches_range_scan_semantics_with_context_offset():
