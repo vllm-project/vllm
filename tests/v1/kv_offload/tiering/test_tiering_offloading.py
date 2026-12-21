@@ -1130,6 +1130,74 @@ class TestTieringOffloadingManager:
         assert len(self.secondary_tier1.completed_jobs) == 0
         assert len(self.secondary_tier2.completed_jobs) == 0
 
+    def test_drain_stores_tail_after_prefix_reaches_secondary(self, manager_setup):
+        """A request larger than primary drains all chunks once prefixes cascade."""
+        chunks = to_keys(range(12))
+        ctx = ReqContext(
+            req_id="drain-to-secondary",
+            _offload_key_positions={
+                key: (idx + 1) * 16 for idx, key in enumerate(chunks)
+            },
+        )
+        self._start_request(ctx)
+
+        for start in range(0, len(chunks), 4):
+            offer = chunks[start : start + 4]
+            result = self.manager.prepare_store(
+                offer, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+            )
+            assert result is not None
+            assert result.keys_to_store == offer
+            assert result.keys_to_retry == []
+            self.manager.complete_store(
+                result.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+
+        for tier in (self.secondary_tier1, self.secondary_tier2):
+            assert all(tier.lookup(key, ctx) is LookupResult.HIT for key in chunks)
+
+    @pytest.mark.parametrize("cascade_state", ["read_only", "write_only", "skipped"])
+    def test_drain_keeps_prefix_without_readwrite_secondary(
+        self, manager_setup, cascade_state, monkeypatch
+    ):
+        """Drain protection remains when no tier can cascade readably."""
+        if cascade_state == "read_only":
+            self.secondary_tier1.access_mode = OffloadAccessMode.READ
+            self.secondary_tier2.access_mode = OffloadAccessMode.READ
+        elif cascade_state == "write_only":
+            self.secondary_tier1.access_mode = OffloadAccessMode.WRITE
+            self.secondary_tier2.access_mode = OffloadAccessMode.WRITE
+        else:
+            for tier in (self.secondary_tier1, self.secondary_tier2):
+                monkeypatch.setattr(
+                    tier,
+                    "on_new_request",
+                    lambda _: SecondaryTierRequestContext(receives_stores=False),
+                )
+
+        ctx = ReqContext(req_id=f"drain-{cascade_state}")
+        prefix = to_keys(range(5))
+        tail = to_keys([5])
+        self._start_request(ctx)
+        result = self.manager.prepare_store(
+            prefix, ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert result is not None
+        self.manager.complete_store(prefix, ctx, trigger=StoreTrigger.ON_COMPUTE)
+
+        result = self.manager.prepare_store(
+            tail, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+        )
+        assert result is not None
+        assert result.keys_to_store == []
+        assert result.keys_to_retry == tail
+        assert result.evicted_keys == []
+        assert all(
+            self.primary_tier.lookup(key, ctx) is LookupResult.HIT for key in prefix
+        )
+
     def test_lookup_from_primary(self, manager_setup):
         """Test lookup when chunks are in primary tier."""
         chunks = to_keys(range(3))
@@ -2173,9 +2241,104 @@ class TestTieringOffloadingManager:
         self.manager.prepare_load([chunk], _CTX)
         self.manager.complete_load([chunk], _CTX)
 
+    def _write_primary(self, keys: list[OffloadKey], ctx: ReqContext = _CTX) -> None:
+        """Make `keys` resident in the primary tier only, with no copies."""
+        assert self.primary_tier.prepare_write(keys, ctx) is not None
+        self.primary_tier.complete_write(keys, ctx, success=True)
+
+    def test_promotion_does_not_evict_its_own_residents(self, manager_setup):
+        """A promotion pins its plan's residents before it claims a slot, so
+        the claim evicts another chunk instead."""
+        residents = to_keys(range(80, 84))
+        other, secondary = to_keys([84, 85])
+        self._start_request()
+        self._write_primary(residents)
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        self._write_primary([other], writer)
+        # The five chunks fill the primary, so the claim must evict one.
+        self.secondary_tier1.chunks[secondary] = True
+
+        assert self.manager.commit_hits([*residents, secondary], _CTX) is not None
+        assert self.manager._req_state[_CTX.req_id].commit_pins == set()
+        self._simulate_on_schedule_end()
+
+        assert self.manager._req_state[_CTX.req_id].commit_pins == set(residents)
+        for key in residents:
+            assert self.primary_tier.lookup(key, _CTX) is LookupResult.HIT
+        assert self.primary_tier.lookup(other, _CTX) is LookupResult.MISS
+
+    def test_failed_promotion_claim_releases_resident_pins(self, manager_setup):
+        """A request's residents and its promotion slots are held together: a
+        promotion that cannot claim a slot leaves its residents unpinned."""
+        residents = to_keys(range(86, 90))
+        secondary = to_keys([90])[0]
+        self._start_request()
+        self._write_primary(residents)
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        self.secondary_tier1.chunks[secondary] = True
+
+        assert self.manager.commit_hits([*residents, secondary], _CTX) is not None
+        # A write after admission takes the free slot; only the residents
+        # could make room.
+        assert self.primary_tier.prepare_write(to_keys([91]), writer) is not None
+        self._simulate_on_schedule_end()
+        assert self.manager._req_state[_CTX.req_id].commit_pins == set()
+        for key in residents:
+            chunk = self.primary_tier._policy.get(key)
+            assert chunk is not None and chunk.ref_cnt == 0
+
+        # The next step reads the failed claim back.
+        self._simulate_on_schedule_end()
+        assert _CTX.req_id in self.manager._promotion_failed_requests
+
+    def test_commit_counts_the_residents_its_promotion_pins(self, manager_setup):
+        """A promoting commit needs room for its evictable residents too, since
+        its slot claim pins them before it allocates."""
+        residents = to_keys(range(86, 90))
+        secondary = to_keys([90])[0]
+        self._start_request()
+        self._write_primary(residents)
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        assert self.primary_tier.prepare_write(to_keys([91]), writer) is not None
+        self.secondary_tier1.chunks[secondary] = True
+
+        assert self.manager.commit_hits([*residents, secondary], _CTX) is None
+        assert not self.manager._pending_load_submissions
+        assert self.manager._req_state[_CTX.req_id].commit_pins == set()
+
+    def test_superseded_promotion_keeps_the_new_plans_pins(
+        self, manager_setup, monkeypatch
+    ):
+        """A promotion submitted for an earlier plan that cannot claim a slot
+        leaves the request's current plan pinned."""
+        resident, secondary = to_keys([92, 93])
+        self._start_request()
+        self._write_primary([resident])
+        self.secondary_tier1.chunks[secondary] = True
+        held_jobs: list[TransferJob] = []
+        monkeypatch.setattr(self.secondary_tier1, "submit_load", held_jobs.append)
+
+        assert self.manager.commit_hits([resident, secondary], _CTX) is not None
+        self._simulate_on_schedule_end()
+        [job] = held_jobs
+        # The next plan reads only the resident, so it pins it now.
+        assert self.manager.commit_hits([resident], _CTX) is not None
+        state = self.manager._req_state[_CTX.req_id]
+        assert state.commit_pins == {resident}
+
+        writer = ReqContext(req_id="writer")
+        self._start_request(writer)
+        assert self.primary_tier.prepare_write(to_keys(range(94, 98)), writer)
+        assert not job.materialize()
+        assert state.commit_pins == {resident}
+
     def test_unscheduled_plan_keeps_pins_while_promoting(self, manager_setup):
-        """A plan waiting on its own promotion keeps its resident pins, so the
-        promotion's neighbours are not evicted and re-promoted every step."""
+        """A plan's promotion pins its residents as it claims its slot, and the
+        unscheduled plan keeps them while the promotion is in flight, so they
+        are not evicted and re-promoted every step."""
         resident, secondary = to_keys([42, 43])
         self._start_request()
         assert self.primary_tier.prepare_write([resident], _CTX) is not None
@@ -2186,7 +2349,7 @@ class TestTieringOffloadingManager:
         assert self.manager.lookup(secondary, _CTX) is LookupResult.HIT_PENDING
         assert self.manager.commit_hits([resident, secondary], _CTX) is not None
         state = self.manager._req_state[_CTX.req_id]
-        assert state.commit_pins == {resident}
+        assert state.commit_pins == set()
 
         self.manager.on_schedule_end(
             ScheduleEndContext(
@@ -3155,8 +3318,7 @@ class TestTieringOffloadingManager:
         assert self.manager._processed_jobs_this_step is False
 
         # Primary tier reset to a fresh state.
-        assert self.primary_tier._num_allocated_chunks == 0
-        assert self.primary_tier._free_list == []
+        assert self.primary_tier._get_num_free_chunks() == self.primary_tier._num_chunks
         for chunk in chunks:
             assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
 
@@ -3622,6 +3784,81 @@ def test_tiering_manager_reports_the_primary_series_with_no_secondary_tier():
     )
 
     assert manager.config_info() == [{"tier": "0:primary"}]
+
+
+def test_tiering_manager_reports_each_secondary_tier_ready(manager_lock):
+    """Every stats payload carries one series per secondary tier, labeled like
+    the info metric. The connector reports the primary tier."""
+    mock_region = _mock_mmap_region(5)
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
+    secondary_tiers = [
+        MetricsSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=parent_ctx,
+            tier_type="test_metrics",
+        )
+        for _ in range(2)
+    ]
+    manager = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=mock_region
+        ),
+        secondary_tiers=secondary_tiers,
+    )
+
+    for _ in range(2):
+        stats = manager.get_stats()
+        assert stats is not None
+        assert stats.data["data"][TieringOffloadingMetrics.TIER_READY] == {
+            ("1:test_metrics",): 1,
+            ("2:test_metrics",): 1,
+        }
+
+
+def test_tiering_manager_reports_a_deferred_tier_ready_once_registered(
+    deferred_tiering_manager, manager_lock, monkeypatch
+):
+    """Under async_init an object tier reads not ready until its background
+    registration succeeds; a tier set up in its constructor reads ready throughout."""
+    create, primary, spec, _ = deferred_tiering_manager
+    started = threading.Event()
+    release = threading.Event()
+    register = MockNixlAgent._register_memory
+
+    def register_after_release(agent, *args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return register(agent, *args, **kwargs)
+
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", register_after_release)
+    tier, _ = _make_tier(
+        offloading_spec=spec,
+        primary_kv_view=primary.get_kv_memoryview(),
+        lock=manager_lock,
+    )
+    ready = ExampleSecondaryTierManager(
+        spec,
+        _parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        "ready",
+        access_mode="write",
+    )
+    manager = create(tier, ready)
+
+    def tier_ready() -> dict[tuple[str, ...], int | float]:
+        with manager.lock:
+            stats = manager.get_stats()
+        assert stats is not None
+        return stats.data["data"][TieringOffloadingMetrics.TIER_READY]
+
+    assert tier_ready() == {("1:obj",): 0, ("2:ready",): 1}
+    with manager.lock:
+        manager.on_workers_ready()
+    assert started.wait(5)
+    assert tier_ready() == {("1:obj",): 0, ("2:ready",): 1}
+    release.set()
+    tier._finish_background_init()
+    assert tier_ready() == {("1:obj",): 1, ("2:ready",): 1}
 
 
 def test_tiering_manager_rejects_a_primary_tier_with_two_info_mappings():

@@ -242,8 +242,26 @@ def test_on_step_end_quarantines_a_fatal_store():
     assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
     assert stored_chunk_id in manager._quarantined_chunk_ids
     assert stored_chunk_id not in manager._free_list
-    with pytest.raises(AssertionError, match="quarantined chunks"):
-        manager.reset_cache()
+
+
+def test_reset_cache_keeps_quarantined_chunks_out_of_the_pool():
+    manager = make_cpu_manager(num_chunks=4)
+    trigger = StoreTrigger.ON_COMPUTE
+    fatal, stored = to_keys([1]), to_keys([2])
+    manager.prepare_store(fatal + stored, _EMPTY_REQ_CTX, trigger=trigger)
+    quarantined_chunk_id = manager._policy.get(fatal[0]).chunk_id
+    manager.complete_store(stored, _EMPTY_REQ_CTX, trigger=trigger)
+    manager.quarantine_store(fatal)
+
+    manager.reset_cache()
+
+    assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+    new_keys = to_keys([3, 4, 5])
+    assert manager.prepare_store(new_keys, _EMPTY_REQ_CTX, trigger=trigger) is not None
+    chunk_ids = {manager._policy.get(key).chunk_id for key in new_keys}
+    assert len(chunk_ids) == 3
+    assert quarantined_chunk_id not in chunk_ids
+    assert manager._get_num_free_chunks() == 0
 
 
 def test_on_step_end_completes_loads_and_failed_stores():
@@ -448,6 +466,29 @@ def test_drain_store_does_not_evict_the_requests_reused_prefix(reused_by: str):
     assert output.keys_to_store == to_keys([6])
     assert output.evicted_keys == to_keys([2])
     assert manager.lookup(to_key(2), ctx) is LookupResult.MISS
+
+
+@pytest.mark.parametrize("eviction_policy", ["lru", "arc"])
+def test_drain_keeps_prefix_pending_during_store_offer(eviction_policy: str):
+    manager = make_cpu_manager(num_chunks=2, cache_policy=eviction_policy)
+    prefix, suffix, other = to_keys([1, 2, 9])
+    writer = make_req_context("writer")
+    unrelated = make_req_context("other")
+    ctx = make_req_context("drain")
+    trigger = StoreTrigger.ON_COMPUTE
+    manager.prepare_store([prefix], writer, trigger=trigger)
+    manager.prepare_store([other], unrelated, trigger=trigger)
+
+    offer = manager.prepare_store([prefix, suffix], ctx, trigger=trigger)
+    assert offer is not None and offer.keys_to_retry == [suffix]
+    manager.complete_store([prefix], writer, trigger=trigger)
+    manager.complete_store([other], unrelated, trigger=trigger)
+
+    drain = manager.prepare_store(offer.keys_to_retry, ctx, trigger=trigger, drain=True)
+    assert drain is not None and drain.evicted_keys == [other]
+    manager.complete_store(drain.keys_to_store, ctx, trigger=trigger)
+    assert manager.lookup(prefix, ctx) is LookupResult.HIT
+    assert manager.lookup(suffix, ctx) is LookupResult.HIT
 
 
 def test_commit_hits_refuses_a_missing_key_and_reports_host():
