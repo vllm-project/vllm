@@ -2579,9 +2579,9 @@ def test_unify_kv_cache_spec_page_size_chunked_local_prefix_lookup():
 
 
 def test_unify_kv_cache_spec_page_size_special_managers_and_compressed_specs():
-    """Verify padded block scaling respects SinkFullAttentionManager sink_len
-    divisibility, leaves CircularBufferManager ring capacity untouched, and
-    skips compressed AttentionSpecs with tokens_per_state != 1."""
+    """Verify padded block scaling skips SinkFullAttentionManager (including
+    under DCP), leaves CircularBufferManager ring capacity untouched, and skips
+    compressed AttentionSpecs with tokens_per_state != 1."""
     from vllm.v1.attention.backend import MultipleOf
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.single_type_kv_cache_manager import SinkFullAttentionManager
@@ -2603,13 +2603,14 @@ def test_unify_kv_cache_spec_page_size_special_managers_and_compressed_specs():
         block_stride_alignment=MultipleOf(64),
     )
 
-    # 1. SinkFullAttentionManager caps scaling to preserve sink_len % block_size == 0.
+    # 1. SinkFullAttentionManager is skipped (StaticSinkAttention uses
+    # cache_config.block_size rather than the group block size).
     sink_128 = SinkFullAttentionManager.layer_config(small_spec, sink_len=128)
     unified_sink_128 = kv_cache_planning.unify_kv_cache_spec_page_size(
         {"target.sink": sink_128, "draft.sw": draft_swa},
         allow_padded_block_scaling=True,
     )
-    assert unified_sink_128["target.sink"].spec.block_size == 128
+    assert unified_sink_128["target.sink"].spec.block_size == 64
     assert unified_sink_128["target.sink"].spec.page_size_padded == 131072
 
     vllm_config = VllmConfig(
@@ -2620,7 +2621,7 @@ def test_unify_kv_cache_spec_page_size_special_managers_and_compressed_specs():
         vllm_config, {"target.sink": sink_128, "draft.sw": draft_swa}
     )
     sink_group = next(g for g in sink_groups if "target.sink" in g.layer_names)
-    assert sink_group.block_size == 128
+    assert sink_group.block_size == 64
     sink_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
         vllm_config, sink_groups, num_blocks=16
     )
@@ -2629,16 +2630,41 @@ def test_unify_kv_cache_spec_page_size_special_managers_and_compressed_specs():
         max_model_len=1024,
         enable_caching=False,
         hash_block_size=64,
-        scheduler_block_size=128,
+        scheduler_block_size=64,
     )
 
-    # 2. sink_len=64 keeps block_size=64.
-    sink_64 = SinkFullAttentionManager.layer_config(small_spec, sink_len=64)
-    unified_sink_64 = kv_cache_planning.unify_kv_cache_spec_page_size(
-        {"target.sink": sink_64, "draft.sw": draft_swa},
-        allow_padded_block_scaling=True,
+    # 2. DCP=2 with sink_len=256 also stays at block_size=64 so
+    # sink_len % (block_size * dcp) == 0 holds.
+    sink_256 = SinkFullAttentionManager.layer_config(small_spec, sink_len=256)
+    draft_full = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=8,
+            head_size=128,
+            dtype=torch.float8_e4m3fn,
+        )
     )
-    assert unified_sink_64["target.sink"].spec.block_size == 64
+    dcp_cfg = VllmConfig(
+        cache_config=CacheConfig(block_size=64, enable_prefix_caching=False)
+    )
+    dcp_cfg.cache_config.kv_cache_layout = "LBNHC"
+    dcp_cfg.parallel_config.decode_context_parallel_size = 2
+    dcp_groups = get_kv_cache_groups(
+        dcp_cfg, {"target.sink": sink_256, "draft.full": draft_full}
+    )
+    dcp_sink_group = next(g for g in dcp_groups if "target.sink" in g.layer_names)
+    assert dcp_sink_group.block_size == 64
+    dcp_kv_config = kv_cache_planning.get_kv_cache_config_from_groups(
+        dcp_cfg, dcp_groups, num_blocks=16
+    )
+    KVCacheManager(
+        dcp_kv_config,
+        max_model_len=1024,
+        enable_caching=False,
+        dcp_world_size=2,
+        hash_block_size=128,
+        scheduler_block_size=128,
+    )
 
     # 3. CircularBufferManager keeps ring capacity untouched.
     ring_layer = CircularBufferManager.layer_config(small_spec)
@@ -2771,7 +2797,6 @@ def test_unify_kv_cache_spec_page_size_preserves_mamba_partial_prefix_hits():
     from vllm.v1.attention.backend import MultipleOf
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.kv_cache_utils import init_none_hash
-    from vllm.v1.core.single_type_kv_cache_manager import SinkFullAttentionManager
 
     init_none_hash(sha256)
     mamba_spec = new_mamba_spec(
@@ -2867,14 +2892,22 @@ def test_unify_kv_cache_spec_page_size_preserves_mamba_partial_prefix_hits():
     }
 
     # 4. Multiple deferred scalable layers must not jointly raise GCD 64 -> 128.
-    sink_128 = SinkFullAttentionManager.layer_config(small_spec, sink_len=128)
+    full_36k = full_layer(
+        AttentionSpec(
+            block_size=64,
+            num_kv_heads=4,
+            head_size=72,
+            dtype=torch.uint8,
+            block_stride_alignment=MultipleOf(64),
+        )
+    )
     groups_4 = get_kv_cache_groups(
-        pc_cfg, {"mamba": mamba_pc, "full": full_small, "sink": sink_128}
+        pc_cfg, {"mamba": mamba_pc, "full": full_small, "full_36k": full_36k}
     )
     assert {g.layer_names[0]: g.block_size for g in groups_4} == {
         "mamba": 256,
         "full": 64,
-        "sink": 64,
+        "full_36k": 64,
     }
     kv_config_4 = kv_cache_planning.get_kv_cache_config_from_groups(
         pc_cfg, groups_4, num_blocks=16

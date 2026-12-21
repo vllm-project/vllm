@@ -229,16 +229,14 @@ def _largest_padded_block_scale(
     if (
         layer_spec.tokens_per_state != 1
         or not layer_spec.has_layer_views
-        or issubclass(layer_config.manager_cls, CircularBufferManager)
+        or issubclass(
+            layer_config.manager_cls, (CircularBufferManager, SinkFullAttentionManager)
+        )
     ):
         return 1
     max_ratio = max_page_size // layer_spec.unpadded_page_size_bytes
     if max_ratio < 2:
         return 1
-    params = layer_config.manager_config.params
-    sink_len = (
-        params.sink_len if isinstance(params, SinkFullAttentionManager.Params) else None
-    )
     eff_scale = dcp_world_size if layer_spec.dcp_sharded else 1
     alignment = layer_spec.block_stride_alignment
     dtype_size = get_dtype_size(layer_spec.dtype)
@@ -249,10 +247,8 @@ def _largest_padded_block_scale(
     while ratio > 1:
         new_block_size = layer_spec.block_size * ratio
         if (
-            (sink_len is None or sink_len % new_block_size == 0)
-            and (lcm_cap is None or lcm_cap % (new_block_size * eff_scale) == 0)
-            and max_page_size % (new_block_size * sub_page_align) == 0
-        ):
+            lcm_cap is None or lcm_cap % (new_block_size * eff_scale) == 0
+        ) and max_page_size % (new_block_size * sub_page_align) == 0:
             candidate = replace(
                 layer_spec,
                 block_size=new_block_size,
