@@ -813,8 +813,8 @@ presets:
     variants: [mxfp4_rocm]
     workload: "Agentic (InferenceX AgentX)"
     description: "One TP8 + EP8 engine on one 8 x MI355X node with the amd_kernels Ergo routes, a token-sharded prefill (sequence-parallel residual stream, Ulysses attention, fused-EP MoE with an MXFP8 replicated shared expert) and the mono decode kernel up to concurrency 32: six-token DSpark up to concurrency 8, eight-token DSpark from 16, no dual-batch overlap, per-point scheduler settings and batch-sharded sampling at 32 and 64."
-    source: { label: "InferenceX #5737", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5737", key: "ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels", revision: 1430f742f95c0d1165d907cc9bbb1998232c8935 }
-    image: "vllm/vllm-openai-rocm:amazon-fmr-ergo-601890f5@sha256:5c17266178636072ba21bd0ff069c58f4793cc26393f962c4be735865c9c7168"
+    source: { label: "InferenceX #5737", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5737", key: "ergo-fp4-mi355x-vllm-agentic-dspark-amd-kernels", revision: 6297614ba25ed6071752c1f9280bf3346fa5c73f }
+    image: "vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d"
     select:
       features: { tool_calling: true, reasoning: true, spec_decoding: true }
     args:
@@ -881,15 +881,21 @@ presets:
       in [andyluo7/ergo#2](https://github.com/andyluo7/ergo/pull/2), without his
       `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (see below).
 
-      The image `amazon-fmr-ergo-601890f5` is the vLLM nightly `124544149` (it has the Ergo ROCm
+      The image `amazon-fmr-ergo-92248b2d` is the vLLM nightly `124544149` (it has the Ergo ROCm
       model #71245, the `amd_kernels` Ergo routes #74450 and the mono decode kernel #74493)
       with a Python overlay of #74613 (token-sharded residual stream), #74677 (DSpark draft
       `fc` column-parallel at TP > 1), #75090 (fused-EP prefill MoE, MXFP8 replicated shared
-      expert, configurable FP8-KV prefill limit) and #74744 (Ulysses prefill attention), on
-      `amd_kernels` `v20261215.01+4e5d7fd`. #74613, #74677 and #75090 are merged on main and
-      #74744 was still open when this preset was written. Pull the pinned digest
-      (`docker pull vllm/vllm-openai-rocm:amazon-fmr-ergo-601890f5@sha256:5c17266178636072ba21bd0ff069c58f4793cc26393f962c4be735865c9c7168`),
-      not the `amazon-fmr-ergo` tag of the variant's install step.
+      expert, configurable FP8-KV prefill limit), #74744 (Ulysses prefill attention) and
+      [#75381](https://github.com/vllm-project/vllm/pull/75381) (FP32 ReduceScatter), on
+      `amd_kernels` `v20261215.01+4e5d7fd`. During token-sharded prefill, the layer-0 dense
+      FFN casts BF16 partials to FP32 before ReduceScatter across all eight TP ranks
+      and rounds the result to BF16 once.
+
+      Use this pinned image in place of the variant's `amazon-fmr-ergo` tag.
+
+      ```bash
+      docker pull vllm/vllm-openai-rocm:amazon-fmr-ergo-92248b2d@sha256:34f36389e563d228eba6ac325eab1d61bb826b55cdd83f60f8e55cd407d0eb3d
+      ```
 
       - **Every point** shards the residual stream by token across the TP ranks on steps of
         2,048 or more tokens (`VLLM_RESIDUAL_SP_MIN_TOKENS`), runs Ulysses prefill attention
@@ -916,9 +922,13 @@ presets:
         stream uses the custom all-reduce, which cannot export buffers allocated under
         expandable segments, and the server stops during CUDA graph capture.
 
-      Accuracy and acceptance length from the InferenceX eval job of #5737 (concurrency 64,
-      block verification, this image and recipe, run
-      [50153166262](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/50153166262)):
+      InferenceX tested `92248b2d` in
+      [run 50185133846](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/50185133846).
+
+      **Historical results for `601890f5` (before the FP32 ReduceScatter fix).**
+      The accuracy and throughput figures below come from
+      [run 50153166262](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/50153166262).
+      At concurrency 64 with block verification, the evaluation recorded
       GSM8K 5-shot strict match 0.9674, GPQA Diamond 0.9192, mean acceptance length 4.31
       against the golden 4.28.
 
