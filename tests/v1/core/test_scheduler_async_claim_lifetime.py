@@ -55,7 +55,7 @@ def hit_connector(scheduler: Scheduler, hits: list[tuple[Request, int]]) -> None
     requests and no hit for any other."""
     scheduler.connector = Mock()
     scheduler.connector.get_external_cache_hit_sources.return_value = None
-    scheduler.connector.get_loaded_kv_cache_group_ids.return_value = ()
+    scheduler.connector.get_loaded_kv_cache_group_ids_for_prefix.return_value = ()
 
     def matched(req, _):
         tokens = next((tokens for hit, tokens in hits if hit is req), 0)
