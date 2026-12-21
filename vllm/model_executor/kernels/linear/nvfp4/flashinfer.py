@@ -4,7 +4,7 @@
 import torch
 
 from vllm._custom_ops import scaled_fp4_quant
-from vllm.forward_context import is_prefill_only
+from vllm.forward_context import select_activation_mode
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
 )
@@ -39,9 +39,10 @@ def _cutedsl_dynamic_nvfp4(
     global_scale: torch.Tensor,
     input_scale_inv: torch.Tensor,
     alpha: torch.Tensor,
-    prefill_quantized: bool,
+    prefill: str,
+    default: str,
 ) -> torch.Tensor:
-    if is_prefill_only() != prefill_quantized:
+    if select_activation_mode(prefill, default) == "a16":
         from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
 
         return flashinfer_mm_bf16_fp4(x, weight, scale, global_scale)
@@ -57,7 +58,7 @@ def _cutedsl_dynamic_nvfp4(
 
 @_cutedsl_dynamic_nvfp4.register_fake
 def _cutedsl_dynamic_nvfp4_fake(
-    x, weight, scale, global_scale, input_scale_inv, alpha, prefill_quantized
+    x, weight, scale, global_scale, input_scale_inv, alpha, prefill, default
 ):
     return x.new_empty((x.shape[0], weight.shape[0]))
 
@@ -140,7 +141,7 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
 
         from vllm.utils.flashinfer import flashinfer_mm_bf16_fp4
 
-        if self.prefill_quantized is not None:
+        if self.activation_modes is not None:
             out = _cutedsl_dynamic_nvfp4(
                 x_2d,
                 layer.weight,
@@ -148,7 +149,7 @@ class FlashInferCuteDslNvFp4W4A16LinearKernel(NvFp4LinearKernel):
                 layer.weight_global_scale,
                 layer.input_global_scale_inv,
                 layer.alpha,
-                self.prefill_quantized,
+                *self.activation_modes,
             )
         else:
             out = flashinfer_mm_bf16_fp4(

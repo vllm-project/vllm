@@ -141,6 +141,16 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         """Whether the kernel handles `config`, and if not, why."""
         raise NotImplementedError
 
+    # Declare only modes that share prepared weights and can load their scales together.
+    supported_activations: ClassVar[dict[QuantKey | None, str]] = {}
+    activation_modes: tuple[str, str] | None = None
+
+    def activation_kernel(
+        self, dtype: torch.dtype, group_size: int | None
+    ) -> "LinearKernel | None":
+        """Use the selected backend's shared layout for activation switching."""
+        return self
+
     def with_prefill_activation(
         self,
         prefill: QuantKey | None,
@@ -148,8 +158,13 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
         dtype: torch.dtype,
         group_size: int | None,
     ) -> "LinearKernel | None":
-        """Return a same-backend kernel for this ordered pair, if supported."""
-        return None
+        modes = self.supported_activations
+        if prefill == default or prefill not in modes or default not in modes:
+            return None
+        kernel = self.activation_kernel(dtype, group_size)
+        if kernel is not None:
+            kernel.activation_modes = modes[prefill], modes[default]
+        return kernel
 
     @classmethod
     def supports_batch_invariance(cls) -> bool:

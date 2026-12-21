@@ -7,7 +7,7 @@ import torch
 
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.config import get_current_vllm_config
-from vllm.forward_context import is_prefill_only
+from vllm.forward_context import select_activation_mode
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
@@ -33,7 +33,8 @@ def _b12x_disagg_mm(
     input_scale: torch.Tensor,
     scale_kind: str,
     handle: int,
-    prefill_quantized: bool,
+    prefill: str,
+    default: str,
 ) -> torch.Tensor:
     # Keep the precision decision inside the op across torch.compile traces.
     from b12x.gemm.blockscaled._ops import _functional
@@ -47,18 +48,20 @@ def _b12x_disagg_mm(
         scale_kind,
         None,
         handle,
-        "quantized" if is_prefill_only() == prefill_quantized else "a16",
+        select_activation_mode(prefill, default),
     )
 
 
 @_b12x_disagg_mm.register_fake
 def _b12x_disagg_mm_fake(
-    x, values, scales, global_scale, input_scale, scale_kind, handle, prefill_quantized
+    x, values, scales, global_scale, input_scale, scale_kind, handle, prefill, default
 ):
     return x.new_empty((x.shape[0], values.shape[0]))
 
 
-def b12x_disagg_mm(x, packed, plan, input_scale, bias=None, *, prefill_quantized=True):
+def b12x_disagg_mm(
+    x, packed, plan, input_scale, bias=None, *, modes=("quantized", "a16")
+):
     from b12x.gemm.blockscaled._a16 import _weight_parts
 
     values, scales, global_scale, _ = _weight_parts(packed)
@@ -70,7 +73,7 @@ def b12x_disagg_mm(x, packed, plan, input_scale, bias=None, *, prefill_quantized
         input_scale,
         packed.global_scale_kind,
         plan.handle,
-        prefill_quantized,
+        *modes,
     )
     return out if bias is None else out + bias
 
@@ -267,7 +270,7 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                     device=layer.weight.device,
                 )
                 self.apply_weights(layer, source)
-                if self.disagg_quant:
+                if self.activation_modes is not None:
                     api = _import_b12x_blockscaled()
                     assert api is not None
                     api.mm(
@@ -275,7 +278,7 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
                         layer.b12x_nvfp4_packed_weight,
                         plan=plan,
                         activation_global_scale=layer.input_global_scale_inv,
-                        required_mode="quantized" if self.prefill_quantized else "a16",
+                        required_mode=self.activation_modes[0],
                     )
 
         return B12xWarmupUnit(
@@ -311,14 +314,14 @@ class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
             )
         packed = layer.b12x_nvfp4_packed_weight
         plan = layer.b12x_nvfp4_plan
-        if self.disagg_quant:
+        if self.activation_modes is not None:
             output = b12x_disagg_mm(
                 x_2d,
                 packed,
                 plan,
                 layer.input_global_scale_inv,
                 bias,
-                prefill_quantized=self.prefill_quantized,
+                modes=self.activation_modes,
             )
         else:
             output = blockscaled.mm(
