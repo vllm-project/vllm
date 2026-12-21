@@ -65,6 +65,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.models.qwen3_vl import (
+    Qwen3VLForConditionalGeneration,
+    _get_lm_head_quant_config,
+)
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.platforms import current_platform
 from vllm.scalar_type import scalar_types
@@ -779,6 +783,20 @@ def _make_ct_config(*, target: str = "Linear") -> CompressedTensorsConfig:
         ignore=[],
         quant_format="pack-quantized",
     )
+
+
+@pytest.mark.parametrize("selector", ["lm_head", "re:^lm_head$"])
+@pytest.mark.parametrize("ignored", [False, True])
+def test_qwen3_vl_checkpoint_head_selector(selector, ignored):
+    cfg = _make_ct_config(target="re:.*lm_head$" if ignored else selector)
+    if ignored:
+        cfg.ignore = [selector]
+    cfg.apply_vllm_mapper(Qwen3VLForConditionalGeneration.hf_to_vllm_mapper)
+
+    mapped = _get_lm_head_quant_config(cfg, "language_model")
+    assert isinstance(mapped, CompressedTensorsConfig)
+    scheme = mapped.get_scheme_dict(torch.nn.Identity(), "language_model.lm_head")
+    assert (scheme is None) == ignored
 
 
 def test_get_quant_method_returns_linear_method_for_parallel_lm_head():

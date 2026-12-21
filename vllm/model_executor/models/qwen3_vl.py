@@ -81,6 +81,12 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
+from vllm.model_executor.layers.quantization.utils.config_utils import (
+    is_equal_or_regex_match,
+)
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -1703,6 +1709,26 @@ class Qwen3LLMModel(Qwen3Model):
         return hidden_states
 
 
+def _get_lm_head_quant_config(
+    config: QuantizationConfig | None, prefix: str
+) -> QuantizationConfig | None:
+    """Preserve checkpoint selectors for the nested LM head."""
+    if prefix != "language_model" or not isinstance(config, CompressedTensorsConfig):
+        return config
+
+    name = maybe_prefix(prefix, "lm_head")
+    head_config = copy(config)
+
+    if any(is_equal_or_regex_match("lm_head", s) for s in config.ignore):
+        head_config.ignore = [name]
+
+    for target, scheme in config.target_scheme_map.items():
+        if is_equal_or_regex_match("lm_head", target):
+            head_config.target_scheme_map = {name: scheme}
+            break
+    return head_config
+
+
 class Qwen3LLMForCausalLM(Qwen3ForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super(Qwen3ForCausalLM, self).__init__()
@@ -1720,7 +1746,7 @@ class Qwen3LLMForCausalLM(Qwen3ForCausalLM):
             self.lm_head = ParallelLMHead(
                 config.vocab_size,
                 config.hidden_size,
-                quant_config=quant_config,
+                quant_config=_get_lm_head_quant_config(quant_config, prefix),
                 prefix=maybe_prefix(prefix, "lm_head"),
             )
             if config.tie_word_embeddings:

@@ -171,3 +171,25 @@ def test_encoder_only_matches_full_model_for_pruned_video(
 
     full, encoder_only = embeddings
     torch.testing.assert_close(encoder_only, full)
+
+
+@pytest.mark.core_model
+def test_qwen3_vl_nested_lm_head_quantization(vllm_runner, monkeypatch):
+    """An exact online target must select the head inside the language model."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+
+    def head_scheme(model):
+        return getattr(model.language_model.lm_head.quant_method, "scheme", None)
+
+    with vllm_runner(
+        "Qwen/Qwen3-VL-4B-Instruct",
+        dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=4096,
+        limit_mm_per_prompt={"image": 1, "video": 0},
+        quantization="online",
+        quantization_config={
+            "targets": {"language_model.lm_head": {"weight": "int8_per_channel_static"}}
+        },
+    ) as runner:
+        assert runner.apply_model(head_scheme) == ["int8_per_channel_static"]
