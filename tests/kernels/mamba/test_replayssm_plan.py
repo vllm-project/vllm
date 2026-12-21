@@ -146,3 +146,59 @@ def test_single_token_prompt_tail_appends_after_chunk_reset():
     planner.reset([2])  # earlier prompt chunk
     assert planner.step([2], [100]) == ([0], [0])
     assert planner.step([2], [101]) == ([1], [0])
+
+
+@pytest.mark.parametrize("align_block_size", [0, 4])
+def test_strided_planning_tensors_only_touch_logical_rows(align_block_size):
+    """Strided planning views ([::2]) must update only their logical rows."""
+    buffer_len = 4
+    slots = [1, 3, 5, NULL_BLOCK_ID]
+    seq_lens = [101, 105, 107, 0]
+
+    ring_backing = torch.full((2 * NUM_SLOTS,), 77, dtype=torch.int32, device=DEVICE)
+    ring_pos = ring_backing[::2]
+    ring_pos.zero_()
+    ring_pos[3] = 2
+    ring_pos[5] = 1
+
+    index_backing = torch.zeros(2 * len(slots), dtype=torch.int32, device=DEVICE)
+    index_backing[::2] = torch.tensor(slots, dtype=torch.int32, device=DEVICE)
+    state_indices = index_backing[::2].unsqueeze(-1)
+
+    write_pos_backing = torch.full(
+        (2 * len(slots),), -99, dtype=torch.int32, device=DEVICE
+    )
+    write_pos = write_pos_backing[::2]
+    is_flush_backing = torch.full(
+        (2 * len(slots),), -9, dtype=torch.int8, device=DEVICE
+    )
+    is_flush = is_flush_backing[::2]
+
+    seq_backing = torch.ones(2 * len(slots), dtype=torch.int32, device=DEVICE)
+    seq_backing[::2] = torch.tensor(seq_lens, dtype=torch.int32, device=DEVICE)
+    seq_view = seq_backing[::2]
+
+    plan_replayssm_decode(
+        ring_pos,
+        state_indices,
+        write_pos,
+        is_flush,
+        buffer_len=buffer_len,
+        seq_lens=seq_view,
+        align_block_size=align_block_size,
+    )
+
+    if align_block_size:
+        expected_write_pos = [0, 0, 1, 0]
+        expected_ring = [0, 1, 0, 1, 0, 2, 0, 0]
+    else:
+        expected_write_pos = [0, 2, 1, 0]
+        expected_ring = [0, 1, 0, 3, 0, 2, 0, 0]
+    assert write_pos.tolist() == expected_write_pos
+    assert is_flush.tolist() == [0, 0, 0, 0]
+    assert ring_pos.tolist() == expected_ring
+
+    assert write_pos_backing[1::2].tolist() == [-99] * len(slots)
+    assert is_flush_backing[1::2].tolist() == [-9] * len(slots)
+    assert ring_backing[1::2].tolist() == [77] * NUM_SLOTS
+    assert seq_backing[1::2].tolist() == [1] * len(slots)

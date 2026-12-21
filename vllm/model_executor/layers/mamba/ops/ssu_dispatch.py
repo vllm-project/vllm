@@ -32,6 +32,9 @@ logger = init_logger(__name__)
         "num_states",
         "state_batch_indices_stride",
         "ring_pos_stride",
+        "seq_lens_stride",
+        "write_pos_stride",
+        "is_flush_stride",
     ],
     do_not_specialize_on_alignment=["state_batch_indices", "seq_lens"],
 )
@@ -43,6 +46,9 @@ def _plan_replayssm_decode_kernel(
     is_flush,
     state_batch_indices_stride,
     ring_pos_stride,
+    seq_lens_stride,
+    write_pos_stride,
+    is_flush_stride,
     n_rows,
     num_states,
     buffer_len: tl.constexpr,
@@ -65,15 +71,20 @@ def _plan_replayssm_decode_kernel(
     flush = pos == buffer_len - 1
     if align_block_size > 0:
         # Standard decode rows carry one token: num_computed = seq_len - 1.
-        seq_len = tl.load(seq_lens + rows, mask=valid, other=1)
+        seq_len = tl.load(
+            seq_lens + rows.to(tl.int64) * seq_lens_stride,
+            mask=valid,
+            other=1,
+        )
         # The first step of a block restarts that block's empty ring, and the
         # step completing a block flushes its exact state for prefix caching.
         pos = tl.where((seq_len - 1) % align_block_size == 0, 0, pos)
         flush = (pos == buffer_len - 1) | (seq_len % align_block_size == 0)
     pos = tl.where(valid, pos, 0)
     flush = valid & flush
-    tl.store(write_pos + rows, pos, mask=mask)
-    tl.store(is_flush + rows, flush.to(tl.int8), mask=mask)
+    row_offsets = rows.to(tl.int64)
+    tl.store(write_pos + row_offsets * write_pos_stride, pos, mask=mask)
+    tl.store(is_flush + row_offsets * is_flush_stride, flush.to(tl.int8), mask=mask)
     tl.store(ring_pos_rows, tl.where(flush, 0, pos + 1), mask=valid)
 
 
@@ -90,10 +101,11 @@ def plan_replayssm_decode(
     """Plan one Triton ReplaySSM standard-decode step on the GPU.
 
     `ring_pos[slot]` counts the tokens buffered since the slot's last
-    full-state write; it may be a strided view (the in-page ring trackers).
-    For each decode row this writes the step's
-    `write_pos`/`is_flush` (read by every layer of the cache group) and
-    advances the slot's counter, so the runner supplies no ring metadata.
+    full-state write; all planning tensors may be strided views (the in-page
+    ring trackers, or `[::2]`/sliced row buffers). For each decode row this
+    writes the step's `write_pos`/`is_flush` (read by every layer of the cache
+    group) and advances the slot's counter, so the runner supplies no ring
+    metadata.
     Prefill resets the counters in the same layer.
 
     With `align_block_size` > 0 (prefix caching, see
@@ -118,6 +130,9 @@ def plan_replayssm_decode(
         is_flush,
         state_batch_indices.stride(0),
         ring_pos.stride(0),
+        seq_lens.stride(0) if align_block_size > 0 else 1,
+        write_pos.stride(0),
+        is_flush.stride(0),
         n_rows,
         ring_pos.numel(),
         buffer_len,
