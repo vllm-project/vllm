@@ -201,9 +201,9 @@ def test_current_stage_under_dp_ignores_this_ranks_own_decode_shape(monkeypatch)
 
 
 def test_current_stage_reads_the_reduced_flag_without_a_descriptor(monkeypatch):
-    """The V2 runner captures FULL graphs with no batch descriptor. A uniform
-    decode graph is replayed only on steps every DP rank decodes, and it has to
-    be captured with the decode routing it will replay."""
+    """FULL graphs are captured with no batch descriptor. A uniform decode graph
+    is replayed only on steps every DP rank decodes, and it has to be captured
+    with the decode routing it will replay."""
     import vllm.distributed.eplb.evenmoe_runtime as evenmoe_runtime
 
     class _Ctx:

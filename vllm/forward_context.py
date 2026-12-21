@@ -153,14 +153,11 @@ class ForwardContext:
     cudagraph_runtime_mode: CUDAGraphMode = CUDAGraphMode.NONE
     batch_descriptor: BatchDescriptor | None = None
 
-    # True only when *every* DP rank is running a single-token decode this
-    # step, reduced across ranks by the same all-reduce that agrees on token
-    # counts (see `coordinate_batch_across_dp`). `batch_descriptor.uniform`
-    # answers the same question for this rank alone, which is not the same
-    # thing under DP: a rank with no requests runs a dummy decode batch while
-    # its peers prefill. Anything that gates a collective on "is this a decode
-    # step" has to read this, not the descriptor, or the ranks that take the
-    # branch will wait in their collective for ranks that did not.
+    # Whether every DP rank runs a uniform decode this step. This rank's own
+    # batch does not answer that: a rank with no requests runs a dummy decode
+    # batch while its peers prefill. Anything that gates a collective on "is
+    # this a decode step" must read this, or the ranks that take the branch
+    # wait in the collective for ranks that did not.
     uniform_decode_across_dp: bool = False
 
     ubatch_slices: UBatchSlices | None = None
@@ -323,7 +320,7 @@ def set_forward_context(
         ):
             assert ubatch_slices is None
             assert num_tokens is not None
-            _, num_tokens_across_dp, _, _ = coordinate_batch_across_dp(
+            _, num_tokens_across_dp, _ = coordinate_batch_across_dp(
                 num_tokens_unpadded=num_tokens,
                 parallel_config=vllm_config.parallel_config,
                 allow_microbatching=False,

@@ -2323,11 +2323,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
+                # The token count the DP ranks agreed on: None if one of them
+                # does not run a uniform decode.
                 uniform_decode_across_dp=(
-                    dp_sync_state.uniform_decode
+                    dp_sync_state.uniform_token_count
                     if dp_sync_state is not None
-                    else uniform_tok_count == self.decode_query_len
-                ),
+                    else uniform_tok_count
+                )
+                == self.decode_query_len,
             ):
                 self.kv_connector.pre_forward(
                     scheduler_output, input_batch, attn_metadata=attn_metadata

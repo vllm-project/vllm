@@ -129,18 +129,16 @@ def _current_stage() -> str | None:
     if not is_forward_context_available():
         return None
     ctx = get_forward_context()
-    # `uniform_decode_across_dp` is vLLM's own cross-rank reduction of exactly
-    # the predicate below (`coordinate_batch_across_dp` in the V1 runner,
-    # `DPSyncState.uniform_decode` in V2): it is True only when *every* DP rank
-    # is decoding this step. The descriptor describes this rank alone, and
-    # under DP that is not the same question -- a rank with no requests runs a
-    # dummy decode batch while its peers prefill, so reading the descriptor
-    # makes a rank answer "decode" on a step its peers are treating as
-    # prefill. Any caller gating a collective on the result would then split
-    # the EP group. Prefer the reduced answer whenever the framework supplies
-    # one; fall back to the local predicate only where there is no DP peer that
-    # could disagree. Checked before the descriptor because the V2 runner
-    # captures FULL graphs without one.
+    # `uniform_decode_across_dp` is the predicate below agreed across ranks: it
+    # is True only when *every* DP rank is decoding this step. The descriptor
+    # describes this rank alone, and under DP that is not the same question --
+    # a rank with no requests runs a dummy decode batch while its peers
+    # prefill, so reading the descriptor makes a rank answer "decode" on a step
+    # its peers are treating as prefill. Any caller gating a collective on the
+    # result would then split the EP group. Prefer the agreed answer whenever
+    # the framework supplies one; fall back to the local predicate only where
+    # there is no DP peer that could disagree. Checked before the descriptor
+    # because FULL graphs are captured without one.
     if getattr(ctx, "uniform_decode_across_dp", False):
         return "decode"
     descriptor = getattr(ctx, "batch_descriptor", None)

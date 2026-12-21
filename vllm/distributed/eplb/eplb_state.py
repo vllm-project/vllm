@@ -1002,10 +1002,9 @@ class EplbState:
         # the graph, one collective for all layers).  This gives LP solve a
         # stable, up-to-date input without any NCCL inside the capture stream.
         #
-        # Model Runner V2 routes dummy batches through the same execute_model
-        # path as real ones, so a rank with no requests issues this collective
-        # together with its peers' real forwards (the V1 runner needed an
-        # explicit replay for that). Warmup and capture forwards run under
+        # Dummy batches take the same execute_model path as real ones, so a
+        # rank with no requests issues this collective together with its peers'
+        # real forwards. Warmup and capture forwards run under
         # EPLBController.suppress(), which passes routing_hooks=False: those
         # forwards are not in step with any peer, so the collective must not
         # be issued there.
