@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+import torch
 from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
 from PIL import Image
 
@@ -26,6 +27,7 @@ from vllm.renderers.inputs.preprocess import parse_model_prompt
 from vllm.renderers.mistral import MistralRenderer, safe_apply_chat_template
 from vllm.renderers.registry import renderer_from_config
 from vllm.tokenizers.mistral import MistralTokenizer
+from vllm.utils.serial_utils import tensor2base64
 
 MODEL_NAME = "mistralai/Mistral-7B-Instruct-v0.3"
 
@@ -393,3 +395,162 @@ def test_mid_chat_developer_preserves_native_system_message_grouping():
         {"role": "developer", "content": "Answer briefly."},
         {"role": "user", "content": "Second question."},
     ]
+
+
+def _prompt_embeds_renderer(model_id: str) -> MistralRenderer:
+    model_config = ModelConfig(
+        model=model_id, max_model_len=4096, enable_prompt_embeds=True
+    )
+    return MistralRenderer(
+        VllmConfig(model_config=model_config, device_config=DeviceConfig("cpu")),
+        tokenizer=MistralTokenizer.from_pretrained(model_id),
+    )
+
+
+def _render_one(
+    renderer: MistralRenderer, messages: list[dict[str, Any]], use_async: bool
+) -> dict[str, Any]:
+    if use_async:
+        _, prompts = asyncio.run(renderer.render_chat_async([messages], ChatParams()))
+    else:
+        _, prompts = renderer.render_chat([messages], ChatParams())
+    return prompts[0]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_render_chat_prompt_embeds_tekken(use_async: bool) -> None:
+    """`prompt_embeds` parts are spliced in where the part was."""
+    renderer = _prompt_embeds_renderer("mistralai/Mistral-Small-3.1-24B-Instruct-2503")
+    hidden_size = renderer.model_config.get_hidden_size()
+    first = torch.randn(3, hidden_size)
+    second = torch.randn(5, hidden_size)
+
+    def messages(middle: dict[str, Any], last: dict[str, Any]) -> list[dict]:
+        return [
+            {"role": "user", "content": [{"type": "text", "text": "Hi"}, middle]},
+            {"role": "assistant", "content": "Hello!"},
+            {"role": "user", "content": [last, {"type": "text", "text": "And?"}]},
+        ]
+
+    prompt = _render_one(
+        renderer,
+        messages(
+            {"type": "prompt_embeds", "data": tensor2base64(first)},
+            {"type": "prompt_embeds", "data": tensor2base64(second)},
+        ),
+        use_async,
+    )
+    # The same conversation with a one-token text part in place of each
+    # `prompt_embeds` part ("7" is a single Tekken token).
+    baseline = _render_one(
+        renderer,
+        messages({"type": "text", "text": "7"}, {"type": "text", "text": "7"}),
+        use_async,
+    )
+
+    token_ids = prompt["prompt_token_ids"]
+    is_token_ids = prompt["is_token_ids"]
+    embeds = prompt["prompt_embeds"]
+    assert len(token_ids) == len(is_token_ids) == embeds.shape[0]
+
+    spans = []
+    for i, keep in enumerate(is_token_ids):
+        if not keep and (i == 0 or is_token_ids[i - 1]):
+            spans.append([i, 0])
+        if not keep:
+            spans[-1][1] += 1
+    assert [length for _, length in spans] == [3, 5]
+    (start1, _), (start2, _) = spans
+    torch.testing.assert_close(embeds[start1 : start1 + 3], first.to(embeds.dtype))
+    torch.testing.assert_close(embeds[start2 : start2 + 5], second.to(embeds.dtype))
+    assert not embeds[torch.tensor(is_token_ids)].any()
+
+    seven = renderer.get_tokenizer().instruct.tokenizer.encode(
+        "7", bos=False, eos=False
+    )
+    assert len(seven) == 1
+    expected = list(baseline["prompt_token_ids"])
+    seven_positions = [i for i, t in enumerate(expected) if t == seven[0]]
+    assert len(seven_positions) == 2
+    expected = (
+        expected[: seven_positions[0]]
+        + [None] * 3
+        + expected[seven_positions[0] + 1 : seven_positions[1]]
+        + [None] * 5
+        + expected[seven_positions[1] + 1 :]
+    )
+    actual = [t if keep else None for t, keep in zip(token_ids, is_token_ids)]
+    assert actual == expected
+
+
+def test_render_chat_prompt_embeds_rejects_other_multimodal_data() -> None:
+    renderer = _prompt_embeds_renderer("mistralai/Mistral-Small-3.1-24B-Instruct-2503")
+    embeds = torch.randn(2, renderer.model_config.get_hidden_size())
+    image = Image.new("RGB", (64, 32), "red")
+    message = {
+        "role": "user",
+        "content": [
+            {"type": "prompt_embeds", "data": tensor2base64(embeds)},
+            {"type": "image_url", "image_url": {"url": encode_image_url(image)}},
+        ],
+    }
+    with pytest.raises(ValueError, match="other multimodal inputs"):
+        renderer.render_chat([[message]], ChatParams())
+
+
+def test_render_chat_prompt_embeds_rejects_sentencepiece() -> None:
+    renderer = _prompt_embeds_renderer(MODEL_NAME)
+    embeds = torch.randn(2, renderer.model_config.get_hidden_size())
+    message = {
+        "role": "user",
+        "content": [{"type": "prompt_embeds", "data": tensor2base64(embeds)}],
+    }
+    with pytest.raises(ValueError, match="Tekken"):
+        renderer.render_chat([[message]], ChatParams())
+
+
+@pytest.mark.parametrize(
+    ("model_id", "messages"),
+    [
+        (
+            "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
+            lambda part: [
+                {"role": "system", "content": [part]},
+                {"role": "user", "content": "Hi"},
+            ],
+        ),
+        (
+            "mistralai/Magistral-Small-2509",
+            lambda part: [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "Hello!", "reasoning": part},
+                {"role": "user", "content": "And?"},
+            ],
+        ),
+    ],
+    ids=["system", "reasoning"],
+)
+def test_render_chat_prompt_embeds_other_roles(model_id: str, messages) -> None:
+    renderer = _prompt_embeds_renderer(model_id)
+    embeds = torch.randn(4, renderer.model_config.get_hidden_size())
+    part = {"type": "prompt_embeds", "data": tensor2base64(embeds)}
+
+    prompt = _render_one(renderer, messages(part), use_async=False)
+
+    assert prompt["is_token_ids"].count(False) == 4
+
+
+def test_render_chat_prompt_embeds_rejects_sentinel_in_text(monkeypatch) -> None:
+    """A sentinel that also appears in user text is an error, not a guess."""
+    renderer = _prompt_embeds_renderer("mistralai/Mistral-Small-3.1-24B-Instruct-2503")
+    embeds = torch.randn(2, renderer.model_config.get_hidden_size())
+    monkeypatch.setattr("vllm.renderers.mistral.secrets.randbelow", lambda _: 42)
+    message = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "0" * 30 + "42"},
+            {"type": "prompt_embeds", "data": tensor2base64(embeds)},
+        ],
+    }
+    with pytest.raises(ValueError, match="found 2"):
+        renderer.render_chat([[message]], ChatParams())
