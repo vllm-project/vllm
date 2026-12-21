@@ -1467,7 +1467,7 @@ def _check_requirements_preinstalled(requirements: list[str]) -> None:
             + "\n\n`python setup.py develop` cannot reliably install these "
             "itself (see https://github.com/vllm-project/vllm/issues/34073). "
             "Install them with pip first, e.g.:\n"
-            "  pip install -r requirements/rocm.txt\n"
+            "  uv pip install -r requirements/rocm.txt\n"
             "then re-run `python setup.py develop`."
         )
 

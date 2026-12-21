@@ -342,8 +342,10 @@ You can find more information about vLLM's wheels in
         patch -d /tmp/amd_smi -p1 -i amdsmi_wrapper.patch
         pip install /tmp/amd_smi
 
-        # Install dependencies
-        pip install -r requirements/rocm.txt
+        # Install dependencies with uv, as the vLLM image does. pip refuses
+        # amd-quark==0.12.post1 on Python 3.14 (it declares Requires-Python <3.14).
+        # Add --system if you are not in a virtual environment.
+        uv pip install -r requirements/rocm.txt
 
         # To build for a single architecture (e.g., MI300) for faster installation (recommended):
         export PYTORCH_ROCM_ARCH="gfx942"
