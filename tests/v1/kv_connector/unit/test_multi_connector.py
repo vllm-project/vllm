@@ -1069,6 +1069,18 @@ def test_mooncake_window_hit_is_not_shortened_by_compute_budget(token_budget):
     assert scheduler.handoff is not None and scheduler.handoff.loads(request)
 
 
+@pytest.mark.parametrize("policy", [None, "range_aware"])
+@pytest.mark.cpu_test
+def test_failed_sync_loads_are_reported_from_any_child(policy):
+    """A synchronous load that failed in any child ran the forward on
+    incomplete KV, so it reaches the scheduler whatever the load policy."""
+    worker = _range_connector([{}, {}], policy, role=KVConnectorRole.WORKER)
+    worker.sub_connectors[1].completions = KVConnectorTransferResults(
+        failed_sync_recving={"req"}
+    )
+    assert worker.get_transfer_results(set()).failed_sync_recving == {"req"}
+
+
 @pytest.mark.parametrize("abort", [False, True])
 @pytest.mark.parametrize("failed_source", [0, 1])
 @pytest.mark.cpu_test
