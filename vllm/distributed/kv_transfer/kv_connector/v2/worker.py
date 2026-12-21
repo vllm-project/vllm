@@ -147,7 +147,8 @@ class KVConnectorWorkerRuntime:
         # always wakes it.
         self._step_lock = threading.Lock()
         self._completed_step = 0
-        self._wake_on_step = False
+        # Minimum `after_step` among currently held jobs (0 means none waiting).
+        self._min_waiting_step = 0
         self._waiting: list[TransferJob] = []
         # job_id -> connector name for submitted jobs, so cancels route cleanly.
         self._job_owner: dict[int, str] = {}
@@ -185,8 +186,12 @@ class KVConnectorWorkerRuntime:
     def _on_step_done(self, event: torch.Event, step: int) -> None:
         self._free_events.append(event)
         with self._step_lock:
-            self._completed_step = max(self._completed_step, step)
-            wake, self._wake_on_step = self._wake_on_step, False
+            if step > self._completed_step:
+                self._completed_step = step
+            min_waiting = self._min_waiting_step
+            wake = 0 < min_waiting <= self._completed_step
+            if wake:
+                self._min_waiting_step = 0
         if wake:
             self._wake()
 
@@ -212,8 +217,6 @@ class KVConnectorWorkerRuntime:
 
     def _complete(self, results: Sequence[JobResult]) -> None:
         if results:
-            for r in results:
-                self._job_owner.pop(r.job_id, None)
             self._post(JobResults(list(results)))
 
     def _post(self, report: Report) -> None:
@@ -252,15 +255,49 @@ class KVConnectorWorkerRuntime:
                     self._poll_requested.clear()
                 for name in to_poll:
                     self.connectors[name].poll()
-                while self._outbox:
-                    channel.send(self._outbox.popleft())
+                if self._outbox:
+                    self._flush_outbox(channel)
         except Exception as e:
             failed = True
             logger.exception("KV connector worker thread failed")
             with contextlib.suppress(Exception):
-                channel.send(WorkerFailed(f"{type(e).__name__}: {e}"))
+                channel.send(
+                    WorkerFailed(f"{type(e).__name__}: {e}"),
+                    stop_fd=self._wake_r,
+                    is_stopping=lambda: self._stopping,
+                )
         finally:
             channel.close(flush_reports=failed)
+
+    def _flush_outbox(self, channel: WorkerChannel) -> None:
+        """Drain `_outbox` on the connector thread, coalescing consecutive
+        `JobResults` into one frame and clearing completed `_job_owner` entries."""
+        batched: list[JobResult] = []
+        while self._outbox:
+            report = self._outbox.popleft()
+            if isinstance(report, JobResults):
+                for r in report.results:
+                    self._job_owner.pop(r.job_id, None)
+                batched.extend(report.results)
+            else:
+                if batched:
+                    channel.send(
+                        JobResults(batched),
+                        stop_fd=self._wake_r,
+                        is_stopping=lambda: self._stopping,
+                    )
+                    batched = []
+                channel.send(
+                    report,
+                    stop_fd=self._wake_r,
+                    is_stopping=lambda: self._stopping,
+                )
+        if batched:
+            channel.send(
+                JobResults(batched),
+                stop_fd=self._wake_r,
+                is_stopping=lambda: self._stopping,
+            )
 
     def _handle(self, command: Command) -> None:
         if isinstance(command, SubmitJobs):
@@ -283,9 +320,18 @@ class KVConnectorWorkerRuntime:
             return
         with self._step_lock:
             completed = self._completed_step
-            ready = [j for j in self._waiting if j.after_step <= completed]
-            self._waiting = [j for j in self._waiting if j.after_step > completed]
-            self._wake_on_step = bool(self._waiting)
+            ready: list[TransferJob] = []
+            still_waiting: list[TransferJob] = []
+            min_waiting = 0
+            for j in self._waiting:
+                if j.after_step <= completed:
+                    ready.append(j)
+                else:
+                    still_waiting.append(j)
+                    if min_waiting == 0 or j.after_step < min_waiting:
+                        min_waiting = j.after_step
+            self._waiting = still_waiting
+            self._min_waiting_step = min_waiting
         if not ready:
             return
         by_owner: dict[str, list[TransferJob]] = defaultdict(list)

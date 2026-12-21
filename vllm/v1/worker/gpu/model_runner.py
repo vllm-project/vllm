@@ -944,11 +944,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
-            self.kv_connector = get_kv_connector(
-                self.vllm_config,
-                self.kv_cache_config,
-                kv_caches_dict,
-                self.output_copy_stream,
+            # For extensible KV cache, the connector is created in
+            # `extend_kv_cache` once the memory it registers is final.
+            self.kv_connector = (
+                NO_OP_KV_CONNECTOR
+                if extensible
+                else get_kv_connector(
+                    self.vllm_config,
+                    self.kv_cache_config,
+                    kv_caches_dict,
+                    self.output_copy_stream,
+                )
             )
 
             # AuxOutput connector requires resolved kv_cache_config.

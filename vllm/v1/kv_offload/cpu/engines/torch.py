@@ -72,8 +72,9 @@ class TorchCopyStream(CopyStream):
                 )
             self._end.record(self._stream)
 
-    def completion_event(self) -> torch.Event:
-        event = torch.Event(blocking=True)
+    def completion_event(self, event: torch.Event | None = None) -> torch.Event:
+        if event is None:
+            event = torch.Event(blocking=True)
         event.record(self._stream)
         return event
 

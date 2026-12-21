@@ -43,12 +43,18 @@ if TYPE_CHECKING:
 
 
 def _send_mandatory(
-    socket: zmq.Socket, routing_id: bytes, payload: bytes, timeout_s: float
+    socket: zmq.Socket,
+    routing_id: bytes,
+    payload: bytes,
+    timeout_s: float,
+    stop_fd: int | None = None,
+    is_stopping: Callable[[], bool] | None = None,
 ) -> None:
     """Send to `routing_id` on a ROUTER with `ROUTER_MANDATORY`, waiting for
     that peer's first message if it has not connected yet. Messages that
     arrive meanwhile are discarded unread."""
     deadline = time.monotonic() + timeout_s
+    poller: zmq.Poller | None = None
     while True:
         try:
             socket.send_multipart([routing_id, payload], copy=False)
@@ -57,11 +63,33 @@ def _send_mandatory(
             if e.errno != zmq.EHOSTUNREACH:
                 raise
         timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
-        if not socket.poll(timeout_ms):
-            raise TimeoutError(
-                f"KV connector channel peer did not connect within {timeout_s} s "
-                "(VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)"
-            )
+        if stop_fd is None:
+            if not socket.poll(timeout_ms):
+                raise TimeoutError(
+                    f"KV connector channel peer did not connect within {timeout_s} s "
+                    "(VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)"
+                )
+        else:
+            if poller is None:
+                poller = zmq.Poller()
+                poller.register(socket, zmq.POLLIN)
+                poller.register(stop_fd, zmq.POLLIN)
+            ready = dict(poller.poll(timeout_ms))
+            if stop_fd in ready:
+                with contextlib.suppress(BlockingIOError):
+                    while os.read(stop_fd, 4096):
+                        pass
+                if is_stopping is None or is_stopping():
+                    raise RuntimeError(
+                        "KV connector channel stopped before peer connected"
+                    )
+                if socket not in ready:
+                    continue
+            if socket not in ready:
+                raise TimeoutError(
+                    f"KV connector channel peer did not connect within {timeout_s} s "
+                    "(VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)"
+                )
         socket.recv_multipart()
 
 
@@ -86,6 +114,7 @@ class WorkerChannel:
         self._ctx = zmq.Context()
         self._engine_id = engine_id
         self._timeout_s = envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+        self._reached = False
         self.reports, self.report_address = _bind_router(self._ctx, local_only)
         # Peers send nothing but the engine core's first message.
         self.reports.setsockopt(zmq.RCVHWM, 1)
@@ -101,8 +130,31 @@ class WorkerChannel:
         # Tells the engine core that it can send to this routing id.
         self.commands.send(b"")
 
-    def send(self, report: Report) -> None:
-        _send_mandatory(self.reports, self._engine_id, encode(report), self._timeout_s)
+    def send(
+        self,
+        report: Report,
+        *,
+        stop_fd: int | None = None,
+        is_stopping: Callable[[], bool] | None = None,
+    ) -> None:
+        payload = encode(report)
+        if not self._reached:
+            _send_mandatory(
+                self.reports,
+                self._engine_id,
+                payload,
+                self._timeout_s,
+                stop_fd=stop_fd,
+                is_stopping=is_stopping,
+            )
+            self._reached = True
+            return
+        try:
+            self.reports.send_multipart([self._engine_id, payload], copy=False)
+        except zmq.ZMQError as e:
+            if e.errno != zmq.EHOSTUNREACH:
+                raise
+            raise RuntimeError("KV connector engine core disconnected") from None
 
     def recv(self) -> Command | None:
         """The next command, if one has arrived."""
@@ -149,7 +201,12 @@ class EngineChannel:
         engine_id = os.urandom(16)
         ctx = zmq.Context()
         commands, command_address = _bind_router(ctx, local_only)
-        workers = init_workers(engine_id, local_only, command_address)
+        try:
+            workers = init_workers(engine_id, local_only, command_address)
+        except Exception:
+            commands.close()
+            ctx.term()
+            raise
         return cls(ctx, commands, engine_id, workers)
 
     def __init__(
@@ -177,12 +234,13 @@ class EngineChannel:
             socket.send(b"")
         self._incoming = queue.SimpleQueue[tuple[int, Report] | Exception]()
         self._wake: Callable[[], None] | None = None
-        threading.Thread(
+        self._receiver = threading.Thread(
             target=self._receive,
             args=(report_sockets,),
             daemon=True,
             name="KVConnectorChannel",
-        ).start()
+        )
+        self._receiver.start()
 
     def wake_on_report(self, wake: Callable[[], None]) -> bool:
         """Have the receiver thread call `wake` once the next report arrives.
@@ -213,11 +271,17 @@ class EngineChannel:
                 monitors.append(monitor)
             while True:
                 ready = [socket for socket, _ in poller.poll()]
-                # Drain reports before disconnect monitors so a terminal
-                # WorkerFailed frame is queued ahead of the peer disconnect.
+                # Drain all queued reports before disconnect monitors so a
+                # terminal WorkerFailed frame is always queued ahead of peer
+                # disconnect even when multiple frames arrive together.
                 for socket in ready:
                     if (rank := rank_of.get(socket)) is not None:
-                        self._incoming.put((rank, decode_report(socket.recv())))
+                        while True:
+                            try:
+                                frame = socket.recv(zmq.NOBLOCK)
+                            except zmq.Again:
+                                break
+                            self._incoming.put((rank, decode_report(frame)))
                 for socket in ready:
                     if (rank := monitor_rank.get(socket)) is not None:
                         socket.recv_multipart()
@@ -243,6 +307,8 @@ class EngineChannel:
 
     def take(self) -> list[tuple[int, Report]]:
         """The reports received so far, as (worker rank, report)."""
+        if self._incoming.empty():
+            return []
         reports: list[tuple[int, Report]] = []
         while True:
             try:
@@ -277,11 +343,21 @@ class EngineChannel:
     def _stopped(self, rank: int) -> RuntimeError:
         """The error for worker `rank`'s end having closed, with the failures
         workers reported."""
-        failures = [
-            f"worker {r}: {report.error}"
-            for r, report in self.take()
-            if isinstance(report, WorkerFailed)
-        ]
+        failures: list[str] = []
+        deferred_errors: list[Exception] = []
+        while True:
+            try:
+                item = self._incoming.get_nowait()
+            except queue.Empty:
+                break
+            if isinstance(item, Exception):
+                deferred_errors.append(item)
+            else:
+                r, report = item
+                if isinstance(report, WorkerFailed):
+                    failures.append(f"worker {r}: {report.error}")
+        for err in deferred_errors:
+            self._incoming.put(err)
         return RuntimeError(
             f"KV connector worker {rank} stopped"
             + (f" ({'; '.join(failures)})" if failures else "")
@@ -291,3 +367,4 @@ class EngineChannel:
         """Stop the receiver thread and close every socket."""
         self._commands.close()
         self._ctx.term()
+        self._receiver.join(timeout=5)

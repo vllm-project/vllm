@@ -1327,6 +1327,7 @@ class Scheduler(SchedulerInterface):
                         )
                         if self.kv_v2 is not None:
                             if request.skip_reading_external_kv:
+                                self.kv_v2.on_request_restarted(request_id)
                                 ext_tokens, load_kv_async = 0, False
                             else:
                                 max_hit = (
@@ -3393,10 +3394,17 @@ class Scheduler(SchedulerInterface):
     def _admits_inflight_kv_load(self) -> bool:
         """Whether a new async KV load stays within --max-num-inflight-kv-loads."""
         limit = self.scheduler_config.max_num_inflight_kv_loads
-        return limit is None or (
+        if limit is None:
+            return True
+        cancelled = (
+            self.kv_v2.num_cancelled_inflight_loads()
+            if self.kv_v2 is not None
+            else len(self._aborted_kv_loads)
+        )
+        return (
             self._kv_fetch_counts[KV_FETCH_IN_PROGRESS]
             + self._kv_fetch_counts[KV_FETCH_COMPLETED_WAITING]
-            + len(self._aborted_kv_loads)
+            + cancelled
             < limit
         )
 
@@ -4456,16 +4464,11 @@ class Scheduler(SchedulerInterface):
         )
         for req_id in ready_loads:
             logger.debug("Finished recving V2 KV transfer for request %s", req_id)
-            assert req_id in self.requests
             self._kv_transfer_req_ids.discard(req_id)
-            req = self.requests[req_id]
-            if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
+            req = self.requests.get(req_id)
+            if req is not None and req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
-            else:
-                assert RequestStatus.is_finished(req.status)
-                self._aborted_kv_loads.discard(req_id)
-                self._free_blocks(req)
         for req_id in outcomes.released_requests:
             logger.debug("Finished sending V2 KV transfer for request %s", req_id)
             if (req := self.requests.get(req_id)) is not None:

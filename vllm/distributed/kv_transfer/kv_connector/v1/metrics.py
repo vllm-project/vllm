@@ -96,7 +96,12 @@ class KVConnectorLogging:
                 "does not implement the "
                 "`build_kv_connector_stats` method. "
                 "Stats will not be logged.",
-                self.connector_cls,
+                self.connector_cls
+                or (
+                    self._kv_transfer_config.kv_connector
+                    if self._kv_transfer_config is not None
+                    else None
+                ),
             )
             return
 

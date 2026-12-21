@@ -62,7 +62,7 @@ def _make_request_info(
 def _gpu_blocks_from_ids(block_ids_by_group: tuple[list[int], ...]) -> GPUBlocks:
     return GPUBlocks(
         [
-            GroupBlocks(group_id, 0, list(block_ids))
+            GroupBlocks(group_id, 0, block_ids)
             for group_id, block_ids in enumerate(block_ids_by_group)
         ]
     )
@@ -80,6 +80,7 @@ class KVConnectorV2:
     ):
         self._kv_cache_manager = kv_cache_manager
         self._stores: dict[str, KVStoreConnector] = dict(stores)
+        self._store_list: tuple[KVStoreConnector, ...] = tuple(self._stores.values())
         _, self._hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
         )
@@ -112,8 +113,13 @@ class KVConnectorV2:
 
     def on_new_request(self, request: "Request") -> None:
         info = _make_request_info(request)
-        for store in self._stores.values():
+        for store in self._store_list:
             store.on_new_request(info)
+
+    def on_request_restarted(self, request_id: str) -> None:
+        self.cancel_load_plan(request_id)
+        for store in self._store_list:
+            store.on_request_restarted(request_id)
 
     def lookup_external_hit(
         self,
@@ -228,19 +234,64 @@ class KVConnectorV2:
             specs.extend(self._pending_load_jobs)
             self._pending_load_jobs = []
 
-        # Offer newly computed KV for scheduled requests (lazy block resolution
-        # avoids copying block tables on decode steps with no new chunks).
+        # Cancel any load plans created in this pass whose requests were
+        # skipped or deferred before GPU allocation.
+        if self._planned_loads:
+            for req_id in list(self._planned_loads):
+                self.cancel_load_plan(req_id)
+
+        # Retry held finished-request drains BEFORE new active saves so held
+        # requests get priority on freed CPU capacity and release GPU blocks
+        # promptly instead of starving behind continuous traffic.
+        if self._held_requests:
+
+            def resolve_held(req_id: str):
+                req = requests.get(req_id)
+                if req is None:
+                    return None
+                hashed = len(req.block_hashes) * self._hash_block_size
+                computed = min(req.num_computed_tokens, hashed)
+                resolve_blocks = self._lazy_gpu_blocks(
+                    lambda r=req_id, n=req.num_computed_tokens: (
+                        self._kv_cache_manager.get_block_ids_for_computed_tokens(
+                            request_id=r, num_computed_tokens=n
+                        )
+                    )
+                )
+                return (
+                    _make_request_info(req, num_computed_tokens=computed),
+                    req.block_hashes,
+                    resolve_blocks,
+                )
+
+            for store in self._store_list:
+                if store.has_held_requests():
+                    specs.extend(store.retry_held_saves(resolve_held))
+
+        # Offer newly computed KV for scheduled requests. Check `wants_save()`
+        # before allocating RequestInfo or closures so steady-state decode
+        # steps with no eligible chunk do zero allocations.
+        hash_block_size = self._hash_block_size
+        stores = self._store_list
         for req_id, scheduled in scheduler_output.num_scheduled_tokens.items():
             request = requests[req_id]
-            hashed_tokens = len(request.block_hashes) * self._hash_block_size
+            hashed_tokens = len(request.block_hashes) * hash_block_size
             num_computed_after = min(
                 request.num_computed_tokens + scheduled, hashed_tokens
             )
-            info = _make_request_info(request, num_computed_tokens=num_computed_after)
-            resolve_blocks = self._lazy_gpu_blocks(
-                lambda r=req_id: self._kv_cache_manager.get_block_ids(r)
-            )
-            for store in self._stores.values():
+            info: RequestInfo | None = None
+            resolve_blocks: Callable[[], GPUBlocks] | None = None
+            for store in stores:
+                if not store.wants_save(req_id, num_computed_after):
+                    continue
+                if info is None:
+                    info = _make_request_info(
+                        request, num_computed_tokens=num_computed_after
+                    )
+                    resolve_blocks = self._lazy_gpu_blocks(
+                        lambda r=req_id: self._kv_cache_manager.get_block_ids(r)
+                    )
+                assert resolve_blocks is not None
                 specs.extend(
                     store.prepare_save(
                         info,
@@ -250,38 +301,11 @@ class KVConnectorV2:
                     )
                 )
 
-        # Retry any held finished-request drains now that space may be free.
-        def resolve_held(req_id: str):
-            req = requests.get(req_id)
-            if req is None:
-                return None
-            hashed = len(req.block_hashes) * self._hash_block_size
-            computed = min(req.num_computed_tokens, hashed)
-            resolve_blocks = self._lazy_gpu_blocks(
-                lambda r=req_id, n=req.num_computed_tokens: (
-                    self._kv_cache_manager.get_block_ids_for_computed_tokens(
-                        request_id=r, num_computed_tokens=n
-                    )
-                )
-            )
-            return (
-                _make_request_info(req, num_computed_tokens=computed),
-                req.block_hashes,
-                resolve_blocks,
-            )
-
-        # Cancel any load plans created in this pass whose requests were
-        # skipped or deferred before GPU allocation.
-        if self._planned_loads:
-            for req_id in list(self._planned_loads):
-                self.cancel_load_plan(req_id)
-
-        for store in self._stores.values():
-            if store.has_held_requests():
-                specs.extend(store.retry_held_saves(resolve_held))
+        for store in stores:
             store.on_schedule_end()
 
-        self._collect_released_requests()
+        if self._held_requests:
+            self._collect_released_requests()
         self.jobs.dispatch(specs, step=step)
 
     def _on_transfers_done(
@@ -351,7 +375,8 @@ class KVConnectorV2:
         finished_loads, failed_loads = self.jobs.take_outcomes(
             on_done=self._on_transfers_done
         )
-        self._collect_released_requests()
+        if self._held_requests:
+            self._collect_released_requests()
         if not (finished_loads or failed_loads or self._released_requests):
             return None
         released = self._released_requests
@@ -361,6 +386,9 @@ class KVConnectorV2:
             failed_loads=failed_loads,
             released_requests=released,
         )
+
+    def num_cancelled_inflight_loads(self) -> int:
+        return self.jobs.num_cancelled_inflight_loads()
 
     def can_wait_for_reports(self) -> bool:
         """Whether the engine can sleep waiting on worker transfer reports."""
@@ -398,14 +426,11 @@ class KVConnectorV2:
 
     def get_stats(self) -> "KVConnectorStats | None":
         combined: KVConnectorStats | None = None
-        for store in self._stores.values():
+        for store in self._store_list:
             stats = store.get_stats()
             if stats is None or stats.is_empty():
                 continue
-            if combined is None:
-                combined = stats
-            else:
-                combined.aggregate(stats)
+            combined = stats if combined is None else combined.aggregate(stats)
         return combined
 
     def shutdown(self) -> None:

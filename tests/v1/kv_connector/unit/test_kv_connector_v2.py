@@ -76,7 +76,6 @@ class _Store(KVStoreConnector):
 
     def __init__(self, name: str = "test") -> None:
         self.name = name
-        self.supported_group_ids = (0,)
         self.events: list[object] = []
         self.lookup_result: LookupOutcome | None = None
         self.load_specs: list[JobSpec] = []
@@ -374,6 +373,7 @@ def test_cancelled_load_keeps_its_blocks_until_reported():
         [job] = _recv(worker).jobs
 
         jobs.cancel_loads("req")
+        assert jobs.num_cancelled_inflight_loads() == 1
         assert _recv(worker) == CancelJobs([job.job_id])
         pool.free_blocks([block])
         assert block.ref_cnt == 1
@@ -385,6 +385,7 @@ def test_cancelled_load_keeps_its_blocks_until_reported():
         ) == (set(), set())
         assert connector.events == [[(job.job_id, False)]]
         assert block.ref_cnt == 0 and not jobs.has_jobs()
+        assert jobs.num_cancelled_inflight_loads() == 0
     finally:
         worker.close()
         channel.close()
@@ -1074,16 +1075,20 @@ def test_v2_offloading_prompt_only_preemption_and_oversized_drain(tmp_path):
         )
         store.on_transfers_done([FinishedJob(job, True)])
 
-        # Decode adds tokens past num_prompt_tokens=32: skipped without resolving.
+        # Decode adds tokens past num_prompt_tokens=32: skipped via wants_save()
+        # without constructing RequestInfo or resolving block tables.
+        assert not store.wants_save("r1", 64)
         decode_info = RequestInfo(
             request_id="r1", num_prompt_tokens=32, num_tokens=64, num_computed_tokens=64
         )
         assert store.prepare_save(decode_info, hashes, resolve_blocks, 64) == []
         assert resolved_calls == 1
 
-        # Preemption restart via lookup() resets save cursors for recomputation.
+        # Restart without lookup (e.g. skip_reading_external_kv after failed
+        # load recompute) resets save cursors so recomputed chunks offload.
         assert store.reset_cache()
-        assert store.lookup(prefill_info, hashes, 0, 32) is None
+        store.on_request_restarted("r1")
+        assert store.wants_save("r1", 32)
         assert len(store.prepare_save(prefill_info, hashes, resolve_blocks, 32)) == 1
     finally:
         store.shutdown()

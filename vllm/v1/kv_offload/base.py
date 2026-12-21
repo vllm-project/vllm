@@ -833,10 +833,13 @@ class OffloadingWorker(ABC):
     @abstractmethod
     def get_finished(self) -> list[TransferResult]: ...
 
-    def completion_event(self, job_id: int) -> torch.Event | None:
+    def completion_event(
+        self, job_id: int, event: torch.Event | None = None
+    ) -> torch.Event | None:
         """For a job just submitted: an event that completes with its transfer
         and that another thread can wait on without spinning, so finished jobs
-        need not be polled for; None if there is none."""
+        need not be polled for; None if there is none. If `event` is provided,
+        it is recorded and returned so callers can pool blocking events."""
         return None
 
     @abstractmethod

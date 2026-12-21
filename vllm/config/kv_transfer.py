@@ -157,6 +157,12 @@ class KVTransferConfig:
                 f"is set, supported roles are {get_args(KVRole)}"
             )
 
+        if self.uses_api_v2 and self.kv_connector_module_path is not None:
+            raise ValueError(
+                "kv_connector_module_path is not supported with "
+                "kv_connector_api_version=2"
+            )
+
     @property
     def is_kv_transfer_instance(self) -> bool:
         return self.kv_connector is not None and self.kv_role in get_args(KVRole)

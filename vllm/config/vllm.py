@@ -1512,6 +1512,13 @@ class VllmConfig:
         ):
             return
 
+        if self.kv_transfer_config.uses_api_v2:
+            from vllm.distributed.kv_transfer.kv_connector.v2 import (
+                factory as v2_factory,
+            )
+
+            v2_factory.validate_config(self)
+
         if self.model_config is not None and self.model_config.enable_sleep_mode:
             # Lazy import to avoid circular dependencies
             if self.kv_transfer_config.uses_api_v2:
@@ -1520,7 +1527,7 @@ class VllmConfig:
                 )
 
                 supports_sleep = v2_factory.get_capabilities(
-                    self.kv_transfer_config
+                    self.kv_transfer_config, self
                 ).supports_sleep_mode
             else:
                 from vllm.distributed.kv_transfer.kv_connector.factory import (
@@ -2329,7 +2336,7 @@ class VllmConfig:
                     )
 
                     requires_piecewise = v2_factory.get_capabilities(
-                        self.kv_transfer_config
+                        self.kv_transfer_config, self
                     ).requires_piecewise_for_cudagraph
                     connector_label = self.kv_transfer_config.kv_connector
                 else:
@@ -2679,7 +2686,7 @@ class VllmConfig:
                     )
 
                     supports_hma = v2_factory.get_capabilities(
-                        self.kv_transfer_config
+                        self.kv_transfer_config, self
                     ).supports_hma
                 else:
                     from vllm.distributed.kv_transfer.kv_connector.factory import (
@@ -2692,18 +2699,25 @@ class VllmConfig:
 
                 if not supports_hma:
                     need_disable_hybrid_kv_cache_manager = True
-                    logger.warning(
-                        "Turning off hybrid kv cache manager because "
-                        "`--kv-transfer-config` selects a KV connector that "
-                        "does not support it. Impact: hybrid SSM models "
-                        "(e.g. Zamba2, NemotronH) require HMA and will fail at "
-                        "startup without it; models with sliding window "
-                        "attention will run with reduced performance. "
-                        "To add HMA support to a KV connector, subclass "
-                        "`SupportsHMA` defined in kv_connector/v1/base.py "
-                        "(for MultiConnector, all child connectors must "
-                        "support HMA)."
-                    )
+                    if self.kv_transfer_config.uses_api_v2:
+                        logger.warning(
+                            "Turning off hybrid kv cache manager because "
+                            "KV connector API V2 (%s) does not support HMA yet.",
+                            self.kv_transfer_config.kv_connector,
+                        )
+                    else:
+                        logger.warning(
+                            "Turning off hybrid kv cache manager because "
+                            "`--kv-transfer-config` selects a KV connector that "
+                            "does not support it. Impact: hybrid SSM models "
+                            "(e.g. Zamba2, NemotronH) require HMA and will fail at "
+                            "startup without it; models with sliding window "
+                            "attention will run with reduced performance. "
+                            "To add HMA support to a KV connector, subclass "
+                            "`SupportsHMA` defined in kv_connector/v1/base.py "
+                            "(for MultiConnector, all child connectors must "
+                            "support HMA)."
+                        )
             self.scheduler_config.disable_hybrid_kv_cache_manager = (
                 need_disable_hybrid_kv_cache_manager
             )

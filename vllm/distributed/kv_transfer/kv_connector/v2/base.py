@@ -104,10 +104,19 @@ class KVStoreConnector(ABC):
     """
 
     name: str
-    supported_group_ids: tuple[int, ...]
 
     def on_new_request(self, request: RequestInfo) -> None:
         return
+
+    def on_request_restarted(self, request_id: str) -> None:
+        """Called when a request restarts from 0 computed tokens without
+        performing an external lookup (e.g. failed-load recomputation)."""
+        return
+
+    def wants_save(self, request_id: str, num_computed_tokens: int) -> bool:
+        """Fast pre-check before materializing `RequestInfo` and calling
+        `prepare_save()` on a scheduling step."""
+        return True
 
     @abstractmethod
     def lookup(

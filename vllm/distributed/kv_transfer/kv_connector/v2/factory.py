@@ -32,6 +32,7 @@ class _Entry(NamedTuple):
     scheduler_class: str
     worker_class: str
     capabilities_fn: str
+    validate_fn: str | None = None
     stats_module: str | None = None
     stats_class: str | None = None
     prom_module: str | None = None
@@ -44,6 +45,7 @@ _REGISTRY: dict[str, _Entry] = {
         scheduler_class="OffloadingStoreConnector",
         worker_class="OffloadingConnectorWorker",
         capabilities_fn="offloading_capabilities",
+        validate_fn="validate_offloading_config",
         stats_module="vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics",
         stats_class="OffloadingConnectorStats",
         prom_module="vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics",
@@ -99,10 +101,12 @@ def build_prom_metrics(
     return cls(vllm_config, metric_types, labelnames, per_engine_labelvalues)
 
 
-def create_stores(
-    vllm_config: "VllmConfig",
-    kv_cache_config: "KVCacheConfig",
-) -> dict[str, KVStoreConnector]:
+def validate_config(vllm_config: "VllmConfig") -> None:
+    """Validate config-known KV connector API V2 restrictions before weight
+    loading and KV cache allocation."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    assert kv_transfer_config is not None
+    _, entry = _entry(kv_transfer_config)
     parallel = vllm_config.parallel_config
     if parallel.data_parallel_size > 1:
         raise ValueError("KV connector API V2 does not support data parallelism yet")
@@ -113,6 +117,25 @@ def create_stores(
         raise ValueError(
             "KV connector API V2 does not support multi-rank external_launcher yet"
         )
+    if kv_transfer_config.enable_kv_checksum:
+        raise ValueError("KV connector API V2 does not support KV checksums yet")
+    if (
+        vllm_config.model_config is not None
+        and vllm_config.model_config.is_encoder_decoder
+    ):
+        raise ValueError(
+            "Encoder-decoder models are not currently supported with KV connectors"
+        )
+    if entry.validate_fn is not None:
+        fn = getattr(importlib.import_module(entry.module), entry.validate_fn)
+        fn(vllm_config)
+
+
+def create_stores(
+    vllm_config: "VllmConfig",
+    kv_cache_config: "KVCacheConfig",
+) -> dict[str, KVStoreConnector]:
+    validate_config(vllm_config)
     kv_transfer_config = vllm_config.kv_transfer_config
     assert kv_transfer_config is not None
     name, entry = _entry(kv_transfer_config)

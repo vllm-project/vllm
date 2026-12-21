@@ -752,9 +752,11 @@ class BlockPool:
         return ret
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
+        kv_step = self.kv_step
         for block in blocks:
             watcher = self._reuse_watchers.pop(block.block_id, None)
             if watcher is not None:
+                block.freed_step = kv_step
                 watcher(block)
 
     def unpin_blocks(
@@ -770,11 +772,13 @@ class BlockPool:
         cache is reset), so the caller can stop reading it.
         """
         released: list[KVCacheBlock] = []
+        kv_step = self.kv_step
         for block in blocks:
             assert block.ref_cnt > 0 and not block.is_null
             block.ref_cnt -= 1
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
+                block.freed_step = kv_step
                 released.append(block)
         self.free_block_queue.append_n(released)
 

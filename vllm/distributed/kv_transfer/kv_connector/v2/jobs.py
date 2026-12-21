@@ -82,6 +82,8 @@ class KVTransferJobs:
         self._jobs: dict[int, _Job] = {}
         # Active load attempt per request id (at most one active per request).
         self._active_loads: dict[str, _LoadAttempt] = {}
+        # Cancelled load attempts that still have jobs in flight on workers.
+        self._cancelled_loads: set[int] = set()
         # Terminal request-level load outcomes not yet consumed.
         self._finished_loads: set[str] = set()
         self._failed_loads: set[str] = set()
@@ -119,6 +121,9 @@ class KVTransferJobs:
     def has_jobs(self) -> bool:
         return bool(self._jobs)
 
+    def num_cancelled_inflight_loads(self) -> int:
+        return len(self._cancelled_loads)
+
     def dispatch(self, specs: Sequence[JobSpec], step: int | None = None) -> None:
         """Pin blocks and dispatch `specs` to every worker.
 
@@ -137,24 +142,23 @@ class KVTransferJobs:
             gpu = spec.dst if is_load else spec.src
             assert isinstance(gpu, GPUBlocks)
             pins: list[tuple[BlockPool, list[KVCacheBlock]]] = []
+            max_freed_step = 0
             for group in gpu.groups:
                 pool = self._block_pools[group.group_id]
+                pool_blocks = pool.blocks
                 # Skip null blocks: they are never pooled or freed, and SWA
                 # chunks can retain them to preserve page offsets.
-                blocks = [
-                    b
-                    for block_id in group.block_ids
-                    if not (b := pool.blocks[block_id]).is_null
-                ]
+                blocks: list[KVCacheBlock] = []
+                for block_id in group.block_ids:
+                    b = pool_blocks[block_id]
+                    if not b.is_null:
+                        blocks.append(b)
+                        if is_load and b.freed_step > max_freed_step:
+                            max_freed_step = b.freed_step
                 if blocks:
                     pool.touch(blocks)
                     pins.append((pool, blocks))
-            if is_load:
-                after_step = max(
-                    (b.freed_step for _, bs in pins for b in bs), default=0
-                )
-            else:
-                after_step = effective_step
+            after_step = max_freed_step if is_load else effective_step
             self._last_job_id += 1
             job = TransferJob(
                 self._last_job_id,
@@ -191,6 +195,7 @@ class KVTransferJobs:
             return
         attempt.cancelled = True
         if attempt.job_ids:
+            self._cancelled_loads.add(id(attempt))
             assert self._channel is not None
             self._channel.send(CancelJobs(sorted(attempt.job_ids)))
 
@@ -213,6 +218,13 @@ class KVTransferJobs:
         `(finished_loads, failed_loads)`."""
         # Consecutive finished jobs for the same connector are delivered in one
         # batch; a connector switch or failure flushes to preserve ordering.
+        if not reports:
+            if not self._finished_loads and not self._failed_loads:
+                return set(), set()
+            finished_loads, failed_loads = self._finished_loads, self._failed_loads
+            self._finished_loads, self._failed_loads = set(), set()
+            return finished_loads, failed_loads
+
         pending_connector: str | None = None
         finished: list[FinishedJob] = []
 
@@ -268,9 +280,13 @@ class KVTransferJobs:
             pool.free_blocks(blocks)
         done = FinishedJob(state.job, state.ok)
         attempt = state.attempt
-        if attempt is None or attempt.cancelled:
+        if attempt is None:
             return done
         attempt.job_ids.discard(state.job.job_id)
+        if attempt.cancelled:
+            if not attempt.job_ids:
+                self._cancelled_loads.discard(id(attempt))
+            return done
         if not state.ok:
             attempt.failed = True
         if not attempt.job_ids:

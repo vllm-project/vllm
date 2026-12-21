@@ -252,7 +252,9 @@ def kv_connector_may_load_foreign_kv(vllm_config: VllmConfig) -> bool:
     if kv_config.uses_api_v2:
         from vllm.distributed.kv_transfer.kv_connector.v2 import factory as v2_factory
 
-        return not v2_factory.get_capabilities(kv_config).only_restores_canonical_kv
+        return not v2_factory.get_capabilities(
+            kv_config, vllm_config
+        ).only_restores_canonical_kv
     connector_cls = KVConnectorFactory.get_connector_class(kv_config)
     return not connector_cls.only_restores_canonical_kv(kv_config)
 

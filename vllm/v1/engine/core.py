@@ -125,7 +125,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
-from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder, bytestr
 from vllm.v1.structured_output import StructuredOutputManager
@@ -719,7 +719,7 @@ class EngineCore:
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
-            return self._merge_pending_kv_transfer_outputs({}), False
+            return self._take_pending_kv_transfer_outputs() or {}, False
         if self.scheduler.waits_only_for_kv_transfers():
             return (
                 self._merge_pending_kv_transfer_outputs(
@@ -852,7 +852,7 @@ class EngineCore:
                     # Don't block on next worker response unless the queue is full
                     # or there are no more requests to schedule.
                     return (
-                        self._merge_pending_kv_transfer_outputs({}) or None,
+                        self._take_pending_kv_transfer_outputs(),
                         model_executed,
                     )
 
@@ -867,11 +867,11 @@ class EngineCore:
             # Queue is empty. We should not reach here since this method should
             # only be called when the scheduler contains requests or the queue
             # is non-empty.
-            return self._merge_pending_kv_transfer_outputs({}) or None, False
+            return self._take_pending_kv_transfer_outputs(), False
 
         if self._wait_for_new_request(batch_queue):
             # Schedule the newly arrived request into the free slot.
-            return self._merge_pending_kv_transfer_outputs({}) or None, model_executed
+            return self._take_pending_kv_transfer_outputs(), model_executed
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
@@ -988,13 +988,21 @@ class EngineCore:
 
         self.model_executor.reset_mm_cache()
 
+    def _take_pending_kv_transfer_outputs(
+        self,
+    ) -> dict[int, EngineCoreOutputs] | None:
+        pending = getattr(self, "_pending_kv_transfer_outputs", None)
+        if not pending:
+            return None
+        self._pending_kv_transfer_outputs = {}
+        return pending
+
     def _merge_pending_kv_transfer_outputs(
         self, outputs: dict[int, EngineCoreOutputs]
     ) -> dict[int, EngineCoreOutputs]:
-        pending = getattr(self, "_pending_kv_transfer_outputs", None)
+        pending = self._take_pending_kv_transfer_outputs()
         if not pending:
             return outputs
-        self._pending_kv_transfer_outputs = {}
         if not outputs:
             return pending
         merged = dict(outputs)
@@ -1002,6 +1010,20 @@ class EngineCore:
             if (existing := merged.get(client_idx)) is None:
                 merged[client_idx] = pending_out
             else:
+                k = len(pending_out.outputs)
+                if k and existing.packed_logprobs is not None:
+                    lp = existing.packed_logprobs
+                    old_cu = (
+                        lp.cu_num_generated_tokens
+                        if lp.cu_num_generated_tokens is not None
+                        else list(range(len(existing.outputs)))
+                    )
+                    existing.packed_logprobs = LogprobsLists(
+                        lp.logprob_token_ids,
+                        lp.logprobs,
+                        lp.sampled_token_ranks,
+                        [0] * k + list(old_cu),
+                    )
                 existing.outputs = pending_out.outputs + existing.outputs
         return merged
 
@@ -2058,6 +2080,8 @@ class EngineCoreProc(EngineCore):
         # the GIL briefly to allow background transfer threads to make progress.
         if (
             not model_executed
+            and not self._deferred_inputs
+            and not getattr(self, "engines_running", False)
             and self.scheduler.has_requests()
             and not (not self.batch_queue and self._wait_for_kv_transfers())
         ):
@@ -2073,17 +2097,37 @@ class EngineCoreProc(EngineCore):
         """KV connector API V2: when nothing can progress until a transfer job
         reports, sleep until a report, a client request, or a shutdown deadline
         arrives, then apply the reports."""
-        if self.kv_channel is None or not self.scheduler.waits_only_for_kv_transfers():
+        if (
+            self.kv_channel is None
+            or self._deferred_inputs
+            or not self.scheduler.waits_only_for_kv_transfers()
+        ):
             return False
+        if getattr(self, "engines_running", False):
+            # In a running DP wave, never block on input_queue; drain reports
+            # non-blockingly so DPEngineCoreProc keeps executing dummy batches.
+            self._apply_kv_transfer_reports()
+            return False
+        if self.shutdown_state == EngineShutdownState.REQUESTED:
+            # Return immediately so run_busy_loop() enters _handle_shutdown()
+            # and initializes _shutdown_deadline before waiting.
+            self._apply_kv_transfer_reports()
+            return True
+        timeout: float | None = None
+        if self.shutdown_state == EngineShutdownState.SHUTTING_DOWN:
+            remaining = self._shutdown_deadline - time.monotonic()
+            if remaining > 0:
+                timeout = remaining
+            elif self.scheduler.has_unfinished_requests():
+                # Deadline elapsed while requests are still unfinished: let
+                # _handle_shutdown() abort them before waiting for in-flight
+                # transfer reports.
+                self._apply_kv_transfer_reports()
+                return True
         wake = partial(
             self.input_queue.put_nowait, (EngineCoreRequestType.WAKEUP, None)
         )
         if self.kv_channel.wake_on_report(wake):
-            timeout = (
-                max(0.0, self._shutdown_deadline - time.monotonic())
-                if self.shutdown_state != EngineShutdownState.RUNNING
-                else None
-            )
             try:
                 with get_watch_dog().disable():
                     request = self.input_queue.get(timeout=timeout)
