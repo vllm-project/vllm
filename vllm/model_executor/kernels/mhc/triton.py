@@ -54,7 +54,7 @@ def rmsnorm_nw(x: Tensor, eps: float) -> Tensor:
     """
     orig_shape = x.shape
     D = orig_shape[-1]
-    x_2d = x.reshape(-1, D)
+    x_2d = x.contiguous().reshape(-1, D)
     num_rows = x_2d.shape[0]
 
     out = torch.empty_like(x_2d)
