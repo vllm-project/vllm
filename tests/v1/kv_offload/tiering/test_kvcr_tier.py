@@ -177,33 +177,36 @@ class _ExternalPolicy(FIFOPolicy):
 def _job(
     job_id: int,
     req_context: ReqContext,
-    key: OffloadKey | None = None,
+    key: OffloadKey,
     chunk_id: int = 0,
+    position: int | None = None,
 ) -> TransferJob:
     chunk_ids = np.array([chunk_id], dtype=np.int64)
     return TieringTransferJob(
         job_id=job_id,
-        keys=[key if key is not None else OffloadKey(b"k0")],
+        keys=[key],
         is_promotion=True,
         req_context=req_context,
-        alloc_fn=lambda keys, ctx: (list(keys), chunk_ids),
+        alloc_fn=lambda keys, _positions, ctx: (list(keys), chunk_ids),
+        positions={key: position} if position is not None else {},
     )
 
 
 def _store_job(
     job_id: int,
     req_context: ReqContext,
-    key: OffloadKey | None = None,
+    key: OffloadKey,
     chunk_id: int = 0,
+    position: int | None = None,
 ) -> TransferJob:
-    keys = [key if key is not None else OffloadKey(b"k0")]
     chunk_ids = np.array([chunk_id], dtype=np.int64)
     return TieringTransferJob(
         job_id=job_id,
         req_context=req_context,
-        keys=keys,
+        keys=[key],
         is_promotion=False,
         chunk_ids=chunk_ids,
+        positions={key: position} if position is not None else {},
     )
 
 
@@ -474,10 +477,10 @@ def test_kvcr_tier_batches_consecutive_completions(monkeypatch):
     )
     ctx_next = ReqContext(req_id="req", _offload_key_positions={head: 16, middle: 32})
     other = ReqContext(req_id="other", _offload_key_positions={head: 16})
-    tier.submit_store(_store_job(7, ctx, key=tail))
-    tier.submit_load(_job(8, ctx_next, key=middle))
-    tier.submit_store(_store_job(9, other, key=head))
-    tier.submit_load(_job(10, ctx_next, key=middle))
+    tier.submit_store(_store_job(7, ctx, key=tail, position=48))
+    tier.submit_load(_job(8, ctx_next, key=middle, position=32))
+    tier.submit_store(_store_job(9, other, key=head, position=16))
+    tier.submit_load(_job(10, ctx_next, key=middle, position=32))
 
     assert [job.job_id for job in tier.get_finished_jobs()] == [7, 8, 9, 10]
     assert kvcr.align_sequence_calls == [
@@ -760,7 +763,7 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
             keys=keys,
             is_promotion=True,
             req_context=ReqContext(req_id="req"),
-            alloc_fn=lambda keys, ctx: (
+            alloc_fn=lambda keys, _positions, ctx: (
                 list(keys),
                 np.array([0, 1], dtype=np.int64),
             ),

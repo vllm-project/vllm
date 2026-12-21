@@ -36,7 +36,7 @@ def create_promotion_job(
 ) -> TieringTransferJob:
     """Build a TieringTransferJob that materializes to the given chunk ids."""
 
-    def primary_alloc_fn(keys, ctx):
+    def primary_alloc_fn(keys, _positions, ctx):
         tracker.on_promotion_allocated(tier_idx, len(chunk_ids))
         return (list(keys), np.array(chunk_ids, dtype=np.int32))
 
