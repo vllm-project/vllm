@@ -7,8 +7,9 @@ backend that refuses deployments outside the Qwen3.8-Flash-Next routed-expert
 geometry on 2, 4 or 8 EP ranks, and that `--moe-backend auto` selects for a
 Qwen4Exp target on DEP2/4/8 (data and expert parallel, TP = PP = 1) only.
 
-The 2-GPU test serves a dummy-weight checkpoint of that geometry with
-`vllm serve` on DEP2 and checks that `auto` runs it on the megakernel.
+The 2-GPU tests serve a dummy-weight checkpoint of that geometry with
+`vllm serve` on DEP2, checking that `auto` runs it on the megakernel, and
+check that re-created process groups get a fresh workspace.
 
 The 4-GPU tests build two ModelOpt NVFP4 MoE layers on DEP4, load random
 experts through the layer's weight loader and the NVFP4 oracle, and compare
@@ -21,6 +22,7 @@ the process group.
 
 import copy
 import json
+import weakref
 
 import pytest
 import regex as re
@@ -59,6 +61,10 @@ from vllm.config import (
 from vllm.config.kernel import PASSTHROUGH_ALL2ALL_BACKEND, QWEN4_MEGA_MOE
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.distributed import get_ep_group
+from vllm.distributed.parallel_state import (
+    destroy_distributed_environment,
+    destroy_model_parallel,
+)
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.all2all_utils import (
@@ -107,7 +113,7 @@ from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.variants import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
-from vllm.utils.network_utils import get_open_port
+from vllm.utils.network_utils import get_open_port, get_open_ports_list
 
 EP_SIZE = 4
 CAPACITY = 512
@@ -886,3 +892,41 @@ def test_dep4_streaming_dispatch_matches_flashinfer_cutedsl_reference():
     if torch.accelerator.device_count() < EP_SIZE:
         pytest.skip(f"Need at least {EP_SIZE} GPUs")
     distributed_run(_layers_match_reference, EP_SIZE, get_open_port(), True)
+
+
+def _fresh_workspace_per_group(env: dict[str, str], world_size: int, ports: list[int]):
+    from vllm.models.qwen4_exp.nvidia.cutedsl_mega_moe.runtime import get_workspace
+
+    previous = None
+    for port, capacity in zip(ports, (CAPACITY, CAPACITY, 2 * CAPACITY)):
+        with dep_rank(env, port, capacity):
+            device = torch.device("cuda", torch.accelerator.current_device_index())
+            group = get_ep_group().device_group
+            workspace = get_workspace(group, capacity, device)
+            assert workspace is not previous, "new groups got the old workspace"
+            assert workspace.group is group and workspace.cap == capacity
+            assert get_workspace(group, capacity, device) is workspace
+            if previous is not None:
+                nbytes, released = previous.sl.nbytes, weakref.ref(previous)
+                torch.accelerator.empty_cache()
+                free = torch.accelerator.get_memory_info()[0]
+                del previous
+                get_ep_group().barrier()
+                torch.accelerator.empty_cache()
+                assert released() is None, "the old workspace outlived its holders"
+                freed = torch.accelerator.get_memory_info()[0] - free
+                assert freed >= nbytes, f"freed {freed} of the old {nbytes} bytes"
+            previous = workspace
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
+@requires_sm100
+def test_dep2_recreated_groups_get_a_fresh_workspace():
+    """Re-created process groups, which reuse the names of the destroyed ones,
+    get a new workspace of the same or a larger capacity while a model may
+    still hold the old one, and the old one's memory is freed once its last
+    holder drops it."""
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Need at least 2 GPUs")
+    distributed_run(_fresh_workspace_per_group, 2, get_open_ports_list(3))

@@ -12,6 +12,7 @@ CUDA-graph capturable.
 Which kernels a call runs is decided in `variants.py`.
 """
 
+import weakref
 from dataclasses import dataclass
 
 import cutlass.cute as cute
@@ -462,7 +463,9 @@ class Qwen4MegaMoEWorkspace:
         return output
 
 
-_WORKSPACES: dict[tuple[str, int], Qwen4MegaMoEWorkspace] = {}
+# Keyed by the group's id, as torch reuses the names of destroyed groups; a
+# workspace holds its group, so the id stays unique while the workspace lives.
+_WORKSPACES = weakref.WeakValueDictionary[tuple[int, int], Qwen4MegaMoEWorkspace]()
 
 
 def get_workspace(
@@ -470,7 +473,7 @@ def get_workspace(
 ) -> Qwen4MegaMoEWorkspace:
     """The EP group's shared workspace for at least `cap` tokens per rank,
     created by the first layer; the layers bound to it keep it."""
-    key = (str(group.group_name), device.index or 0)
+    key = (id(group), device.index or 0)
     ws = _WORKSPACES.get(key)
     if ws is None:
         ws = _WORKSPACES[key] = Qwen4MegaMoEWorkspace(group, cap, device)
