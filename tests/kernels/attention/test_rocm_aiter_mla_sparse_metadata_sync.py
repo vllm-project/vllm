@@ -99,6 +99,55 @@ def test_rocm_index_conversion_rejects_mismatched_token_extents():
         )
 
 
+def test_generate_sparse_seqlen_rejects_query_extent_past_output():
+    """cu_query_lens must end at the output extent it writes into."""
+    with pytest.raises(AssertionError, match="must end at num_tokens"):
+        sparse_mod.generate_sparse_seqlen_triton(
+            torch.tensor([8, 8], dtype=torch.int32),
+            torch.tensor([0, 8, 16], dtype=torch.int32),
+            topk_token=16,
+            num_tokens=8,
+            max_query_len=8,
+        )
+
+
+def test_generate_sparse_seqlen_rejects_short_seq_lens_pool():
+    """seq_lens must cover every sequence implied by cu_query_lens."""
+    with pytest.raises(AssertionError, match="must cover all 2 sequences"):
+        sparse_mod.generate_sparse_seqlen_triton(
+            torch.tensor([8], dtype=torch.int32),
+            torch.tensor([0, 4, 8], dtype=torch.int32),
+            topk_token=16,
+            num_tokens=8,
+            max_query_len=4,
+        )
+
+
+def test_generate_sparse_seqlen_rejects_non_monotone_cu_query_lens():
+    """A non-monotone prefix sum can write past num_tokens mid-array."""
+    with pytest.raises(AssertionError, match="must be monotone"):
+        sparse_mod.generate_sparse_seqlen_triton(
+            torch.tensor([8, 8], dtype=torch.int32),
+            torch.tensor([0, 8, 4], dtype=torch.int32),
+            topk_token=16,
+            num_tokens=4,
+            max_query_len=8,
+        )
+
+
+def test_generate_sparse_seqlen_valid_extents():
+    """Valid prefix sums still produce the per-query sparse seqlens."""
+    device = torch.device("cuda")
+    out = sparse_mod.generate_sparse_seqlen_triton(
+        torch.tensor([6, 4], dtype=torch.int32, device=device),
+        torch.tensor([0, 2, 5], dtype=torch.int32, device=device),
+        topk_token=8,
+        num_tokens=5,
+        max_query_len=3,
+    )
+    assert out.tolist() == [5, 6, 2, 3, 4]
+
+
 def test_rocm_index_conversion_respects_packed_valid_counts():
     """ROCm's indptr contract packs only each token's valid top-k prefix."""
     device = torch.device("cuda")

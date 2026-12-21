@@ -561,7 +561,26 @@ def generate_sparse_seqlen_triton(
     num_tokens: int,
     max_query_len: int,
 ):
+    assert cu_query_lens.dim() == 1 and cu_query_lens.numel() >= 2, (
+        "cu_query_lens must be 1-D with at least 2 entries, got shape "
+        f"{tuple(cu_query_lens.shape)}"
+    )
     num_seqs = cu_query_lens.size(0) - 1
+    assert seq_lens.dim() == 1 and seq_lens.numel() >= num_seqs, (
+        f"seq_lens ({seq_lens.numel()}) must cover all {num_seqs} sequences "
+        "implied by cu_query_lens"
+    )
+    cu_query_lens_cpu = cu_query_lens.tolist()
+    assert cu_query_lens_cpu[0] == 0, (
+        f"cu_query_lens must start at 0, got {cu_query_lens_cpu[0]}"
+    )
+    assert cu_query_lens_cpu[-1] == num_tokens, (
+        f"cu_query_lens must end at num_tokens ({num_tokens}), got "
+        f"{cu_query_lens_cpu[-1]}"
+    )
+    assert all(
+        prev <= cur for prev, cur in zip(cu_query_lens_cpu, cu_query_lens_cpu[1:])
+    ), f"cu_query_lens must be monotone, got {cu_query_lens_cpu}"
     # zero initialize the tensor to make sure invalid positions will be zero
     out = torch.zeros([num_tokens], dtype=torch.int32, device=cu_query_lens.device)
     block_size = 64
