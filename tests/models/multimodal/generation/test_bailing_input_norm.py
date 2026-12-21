@@ -53,7 +53,8 @@ def test_bailing_input_norm(dist_init):
     # One image followed by a video with two temporal patch groups.
     grid = [[1, 4, 4], [2, 4, 4]]
     raw = torch.arange(48 * 3 * 32).to(torch.uint8).reshape(48, 3, 32)
-    host = (raw.float() / 255 - torch.tensor(mean)[:, None]) / torch.tensor(std)[:, None]
+    centered = raw.float() / 255 - torch.tensor(mean)[:, None]
+    host = centered / torch.tensor(std)[:, None]
     actual = tower(raw.flatten(1).cuda(), grid_thw=grid)
     tower.input_norm = IdentityInputNorm()
     expected = tower(host.flatten(1).half().cuda(), grid_thw=grid)
