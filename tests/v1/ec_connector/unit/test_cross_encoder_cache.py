@@ -777,14 +777,51 @@ def test_put_pool_limit_config_is_independent_of_pending_storage(limit):
 
 
 @pytest.mark.parametrize("limit", [0, -1, True, 1.5])
-def test_put_pool_limit_rejects_invalid_configuration(limit):
+@pytest.mark.parametrize(
+    "option", ["store_max_put_pool_bytes", "store_max_pending_items"]
+)
+def test_store_limit_rejects_invalid_configuration(limit, option):
     from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
         MooncakeECConfig,
     )
 
     config = create_ec_vllm_config(ec_role="ec_producer")
-    config.ec_transfer_config.ec_connector_extra_config["store_max_put_pool_bytes"] = (
-        limit
-    )
-    with pytest.raises(ValueError, match="store_max_put_pool_bytes"):
+    config.ec_transfer_config.ec_connector_extra_config[option] = limit
+    with pytest.raises(ValueError, match=option):
         MooncakeECConfig.from_vllm_config(config)
+
+
+@pytest.mark.parametrize("limit", [None, 1, 32])
+def test_pending_item_limit_is_opt_in(limit):
+    """The default admits more than 32 outputs; configured limits bound PUTs."""
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
+        MooncakeECConfig,
+    )
+
+    config = create_ec_vllm_config(ec_role="ec_producer")
+    if limit is not None:
+        config.ec_transfer_config.ec_connector_extra_config[
+            "store_max_pending_items"
+        ] = limit
+    parsed = MooncakeECConfig.from_vllm_config(config)
+    assert parsed.store_max_pending_items == limit
+    native = MemoryStore()
+    client = store_client.MooncakeEmbeddingStoreClient(native)
+    publisher = store_backend.MooncakeEmbeddingStoreBackend(
+        client,
+        KEY,
+        max_pending_bytes=1024,
+        max_pending_items=parsed.store_max_pending_items,
+        defer_saves=True,
+    )
+    outputs = {str(i): SPEC for i in range(33)}
+    try:
+        publisher.prepare_saves(outputs)
+        for identifier in outputs:
+            publisher.save_output(identifier, torch.ones(2, 2))
+        publisher.submit_deferred(list(outputs))
+        publisher.shutdown()
+        assert len(native.objects) == (33 if limit is None else limit)
+        assert publisher._pending_bytes == 0
+    finally:
+        publisher.shutdown()
