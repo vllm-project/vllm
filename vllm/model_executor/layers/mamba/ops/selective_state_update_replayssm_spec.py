@@ -138,9 +138,9 @@ def _replayssm_spec_kernel(
     cu_seqlens_ptr,
     state_batch_indices_ptr,
     pad_slot_id,
-    dim: tl.constexpr,
-    dstate: tl.constexpr,
-    nheads_ngroups_ratio: tl.constexpr,
+    dim,
+    dstate,
+    nheads_ngroups_ratio,
     stride_ring_start,
     stride_prev_num_accepted,
     stride_state_batch,
@@ -182,6 +182,7 @@ def _replayssm_spec_kernel(
     NARROW_LOADS: tl.constexpr,
     RING_BUFFER_LEN: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_DSTATE: tl.constexpr,
 ):
     pid_m = tl.program_id(axis=0)
     pid_h = tl.program_id(axis=1)
@@ -199,7 +200,7 @@ def _replayssm_spec_kernel(
 
     group = pid_h // nheads_ngroups_ratio
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = tl.arange(0, triton.next_power_of_2(dstate))
+    offs_n = tl.arange(0, BLOCK_SIZE_DSTATE)
     mask_m = offs_m < dim
     mask_n = offs_n < dstate
 
@@ -485,6 +486,7 @@ def selective_state_update_replayssm_spec(
             MAX_WINDOW=max_window,
             RING_BUFFER_LEN=ring_len,
             BLOCK_SIZE_M=block_size_m,
+            BLOCK_SIZE_DSTATE=triton.next_power_of_2(dstate),
             MMA_WIDTH=mma_width,
             NARROW_LOADS=narrow_loads,
             num_warps=num_warps,
