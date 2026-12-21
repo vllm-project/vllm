@@ -1851,6 +1851,61 @@ def test_streaming_input_stop_is_chunk_boundary():
     assert req_state.prompt_token_ids[-2:] == [7, 8]
 
 
+def test_streaming_input_prompt_keeps_prior_output_tokens():
+    """A resumed streaming prompt includes kept output tokens from the
+    previous chunk, matching scheduler session updates."""
+    processor = OutputProcessor(None, collect_stats=False)
+    request_id = "stream-req"
+    queue = RequestOutputCollector(RequestOutputKind.DELTA, request_id=request_id)
+    processor.add_request(
+        _make_streaming_input_request(request_id, [1, 2, 3]), None, queue=queue
+    )
+    processor.add_request(_make_streaming_input_request(request_id, [7, 8]), None)
+
+    processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id=request_id,
+                new_token_ids=[4, 5],
+                finish_reason=FinishReason.STOP,
+            )
+        ]
+    )
+
+    req_state = processor.request_states[request_id]
+    assert req_state.prompt_token_ids == [1, 2, 3, 4, 7, 8]
+    assert req_state.prompt_len == 6
+    queue.get_nowait()
+
+    processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id=request_id,
+                new_token_ids=[9, 10],
+                finish_reason=FinishReason.STOP,
+            )
+        ]
+    )
+    second_output = queue.get_nowait()
+    assert second_output is not None
+    assert isinstance(second_output, RequestOutput)
+    assert second_output.prompt_token_ids == [1, 2, 3, 4, 7, 8]
+
+    # A later resume must fold in only the new chunk's kept output tokens.
+    processor.add_request(_make_streaming_input_request(request_id, [11]), None)
+    processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id=request_id,
+                new_token_ids=[12],
+                finish_reason=FinishReason.STOP,
+            )
+        ]
+    )
+    req_state = processor.request_states[request_id]
+    assert req_state.prompt_token_ids == [1, 2, 3, 4, 7, 8, 9, 11]
+
+
 @pytest.mark.parametrize("finish_reason", [FinishReason.ABORT, FinishReason.ERROR])
 def test_streaming_input_abort_error_is_terminal(finish_reason: FinishReason):
     """ABORT/ERROR is terminal, not a chunk boundary: finished stays True,

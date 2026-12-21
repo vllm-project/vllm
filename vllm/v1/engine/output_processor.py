@@ -254,6 +254,7 @@ class RequestState:
 
         # Streaming input queue
         self.streaming_input = stream_input
+        self.streaming_output_start = 0
         self.input_chunk_queue: deque[StreamingUpdate] | None = (
             deque() if stream_input else None
         )
@@ -261,8 +262,21 @@ class RequestState:
     def apply_streaming_update(self, update: StreamingUpdate) -> None:
         # Apply the update to the request state.
         self.streaming_input = not update.final
-        # TODO also include relevant output tokens in new prompt here
-        #     (match scheduler behavior).
+        # Match scheduler: keep prior output tokens except the last sampled one.
+        kept_output_token_ids: list[int] = []
+        if self.detokenizer is not None:
+            output_token_ids = self.detokenizer.output_token_ids
+            num_output_tokens = len(output_token_ids)
+            if num_output_tokens > self.streaming_output_start:
+                kept_output_token_ids = output_token_ids[
+                    self.streaming_output_start : num_output_tokens - 1
+                ]
+            self.streaming_output_start = num_output_tokens
+        if kept_output_token_ids:
+            if self.prompt_token_ids:
+                self.prompt_token_ids.extend(kept_output_token_ids)
+            else:
+                self.prompt_token_ids = gc_untrack(list(kept_output_token_ids))
         if update.prompt:
             self.prompt = (
                 (self.prompt + update.prompt) if self.prompt else update.prompt
