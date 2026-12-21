@@ -134,6 +134,7 @@ class _Cost3D:
         self.sig: float | None = None
         self.s_minus_m_sq = 0.0
         self.has_2d = False
+        self.wide_2d = False
         self.has_3d = False
 
     def predict_ms(self, m_ktok: float, s_ktok: float) -> float:
@@ -193,7 +194,10 @@ class _Cost3D:
 
         # A single rank, or before multi-rank variation: 2D (F + a * M) -> 1D (F).
         var_m = self.a_mat[1][1] / self.w - m_bar * m_bar
-        if self.w < 2.0 or var_m <= 1e-4:
+        # Sizes within ~3% of their mean tell F from a too poorly to replace
+        # a fit from wider ones that needed no clipping.
+        wide = var_m > 1e-3 * m_bar * m_bar
+        if self.w < 2.0 or var_m <= 1e-4 or (self.wide_2d and not wide):
             if self.has_2d:
                 self._rescale(m_bar, s_bar)
             else:
@@ -207,6 +211,7 @@ class _Cost3D:
             a = max(0.0, self.b_vec[1] / max(self.a_mat[1][1], 1e-12))
         self.f, self.a, self.b = f, a, 0.0
         self.has_2d = True
+        self.wide_2d = self.wide_2d or (wide and f > 0.0 and a > 0.0)
 
     def _nnls_active_set(self) -> tuple[float, float, float]:
         """Exact non-negative least squares over 1- and 2-variable subsets."""

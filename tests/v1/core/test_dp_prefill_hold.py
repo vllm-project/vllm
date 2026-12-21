@@ -415,10 +415,12 @@ def test_zero_2d_fit_learns_a_cost_from_collinear_batches():
 
 
 def test_single_rank_collinear_batches_keep_2d_fit():
-    """On one engine (M == S) the fit is 2D (F + a * M); sustained identical
-    full batches (var(M) -> 0) keep its ratio instead of folding a * M into F."""
+    """On one engine (M == S) the fit is 2D (F + a * M); sustained full batches
+    keep its ratio instead of folding a * M into F, or refitting F from the few
+    tokens their sizes differ by."""
     hold = _policy()
-    _warm_alone(hold, random.Random(0))
+    rng = random.Random(0)
+    _warm_alone(hold, rng)
     f_true, a_true, _ = ALONE_TRUTH
     cost = hold._cost
     assert cost.has_2d and not cost.has_3d and cost.b == 0.0
@@ -427,8 +429,28 @@ def test_single_rank_collinear_batches_keep_2d_fit():
 
     f0, a0 = cost.f, cost.a
     for _ in range(2500):
-        hold.update(_alone_step(8192))
+        # Running decodes take a varying few tokens of the budget.
+        hold.update(_alone_step(8192 - rng.randint(0, 64), rng.gauss(1.0, 0.015)))
     assert cost.f > 0 and cost.a / cost.f == pytest.approx(a0 / f0, rel=0.15)
+
+
+def test_single_rank_full_batches_from_start_still_fit():
+    """An engine whose batches are full from its first step has no fit from
+    wider sizes to keep, so it keeps fitting (F, a) from the few tokens their
+    sizes differ by: it neither calls all of the cost F nor stays on the fit of
+    its first, slower steps."""
+    hold = _policy()
+    for _ in range(4):
+        hold.update([_row(done=1, period=T_DEC, decodes=16)])
+    rng = random.Random(0)
+    for _ in range(20):
+        tokens = 8192 - rng.randint(0, 64)
+        hold.update([_row(done=1, period=T_DEC + 0.2, done_tokens=tokens, decodes=16)])
+    for _ in range(1500):
+        hold.update(_alone_step(8192 - rng.randint(0, 64)))
+    f_true, a_true, _ = ALONE_TRUTH
+    assert hold._cost.f == pytest.approx(f_true, rel=0.1)
+    assert hold._cost.a == pytest.approx(a_true, rel=0.1)
 
 
 @pytest.mark.timeout(120, method="thread")
