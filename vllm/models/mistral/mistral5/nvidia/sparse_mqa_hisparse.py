@@ -17,10 +17,10 @@ import torch
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import get_attention_context
-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_fp8_cache import (
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_fp8_cache import (
     FP8_ROW_BYTES,
 )
-from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_metadata import (
+from vllm.models.mistral.mistral5.nvidia.sparse_mqa_metadata import (
     SparseMQAMetadata,
     SparseMQAMetadataBuilder,
     SparseMQAPrefill,
@@ -46,7 +46,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 if TYPE_CHECKING:
-    from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import SparseMQAImpl
+    from vllm.models.mistral.mistral5.nvidia.sparse_mqa import SparseMQAImpl
 
 _STAGED = -1
 
