@@ -1229,9 +1229,9 @@ class PaddleOCRVLForConditionalGeneration(
             if multimodal_config is not None
             else None
         ) or {}
-        min_pixels = mm_processor_kwargs.get("min_pixels")
-        if min_pixels is None and isinstance(mm_processor_kwargs.get("size"), Mapping):
-            size_override = mm_processor_kwargs["size"]
+        min_pixels: Any = mm_processor_kwargs.get("min_pixels")
+        size_override = mm_processor_kwargs.get("size")
+        if min_pixels is None and isinstance(size_override, Mapping):
             min_pixels = size_override.get("shortest_edge")
             if min_pixels is None:
                 min_pixels = size_override.get("min_pixels")
