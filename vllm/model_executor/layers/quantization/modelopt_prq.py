@@ -33,7 +33,10 @@ from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    kNvfp4Dynamic,
+)
 from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
@@ -96,10 +99,12 @@ def _require_b12x_prq(quant_algo: str) -> None:
 class ModelOptPrqLinearMethod(LinearMethodBase):
     """Load PRQ seeds and scales and run the prepared B12X dense API."""
 
-    def __init__(self, quant_algo: str, group_size: int, hybrid: bool = False):
+    def __init__(
+        self, quant_algo: str, group_size: int, prefill: QuantKey | None = None
+    ):
         _require_b12x_prq(quant_algo)
         self.quant_algo, self.group_size = quant_algo, group_size
-        self.hybrid = hybrid
+        self.prefill = prefill
 
     def create_weights(
         self,
@@ -157,6 +162,7 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
             recipe=self.quant_algo.lower(),
             weight_scale_2=scale_2[:1],
         )
+        switch = self.prefill is not None
         _, layer.b12x_prq_plan = plan_b12x_blockscaled(
             api,
             get_current_vllm_config(),
@@ -165,14 +171,14 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
                 in_features=packed.in_features,
                 padded_in_features=packed.in_features,
                 out_features=packed.out_features,
-                activation_mode="quantized" if self.hybrid else "a16",
-                activation_scale_available=self.hybrid,
+                activation_mode="quantized" if switch else "a16",
+                activation_scale_available=switch,
                 global_scale_kind=packed.global_scale_kind,
             ),
-            **({"prepare_both_modes": True} if self.hybrid else {}),
+            **({"prepare_both_modes": True} if switch else {}),
         )
         layer.b12x_prq_input_scale = (
-            _input_scale(layer.input_scale).reciprocal() if self.hybrid else None
+            _input_scale(layer.input_scale).reciprocal() if switch else None
         )
         layer.b12x_prq_weight = packed
         # The packed weight holds retiled copies; free the loaded tensors.
@@ -183,47 +189,34 @@ class ModelOptPrqLinearMethod(LinearMethodBase):
     def get_b12x_warmup_unit(
         self, layer, token_counts: tuple[int, ...], output_dtype: torch.dtype
     ) -> B12xWarmupUnit:
-        plan, packed = layer.b12x_prq_plan, layer.b12x_prq_weight
+        from vllm.model_executor.kernels.linear.nvfp4.b12x import b12x_linear_warmup
 
-        def compile() -> None:
-            for tokens in sorted(set(token_counts) | set(plan.token_counts)):
-                x = torch.zeros(
-                    (tokens, packed.in_features),
-                    dtype=output_dtype,
-                    device=packed.values.device,
-                )
-                self.apply(layer, x)
-                if self.hybrid:
-                    api = get_b12x_blockscaled()
-                    assert api is not None
-                    api.mm(
-                        x,
-                        packed,
-                        plan=plan,
-                        activation_global_scale=layer.b12x_prq_input_scale,
-                        required_mode="quantized",
-                    )
-
-        # Every layer owns a plan that must be prepared before capture.
-        return B12xWarmupUnit(
-            name=f"{self.quant_algo} linear",
-            key=(type(self), plan.handle),
-            compile=compile,
+        return b12x_linear_warmup(
+            layer.b12x_prq_weight,
+            layer.b12x_prq_plan,
+            layer.b12x_prq_input_scale,
+            token_counts,
+            output_dtype,
         )
 
     def apply(self, layer, x, bias=None):
         api = get_b12x_blockscaled()
         assert api is not None
-        packed = layer.b12x_prq_weight
+        packed, plan = layer.b12x_prq_weight, layer.b12x_prq_plan
         x_2d = x.reshape(-1, x.shape[-1]).contiguous()
-        if self.hybrid:
+        if self.prefill is not None:
             from vllm.model_executor.kernels.linear.nvfp4.b12x import b12x_disagg_mm
 
             output = b12x_disagg_mm(
-                x_2d, packed, layer.b12x_prq_plan, layer.b12x_prq_input_scale, bias
+                x_2d,
+                packed,
+                plan,
+                layer.b12x_prq_input_scale,
+                self.prefill,
+                bias,
             )
         else:
-            output = api.mm(x_2d, packed, plan=layer.b12x_prq_plan, bias=bias)
+            output = api.mm(x_2d, packed, plan=plan, bias=bias)
         return output.view(*x.shape[:-1], packed.out_features)
 
 
@@ -235,12 +228,12 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
         moe_config: FusedMoEConfig,
         quant_algo: str,
         group_size: int,
-        hybrid: bool = False,
+        prefill: QuantKey | None = None,
     ):
         super().__init__(moe_config)
         _require_b12x_prq(quant_algo)
         self.quant_algo, self.group_size = quant_algo, group_size
-        self.hybrid = hybrid
+        self.prefill = prefill
         if moe_config.moe_backend not in ("auto", "b12x"):
             raise ValueError(f"{quant_algo} routed experts require the b12x backend")
         if not B12xExperts._supports_parallel_config(moe_config.moe_parallel_config):
@@ -308,12 +301,13 @@ class ModelOptPrqMoEMethod(FusedMoEMethodBase):
             set_weight_attrs(param, extra_weight_attrs | attrs)
 
     def get_fused_moe_quant_config(self, layer):
+        switch = self.prefill is not None
         return FusedMoEQuantConfig(
             _a1=FusedMoEQuantDesc(
-                scale=_input_scale(layer.w13_input_scale) if self.hybrid else None
+                scale=_input_scale(layer.w13_input_scale) if switch else None
             ),
             _a2=FusedMoEQuantDesc(
-                scale=_input_scale(layer.w2_input_scale) if self.hybrid else None
+                scale=_input_scale(layer.w2_input_scale) if switch else None
             ),
             _w1=FusedMoEQuantDesc(
                 dtype=self.quant_algo.lower(),

@@ -2543,16 +2543,18 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfigBase):
                 group_size = self.layer_group_size(prefix)
             assert group_size is not None
             key = input_quant_key(input_algo) if input_algo is not None else None
-            hybrid = key in PRQ_PREFILL_ACTIVATIONS
+            prefill = key if key in PRQ_PREFILL_ACTIVATIONS else None
             if self.allow_disaggregated_quantization:
                 kind = "MoE" if isinstance(layer, RoutedExperts) else "linear"
-                _log_activation_choice(f"B12X {quant_algo} {kind}", input_algo, hybrid)
+                _log_activation_choice(
+                    f"B12X {quant_algo} {kind}", input_algo, prefill is not None
+                )
             if isinstance(layer, RoutedExperts):
                 return ModelOptPrqMoEMethod(
-                    layer.moe_config, quant_algo, group_size, hybrid
+                    layer.moe_config, quant_algo, group_size, prefill
                 )
             if isinstance(layer, LinearBase):
-                return ModelOptPrqLinearMethod(quant_algo, group_size, hybrid)
+                return ModelOptPrqLinearMethod(quant_algo, group_size, prefill)
             raise ValueError(f"{quant_algo} requires a linear or routed experts")
 
         if (
@@ -3426,7 +3428,7 @@ class ModelOptLinearMethod(LinearMethodBase):
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        if isinstance(self.kernel, LinearKernel) and self.kernel.activation_modes:
+        if isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.activation_keys:
             return False
         w = self.spec.weight
         return isinstance(w, QuantKey) and (
@@ -3492,12 +3494,6 @@ class ModelOptLinearMethod(LinearMethodBase):
             alternate = self.kernel.with_prefill_activation(
                 prefill, self.spec.activation, params_dtype, self.ctx.group_size
             )
-        if self.report_activation:
-            _log_activation_choice(
-                type(alternate or self.kernel).__name__,
-                self.input_algo,
-                alternate is not None,
-            )
         if alternate is not None:
             self.kernel = alternate
             if prefill is not None:
@@ -3508,6 +3504,10 @@ class ModelOptLinearMethod(LinearMethodBase):
         else:
             expose_input_quant_key(layer, self.kernel)
 
+        if self.report_activation:
+            _log_activation_choice(
+                type(self.kernel).__name__, self.input_algo, alternate is not None
+            )
         for scheme in self.akeys:
             scheme.create_weights(layer, ACT, self.ctx, shapes, weight_loader)
         self.fmt.extra_weights(layer, shapes, self.ctx, weight_loader)
@@ -3540,7 +3540,7 @@ class ModelOptLinearMethod(LinearMethodBase):
                 assert isinstance(self.kernel, MarlinLinearKernel)
                 self.kernel.w_zp_name = "w_zp"
             return
-        if isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.disagg_quant:
+        if isinstance(self.kernel, NvFp4LinearKernel) and self.kernel.activation_keys:
             scale = layer.input_scale
             if not (torch.isfinite(scale) & (scale > 0)).all():
                 raise ValueError(f"{layer.prefix}: NVFP4 requires input_scale")

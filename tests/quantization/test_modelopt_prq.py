@@ -20,6 +20,7 @@ from vllm.model_executor.layers.quantization.modelopt import (
     ModelOptLinearMethod,
     ModelOptMixedPrecisionConfig,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
 
 MIXER = "model.layers.0.mixer"
 EXPERTS = f"{MIXER}.experts"
@@ -102,7 +103,9 @@ def test_prq_mixed_config_dispatch(b12x_stub, monkeypatch):
             }
         )
         cfg.allow_disaggregated_quantization = True
-        assert cfg.get_quant_method(routed, EXPERTS).hybrid == (hint == "nvfp4")
+        assert cfg.get_quant_method(routed, EXPERTS).prefill == (
+            kNvfp4Dynamic if hint == "nvfp4" else None
+        )
     for other in ({"quant_algo": "FP8"}, _recipe(group=32)):
         with pytest.raises(ValueError, match="need one quant_algo and group_size"):
             _mixed_config(
@@ -228,15 +231,15 @@ _PARITY_RECIPES = [("PRQ1", 16), ("PRQ2", 128), ("PRQ3", 32)] + [
 ]
 
 
-_CASES = [(a, g, False) for a, g in _PARITY_RECIPES] + [("PRQ2", 128, True)]
+_CASES = [(a, g, None) for a, g in _PARITY_RECIPES] + [("PRQ2", 128, kNvfp4Dynamic)]
 
 
 @_GPU_SKIP
 @torch.inference_mode()
-@pytest.mark.parametrize("algo,group,hybrid", _CASES)
-def test_prq_dense_gpu_parity(algo, group, hybrid, tp1):
+@pytest.mark.parametrize("algo,group,prefill", _CASES)
+def test_prq_dense_gpu_parity(algo, group, prefill, tp1):
     torch.manual_seed(0)
-    method = prq.ModelOptPrqLinearMethod(algo, group, hybrid)
+    method = prq.ModelOptPrqLinearMethod(algo, group, prefill)
     layer = torch.nn.Module()
     with torch.device("cuda"):
         method.create_weights(
@@ -253,7 +256,9 @@ def test_prq_dense_gpu_parity(algo, group, hybrid, tp1):
     assert layer.weight.numel() == 0
     weight = _dequant(seeds, scales, algo, group) * 2
     x = (torch.randn(300, 512, device="cuda") * 0.125).bfloat16()
-    for rows, a4 in ((17, False), (17, True)) if hybrid else ((1, False), (300, False)):
+    for rows, a4 in (
+        ((17, False), (17, True)) if prefill else ((1, False), (300, False))
+    ):
         gs = layer.input_scale[0].reciprocal()
         ref = x[:rows].float() @ weight.T
         if a4:
@@ -266,13 +271,13 @@ def test_prq_dense_gpu_parity(algo, group, hybrid, tp1):
 
 @_GPU_SKIP
 @torch.inference_mode()
-@pytest.mark.parametrize("algo,group,hybrid", _CASES)
-def test_prq_moe_gpu_graph_parity(algo, group, hybrid, workspace_init):
+@pytest.mark.parametrize("algo,group,prefill", _CASES)
+def test_prq_moe_gpu_graph_parity(algo, group, prefill, workspace_init):
     """Per-expert weight_scale_2 on both routed projections, eagerly
     and in a replayed CUDA graph."""
     torch.manual_seed(0)
     e, h, i, top_k = 4, 512, 256, 2
-    method = prq.ModelOptPrqMoEMethod(_moe_config(h, i, e, top_k), algo, group, hybrid)
+    method = prq.ModelOptPrqMoEMethod(_moe_config(h, i, e, top_k), algo, group, prefill)
     layer = torch.nn.Module()
     with torch.device("cuda"):
         method.create_weights(layer, e, h, i, torch.bfloat16)
@@ -310,7 +315,7 @@ def test_prq_moe_gpu_graph_parity(algo, group, hybrid, workspace_init):
         return (out * weights[..., None]).sum(1)
 
     for tokens, a4 in (
-        ((17, False), (17, True)) if hybrid else ((1, False), (129, False))
+        ((17, False), (17, True)) if prefill else ((1, False), (129, False))
     ):
         x = (torch.randn(tokens, h, device="cuda") * 0.125).bfloat16()
         scores = torch.randn(tokens, e, device="cuda", dtype=torch.bfloat16)

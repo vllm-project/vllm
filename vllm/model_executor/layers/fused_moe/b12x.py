@@ -9,7 +9,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
-from vllm.forward_context import select_activation_mode
+from vllm.forward_context import is_prefill_only
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
@@ -969,7 +969,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             topk_ids=topk_ids,
             output=output,
             unit_scale_contract=self._quant_mode == "w4a16",
-            required_mode=select_activation_mode("quantized", "a16")
+            required_mode=("quantized" if is_prefill_only() else "a16")
             if self._prq_a4
             else None,
         )

@@ -250,7 +250,7 @@ def test_modelopt_mxfp8_pre_processed_weights_follow_kernel(monkeypatch):
     method.kernel = None
     assert not method.supports_pre_processed_weights
 
-    method.kernel = Mock(spec=Mxfp8LinearKernel, activation_modes=None)
+    method.kernel = Mock(spec=Mxfp8LinearKernel)
     method.kernel.supports_pre_processed_weights = False
     assert not method.supports_pre_processed_weights
     method.kernel.supports_pre_processed_weights = True
