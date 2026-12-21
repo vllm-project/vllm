@@ -420,6 +420,15 @@ def chunk_kda_scaled_dot_kkt_fwd(
     B, T, H, K = k.shape
     assert K <= 256
     BT = chunk_size
+    # The kernels address operands with flat offsets; materialize views.
+    q = q.contiguous()
+    k = k.contiguous()
+    gk = gk.contiguous() if gk is not None else None
+    beta = beta.contiguous() if beta is not None else None
+    if cu_seqlens is not None:
+        cu_seqlens = cu_seqlens.contiguous()
+    if chunk_indices is not None:
+        chunk_indices = chunk_indices.contiguous()
     if chunk_indices is None and cu_seqlens is not None:
         chunk_indices = prepare_chunk_indices(cu_seqlens, BT)
     NT = cdiv(T, BT) if cu_seqlens is None else len(chunk_indices)
