@@ -1430,6 +1430,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-err"
+version = "3.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5c95b673b8f6f7235229ae11c5642d81b04c2e64c1e2fb417bc0cf73ca45f29"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "futures"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5290,6 +5299,7 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
+ "fs-err",
  "futures",
  "hf-hub",
  "image",
@@ -5338,6 +5348,7 @@ dependencies = [
  "clap",
  "easy-ext",
  "expect-test",
+ "fs-err",
  "futures",
  "half",
  "image",
@@ -5703,6 +5714,7 @@ dependencies = [
  "easy-ext",
  "enum-as-inner",
  "expect-test",
+ "fs-err",
  "futures",
  "hf-hub",
  "itertools 0.14.0",
@@ -5732,6 +5744,7 @@ dependencies = [
  "base64 0.22.1",
  "criterion",
  "fastokens",
+ "fs-err",
  "hf-hub",
  "json5",
  "reqwest 0.12.28",

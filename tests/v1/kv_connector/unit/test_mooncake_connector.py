@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -23,8 +24,10 @@ import torch
 import zmq.asyncio
 from huggingface_hub.utils import httpx
 
-from tests.v1.attention.utils import dense_kv_cache_views
-from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    make_kv_cache_group,
+    make_kv_cache_group_from_specs,
+)
 from vllm import envs
 from vllm.config import KVTransferConfig, set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import (
@@ -67,21 +70,24 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
     RegisterWorkerPayload,
 )
 from vllm.utils.network_utils import make_zmq_socket
+from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    KVCacheGroup,
     KVCacheLayout,
     KVCacheTensor,
+    KVCacheViews,
     MLAAttentionSpec,
 )
 from vllm.v1.request import RequestStatus
+from vllm.v1.worker.utils import allocate_kv_cache
 
 from .utils import (
     create_model_runner_output,
     create_request,
     create_scheduler,
     create_vllm_config,
-    kv_cache_views,
     maybe_update_block_size,
 )
 
@@ -210,6 +216,26 @@ def _make_test_kv_cache_config() -> KVCacheConfig:
     )
 
 
+def _allocate_kv_caches(
+    kv_cache_groups: list[KVCacheGroup],
+    num_blocks: int = 2,
+    layout: KVCacheLayout = KVCacheLayout.LBHNC,
+    kernel_block_sizes: list[int] | None = None,
+    allocate: Callable[[int], torch.Tensor] | None = None,
+) -> tuple[KVCacheConfig, KVCacheViews]:
+    """Place `kv_cache_groups` as the engine core does and allocate them on the
+    CPU as a worker does."""
+    vllm_config = _make_worker_vllm_config("kv_consumer")
+    vllm_config.cache_config.kv_cache_layout = layout.name
+    kv_cache_config = get_kv_cache_config_from_groups(
+        vllm_config, kv_cache_groups, num_blocks
+    )
+    kv_caches = allocate_kv_cache(
+        kv_cache_config, torch.device("cpu"), layout, kernel_block_sizes, allocate
+    )
+    return kv_cache_config, kv_caches
+
+
 def _make_worker_vllm_config(
     kv_role: str, kv_connector_extra_config: dict | None = None
 ):
@@ -252,7 +278,13 @@ def _make_compressed_kv_cache_config() -> KVCacheConfig:
         dtype=torch.uint8,
         tokens_per_state=8,
     )
-    return KVCacheConfig(2, [], [make_kv_cache_group(["model.layers.0.summary"], spec)])
+    page = spec.page_size_bytes
+    layer = "model.layers.0.summary"
+    return KVCacheConfig(
+        2,
+        [KVCacheTensor(2 * page, [layer], layer_stride=2 * page, block_stride=page)],
+        [make_kv_cache_group([layer], spec)],
+    )
 
 
 def _make_packed_mla_kv_cache_config(
@@ -1680,22 +1712,18 @@ def test_mooncake_compressed_kernel_split(ratio, raises):
     kv_cache_config = _make_compressed_kv_cache_config()
     layer_name = kv_cache_config.transfer_groups[0].layer_names[0]
     spec = kv_cache_config.transfer_groups[0].kv_cache_specs[layer_name]
+    kv_caches = allocate_kv_cache(
+        kv_cache_config, torch.device("cpu"), KVCacheLayout.LBHNC
+    )
     ctx = pytest.raises(NotImplementedError) if raises else contextlib.nullcontext()
-    with mooncake_register_worker(kv_cache_config, vllm_config=config) as (worker, _):
-        cache = torch.zeros(
-            kv_cache_config.num_blocks * ratio,
-            spec.page_size_bytes // ratio,
-            dtype=torch.uint8,
+    with (
+        mooncake_register_worker(kv_cache_config, vllm_config=config) as (worker, _),
+        ctx,
+    ):
+        worker.register_kv_caches(
+            KVCacheViews(kv_caches, kv_caches.memory, (spec.block_size // ratio,))
         )
-        with ctx:
-            worker.register_kv_caches(
-                kv_cache_views(
-                    kv_cache_config,
-                    {layer_name: cache},
-                    (spec.block_size // ratio,),
-                )
-            )
-            assert worker._physical_blocks_per_logical_kv_block == [ratio]
+        assert worker._physical_blocks_per_logical_kv_block == [ratio]
 
 
 def test_register_kv_caches_resolves_kernel_split_per_group():
@@ -1804,7 +1832,11 @@ def test_request_pcp_replica_reports_completion_without_pending_sends():
     """Non-sending replicas finish only after P publishes its handoff blocks."""
     config = _make_worker_vllm_config("kv_producer")
     config.parallel_config.prefill_context_parallel_size = 2
-    kv_cache_config = _make_test_kv_cache_config()
+    name = "model.layers.0.self_attn"
+    spec = _make_test_kv_cache_config().kv_cache_groups[0].kv_cache_specs[name]
+    kv_cache_config, kv_caches = _allocate_kv_caches(
+        [make_kv_cache_group([name], spec)]
+    )
     with (
         set_current_vllm_config(config),
         patch_worker_dependencies(),
@@ -1818,13 +1850,7 @@ def test_request_pcp_replica_reports_completion_without_pending_sends():
         assert worker is not None
         try:
             assert worker.engine_id == "pcp-engine"
-            name = "model.layers.0.self_attn"
-            spec = kv_cache_config.kv_cache_groups[0].kv_cache_specs[name]
-            raw = torch.zeros(2 * spec.page_size_bytes, dtype=torch.int8)
-            (cache,) = dense_kv_cache_views(raw, spec, 2, 1, KVCacheLayout.LBHNC)
-            worker.register_kv_caches(
-                kv_cache_views(worker.kv_cache_config, {name: cache})
-            )
+            worker.register_kv_caches(kv_caches)
             assert worker.registered_layer_names == [name]
             assert worker.side_channel_port == 0
             for blocks, finished in (([], None), ([[1]], {"p-req"})):
@@ -1870,10 +1896,6 @@ async def test_request_rejects_invalid_pcp_before_recording_transfer(size, rank)
 
 
 @pytest.mark.asyncio
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector._load_transfer_engine",
-    return_value=FakeMooncakeWrapper,
-)
 async def test_kv_producer(monkeypatch):
     """Simulates a Producer Worker (Prefiller) receiving a transfer request
     from a Consumer (Decoder).
@@ -2939,13 +2961,13 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
         "model.layers.0.self_attn",
         "model.layers.1.self_attn",
     ]
-    with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, reg):
-        for layer_name in layer_names:
-            worker._layer_specs[layer_name] = spec
-        raw = torch.zeros(2 * 2 * spec.page_size_bytes, dtype=torch.int8)
-        tensor1, tensor2 = dense_kv_cache_views(raw, spec, 2, 2, layout)
-        kv_caches = dict(zip(layer_names, (tensor1, tensor2)))
-        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
+    kv_cache_config, kv_caches = _allocate_kv_caches(
+        [make_kv_cache_group(layer_names, spec)], layout=layout
+    )
+    (raw,) = kv_caches.memory.base_tensors
+    tensor1, tensor2 = kv_caches.values()
+    with mooncake_register_worker(kv_cache_config) as (worker, reg):
+        worker.register_kv_caches(kv_caches)
 
         reg.assert_called_once()
         registered_ptrs, registered_lens = reg.call_args[0]
@@ -3015,44 +3037,45 @@ def test_register_noncontiguous_packed_allows_matching_pp():
         dtype=torch.float16,
     )
     layer_names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
-    with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, _reg):
+    kv_cache_config, kv_caches = _allocate_kv_caches(
+        [make_kv_cache_group(layer_names, spec)], layout=KVCacheLayout.BHLNC
+    )
+    (raw,) = kv_caches.memory.base_tensors
+    with mooncake_register_worker(kv_cache_config) as (worker, _reg):
         worker.pp_size = 2
-        for layer_name in layer_names:
-            worker._layer_specs[layer_name] = spec
-        raw = torch.zeros(2 * 2 * spec.page_size_bytes, dtype=torch.int8)
-        tensor1, tensor2 = dense_kv_cache_views(raw, spec, 2, 2, KVCacheLayout.BHLNC)
-        assert not tensor1[0].is_contiguous()
-        worker.register_kv_caches(
-            kv_cache_views(
-                worker.kv_cache_config, dict(zip(layer_names, (tensor1, tensor2)))
-            )
-        )
+        assert not kv_caches[layer_names[0]][0].is_contiguous()
+        worker.register_kv_caches(kv_caches)
         assert worker.kv_caches_base_addr == [raw.data_ptr()]
         assert worker.region_row_offsets == [0]
 
 
 def test_register_kv_caches_supports_mixed_mla_and_eagle_shapes():
     """Mixed MLA+Eagle caches should register by byte length, not shape."""
-    with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, reg):
+    block_size = maybe_update_block_size(16)
+    mla = MLAAttentionSpec(
+        block_size=block_size, num_kv_heads=1, head_size=512, dtype=torch.float16
+    )
+    eagle = AttentionSpec(
+        block_size=block_size, num_kv_heads=8, head_size=64, dtype=torch.float16
+    )
+    kv_cache_config, kv_caches = _allocate_kv_caches(
+        [
+            make_kv_cache_group_from_specs(
+                {"model.layers.0.mla_attn": mla, "model.layers.1.eagle_attn": eagle}
+            )
+        ]
+    )
+    (allocation,) = kv_caches.memory.base_tensors
+    with mooncake_register_worker(kv_cache_config) as (worker, reg):
         worker.use_mla = True
         worker.transfer_topo.is_mla = True
-        block_size = maybe_update_block_size(16)
-        mla_cache = torch.zeros((2, block_size, 512), dtype=torch.float16)
-        eagle_cache = torch.zeros((2, block_size, 8, 64), dtype=torch.float16)
-        kv_caches = {
-            "model.layers.0.mla_attn": mla_cache,
-            "model.layers.1.eagle_attn": eagle_cache,
-        }
-        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
+        worker.register_kv_caches(kv_caches)
 
     reg.assert_called_once()
     registered_ptrs, registered_lens = reg.call_args[0]
-    assert registered_ptrs == [mla_cache.data_ptr(), eagle_cache.data_ptr()]
-    assert registered_lens == [mla_cache.nbytes, eagle_cache.nbytes]
-    assert worker.block_len_per_layer == [
-        mla_cache.nbytes // mla_cache.shape[0],
-        eagle_cache.nbytes // eagle_cache.shape[0],
-    ]
+    assert registered_ptrs == [allocation.data_ptr()]
+    assert registered_lens == [allocation.nbytes]
+    assert worker.block_len_per_layer == [mla.page_size_bytes, eagle.page_size_bytes]
     assert worker.registered_layer_names == [
         "model.layers.0.mla_attn",
         "model.layers.1.eagle_attn",
@@ -3102,48 +3125,110 @@ def test_packed_and_unpacked_region_lengths_fail_homogeneous_tp_handshake():
 # A nonzero tail is the ROCm page padding of the shared allocation; it must not
 # change the registered layout, or P and D ranks can disagree on it.
 @pytest.mark.parametrize("tail", [0, 512])
-@pytest.mark.parametrize(
-    ("num_groups", "expected_group_index"),
-    [(1, 0), (2, _SHARED_REGION_GROUP_ID)],
-)
 @pytest.mark.parametrize("transfer_mode", ["request", "layerwise"])
-def test_register_kv_caches_shared_mla_storage(
-    num_groups, expected_group_index, transfer_mode, tail
-):
-    """Only request mode collapses writers sharing a packed region."""
+def test_register_kv_caches_shared_mla_storage(transfer_mode, tail):
+    """Only request mode collapses the writers of overlaid cache groups."""
     num_blocks = 4
-    packed_row = 1024
-    with mooncake_register_worker(
-        _make_packed_mla_kv_cache_config(num_blocks, num_groups=num_groups),
-        transfer_mode=transfer_mode,
-    ) as (worker, reg):
-        raw = torch.zeros(num_blocks * packed_row + tail, dtype=torch.uint8)
-        backing = raw[: num_blocks * packed_row].view(num_blocks, packed_row)
-        caches = dict.fromkeys(
-            ["model.layers.0.mla_attn", "model.layers.1.indexer"], backing
-        )
-        if transfer_mode == "layerwise" and num_groups == 1:
-            with pytest.raises(ValueError, match="aliased cache writers"):
-                worker.register_kv_caches(
-                    kv_cache_views(worker.kv_cache_config, caches)
-                )
-            return
-        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, caches))
+    kv_cache_config, caches = _allocate_kv_caches(
+        _make_packed_mla_kv_cache_config(num_blocks, num_groups=2).kv_cache_groups,
+        num_blocks,
+        layout=KVCacheLayout.LBNHC,
+        allocate=lambda size: torch.zeros(size + tail, dtype=torch.int8),
+    )
+    packed_row = kv_cache_config.kv_cache_groups[0].page_size_bytes
+    (raw,) = caches.memory.base_tensors
+    with mooncake_register_worker(kv_cache_config, transfer_mode=transfer_mode) as (
+        worker,
+        reg,
+    ):
+        worker.register_kv_caches(caches)
 
     reg.assert_called_once()
     registered_ptrs, registered_lens = reg.call_args[0]
-    assert registered_ptrs == [backing.data_ptr()]
-    assert registered_lens == [backing.untyped_storage().nbytes()]
+    assert registered_ptrs == [raw.data_ptr()]
+    assert registered_lens == [num_blocks * packed_row + tail]
     regions = 2 if transfer_mode == "layerwise" else 1
-    assert worker.kv_caches_base_addr == [backing.data_ptr()] * regions
+    assert worker.kv_caches_base_addr == [raw.data_ptr()] * regions
     assert worker.block_len_per_layer == [packed_row] * regions
     assert worker.kv_block_len_per_layer == [packed_row] * regions
     assert worker.registered_layer_names == list(caches)[:regions]
     assert worker.registered_group_indices == (
-        [0, 1] if transfer_mode == "layerwise" else [expected_group_index]
+        [0, 1] if transfer_mode == "layerwise" else [_SHARED_REGION_GROUP_ID]
     )
-    if transfer_mode == "request" and expected_group_index == _SHARED_REGION_GROUP_ID:
+    if transfer_mode == "request":
         assert worker.region_shared_groups == [(0, 1)]
+
+
+@pytest.mark.parametrize("use_mla", [False, True])
+@pytest.mark.parametrize("transfer_mode", ["request", "layerwise"])
+def test_register_kv_caches_committed_segments_match_single_allocation(
+    use_mla, transfer_mode
+):
+    """Multi-segment committed memory registers exact ranges without changing layout."""
+    block_size = maybe_update_block_size(16)
+    spec = (
+        MLAAttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16
+        )
+        if use_mla
+        else AttentionSpec(
+            block_size=block_size, num_kv_heads=4, head_size=64, dtype=torch.float16
+        )
+    )
+    layer_names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
+    capacity_blocks = 8
+    committed_blocks = 4
+    kv_cache_config, single_caches = _allocate_kv_caches(
+        [make_kv_cache_group(layer_names, spec)],
+        num_blocks=capacity_blocks,
+        layout=KVCacheLayout.LBNHC,
+    )
+    committed_segments = tuple(
+        single_caches.memory.span_view(segment, committed_blocks)
+        for segment in single_caches.memory.segments
+    )
+    committed_memory = replace(
+        single_caches.memory, registration_tensors=(committed_segments,)
+    )
+    committed_caches = KVCacheViews(
+        single_caches, committed_memory, single_caches.kernel_block_sizes
+    )
+
+    # One worker at a time: each patches the same engine method.
+    with mooncake_register_worker(kv_cache_config, transfer_mode=transfer_mode) as (
+        single_worker,
+        _,
+    ):
+        single_worker.register_kv_caches(single_caches)
+    with mooncake_register_worker(kv_cache_config, transfer_mode=transfer_mode) as (
+        committed_worker,
+        committed_reg,
+    ):
+        committed_worker.register_kv_caches(committed_caches)
+
+    committed_reg.assert_called_once()
+    assert list(zip(*committed_reg.call_args[0])) == [
+        (seg.data_ptr(), seg.nbytes) for seg in committed_segments
+    ]
+    assert committed_worker.kv_caches_base_addr == single_worker.kv_caches_base_addr
+    assert committed_worker.block_len_per_layer == single_worker.block_len_per_layer
+    assert (
+        committed_worker.kv_block_len_per_layer == single_worker.kv_block_len_per_layer
+    )
+    assert (
+        committed_worker.registered_layer_names == single_worker.registered_layer_names
+    )
+    assert (
+        committed_worker.registered_group_indices
+        == single_worker.registered_group_indices
+    )
+    assert committed_worker.region_row_offsets == [-1, -1]
+    assert not committed_worker.opaque_packed_storages
+    assert not _has_opaque_packed_row(
+        committed_worker.region_row_offsets,
+        committed_worker.kv_block_len_per_layer,
+        committed_worker.block_len_per_layer,
+    )
 
 
 def test_block_ids_for_region_flattens_shared_groups():
@@ -3540,17 +3625,12 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     assert worker._prepare_transfer_regions(mismatch)[2] == failed[2]
     assert calls == 4
 
-    page = 1024
-    backing = torch.zeros((4, page * 2), dtype=torch.uint8)
-    kv_caches = {
-        "model.layers.0.mla_attn": backing[:, :page],
-        "model.layers.1.mla_attn": backing[:, page:],
-    }
+    _, kv_caches = _allocate_packed_mla([0, 1])
     worker.is_kv_consumer = True
     # The first register built a producer. Its thread patch is already gone,
     # so stay on the consumer path and return before the sender thread starts.
     with patch.object(FakeMooncakeWrapper, "batch_register_memory", return_value=0):
-        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
+        worker.register_kv_caches(kv_caches)
     assert worker._prepared_transfer_regions == {}
     worker._prepare_transfer_regions(meta)
     assert calls == 6
@@ -3586,6 +3666,13 @@ def test_prepare_transfer_regions_validates_kernel_splits():
 
     # Region-mapped pull: producer has 1 group ([1]), decoder has 2 ([1, 1]).
     decoder_cfg = _make_packed_mla_kv_cache_config(4, num_groups=2)
+    names = [group.layer_names[0] for group in decoder_cfg.kv_cache_groups]
+    page = decoder_cfg.kv_cache_groups[0].kv_cache_specs[names[0]].page_size_bytes
+    # Layer-outermost, so each layer is its own region of its own group.
+    decoder_cfg.kv_cache_tensors = [
+        KVCacheTensor(8 * page, names, layer_stride=4 * page, block_stride=page)
+    ]
+    caches = allocate_kv_cache(decoder_cfg, torch.device("cpu"), KVCacheLayout.LBNHC)
     mla_vllm_cfg = create_vllm_config(
         kv_connector="MooncakeConnector",
         kv_role="kv_consumer",
@@ -3595,17 +3682,7 @@ def test_prepare_transfer_regions_validates_kernel_splits():
         decoder,
         _,
     ):
-        page = (
-            decoder_cfg.kv_cache_groups[0]
-            .kv_cache_specs[decoder_cfg.kv_cache_groups[0].layer_names[0]]
-            .page_size_bytes
-        )
-        caches = {
-            layer_name: torch.zeros((4, page), dtype=torch.uint8)
-            for group in decoder_cfg.kv_cache_groups
-            for layer_name in group.layer_names
-        }
-        decoder.register_kv_caches(kv_cache_views(decoder_cfg, caches))
+        decoder.register_kv_caches(caches)
         producer_regions = [
             _region(
                 0x1000 + i * page,
@@ -3996,33 +4073,36 @@ def test_normalize_paired_block_order(
         assert src is source and dst is destination
 
 
+def _allocate_packed_mla(
+    layer_idxs: list[int], page: int = 1024, num_blocks: int = 4
+) -> tuple[KVCacheConfig, KVCacheViews]:
+    block_size = maybe_update_block_size(16)
+    spec = MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=page // block_size,
+        dtype=torch.uint8,
+    )
+    assert spec.page_size_bytes == page
+    return _allocate_kv_caches(
+        [make_kv_cache_group([_layer_name(i) for i in layer_idxs], spec)],
+        num_blocks,
+        layout=KVCacheLayout.BLNHC,
+    )
+
+
 def _register_sliced_packed_mla(
     layer_idxs: list[int], *, page: int = 1024, num_blocks: int = 4
 ):
-    """Register column slices of one MLA packed row. Returns worker fields."""
-    spec = MLAAttentionSpec(
-        block_size=maybe_update_block_size(16),
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.uint8,
-    )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=num_blocks,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group([_layer_name(i) for i in layer_idxs], spec),
-        ],
-    )
-    backing = torch.zeros((num_blocks, page * len(layer_idxs)), dtype=torch.uint8)
-    kv_caches = {
-        _layer_name(idx): backing[:, i * page : (i + 1) * page]
-        for i, idx in enumerate(layer_idxs)
-    }
+    """Register MLA layers packed block-outermost, each page a column of its
+    block's row. Returns worker fields."""
+    kv_cache_config, kv_caches = _allocate_packed_mla(layer_idxs, page, num_blocks)
+    (backing,) = kv_caches.memory.base_tensors
     with mooncake_register_worker(kv_cache_config, kv_role="kv_producer") as (
         worker,
         _,
     ):
-        worker.register_kv_caches(kv_cache_views(worker.kv_cache_config, kv_caches))
+        worker.register_kv_caches(kv_caches)
     regions = worker._get_transfer_regions(
         worker.kv_caches_base_addr,
         worker.block_len_per_layer,
@@ -4039,34 +4119,13 @@ def test_sliced_packed_mla_registers_each_layer_view():
     """Each column of a packed MLA row stays its own view, in row order."""
     page = 1024
     layer_idxs = [0, 1]
-    with mooncake_register_worker(
-        KVCacheConfig(
-            num_blocks=4,
-            kv_cache_tensors=[],
-            kv_cache_groups=[
-                make_kv_cache_group(
-                    [_layer_name(i) for i in layer_idxs],
-                    MLAAttentionSpec(
-                        block_size=maybe_update_block_size(16),
-                        num_kv_heads=1,
-                        head_size=64,
-                        dtype=torch.uint8,
-                    ),
-                )
-            ],
-        ),
-        kv_role="kv_producer",
-    ) as (worker, reg):
-        backing = torch.zeros((4, page * len(layer_idxs)), dtype=torch.uint8)
-        worker.register_kv_caches(
-            kv_cache_views(
-                worker.kv_cache_config,
-                {
-                    _layer_name(idx): backing[:, i * page : (i + 1) * page]
-                    for i, idx in enumerate(layer_idxs)
-                },
-            )
-        )
+    kv_cache_config, kv_caches = _allocate_packed_mla(layer_idxs, page)
+    (backing,) = kv_caches.memory.base_tensors
+    with mooncake_register_worker(kv_cache_config, kv_role="kv_producer") as (
+        worker,
+        reg,
+    ):
+        worker.register_kv_caches(kv_caches)
     reg.assert_called_once()
     assert reg.call_args[0][0] == [backing.data_ptr()]
     assert worker.region_row_offsets == [0, page]
@@ -4182,11 +4241,6 @@ async def test_packed_matching_layers_coalesce_to_one_copy():
 
 
 @pytest.mark.asyncio
-@patch(
-    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
-    "mooncake_connector._load_transfer_engine",
-    return_value=FakeMooncakeWrapper,
-)
 @pytest.mark.parametrize("d_tp_size", [1, 4], ids=["p_tp2_d_tp1", "p_tp2_d_tp4"])
 async def test_kv_producer_heterogeneous_tp(monkeypatch, d_tp_size):
     """Tests heterogeneous TP support in the producer transfer path.
@@ -4347,14 +4401,12 @@ def test_sleep_unregisters_and_restores_kv_caches():
         dtype=torch.float16,
     )
     layer_names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
-    with mooncake_register_worker(_make_test_kv_cache_config()) as (worker, reg):
-        for layer_name in layer_names:
-            worker._layer_specs[layer_name] = spec
-        raw = torch.zeros(2 * 2 * spec.page_size_bytes, dtype=torch.int8)
-        views = dense_kv_cache_views(raw, spec, 2, 2, KVCacheLayout.LBHNC)
-        worker.register_kv_caches(
-            kv_cache_views(worker.kv_cache_config, dict(zip(layer_names, views)))
-        )
+    kv_cache_config, kv_caches = _allocate_kv_caches(
+        [make_kv_cache_group(layer_names, spec)]
+    )
+    (raw,) = kv_caches.memory.base_tensors
+    with mooncake_register_worker(kv_cache_config) as (worker, reg):
+        worker.register_kv_caches(kv_caches)
         reg.reset_mock()
         with patch.object(
             FakeMooncakeWrapper, "batch_unregister_memory", return_value=0
