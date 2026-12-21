@@ -103,6 +103,32 @@ def shardq_mtp_checkpoint(shardq_checkpoint, tmp_path_factory):
     return str(path)
 
 
+@pytest.fixture(scope="module")
+def shardq_mtp_noisy_draft_checkpoint(shardq_mtp_checkpoint, tmp_path_factory):
+    """MTP checkpoint whose draft head proposes the target's token for only
+    about half the positions: the head's vocab rows are swapped in disjoint
+    pairs over half the vocabulary, so a draft proposal survives verification
+    with probability ~1/2. Adaptive verification's acceptance estimator then
+    trims the draft budget below the scheduled drafts, which is exactly the
+    state where the device query offsets hold per-request admitted counts
+    while the host copy spreads the budget evenly (vllm#72991)."""
+    path = tmp_path_factory.mktemp("deepseek_v32_shardq_mtp_noisy_draft")
+    config = DeepseekV32Config.from_pretrained(shardq_mtp_checkpoint)
+    weights = load_file(Path(shardq_mtp_checkpoint) / "model.safetensors")
+    head = weights["model.layers.2.shared_head.head.weight"]
+    # Swap the row pairs (4k, 4k+1): two of every four rows propose the wrong
+    # token, so half the vocabulary fails verification wherever the target's
+    # greedy pick lands in a swapped row.
+    perm = torch.arange(head.shape[0])
+    pairs = torch.arange(0, head.shape[0] - 1, 4)
+    perm[pairs] = pairs + 1
+    perm[pairs + 1] = pairs
+    weights["model.layers.2.shared_head.head.weight"] = head[perm].contiguous()
+    config.save_pretrained(path)
+    save_file(weights, path / "model.safetensors", metadata={"format": "pt"})
+    return str(path)
+
+
 def _layout(worker):
     model = worker.model_runner.model.model
     layer = model.layers[0]
@@ -344,6 +370,165 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
         outputs_1_lst=[(list(r.token_ids), "", r.logprobs) for r in outputs[1]],
         name_0="Below SP threshold",
         name_1="Above SP threshold",
+    )
+
+
+def _instrument_indexer_build(worker):
+    """Record, per step, whether the indexer's per-request decode lengths
+    follow the device query offsets on ShardQ steps (the vllm#72991 invariant).
+
+    The metadata build runs on the CPU thread every step, outside the CUDA
+    graphs adaptive verification requires, so wrapping the real builder
+    observes every step. Under adaptive verification only the device query
+    offsets hold the per-request admitted draft counts; the host copy spreads
+    the draft budget evenly across requests. The indexer's ShardQ renumbering
+    must therefore track the device offsets, or the decode rows get the wrong
+    request ranges and the indexer scores them against the wrong context."""
+    import functools
+
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder,
+    )
+
+    worker.adaptive_decode_range_ok = []
+
+    def wrap(builder):
+        original = builder.build
+
+        @functools.wraps(original)
+        def wrapped(common_prefix_len, common_attn_metadata, *args, **kwargs):
+            metadata = original(
+                common_prefix_len, common_attn_metadata, *args, **kwargs
+            )
+            if (
+                metadata.prefill is not None
+                and metadata.prefill.shardq_split is not None
+                and metadata.decode is not None
+                and metadata.decode.per_req_decode_lens is not None
+            ):
+                num_decodes = metadata.num_decodes
+                worker.adaptive_decode_range_ok.append(
+                    torch.equal(
+                        metadata.decode.per_req_decode_lens[:num_decodes].cpu(),
+                        common_attn_metadata.query_start_loc[: num_decodes + 1]
+                        .diff()
+                        .cpu(),
+                    )
+                )
+            return metadata
+
+        builder.build = wrapped
+
+    for groups in worker.model_runner.attn_groups:
+        for group in groups:
+            builder = group.get_metadata_builder(0)
+            if isinstance(builder, DeepseekV32IndexerMetadataBuilder):
+                wrap(builder)
+
+
+def _observed_decode_ranges(worker):
+    return worker.adaptive_decode_range_ok
+
+
+def test_shardq_adaptive_verification_keeps_greedy_output(
+    vllm_runner,
+    shardq_mtp_noisy_draft_checkpoint,
+    monkeypatch,
+):
+    """Adaptive verification must not change greedy output on ShardQ steps.
+
+    Regression for vllm-project/vllm#72991: the indexer's ShardQ renumbering
+    read the host query offsets, which under adaptive verification spread the
+    draft budget evenly across requests instead of holding the per-request
+    counts admitted on device. On steps that mix a ShardQ prefill with
+    adaptively trimmed decodes, that misplaced the decode rows' request
+    ranges and corrupted generated tokens. The draft head of the checkpoint
+    proposes the target's token for only ~half the positions, so the budget
+    binds and the host/device boundaries differ; the indexer's decode ranges
+    must still follow the device offsets, and spec decoding must return
+    exactly the fixed-depth run's tokens."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    # The short requests prefill first and decode throughout the many steps
+    # the large prompts chunk over, so those steps mix a ShardQ prefill
+    # chunk with several decoding requests.
+    prompts = [
+        {"prompt_token_ids": [2 + i % 997 for i in range(n)]}
+        for n in (17, 18, 19, 20, 21, 22, 6000, 5500)
+    ]
+    sampling = SamplingParams(
+        temperature=0, max_tokens=48, ignore_eos=True, logprobs=16
+    )
+    outputs = []
+    range_checks = []
+    for adaptive in (False, True):
+        speculative_config = {
+            "method": "mtp",
+            "num_speculative_tokens": 3,
+            "index_share_for_mtp_iteration": True,
+            "enable_adaptive_verification": adaptive,
+        }
+        with vllm_runner(
+            shardq_mtp_noisy_draft_checkpoint,
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
+            all2all_backend="allgather_reducescatter",
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            speculative_config=speculative_config,
+            disable_log_stats=False,
+            cudagraph_metrics=True,
+            compilation_config={
+                "cudagraph_mode": "FULL_AND_PIECEWISE",
+                "prefill_cudagraph_capture_token_sizes": [64, 128, 1600],
+                "decode_cudagraph_capture_request_sizes": [1, 2, 4, 8],
+            },
+            max_model_len=8192,
+            max_num_batched_tokens=1600,
+            max_num_seqs=8,
+            enable_chunked_prefill=True,
+            enable_prefix_caching=False,
+            block_size=64,
+            # FlashInfer's sparse MLA backend on SM100 takes fp8_e4m3, not
+            # the fp8_ds_mla layout the FlashMLA arms use.
+            kv_cache_dtype="fp8_e4m3",
+            attention_config={
+                "backend": "FLASHINFER_MLA_SPARSE",
+                "sparse_mla_shard_q": True,
+                "sparse_mla_shard_q_min_tokens": 4,
+            },
+            gpu_memory_utilization=0.1,
+            kv_cache_memory_bytes=1 << 30,
+        ) as runner:
+            enabled = runner.llm.collective_rpc(
+                lambda worker: (
+                    worker.model_runner.model.model.layers[0].self_attn.use_shardq
+                )
+            )
+            assert enabled == [True] * 2
+            # The metadata build runs on the CPU thread every step, outside
+            # the CUDA graphs, so the wrapped builder observes every step.
+            runner.llm.collective_rpc(_instrument_indexer_build)
+            result = runner.llm.generate(prompts, sampling, use_tqdm=False)
+            metrics = {m.name: m for m in runner.llm.get_metrics()}
+            assert metrics["vllm:spec_decode_num_accepted_tokens"].value > 0
+            range_checks.append(runner.llm.collective_rpc(_observed_decode_ranges))
+            outputs.append(
+                [
+                    (list(r.outputs[0].token_ids), "", r.outputs[0].logprobs)
+                    for r in result
+                ]
+            )
+    # ShardQ steps with decode rows ran, and on every one of them the
+    # indexer's per-request decode lengths matched the device query offsets.
+    for adaptive_checks in range_checks:
+        for rank_checks in adaptive_checks:
+            assert rank_checks, "no ShardQ step with decode rows was observed"
+            assert all(rank_checks)
+    check_logprobs_close(
+        outputs_0_lst=outputs[0],
+        outputs_1_lst=outputs[1],
+        name_0="fixed draft depth",
+        name_1="adaptive verification",
     )
 
 
