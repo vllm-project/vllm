@@ -665,9 +665,12 @@ class BaseRenderer(ABC, Generic[_T]):
         if effort is not None or (
             prefer_effort and (chat_params.thinking_token_budget or 0) > 0
         ):
-            kwargs = merge_kwargs(
-                chat_params.chat_template_kwargs, {"reasoning_effort": effort}
-            )
+            # Remove request-level unset values before applying the
+            # Qwen3.5 preference.  Otherwise ``None``/``auto`` can survive
+            # into the template-default merge and incorrectly re-enable
+            # thinking after an explicit ``none`` effort.
+            kwargs = filter_unset_kwargs(chat_params.chat_template_kwargs)
+            kwargs = merge_kwargs(kwargs, {"reasoning_effort": effort})
             if prefer_effort:
                 kwargs["enable_thinking"] = effort != "none"
             else:

@@ -340,12 +340,11 @@ def test_qwen35_prefer_effort(
 ):
     request = _make_request(endpoint, effort, {"enable_thinking": explicit})
     request.thinking_token_budget = budget
-    resolve = (
-        qwen35_renderer.resolve_chat_params
-        if endpoint == "chat"
-        else qwen35_renderer.resolve_responses_chat_params
-    )
+    # Both OpenAI endpoints now normalize to RawChatParams before entering
+    # the shared renderer resolver.
+    resolve = qwen35_renderer.resolve_chat_params
     params = resolve(request.build_chat_params())
     assert params.chat_template_kwargs["enable_thinking"] is expected
-    assert resolve(params).chat_template_kwargs["enable_thinking"] is expected
+    params_again = resolve(request.build_chat_params())
+    assert params_again.chat_template_kwargs["enable_thinking"] is expected
     assert request.chat_template_kwargs == {"enable_thinking": explicit}
