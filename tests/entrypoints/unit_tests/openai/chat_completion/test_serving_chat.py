@@ -41,6 +41,7 @@ from vllm.entrypoints.openai.models.serving import (
 )
 from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.entrypoints.serve.engine.protocol import ErrorResponse
+from vllm.entrypoints.serve.tokenize.protocol import TokenizeChatRequest
 from vllm.entrypoints.serve.utils.tool_calls_utils import resolve_finish_reason
 from vllm.exceptions import GenerationError, QueueOverflowError, VLLMValidationError
 from vllm.inputs import TokensPrompt
@@ -51,6 +52,7 @@ from vllm.parser import HarmonyParser
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.params import ChatParams
 from vllm.renderers.types import ChatTemplateConfig
 from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.mistral import MistralTokenizer
@@ -144,6 +146,9 @@ def _build_online_renderer(
     model_registry: OpenAIModelRegistry,
     *,
     enable_prompt_token_ids: bool = False,
+    reasoning_parser: str = "",
+    tool_parser: str | None = None,
+    enable_auto_tools: bool = False,
 ) -> OnlineRenderer:
     engine.renderer.set_chat_template_config(
         ChatTemplateConfig(chat_template=CHAT_TEMPLATE)
@@ -153,6 +158,9 @@ def _build_online_renderer(
         renderer=engine.renderer,
         request_logger=None,
         enable_prompt_token_ids=enable_prompt_token_ids,
+        reasoning_parser=reasoning_parser,
+        tool_parser=tool_parser,
+        enable_auto_tools=enable_auto_tools,
     )
 
 
@@ -181,6 +189,9 @@ def _build_serving_chat(
         engine,
         models.registry,
         enable_prompt_token_ids=enable_prompt_token_ids,
+        reasoning_parser=reasoning_parser,
+        tool_parser=tool_parser,
+        enable_auto_tools=enable_auto_tools,
     )
 
     serving_chat = OpenAIServingChat(
@@ -189,9 +200,6 @@ def _build_serving_chat(
         response_role="assistant",
         online_renderer=online_renderer,
         request_logger=None,
-        reasoning_parser=reasoning_parser,
-        tool_parser=tool_parser,
-        enable_auto_tools=enable_auto_tools,
     )
 
     return serving_chat
@@ -202,10 +210,13 @@ def _build_minimal_metrics_serving_chat(
     enable_force_include_usage: bool = False,
 ) -> OpenAIServingChat:
     serving = OpenAIServingChat.__new__(OpenAIServingChat)
+    config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
+    serving.online_renderer = OnlineRenderer(
+        config.model_config,
+        HfRenderer(config, tokenizer=MagicMock()),
+        request_logger=None,
+    )
     serving.response_role = "assistant"
-    serving.parser_cls = None
-    serving.enable_auto_tools = False
-    serving._include_reasoning_tokens_details = False
     serving.enable_prompt_tokens_details = False
     serving.enable_log_outputs = False
     serving.enable_log_deltas = False
@@ -256,6 +267,7 @@ async def _stream_request_outputs(
 async def _collect_metrics_stream_chunks(
     serving: OpenAIServingChat,
     request: ChatCompletionRequest,
+    chat_params: ChatParams | None = None,
 ) -> list[dict[str, Any]]:
     chunks: list[dict[str, Any]] = []
     async for line in serving.chat_completion_stream_generator(
@@ -266,6 +278,7 @@ async def _collect_metrics_stream_chunks(
         conversation=[{"role": "user", "content": "Test"}],
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
+        chat_params=chat_params,
     ):
         line = line.strip()
         if not line.startswith("data: "):
@@ -337,16 +350,13 @@ async def test_streaming_chunks_keep_usage_and_metadata(raw):
 
 
 @pytest.mark.asyncio
-async def test_streaming_serialization_failure_emits_error_and_done(
-    monkeypatch: pytest.MonkeyPatch,
-):
+async def test_streaming_serialization_failure_emits_error_and_done():
     serving = _build_minimal_metrics_serving_chat(False)
-    serving.parser_cls = HarmonyParser
     parser = MagicMock()
     parser.parse_delta.return_value = DeltaMessage(
         content="Hello", extra_object=object()
     )
-    monkeypatch.setattr(serving, "_make_parser", MagicMock(return_value=parser))
+    serving.online_renderer.parser = MagicMock(return_value=parser)
     request = ChatCompletionRequest(
         model="test-model", messages=[{"role": "user", "content": "Test"}], stream=True
     )
@@ -372,9 +382,7 @@ async def test_streaming_serialization_failure_emits_error_and_done(
 @pytest.mark.parametrize(
     "failure", ["parser", "before_first", "after_content", "generation"]
 )
-async def test_streaming_errors_preserve_envelope(
-    raw, failure, monkeypatch: pytest.MonkeyPatch
-):
+async def test_streaming_errors_preserve_envelope(raw, failure):
     serving = _build_minimal_metrics_serving_chat(False)
     error = (
         GenerationError("backend failed")
@@ -382,8 +390,7 @@ async def test_streaming_errors_preserve_envelope(
         else ValueError("backend failed")
     )
     if failure == "parser":
-        serving.parser_cls = HarmonyParser
-        monkeypatch.setattr(serving, "_make_parser", MagicMock(side_effect=error))
+        serving.online_renderer.parser = MagicMock(side_effect=error)
 
     async def results():
         if failure == "after_content":
@@ -515,8 +522,23 @@ async def test_chat_per_request_metrics_suppressed_for_n_greater_than_one():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs, expected_role",
+    [({}, "assistant"), ({"add_generation_prompt": False}, "user")],
+)
+async def test_stream_role_uses_resolved_generation_prompt(kwargs, expected_role):
+    serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}],
+    )
+    params = ChatParams(chat_template_kwargs=kwargs)
+    chunks = await _collect_metrics_stream_chunks(serving, request, params)
+    assert chunks[0]["choices"][0]["delta"]["role"] == expected_role
+
+
+@pytest.mark.asyncio
 async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
-    prompts: list[list[int] | None] = []
+    parsers = []
 
     class RecordingParser:
         tool_parser_cls = None
@@ -528,19 +550,14 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
             self.prompt_token_ids = list(prompt_token_ids)
 
         def parse(self, model_output, request, **kwargs):
-            prompts.append(self.prompt_token_ids)
+            parsers.append(self)
             return None, model_output, None
 
         def count_reasoning_tokens(self, token_ids):
             return 0
 
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
-    serving.parser_cls = RecordingParser
-    serving.model_config = None
-    config = MockVllmConfig(MockModelConfig(), MockParallelConfig())
-    serving.online_renderer = OnlineRenderer(
-        config.model_config, HfRenderer(config, tokenizer=None), request_logger=None
-    )
+    serving.online_renderer.parser = RecordingParser
     request_output = _make_metrics_request_output()
     request_output.prompt_token_ids = [7, 8]
     request_output.outputs.append(
@@ -554,23 +571,28 @@ async def test_chat_full_generator_gives_each_choice_parser_the_prompt():
         )
     )
 
-    await serving.chat_completion_full_generator(
-        ChatCompletionRequest(
-            model="test-model",
-            messages=[{"role": "user", "content": "Test prompt"}],
-            max_tokens=10,
-            n=2,
-        ),
+    request = ChatCompletionRequest(
+        model="test-model",
+        messages=[{"role": "user", "content": "Test prompt"}],
+        max_tokens=10,
+        n=2,
+    )
+    parser, chat_params = serving.online_renderer.prepare_parser(request)
+    response = await serving.chat_completion_full_generator(
+        request,
         _single_request_output(request_output),
         "chatcmpl-test-id",
         "test-model",
         conversation=[{"role": "user", "content": "Test"}],
         tokenizer=MagicMock(),
         request_metadata=RequestResponseMetadata(request_id="chatcmpl-test-id"),
-        parser=RecordingParser(),
+        parser=parser,
+        chat_params=chat_params,
     )
 
-    assert prompts == [[7, 8], [7, 8]]
+    assert not isinstance(response, ErrorResponse)
+    assert [parser.prompt_token_ids for parser in parsers] == [[7, 8], [7, 8]]
+    assert parsers[0] is not parsers[1]
 
 
 @pytest.mark.asyncio
@@ -624,7 +646,7 @@ async def test_streaming_reasoning_usage_counts_across_deltas(
     serving = _build_minimal_metrics_serving_chat(
         enable_per_request_metrics=False, enable_force_include_usage=force_usage
     )
-    serving._include_reasoning_tokens_details = include_details
+    serving.online_renderer.include_reasoning_tokens_details = include_details
     serving.model_config = None
 
     parsers = [MagicMock() for _ in range(n)]
@@ -639,7 +661,7 @@ async def test_streaming_reasoning_usage_counts_across_deltas(
         parser.count_reasoning_tokens.side_effect = lambda token_ids: sum(
             token_id == 20 for token_id in token_ids
         )
-    serving.parser_cls = MagicMock(side_effect=parsers)
+    serving.online_renderer.parser = MagicMock(side_effect=parsers)
     for step in range(num_steps):
         for i in reversed(range(n)):
             tokens = ((10,) + (20,) * (i + 1), (11, 20, 30), ())[step]
@@ -661,6 +683,7 @@ async def test_streaming_reasoning_usage_counts_across_deltas(
         return_token_ids=True,
         stream_options=stream_options,
     )
+    parser, chat_params = serving.online_renderer.prepare_parser(request)
     metadata = RequestResponseMetadata(request_id="chatcmpl-test-id")
     chunks: list[dict[str, Any]] = []
     async for line in serving.chat_completion_stream_generator(
@@ -671,6 +694,8 @@ async def test_streaming_reasoning_usage_counts_across_deltas(
         conversation=[{"role": "user", "content": "Test"}],
         tokenizer=MagicMock(),
         request_metadata=metadata,
+        parser=parser,
+        chat_params=chat_params,
     ):
         payload = line.removeprefix("data: ").strip()
         if payload != "[DONE]":
@@ -850,14 +875,14 @@ async def test_streaming_reasoning_usage_lifecycle_edges(
     """Cancel, errors, and empty choices still match baseline stream usage."""
     serving = _build_minimal_metrics_serving_chat(enable_per_request_metrics=False)
     serving.model_config = None
-    serving._include_reasoning_tokens_details = True
+    serving.online_renderer.include_reasoning_tokens_details = True
     parsers = [MagicMock() for _ in range(n)]
     for parser in parsers:
         parser.parse_delta.side_effect = lambda **kwargs: DeltaMessage(
             content=kwargs["delta_text"]
         )
         parser.count_reasoning_tokens.side_effect = lambda ids: ids.count(20)
-    serving.parser_cls = MagicMock(side_effect=parsers)
+    serving.online_renderer.parser = MagicMock(side_effect=parsers)
     stream_options = (
         None
         if usage_mode == "none"
@@ -973,7 +998,7 @@ async def test_streaming_logprobs_kept_when_parser_suppresses_delta(
     parser = MagicMock()
     parser.parse_delta.side_effect = [None, DeltaMessage(content="answer")]
     parser.count_reasoning_tokens.return_value = 0
-    serving.parser_cls = MagicMock(return_value=parser)
+    serving.online_renderer.parser = MagicMock(return_value=parser)
 
     def make_output(token_id: int, text: str, finish_reason: str | None):
         request_output = _make_metrics_request_output(
@@ -1055,7 +1080,7 @@ def test_async_serving_chat_init():
         serving_completion.online_renderer.chat_template_config.chat_template
         == CHAT_TEMPLATE
     )
-    assert serving_completion._include_reasoning_tokens_details is False
+    assert serving_completion.online_renderer.include_reasoning_tokens_details is False
 
 
 def test_mm_prompt_tokens_details():
@@ -1466,7 +1491,7 @@ def test_serving_chat_starts_without_tokenizer():
 
     serving_chat = _build_serving_chat(mock_engine)
 
-    assert serving_chat.parser_cls is None
+    assert serving_chat.online_renderer.parser is None
 
 
 @pytest.mark.asyncio
@@ -1884,7 +1909,7 @@ class TestServingChatWithHarmony:
             tool_parser="openai",
             enable_auto_tools=True,
         )
-        assert chat.parser_cls is HarmonyParser
+        assert chat.online_renderer.parser is HarmonyParser
         return chat
 
     def mock_request_output_from_req_and_token_ids(
@@ -1965,21 +1990,8 @@ class TestServingChatWithHarmony:
             else serving_chat.chat_completion_full_generator
         )
 
-        online_renderer = serving_chat.online_renderer
-        chat_template_kwargs = online_renderer.effective_chat_template_kwargs(req)
-        if stream:
-            extra_kwargs: dict[str, Any] = {
-                "chat_template_kwargs": chat_template_kwargs,
-            }
-        else:
-            parser = None
-            if serving_chat.parser_cls is not None:
-                parser = serving_chat.parser_cls(
-                    tokenizer,
-                    req.tools,
-                    chat_template_kwargs=chat_template_kwargs,
-                )
-            extra_kwargs = {"parser": parser}
+        parser, chat_params = serving_chat.online_renderer.prepare_parser(req)
+        assert serving_chat.online_renderer.parser_kwargs(chat_params) == {}
 
         result = generator_func(
             request=req,
@@ -1991,7 +2003,8 @@ class TestServingChatWithHarmony:
             request_metadata=RequestResponseMetadata(
                 request_id=req.request_id,
             ),
-            **extra_kwargs,
+            parser=parser,
+            chat_params=chat_params,
         )
 
         if stream:
@@ -2508,27 +2521,7 @@ class TestServingChatWithHarmony:
 async def test_tool_choice_validation_without_parser():
     """Test that tool_choice='required' or named tool without tool_parser
     returns an appropriate error message."""
-    mock_engine = MagicMock(spec=AsyncLLM)
-    mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
-    mock_engine.input_processor = MagicMock()
-    mock_engine.renderer = _build_renderer(mock_engine.model_config)
-
-    models = OpenAIServingModels(
-        engine_client=mock_engine,
-        base_model_paths=BASE_MODEL_PATHS,
-    )
-    online_renderer = _build_online_renderer(mock_engine, models.registry)
-
-    # Create serving_chat without tool_parser (enable_auto_tools=False)
-    serving_chat = OpenAIServingChat(
-        mock_engine,
-        models,
-        response_role="assistant",
-        online_renderer=online_renderer,
-        request_logger=None,
-        enable_auto_tools=False,  # No tool parser
-    )
+    serving_chat = _build_serving_chat(_build_mock_engine())
 
     tools = [
         {
@@ -2588,26 +2581,8 @@ async def test_streaming_n_gt1_independent_tool_parsers(
     """n>1 streaming must use independent parser instances
     and token-id histories per choice.
     """
-    mock_engine = MagicMock(spec=AsyncLLM)
-    mock_engine.errored = False
-    mock_engine.model_config = MockModelConfig()
-    mock_engine.input_processor = MagicMock()
-    mock_engine.renderer = _build_renderer(mock_engine.model_config)
-
-    models = OpenAIServingModels(
-        engine_client=mock_engine,
-        base_model_paths=BASE_MODEL_PATHS,
-    )
-    online_renderer = _build_online_renderer(mock_engine, models.registry)
-
-    serving_chat = OpenAIServingChat(
-        mock_engine,
-        models,
-        response_role="assistant",
-        online_renderer=online_renderer,
-        request_logger=None,
-        enable_auto_tools=True,
-        tool_parser="hermes",
+    serving_chat = _build_serving_chat(
+        _build_mock_engine(), enable_auto_tools=True, tool_parser="hermes"
     )
 
     tokenizer = get_tokenizer(MODEL_NAME)
@@ -3265,6 +3240,28 @@ _HERMES_TOOL_CALL_TEXT = (
 _NAMED_WEATHER_TOOL_CHOICE = {"type": "function", "function": {"name": "get_weather"}}
 
 
+@pytest.mark.asyncio
+async def test_preprocess_chat_adjusts_generation_only():
+    renderer = _build_serving_chat(
+        _build_mock_engine(), tool_parser="hermes", enable_auto_tools=True
+    ).online_renderer
+    tokenize = TokenizeChatRequest(
+        model=MODEL_NAME,
+        messages=[{"role": "user", "content": "Weather in Tokyo?"}],
+        tools=_TOOL_FINISH_REASON_TOOLS,
+    )
+    chat = tokenize.to_chat_completion_request()
+    original = tokenize.model_dump()
+
+    for request in (tokenize, chat):
+        await renderer.preprocess_chat(
+            request, request.messages, tool_dicts=_TOOL_FINISH_REASON_TOOLS
+        )
+
+    assert tokenize.model_dump() == original
+    assert chat.skip_special_tokens is False
+
+
 @pytest.mark.parametrize(
     ("tool_choice", "engine_finish_reason", "tool_calls_made", "expected"),
     [
@@ -3319,11 +3316,12 @@ async def test_non_streaming_finish_reason_matches_tool_calls(
     serving_chat = _build_serving_chat(
         _build_mock_engine(), tool_parser="hermes", enable_auto_tools=True
     )
-    assert serving_chat.parser_cls is not None
+    online_renderer = serving_chat.online_renderer
+    assert online_renderer.parser is not None
     # Parse required/named calls from the native <tool_call> format regardless
     # of VLLM_ENFORCE_STRICT_TOOL_CALLING, so one text serves every case.
     monkeypatch.setattr(
-        serving_chat.parser_cls.tool_parser_cls, "supports_required_and_named", False
+        online_renderer.parser.tool_parser_cls, "supports_required_and_named", False
     )
 
     tokenizer = get_tokenizer(MODEL_NAME)
@@ -3333,13 +3331,8 @@ async def test_non_streaming_finish_reason_matches_tool_calls(
         tools=_TOOL_FINISH_REASON_TOOLS,
         tool_choice=tool_choice,
     )
-    online_renderer = serving_chat.online_renderer
-    parser = serving_chat.parser_cls(
-        tokenizer,
-        request.tools,
-        chat_template_kwargs=online_renderer.effective_chat_template_kwargs(request),
-        model_config=serving_chat.model_config,
-    )
+    parser, _ = online_renderer.prepare_parser(request)
+    assert parser is not None
     request_output = RequestOutput(
         request_id="test-req",
         prompt="test",
