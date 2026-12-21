@@ -18,11 +18,14 @@
 
 use image::{DynamicImage, Rgb, RgbImage, imageops::FilterType};
 
-use llm_multimodal::vision::transforms::{resize, stack_batch, to_tensor_and_normalize};
+use llm_multimodal::vision::transforms::{resize, to_tensor_and_normalize};
 use llm_multimodal::{
     ModelSpecificValue, PreProcessorConfig, PreprocessedEncoderInputs, TransformError,
     VisionPreProcessor,
 };
+use ndarray::Axis;
+
+use crate::multimodal::models::{CLIP_MEAN, CLIP_STD, PreProcessorConfigExt};
 
 /// Reference `MAX_IMAGE_SIZE`: longer side is downscaled below this.
 const MAX_IMAGE_SIZE: u32 = 3024;
@@ -285,11 +288,11 @@ impl Step3VLProcessor {
 
 impl VisionPreProcessor for Step3VLProcessor {
     fn default_mean(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_MEAN
+        CLIP_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
+        CLIP_STD
     }
 
     fn preprocess(
@@ -342,7 +345,9 @@ impl VisionPreProcessor for Step3VLProcessor {
             item_sizes.push((image.width(), image.height()));
         }
 
-        let encoder_input = stack_batch(&globals)?;
+        let globals: Vec<_> = globals.iter().map(|global| global.view()).collect();
+        let encoder_input = ndarray::stack(Axis(0), &globals)
+            .map_err(|error| TransformError::ShapeError(error.to_string()))?;
         let total_patches = patch_data.len() / (3 * patch_size as usize * patch_size as usize);
         let patch_pixel_values = ModelSpecificValue::Tensor {
             data: patch_data,
@@ -355,7 +360,10 @@ impl VisionPreProcessor for Step3VLProcessor {
                 .with_extra("num_patches", ModelSpecificValue::int_1d(num_patches))
                 .with_extra(
                     "patch_newline_mask",
-                    ModelSpecificValue::uint_1d(newline_mask),
+                    ModelSpecificValue::UintTensor {
+                        shape: vec![newline_mask.len()],
+                        data: newline_mask,
+                    },
                 ),
         )
     }
