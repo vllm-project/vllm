@@ -380,6 +380,7 @@ def test_async_copy_to_np_uva_pool_cap_waits_on_stream_without_host_sync(monkeyp
                 y = y @ mat
             arr1 = async_copy_to_np(t1)
             slow_done.record(slow_stream)
+        arr1_addr = arr1.ctypes.data
         del arr1
 
         # Pool is now at cap (2) with slot 0 leased and slot 1 pending.
@@ -392,6 +393,9 @@ def test_async_copy_to_np_uva_pool_cap_waits_on_stream_without_host_sync(monkeyp
         torch.accelerator.synchronize()
         assert did_not_block_host, (
             "Pool-cap slot reuse synchronized on the host instead of waiting on stream"
+        )
+        assert arr2.ctypes.data == arr1_addr, (
+            "Expected pool-cap reuse of slot 1 rather than DMA fallback"
         )
         assert arr0.tolist() == [10] * 8
         assert arr2.tolist() == [222] * 8
@@ -441,6 +445,11 @@ def test_dma_copy_backend_releases_queued_store_handles_on_error(monkeypatch):
         backend._thread.join(timeout=5.0)
         assert not backend._thread.is_alive()
         assert len(thread_errors) == 1 and isinstance(thread_errors[0], RuntimeError)
+        assert not has_inflight_d2h()
+
+        # Submitting a store after the worker has closed the queue must not
+        # register a stuck handle before shutdown().
+        backend.launch_copy([2], [2], is_store=True, event_idx=2, events_list=events)
         assert not has_inflight_d2h()
     finally:
         release_load.set()

@@ -43,6 +43,8 @@ class DmaCopyBackend:
         self._store_stream: torch.cuda.Stream | None = None
         self._queue: queue.SimpleQueue | None = None
         self._thread: threading.Thread | None = None
+        self._queue_lock = threading.Lock()
+        self._closed: bool = False
         self._shutdown: bool = False
 
     def init(
@@ -71,6 +73,7 @@ class DmaCopyBackend:
             src_access_order=CU_MEMCPY_SRC_ACCESS_ORDER_ANY,
         )
 
+        self._closed = False
         self._queue = queue.SimpleQueue()
         self._thread = threading.Thread(
             target=self._copy_loop,
@@ -90,39 +93,46 @@ class DmaCopyBackend:
     ) -> None:
         params = self._store_params if is_store else self._load_params
         assert params is not None and self._queue is not None
-        pending_d2h = (
-            begin_inflight_d2h()
-            if is_store and src_blocks and current_platform.is_cuda()
-            else None
-        )
-        self._queue.put(
-            (
-                src_blocks,
-                dst_blocks,
-                params,
-                is_store,
-                event_idx,
-                events_list,
-                wait_event,
-                pending_d2h,
+        with self._queue_lock:
+            if self._closed:
+                return
+            pending_d2h = (
+                begin_inflight_d2h()
+                if is_store and src_blocks and current_platform.is_cuda()
+                else None
             )
-        )
+            self._queue.put(
+                (
+                    src_blocks,
+                    dst_blocks,
+                    params,
+                    is_store,
+                    event_idx,
+                    events_list,
+                    wait_event,
+                    pending_d2h,
+                )
+            )
 
     def shutdown(self) -> None:
         if self._shutdown:
             return
         self._shutdown = True
         if self._queue is not None:
-            self._queue.put(None)
+            with self._queue_lock:
+                if not self._closed:
+                    self._closed = True
+                    self._queue.put(None)
         if self._thread is not None:
             self._thread.join(timeout=5.0)
         if self._queue is not None and (
             self._thread is None or not self._thread.is_alive()
         ):
-            _drain_pending_d2h(self._queue)
+            with self._queue_lock:
+                _drain_pending_d2h(self._queue)
 
-    @staticmethod
     def _copy_loop(
+        self,
         q: queue.SimpleQueue,
         device: torch.device,
         load_stream: torch.cuda.Stream,
@@ -159,4 +169,6 @@ class DmaCopyBackend:
                         pending_d2h.mark_done()
                     raise
         finally:
-            _drain_pending_d2h(q)
+            with self._queue_lock:
+                self._closed = True
+                _drain_pending_d2h(q)
