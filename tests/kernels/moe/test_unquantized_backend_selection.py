@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from tests.kernels.moe.utils import make_dummy_moe_config
+from vllm.config import VllmConfig, WeightTransferConfig, set_current_vllm_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import RoutingMethodType
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
@@ -738,6 +739,11 @@ def _patch_hopper_cuda_platform(has_cutedsl_moe_bf16: bool = True):
             "has_flashinfer_cutedsl_moe_bf16",
             return_value=has_cutedsl_moe_bf16,
         ),
+        patch(
+            "vllm.model_executor.layers.fused_moe.experts.triton_moe."
+            "TritonExperts._supports_current_device",
+            return_value=True,
+        ),
     )
 
 
@@ -829,5 +835,47 @@ def test_flashinfer_cutedsl_sm90_backend_parallel_fallback(
             with pytest.raises(ValueError, match="non-linear expert placement"):
                 select_unquantized_moe_backend(moe_config=moe_config)
             return
+        selected_backend, _ = select_unquantized_moe_backend(moe_config=moe_config)
+    assert selected_backend == expected
+
+
+@pytest.mark.parametrize(
+    ("transfer_backend", "moe_backend", "is_lora_enabled", "expected"),
+    [
+        ("sparse_nccl", "auto", False, UnquantizedMoeBackend.TRITON),
+        ("sparse_nccl", "auto", True, UnquantizedMoeBackend.TRITON),
+        (
+            "sparse_nccl",
+            "flashinfer_cutedsl",
+            False,
+            UnquantizedMoeBackend.FLASHINFER_CUTEDSL,
+        ),
+        ("nccl", "auto", False, UnquantizedMoeBackend.FLASHINFER_CUTEDSL),
+    ],
+)
+@patch(
+    "vllm.model_executor.layers.fused_moe.oracle.unquantized._trtllm_bf16_lora_supported",
+    return_value=True,
+)
+def test_auto_skips_repacking_backends_for_sparse_updates(
+    mock_trtllm_lora_supported,
+    transfer_backend,
+    moe_backend,
+    is_lora_enabled,
+    expected,
+):
+    """Sparse NCCL patches expert weights in place, so auto-selection must pass
+    over the backends that repack them; an explicit backend is kept, and refused
+    when the transfer engine initializes."""
+    vllm_config = VllmConfig(
+        weight_transfer_config=WeightTransferConfig(backend=transfer_backend)
+    )
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(set_current_vllm_config(vllm_config))
+        for p in _patch_hopper_cuda_platform():
+            stack.enter_context(p)
+        moe_config = make_dummy_moe_config(hidden_dim=128, intermediate_size=128)
+        moe_config.moe_backend = moe_backend
+        moe_config.is_lora_enabled = is_lora_enabled
         selected_backend, _ = select_unquantized_moe_backend(moe_config=moe_config)
     assert selected_backend == expected
