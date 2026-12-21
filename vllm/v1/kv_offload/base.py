@@ -239,6 +239,8 @@ class OffloadingEvent:
     removal_expected: bool = False
     # Failed allocations release metadata without announcing a public eviction.
     metadata_only: bool = False
+    # True when the entire tier for medium was cleared (keys is empty).
+    cleared: bool = False
     # Originating request ID and per-key end-token positions for stored events.
     # A key without a recorded position has None.
     req_id: str | None = None

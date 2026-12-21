@@ -145,7 +145,10 @@ class BlockRemoved(KVCacheEvent):
 
 
 class AllBlocksCleared(KVCacheEvent):
-    pass
+    medium: str | None = None
+
+    def __hash__(self) -> int:
+        return hash((AllBlocksCleared, self.medium))
 
 
 class KVEventBatch(EventBatch):

@@ -57,7 +57,7 @@ class BlockRemoved(KVCacheEvent):
 
 
 class AllBlocksCleared(KVCacheEvent):
-    pass
+    medium: str | None = None
 
 
 class KVEventBatch(EventBatch):

@@ -6,7 +6,7 @@ from typing import Any
 import msgspec
 import pytest
 
-from vllm.distributed.kv_events import BlockRemoved, BlockStored
+from vllm.distributed.kv_events import AllBlocksCleared, BlockRemoved, BlockStored
 
 # Minimal ExternalBlockHash for testing (bytes are a valid ExternalBlockHash).
 _FAKE_HASH: bytes = b"\xab" * 32
@@ -44,6 +44,15 @@ class _LegacyBlockRemoved(  # type: ignore[call-arg]
     block_hashes: list[bytes]
     medium: str | None
     group_idx: int | None = None
+
+
+class _LegacyAllBlocksCleared(  # type: ignore[call-arg]
+    msgspec.Struct,
+    omit_defaults=True,
+    gc=False,
+    tag="AllBlocksCleared",
+):
+    """AllBlocksCleared wire schema before medium was added."""
 
 
 class _PreSessionBlockStored(  # type: ignore[call-arg]
@@ -246,4 +255,25 @@ def test_block_stored_session_id_is_wire_compatible():
     assert msgspec.msgpack.decode(new_payload)["session_id"] == "session-1"
     assert (
         msgspec.msgpack.decode(new_payload, type=_PreSessionBlockStored).medium == "GPU"
+    )
+
+
+def test_all_blocks_cleared_medium_hash_and_wire_compatibility():
+    legacy_payload = msgspec.msgpack.encode(_LegacyAllBlocksCleared())
+    assert msgspec.msgpack.encode(AllBlocksCleared()) == legacy_payload
+    assert msgspec.msgpack.decode(legacy_payload, type=AllBlocksCleared).medium is None
+
+    gpu_clear = AllBlocksCleared(medium="GPU")
+    cpu_clear = AllBlocksCleared(medium="CPU")
+    assert hash(gpu_clear) == hash(AllBlocksCleared(medium="GPU"))
+    assert hash(gpu_clear) != hash(cpu_clear)
+
+    new_payload = msgspec.msgpack.encode(gpu_clear)
+    assert msgspec.msgpack.decode(new_payload) == {
+        "type": "AllBlocksCleared",
+        "medium": "GPU",
+    }
+    assert isinstance(
+        msgspec.msgpack.decode(new_payload, type=_LegacyAllBlocksCleared),
+        _LegacyAllBlocksCleared,
     )

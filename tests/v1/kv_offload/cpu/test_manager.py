@@ -3749,3 +3749,29 @@ def test_store_trigger_and_success_are_keyword_only():
             StoreTrigger.ON_COMPUTE,  # ty: ignore[too-many-positional-arguments]
         )
     manager.complete_store(keys, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+
+@pytest.mark.parametrize("enable_events", [True, False])
+def test_reset_cache_emits_clear_event_when_enabled(enable_events: bool):
+    manager = CPUOffloadingManager(num_chunks=4, enable_events=enable_events)
+    stale_key = to_key(1)
+    assert manager.events is None if not enable_events else manager.events is not None
+    if manager.events is not None:
+        manager.events.append(
+            OffloadingEvent(
+                keys=[stale_key],
+                medium=Medium.CPU,
+                removed=True,
+                metadata_only=True,
+            )
+        )
+
+    manager.reset_cache()
+
+    result = manager.on_step_end(StepEndContext())
+    expected = (
+        [OffloadingEvent(keys=[], medium=Medium.CPU, removed=True, cleared=True)]
+        if enable_events
+        else []
+    )
+    assert result.events == expected

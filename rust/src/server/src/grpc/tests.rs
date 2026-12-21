@@ -43,7 +43,8 @@ use vllm_engine_core_client::protocol::handshake::{
     EngineCoreReadyResponse, KvEventsConfig, PrefixHashConfig,
 };
 use vllm_engine_core_client::protocol::kv_events::{
-    BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent, KvEventBatch,
+    AllBlocksCleared, BlockRemoved, BlockStored, ExternalBlockHash, ExtraKeyValue, KvCacheEvent,
+    KvEventBatch,
 };
 use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmKwargValue,
@@ -4061,7 +4062,9 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
             locality: Some("REMOTE".to_string()),
             ownership: Some("kvcr".to_string()),
         }),
-        KvCacheEvent::AllBlocksCleared,
+        KvCacheEvent::AllBlocksCleared(AllBlocksCleared {
+            medium: Some("CPU".to_string()),
+        }),
     ]);
 
     let hash = |value| pb::BlockHash { value: Some(value) };
@@ -4106,7 +4109,9 @@ fn kv_event_batch_with_every_field() -> (KvEventBatch, pb::KvEventBatch) {
             locality: Some("REMOTE".to_string()),
             ownership: Some("kvcr".to_string()),
         }),
-        Event::AllBlocksCleared(pb::AllBlocksCleared {}),
+        Event::AllBlocksCleared(pb::AllBlocksCleared {
+            medium: Some("CPU".to_string()),
+        }),
     ];
     let streamed = pb::KvEventBatch {
         sequence_number: 0,

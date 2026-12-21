@@ -38,6 +38,7 @@ from vllm.config.kv_events import KVEventsConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_STORAGE,
+    AllBlocksCleared,
     BlockRemoved,
     BlockStored,
 )
@@ -829,3 +830,21 @@ def test_scratch_group_store_emits_events_for_cacheable_groups_only() -> None:
     assert all(isinstance(e, BlockStored) for e in events)
     assert {e.group_idx for e in events} == {0}
     assert all(len(e.token_ids) == BLOCK_SIZE for e in events)
+
+
+@pytest.mark.parametrize(
+    ("disk_capacity_bytes", "expected_medium"),
+    [(0, MEDIUM_CPU), (_BYTES_PER_BLOCK * 5, MEDIUM_STORAGE)],
+)
+def test_reset_emits_scoped_all_blocks_cleared(
+    disk_capacity_bytes: int, expected_medium: str
+) -> None:
+    """reset() labels AllBlocksCleared with the offload tier's medium."""
+    fix = make_events_scheduler(
+        num_cpu_blocks=5,
+        num_gpu_blocks=16,
+        disk_capacity_bytes=disk_capacity_bytes,
+    )
+    sched = fix.scheduler
+    assert sched.reset()
+    assert list(sched.take_events()) == [AllBlocksCleared(medium=expected_medium)]

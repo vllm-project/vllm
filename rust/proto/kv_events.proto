@@ -95,7 +95,9 @@ message BlockRemoved {
   optional string ownership = 5;
 }
 
-message AllBlocksCleared {}
+message AllBlocksCleared {
+  optional string medium = 1;
+}
 
 // The untagged keys of one block, as published: the LoRA name,
 // `(mm_identifier, offset)` pairs, the cache salt and prompt embedding digests.

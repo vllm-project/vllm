@@ -787,6 +787,18 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk_id not in self._quarantined_chunk_ids
         ]
 
+        if self.events is not None:
+            # Drop pre-reset metadata-only cleanups; the pool is now empty.
+            self.events = [ev for ev in self.events if not ev.metadata_only]
+            self.events.append(
+                OffloadingEvent(
+                    keys=[],
+                    medium=self.medium,
+                    removed=True,
+                    cleared=True,
+                )
+            )
+
     def quarantine_store(self, keys: Collection[OffloadKey]) -> None:
         """Fail pending writes without returning their chunks to the pool.
 

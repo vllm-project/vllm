@@ -934,7 +934,7 @@ class BlockPool:
         logger.info("Successfully reset prefix cache")
 
         if self.enable_kv_cache_events:
-            self.kv_event_queue.append(AllBlocksCleared())
+            self.kv_event_queue.append(AllBlocksCleared(medium=self.medium))
 
         return True
 

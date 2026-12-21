@@ -2261,6 +2261,24 @@ def test_hisparse_reset_prefix_cache_drops_copies():
     assert not coordinator.gpu_copies
 
 
+def test_hisparse_reset_prefix_cache_emits_gpu_and_cpu_clears():
+    """Reset publishes one AllBlocksCleared per pool medium."""
+    manager = make_kv_cache_manager(
+        make_hisparse_kv_cache_config(32, 16),
+        max_model_len=128,
+        enable_caching=True,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+        enable_kv_cache_events=True,
+    )
+    assert manager.reset_prefix_cache()
+    events = manager.take_events()
+    cleared = [e for e in events if isinstance(e, AllBlocksCleared)]
+    assert cleared == [
+        AllBlocksCleared(medium=MEDIUM_CPU),
+        AllBlocksCleared(medium=MEDIUM_GPU),
+    ]
+
+
 def test_hisparse_evicted_copy_is_not_revived():
     """A host prefix hit must not revive a GPU copy the pool has handed out."""
     manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
@@ -4533,7 +4551,7 @@ def test_kv_cache_events(blocks_to_cache: int):
     manager.reset_prefix_cache()
     events = manager.take_events()
 
-    assert isinstance(events[-1], AllBlocksCleared)
+    assert events[-1] == AllBlocksCleared(medium=MEDIUM_GPU)
     assert len(manager.block_pool.cached_block_hash_to_block) == 0
 
 

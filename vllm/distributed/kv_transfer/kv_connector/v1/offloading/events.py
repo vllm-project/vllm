@@ -30,6 +30,7 @@ import msgspec
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
     MEDIUM_STORAGE,
+    AllBlocksCleared,
     BlockRemoved,
     BlockStored,
     KVCacheEvent,
@@ -410,13 +411,22 @@ class OffloadingEventsTracker:
         retain the legacy placeholder payload so consumers can ignore them.
 
         Yields:
-            `BlockStored` or `BlockRemoved` events corresponding to
-            the underlying `OffloadingEvent` stream.
+            `BlockStored`, `BlockRemoved`, or `AllBlocksCleared` events
+            corresponding to the underlying `OffloadingEvent` stream.
 
         """
         removed_keys: set[OffloadKey] = set()
         for event in events:
-            if event.removed:
+            if event.cleared:
+                residency_mask = ~self._residency_bits.get(
+                    (event.medium, event.ownership), 0
+                )
+                for key, meta in self._pending_event_metadata.items():
+                    meta.active_residencies &= residency_mask
+                    if self.self_describing_enabled and not meta.active_residencies:
+                        removed_keys.add(key)
+                yield AllBlocksCleared(medium=_MEDIUM_TO_EVENT_STR[event.medium])
+            elif event.removed:
                 if self.self_describing_enabled:
                     removed_keys.update(event.keys)
                 yield from self._take_removed_event(event)
