@@ -24,6 +24,20 @@ MODEL = "vllm/Kimi-K3-8L-dummy"
 CASES = list(product((1024, 4096, 8192, 16384, 30720), (1, 4)))
 
 
+def validate_samples(
+    result: dict[str, Any], label: str, length: int, num_prompts: int
+) -> None:
+    if (
+        result["completed"] != num_prompts
+        or result["failed"]
+        or result["input_lens"] != [length] * num_prompts
+        or result["output_lens"] != [1] * num_prompts
+        or len(result["ttfts"]) != num_prompts
+        or not all(math.isfinite(t) and t > 0 for t in result["ttfts"])
+    ):
+        raise RuntimeError(f"Invalid or incomplete TTFT samples for {label}")
+
+
 def measure(output: Path, pcp: int) -> dict[tuple[int, int], dict[str, Any]]:
     layout = "tp2" if pcp == 1 else "pcp2"
     port = get_open_port()
@@ -54,15 +68,7 @@ def measure(output: Path, pcp: int) -> dict[tuple[int, int], dict[str, Any]]:
                 + ["--result-dir", str(output), "--result-filename", f"{label}.json"]
             )
             result = serve.main(args)
-            if (
-                result["completed"] != args.num_prompts
-                or result["failed"]
-                or len(result["input_lens"]) != args.num_prompts
-                or result["output_lens"] != [1] * args.num_prompts
-                or len(result["ttfts"]) != args.num_prompts
-                or not all(math.isfinite(t) and t > 0 for t in result["ttfts"])
-            ):
-                raise RuntimeError(f"Invalid or incomplete TTFT samples for {label}")
+            validate_samples(result, label, length, args.num_prompts)
             results[length, concurrency] = result
             print(f"{label} median TTFT {result['median_ttft_ms']:.2f} ms")
     return results
@@ -111,8 +117,6 @@ def main() -> None:
         pcp = measure(args.output, 2)
         print("Input  Concurrency  TP2 (ms)  PCP2 (ms)  Median TTFT change")
         for case in CASES:
-            if tp[case]["input_lens"] != pcp[case]["input_lens"]:
-                raise RuntimeError(f"Input length mismatch for {case}")
             before = tp[case]["median_ttft_ms"]
             after = pcp[case]["median_ttft_ms"]
             change = (after / before - 1) * 100

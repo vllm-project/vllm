@@ -471,7 +471,7 @@ steps:
   - vllm/v1/attention/backends/mla/indexer.py
   working_dir: "/vllm-workspace/"
   commands:
-  - python -m benchmarks.benchmark_kimi_k3_ttft kimi-k3-ttft
+  - python3 -m benchmarks.benchmark_kimi_k3_ttft kimi-k3-ttft
 
 - label: ":nvidia: (4xB200) [Nightly] Kimi K3 Prefix Cache"
   key: kimi-k3-prefix-cache-4xb200
