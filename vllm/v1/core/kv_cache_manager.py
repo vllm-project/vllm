@@ -470,16 +470,17 @@ class KVCacheManager:
 
         # The scheduler's local hit limit doesn't bound a connector load.
         # Keep the extra blocks until allocation without extending the local hit.
-        if self.retained_hit_group_ids and self.uses_snapshots:
+        if self.retained_hit_group_ids and not self.block_pool.use_block_based_apc:
             for group in self.coordinator.attention_groups:
                 if not group.manager_cls.retains_longer_hit:
                     continue
-                manager = self.coordinator.single_type_managers[group.group_ids[0]]
+                gid = group.group_ids[0]
+                manager = self.coordinator.single_type_managers[gid]
                 extend_full_context_hit(
                     group,
                     manager.block_pool,
                     request.block_hashes,
-                    num_new_computed_tokens,
+                    len(computed_blocks[gid]) * group.block_size,
                     request.get_max_cache_hit_length(),
                     group.block_size,
                     computed_blocks,

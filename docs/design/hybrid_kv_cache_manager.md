@@ -162,7 +162,9 @@ In these models, [KVCacheManager][vllm.v1.core.kv_cache_manager.KVCacheManager] 
 
 ### Prefix snapshots
 
-On supported hybrid models, `KVCacheCoordinator` indexes reusable prefixes by hash in `SnapshotCache`. A snapshot records the blocks each KV cache group needs to resume at the same token boundary. For example, a Mamba state at token 64 is useful only if the attention groups also have the blocks they need at token 64.
+Full-attention groups already index every block by hash. When all required groups use full attention, including the HiSparse host and indexer, `KVCacheCoordinator` looks up blocks directly.
+
+For supported layouts with limited-context state, `SnapshotCache` records the blocks each KV cache group needs to resume at the same token boundary. For example, a Mamba state at token 64 is useful only if the attention groups also have the blocks they need at token 64.
 
 Snapshots share blocks with their parents. Eviction releases a snapshot's references. Blocks still in use by other snapshots or active requests stay in place. Idle blocks return to the free queue and remain available by hash until reused.
 

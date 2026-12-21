@@ -161,10 +161,8 @@ class KVCacheCoordinator(ABC):
                 >= 2 * scheduler_block_size
                 for g in windows
             )
-            # One full-context group already indexes every block.
-            index_snapshots = not dense and (
-                bool(windows) or sum(len(g.group_ids) for g in full) > 1
-            )
+            # Full attention already indexes every block by hash.
+            index_snapshots = bool(windows) and not dense
 
         if index_snapshots:
             # Block lookup applies DCP scaling in the managers.
@@ -179,6 +177,10 @@ class KVCacheCoordinator(ABC):
         # Put full attention first to bound the search for other groups.
         self.attention_groups = full + limited
         self.full_attention_group_id = full[0].group_ids[0] if full else None
+        # A longer full-attention match tells prefill where to save window state.
+        self._detect_shared_prefix = bool(
+            full and limited and not full[0].manager_cls.retains_longer_hit
+        )
         # Per request, how far we have checked completed tokens for snapshots.
         self._snapshot_cursor: dict[str, int] = {}
         if enable_snapshot_cache:
@@ -525,7 +527,7 @@ class KVCacheCoordinator(ABC):
         if first > end:
             return
 
-        if interval is None or not cache.has_fixed_window:
+        if interval is None:
             self.cache_snapshots(request, start, end)
             return
 
@@ -878,22 +880,16 @@ class KVCacheCoordinator(ABC):
         key = cache.find_snapshot(block_hashes, limit, alignment)
         node = cache.nodes[key] if key is not None else None
         indexed = node.num_tokens if node else 0
+
         shared = indexed
-        first = self.attention_groups[0]
-        if (
-            indexed < end
-            and self.full_attention_group_id is not None
-            and not first.manager_cls.retains_longer_hit
-            and (cache.has_fixed_window or cache.optional_context_groups)
-        ):
-            # A longer shared prefix tells prefill where to save state.
+        if self._detect_shared_prefix and indexed < end:
+            full = self.attention_groups[0]
             shared = find_shared_prefix(
-                first, self.block_pool, block_hashes, indexed, end, alignment
+                full, self.block_pool, block_hashes, indexed, end, alignment
             )
+            # A sibling can resume inside a retained window without a new index entry.
             boundary = min(shared, limit)
             if boundary > indexed and self.retention_interval is not None:
-                # A sibling may branch inside a retained window. Borrow its
-                # blocks for this lookup without inserting another snapshot.
                 node = self._build_snapshot(block_hashes, boundary, key) or node
 
         hit = cache.get_snapshot_blocks(node, blocks, self.block_pool.null_block)

@@ -123,19 +123,21 @@ class SnapshotBlockPool(BlockPool):
         if remaining <= 0:
             return candidates
 
-        # Bound both the snapshots visited and the blocks inspected. Shared
-        # prefixes and active readers can make a snapshot release fewer blocks.
+        # Active readers and shared prefixes can take several visits to free a block.
         assert self.snapshot_cache is not None
-        snapshot_limit = 2 * target - len(candidates)
-        block_limit = 8 * target - len(candidates)
-        preview = self.snapshot_cache.preview_evictions(snapshot_limit)
-        idle: dict[int, KVCacheBlock] = {}
-        for block in islice(preview, block_limit):
-            if block.pool is self._weak_self and not block.ref_cnt:
-                idle[block.block_id] = block
-                if len(idle) == remaining:
+        limit = 8 * target - len(candidates)
+        preview = self.snapshot_cache.preview_evictions(limit)
+        refs: dict[int, int] = {}
+        for block in islice(preview, limit):
+            if block.pool is not self._weak_self or block.ref_cnt:
+                continue
+            bid = block.block_id
+            refs[bid] = refs.get(bid, block.cache_ref_cnt) - 1
+            if refs[bid] == 0:
+                candidates.append(block)
+                remaining -= 1
+                if not remaining:
                     break
-        candidates.extend(idle.values())
         return candidates
 
 

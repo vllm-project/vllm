@@ -600,17 +600,15 @@ def test_hisparse_host_prefix_can_be_completed_by_indexer_offload(imported_token
 
 
 @pytest.mark.parametrize("evict_host", [False, True])
-def test_hisparse_snapshot_eviction(evict_host):
-    """Pressure on either pool releases the joint snapshot in both pools."""
+def test_hisparse_full_attention_eviction(evict_host):
+    """Pressure on either pool shortens the reusable prefix."""
     manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
-    assert manager.uses_snapshots
+    assert not manager.uses_snapshots
     size = HISPARSE_BLOCK_SIZE
     tokens = list(range(4 * size))
     request = make_request("original", tokens, size, sha256)
     assert _allocate_scheduled(manager, request, len(tokens))
     _publish_hisparse_pages(manager)
-    host, indexer, _, _ = manager.get_blocks(request.request_id).blocks
-    tails = host[-1], indexer[-1]
     manager.free(request)
 
     resumed = make_request("resumed", tokens + [99], size, sha256)
@@ -619,13 +617,12 @@ def test_hisparse_snapshot_eviction(evict_host):
     # Leave room for only the first three pages.
     taken = pool.get_new_blocks(pool.get_num_free_blocks() - 3)
     assert all(pool.blocks[block.block_id] is block for block in taken)
-    assert all(block.cache_ref_cnt == 0 for block in tails)
     assert manager.get_computed_blocks(resumed)[1] == 3 * size
     pool.free_blocks(taken)
     assert manager.reset_prefix_cache()
 
 
-def test_hisparse_host_pressure_skips_snapshots_with_pending_writes():
+def test_hisparse_host_pressure_skips_pages_with_pending_writes():
     """Idle indexer blocks cannot satisfy a host allocation."""
     manager = make_hisparse_kv_cache_manager(32, 6, enable_caching=True)
     size = HISPARSE_BLOCK_SIZE
@@ -8381,10 +8378,12 @@ def test_live_common_prefix_requires_entire_window():
 
 
 @pytest.mark.parametrize("retention_interval", [None, 0])
-@pytest.mark.parametrize("full_groups", [1, 2], ids=["direct", "snapshots"])
-def test_dflash_refilled_tail_under_pressure(retention_interval, full_groups):
+@pytest.mark.parametrize(
+    "targets", [["full"], ["full", "sliding_window"]], ids=["direct", "snapshots"]
+)
+def test_dflash_refilled_tail_under_pressure(retention_interval, targets):
     manager = _make_hybrid_manager(
-        ["full"] * full_groups + ["dflash"], retention_interval=retention_interval
+        targets + ["dflash"], retention_interval=retention_interval
     )
     pool = manager.block_pool
     req = make_request("0", list(range(64)), 16, sha256)
@@ -8399,7 +8398,8 @@ def test_dflash_refilled_tail_under_pressure(retention_interval, full_groups):
     assert manager.get_computed_blocks(long)[1] == 64
     blocks, hit, _ = manager.get_computed_blocks(short)
     assert hit == 48
-    assert manager.get_num_cached_tokens_per_group(short) == (64,) * full_groups + (48,)
+    hits = manager.get_num_cached_tokens_per_group(short)
+    assert hits == (64,) * len(targets) + (48,)
 
     assert manager.allocate_slots(short, 16, hit, blocks) is not None
     manager.free(short)
@@ -8546,6 +8546,7 @@ def test_evict_old_state_preserves_latest_snapshot(groups):
 
 def test_evict_full_attention_from_tail_of_oldest_prefix():
     manager = _make_hybrid_manager(["full", "full"])
+    assert not manager.uses_snapshots
     request = make_request("prompt", list(range(64)), 16, sha256)
     other = make_request("other", [99] * 64, 16, sha256)
     _run_finished_request(manager, request, [64])
@@ -8561,20 +8562,22 @@ def test_evict_full_attention_from_tail_of_oldest_prefix():
 
 
 @pytest.mark.parametrize(
-    "reuse_parent,target", [(False, 2), (False, 4), (True, 4), (True, 6)]
+    "suffix_length,target", [(0, 2), (0, 4), (1, 4), (1, 6), (16, 10)]
 )
-def test_lazy_offload_previews_inherited_blocks(reuse_parent, target):
+def test_lazy_offload_previews_inherited_blocks(suffix_length, target):
     manager = _make_hybrid_manager(["full", "sliding_window"])
-    request = make_request("prompt", list(range(32)), 16, sha256)
+    request = make_request("prompt", list(range(48)), 16, sha256)
     other = make_request("other", [99] * 16, 16, sha256)
-    _run_finished_request(manager, request, [16, 32])
+    # The block inherited at 32 falls outside the window at 48.
+    _run_finished_request(manager, request, [16, 32, 48])
     _run_finished_request(manager, other, [16])
 
     pool = manager.block_pool
-    if reuse_parent:
-        # Refreshing the parent leaves its child and the unrelated prompt first.
-        reuse = make_request("reuse", list(range(17)), 16, sha256)
-        assert _run_finished_request(manager, reuse, [17]) == 16
+    if suffix_length:
+        # One token refreshes the parent. A full block adds a second branch.
+        tokens = list(range(16)) + [99] * suffix_length
+        reuse = make_request("reuse", tokens, 16, sha256)
+        assert _run_finished_request(manager, reuse, [len(tokens)]) == 16
 
     held = pool.get_new_blocks(pool.free_block_queue.num_free_blocks)
     candidates = pool.get_offload_candidates(target)

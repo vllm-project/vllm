@@ -62,9 +62,6 @@ class SnapshotCache:
         self.fixed_context_groups = [
             g for g in groups if not g.manager_cls.can_refill_context
         ]
-        self.has_fixed_window = any(
-            not g.manager_cls.requires_full_context for g in self.fixed_context_groups
-        )
         self.block_sizes = {
             i: g.block_size for g in self.fixed_context_groups for i in g.group_ids
         }
@@ -114,8 +111,6 @@ class SnapshotCache:
 
     def finish_request(self, key: BlockHash) -> None:
         """Mark this prompt complete and keep the last two prompts in LRU order."""
-        if not self.has_fixed_window:
-            return
         node = self.nodes.get(key)
         if node is None or node.completed_prompt:
             return
@@ -148,15 +143,9 @@ class SnapshotCache:
             remaining -= 1
             node = self.nodes[key]
             defer_shared = first_pass and queue is self.lru and len(node.children) > 1
-            # After trying the other leaves, tail-first may have to remove
-            # a fully referenced leaf to reach its idle parent.
-            check_readers = first_pass or self.has_fixed_window
-            if defer_shared or (
-                check_readers
-                and all(
-                    b.ref_cnt or (first_pass and b.pool is not pool._weak_self)
-                    for b in chain.from_iterable(node.blocks)
-                )
+            if defer_shared or all(
+                b.ref_cnt or (first_pass and b.pool is not pool._weak_self)
+                for b in chain.from_iterable(node.blocks)
             ):
                 self.lru[key] = None
             else:
@@ -178,7 +167,7 @@ class SnapshotCache:
             block.retain_for_snapshot()
 
         decode = node.num_tokens > num_prompt_tokens
-        if decode and self.has_fixed_window:
+        if decode:
             self._evict_first[prefix_hash] = None
         else:
             self.lru[prefix_hash] = None
@@ -187,9 +176,7 @@ class SnapshotCache:
             return
         parent = self.nodes[node.parent]
         parent.children.add(prefix_hash)
-        if not self.has_fixed_window:
-            self.lru.pop(node.parent, None)
-        elif decode and parent.num_tokens <= num_prompt_tokens:
+        if decode and parent.num_tokens <= num_prompt_tokens:
             self.touch(node.parent)
         elif decode:
             self._deprioritize(node.parent)
@@ -207,51 +194,52 @@ class SnapshotCache:
                 node.blocks[gid].append(block)
                 block.retain_for_snapshot()
 
-    def _released_groups(
-        self, node: SnapshotNode, child: SnapshotNode | None = None
-    ) -> Iterator[list[KVCacheBlock]]:
-        """Yield the blocks each group releases after inheritance."""
-        if child is None:
-            yield from node.blocks
-            return
-
-        for gid, size in self.block_sizes.items():
-            blocks = node.blocks[gid]
-            start, end = node.inherited_range(gid, size, child.first_block[gid])
-            if start:
-                yield blocks[:start]
-            if end < len(blocks):
-                yield blocks[end:] if end else blocks
-
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
-        """Preview blocks near eviction for lazy offloading. Consume before mutation."""
-        pending: set[BlockHash] = set()
-        for queued in islice(chain(self._evict_first, self.lru), limit):
-            inherited = []
-            key: BlockHash | None = queued
-            while key is not None:
-                node = self.nodes[key]
-                if len(node.children) > 1:
-                    break
+        """Preview lazy offload candidates without changing snapshot ownership."""
+        shared = []
+        successor: dict[BlockHash, BlockHash | None] = {}
+        copies: dict[BlockHash, SnapshotNode] = {}
+        for key in islice(chain(self._evict_first, self.lru), limit):
+            node = self.nodes[key]
+            # Shared prefixes normally get another pass through the LRU.
+            if len(node.children) > 1:
+                shared.append(key)
+                continue
 
-                # Tail-first immediately evicts each newly exposed parent.
-                if not self.has_fixed_window:
-                    yield from chain.from_iterable(node.blocks)
-                elif node.children and key not in pending:
-                    # A parent evicted first releases only blocks outside the window.
-                    pending.add(key)
-                    if key == queued:
-                        (child,) = node.children
-                        groups = self._released_groups(node, self.nodes[child])
-                        yield from chain.from_iterable(groups)
-                    break
-                else:
-                    inherited.append(node.blocks)
-                key = node.parent
+            # Skip children already evicted in this preview.
+            child = next(iter(node.children), None)
+            while child is not None and child in successor:
+                child = successor[child]
+            successor[key] = child
 
-            # Eviction prepends inherited blocks within each group.
-            for group in zip(*reversed(inherited)):
-                yield from chain.from_iterable(group)
+            if child is None:
+                yield from chain.from_iterable(copies.pop(key, node).blocks)
+            else:
+                parent = copies.pop(key, None) or self._preview_node(node, limit)
+                if child not in copies:
+                    copies[child] = self._preview_node(self.nodes[child], limit)
+                self._transfer_blocks(parent, copies[child])
+                for gid in self.block_sizes:
+                    yield from parent.blocks[gid]
+
+        # A full drain eventually releases the shared prefixes as well.
+        for key in islice(shared, max(0, limit - len(self.nodes))):
+            yield from chain.from_iterable(copies.get(key, self.nodes[key]).blocks)
+
+    def _preview_node(self, node: SnapshotNode, limit: int) -> SnapshotNode:
+        groups = node.blocks.copy()
+        for gid, blocks in enumerate(groups):
+            if gid not in self.block_sizes:
+                groups[gid] = blocks[:limit]
+            elif len(blocks) > limit and any(
+                g.manager_cls.requires_full_context and gid in g.group_ids
+                for g in self.fixed_context_groups
+            ):
+                # Full attention releases a partial tail or the prefix in order.
+                groups[gid] = blocks[:limit] + blocks[-1:]
+            else:
+                groups[gid] = blocks.copy()
+        return SnapshotNode(node.parent, node.num_tokens, node.first_block, groups)
 
     def clear(self) -> None:
         for node in self.nodes.values():
@@ -291,36 +279,38 @@ class SnapshotCache:
             parent = self.nodes[node.parent]
             parent.children.remove(prefix_hash)
             parent.children.update(node.children)
-            if not self.has_fixed_window and not parent.children:
-                self.lru[node.parent] = None
-                self.lru.move_to_end(node.parent, last=False)
-            elif not node.children and parent.children:
+            if not node.children and parent.children:
                 # The surviving continuations still share this prefix.
                 self.touch(node.parent)
 
-        # Transfer existing references to one child. Each other child
-        # takes a new reference to the blocks it inherits.
-        first_child = None
-        only_child = len(node.children) == 1
-        for child_hash in node.children:
-            child = self.nodes[child_hash]
-            first_child = first_child or child
+        groups = self.block_sizes if node.children else range(len(node.blocks))
+        while node.children:
+            child = self.nodes[node.children.pop()]
             child.parent = node.parent
-            for gid, blocks in enumerate(node.blocks):
-                start, end = node.inherited_range(
-                    gid, self.block_sizes.get(gid), child.first_block[gid]
-                )
-                # Avoid copying a growing prefix down a chain of evictions.
-                if only_child and end - start == len(blocks):
-                    blocks.extend(child.blocks[gid])
-                    child.blocks[gid] = blocks
-                    node.blocks[gid] = []
-                    continue
-                inherited = blocks[start:end]
-                child.blocks[gid][:0] = inherited
-                if child is not first_child:
-                    for block in inherited:
-                        block.retain_for_snapshot()
+            self._transfer_blocks(node, child)
+        for gid in groups:
+            for block in node.blocks[gid]:
+                block.release_from_snapshot()
 
-        for block in chain.from_iterable(self._released_groups(node, first_child)):
-            block.release_from_snapshot()
+    def _transfer_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
+        """The last child takes over the parent's references. Others need their own."""
+        for gid, blocks in enumerate(parent.blocks):
+            start, end = parent.inherited_range(
+                gid, self.block_sizes.get(gid), child.first_block[gid]
+            )
+            if start == end:
+                continue
+            if parent.children:
+                inherited = blocks[start:end]
+                for block in inherited:
+                    block.retain_for_snapshot()
+            elif start == 0:
+                # Avoid copying a growing prefix down a chain of evictions.
+                inherited = blocks
+                parent.blocks[gid] = blocks[end:]
+                del blocks[end:]
+            else:
+                inherited = blocks[start:end]
+                del blocks[start:end]
+            inherited.extend(child.blocks[gid])
+            child.blocks[gid] = inherited
