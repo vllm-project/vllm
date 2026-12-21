@@ -237,6 +237,7 @@ from vllm.model_executor.kernels.linear.mxfp8.rocm_native import (
 )
 from vllm.model_executor.kernels.linear.mxfp8.xpu import (
     XPUMxFp8LinearKernel,
+    XPUMxFp8W8A16LinearKernel,
 )
 from vllm.model_executor.kernels.linear.nvfp4 import (
     NvFp4LinearKernel,
@@ -445,6 +446,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
     "xpu_woq": {
         XPUW8A16Fp8LinearKernel,
         XPUFp8W8A16BlockLinearKernel,
+        XPUMxFp8W8A16LinearKernel,
     },
 }
 
@@ -654,6 +656,7 @@ _POSSIBLE_MXFP8_KERNELS: dict[PlatformEnum, list[type[Mxfp8LinearKernel]]] = {
     ],
     PlatformEnum.XPU: [
         XPUMxFp8LinearKernel,
+        XPUMxFp8W8A16LinearKernel,
         TorchMxFp8LinearKernel,
         EmulationMxfp8LinearKernel,
     ],
@@ -1655,6 +1658,7 @@ __all__ = [
     "FlashInferTrtllmMxfp8LinearKernel",
     "MarlinMxfp8LinearKernel",
     "XPUMxFp8LinearKernel",
+    "XPUMxFp8W8A16LinearKernel",
     "TorchMxFp8LinearKernel",
     "EmulationMxfp8LinearKernel",
     "CutlassNvFp4LinearKernel",
