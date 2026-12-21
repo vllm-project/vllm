@@ -1340,6 +1340,7 @@ steps:
   - vllm/envs.py
   - vllm/platforms/rocm.py
   - vllm/utils/flashinfer.py
+  - vllm/models/deepseek_v4/amd/inv_rope_wo_a.py
   commands:
   - >-
     pytest -v -s
@@ -4726,6 +4727,7 @@ steps:
   - vllm/envs.py
   - vllm/platforms/rocm.py
   - vllm/utils/flashinfer.py
+  - vllm/models/deepseek_v4/amd/inv_rope_wo_a.py
   optional: true
   commands:
   - >-
@@ -4978,6 +4980,7 @@ steps:
   - vllm/model_executor/kernels/linear/
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
   - vllm/v1/attention/ops/rocm_aiter_indexer.py
+  - vllm/models/deepseek_v4/amd/inv_rope_wo_a.py
   - tests/kernels/moe/test_rocm_aiter_moe.py
   - tests/kernels/moe/test_block_fp8.py
   - tests/kernels/quant_utils.py
@@ -6130,6 +6133,7 @@ steps:
   - vllm/models/deepseek_v32/amd/rocm.py
   - vllm/models/deepseek_v4/amd/rocm.py
   - vllm/models/deepseek_v41/amd/rocm.py
+  - vllm/models/deepseek_v4/amd/inv_rope_wo_a.py
   optional: true
   commands:
   - >-
