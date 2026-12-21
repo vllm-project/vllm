@@ -22,7 +22,6 @@ import zmq
 import zmq.asyncio
 from huggingface_hub.utils import httpx
 from numpy.typing import NDArray
-
 from vllm import envs
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
@@ -43,9 +42,9 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
-    KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
+    KVConnectorWorkerMetadata,
     SupportsHMA,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
@@ -82,6 +81,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.protocol import (
     MooncakeXferResponse,
     MooncakeXferResponseStatus,
     TransferRegion,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.rd2h import (
+    MooncakeRD2HScheduler,
+    MooncakeRD2HWorker,
+    build_rd2h_spec,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.stats import (
     MooncakeKVConnectorStats,
@@ -136,6 +140,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
@@ -147,6 +152,8 @@ logger = init_logger(__name__)
 
 _BOOTSTRAP_MAX_ATTEMPTS: Final[int] = 3
 _SEND_EXPIRY_CHECK_INTERVAL_S: Final[float] = 1.0
+# Wire protocol versions: 0 = request D2D, 1 = layerwise, 2 = RD2H indexed host pull.
+_PROTOCOL_VERSION_RD2H: Final[int] = 2
 # Decode restarts mint new layout ids, so stale peer layouts pile up. Evicting
 # one only costs that peer a LAYOUT_MISS and one layout resend.
 _MAX_PEER_LAYOUTS: Final[int] = 1024
@@ -865,6 +872,8 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         vllm_config: VllmConfig,
         role: KVConnectorRole,
         kv_cache_config: "KVCacheConfig",
+        *,
+        rd2h_spec: Any = None,
     ):
         assert vllm_config.kv_transfer_config is not None
         self.connector_config = resolve_connector_config(vllm_config.kv_transfer_config)
@@ -903,6 +912,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
                 self.engine_id,
                 kv_cache_config,
                 connector_config=self.connector_config,
+                rd2h_spec=rd2h_spec,
             )
 
     @classmethod
@@ -933,7 +943,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.get_num_new_matched_tokens(
             request, num_computed_tokens
@@ -950,7 +960,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
-    ) -> KVConnectorMetadata:
+    ) -> MooncakeConnectorMetadata:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.build_connector_meta(scheduler_output)
 
@@ -966,6 +976,15 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
+
+    def reset_cache(self) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.reset_cache()
+
+    def has_pending_push_work(self) -> bool:
+        if self.connector_scheduler is None:
+            return False
+        return self.connector_scheduler.has_pending_push_work()
 
     def request_finished(
         self,
@@ -1021,6 +1040,10 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         return self.connector_worker.get_block_ids_with_load_errors()
 
+    def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
+        assert self.connector_worker is not None
+        return self.connector_worker.build_connector_worker_meta()
+
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, MooncakeConnectorMetadata)
@@ -1028,7 +1051,6 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """KV loads complete at request granularity."""
-        pass
 
     def save_kv_layer(
         self,
@@ -1098,13 +1120,15 @@ class MooncakeConnector(MooncakeBaseConnector):
         role: KVConnectorRole,
         kv_cache_config: "KVCacheConfig",
     ):
-        super().__init__(vllm_config, role, kv_cache_config)
+        rd2h_spec = build_rd2h_spec(vllm_config, kv_cache_config)
+        super().__init__(vllm_config, role, kv_cache_config, rd2h_spec=rd2h_spec)
         if role == KVConnectorRole.WORKER:
             self.connector_worker = MooncakeConnectorWorker(
                 vllm_config,
                 self.engine_id,
                 kv_cache_config,
                 connector_config=self.connector_config,
+                rd2h_spec=rd2h_spec,
             )
 
 
@@ -1126,6 +1150,7 @@ class MooncakeConnectorScheduler:
         kv_cache_config: "KVCacheConfig",
         *,
         connector_config: MooncakeConnectorConfig,
+        rd2h_spec: Any = None,
     ):
         self.connector_config = connector_config
         self.vllm_config = vllm_config
@@ -1189,6 +1214,57 @@ class MooncakeConnectorScheduler:
             self._pending_layerwise_sends: set[str] = set()
             self._aborted_layerwise_reqs: dict[ReqId, TransferId] = {}
             self._completed_layerwise_sends: set[str] = set()
+
+        self._rd2h: MooncakeRD2HScheduler | None = (
+            MooncakeRD2HScheduler(
+                rd2h_spec,
+                vllm_config,
+                get_remote_prefill_token_count=self._get_remote_prefill_token_count,
+                release_remote_kv=self._release_remote_kv,
+                drop_kv_lease=self._drop_kv_lease,
+                make_pull=self._make_rd2h_pull,
+            )
+            if rd2h_spec is not None
+            else None
+        )
+
+    def _drop_kv_lease(self, req_id: ReqId) -> None:
+        self._lease_reqs.pop(req_id, None)
+
+    def _release_remote_kv(self, request: "Request") -> None:
+        params = request.kv_transfer_params or {}
+        if all(
+            params.get(p)
+            for p in ("remote_engine_id", "remote_bootstrap_addr", "transfer_id")
+        ):
+            self._reqs_need_recv[request.request_id] = (request, [], 0)
+        params["do_remote_prefill"] = False
+        self._lease_reqs.pop(request.request_id, None)
+
+    @staticmethod
+    def _make_rd2h_pull(
+        request: "Request",
+        job_id: int,
+        host_block_ids: list[list[int]],
+        src_block_indices: list[list[int]],
+    ) -> PullReqMeta:
+        params = request.kv_transfer_params
+        assert params is not None
+        return PullReqMeta(
+            d_req_id=request.request_id,
+            transfer_id=params["transfer_id"],
+            local_block_ids=host_block_ids,
+            remote_engine_id=params["remote_engine_id"],
+            remote_bootstrap_addr=params["remote_bootstrap_addr"],
+            rd2h_job_id=job_id,
+            src_block_indices=src_block_indices,
+        )
+
+    def reset_cache(self) -> bool:
+        return True if self._rd2h is None else self._rd2h.reset_cache()
+
+    def has_pending_push_work(self) -> bool:
+        return False if self._rd2h is None else self._rd2h.has_pending_push_work()
 
     def get_exchange_clipped_blocks(
         self,
@@ -1350,6 +1426,8 @@ class MooncakeConnectorScheduler:
             )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
+        if self._rd2h is not None:
+            self._rd2h.update_connector_output(connector_output)
         # Failed pulls are reported here too.
         for req_id in connector_output.finished_recving or ():
             self._lease_reqs.pop(req_id, None)
@@ -1370,7 +1448,7 @@ class MooncakeConnectorScheduler:
 
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """For remote prefill, pull all prompt blocks from remote
         asynchronously relative to engine execution.
 
@@ -1385,6 +1463,13 @@ class MooncakeConnectorScheduler:
               asynchronously (between scheduler steps).
 
         """
+        if self._rd2h is not None:
+            rd2h_result = self._rd2h.get_num_new_matched_tokens(
+                request, num_computed_tokens
+            )
+            if rd2h_result is not None:
+                return rd2h_result
+
         params = request.kv_transfer_params
         logger.debug(
             "MooncakeConnector get_num_new_matched_tokens: "
@@ -1409,6 +1494,11 @@ class MooncakeConnectorScheduler:
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
     ):
+        if self._rd2h is not None and self._rd2h.update_state_after_alloc(
+            request, blocks, num_external_tokens
+        ):
+            return
+
         params = request.kv_transfer_params
         logger.debug(
             "MooncakeConnector update_state_after_alloc: "
@@ -1472,8 +1562,10 @@ class MooncakeConnectorScheduler:
     def build_connector_meta(
         self,
         scheduler_output: SchedulerOutput,
-    ) -> KVConnectorMetadata:
+    ) -> MooncakeConnectorMetadata:
         meta = MooncakeConnectorMetadata()
+        if self._rd2h is not None:
+            self._rd2h.build_metadata(meta.rd2h)
 
         # Loop through scheduled reqs and convert to PullReqMeta.
         if not self.is_kv_producer:
@@ -1550,6 +1642,8 @@ class MooncakeConnectorScheduler:
             params,
         )
         self._lease_reqs.pop(request.request_id, None)
+        if self._rd2h is not None and self._rd2h.request_finished(request):
+            return False, None
         if not params or not params.get("transfer_id"):
             return False, None
 
@@ -1677,6 +1771,7 @@ class MooncakeConnectorWorker:
         kv_cache_config: "KVCacheConfig",
         *,
         connector_config: MooncakeConnectorConfig,
+        rd2h_spec: CPUOffloadingSpec | None = None,
     ):
         self.connector_config = connector_config
         logger.info("Initializing Mooncake Transfer Engine worker %s", engine_id)
@@ -1914,6 +2009,10 @@ class MooncakeConnectorWorker:
         self._heartbeat_decoder = msgspec.msgpack.Decoder(MooncakeLeaseHeartbeat)
         if self._layerwise:
             self._init_layerwise_state()
+        if rd2h_spec is not None:
+            self._rd2h = MooncakeRD2HWorker(
+                rd2h_spec, vllm_config, kv_cache_config, self.transfer_backend
+            )
 
     def __del__(self):
         # A constructor that raised before the ZeroMQ context existed still
@@ -1950,6 +2049,12 @@ class MooncakeConnectorWorker:
             # A loop thread is still alive, so wait for nothing it may never
             # deliver and tear the context down directly.
             self.async_zmq_ctx.destroy(linger=0)
+        if self._rd2h is not None:
+            # A live receiver can still use the registered host pool.
+            if not loops_stopped:
+                logger.warning("Leaving RD2H regions registered until the loops stop.")
+                return
+            self._rd2h.shutdown()
         if hasattr(self, "transfer_backend"):
             self.transfer_backend.shutdown()
 
@@ -2219,7 +2324,8 @@ class MooncakeConnectorWorker:
     async def send_kv_to_decode(
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
     ):
-        if meta.protocol_version != int(self._layerwise):
+        expected_versions = (1,) if self._layerwise else (0, _PROTOCOL_VERSION_RD2H)
+        if meta.protocol_version not in expected_versions:
             raise ValueError("Mooncake peers must use the same transfer_mode")
         if self._layerwise:
             await self._layerwise_request_handler.receive_decode_ready(
@@ -2547,16 +2653,74 @@ class MooncakeConnectorWorker:
         )
 
     @staticmethod
+    def _rd2h_source_blocks(
+        local_blocks: list[list[int]],
+        host_chunks: list[list[int]],
+        src_indices: list[list[int]] | None,
+    ) -> list[list[int]]:
+        """Select the exact producer blocks for the missing host chunks."""
+        if src_indices is None:
+            raise ValueError("RD2H pull missing req_src_block_indices")
+        if not len(local_blocks) == len(src_indices) == len(host_chunks):
+            raise ValueError("RD2H KV group count mismatch")
+        remapped = []
+        for blocks, indices, chunks in zip(local_blocks, src_indices, host_chunks):
+            if len(indices) != len(chunks):
+                raise ValueError("RD2H source index and host chunk count mismatch")
+            if any(chunk < 0 for chunk in chunks):
+                raise ValueError("RD2H host chunk id out of range")
+            if any(not 0 <= idx < len(blocks) for idx in indices):
+                raise ValueError("RD2H source block index out of range")
+            selected = [blocks[idx] for idx in indices]
+            if NULL_BLOCK_ID in selected:
+                raise ValueError("RD2H cannot address a skipped producer block")
+            remapped.append(selected)
+        return remapped
+
+    @classmethod
     def _plan_writes(
+        cls,
         ready_reqs: list[tuple[ReqId, SendBlockMeta]],
         meta: MooncakeXferMetadata,
         plan: TransferPlan,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[ReqId], str | None]:
-        requests = [
-            TransferRequest(req_id, send.local_block_ids, meta.req_blocks[req_id][1])
-            for req_id, send in ready_reqs
-        ]
-        return plan_transfer_descriptors(requests, plan)
+        requests: list[TransferRequest] = []
+        err_reqs: list[ReqId] = []
+        err_msg: str | None = None
+        for d_req_id, send_meta in ready_reqs:
+            entry = meta.req_blocks.get(d_req_id)
+            if entry is None:
+                err_reqs.append(d_req_id)
+                err_msg = err_msg or f"Missing remote block ids for request {d_req_id}"
+                continue
+            src_block_ids = send_meta.local_block_ids
+            if meta.protocol_version == _PROTOCOL_VERSION_RD2H:
+                try:
+                    src_block_ids = cls._rd2h_source_blocks(
+                        src_block_ids,
+                        entry[1],
+                        meta.req_src_block_indices.get(d_req_id),
+                    )
+                except ValueError as e:
+                    err_reqs.append(d_req_id)
+                    err_msg = err_msg or str(e)
+                    continue
+            requests.append(
+                TransferRequest(
+                    key=d_req_id,
+                    src_block_ids=src_block_ids,
+                    dst_block_ids=entry[1],
+                )
+            )
+        (
+            src_ptrs,
+            dst_ptrs,
+            lengths,
+            plan_err_reqs,
+            plan_err_msg,
+        ) = plan_transfer_descriptors(requests, plan)
+        err_reqs.extend(plan_err_reqs)
+        return src_ptrs, dst_ptrs, lengths, err_reqs, err_msg or plan_err_msg
 
     def _validate_region_mapped_layout(
         self,
@@ -2931,6 +3095,11 @@ class MooncakeConnectorWorker:
             except queue.Empty:
                 break
 
+        if self._rd2h is not None:
+            rd2h_finished, rd2h_failed = self._rd2h.take_h2d_results()
+            finished_recving_reqs = (finished_recving_reqs or set()) | rd2h_finished
+            failed_recving_reqs |= rd2h_failed
+
         return KVConnectorTransferResults(
             finished_sending=set(finished_sending_reqs or ()),
             finished_recving=set(finished_recving_reqs or ()),
@@ -2944,6 +3113,9 @@ class MooncakeConnectorWorker:
         if self.xfer_stats.is_empty():
             return None
         return self.xfer_stats.clone_and_reset()
+
+    def build_connector_worker_meta(self) -> KVConnectorWorkerMetadata | None:
+        return None if self._rd2h is None else self._rd2h.build_connector_worker_meta()
 
     def _forget_peer_agents(self, worker_addr: str) -> None:
         """Drop a lost peer's engine so the next request queries it again."""
@@ -2959,9 +3131,15 @@ class MooncakeConnectorWorker:
         # Each peer settles its own requests, sharing the per-request counters.
         pull_metas = pull_metas.copy()
         req_ids = set(pull_metas)
-        include_layout = (
-            not self._kv_layout_id or worker_addr not in self._acked_layout_peers
-        )
+        is_rd2h = any(pm.rd2h_job_id is not None for pm in pull_metas.values())
+        if is_rd2h:
+            assert self._rd2h is not None and self._rd2h.host_layout is not None
+            layout_id = self._rd2h.host_layout.layout_id
+            acked_peers = self._rd2h.acked_layout_peers
+        else:
+            layout_id = self._kv_layout_id
+            acked_peers = self._acked_layout_peers
+        include_layout = not layout_id or worker_addr not in acked_peers
         # Each pass either returns or breaks out of the recv loop to resend
         # the layout after a LAYOUT_MISS.
         while True:
@@ -3010,7 +3188,7 @@ class MooncakeConnectorWorker:
                         response = self._xfer_resp_decoder.decode(ret_msg)
                         status = response.status
                         if status == MooncakeXferResponseStatus.LAYOUT_MISS:
-                            self._acked_layout_peers.discard(worker_addr)
+                            acked_peers.discard(worker_addr)
                             if not include_layout:
                                 logger.info(
                                     "Mooncake prefill %s lost the KV layout; "
@@ -3029,11 +3207,8 @@ class MooncakeConnectorWorker:
                                 response.err_msg or "transfer error",
                             )
                             return
-                        if (
-                            self._kv_layout_id
-                            and response.layout_id == self._kv_layout_id
-                        ):
-                            self._acked_layout_peers.add(worker_addr)
+                        if layout_id and response.layout_id == layout_id:
+                            acked_peers.add(worker_addr)
                         self.process_pulling_result(response, pull_metas)
                         if status == MooncakeXferResponseStatus.FINISH:
                             # P may omit expired requests from its final response.
@@ -3071,6 +3246,11 @@ class MooncakeConnectorWorker:
             failed.append(req_id)
             self.xfer_stats.record_failed_recv()
 
+            if pull_meta.rd2h_job_id is not None:
+                # RD2H stage-1 pulls settle via RD2H worker metadata only.
+                self._complete_pull_task(pull_meta)
+                continue
+
             invalid = {b for group in pull_meta.local_block_ids for b in group}
             if not invalid:
                 # A pull with no local blocks only asks P to release its blocks
@@ -3094,9 +3274,14 @@ class MooncakeConnectorWorker:
         # Bootstrap failures have no peer tasks to settle.
         if pull_meta.pull_tasks_count > 0:
             pull_meta.pull_tasks_count -= 1
-        if pull_meta.pull_tasks_count == 0 and any(pull_meta.local_block_ids):
+        if pull_meta.pull_tasks_count != 0:
+            return
+        if pull_meta.rd2h_job_id is not None:
+            assert self._rd2h is not None
+            self._rd2h.on_pull_settled(pull_meta.rd2h_job_id, not pull_meta.failed)
+        elif any(pull_meta.local_block_ids):
             self.finished_recving_reqs.add(pull_meta.d_req_id)
-        if self._layerwise and pull_meta.pull_tasks_count == 0:
+        if self._layerwise:
             self._received_layers.pop(pull_meta.d_req_id, None)
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -3167,7 +3352,7 @@ class MooncakeConnectorWorker:
                         await asyncio.sleep(retry_delay)
                 response.raise_for_status()
                 data: dict = response.json()
-                for _, dp_entry in data.items():
+                for dp_entry in data.values():
                     remote_engine_id = dp_entry["engine_id"]
                     self._remote_agents[remote_engine_id] = {
                         int(tp_rank): {
@@ -3227,7 +3412,7 @@ class MooncakeConnectorWorker:
         selected_remote_pp = self._select_remote_workers(remote_engine_id)
         worker_addrs = self._remote_worker_addrs(remote_engine_id, selected_remote_pp)
 
-        if self._layerwise and not worker_addrs:
+        if not worker_addrs:
             self._handle_failed_recv(pull_metas, list(pull_metas), "No source stages")
             return
 
@@ -3462,6 +3647,13 @@ class MooncakeConnectorWorker:
             asyncio.create_task(self._send_lease_heartbeat(remote_engine_id, heartbeat))
 
     def start_load_kv(self, metadata: MooncakeConnectorMetadata):
+        if self._rd2h is not None and not metadata.rd2h.is_empty():
+            if metadata.rd2h.pulls:
+                asyncio.run_coroutine_threadsafe(
+                    self._start_load_kv(metadata.rd2h.pulls), self.receiver_loop
+                )
+            self._rd2h.start_h2d_and_failures(metadata.rd2h)
+
         if not self.is_kv_producer and metadata.reqs_to_recv:
             asyncio.run_coroutine_threadsafe(
                 self._start_load_kv(metadata.reqs_to_recv), self.receiver_loop
@@ -3529,12 +3721,45 @@ class MooncakeConnectorWorker:
             pairs.append((src, dst))
         return pairs
 
+    def _validate_rd2h_push_layout(self, meta: MooncakeXferMetadata) -> None:
+        if any(ratio != 1 for ratio in self._layout.splits):
+            raise ValueError(
+                "RD2H does not support logical blocks split into kernel blocks"
+            )
+        parallel_config = self.vllm_config.parallel_config
+        if (
+            parallel_config.decode_context_parallel_size > 1
+            or parallel_config.prefill_context_parallel_size > 1
+        ):
+            raise ValueError(
+                "RD2H does not support decode or prefill context parallelism"
+            )
+        # Host chunk zero is data, not a Mamba placeholder.
+        if self.kv_cache_config.has_mamba_layers:
+            raise ValueError("RD2H requires full-retention KV groups")
+        local_block_sizes = [
+            g.block_size for g in self.kv_cache_config.transfer_groups
+        ]
+        if meta.rd2h_block_sizes != local_block_sizes:
+            raise ValueError(
+                "RD2H block size mismatch between producer "
+                f"{local_block_sizes} and consumer {meta.rd2h_block_sizes}"
+            )
+
     def _plan_layer_copies(
-        self, producer: _TransferLayout, consumer: _TransferLayout
+        self,
+        producer: _TransferLayout,
+        consumer: _TransferLayout,
+        *,
+        allow_remapped: bool = True,
     ) -> TransferPlan:
         pairs = self._pair_layers(producer, consumer)
         remapped = any(src.group_index != dst.group_index for src, dst in pairs)
         if remapped:
+            if not allow_remapped:
+                raise ValueError(
+                    "RD2H requires matching producer and consumer KV groups"
+                )
             self._validate_region_mapped_layout(producer, consumer, pairs)
         copies = _coalesce_copies(
             (src, dst, _tp_slices(src, dst, producer, consumer)) for src, dst in pairs
@@ -3550,7 +3775,14 @@ class MooncakeConnectorWorker:
         return self._plan_layer_copies(_TransferLayout.from_peer(meta), self._layout)
 
     def _prepare_push_plan(self, meta: MooncakeXferMetadata) -> TransferPlan:
-        plan = self._plan_layer_copies(self._layout, _TransferLayout.from_peer(meta))
+        is_rd2h = meta.protocol_version == _PROTOCOL_VERSION_RD2H
+        if is_rd2h:
+            self._validate_rd2h_push_layout(meta)
+        plan = self._plan_layer_copies(
+            self._layout,
+            _TransferLayout.from_peer(meta),
+            allow_remapped=not is_rd2h,
+        )
         if meta.layout_id:
             key = self._peer_layout_key(meta)
             self._layout_by_peer[key] = plan
@@ -3561,6 +3793,7 @@ class MooncakeConnectorWorker:
 
     def _peer_layout_key(self, meta: MooncakeXferMetadata) -> tuple:
         return (
+            meta.protocol_version,
             meta.remote_hostname,
             meta.remote_port,
             meta.remote_tp_rank,
@@ -3593,6 +3826,34 @@ class MooncakeConnectorWorker:
         *,
         include_layout: bool,
     ) -> MooncakeXferMetadata:
+        is_rd2h = any(pm.rd2h_job_id is not None for pm in pull_metas.values())
+        if is_rd2h:
+            assert self._rd2h is not None and self._rd2h.host_layout is not None
+            layout = self._rd2h.host_layout
+            req_blocks = {}
+            req_src_block_indices = {}
+            for req_id, pull_meta in pull_metas.items():
+                block_ids = pull_meta.local_block_ids
+                src_indices = pull_meta.src_block_indices
+                # Non-writers still participate in completion accounting.
+                if not self._rd2h.is_host_writer:
+                    block_ids = [[] for _ in block_ids]
+                    if src_indices is not None:
+                        src_indices = [[] for _ in src_indices]
+                req_blocks[req_id] = (pull_meta.transfer_id, block_ids)
+                if src_indices is not None:
+                    req_src_block_indices[req_id] = src_indices
+            meta = self._build_xfer_metadata(req_blocks, include_regions=False)
+            meta.layout_id = layout.layout_id
+            meta.protocol_version = _PROTOCOL_VERSION_RD2H
+            meta.req_src_block_indices = req_src_block_indices
+            if include_layout:
+                meta.requires_draft_context_kv = self._layout.requires_draft_context_kv
+                meta.regions = layout.regions
+                meta.physical_blocks_per_group = [1] * len(layout.rd2h_block_sizes)
+                meta.rd2h_block_sizes = layout.rd2h_block_sizes
+            return meta
+
         # Filter the wire request only; all ranks retain their completion state.
         req_blocks = {
             req_id: (

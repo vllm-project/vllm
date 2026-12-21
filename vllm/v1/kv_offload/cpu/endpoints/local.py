@@ -10,7 +10,6 @@ import time
 from collections.abc import Callable, Iterator
 
 import torch
-
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches
@@ -18,7 +17,7 @@ from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
-from vllm.v1.kv_offload.cpu.rows import TensorRows
+from vllm.v1.kv_offload.cpu.rows import HostBufferRegion, TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 logger = init_logger(__name__)
@@ -272,6 +271,39 @@ class LocalCPUEndpoint(CPUEndpoint):
         if self._setup_thread is not None:
             self._setup_stop.set()
             self._setup_thread.join()
+
+    def host_buffer_regions(
+        self, max_chunk_bytes: int | None = None
+    ) -> tuple[HostBufferRegion, ...]:
+        """Row-aligned host memory spans a peer engine can register for RDMA."""
+        max_chunk_bytes = max_chunk_bytes or MAX_HOST_REGISTER_CHUNK_BYTES
+        region = self._mmap_region
+        if region is not None:
+            total_size = region.total_size_bytes
+            if total_size <= 0:
+                return ()
+            base_addr = region.base_tensor.data_ptr()
+            # Cut on block-row boundaries so no single block transfer straddles
+            # two RDMA memory registrations.
+            rows_per_chunk = max(max_chunk_bytes // region._row_stride, 1)
+            chunk_size = rows_per_chunk * region._row_stride
+            return tuple(
+                HostBufferRegion(
+                    base_addr + offset, min(chunk_size, total_size - offset)
+                )
+                for offset in range(0, total_size, chunk_size)
+            )
+        seen: dict[int, HostBufferRegion] = {}
+        for tensor in self._cpu_tensors:
+            storage = tensor.untyped_storage()
+            nbytes = storage.nbytes()
+            if nbytes <= 0:
+                continue
+            seen.setdefault(
+                storage.data_ptr(),
+                HostBufferRegion(storage.data_ptr(), nbytes),
+            )
+        return tuple(seen.values())
 
     def _release_rows(self) -> None:
         # Deferred setup must stop before the rows it touches are released.
