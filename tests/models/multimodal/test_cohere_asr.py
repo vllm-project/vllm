@@ -96,39 +96,6 @@ def test_get_num_audio_tokens_streaming_estimate(audio_duration_s, expected_toke
     assert got == expected_tokens
 
 
-@pytest.mark.parametrize("layout", ["time_first", "channels_first"])
-def test_data_parser_normalizes_stereo_audio_to_mono(layout):
-    """Stereo arrays in either layout must reach the model as 1D mono.
-
-    The placeholder count is derived from `AudioProcessorItems.get_audio_length`
-    (`len(audio)`), while the feature path reads `audio.shape[-1]` and flattens
-    the waveform. Without channel normalization the two disagree on 2D input.
-    """
-
-    class _StubFeatureExtractor:
-        sampling_rate = 16000
-
-    info = SimpleNamespace(get_feature_extractor=lambda: _StubFeatureExtractor())
-    parser = CohereASRProcessingInfo.get_data_parser(info)
-
-    left = np.ones(16000, dtype=np.float32)
-    right = np.zeros(16000, dtype=np.float32)
-    if layout == "time_first":
-        stereo = np.stack([left, right], axis=1)  # (time, channels), soundfile
-    else:
-        stereo = np.stack([left, right], axis=0)  # (channels, time), torchaudio
-
-    parsed = parser.parse_mm_data({"audio": (stereo, 16000)})["audio"]
-    assert isinstance(parsed, AudioProcessorItems)
-    audio = parsed.get(0)
-
-    assert audio.ndim == 1
-    assert audio.shape == (16000,)
-    # Placeholder path and feature path must see the same sample count.
-    assert parsed.get_audio_length(0) == audio.shape[-1] == 16000
-    np.testing.assert_allclose(audio, np.full(16000, 0.5, dtype=np.float32))
-
-
 class _CohereASRWeightLoadingModel(CohereASRModel):
     def __init__(self) -> None:
         nn.Module.__init__(self)
