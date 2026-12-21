@@ -2127,7 +2127,7 @@ class MambaManager(SingleTypeKVCacheManager):
             lookahead = vllm_config.num_hash_lookahead_tokens
             if (
                 vllm_config.cache_config.prefix_cache_retention_interval is None
-                and lookahead > 1
+                and lookahead > 0
             ):
                 # Retirement can lag for missing hashes and for confirmed
                 # decode outputs not yet drained by the next schedule.
@@ -2190,7 +2190,7 @@ class MambaManager(SingleTypeKVCacheManager):
         self._keep_dense_decode_handoffs = (
             self.enable_caching
             and self.retention_interval is None
-            and self.block_pool.num_hash_lookahead_tokens > 1
+            and self.block_pool.num_hash_lookahead_tokens > 0
         )
         self._first_pending_decode_boundary: dict[str, int] = {}
         self._pending_prefill_checkpoints: dict[str, tuple[int, KVCacheBlock]] = {}
