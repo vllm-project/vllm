@@ -158,6 +158,7 @@ InTreeMoEBackend = Literal[
     "hpc",
     "emulation",
     "rdna3",
+    "rdna4",
     "rdna3_int4_int8",
     "rdna_hybrid",
 ]
@@ -566,6 +567,7 @@ class KernelConfig:
       and Triton for prefill (ROCm gfx115x only, symmetric int4 with
       group size 128)
     - "hpc": Use HPC kernels (FP8 and Hopper only)
+    - "rdna4": Use native HIP MXFP4 MoE with FP8 activations (gfx1200/gfx1201)
     - "emulation": use BF16/FP16 GEMM, dequantizing weights and
                    running QDQ on activations.
     """

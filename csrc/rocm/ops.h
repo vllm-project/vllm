@@ -108,6 +108,25 @@ void moe_q4_wmma_gemm_rdna3(
     torch::stable::Tensor num_tokens_post_padded, int64_t a_div,
     int64_t output_topk, int64_t block_size_m, bool use_v2_format);
 
+#ifdef VLLM_ROCM_RDNA4
+int64_t mxfp4_moe_block_size_rdna4(int64_t num_tokens, int64_t top_k,
+                                   int64_t num_experts);
+void moe_mxfp4_gemm_rdna4(const torch::stable::Tensor& a_fp8,
+                          const torch::stable::Tensor& a_scale,
+                          torch::stable::Tensor& c,
+                          const torch::stable::Tensor& b_q,
+                          const torch::stable::Tensor& b_scales,
+                          const torch::stable::Tensor& topk_weights,
+                          const torch::stable::Tensor& sorted_token_ids,
+                          const torch::stable::Tensor& expert_ids,
+                          const torch::stable::Tensor& num_tokens_post_padded,
+                          int64_t top_k, int64_t block_size_m,
+                          bool mul_topk_weight,
+                          const std::optional<torch::stable::Tensor>& bias,
+                          const torch::stable::Tensor& b_base,
+                          bool direct_routing, bool reduce_output);
+#endif  // VLLM_ROCM_RDNA4
+
 void moe_w4a8_decode_rdna3(
     torch::stable::Tensor& out, const torch::stable::Tensor& x,
     const torch::stable::Tensor& topk_ids,

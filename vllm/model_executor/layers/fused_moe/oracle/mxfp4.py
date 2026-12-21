@@ -99,6 +99,7 @@ class Mxfp4MoeBackend(Enum):
     # - requantization sources (checkpoint methods that only dequantize weights
     #   for an online method), see `MoEKernelOracle.placeholder_backend`.
     NONE = "None"
+    RDNA4_MXFP4 = "RDNA4_MXFP4"
     # b12x backends
     B12X_MXFP4_MXFP8 = "B12X_MXFP4_MXFP8"
     B12X_MXFP4_BF16 = "B12X_MXFP4_BF16"
@@ -197,6 +198,13 @@ def backend_to_kernel_cls(
         from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
 
         return [B12xExperts]
+
+    elif backend == Mxfp4MoeBackend.RDNA4_MXFP4:
+        from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_moe import (
+            RDNA4Mxfp4Experts,
+        )
+
+        return [RDNA4Mxfp4Experts]
 
     elif backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
@@ -428,6 +436,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "xpu": [Mxfp4MoeBackend.XPU],
         "cpu": [Mxfp4MoeBackend.CPU],
         "emulation": [Mxfp4MoeBackend.EMULATION],
+        "rdna4": [Mxfp4MoeBackend.RDNA4_MXFP4],
     }
     if backends := mapping.get(runner_backend):
         return backends
@@ -1051,10 +1060,8 @@ def mxfp4_round_up_hidden_size_and_intermediate_size(
         # b12x plans for the exact model dimensions. B12xExperts validates the
         # required MXFP4 block alignment before selecting the backend.
         return hidden_size, intermediate_size
-    if backend == Mxfp4MoeBackend.EMULATION:
-        # Emulation has no kernel tile; it only needs OCP MX block alignment so the
-        # per-block scale buffers (`dim // OCP_MX_BLOCK_SIZE`) aren't floor-truncated
-        # by a non-block-aligned TP/DP shard (e.g. 2880 // 4 = 720).
+    if backend in (Mxfp4MoeBackend.EMULATION, Mxfp4MoeBackend.RDNA4_MXFP4):
+        # Both paths only require OCP MX block alignment for the scale buffers.
         intermediate_size = round_up(intermediate_size, OCP_MX_BLOCK_SIZE)
         hidden_size = round_up(hidden_size, OCP_MX_BLOCK_SIZE)
     elif backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
@@ -1155,6 +1162,22 @@ def convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
     torch.Tensor | None,
 ]:
     """Convert loaded weights into backend-specific kernel format."""
+    if mxfp4_backend == Mxfp4MoeBackend.RDNA4_MXFP4:
+        from vllm.model_executor.layers.fused_moe.experts.rdna4_mxfp4_moe import (
+            RDNA4Mxfp4Experts,
+        )
+
+        return RDNA4Mxfp4Experts.prepare_mxfp4_weights(
+            layer,
+            w13_weight,
+            w2_weight,
+            w13_weight_scale,
+            w2_weight_scale,
+            w13_bias,
+            w2_bias,
+            activation_quant_key,
+        )
+
     if mxfp4_backend == Mxfp4MoeBackend.DEEPGEMM_MXFP4:
         from vllm.model_executor.layers.fused_moe.experts.deep_gemm_moe import (
             pack_deepgemm_mxfp4_scales,
@@ -2027,6 +2050,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+        Mxfp4MoeBackend.RDNA4_MXFP4,
         Mxfp4MoeBackend.CPU,
         Mxfp4MoeBackend.ZEN_CPU,
     ) or (
