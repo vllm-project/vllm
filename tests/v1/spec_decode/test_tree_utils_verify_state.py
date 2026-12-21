@@ -132,6 +132,7 @@ class StandInMixer(nn.Module):
 
     def __init__(self):
         super().__init__()
+        self.use_replayssm = False
         self.kv_cache = (torch.zeros(1), torch.zeros(1))
 
     def bind_tree(self, tree):
@@ -418,7 +419,8 @@ def test_initialize_kv_cache_binds_the_commits_under_full_decode_graphs_only(
     model = model_state.model
     layers = (("attn", model.attn), ("mixer", model.mixer))
     for (_, *args), (name, layer) in zip(bound, layers):
-        config, layer_names, kv_caches = args
+        config, layer_names, kv_caches, *replay = args
+        assert replay == ([False] if name == "mixer" else [])
         assert config is kv_cache_config
         assert layer_names == [name]
         assert_same_objects(kv_caches, [layer.kv_cache])

@@ -132,7 +132,9 @@ unchanged.
   nodes in index order. A node takes its convolution window and its recurrent
   state from its parent; which node reads what, and where each node's state is
   stored, is a small set of index tables that `TreeState` derives from `parent`
-  once per step.
+  once per step. With FlashInfer ReplaySSM (`--use-replayssm`) the state
+  update runs in FlashInfer's `checkpointing_ssu` with the tree's ancestor
+  mask.
 - **Attention.** The stock FlashInfer decode kernel reads the committed context
   once for all rows, as a chain step does. With N rows, what that call leaves
   out for a row lies within 2N - 1 keys: the last N - 1 context tokens and the
@@ -197,6 +199,8 @@ columns of the accepted path are moved to prefix order, so that
 post-processing and the next step start from the caches a chain step leaves.
 The accepted rows are the ones the tree sampler leaves in
 `InputBatch.spec_tree_path`.
+With ReplaySSM, LiteTree moves the accepted ring rows instead of the Mamba
+states and advances the ring trackers as a chain step does.
 
 ## Requirements
 
@@ -222,8 +226,9 @@ reveal the next.
   CAKE kernels (`--attention-backend CAKE`); no sliding-window attention and
   no fused attention output quantization.
 - `--mamba-backend flashinfer` with `--mamba-ssu-algorithm auto` (the default),
-  bfloat16 Mamba conv and SSM states (the default for a bfloat16 model), no
-  Mamba cache stochastic rounding and no ReplaySSM.
+  bfloat16 Mamba conv and SSM states (the default for a bfloat16 model) and no
+  Mamba cache stochastic rounding. ReplaySSM (`--use-replayssm`) needs a
+  FlashInfer whose `checkpointing_ssu` takes `tree_mask`.
 - Tensor, pipeline, data and context parallel sizes of 1.
 - Full CUDA graphs for decode steps: `cudagraph_mode` `FULL_AND_PIECEWISE` (the
   default) or `FULL_DECODE_ONLY`, with the attention ops among
@@ -263,7 +268,8 @@ layers do. LiteTree makes the other checks of the list.
 - A tree has `num_speculative_tokens + 1` nodes. The tree tables hold 2 to 31
   nodes (one bit per node in a signed 32-bit mask), and start-up fails for a
   number outside that range or for a tree whose kernels need more shared
-  memory per thread block than the GPU has.
+  memory per thread block than the GPU has. With `--use-replayssm` a tree has
+  at most 16 nodes, FlashInfer ReplaySSM's largest window.
 - Requests that set `logprobs`, `logprob_token_ids`, `repetition_penalty`,
   `frequency_penalty`, `presence_penalty`, `bad_words`,
   `thinking_token_budget` or `structured_outputs` are rejected with a

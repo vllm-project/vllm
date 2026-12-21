@@ -10,6 +10,10 @@ from vllm.config.mamba import MambaBackendEnum
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.layers.mamba.ops.ssu_dispatch import (
+    flashinfer_replayssm_supports_trees,
+    selective_state_update_replayssm_flashinfer,
+)
 from vllm.models.nemotron_h.nvidia.ops.cute_dsl.tree_causal_conv1d import (
     _TREE_CAUSAL_CONV1D_KERNEL,
 )
@@ -40,7 +44,8 @@ class TreeMambaMixer2(MambaMixer2):
     replaced by kernels that hold the same math and take the index tables of
     the bound `TreeState`. They write the stock caches only: the conv line as
     the stock kernel leaves it, and the state of every node in one of the
-    request's own state slots.
+    request's own state slots. With FlashInfer ReplaySSM the state update is
+    the stock one, FlashInfer's, given the ancestor masks of the tree.
 
     The layer is its base class until a tree is bound, and on every step that
     the tree does not mark as active.
@@ -62,14 +67,15 @@ class TreeMambaMixer2(MambaMixer2):
             num_nodes=self.num_nodes,
             conv_history=self.conv_history,
         )
-        _TREE_SSU_KERNEL.register_warmup(
-            num_heads=self.num_heads // self.tp_size,
-            head_dim=self.head_dim,
-            state_size=self.ssm_state_size,
-            num_groups=self.n_groups // self.tp_size,
-            num_nodes=self.num_nodes,
-            num_carry_slots=self.num_carry_slots,
-        )
+        if not self.use_replayssm:
+            _TREE_SSU_KERNEL.register_warmup(
+                num_heads=self.num_heads // self.tp_size,
+                head_dim=self.head_dim,
+                state_size=self.ssm_state_size,
+                num_groups=self.n_groups // self.tp_size,
+                num_nodes=self.num_nodes,
+                num_carry_slots=self.num_carry_slots,
+            )
 
     def _check_tree_requirements(self) -> None:
         """Raise `ValueError` unless the tree kernels support this layer."""
@@ -98,13 +104,17 @@ class TreeMambaMixer2(MambaMixer2):
             "no Mamba cache stochastic rounding": (
                 not mamba_config.enable_stochastic_rounding
             ),
-            "no ReplaySSM": not self.use_replayssm,
             # The tree conv kernel is the conv of Nemotron-H: a bias, SiLU.
             "a Mamba conv bias": self.conv1d.bias is not None,
             "the SiLU conv activation": self.activation in ("silu", "swish"),
         }
         if unmet := [name for name, met in requirements.items() if not met]:
             raise ValueError(f"tree verification requires {'; '.join(unmet)}")
+        if self.use_replayssm and not flashinfer_replayssm_supports_trees():
+            raise ValueError(
+                "ReplaySSM with LiteTree needs a FlashInfer with checkpointing_ssu "
+                "tree_mask (flashinfer-ai/flashinfer#10611)"
+            )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         backend = super().get_attn_backend()
@@ -186,6 +196,11 @@ class TreeMambaMixer2(MambaMixer2):
         )
         hidden_states, B, C = self.split_hidden_states_B_C_fn(conv_out)
 
+        if self.use_replayssm:
+            self._replayssm_state_update(
+                metadata, hidden_states, dt, B, C, output[:num_tokens]
+            )
+            return
         num_heads = self.num_heads // self.tp_size
         num_groups = self.n_groups // self.tp_size
         _TREE_SSU_KERNEL(
@@ -205,4 +220,55 @@ class TreeMambaMixer2(MambaMixer2):
             carry_save=tree.carry_save,
             state_col=tree.state_col,
             num_carry_slots=tree.num_carry_slots,
+        )
+
+    def _replayssm_state_update(
+        self,
+        metadata: Mamba2AttentionMetadata,
+        x: torch.Tensor,
+        dt: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        """The state update of a tree step with FlashInfer ReplaySSM: the call
+        of the stock speculative decode step, with the ancestor masks of the
+        tree. It appends the rows of the nodes to the ring in node order;
+        `MambaCommit` moves those of the accepted path into chain order."""
+        tree = self.tree
+        assert tree is not None
+        state_indices = metadata.replayssm_state_indices_d
+        assert state_indices is not None
+        assert metadata.replayssm_scratch is not None
+        batch = state_indices.shape[0]
+        assert x.shape[0] == batch * self.num_nodes
+        num_heads = self.num_heads // self.tp_size
+        num_groups = self.n_groups // self.tp_size
+        x_cache, B_cache, dt_cache = self.kv_cache[2:5]
+
+        def rows(tensor: torch.Tensor, *shape: int) -> torch.Tensor:
+            # The (batch, N, ...) operands of the stock call.
+            return tensor.view(batch, self.num_nodes, *shape)
+
+        selective_state_update_replayssm_flashinfer(
+            self.kv_cache[1],
+            rows(x, num_heads, self.head_dim),
+            rows(dt, num_heads)[..., None].expand(-1, -1, -1, self.head_dim),
+            self.A[:, None, None]
+            .expand(-1, self.head_dim, self.ssm_state_size)
+            .to(dtype=torch.float32),
+            rows(B, num_groups, self.ssm_state_size),
+            rows(C, num_groups, self.ssm_state_size),
+            rows(out, num_heads, self.head_dim),
+            x_cache,
+            B_cache,
+            dt_cache,
+            self._replayssm_ring_start,
+            self._replayssm_prev_num_accepted,
+            D=self.D[:, None].expand(-1, self.head_dim),
+            dt_bias=self.dt_bias[:, None].expand(-1, self.head_dim),
+            dt_softplus=True,
+            state_batch_indices=state_indices,
+            scratch=metadata.replayssm_scratch,
+            tree_mask=tree.ancestors[:batch],
         )
