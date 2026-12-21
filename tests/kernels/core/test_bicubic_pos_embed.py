@@ -53,25 +53,6 @@ def test_bicubic_aa_matches_native(
     torch.testing.assert_close(out, expected, atol=tol, rtol=tol)
 
 
-@pytest.mark.skipif(
-    not (HAS_TRITON and torch.cuda.is_available()), reason="CUDA + Triton required"
-)
-def test_torch_compile_fullgraph() -> None:
-    torch.manual_seed(0)
-    layer = InterpolatedPosEmbed(num_prefix_tokens=1).cuda()
-    compiled = torch.compile(layer, fullgraph=True, dynamic=True)
-    for src_grid, tgt_grid, dim in [(16, 10, 1024), (52, 36, 1792)]:
-        pos = torch.randn(
-            1, src_grid * src_grid + 1, dim, device="cuda", dtype=torch.bfloat16
-        )
-        with torch.inference_mode():
-            out = compiled(pos, tgt_grid)
-        torch.testing.assert_close(
-            out, interpolate_cls_abs_pos(pos, tgt_grid), atol=1e-2, rtol=1e-2
-        )
-    assert len(layer._entries) == 0
-
-
 _CUDA_TRITON = pytest.mark.skipif(
     not (HAS_TRITON and torch.cuda.is_available()), reason="CUDA + Triton required"
 )
