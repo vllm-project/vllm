@@ -552,14 +552,6 @@ def extend_kv_cache(
             "which the extensible KV cache cannot use. Disable it with "
             "--no-enable-extensible-kv-cache."
         )
-    if num_blocks < kv_cache.num_committed_blocks:
-        # Warmup committed more than the measured budget fits (its transient
-        # peak exceeded the reserve); the contents are warmup garbage.
-        logger.info(
-            "Remapping the KV cache from %d to %d blocks to fit the measured budget.",
-            kv_cache.num_committed_blocks,
-            num_blocks,
-        )
     kv_cache.commit(
         num_blocks,
         defragment=registers_kv_cache_memory(runner.vllm_config),
