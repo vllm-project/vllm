@@ -113,8 +113,8 @@ class GlmOcrVisionAttention(nn.Module):
 
         self.head_dim = embed_dim // num_heads
 
-        self.q_norm = RMSNorm(self.head_dim, eps=1e-5)
-        self.k_norm = RMSNorm(self.head_dim, eps=1e-5)
+        self.q_norm = RMSNorm(self.head_dim, eps=1e-5, enforce_enable=True)
+        self.k_norm = RMSNorm(self.head_dim, eps=1e-5, enforce_enable=True)
 
         self.qkv = QKVParallelLinear(
             hidden_size=embed_dim,
@@ -290,7 +290,7 @@ class GlmOcrVisionTransformer(Glm4vVisionTransformer):
             hidden_size=self.hidden_size,
         )
 
-        norm_layer = partial(RMSNorm, eps=norm_eps)
+        norm_layer = partial(RMSNorm, eps=norm_eps, enforce_enable=True)
         head_dim = self.hidden_size // self.num_heads
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
@@ -326,7 +326,9 @@ class GlmOcrVisionTransformer(Glm4vVisionTransformer):
             stride=vision_config.spatial_merge_size,
         )
         self.post_layernorm = RMSNorm(
-            vision_config.hidden_size, eps=vision_config.rms_norm_eps
+            vision_config.hidden_size,
+            eps=vision_config.rms_norm_eps,
+            enforce_enable=True,
         )
 
         self.attn_backend = get_vit_attn_backend(
