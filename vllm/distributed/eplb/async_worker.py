@@ -69,26 +69,23 @@ def run_rebalance_experts(
     eplb_state: "EplbState",
     physical_to_logical_map_cpu: torch.Tensor,
     stream: torch.Stream,
-    group: ProcessGroup,
+    group: ProcessGroup | None = None,
 ) -> torch.Tensor | WindowPlan | None:
     assert model_state.eplb_stats is not None
     eplb_stats = model_state.eplb_stats
     policy = eplb_state.policy_process or eplb_state.policy
     if isinstance(eplb_stats, WindowContext):
         planner = eplb_state.policy.window_planner
-        snapshot = model_state.window_snapshot
-        host = model_state.host_window
-        assert planner is not None and snapshot is not None and host is not None
+        host, snapshot = model_state.host_window, model_state.window_snapshot
+        assert planner is not None and group is not None
+        assert host is not None and snapshot is not None
         with device_stream(stream):
             host.copy_(snapshot, non_blocking=True)
             if stream is not None:
                 stream.synchronize()
+        solve = policy.rebalance_experts
         return planner.plan(
-            host,
-            physical_to_logical_map_cpu,
-            ctx=eplb_stats,
-            group=group,
-            solve=policy.rebalance_experts,
+            host, physical_to_logical_map_cpu, ctx=eplb_stats, group=group, solve=solve
         )
 
     # Move the global expert load window to CPU for computation.
@@ -176,7 +173,7 @@ def _transfer_cycle(
         new_physical_to_logical_map = None
         logical_load = None
         ready = (
-            state.ft_reset_epoch == reset_epoch and not state.async_worker_stop.is_set()
+            not state.async_worker_stop.is_set() and state.ft_reset_epoch == reset_epoch
         )
         if isinstance(model_state.eplb_stats, WindowContext):
             # All ranks must enter the window collectives or skip them together.
@@ -194,12 +191,9 @@ def _transfer_cycle(
             with device_stream(stream):
                 physical_to_logical_map_cpu = model_state.physical_to_logical_map.cpu()
             try:
+                old = physical_to_logical_map_cpu
                 result = run_rebalance_experts(
-                    model_state,
-                    state,
-                    physical_to_logical_map_cpu,
-                    stream,
-                    eplb_cpu_group,
+                    model_state, state, old, stream, eplb_cpu_group
                 )
                 if isinstance(result, WindowPlan):
                     new_physical_to_logical_map = result.new_map

@@ -4,9 +4,12 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import torch
+
+if TYPE_CHECKING:
+    from .covariance import AdaptivePD
 
 
 @dataclass(slots=True)
@@ -63,6 +66,9 @@ class WindowContext:
     elastic: bool
     policy_type: type["AbstractEplbPolicy"]
     route_copies: tuple[int, ...] = ()
+    adaptive_pd: "AdaptivePD | None" = None
+    window_step: int = 0
+    window_steps: int | None = None
 
 
 @dataclass(slots=True)
@@ -74,8 +80,6 @@ class WindowPlan:
 
 
 class WindowPlanner(Protocol):
-    """Prepare per-step inputs in the parent and delegate the CPU solve."""
-
     def supports(self, ctx: WindowContext) -> bool: ...
 
     def plan(
@@ -86,9 +90,7 @@ class WindowPlanner(Protocol):
         ctx: WindowContext,
         group: torch.distributed.ProcessGroup,
         solve: Callable[[EplbStats, torch.Tensor], torch.Tensor],
-    ) -> WindowPlan | None:
-        """Return None on coordinated cancellation, including a failed peer."""
-        ...
+    ) -> WindowPlan | None: ...
 
 
 class AbstractEplbPolicy(ABC):

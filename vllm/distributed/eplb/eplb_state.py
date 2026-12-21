@@ -56,6 +56,7 @@ from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
 from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats, PhasedEplbStats
 from .policy.abstract import WindowContext
+from .policy.covariance import AdaptivePD, CovarianceEplbPolicy, resolve_adaptive_pd
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
@@ -268,6 +269,7 @@ class EplbModelState:
     """
     tile_m: int | None = None
     route_copies: tuple[int, ...] = ()
+    adaptive_pd: AdaptivePD | None = None
     window_steps: int = 0
     """Steps recorded for the window planner since the last clear, capped at W."""
     window_layers: tuple[int, ...] | None = ()
@@ -792,15 +794,19 @@ class EplbState:
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
         )
-        if (
-            self.policy.window_planner is not None
-            and eplb_config.rebalance
-            and model.moe_layers
-        ):
-            model_state.tile_m = model.moe_layers[0].eplb_tile_m_hint
+        layers = model.moe_layers
+        if self.policy.window_planner is not None and eplb_config.rebalance and layers:
+            model_state.tile_m = getattr(layers[0], "eplb_tile_m_hint", None)
             model_state.route_copies = tuple(
-                layer.eplb_route_copies for layer in model.moe_layers
+                getattr(layer, "eplb_route_copies", 1) for layer in layers
             )
+            if isinstance(self.policy, CovarianceEplbPolicy):
+                model_state.adaptive_pd = resolve_adaptive_pd(
+                    layers,
+                    model.num_moe_layers,
+                    model.num_physical_experts,
+                    model.num_logical_experts,
+                )
         self.model_states[hash_config_cached(model_config)] = model_state
 
     def prepare_forward(
@@ -952,9 +958,9 @@ class EplbState:
                     ].copy_(eplb_model_state.expert_load_pass)
                     eplb_model_state.expert_load_pass.zero_()
                     if uses_window:
+                        steps = eplb_model_state.window_steps + 1
                         eplb_model_state.window_steps = min(
-                            eplb_model_state.window_steps + 1,
-                            self.expert_load_window_size,
+                            steps, self.expert_load_window_size
                         )
 
             if should_record:
@@ -1144,14 +1150,8 @@ class EplbState:
         """Use the planner's CPU maps, including changes on other EP ranks."""
         sliding = self.expert_rearrangement_step_interval < self.expert_load_window_size
         if not isinstance(stats, WindowContext):
-            # Aggregate fallback can keep an unchanged placement.
-            if (
-                sliding
-                and self.policy.window_planner is not None
-                and not torch.equal(old, new)
-            ):
-                return None
-            return ()
+            keep = not sliding or self.policy.window_planner is None
+            return () if keep or torch.equal(old, new) else None
         if not sliding or stats.elastic or stats.fault_tolerant:
             return None
         expected = torch.arange(stats.num_logical, device="cpu").expand(len(old), -1)
@@ -1193,37 +1193,39 @@ class EplbState:
                 "(profile)" if is_profile else "",
             )
 
-        # A window planner consumes raw physical steps before aggregation.
         planner = self.policy.window_planner
         contexts: dict[str, WindowContext] = {}
         reshard = rank_mapping is not None or use_last_expert_load
-        if planner is not None and not is_profile and not reshard:
-            for key, ms in self.model_states.items():
-                assert ms.communicator is not None
-                ctx = WindowContext(
-                    num_replicas=ms.model.num_physical_experts,
-                    num_groups=ms.model.num_expert_groups,
-                    num_nodes=get_node_count(),
-                    num_gpus=ep_group.size(),
-                    num_logical=ms.model.num_logical_experts,
-                    tile_m=ms.tile_m,
-                    route_copies=ms.route_copies,
-                    single_nvlink_domain=ms.communicator.single_nvlink_domain,
-                    is_async=self.is_async,
-                    fault_tolerant=self.parallel_config.enable_fault_tolerance,
-                    elastic=self.parallel_config.enable_elastic_ep,
-                    policy_type=type(self.policy),
-                )
-                if planner.supports(ctx):
-                    contexts[key] = ctx
-
+        use_window = not is_profile and not reshard and planner is not None
+        nodes = get_node_count() if use_window else None
         # Map the physical expert load to global logical experts
         global_expert_load_windows = []
         phased = self.policy.needs_prefill_load and not use_last_expert_load
         prefill_expert_load_windows = []
         for key, eplb_model_state in self.model_states.items():
-            if key in contexts:
-                continue
+            if planner is not None and nodes is not None:
+                ms = eplb_model_state
+                assert ms.communicator is not None
+                ctx = WindowContext(
+                    num_replicas=ms.model.num_physical_experts,
+                    num_groups=ms.model.num_expert_groups,
+                    num_nodes=nodes,
+                    num_gpus=ep_group.size(),
+                    num_logical=ms.model.num_logical_experts,
+                    tile_m=ms.tile_m,
+                    single_nvlink_domain=ms.communicator.single_nvlink_domain,
+                    is_async=self.is_async,
+                    fault_tolerant=self.parallel_config.enable_fault_tolerance,
+                    elastic=self.parallel_config.enable_elastic_ep,
+                    policy_type=type(self.policy),
+                    route_copies=ms.route_copies,
+                    adaptive_pd=ms.adaptive_pd,
+                    window_step=self.expert_load_window_step,
+                    window_steps=ms.window_steps,
+                )
+                if planner.supports(ctx):
+                    contexts[key] = ctx
+                    continue
             if use_last_expert_load:
                 # Distribute rank 0's saved counts through the existing all-reduce.
                 saved_load = eplb_model_state.last_expert_load
@@ -1263,11 +1265,8 @@ class EplbState:
                     (logical_expert_load_window[..., :-1] * has_prefill).sum(dim=0)
                 )
         # Perform all-reduce to get the expert load across all ranks for each model
-        if global_expert_load_windows:
-            global_expert_load_windows = self._allreduce_list(
-                global_expert_load_windows
-            )
-        if prefill_expert_load_windows:
+        global_expert_load_windows = self._allreduce_list(global_expert_load_windows)
+        if phased:
             prefill_expert_load_windows = self._allreduce_list(
                 prefill_expert_load_windows
             )
@@ -1283,7 +1282,7 @@ class EplbState:
             num_nodes = _node_count_with_rank_mapping(tcp_store_group, rank_mapping)
             num_gpus = sum(new_rank != -1 for new_rank in rank_mapping.values())
         else:
-            num_nodes = get_node_count()
+            num_nodes = nodes or get_node_count()
             num_gpus = ep_group.size()
 
         if num_gpus % num_nodes != 0:
@@ -1299,59 +1298,57 @@ class EplbState:
         prefill_totals = iter(prefill_expert_load_windows)
         for key, eplb_model_state in self.model_states.items():
             model = eplb_model_state.model
+            num_replicas = model.num_physical_experts
+            num_groups = model.num_expert_groups
+            if rank_mapping is not None and len(rank_mapping) == ep_group.size():
+                num_replicas = num_replicas // ep_group.size() * num_gpus
+
+            topology = (num_replicas, num_groups, num_nodes, num_gpus)
             ctx = contexts.get(key)
             if not is_profile and reshard:
                 eplb_model_state.clear_window()
             if ctx is None:
-                num_replicas = model.num_physical_experts
-                if rank_mapping is not None and len(rank_mapping) == ep_group.size():
-                    num_replicas = num_replicas // ep_group.size() * num_gpus
-                topology = (num_replicas, model.num_expert_groups, num_nodes, num_gpus)
                 total = next(totals)
                 prefill = next(prefill_totals) if phased else None
                 if not is_profile:
                     eplb_model_state.last_expert_load = total
-
             if not self.is_async or is_profile:
                 with gpu_sync_allowed():
                     old_physical_to_logical_map = (
                         eplb_model_state.physical_to_logical_map.cpu()
                     )
-                    if ctx is not None:
-                        window_cpu = eplb_model_state.expert_load_window.cpu()
-                    else:
+                    if ctx is None:
                         load_window_cpu = total.cpu()
                         prefill_cpu = prefill.cpu() if prefill is not None else None
-                if ctx is not None:
+                    else:
+                        window_cpu = eplb_model_state.expert_load_window.cpu()
+                old_map = old_physical_to_logical_map
+                solve = self.policy.rebalance_experts
+                if ctx is None:
+                    stats = _planning_stats(load_window_cpu, topology, prefill_cpu)
+                    new_physical_to_logical_map = solve(stats, old_map)
+                else:
                     assert planner is not None
+                    group = get_eplb_group().cpu_group
                     plan = planner.plan(
-                        window_cpu,
-                        old_physical_to_logical_map,
-                        ctx=ctx,
-                        group=get_eplb_group().cpu_group,
-                        solve=self.policy.rebalance_experts,
+                        window_cpu, old_map, ctx=ctx, group=group, solve=solve
                     )
                     if plan is None:
                         eplb_model_state.clear_window()
                         continue
                     new_physical_to_logical_map = plan.new_map
                     load_window_cpu = plan.logical_load
-                    eplb_model_state.last_expert_load.copy_(load_window_cpu)
-                else:
-                    new_physical_to_logical_map = self.policy.rebalance_experts(
-                        _planning_stats(load_window_cpu, topology, prefill_cpu),
-                        old_physical_to_logical_map,
+                    eplb_model_state.last_expert_load.copy_(
+                        load_window_cpu, non_blocking=True
                     )
 
                 skip_rearrange = not is_profile and torch.equal(
                     new_physical_to_logical_map, old_physical_to_logical_map
                 )
+                fallback = planner is not None and ctx is None
                 if (
                     not skip_rearrange
-                    and not (
-                        self.policy.gates_itself
-                        and (planner is None or ctx is not None)
-                    )
+                    and (fallback or not self.policy.gates_itself)
                     and current_platform.is_rocm()
                     and not is_profile
                     and rank_mapping is None
@@ -1375,13 +1372,9 @@ class EplbState:
                             proposed_imbalance,
                         )
 
-                if (
-                    not is_profile
-                    and not reshard
-                    and (ctx is not None or not skip_rearrange)
-                ):
+                if use_window and (ctx is not None or not skip_rearrange):
                     eplb_model_state.window_layers = self._window_layers(
-                        ctx, old_physical_to_logical_map, new_physical_to_logical_map
+                        ctx, old_map, new_physical_to_logical_map
                     )
                     if eplb_model_state.window_layers is None:
                         eplb_model_state.clear_window()
@@ -1426,12 +1419,12 @@ class EplbState:
                     )
             else:
                 if ctx is not None:
-                    if eplb_model_state.window_snapshot is None:
-                        eplb_model_state.reset_window_snapshot()
-                    snapshot = eplb_model_state.window_snapshot
-                    assert snapshot is not None
-                    snapshot.copy_(eplb_model_state.expert_load_window)
-                    eplb_model_state.eplb_stats = ctx
+                    ms = eplb_model_state
+                    if ms.window_snapshot is None:
+                        ms.reset_window_snapshot()
+                    assert ms.window_snapshot is not None
+                    ms.window_snapshot.copy_(ms.expert_load_window)
+                    ms.eplb_stats = ctx
                 else:
                     eplb_model_state.eplb_stats = _planning_stats(
                         total.clone(),
@@ -1443,7 +1436,6 @@ class EplbState:
                 eplb_model_state.num_committed_layers = 0
                 eplb_model_state.worker_progress = -1
                 eplb_model_state.rebalanced = True
-
         # Signal async thread to start transferring layers
         if self.is_async and (not is_profile) and self.async_worker_fatal_error is None:
             # Preserve the rearrangement epoch and group until the worker has
@@ -1562,6 +1554,8 @@ class EplbState:
 
     def _allreduce_list(self, tensor_list: list[torch.Tensor]) -> list[torch.Tensor]:
         """All-reduce a list of tensors."""
+        if not tensor_list:
+            return tensor_list
         ep_group = get_ep_group().device_group
         if len(tensor_list) == 1:
             all_reduce(tensor_list[0], group=ep_group)

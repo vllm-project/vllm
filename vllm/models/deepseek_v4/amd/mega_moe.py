@@ -446,10 +446,6 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
         )
 
     @property
-    def eplb_tile_m_hint(self) -> int | None:
-        return None
-
-    @property
     def eplb_route_copies(self) -> int:
         return get_tensor_model_parallel_world_size()
 

@@ -282,9 +282,7 @@ def model_state(cpu_group):
 
 
 @pytest.mark.parametrize("use_async", [False, True])
-def test_policy_receives_extended_stats_without_losing_inputs(
-    model_state, use_async, cpu_group
-):
+def test_policy_receives_extended_stats_without_losing_inputs(model_state, use_async):
     """Custom inputs survive direct calls and async subprocess planning."""
     worker_pid = os.getpid()
 
@@ -311,7 +309,7 @@ def test_policy_receives_extended_stats_without_losing_inputs(
     if use_async:
         model_state.eplb_stats = published_stats
         with closing(EplbPolicyProcess(state.policy)) as state.policy_process:
-            result = run_rebalance_experts(model_state, state, current, None, cpu_group)
+            result = run_rebalance_experts(model_state, state, current, None)
     else:
         result = state.policy.rebalance_experts(published_stats, current)
     default_state = EplbState(ParallelConfig(), torch.device("cpu"))
@@ -383,27 +381,6 @@ def covariance_state(cpu_group, monkeypatch, request, covariance_policy):
         state.stop_async_loop()
 
 
-def test_covariance_publishes_logical_load_without_moves(covariance_state, cpu_group):
-    state = covariance_state
-    model = _make_model_state(cpu_group, torch.tensor([[2, 0, 3, 1]]))
-    state.model_states["draft"] = model
-    for hits in (3, 17):
-        model.expert_load_window.fill_(0)
-        model.expert_load_window[:, 0, 0] = hits
-        # A dummy must overwrite a stale slot and advance past it.
-        with torch.inference_mode():
-            model.expert_load_pass.fill_(99)
-            state.step(is_dummy=True)
-            model.expert_load_pass[0, 0] = hits
-            state.step()
-        if state.is_async:
-            _wait_for(lambda: model.pending_result is not None)
-            model._move_to_workspace(ep_rank=0)
-        torch.testing.assert_close(
-            model.last_expert_load, torch.tensor([[0, 0, 3 * hits, 0]])
-        )
-
-
 def test_covariance_preserves_fallback_window(covariance_state, cpu_group, model_state):
     state = covariance_state
     # The extra replica sends this model through the aggregate-load fallback.
@@ -432,7 +409,9 @@ class _RotateExperts(CovarianceEplbPolicy):
         return target
 
 
-@pytest.mark.parametrize("covariance_policy", [_RotateExperts()])
+@pytest.mark.parametrize(
+    "covariance_policy", [CovarianceEplbPolicy(), _RotateExperts()]
+)
 def test_covariance_sliding_window_follows_swaps(covariance_state, cpu_group):
     state = covariance_state
     initial = torch.tensor([[2, 0, 3, 1], [3, 1, 0, 2]])
@@ -441,118 +420,101 @@ def test_covariance_sliding_window_follows_swaps(covariance_state, cpu_group):
     history = torch.zeros_like(ms.expert_load_window)
     cursor = 0
 
-    def record(step):
+    @torch.inference_mode()
+    def record(step, dummy=False):
         nonlocal cursor
         # Keep the reference in logical order, independent of the live ring.
         hits = torch.arange(8).reshape(2, 4) + 10 * step
         ms.expert_load_pass.copy_(hits.gather(1, ms.physical_to_logical_map))
-        history[cursor] = hits
+        history[cursor] = 0 if dummy else hits
         cursor = (cursor + 1) % len(history)
-        state.step()
+        state.step(is_dummy=dummy)
         assert state.expert_load_window_step == cursor
         expected = history.gather(2, ms.physical_to_logical_map.expand_as(history))
         assert torch.equal(ms.expert_load_window, expected)
 
-    for cycle in range(2):
-        record(4 * cycle + 1)
+    for cycle in range(3):
+        # A dummy step must overwrite a real slot after the ring has wrapped.
+        record(4 * cycle + 1, dummy=cycle == 2)
         record(4 * cycle + 2)
         snapshot = history.sum(0)
         if state.is_async:
             for layer in range(2):
                 _wait_for(lambda: ms.pending_result is not None)
                 record(4 * cycle + 3 + layer)
-        initial[0, :3] = initial[0, :3].roll(1)
+        if isinstance(state.policy, _RotateExperts):
+            initial[0, :3] = initial[0, :3].roll(1)
         assert torch.equal(ms.physical_to_logical_map, initial)
         assert torch.equal(ms.last_expert_load, snapshot)
         assert state.expert_rearrangement_step == 0
     assert ms.window_steps == len(history)
 
 
-@pytest.mark.parametrize("interval", [4, 5])
-def test_covariance_non_sliding_clears_after_last_commit(
-    covariance_state, cpu_group, model_state, interval
+@pytest.mark.parametrize(
+    "interval, layout, covariance_policy",
+    [
+        (4, [0, 1, 2, 3], CovarianceEplbPolicy()),
+        (5, [0, 1, 2, 3], CovarianceEplbPolicy()),
+        (2, [0, 1, 2, 0], _RotateExperts()),
+        (2, [0, 1, -1, 3], _RotateExperts()),
+    ],
+)
+def test_covariance_clears_history_after_last_commit(
+    covariance_state, cpu_group, model_state, interval, layout
 ):
     state = covariance_state
     state.expert_rearrangement_step_interval = interval
-    draft = _make_model_state(cpu_group, torch.arange(4)[None])
-    state.model_states = {"target": model_state, "draft": draft}
+    target = _make_model_state(cpu_group, torch.tensor([layout]))
+    draft = model_state
+    state.model_states = {"target": target, "draft": draft}
     for _ in range(interval):
         for ms in state.model_states.values():
             ms.expert_load_pass.fill_(5)
         state.step()
     if state.is_async:
-        # Commit only the target before letting step() consume the draft.
-        _wait_for(lambda: model_state.pending_result is not None)
-        model_state._move_to_workspace(ep_rank=0)
-        assert model_state.expert_load_window.any()
+        _wait_for(lambda: target.pending_result is not None)
+        target._move_to_workspace(ep_rank=0)
+        assert target.expert_load_window.any()
         _wait_for(lambda: draft.pending_result is not None)
-        model_state.expert_load_pass.fill_(9)
+        target.expert_load_pass.fill_(9)
         state.step()
-    for ms in state.model_states.values():
-        assert not ms.expert_load_window.any()
-        assert ms.window_steps == 0
+    assert not target.expert_load_window.any()
+    assert target.window_steps == 0
+    sliding = interval < state.expert_load_window_size
+    assert draft.expert_load_window.sum() == (40 if sliding else 0)
+    assert draft.window_steps == (interval + state.is_async if sliding else 0)
     assert state.expert_rearrangement_step == 0
 
 
-@pytest.mark.parametrize("covariance_policy", [_RotateExperts()])
-@pytest.mark.parametrize("layout", [[0, 1, 2, 0], [0, 1, -1, 3]])
-def test_covariance_clears_unaligned_history(covariance_state, cpu_group, layout):
+@pytest.mark.parametrize(
+    "covariance_state, action",
+    [
+        (True, "step"),
+        (True, "drain"),
+        (False, "restore"),
+        (False, "resize"),
+        (False, "reset"),
+    ],
+    indirect=["covariance_state"],
+)
+def test_covariance_invalidates_history(covariance_state, model_state, action):
     state = covariance_state
-    ms = _make_model_state(cpu_group, torch.tensor([layout]))
-    draft = _make_model_state(cpu_group, torch.arange(4)[None])
-    state.model_states = {"target": ms, "draft": draft}
-    for _ in range(2):
-        ms.expert_load_pass.fill_(7)
-        draft.expert_load_pass.fill_(5)
-        state.step()
-    if state.is_async:
-        _wait_for(lambda: ms.pending_result is not None)
-        ms._move_to_workspace(ep_rank=0)
-        _wait_for(lambda: draft.pending_result is not None)
-        ms.expert_load_pass.fill_(9)
-        state.step()
-    assert not ms.expert_load_window.any()
-    assert ms.window_steps == 0
-    assert draft.expert_load_window.sum() == 40
-    assert draft.window_steps == (3 if state.is_async else 2)
-
-
-@pytest.mark.parametrize("covariance_state", [True], indirect=True)
-@pytest.mark.parametrize("drain", [False, True])
-def test_covariance_async_reshard_clears_inflight_steps(
-    covariance_state, model_state, drain
-):
-    state = covariance_state
-    state.model_states["target"] = model_state
-    model_state.expert_load_pass.fill_(7)
-    state.step()
-    state.rearrange(use_last_expert_load=True)
-    assert not model_state.expert_load_window.any()
-    assert model_state.window_steps == 0
-    _wait_for(lambda: model_state.pending_result is not None)
-    model_state.expert_load_pass.fill_(9)
-    if drain:
-        state.drain_async()
-    else:
-        state.step()
-    assert not model_state.rebalanced
-    assert not model_state.expert_load_pass.any()
-    assert not model_state.expert_load_window.any()
-    assert model_state.window_steps == 0
-
-
-@pytest.mark.parametrize("action", ["restore", "resize", "reset"])
-def test_covariance_invalidates_history(cpu_group, model_state, action):
-    state = _State(CovarianceEplbPolicy())
-    state.expert_load_window_size = 4
-    state.expert_rearrangement_step_interval = 2
     config = ParallelConfig()
     state.model_states[hash_config_cached(config)] = model_state
     model_state.expert_load_pass.fill_(7)
     state.step()
     assert model_state.window_steps == 1
+    if state.is_async:
+        state.rearrange(use_last_expert_load=True)
+        assert not model_state.expert_load_window.any()
+        assert model_state.window_steps == 0
+        _wait_for(lambda: model_state.pending_result is not None)
     model_state.expert_load_pass.fill_(9)
-    if action == "restore":
+    if action == "step":
+        state.step()
+    elif action == "drain":
+        state.drain_async()
+    elif action == "restore":
         state.update_mapping(config, torch.tensor([[1, 0, 3, 2]]))
     elif action == "resize":
         model_state.reset_window_snapshot()
@@ -560,6 +522,7 @@ def test_covariance_invalidates_history(cpu_group, model_state, action):
         assert model_state.window_snapshot.shape == (4, 1, 3)
     else:
         reset_eplb_async_state(state)
+    assert not model_state.rebalanced
     assert not model_state.expert_load_pass.any()
     assert not model_state.expert_load_window.any()
     assert model_state.window_steps == 0

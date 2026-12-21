@@ -1111,8 +1111,18 @@ class MoERunner(MoERunnerInterface):
 
     @property
     def eplb_tile_m_hint(self) -> int | None:
-        kernel = self._quant_method.moe_kernel
-        return kernel.fused_experts.eplb_tile_m_hint if kernel is not None else None
+        experts = getattr(self._quant_method.moe_kernel, "fused_experts", None)
+        return getattr(experts, "eplb_tile_m_hint", None)
+
+    @property
+    def eplb_compute_m(self) -> int | None:
+        from vllm.model_executor.layers.fused_moe.experts import fallback
+
+        experts = getattr(self._quant_method.moe_kernel, "fused_experts", None)
+        if isinstance(experts, fallback.FallbackExperts):
+            experts = experts.experts
+        hint = getattr(experts, "eplb_tile_m_hint", None)
+        return hint or getattr(experts, "block_m", None)
 
     @property
     def eplb_route_copies(self) -> int:
