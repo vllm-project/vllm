@@ -212,18 +212,16 @@ class TestAdaptivePrefill(unittest.TestCase):
         self.assertEqual(c.begin(3, 1, 100, {"a"}).limit("a", 100, 100000), 1)
 
     def test_aged_escape_is_not_blocked_by_a_different_charged_request(self):
-        # Regression test: a different aged request admitted earlier in the
-        # same step must not block this request's one-token escape just
-        # because PrefillBudget._costs is non-empty.
-        c = AdaptivePrefillController(target_ms=1, token_ms=10, max_wait_ms=1)
-        c.begin(0, 1, 100, {"a", "b"})
-        budget = c.begin(0.01, 1, 100, {"a", "b"})
-        self.assertEqual(budget.limit("a", 100, 100000), 1)
-        budget.admit("a", 1, 100000)
-        # "b" is also aged in this budget (both "a" and "b" have been
-        # waiting since the same begin() call), so it must still get its
-        # own one-token escape even though "a" was charged first.
-        self.assertEqual(budget.limit("b", 100, 100000), 1)
+        budget = PrefillBudget(10, 10, 100, aged_prefill_ids=frozenset({"a", "b"}))
+        self.assertEqual(budget.limit("running", 100, 0), 1)
+        budget.admit("running", 1, 0)
+        self.assertEqual(budget.limit("a", 100, 0), 1)
+        self.assertEqual(budget.limit("a", 100, 0), 1)
+        self.assertEqual(budget.limit("b", 100, 0), 0)
+        budget.admit("a", 1, 0)
+        self.assertEqual(budget.limit("b", 100, 0), 0)
+        budget.refund("a")
+        self.assertEqual(budget.limit("b", 100, 0), 1)
 
     def test_decode_batch_overhead_is_not_multiplied_by_population(self):
         c = AdaptivePrefillController()

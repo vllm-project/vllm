@@ -31,6 +31,7 @@ class PrefillBudget:
     drain_grant_tokens: int = 0
     used_ms: float = field(default=0.0, init=False)
     _costs: dict[str, float] = field(default_factory=dict, init=False)
+    _escape_request: str | None = field(default=None, init=False)
 
     @property
     def force_progress(self) -> bool:
@@ -45,15 +46,14 @@ class PrefillBudget:
         if (
             request_id in self.aged_prefill_ids
             and request_id not in self._costs
+            and self._escape_request in (None, request_id)
+            and min(tokens, self.max_tokens) > 0
             and available < unit_ms
         ):
-            # One aged token may exceed the soft time target; the controller
-            # bounds the number of outstanding steps that can use this escape.
-            # Gate on this request's own charge, not on whether any request
-            # has been charged this step: a different request admitted
-            # earlier in the same step must not block this aged waiter's
-            # one-token escape.
-            return min(tokens, self.max_tokens, 1)
+            # Allow one escape per step even after ordinary prefill was
+            # charged. Reserve it across repeated allocation attempts.
+            self._escape_request = request_id
+            return 1
         if self.request_limit_ms is not None:
             # A long running prompt must leave admission room for other prompts.
             # Permit one token when a fair share is smaller than a token's cost.
@@ -67,6 +67,8 @@ class PrefillBudget:
 
     def refund(self, request_id: str) -> None:
         self.used_ms -= self._costs.pop(request_id, 0.0)
+        if self._escape_request == request_id:
+            self._escape_request = None
         if not self._costs:
             self.used_ms = 0.0
 
