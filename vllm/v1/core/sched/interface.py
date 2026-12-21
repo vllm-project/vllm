@@ -250,6 +250,16 @@ class SchedulerInterface(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def take_expired_waiting_requests(self) -> list["Request"]:
+        """Requests the waiting-queue deadline aborted, to be refused.
+
+        Returns them and forgets them, so each is reported once. The
+        default returns nothing: a scheduler that does not implement
+        VLLM_WAITING_QUEUE_TIMEOUT_SECONDS never expires anything, and the
+        engine must not need to know which kind it has.
+        """
+        return []
+
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""
         raise NotImplementedError

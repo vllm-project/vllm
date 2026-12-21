@@ -10028,9 +10028,9 @@ def test_waiting_queue_timeout_aborts_a_request_that_never_started(monkeypatch):
     assert requests[1].status == RequestStatus.WAITING
 
     # Age it past the deadline, as a busy engine would. waiting_since is
-    # stamped by the scheduler; arrival_time comes from the caller and no
-    # longer drives the deadline.
-    requests[1].waiting_since = time.time() - 31
+    # stamped by the scheduler on the monotonic clock; arrival_time comes
+    # from the caller and no longer drives the deadline.
+    requests[1].waiting_since = time.monotonic() - 31
 
     scheduler.schedule()
 
@@ -10049,7 +10049,7 @@ def test_waiting_queue_timeout_leaves_a_request_inside_the_deadline(monkeypatch)
         scheduler.add_request(request)
 
     scheduler.schedule()
-    requests[1].waiting_since = time.time() - 5
+    requests[1].waiting_since = time.monotonic() - 5
 
     scheduler.schedule()
 
@@ -10141,7 +10141,7 @@ def test_waiting_queue_timeout_spares_started_work_holding_kv(monkeypatch):
     scheduler.schedule()
 
     started = requests[1]
-    started.waiting_since = time.time() - 31
+    started.waiting_since = time.monotonic() - 31
     started.num_computed_tokens = 8  # partially prefilled, still WAITING
     assert started.status == RequestStatus.WAITING
 
@@ -10164,7 +10164,7 @@ def test_waiting_queue_timeout_hands_the_request_to_the_engine(monkeypatch):
     for request in requests:
         scheduler.add_request(request)
     scheduler.schedule()
-    requests[1].waiting_since = time.time() - 31
+    requests[1].waiting_since = time.monotonic() - 31
 
     scheduler.schedule()
 
@@ -10221,7 +10221,7 @@ def test_waiting_queue_timeout_counts_the_priority_it_aborted(monkeypatch):
 
     # Both priority-5 requests outlive the deadline; the running one does not.
     for request in requests[1:]:
-        request.waiting_since = time.time() - 31
+        request.waiting_since = time.monotonic() - 31
 
     scheduler.schedule()
 
@@ -10240,3 +10240,92 @@ def test_waiting_queue_timeout_counts_nothing_when_disabled():
         scheduler.add_request(request)
     scheduler.schedule()
     assert scheduler.make_stats().num_queue_timeouts_by_priority == {}
+
+
+def test_waiting_queue_timeout_spares_a_paused_engine(monkeypatch):
+    """Nothing expires while the scheduler is paused.
+
+    The engine is not scheduling, so the wait is not the request's to
+    answer for. Without this a long pause aborts the whole queue with
+    "the engine is currently busy".
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    requests[1].waiting_since = time.monotonic() - 31
+
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    scheduler.schedule()
+
+    assert requests[1].status == RequestStatus.WAITING
+    assert scheduler.take_expired_waiting_requests() == []
+
+    # Unpaused, the same request expires as usual.
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    scheduler.schedule()
+    assert requests[1].status == RequestStatus.FINISHED_ABORTED
+
+
+def test_waiting_queue_timeout_survives_a_wall_clock_step(monkeypatch):
+    """A clock step must not expire every waiting request at once.
+
+    arrival_time and time.time() both move with NTP; the deadline runs on
+    time.monotonic(), which does not.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler(max_num_seqs=1)
+    requests = create_requests(num_requests=2)
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+
+    # The wall clock jumps an hour forward; monotonic does not move.
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 3600)
+
+    scheduler.schedule()
+
+    assert requests[1].status == RequestStatus.WAITING
+    assert scheduler.take_expired_waiting_requests() == []
+
+
+def test_waiting_queue_timeout_counts_do_not_leak_without_stats(monkeypatch):
+    """With stats off the counter is never drained, so it must not fill.
+
+    make_stats() returns early without collect_stats, and that is where
+    the per-priority counts are handed over and cleared.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler_with_priority(max_num_seqs=1)
+    scheduler.collect_stats = False
+    requests = create_requests_with_priority(
+        num_requests=3,
+        priorities=[0, 5, 9],
+        arrival_times=[1.0, 2.0, 3.0],
+        num_tokens=8,
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    for request in requests[1:]:
+        request.waiting_since = time.monotonic() - 31
+
+    scheduler.schedule()
+
+    assert scheduler.make_stats() is None
+    assert scheduler._queue_timeouts_by_priority == {}
+
+
+def test_scheduler_interface_default_expires_nothing():
+    """A scheduler that does not implement the deadline still works.
+
+    The engine calls take_expired_waiting_requests() on every step, so the
+    interface must answer for an implementation that has never heard of
+    the deadline.
+    """
+    from vllm.v1.core.sched.interface import SchedulerInterface
+
+    assert SchedulerInterface.take_expired_waiting_requests(object()) == []

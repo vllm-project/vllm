@@ -67,16 +67,19 @@ class RequestQueue(ABC):
         """Get number of requests in queue."""
         pass
 
-    @abstractmethod
     def unordered(self) -> Iterable[Request]:
         """Visit every request without imposing the queue's ordering.
 
         __iter__ yields in scheduling order, which for a priority queue
         costs a copy of the heap and a pop per request. A caller that only
-        needs to see each request once must use this instead, because it
+        needs to see each request once should use this instead, because it
         may run on every engine step.
+
+        Concrete rather than abstract so an existing queue implementation
+        keeps working; the default is correct but pays the ordering cost,
+        so a subclass that can traverse cheaply should override it.
         """
-        raise NotImplementedError
+        return iter(self)
 
     @abstractmethod
     def __iter__(self) -> Iterator[Request]:

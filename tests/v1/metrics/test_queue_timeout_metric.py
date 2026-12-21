@@ -69,18 +69,32 @@ def test_counts_accumulate_per_priority():
     assert counts_by_priority() == {"0": 1.0, "5": 5.0}
 
 
-def test_caps_the_number_of_priority_series():
-    """A client cannot grow the scrape by timing out at many priorities."""
-    from vllm.v1.metrics.loggers import MAX_TIMEOUT_PRIORITY_SERIES
+def test_caps_the_series_but_keeps_the_total():
+    """A client cannot grow the scrape by timing out at many priorities.
 
+    Past the cap the counts go to an "other" bucket rather than being
+    dropped, so the metric never undercounts the aborts it exists to
+    report.
+    """
+    from vllm.v1.metrics.loggers import (
+        MAX_TIMEOUT_PRIORITY_SERIES,
+        OTHER_PRIORITY_LABEL,
+    )
+
+    extra = 10
     logger = PrometheusStatLogger(build_config())
     logger.record(
         SchedulerStats(
             num_queue_timeouts_by_priority={
-                priority: 1 for priority in range(MAX_TIMEOUT_PRIORITY_SERIES + 10)
+                priority: 1 for priority in range(MAX_TIMEOUT_PRIORITY_SERIES + extra)
             }
         ),
         iteration_stats=None,
         engine_idx=0,
     )
-    assert len(counts_by_priority()) == MAX_TIMEOUT_PRIORITY_SERIES
+    counts = counts_by_priority()
+    # One series per priority up to the cap, plus the one overflow bucket.
+    assert len(counts) == MAX_TIMEOUT_PRIORITY_SERIES + 1
+    assert counts[OTHER_PRIORITY_LABEL] == extra
+    # Nothing was lost.
+    assert sum(counts.values()) == MAX_TIMEOUT_PRIORITY_SERIES + extra

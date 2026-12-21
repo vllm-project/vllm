@@ -41,14 +41,16 @@ from vllm.v1.spec_decode.metrics import SpecDecodingLogging, SpecDecodingProm
 logger = init_logger(__name__)
 
 # User-facing reason labels for waiting request breakdown
+WAITING_REASON_CAPACITY = "capacity"
+WAITING_REASON_DEFERRED = "deferred"
+
 # Priority is supplied by the caller, so the per-priority timeout counter
 # would grow a series for each distinct value that ever expires. Cap the
 # number tracked per engine: a deployment uses a handful of priorities,
-# and a client must not be able to grow the scrape without bound.
+# and a client must not be able to grow the scrape without bound. Past the
+# cap the counts go to OTHER_PRIORITY_LABEL, so the total stays right.
 MAX_TIMEOUT_PRIORITY_SERIES = 32
-
-WAITING_REASON_CAPACITY = "capacity"
-WAITING_REASON_DEFERRED = "deferred"
+OTHER_PRIORITY_LABEL = "other"
 
 # User-facing reason labels for frontend admission rejections.
 ADMISSION_REASONS = ("max_num_queued_reqs", "max_num_queued_tokens")
@@ -780,6 +782,7 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
         )
         self._queue_timeout_children: dict[int, dict[int, Counter]] = {}
         self._timeout_series_capped: set[int] = set()
+        self._other_priority_children: dict[int, Counter] = {}
 
         counter_prompt_tokens = self._counter_cls(
             name="vllm:prompt_tokens",
@@ -1160,22 +1163,36 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             counter = children.get(priority)
             if counter is None:
                 if len(children) >= MAX_TIMEOUT_PRIORITY_SERIES:
+                    # Past the cap the count still has to land somewhere,
+                    # or the metric would quietly undercount the aborts it
+                    # exists to report.
                     if engine_idx not in self._timeout_series_capped:
                         self._timeout_series_capped.add(engine_idx)
                         logger.warning(
                             "Engine %d has timed out requests at more than %d "
-                            "distinct priorities; "
-                            "vllm:waiting_queue_timeouts will not report any "
-                            "further ones.",
+                            "distinct priorities; vllm:waiting_queue_timeouts "
+                            "reports further ones under priority=%r.",
                             engine_idx,
                             MAX_TIMEOUT_PRIORITY_SERIES,
+                            OTHER_PRIORITY_LABEL,
                         )
-                    continue
-                counter = self.counter_queue_timeouts.labels(
-                    *labelvalues, str(priority)
-                )
-                children[priority] = counter
+                    counter = self._other_priority_counter(engine_idx)
+                else:
+                    counter = self.counter_queue_timeouts.labels(
+                        *labelvalues, str(priority)
+                    )
+                    children[priority] = counter
             counter.inc(count)
+
+    def _other_priority_counter(self, engine_idx: int) -> Counter:
+        """The overflow bucket, created once per engine."""
+        counter = self._other_priority_children.get(engine_idx)
+        if counter is None:
+            counter = self.counter_queue_timeouts.labels(
+                *self.per_engine_labelvalues[engine_idx], OTHER_PRIORITY_LABEL
+            )
+            self._other_priority_children[engine_idx] = counter
+        return counter
 
     def log_metrics_info(self, type: str, config_obj: SupportsMetricsInfo):
         metrics_info = config_obj.metrics_info()

@@ -2943,7 +2943,9 @@ class Scheduler(SchedulerInterface):
         if request.waiting_since is None:
             # First entry only: a re-enqueued request keeps its original
             # stamp, so repeated preemption cannot refresh its deadline.
-            request.waiting_since = time.time()
+            # monotonic, not wall clock: an NTP step must not expire every
+            # waiting request at once.
+            request.waiting_since = time.monotonic()
         if self._is_blocked_waiting_status(request.status):
             self.deferred_waiting.add(request)
         if self._holds_kv_blocks(request):
@@ -2960,7 +2962,7 @@ class Scheduler(SchedulerInterface):
         else:
             self.waiting.add_request(request)
 
-    def _reap_expired_waiting_requests(self) -> list[Request]:
+    def _reap_expired_waiting_requests(self) -> None:
         """Abort requests that have sat in the waiting queue too long.
 
         With a priority policy the waiting queue is ordered on
@@ -2972,34 +2974,41 @@ class Scheduler(SchedulerInterface):
         VLLM_WAITING_QUEUE_TIMEOUT_SECONDS gives such a request a deadline,
         measured from when the scheduler first queued it.
 
-        Only self.waiting is swept. A request that holds KV blocks or has
-        an async KV load in flight sits in kv_holding_waiting or
-        async_kv_waiting, and _holds_kv_blocks routes on
-        num_computed_tokens rather than on status, so those queues do hold
-        requests that are still RequestStatus.WAITING but have already had
-        work done on them. Sweeping them would drop started work. The
-        num_computed_tokens check below states that invariant directly
-        rather than relying on the routing to keep holding.
+        All three waiting queues are swept, because a request that has
+        never started can sit in any of them: _holds_kv_blocks routes on
+        num_computed_tokens rather than on status, and async_kv_waiting
+        holds requests whose KV load has not begun. What spares started
+        work is the num_computed_tokens == 0 check, not the choice of
+        queue - sweeping only self.waiting would leave a never-started
+        request in async_kv_waiting to wait forever.
+
+        Nothing is swept while the scheduler is paused: the engine is not
+        scheduling, so the wait is not the request's to answer for.
 
         Runs before the capacity gate in schedule(), not inside the waiting
         loop. When every slot is taken the loop can stop before it reaches
         an expired request, which is exactly when the deadline matters.
         """
         timeout = self.waiting_queue_timeout
-        if timeout <= 0:
-            return []
-        now = time.time()
+        if timeout <= 0 or self._pause_state != PauseState.UNPAUSED:
+            return
+        now = time.monotonic()
         cutoff = now - timeout
         expired = [
             request
-            for request in self.waiting.unordered()
+            for queue in (
+                self.waiting,
+                self.kv_holding_waiting,
+                self.async_kv_waiting,
+            )
+            for request in queue.unordered()
             if request.status == RequestStatus.WAITING
             and request.num_computed_tokens == 0
             and request.waiting_since is not None
             and request.waiting_since < cutoff
         ]
         if not expired:
-            return []
+            return
         shown = ", ".join(request.request_id for request in expired[:5])
         logger.warning(
             "Aborting %d request(s) held past the %ds "
@@ -3018,9 +3027,12 @@ class Scheduler(SchedulerInterface):
         # finish_requests frees the request but tells the caller nothing.
         # Without this the client waits for an answer that never comes.
         self._expired_waiting_reqs.extend(expired)
-        for request in expired:
-            self._queue_timeouts_by_priority[request.priority] += 1
-        return expired
+        if self.collect_stats:
+            # make_stats() drains this, and returns early without
+            # collect_stats, so counting then would leak a key per
+            # priority that ever expires.
+            for request in expired:
+                self._queue_timeouts_by_priority[request.priority] += 1
 
     def take_expired_waiting_requests(self) -> list[Request]:
         """Hand over the requests the deadline aborted, and forget them.
