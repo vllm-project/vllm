@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Runtime CUDA graph capture must not change what the model generates."""
 
+import json
+from pathlib import Path
+
 import pytest
 
 from tests.models.utils import check_logprobs_close
@@ -179,3 +182,59 @@ def test_runtime_lora_graph_captured_with_empty_slots(vllm_runner, monkeypatch):
         check_logprobs_close(
             outputs_0_lst=ref, outputs_1_lst=out, name_0="padded", name_1=name
         )
+
+
+def _kv_sizing(worker) -> tuple[int, int | None]:
+    """The runtime graph reserve and the KV cache memory a startup plan set."""
+    reserve = worker._runtime_cudagraph_reserve()
+    return reserve, worker.cache_config.kv_cache_memory_bytes
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA graphs")
+@pytest.mark.parametrize("extensible", [True, False])
+def test_runtime_graph_reserve_comes_out_of_kv_cache(
+    vllm_runner, monkeypatch, fresh_vllm_cache, extensible
+):
+    """The reserve comes out of the KV cache and, once, out of the startup plan
+    saved from the suggested --kv-cache-memory (without the extensible cache,
+    via the CUDA graph memory estimate); a plan saved without runtime capture
+    is not reused with it."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "1")
+    plan_dir = Path(fresh_vllm_cache) / "startup_plan"
+
+    def boot(runtime: bool):
+        compilation_config = {
+            "cudagraph_mode": "FULL_AND_PIECEWISE",
+            "cudagraph_capture_sizes": GRID,
+        }
+        if runtime:
+            compilation_config["runtime_cudagraph_config"] = {"enabled": True}
+        saved = set(plan_dir.glob("*.json"))
+        with vllm_runner(
+            MODEL,
+            max_num_seqs=64,
+            gpu_memory_utilization=0.3,
+            enable_extensible_kv_cache=extensible,
+            compilation_config=compilation_config,
+        ) as runner:
+            engine = runner.llm.llm_engine
+            ((reserve, applied),) = engine.collective_rpc(_kv_sizing)
+            blocks = engine.vllm_config.cache_config.num_gpu_blocks
+        new = set(plan_dir.glob("*.json")) - saved
+        kv_bytes = [json.loads(p.read_text())["kv_cache_memory_bytes"] for p in new]
+        return reserve, applied, blocks, kv_bytes
+
+    _, _, padded_blocks, (padded_kv,) = boot(runtime=False)
+    reserve, applied, blocks, saved = boot(runtime=True)
+    assert applied is None and len(saved) == 1, (
+        "reused the plan saved without runtime capture"
+    )
+    assert reserve > 0
+    # The reserve reaches KV sizing.
+    assert blocks < padded_blocks
+    # Boots differ by a few MiB of one-time allocations.
+    assert padded_kv - saved[0] == pytest.approx(reserve, rel=0.5)
+    reserve, applied, _, _ = boot(runtime=True)
+    assert reserve > 0
+    assert applied == saved[0], "did not apply the plan saved with runtime capture"

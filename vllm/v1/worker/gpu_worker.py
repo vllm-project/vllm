@@ -1297,6 +1297,10 @@ class Worker(WorkerBase):
             # So leave a small buffer (=150MiB) to avoid OOM.
             redundancy_buffer_memory = 150 * (1 << 20)
 
+            # Runtime CUDA graphs are captured later, into their reserve, which
+            # the CUDA graph memory estimate (in the peak) already counts.
+            if not self.cudagraph_memory_estimate:
+                cuda_graph_memory_bytes += self._runtime_cudagraph_reserve()
             non_kv_cache_memory = (
                 self.total_consumed
                 + self.peak_activation_memory
