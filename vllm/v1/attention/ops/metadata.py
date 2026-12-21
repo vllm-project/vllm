@@ -40,6 +40,8 @@ def compute_token_to_req_indices(
     Reads only the device `query_start_loc`, so it is safe to record in a
     CUDA graph. Tokens at or past `num_mapped_tokens` are mapped to 0.
     """
+    if num_tokens <= 0 or query_start_loc.numel() == 0 or out.numel() == 0:
+        return out[:num_tokens]
     _token_request_mapping_kernel[((num_tokens + 255) // 256,)](
         query_start_loc,
         out,
