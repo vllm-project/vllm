@@ -553,3 +553,30 @@ def test_dspark_pcp_only_disables_unused_draft_eplb(
     assert target_parallel.prefill_context_parallel_size == 4
     assert target_parallel.enable_eplb
     assert target_parallel.eplb_config.num_redundant_experts == 4
+
+
+@pytest.mark.parametrize(
+    "module_path",
+    [
+        "vllm.models.deepseek_v41.nvidia.dspark",
+        "vllm.models.deepseek_v4.nvidia.dspark",
+        "vllm.models.deepseek_v4.xpu.dspark",
+    ],
+)
+def test_dspark_is_unused_checkpoint_weight(module_path):
+    import importlib
+
+    cls = importlib.import_module(module_path).DSparkDeepseekV4ForCausalLM
+    draft = object.__new__(cls)
+    draft.model = SimpleNamespace(confidence_head=None)
+
+    assert draft.is_unused_checkpoint_weight("model.embed_tokens.weight")
+    assert draft.is_unused_checkpoint_weight("model.layers.0.mlp.experts.0.w1.weight")
+    assert draft.is_unused_checkpoint_weight("lm_head.weight")
+    assert draft.is_unused_checkpoint_weight("mtp.2.confidence_head.weight")
+
+    assert not draft.is_unused_checkpoint_weight("mtp.0.attn.wkv.weight")
+    assert not draft.is_unused_checkpoint_weight("mtp.2.markov_head.embed.weight")
+
+    draft.model.confidence_head = object()
+    assert not draft.is_unused_checkpoint_weight("mtp.2.confidence_head.weight")

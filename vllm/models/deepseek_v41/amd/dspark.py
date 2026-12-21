@@ -648,6 +648,9 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
             finalize_mega_moe_weights(self)
         akr_hooks.run_post_load(self)
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return self._remap_dspark_name(name) is None
+
     def _remap_dspark_name(self, name: str) -> str | None:
         """Map a checkpoint `mtp.{i}.*` name to this model's parameter path.
 
