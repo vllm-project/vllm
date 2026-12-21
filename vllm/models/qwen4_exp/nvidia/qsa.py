@@ -67,7 +67,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
-from .ops.qsa import max_qsa_splitk_partial_rows, reserve_qsa_splitk_workspace
+from .ops.qsa import max_qsa_splitk_partial_rows
 from .ops.qsa_flashinfer import (
     GROUP_SIZE,
     _zero_partial_tail_kernel,
@@ -1063,9 +1063,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                             max_rows, self.num_kv_heads, width
                         )
                         max_partial_rows = max(max_partial_rows, fp8_rows)
-                reserve_qsa_splitk_workspace(
-                    max_partial_rows, self.num_heads, self.head_dim
-                )
+                if max_partial_rows > 0:
+                    current_workspace_manager().get_simultaneous(
+                        (
+                            (max_partial_rows, self.num_heads, self.head_dim),
+                            torch.float32,
+                        ),
+                        ((max_partial_rows, self.num_heads), torch.float32),
+                    )
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(
                         cfg.scheduler_config.max_num_batched_tokens,

@@ -758,18 +758,6 @@ def alloc_qsa_splitk_partials(
     )
 
 
-def reserve_qsa_splitk_workspace(
-    max_partial_rows: int, num_query_heads: int, head_dim: int
-) -> None:
-    """Pre-size shared workspace for split-K partials before locking."""
-    if max_partial_rows <= 0:
-        return
-    current_workspace_manager().get_simultaneous(
-        ((max_partial_rows, num_query_heads, head_dim), torch.float32),
-        ((max_partial_rows, num_query_heads), torch.float32),
-    )
-
-
 def max_qsa_splitk_partial_rows(
     max_rows: int, num_kv_heads: int, selection_width: int, is_fp8: bool = False
 ) -> int:
@@ -1378,6 +1366,5 @@ __all__ = [
     "qsa_compress_groups_with_ratio",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",
-    "reserve_qsa_splitk_workspace",
     "warmup_qsa_sparse_paged_attention",
 ]
