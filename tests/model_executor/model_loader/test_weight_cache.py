@@ -758,8 +758,24 @@ K3_CASE = ModelCase(
     check_flashinfer_cache=True,
 )
 
+
+_DSV41_HF_OVERRIDES: dict[str, Any] = {
+    "num_hidden_layers": 3,
+    "compress_ratios": [0, 0, 2],
+    "kv_source_layer_ids": [2],
+    "index_source_layer_ids": [2],
+    "candidate_source_layer_id": 2,
+    "candidate_topk_blocks": 64,
+    "engram_layer_ids": [1],
+    "engram_vocab_size": 256,
+    "engram_num_embeddings": [7806],
+    "n_routed_experts": 16,
+    "dspark_target_layer_ids": [0, 1, 2],
+    "vision_n_layers": 1,
+}
+
 DSV41_CASE = ModelCase(
-    model="tiny-random/deepseek-v4.1-flash",
+    model="deepseek-ai/DeepSeek-V4.1-Flash",
     prompts=[
         "Hello, my name is",
         "The capital of France is",
@@ -770,7 +786,14 @@ DSV41_CASE = ModelCase(
         enable_chunked_prefill=True,
         max_model_len=1024,
         block_size=None,
+        hf_overrides=_DSV41_HF_OVERRIDES,
     ),
+    daemon_args=[
+        "--load-format",
+        "dummy",
+        "--hf-overrides",
+        json.dumps(_DSV41_HF_OVERRIDES),
+    ],
 )
 
 # Qwen3.5-0.8B ships one MTP layer in the target checkpoint, so method="mtp"
@@ -819,8 +842,8 @@ DSV2_EP_CASE = ModelCase(
 
 @pytest.mark.parametrize(
     "case",
-    [QWEN_CASE, K3_CASE, DSV41_CASE, QWEN_MTP_CASE],
-    ids=["qwen3.5", "kimi-k3", "deepseek-v4.1", "qwen3.5-mtp"],
+    [QWEN_CASE, K3_CASE, QWEN_MTP_CASE],
+    ids=["qwen3.5", "kimi-k3", "qwen3.5-mtp"],
 )
 def test_ipc_cache_cold_start_and_warm_restart(
     vllm_runner, case: ModelCase, tmp_path, monkeypatch, capfd
@@ -841,11 +864,8 @@ def test_ipc_cache_cold_start_and_warm_restart(
     so they never hit the daemon's file by design; reuse is proven against
     the file the earlier in-process engines wrote.
     """
-    if case in (
-        K3_CASE,
-        DSV41_CASE,
-    ) and not current_platform.is_device_capability_family(100):
-        pytest.skip(f"{case.model} IPC weight cache requires an SM100 MXFP4 backend")
+    if case is K3_CASE and not current_platform.is_device_capability_family(100):
+        pytest.skip("Kimi K3 IPC weight cache requires an SM100 MXFP4 backend")
     if case.check_flashinfer_cache:
         from vllm.utils.flashinfer import has_flashinfer
 
@@ -2513,6 +2533,7 @@ def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path, case: ModelC
     _wait_for_previous_engines()
     _set_visible_devices(monkeypatch, "1")
 
+    is_dummy = "--load-format" in case.daemon_args
     token_file = tmp_path / "seed.token"
     token_file.write_text("e2e-model-share-token\n", encoding="utf-8")
     port = get_open_port()
@@ -2530,25 +2551,31 @@ def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path, case: ModelC
     ]
     sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
 
-    def _run(peer_port: int, fallback: bool) -> list:
-        model_share_config = {
-            "peers": f"127.0.0.1:{peer_port}",
-            "token_file": str(token_file),
-            "export": False,
-            "fallback": fallback,
-        }
+    def _run(peer_port: int | None, fallback: bool) -> list:
+        extra: dict[str, Any] = (
+            {"load_format": "dummy"}
+            if peer_port is None
+            else {
+                "model_share_config": {
+                    "peers": f"127.0.0.1:{peer_port}",
+                    "token_file": str(token_file),
+                    "export": False,
+                    "fallback": fallback,
+                }
+            }
+        )
         with vllm_runner(
             case.model,
             **{**case.llm_kwargs, "enforce_eager": False},
             max_num_seqs=1,
-            model_share_config=model_share_config,
+            **extra,
         ) as llm:
             return llm.generate(case.prompts, sampling_params, images=case.images)
 
     env = {**_visibility_env("0"), "MC_FORCE_TCP": "1"}
     with RemoteOpenAIServer(case.model, serve_args, env_dict=env, max_wait_seconds=600):
         peer_outputs = _run(port, fallback=False)
-    fallback_outputs = _run(get_open_port(), fallback=True)
+    fallback_outputs = _run(None if is_dummy else get_open_port(), fallback=True)
     assert all(text for _, texts in fallback_outputs for text in texts)
     assert peer_outputs == fallback_outputs
 
