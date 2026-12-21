@@ -1259,7 +1259,10 @@ __global__ void masked_activation_kernel(
           ? vllm::VecTraits<true>::ARCH_MAX_VEC_SIZE                           \
           : vllm::VecTraits<false>::ARCH_MAX_VEC_SIZE;                         \
   int vec_size = support_vec / input.element_size();                           \
-  const bool use_vec = (d % vec_size == 0);                                    \
+  uintptr_t const in_addr = reinterpret_cast<uintptr_t>(input.data_ptr());     \
+  uintptr_t const out_addr = reinterpret_cast<uintptr_t>(out.data_ptr());      \
+  const bool use_vec = (d % vec_size == 0) && (in_addr % support_vec == 0) &&  \
+                       (out_addr % support_vec == 0);                          \
   const torch::stable::accelerator::DeviceGuard device_guard(                  \
       input.get_device_index());                                               \
   const cudaStream_t stream = get_current_cuda_stream();                       \
