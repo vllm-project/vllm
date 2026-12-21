@@ -1111,13 +1111,16 @@ def test_rocm_activation_override(dist_init, monkeypatch):
             ).experts.bf16_activations
 
     # GPU defaults when no override is configured.
-    for is_mi3xx, expected_nvfp4, expected_mxfp8 in (
-        (True, True, False),
-        (False, True, True),
+    for is_mi3xx, is_gfx1250, expected_nvfp4, expected_mxfp8 in (
+        (True, False, True, False),
+        (False, False, True, True),
+        (False, True, False, True),
     ):
         monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda v=is_mi3xx: v)
+        monkeypatch.setattr("vllm.platforms.rocm.on_gfx1250", lambda v=is_gfx1250: v)
         assert build_a16("nvfp4") is expected_nvfp4
         assert build_a16("mxfp8") is expected_mxfp8
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1250", lambda: False)
 
     # Global `moe.activation` overrides (including explicit `null` for bf16).
     monkeypatch.setattr("vllm.platforms.rocm.on_mi3xx", lambda: True)

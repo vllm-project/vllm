@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""NVFP4 expert GEMMs for GPUs without NVFP4 MMA (RDNA4), and expert GEMMs
-of bf16 activations (W4A16 / W8A16).
+"""NVFP4 expert GEMMs, and expert GEMMs of bf16 activations (W4A16 / W8A16).
 
 The NVFP4 values of both operands (e2m1, with an e4m3 scale per 16 values)
-are decoded to fp16 and multiplied with fp32 accumulation, then each output
+are multiplied by gfx1250's scaled WMMA, or elsewhere (no NVFP4 MMA) decoded
+to fp16 and multiplied, with fp32 accumulation; then each output
 row is scaled by its row scale `(x_amax * w_amax) / (1536 * denominator)`,
 which holds both operands' outer scales. Every decoded value `e2m1 * e4m3`
 is exact in fp16, so this computes what NVIDIA's NVFP4 `tl.dot_scaled`
@@ -22,6 +22,7 @@ scaled by its expert's outer weight scale.
 
 import torch
 
+from vllm.platforms.rocm import on_gfx1250
 from vllm.triton_utils import tl, triton
 
 from .triton_bmm import ExpertPlan
@@ -305,6 +306,7 @@ def _nvfp4_gemm_kernel(
     BN: tl.constexpr,
     BK: tl.constexpr,
     GATHER: tl.constexpr,
+    SCALED_MMA: tl.constexpr,
 ):
     tile = tl.program_id(0)
     if tile >= tl.load(Tiles + 2 * max_ctas):
@@ -334,11 +336,15 @@ def _nvfp4_gemm_kernel(
             WeightScale + w_rows[:, None] * (K // 16) + groups[None, :],
             col_mask[:, None],
         )
-        acc = tl.dot(
-            _dequant(a, a_scale, BM, BK),
-            tl.trans(_dequant(w, w_scale, BN, BK)),
-            acc,
-        )
+        if SCALED_MMA:
+            # v_wmma_scale16_f32_16x16x128_f8f6f4
+            acc = tl.dot_scaled(a, a_scale, "e2m1", tl.trans(w), w_scale, "e2m1", acc)
+        else:
+            acc = tl.dot(
+                _dequant(a, a_scale, BM, BK),
+                tl.trans(_dequant(w, w_scale, BN, BK)),
+                acc,
+            )
     acc *= tl.load(RowScale + rows, valid, other=0)[:, None]
     tl.store(
         Out + rows[:, None].to(tl.int64) * N + cols[None, :],
@@ -395,6 +401,7 @@ def bmm(
         BN=block_n,
         BK=block_k,
         GATHER=row_index is not None,
+        SCALED_MMA=on_gfx1250(),
         num_warps=4,
         num_stages=2,
     )
