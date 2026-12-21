@@ -35,6 +35,7 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
         "dspark_draft_topk",
         "use_confidence_head",
         "draft_lm_head_quantization",
+        "target_lm_head_quantization",
     }
     uses_separate_workspace_lane = True
     # DSpark predicts acceptance with its own confidence head.
@@ -211,6 +212,21 @@ class DSparkSpeculatorConfig(DFlashSpeculatorConfig):
             check_draft_lm_head_quantization(spec)
 
         assert spec.target_model_config is not None
+        if spec.target_lm_head_quantization is not None and (
+            not current_platform.is_rocm()
+            or not current_platform.is_device_capability((9, 5))
+            or "DSparkV41DraftModel" not in draft.architectures
+            or str(spec.draft_lm_head_quantization) != "fp8_per_channel_static"
+            or spec.target_model_config.head_dtype != spec.target_model_config.dtype
+            or spec.target_parallel_config.tensor_parallel_size != 2
+            or spec.target_parallel_config.enable_elastic_ep
+        ):
+            raise ValueError(
+                "target_lm_head_quantization needs the DeepSeek-V4.1 DSpark "
+                "drafter on ROCm gfx950, draft_lm_head_quantization 'fp8' (the "
+                "target shares that lm_head copy), an lm_head that runs in the "
+                "model dtype, a target tensor_parallel_size of 2 and no Elastic EP"
+            )
         _validate_qwen3_omni_dspark(
             spec.target_model_config, draft, spec.num_speculative_tokens
         )
