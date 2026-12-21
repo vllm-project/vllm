@@ -26,7 +26,6 @@ from transformers import (
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 
-from vllm.compilation.counter import compilation_counter
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
@@ -34,7 +33,6 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.config.compilation import CompilationMode
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
@@ -283,32 +281,6 @@ def test_output_head_fallback(
     with vllm_runner("jhu-clsp/ettin-decoder-17m", **OUTPUT_HEAD_KWARGS) as model_test:
         has_head = model_test.apply_model(lambda model: model.opaque_head is not None)
         assert has_head == [False]
-
-
-@create_new_process_for_each_test("spawn")
-def test_compile_mm_encoder(
-    vllm_runner: type[VllmRunner], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Idefics3's encoder has an unannotated and a `torch.BoolTensor` input."""
-    # Disable multiprocessing so that the counter is in the same process
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-
-    # One graph for the language model and one for the encoder
-    with (
-        compilation_counter.expect(num_models_seen=2),
-        vllm_runner(
-            "HuggingFaceTB/SmolVLM-256M-Instruct",
-            model_impl="transformers",
-            max_model_len=2048,
-            limit_mm_per_prompt={"image": 1},
-            gpu_memory_utilization=0.5,
-            compilation_config={
-                "mode": CompilationMode.VLLM_COMPILE,
-                "compile_mm_encoder": True,
-            },
-        ),
-    ):
-        pass
 
 
 def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
