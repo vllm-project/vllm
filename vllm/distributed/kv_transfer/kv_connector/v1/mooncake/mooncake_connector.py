@@ -3055,6 +3055,7 @@ class MooncakeConnectorWorker:
 
         packed_segments: set[int] = set()
         packed_view_to_region: dict[tuple[int, int, int, str], int] = {}
+        opaque_row_names: dict[KVCacheBlockSpan, str] = {}
         collapsed_views = 0
         self._physical_blocks_per_logical_kv_block = (
             self._resolve_physical_blocks_per_group(kv_caches)
@@ -3100,9 +3101,9 @@ class MooncakeConnectorWorker:
             is_opaque_row = (
                 can_pack and len(page_spans) > 1 and len(set(span_segments)) == 1
             )
-            if layer_spec.has_layer_views and not is_opaque_row:
+            if layer_spec.has_layer_views:
                 block = byte_view(kv_caches[layer_name][:1])
-                if len(page_spans) == 1:
+                if is_opaque_row or len(page_spans) == 1:
                     views = layer_spec.slice_for_tp_transfer(block)
                 elif (
                     isinstance(layer_spec, AttentionSpec)
@@ -3115,10 +3116,18 @@ class MooncakeConnectorWorker:
                     views = layer_spec.slice_for_tp_transfer(plane)
                 else:
                     views = {}
-                if views:
-                    self._layer_meta_tensors[layer_name] = serialize_layer_meta_tensors(
-                        views
-                    )
+                parts = serialize_layer_meta_tensors(views)
+                if is_opaque_row:
+                    # BHLNC interleaves layers within each head. Keep every
+                    # layer's strided views relative to the registered row.
+                    segment = span_segments[0]
+                    name = opaque_row_names.setdefault(segment, layer_name)
+                    row = self._layer_meta_tensors.setdefault(name, {})
+                    offset = page_spans[0].offset - segment.offset
+                    for key, (start, shape, stride) in parts.items():
+                        row[f"{layer_name}/{key}"] = (offset + start, shape, stride)
+                elif parts:
+                    self._layer_meta_tensors[layer_name] = parts
             if is_opaque_row:
                 segment = span_segments[0]
                 assert segment.block_stride % kernel_blocks == 0

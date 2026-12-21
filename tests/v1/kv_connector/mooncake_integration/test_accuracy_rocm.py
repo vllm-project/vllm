@@ -18,12 +18,15 @@ pytestmark = [
 
 
 @pytest.mark.parametrize(
-    "model,prefill_tp,decode_tp",
+    "prefill_tp,decode_tp,layout",
     [
-        pytest.param(QWEN_MODEL, 1, 1, id="mooncake-hip-qwen-p1-d1"),
-        pytest.param(QWEN_MODEL, 2, 2, id="mooncake-hip-qwen-p2-d2"),
+        pytest.param(1, 1, "HND", id="mooncake-hip-qwen-p1-d1"),
+        pytest.param(2, 2, "HND", id="mooncake-hip-qwen-p2-d2"),
+        pytest.param(1, 2, "BHLNC", id="mooncake-hip-qwen-p1-d2-bhlnc"),
     ],
 )
 @spawn_new_process_for_each_test
-def test_rocm_pd_accuracy(model, prefill_tp, decode_tp, monkeypatch):
-    run_rocm_pd_accuracy("mooncake", model, prefill_tp, decode_tp, monkeypatch)
+def test_rocm_pd_accuracy(prefill_tp, decode_tp, layout, monkeypatch):
+    run_rocm_pd_accuracy(
+        "mooncake", QWEN_MODEL, prefill_tp, decode_tp, monkeypatch, layout=layout
+    )

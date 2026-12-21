@@ -3818,6 +3818,38 @@ def test_tp_split_kv_planes(p_tp, d_tp):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1)])
+def test_tp_packed_bhlnc_transfers_heads_across_layers(p_tp, d_tp):
+    """The second TP shard must copy the last two heads of both layers."""
+    names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
+
+    def register(tp):
+        spec = AttentionSpec(
+            block_size=16, num_kv_heads=4 // tp, head_size=64, dtype=torch.float16
+        )
+        group = make_kv_cache_group(names, spec)
+        return _tp_worker([group], KVCacheLayout.BHLNC, tp, tp - 1)
+
+    def shard(caches, region):
+        (buf,) = caches.memory.base_tensors
+        start = region.base_addr - buf.data_ptr() + region.block_len
+        return buf.narrow(0, start, region.kv_block_len)
+
+    producer, decoder = register(p_tp), register(d_tp)
+    (src,), (dst,) = _tp_regions(producer, decoder)
+    source = producer.device_kv_caches
+    target = decoder.device_kv_caches
+    for i, name in enumerate(names):
+        target[name][1].zero_()
+        for head, data in enumerate(source[name][1]):
+            data.fill_(10 * i + head + 1)
+    shard(target, dst).copy_(shard(source, src))
+    for name in names:
+        assert torch.equal(target[name][1, -2:], source[name][1, -2:])
+        assert not target[name][1, :-2].count_nonzero()
+
+
+@pytest.mark.cpu_test
 @pytest.mark.asyncio
 @pytest.mark.parametrize("head_size", [64, 56], ids=["dense", "padded"])
 async def test_tp_packed_mla_coalesces_blocks(head_size):
