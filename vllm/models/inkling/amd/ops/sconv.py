@@ -176,6 +176,28 @@ def fused_sconv(
         return out
     assert x.is_contiguous()
     assert cache.stride(3) == 1, "cache D-dim must be contiguous"
+    for name, tensor in (
+        ("positions", positions),
+        ("seq_idx", seq_idx),
+        ("slot_mapping", slot_mapping),
+        ("query_start", query_start),
+    ):
+        if tensor.ndim != 1 or tensor.shape[0] < T:
+            raise ValueError(
+                f"{name} must be 1-D with at least T={T} elements, got "
+                f"shape {tuple(tensor.shape)}"
+            )
+        assert tensor.is_contiguous(), f"{name} must be contiguous"
+    if (
+        block_table.ndim != 2
+        or block_table.shape[0] < 1
+        or block_table.shape[1] < 1
+    ):
+        raise ValueError(
+            "block_table must be 2-D with shape [num_reqs, max_blocks], got "
+            f"{tuple(block_table.shape)}"
+        )
+    assert block_table.stride(1) == 1, "block_table columns must be contiguous"
     H = cache.shape[1]
     W = weight.shape[1]
     C = H * ws  # flat conv channel dim (all heads, head-major)
