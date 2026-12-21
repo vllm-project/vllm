@@ -134,6 +134,7 @@ def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
     )
     vllm_config.compilation_config.static_forward_context["layer"] = SimpleNamespace(  # type: ignore[assignment]
         prefill_backend=None,
+        kv_cache_dtype="auto",
         impl=SimpleNamespace(masked_mha_available=False),
         get_attn_backend=lambda: SimpleNamespace(get_name=lambda: "FLASHMLA_SPARSE"),
         use_shardq=False,
