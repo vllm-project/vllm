@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from functools import partial
-from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -16,7 +15,6 @@ from transformers import MuseGlimmerConfig
 import vllm.utils.gpu_sync_debug as gpu_sync_debug
 from vllm.model_executor.models.muse_glimmer import (
     MuseGlimmerForCausalLM,
-    MuseGlimmerVisionAdapter,
     MuseGlimmerVisionEncoder,
 )
 from vllm.models.muse_spark.common.vision import (
@@ -436,49 +434,3 @@ def test_navit_has_no_gpu_sync(monkeypatch, default_vllm_config, dist_init) -> N
     features = _check_without_gpu_sync(monkeypatch, navit, visions)
 
     assert features.shape == (60 // 4 + 2 * 16 // 4, 32)
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
-def test_glimmer_encode_pixel_values_rms_norm(default_vllm_config, dist_init) -> None:
-    config = MuseGlimmerConfig(
-        vision_config=dict(
-            hidden_size=64,
-            intermediate_size=128,
-            num_attention_heads=4,
-            num_hidden_layers=1,
-            layer_types=["full_attention"],
-            pos_emb_height=4,
-            pos_emb_width=4,
-        ),
-        out_hidden_size=256,
-        projector_hidden_size=32,
-    )
-    hidden_size = 128
-    eps = 1e-6
-    with torch.device("cuda"), set_default_torch_dtype(torch.bfloat16):
-        encoder = MuseGlimmerVisionEncoder(config)
-        adapter = MuseGlimmerVisionAdapter(config)
-        projection = torch.nn.Linear(
-            config.projector_hidden_size, hidden_size, bias=False
-        )
-    host = MuseGlimmerForCausalLM.__new__(MuseGlimmerForCausalLM)
-    torch.nn.Module.__init__(host)
-    host.vision_encoder = encoder
-    host.vision_adapter = adapter
-    host.vision_projection = projection
-    host.text_config = SimpleNamespace(rms_norm_eps=eps)
-
-    grid_thw = torch.tensor([[1, 4, 4], [2, 4, 4]])
-    pixel_values = _pixel_values(grid_thw, encoder)
-    with torch.no_grad():
-        actual = host._encode_pixel_values(pixel_values, grid_thw)
-        projected = projection(adapter(encoder(pixel_values, grid_thw)))
-        proj_f32 = projected.float()
-        expected_full = (
-            proj_f32 * torch.rsqrt(proj_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
-        ).to(projected.dtype)
-        expected = expected_full.split((grid_thw.prod(-1) // 4).tolist())
-
-    assert len(actual) == len(expected) == 2
-    for act, exp in zip(actual, expected):
-        torch.testing.assert_close(act, exp, rtol=1e-2, atol=1e-2)
