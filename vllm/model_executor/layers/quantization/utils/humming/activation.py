@@ -94,7 +94,7 @@ _HUMMING_ACTIVATIONS: dict[MoEActivation, dict[str, str]] = {
         "activation_type": "unary",
         "activation_impl": _RELU2_IMPL,
     },
-    # Tanh soft-clamped ReLU^2 of Mistral Large 5 routed experts.
+    # Tanh soft-clamped ReLU^2 of Mistral 5 routed experts.
     MoEActivation.CLAMPED_RELU2_NO_MUL: {
         "activation_type": "unary",
         "activation_impl": (
