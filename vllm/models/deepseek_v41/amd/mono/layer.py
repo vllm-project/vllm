@@ -1531,8 +1531,10 @@ def run_ffn(
         cb["norm_w"] = a["ffn_w"]
         # (``_ffn_sq``: no owners, its logits in ``LOGIT``)
         cb["rs_owners"] = seam.RS_TASKS // tp if k2sq else 0
-        cb["route_par"] = True
         cb["route_fast"] = True
+    # a wave a 64-expert chunk of a token's scores (``moe.stage_route_fast``):
+    # on the sq seam, and in the fast K2 past one token tile
+    cb["route_par"] = sq or (key.fast and s > moe.TILE)
     cb["early_bias"] = key.tuned_seam
     # (gfx942's tuned seam: the fast K2's, a draft layer's FFN launch's)
     cb["router_early"] = GFX942 and key.tuned_seam

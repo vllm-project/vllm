@@ -1777,8 +1777,8 @@ def test_fast_pv_operand_matches_main():
 def _build_route(experts: int, topk: int, tokens: int, kind: str):
     """A step's routes and its route table in LDS, dumped: `kind` "main" is
     `moe.stage_route` and `moe.load_route` as the 256-CTA build runs them,
-    "fast" `moe.stage_route_fast` and `load_route` as the fast build does past
-    one token tile, "one" `stage_route_fast` with a wave scoring each chunk
+    "fast" `moe.stage_route_fast` with a wave scoring each chunk and
+    `load_route`, as the fast build does past one token tile, "one" that route
     and `route_table_one`, as it does within one tile."""
     from vllm.models.deepseek_v41.amd.mono.common.plan import BLOCKS, FAST_CTAS
     from vllm.models.deepseek_v41.amd.mono.common.sync import Addr, Mailbox, Space
@@ -1829,8 +1829,8 @@ def _build_route(experts: int, topk: int, tokens: int, kind: str):
         }
         if const_expr(kind != "main"):
             c["early_bias"] = True
-        if const_expr(kind == "one"):
             c["route_par"] = True
+        if const_expr(kind == "one"):
             c["route_fast"] = True
         for t in range_constexpr(tokens):
             if const_expr(kind == "main"):
