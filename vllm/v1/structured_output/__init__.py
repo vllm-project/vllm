@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import multiprocessing
 from collections.abc import Iterable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import chain
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -408,29 +408,31 @@ class StructuredOutputManager:
 
                 state_advancements = 0
                 padding_or_grammar_invalid = False
-                for i, token in enumerate(tokens_to_mask):
-                    if padding_or_grammar_invalid:
-                        self._fill_bitmasks(((grammar, base_index + i, False, ()),))
-                        continue
+                try:
+                    for i, token in enumerate(tokens_to_mask):
+                        if padding_or_grammar_invalid:
+                            self._fill_bitmasks(
+                                ((grammar, base_index + i, False, ()),)
+                            )
+                            continue
 
-                    apply_bitmask = i >= constraint_start
-                    row_masked = masked_ids if i < constraint_start else ()
-                    self._fill_bitmasks(
-                        ((grammar, base_index + i, apply_bitmask, row_masked),)
-                    )
-                    if token == -1:
-                        padding_or_grammar_invalid = True
-                    elif i >= grammar_start:
-                        if not grammar.is_terminated() and grammar.accept_tokens(
-                            req_id, [token]
-                        ):
-                            state_advancements += 1
-                        else:
+                        apply_bitmask = i >= constraint_start
+                        row_masked = masked_ids if i < constraint_start else ()
+                        self._fill_bitmasks(
+                            ((grammar, base_index + i, apply_bitmask, row_masked),)
+                        )
+                        if token == -1:
                             padding_or_grammar_invalid = True
-
-                if state_advancements > 0:
-                    grammar.rollback(state_advancements)
-
+                        elif i >= grammar_start:
+                            if not grammar.is_terminated() and grammar.accept_tokens(
+                                req_id, [token]
+                            ):
+                                state_advancements += 1
+                            else:
+                                padding_or_grammar_invalid = True
+                finally:
+                    if state_advancements > 0:
+                        grammar.rollback(state_advancements)
 
         n_reqs = len(structured_output_request_ids)
         num_masks = n_reqs * mask_stride
@@ -446,6 +448,7 @@ class StructuredOutputManager:
                 )
                 for i in range(0, n_reqs, chunk)
             ]
+            wait(futures)
             for future in futures:
                 future.result()
         else:

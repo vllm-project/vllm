@@ -804,7 +804,6 @@ def test_parallel_fill_masks_grammar_invalid_implicit_end(
         return _row_pattern(bitmask, [marker])
 
     manager.fill_bitmask_parallel_threshold = 0
-    manager.fill_bitmask_parallel_batch_size = 16
     with ThreadPoolExecutor(max_workers=1) as executor:
         manager.executor_for_fillmask = executor
         assert row_pattern() == "R"
