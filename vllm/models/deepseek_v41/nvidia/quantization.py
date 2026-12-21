@@ -5,13 +5,12 @@
 `DeepseekV4FP8Config` asks this module, on CUDA only, for the methods of
 the MXFP8 linear layers and of the MXFP4 routed experts:
 
-- On A100 (SM80) and H100 (SM90, except at TP1) the MXFP8 linear layers run
-  as BF16 GEMMs on weights dequantized once at load, and decode steps of a few
-  rows on an FP8 GEMV kernel that reads a packed copy of the FP8 weights.
-- On A100 and H100 the Marlin MXFP4 experts pad the per-rank intermediate
-  size to a multiple of 64 instead of 128, and leave their top-k reduction to
-  the next mHC boundary. vLLM picks the experts' backend: Marlin on A100,
-  Humming on H100 unless `--moe-backend marlin` is given.
+- On A100 (SM80) the MXFP8 linear layers run as BF16 GEMMs on weights
+  dequantized once at load, and decode steps of a few rows on an FP8 GEMV
+  kernel that reads a packed copy of the FP8 weights.
+- On A100 the Marlin MXFP4 experts pad the per-rank intermediate size to a
+  multiple of 64 instead of 128, and leave their top-k reduction to the next
+  mHC boundary.
 
 Every other GPU gets the stock methods.
 """
@@ -23,8 +22,6 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm.config import get_current_vllm_config
-from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     MarlinExperts,
@@ -53,22 +50,11 @@ logger = init_logger(__name__)
 
 
 def mxfp8_linear_as_bf16() -> bool:
-    """Whether the MXFP8 linear layers run as BF16 GEMMs: on A100 (SM80) and
-    H100 (SM90), whose MXFP8 kernels (Marlin, Humming) are slower than cuBLAS
-    on the weights dequantized once at load at decode sizes. SM80 always does
-    (its attention reads the BF16 `wo_a` weight); SM90 only when no MXFP8
-    linear backend is requested explicitly and not at TP1, where every rank
-    holds whole dense layers and the BF16 copy and the GEMV's packed copy cost
-    12.4 GiB per GPU for DeepSeek-V4.1-Flash, against about 1% of decode time."""
-    if current_platform.is_device_capability(80):
-        return True
-    if not current_platform.is_device_capability(90):
-        return False
-    if get_tensor_model_parallel_world_size() == 1:
-        return False
-    kernel_config = get_current_vllm_config().kernel_config
-    overrides = kernel_config.linear_backend_per_quant or {}
-    return (overrides.get("mxfp8") or kernel_config.linear_backend) == "auto"
+    """Whether the MXFP8 linear layers run as BF16 GEMMs: on A100 (SM80),
+    whose MXFP8 kernel (Marlin) is slower than cuBLAS on the weights
+    dequantized once at load at decode sizes, and whose attention reads the
+    BF16 `wo_a` weight."""
+    return current_platform.is_device_capability(80)
 
 
 # Decode steps of at most this many rows run the MXFP8 linear layers on the
@@ -331,7 +317,7 @@ class DeferringMarlinExperts(MarlinExperts):
 
 
 class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
-    """The MXFP4 routed experts on SM80 and SM90: with the Marlin backend, the
+    """The MXFP4 routed experts on SM80: with the Marlin backend, the
     per-rank intermediate size is padded to a multiple of 64 instead of 128.
 
     Marlin's MXFP4 path rounds the intermediate size up to 128, but Marlin
@@ -342,18 +328,16 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
     products are unchanged; only FP32 summation orders change (GEMM2's K
     split, and how the GEMMs split their work across SMs).
 
-    The backend is vLLM's choice: Marlin on SM80; on SM90, Humming with block
-    FP8 activations unless `--moe-backend marlin` is given."""
+    The backend is vLLM's choice: Marlin on SM80."""
 
     def __init__(self, moe: FusedMoEConfig, activation_key: QuantKey | None = None):
         super().__init__(moe, activation_key=activation_key)
         if (
-            current_platform.is_device_capability(90)
-            or current_platform.is_device_capability(80)
-        ) and self.experts_cls is MarlinExperts:
-            # SM90 fuses the TP all-reduce into the mHC boundaries and SM80
-            # reduces at them with its own kernel; both can take the top-k
-            # reduction too.
+            current_platform.is_device_capability(80)
+            and self.experts_cls is MarlinExperts
+        ):
+            # SM80 reduces at the mHC boundaries with its own kernel, which
+            # can take the top-k reduction too.
             self.experts_cls = DeferringMarlinExperts
 
     def maybe_roundup_sizes(
@@ -375,12 +359,11 @@ class MarlinMxfp4MoEMethod(Mxfp4MoEMethod):
 
 def mxfp4_moe_method(moe: FusedMoEConfig) -> Mxfp4MoEMethod:
     """The method of the MXFP4 routed experts: `MarlinMxfp4MoEMethod`
-    on A100 (SM80) and H100 (SM90), the stock method elsewhere, with the
-    checkpoint's MXFP8 activation."""
+    on A100 (SM80), the stock method elsewhere, with the checkpoint's MXFP8
+    activation."""
     method_cls = (
         MarlinMxfp4MoEMethod
         if current_platform.is_device_capability(80)
-        or current_platform.is_device_capability(90)
         else Mxfp4MoEMethod
     )
     return method_cls(moe, activation_key=kMxfp8Dynamic)
