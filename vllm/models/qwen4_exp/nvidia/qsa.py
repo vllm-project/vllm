@@ -67,7 +67,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from . import model
-from .ops.qsa import reserve_qsa_splitk_workspace
+from .ops.qsa import max_qsa_splitk_partial_rows, reserve_qsa_splitk_workspace
 from .ops.qsa_flashinfer import (
     GROUP_SIZE,
     _zero_partial_tail_kernel,
@@ -75,6 +75,7 @@ from .ops.qsa_flashinfer import (
     is_flashinfer_qsa_supported,
     qsa_sparse_paged_prefill,
 )
+from .ops.qsa_fp8 import max_fp8_splitk_partial_rows
 from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
 from .ops.qsa_nvfp4 import (
     QSAPrimTSMetadata,
@@ -84,7 +85,7 @@ from .ops.qsa_nvfp4 import (
     qsa_nvfp4_primts_attention,
     qsa_store_nvfp4_cache,
 )
-from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
+from .ops.qsa_nvfp4_triton import max_nvfp4_splitk_partial_rows, qsa_nvfp4_triton
 from .qsa_hisparse import (
     Qwen4ExpQSAHiSparseMetadata,
     Qwen4ExpQSAHiSparseMetadataBuilder,
@@ -1047,14 +1048,23 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                         default=0,
                     ),
                 )
+                width = self.indexer.output_width
+                if self.impl.is_nvfp4:
+                    max_partial_rows = max_nvfp4_splitk_partial_rows(
+                        max_rows, self.num_kv_heads, width
+                    )
+                else:
+                    is_fp8 = self.kv_cache_torch_dtype == torch.float8_e4m3fn
+                    max_partial_rows = max_qsa_splitk_partial_rows(
+                        max_rows, self.num_kv_heads, width, is_fp8
+                    )
+                    if is_fp8:
+                        fp8_rows = max_fp8_splitk_partial_rows(
+                            max_rows, self.num_kv_heads, width
+                        )
+                        max_partial_rows = max(max_partial_rows, fp8_rows)
                 reserve_qsa_splitk_workspace(
-                    max_rows,
-                    self.num_heads,
-                    self.num_kv_heads,
-                    self.head_dim,
-                    self.indexer.output_width,
-                    is_fp8=self.kv_cache_torch_dtype == torch.float8_e4m3fn,
-                    is_nvfp4=self.impl.is_nvfp4,
+                    max_partial_rows, self.num_heads, self.head_dim
                 )
                 if self.flashinfer_qsa_supported:
                     logits_bytes += get_workspace_size(

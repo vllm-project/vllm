@@ -312,6 +312,17 @@ def _launch_config(
     )
 
 
+def max_nvfp4_splitk_partial_rows(
+    max_rows: int, num_kv_heads: int, selection_width: int
+) -> int:
+    best = 0
+    for r in range(1, max_rows + 1):
+        s = _launch_config(r, num_kv_heads, selection_width)[1]
+        if s > 1:
+            best = max(best, r * s)
+    return best
+
+
 def _launch(
     q,
     k,

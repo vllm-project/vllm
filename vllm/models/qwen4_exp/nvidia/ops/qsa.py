@@ -759,55 +759,27 @@ def alloc_qsa_splitk_partials(
 
 
 def reserve_qsa_splitk_workspace(
-    max_rows: int,
-    num_query_heads: int,
-    num_kv_heads: int,
-    head_dim: int,
-    selection_width: int,
-    *,
-    is_fp8: bool = False,
-    is_nvfp4: bool = False,
+    max_partial_rows: int, num_query_heads: int, head_dim: int
 ) -> None:
     """Pre-size shared workspace for split-K partials before locking."""
-    if max_rows <= 0 or selection_width <= 0:
+    if max_partial_rows <= 0:
         return
-    if is_nvfp4:
-        from .qsa_nvfp4_triton import _launch_config as nvfp4_launch_config
-    best = (0, 0)  # (num_rows * num_splits, num_splits)
-    for num_rows in range(1, max_rows + 1):
-        if is_nvfp4:
-            splits_candidates = (
-                nvfp4_launch_config(num_rows, num_kv_heads, selection_width)[1],
-            )
-        else:
-            splits_candidates = (
-                _select_config(num_rows, num_kv_heads, False, selection_width, is_fp8)[
-                    3
-                ],
-                _select_config(num_rows, num_kv_heads, True, selection_width, is_fp8)[
-                    3
-                ],
-                *(
-                    (
-                        qsa_fp8._select_decode_config(
-                            num_rows * num_kv_heads, selection_width
-                        )[2],
-                    )
-                    if is_fp8
-                    else ()
-                ),
-            )
-        for splits in splits_candidates:
-            if splits > 1 and num_rows * splits > best[0]:
-                best = (num_rows * splits, splits)
-    if best[0] == 0:
-        return
-    best_splits = best[1]
-    best_rows = best[0] // best_splits
     current_workspace_manager().get_simultaneous(
-        ((best_splits, best_rows, num_query_heads, head_dim), torch.float32),
-        ((best_splits, best_rows, num_query_heads), torch.float32),
+        ((max_partial_rows, num_query_heads, head_dim), torch.float32),
+        ((max_partial_rows, num_query_heads), torch.float32),
     )
+
+
+def max_qsa_splitk_partial_rows(
+    max_rows: int, num_kv_heads: int, selection_width: int, is_fp8: bool = False
+) -> int:
+    best = 0
+    for r in range(1, max_rows + 1):
+        for prefill in (False, True):
+            s = _select_config(r, num_kv_heads, prefill, selection_width, is_fp8)[3]
+            if s > 1:
+                best = max(best, r * s)
+    return best
 
 
 def qsa_sparse_paged_attention(
@@ -1402,6 +1374,7 @@ def qsa_compress_groups_with_ratio(
 
 __all__ = [
     "alloc_qsa_splitk_partials",
+    "max_qsa_splitk_partial_rows",
     "qsa_compress_groups_with_ratio",
     "qsa_sparse_paged_attention",
     "qsa_store_cache_rows",

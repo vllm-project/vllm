@@ -452,6 +452,17 @@ def _select_decode_config(
     )
 
 
+def max_fp8_splitk_partial_rows(
+    max_rows: int, num_kv_heads: int, selection_width: int
+) -> int:
+    best = 0
+    for r in range(1, max_rows + 1):
+        s = _select_decode_config(r * num_kv_heads, selection_width)[2]
+        if s > 1:
+            best = max(best, r * s)
+    return best
+
+
 def _decode_slot_layout(
     num_cache_blocks: int, page_size: int, num_tiles: int, block_n: int
 ) -> tuple[int, int]:
