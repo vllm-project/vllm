@@ -60,7 +60,6 @@ from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
     ReqContext,
-    ScheduleEndContext,
     StepEndContext,
     StoreTrigger,
     make_offload_key,
@@ -75,9 +74,6 @@ if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheViews
-
-# Abandon a permanently declined finished-request drain after this many retries.
-_MAX_DRAIN_DECLINES = 64
 
 
 class _CPUEnd(msgspec.Struct, array_like=True, frozen=True):
@@ -275,11 +271,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         )
         # req_id -> next chunk index to offer per group.
         self._next_chunk_idx: dict[str, list[int]] = {}
-        # Finished requests held due to declined drains while transfers run.
-        self._held: set[str] = set()
-        self._released: set[str] = set()
-        self._drain_declines: dict[str, int] = {}
-        self._retry_drains = False
         self._stats: KVConnectorStats | None = None
 
     def _alloc_op_id(self) -> int:
@@ -472,12 +463,10 @@ class OffloadingStoreConnector(KVStoreConnector):
         num_computed_tokens: int,
         *,
         drain: bool,
-    ) -> tuple[list[JobSpec], bool]:
-        """Offer computed chunks to `CPUOffloadingManager`. Returns `(jobs,
-        needs_retry)` where `needs_retry` is True if a drain had unaccepted
-        chunks to retry later."""
+    ) -> list[JobSpec]:
+        """Offer computed chunks to `CPUOffloadingManager` and return save jobs."""
         if not self._access_mode.can_write:
-            return [], False
+            return []
 
         req_id = request.request_id
         limit = min(
@@ -498,7 +487,7 @@ class OffloadingStoreConnector(KVStoreConnector):
             limit // g.tokens_per_chunk > next_idxs[g_pos]
             for g_pos, g in enumerate(self._groups)
         ):
-            return [], False
+            return []
 
         gpu_blocks = resolve_blocks()
         blocks_by_gid = {g.group_id: g for g in gpu_blocks.groups}
@@ -529,7 +518,7 @@ class OffloadingStoreConnector(KVStoreConnector):
                 offered_ends[g_pos] = chunk_idx + 1
 
         if not candidates:
-            return [], False
+            return []
 
         ctx = _make_req_context(request, key_positions)
         with self._manager.lock:
@@ -541,7 +530,7 @@ class OffloadingStoreConnector(KVStoreConnector):
             )
 
         if out is None:
-            return [], True
+            return []
 
         retry_min: dict[int, int] = {}
         for retry_key in out.keys_to_retry:
@@ -557,9 +546,8 @@ class OffloadingStoreConnector(KVStoreConnector):
             else:
                 next_idxs[g_pos] = offered_ends[g_pos]
 
-        needs_retry = bool(retry_min)
         if not out.keys_to_store:
-            return [], needs_retry
+            return []
 
         assert isinstance(out.store_spec, CPULoadStoreSpec)
         cpu_chunk_ids = out.store_spec.block_ids.tolist()
@@ -611,7 +599,7 @@ class OffloadingStoreConnector(KVStoreConnector):
                     dst=ConnectorEnd(_encode(_CPUEnd(op_id, job_cpu_ids))),
                 )
             )
-        return specs, needs_retry
+        return specs
 
     def prepare_save(
         self,
@@ -620,14 +608,13 @@ class OffloadingStoreConnector(KVStoreConnector):
         resolve_blocks: Callable[[], GPUBlocks],
         num_computed_tokens: int,
     ) -> list[JobSpec]:
-        specs, _ = self._offer_saves(
+        return self._offer_saves(
             request,
             block_hashes,
             resolve_blocks,
             num_computed_tokens,
             drain=False,
         )
-        return specs
 
     def on_request_finished(
         self,
@@ -635,83 +622,20 @@ class OffloadingStoreConnector(KVStoreConnector):
         block_hashes: Sequence[BlockHash],
         resolve_blocks: Callable[[], GPUBlocks],
         num_computed_tokens: int,
-    ) -> tuple[bool, list[JobSpec]]:
+    ) -> list[JobSpec]:
         req_id = request.request_id
         self.cancel_load_plan(req_id)
-        specs, needs_retry = self._offer_saves(
+        specs = self._offer_saves(
             request,
             block_hashes,
             resolve_blocks,
             num_computed_tokens,
             drain=True,
         )
-        # Hold only if an in-flight transfer (including any just created) can
-        # still free CPU space for a retry; otherwise release immediately.
-        if needs_retry and (specs or self._in_flight):
-            self._held.add(req_id)
-            self._drain_declines[req_id] = 0
-            return True, specs
-        self._finalize_request(request)
-        return False, specs
-
-    def _finalize_request(self, request: RequestInfo) -> None:
-        req_id = request.request_id
         self._next_chunk_idx.pop(req_id, None)
-        self._drain_declines.pop(req_id, None)
-        self._held.discard(req_id)
         ctx = _make_req_context(request)
         with self._manager.lock:
             self._manager.on_request_finished(ctx)
-
-    def has_held_requests(self) -> bool:
-        return bool(self._held)
-
-    def take_released_requests(self) -> set[str]:
-        released, self._released = self._released, set()
-        return released
-
-    def retry_held_saves(
-        self,
-        resolve_request: Callable[
-            [str],
-            tuple[RequestInfo, Sequence[BlockHash], Callable[[], GPUBlocks]] | None,
-        ],
-    ) -> list[JobSpec]:
-        if not self._held or not self._retry_drains:
-            return []
-        self._retry_drains = False
-        specs: list[JobSpec] = []
-        for req_id in list(self._held):
-            resolved = resolve_request(req_id)
-            if resolved is None:
-                self._held.discard(req_id)
-                self._drain_declines.pop(req_id, None)
-                self._next_chunk_idx.pop(req_id, None)
-                self._released.add(req_id)
-                continue
-            info, hashes, resolve_blocks = resolved
-            req_specs, needs_retry = self._offer_saves(
-                info,
-                hashes,
-                resolve_blocks,
-                info.num_computed_tokens,
-                drain=True,
-            )
-            specs.extend(req_specs)
-            if not needs_retry:
-                self._finalize_request(info)
-                self._released.add(req_id)
-            elif not req_specs:
-                declines = self._drain_declines.get(req_id, 0) + 1
-                if not self._in_flight or declines >= _MAX_DRAIN_DECLINES:
-                    # Nothing in flight can restore CPU capacity, or the retry
-                    # cap was reached: stop holding this request's GPU blocks.
-                    self._finalize_request(info)
-                    self._released.add(req_id)
-                else:
-                    self._drain_declines[req_id] = declines
-            else:
-                self._drain_declines[req_id] = 0
         return specs
 
     def on_transfers_done(self, finished: Sequence[FinishedJob]) -> None:
@@ -739,8 +663,6 @@ class OffloadingStoreConnector(KVStoreConnector):
             )
         if not transfers:
             return
-        if self._held:
-            self._retry_drains = True
         with self._manager.lock:
             result = self._manager.on_step_end(StepEndContext(transfers=transfers))
         if result.stats is not None:
@@ -749,18 +671,8 @@ class OffloadingStoreConnector(KVStoreConnector):
             else:
                 self._stats.aggregate(result.stats)
 
-    def on_schedule_end(self) -> None:
-        with self._manager.lock:
-            self._manager.on_schedule_end(
-                ScheduleEndContext(
-                    new_req_ids=(),
-                    preempted_req_ids=(),
-                    live_plan_req_ids=(),
-                )
-            )
-
     def reset_cache(self) -> bool:
-        if self._in_flight or self._held:
+        if self._in_flight:
             return False
         with self._manager.lock:
             self._manager.reset_cache()
@@ -768,9 +680,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         if self._chunks_being_loaded is not None:
             self._chunks_being_loaded.clear()
         self._next_chunk_idx.clear()
-        self._drain_declines.clear()
-        self._released.clear()
-        self._retry_drains = False
         return True
 
     def get_stats(self) -> "KVConnectorStats | None":

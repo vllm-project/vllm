@@ -69,7 +69,6 @@ class TransferOutcomes(NamedTuple):
 
     finished_loads: set[str]
     failed_loads: set[str]
-    released_requests: set[str]
 
 
 class LookupOutcome(NamedTuple):
@@ -155,38 +154,15 @@ class KVStoreConnector(ABC):
     def on_transfers_done(self, finished: Sequence[FinishedJob]) -> None:
         """Every worker has reported these jobs, in completion order."""
 
-    def on_schedule_end(self) -> None:
-        """Called at the end of a scheduling pass after save offers."""
-        return
-
     def on_request_finished(
         self,
         request: RequestInfo,
         block_hashes: Sequence["BlockHash"],
         resolve_blocks: Callable[[], GPUBlocks],
         num_computed_tokens: int,
-    ) -> tuple[bool, list[JobSpec]]:
-        """Handle request completion before its blocks are freed.
-
-        Returns `(hold_request, final_save_jobs)`. When `hold_request` is True,
-        core keeps the request's blocks alive until `take_released_requests()`
-        releases it (e.g. a declined drain retried after an in-flight store)."""
-        return False, []
-
-    def has_held_requests(self) -> bool:
-        return False
-
-    def take_released_requests(self) -> set[str]:
-        return set()
-
-    def retry_held_saves(
-        self,
-        resolve_request: Callable[
-            [str],
-            tuple[RequestInfo, Sequence["BlockHash"], Callable[[], GPUBlocks]] | None,
-        ],
     ) -> list[JobSpec]:
-        """Offer held finished requests again when capacity may have freed."""
+        """Handle request completion before its blocks are freed and return any
+        final save jobs (whose GPU blocks stay pinned by core until done)."""
         return []
 
     def reset_cache(self) -> bool:

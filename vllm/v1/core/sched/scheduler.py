@@ -4200,8 +4200,8 @@ class Scheduler(SchedulerInterface):
             num_computed_tokens=request.num_computed_tokens,
         )
         if self.kv_v2 is not None:
-            delay_free = self.kv_v2.on_request_finished(request, block_ids)
-            return delay_free, None
+            self.kv_v2.on_request_finished(request, block_ids)
+            return False, None
         assert self.connector is not None
         partial_tail_delay = False
         if finished_partial_tails:
@@ -4469,10 +4469,6 @@ class Scheduler(SchedulerInterface):
             if req is not None and req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
-        for req_id in outcomes.released_requests:
-            logger.debug("Finished sending V2 KV transfer for request %s", req_id)
-            if (req := self.requests.get(req_id)) is not None:
-                self._free_blocks(req)
 
     def _update_from_kv_xfer_finished(self, kv_connector_output: KVConnectorOutput):
         """KV Connector: update the scheduler state based on the output.

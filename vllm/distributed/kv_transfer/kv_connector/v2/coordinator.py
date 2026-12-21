@@ -98,10 +98,6 @@ class KVConnectorV2:
         # Requests with a load plan created during this schedule() pass that
         # have not yet been consumed by prepare_load().
         self._planned_loads: set[str] = set()
-        # Finished requests held by one or more stores for deferred save retry:
-        # request_id -> set[store_name]. Released only when the last holder drops.
-        self._held_requests: dict[str, set[str]] = {}
-        self._released_requests: set[str] = set()
         # Load jobs prepared during schedule() to dispatch at the end of the pass.
         self._pending_load_jobs: list[JobSpec] = []
         # Step number begun for the current schedule() pass, if already started.
@@ -217,7 +213,7 @@ class KVConnectorV2:
         requests: Mapping[str, "Request"],
     ) -> None:
         """Finalize step numbering, stamp zeroed blocks, offer newly computed
-        KV to stores, retry held finished-request drains, and dispatch jobs."""
+        KV to stores, and dispatch jobs."""
         step = (
             self._step_begun if self._step_begun is not None else self.jobs.begin_step()
         )
@@ -238,34 +234,6 @@ class KVConnectorV2:
         if self._planned_loads:
             for req_id in list(self._planned_loads):
                 self.cancel_load_plan(req_id)
-
-        # Retry held finished-request drains BEFORE new active saves so held
-        # requests get priority on freed CPU capacity and release GPU blocks
-        # promptly instead of starving behind continuous traffic.
-        if self._held_requests:
-
-            def resolve_held(req_id: str):
-                req = requests.get(req_id)
-                if req is None:
-                    return None
-                hashed = len(req.block_hashes) * self._hash_block_size
-                computed = min(req.num_computed_tokens, hashed)
-                resolve_blocks = self._lazy_gpu_blocks(
-                    lambda r=req_id, n=req.num_computed_tokens: (
-                        self._kv_cache_manager.get_block_ids_for_computed_tokens(
-                            request_id=r, num_computed_tokens=n
-                        )
-                    )
-                )
-                return (
-                    _make_request_info(req, num_computed_tokens=computed),
-                    req.block_hashes,
-                    resolve_blocks,
-                )
-
-            for store in self._stores.values():
-                if store.has_held_requests():
-                    specs.extend(store.retry_held_saves(resolve_held))
 
         # Offer newly computed KV for scheduled requests (lazy block resolution
         # avoids copying block tables on decode steps with no new chunks).
@@ -289,10 +257,6 @@ class KVConnectorV2:
                     )
                 )
 
-        for store in self._stores.values():
-            store.on_schedule_end()
-
-        self._collect_released_requests()
         self.jobs.dispatch(specs, step=step)
 
     def _on_transfers_done(
@@ -300,28 +264,13 @@ class KVConnectorV2:
     ) -> None:
         self._stores[connector].on_transfers_done(finished)
 
-    def _collect_released_requests(self) -> None:
-        for name, store in self._stores.items():
-            released = store.take_released_requests()
-            if not released:
-                continue
-            for req_id in released:
-                owners = self._held_requests.get(req_id)
-                if owners is None or name not in owners:
-                    continue
-                owners.remove(name)
-                if not owners:
-                    del self._held_requests[req_id]
-                    self._released_requests.add(req_id)
-
     def on_request_finished(
         self,
         request: "Request",
         block_ids: tuple[list[int], ...],
-    ) -> bool:
+    ) -> None:
         """Offer a finished request's final KV to stores before its blocks are
-        freed. Returns True if any store still holds the request for a later
-        drain retry."""
+        freed. Dispatched save jobs pin their own GPU blocks until done."""
         req_id = request.request_id
         self.cancel_load_plan(req_id)
         hashed_tokens = len(request.block_hashes) * self._hash_block_size
@@ -329,24 +278,19 @@ class KVConnectorV2:
         info = _make_request_info(request, num_computed_tokens=num_computed)
         resolve_blocks = self._lazy_gpu_blocks(lambda: block_ids)
 
-        holders: set[str] = set()
         final_specs: list[JobSpec] = []
-        for name, store in self._stores.items():
-            store_hold, store_specs = store.on_request_finished(
-                info,
-                request.block_hashes,
-                resolve_blocks,
-                num_computed,
+        for store in self._stores.values():
+            final_specs.extend(
+                store.on_request_finished(
+                    info,
+                    request.block_hashes,
+                    resolve_blocks,
+                    num_computed,
+                )
             )
-            if store_hold:
-                holders.add(name)
-            final_specs.extend(store_specs)
-        if holders:
-            self._held_requests[req_id] = holders
         if final_specs:
             # Final saves read KV produced by the last dispatched step.
             self.jobs.dispatch(final_specs, step=self.jobs.last_step)
-        return bool(holders)
 
     def cancel_loads(self, request_id: str) -> None:
         self.cancel_load_plan(request_id)
@@ -362,15 +306,11 @@ class KVConnectorV2:
         finished_loads, failed_loads = self.jobs.take_outcomes(
             on_done=self._on_transfers_done
         )
-        self._collect_released_requests()
-        if not (finished_loads or failed_loads or self._released_requests):
+        if not (finished_loads or failed_loads):
             return None
-        released = self._released_requests
-        self._released_requests = set()
         return TransferOutcomes(
             finished_loads=finished_loads,
             failed_loads=failed_loads,
-            released_requests=released,
         )
 
     def num_cancelled_inflight_loads(self) -> int:
@@ -378,15 +318,10 @@ class KVConnectorV2:
 
     def can_wait_for_reports(self) -> bool:
         """Whether the engine can sleep waiting on worker transfer reports."""
-        return self.jobs.has_jobs() and not self._released_requests
+        return self.jobs.has_jobs()
 
     def has_pending_work(self) -> bool:
-        return (
-            self.jobs.has_jobs()
-            or bool(self._held_requests)
-            or bool(self._released_requests)
-            or any(store.has_held_requests() for store in self._stores.values())
-        )
+        return self.jobs.has_jobs()
 
     def can_reset_cache(self) -> bool:
         """Preflight check before mutating GPU or store cache on reset."""

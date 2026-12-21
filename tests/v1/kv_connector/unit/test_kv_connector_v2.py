@@ -49,14 +49,12 @@ from vllm.distributed.kv_transfer.kv_connector.v2.worker import (
     KVConnectorWorkerRuntime,
 )
 from vllm.platforms import current_platform
-from vllm.utils.math_utils import round_up
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.kv_cache_interface import KVCacheStage
-from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
 from vllm.v1.request import RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -80,10 +78,7 @@ class _Store(KVStoreConnector):
         self.lookup_result: LookupOutcome | None = None
         self.load_specs: list[JobSpec] = []
         self.cancelled_plans: list[str] = []
-        self.hold_on_finish: bool = False
         self.finish_specs: list[JobSpec] = []
-        self.held: set[str] = set()
-        self.released: set[str] = set()
 
     def lookup(
         self, request, block_hashes, local_hit_tokens, max_hit_tokens
@@ -112,19 +107,10 @@ class _Store(KVStoreConnector):
 
     def on_request_finished(
         self, request, block_hashes, resolve_blocks, num_computed_tokens
-    ) -> tuple[bool, list[JobSpec]]:
-        if self.hold_on_finish:
-            self.held.add(request.request_id)
+    ) -> list[JobSpec]:
         specs = list(self.finish_specs)
         self.finish_specs = []
-        return self.hold_on_finish, specs
-
-    def has_held_requests(self) -> bool:
-        return bool(self.held)
-
-    def take_released_requests(self) -> set[str]:
-        released, self.released = self.released, set()
-        return released
+        return specs
 
 
 def _open_channel(
@@ -789,11 +775,10 @@ def test_aborted_async_load_clears_computed_tokens(tmp_path):
         channel.close()
 
 
-def test_coordinator_multi_store_release_and_load_plan_guards(tmp_path):
-    """Coordinator tracks finished-request holders per store (releasing only
-    after the last holder drops, even with zero new worker reports, without
-    dropping in-flight save pins), cancels unconsumed load plans at schedule
-    end, and rejects empty load jobs for a positive hit."""
+def test_coordinator_finish_pins_and_load_plan_guards(tmp_path):
+    """Coordinator dispatches final save jobs on request finish whose block
+    pins outlive immediate request release, cancels unconsumed load plans at
+    schedule end, and rejects empty load jobs for a positive hit."""
     OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(tmp_path)
     scheduler = create_scheduler(
         model=str(tmp_path),
@@ -802,51 +787,32 @@ def test_coordinator_multi_store_release_and_load_plan_guards(tmp_path):
     )
     channel, (worker,) = _open_channel(1)
     store_a = _Store("a")
-    store_b = _Store("b")
     kv_v2 = KVConnectorV2(
         scheduler.vllm_config,
         scheduler.kv_cache_config,
         scheduler.kv_cache_manager,
-        {"a": store_a, "b": store_b},
+        {"a": store_a},
     )
     kv_v2.bind(channel)
     scheduler.kv_v2 = kv_v2
     pool = scheduler.kv_cache_manager.block_pool
 
     try:
-        # 1. Both stores hold finished request R; store_a also dispatches a
-        #    final save job whose pin must outlive the request-hold release.
+        # 1. Final save job dispatched on request finish keeps its GPU block
+        #    pinned even though the request itself is freed immediately.
         [req] = create_requests(num_requests=1, num_tokens=32, block_size=16)
         scheduler.add_request(req)
         scheduler.schedule()
         req_blocks = scheduler.kv_cache_manager.get_block_ids(req.request_id)[0]
         assert len(req_blocks) == 2
 
-        store_a.hold_on_finish = True
-        store_b.hold_on_finish = True
         store_a.finish_specs = [
             _save([req_blocks[0]], request_id=req.request_id, connector="a")
         ]
         scheduler.finish_requests([req.request_id], RequestStatus.FINISHED_STOPPED)
         [save_job] = _recv(worker).jobs
-        assert req.request_id in scheduler.requests
-        assert not kv_v2.can_reset_cache()
-
-        # First holder (a) releases + duplicate release: R stays held for b.
-        store_a.held.discard(req.request_id)
-        store_a.released.add(req.request_id)
-        assert kv_v2.take_outcomes() is None
-        store_a.released.add(req.request_id)
-        assert kv_v2.take_outcomes() is None
-        assert req.request_id in scheduler.requests
-
-        # Second holder (b) releases with zero new worker reports: R is freed
-        # once while the in-flight save job still pins req_blocks[0].
-        store_b.held.discard(req.request_id)
-        store_b.released.add(req.request_id)
-        scheduler.apply_kv_transfer_reports()
         assert req.request_id not in scheduler.requests
-        assert kv_v2.take_outcomes() is None
+        assert not kv_v2.can_reset_cache()
         assert pool.blocks[req_blocks[0]].ref_cnt == 1
 
         # Complete the final save job: block pin drops cleanly.
@@ -1044,13 +1010,10 @@ def test_v2_offloading_store_chunked_load_and_max_load_tokens(tmp_path):
         store.shutdown()
 
 
-def test_v2_offloading_prompt_only_preemption_and_oversized_drain(tmp_path):
+def test_v2_offloading_prompt_only_and_restart(tmp_path):
     """V2 OffloadingStoreConnector honors `offload_prompt_only` without
-    resolving block tables on decode, resets save cursors on preemption, and
-    releases finished drains when a prompt exceeds CPU cache capacity."""
-    sched, page_bytes = _make_offloading_scheduler(
-        tmp_path, {"cpu_bytes_to_use": 1 << 20}
-    )
+    resolving block tables on decode and resets save cursors on restart."""
+    sched, _ = _make_offloading_scheduler(tmp_path, {"cpu_bytes_to_use": 1 << 20})
     store = OffloadingStoreConnector(
         "OffloadingConnector", sched.vllm_config, sched.kv_cache_config
     )
@@ -1090,48 +1053,6 @@ def test_v2_offloading_prompt_only_preemption_and_oversized_drain(tmp_path):
         assert len(store.prepare_save(prefill_info, hashes, resolve_blocks, 32)) == 1
     finally:
         store.shutdown()
-
-    # Finished request larger than CPU cache (2 chunks vs 1-chunk cache) must
-    # release once the sole in-flight chunk finishes instead of leaking blocks.
-    one_chunk_bytes = round_up(page_bytes, CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT)
-    sched_small, _ = _make_offloading_scheduler(
-        tmp_path, {"cpu_bytes_to_use": one_chunk_bytes}
-    )
-    store_small = OffloadingStoreConnector(
-        "OffloadingConnector", sched_small.vllm_config, sched_small.kv_cache_config
-    )
-    assert store_small._spec.num_chunks == 1
-    try:
-        hashes = [BlockHash(b"s0"), BlockHash(b"s1")]
-        info = RequestInfo(
-            request_id="rbig",
-            num_prompt_tokens=32,
-            num_tokens=32,
-            num_computed_tokens=32,
-        )
-        store_small.on_new_request(info)
-        resolve_big = lambda: GPUBlocks([GroupBlocks(0, 0, [1, 2])])  # noqa: E731
-        specs = store_small.prepare_save(info, hashes, resolve_big, 32)
-        assert len(specs) == 1
-        hold, final_specs = store_small.on_request_finished(
-            info, hashes, resolve_big, 32
-        )
-        assert hold and final_specs == []
-
-        job = TransferJob(
-            1, specs[0].connector, specs[0].request_id, specs[0].src, specs[0].dst, 1
-        )
-        store_small.on_transfers_done([FinishedJob(job, True)])
-        assert (
-            store_small.retry_held_saves(
-                lambda rid: (info, hashes, resolve_big) if rid == "rbig" else None
-            )
-            == []
-        )
-        assert not store_small.has_held_requests()
-        assert store_small.take_released_requests() == {"rbig"}
-    finally:
-        store_small.shutdown()
 
 
 def test_concurrent_shared_prefix_deduplicates_v2_cpu_load(tmp_path):
