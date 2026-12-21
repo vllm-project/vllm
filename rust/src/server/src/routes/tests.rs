@@ -14687,7 +14687,11 @@ async fn collective_rpc_route_sends_expected_utility_call_and_returns_results() 
 }
 
 async fn admin_app_with_utility_replies(
-    calls: Vec<(&'static str, serde_json::Value, serde_json::Value)>,
+    calls: Vec<(
+        &'static str,
+        serde_json::Value,
+        Result<serde_json::Value, String>,
+    )>,
 ) -> (axum::Router, MockEngineTask) {
     test_admin_app_with_engine_script(move |dealer, push| {
         boxed_test_future(async move {
@@ -14699,7 +14703,19 @@ async fn admin_app_with_utility_replies(
                 assert_eq!(request.method_name, method);
                 assert_eq!(request.args, rmpv::ext::to_value(args).unwrap());
                 let call_id = request.call_id.as_u64().expect("call id");
-                send_outputs(push, utility_outputs(call_id, utility_result_value(reply))).await;
+                let outputs = match reply {
+                    Ok(value) => utility_outputs(call_id, utility_result_value(value)),
+                    Err(message) => UtilityCallOutput {
+                        output: UtilityOutput {
+                            call_id: call_id.into(),
+                            failure_message: Some(message),
+                            result: None,
+                        },
+                        ..Default::default()
+                    }
+                    .into(),
+                };
+                send_outputs(push, outputs).await;
             }
         })
     })
@@ -14712,45 +14728,61 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
     let conflict = "Missing resident draft model";
     let sleep_conflict = "Cannot reset weights while weight memory is asleep.";
     let recovery_note = "In distributed runs, other workers may already have reset their weights. Keep inference paused until all affected weights are restored.";
+    let multiproc_conflict = format!(
+        "Call to collective_rpc method failed: Worker failed with error 'Weight checker conflict: {conflict}', please check the stack trace above for the root cause"
+    );
+    let direct_sleep_conflict =
+        format!("Call to collective_rpc method failed: Weight checker conflict: {sleep_conflict}");
     let (mut app, engine_task) = admin_app_with_utility_replies(vec![
         (
-            "compute_weight_checksums",
-            json!(["target"]),
-            json!([
-                {"status": "ok", "checksums": {"tp0:a": "1"}},
-                {"status": "ok", "checksums": {"tp1:a": "2"}}
-            ]),
+            "collective_rpc",
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            Ok(json!([{"tp0:a": "1"}, {"tp1:a": "2"}])),
         ),
         (
-            "compute_weight_checksums",
-            json!(["draft"]),
-            json!([{"status": "ok", "checksums": {"draft:tp0:a": "1"}}]),
+            "collective_rpc",
+            json!(["compute_weight_checksums", null, ["draft"], {}]),
+            Ok(json!([{"draft:tp0:a": "1"}])),
         ),
         (
-            "compute_weight_checksums",
-            json!(["both"]),
-            json!([{"status": "ok", "checksums": {"tp0:a": "1", "draft:tp0:a": "2"}}]),
-        ),
-        ("reset_weights", json!(["target"]), json!({"status": "ok"})),
-        ("reset_weights", json!(["target"]), json!({"status": "ok"})),
-        ("reset_weights", json!(["draft"]), json!({"status": "ok"})),
-        (
-            "reset_weights",
-            json!(["both"]),
-            json!({"status": "conflict", "error": conflict}),
+            "collective_rpc",
+            json!(["compute_weight_checksums", null, ["both"], {}]),
+            Ok(json!([{"tp0:a": "1", "draft:tp0:a": "2"}])),
         ),
         (
-            "reset_weights",
-            json!(["target"]),
-            json!({"status": "conflict", "error": format!("{sleep_conflict} {recovery_note}")}),
+            "collective_rpc",
+            json!(["reset_weights", null, ["target"], {}]),
+            Ok(json!([null])),
         ),
         (
-            "compute_weight_checksums",
-            json!(["both"]),
-            json!([
-                {"status": "ok", "checksums": {"tp0:a": "1"}},
-                {"status": "conflict", "error": conflict}
-            ]),
+            "collective_rpc",
+            json!(["reset_weights", null, ["target"], {}]),
+            Ok(json!([null])),
+        ),
+        (
+            "collective_rpc",
+            json!(["reset_weights", null, ["draft"], {}]),
+            Ok(json!([null])),
+        ),
+        (
+            "collective_rpc",
+            json!(["reset_weights", null, ["both"], {}]),
+            Err(multiproc_conflict.clone()),
+        ),
+        (
+            "collective_rpc",
+            json!(["reset_weights", null, ["target"], {}]),
+            Err(direct_sleep_conflict),
+        ),
+        (
+            "collective_rpc",
+            json!(["compute_weight_checksums", null, ["both"], {}]),
+            Err(multiproc_conflict),
+        ),
+        (
+            "collective_rpc",
+            json!(["reset_weights", null, ["target"], {}]),
+            Err("Call to collective_rpc method failed: CUDA out of memory".to_string()),
         ),
     ])
     .await;
@@ -14813,6 +14845,8 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(body["error"]["message"], expected_error);
     }
+    let (status, _) = post_json(&mut app, "/weight_checker", json!({"action": "reset"})).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     engine_task.abort_and_join().await;
 }
 
@@ -14823,12 +14857,12 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         (
             "collective_rpc",
             json!(["finish_weight_update", null, [], {}]),
-            json!([null]),
+            Ok(json!([null])),
         ),
         (
-            "compute_weight_checksums",
-            json!(["target"]),
-            json!([{"status": "ok", "checksums": {"tp0:a": "1"}}]),
+            "collective_rpc",
+            json!(["compute_weight_checksums", null, ["target"], {}]),
+            Ok(json!([{"tp0:a": "1"}])),
         ),
     ])
     .await;

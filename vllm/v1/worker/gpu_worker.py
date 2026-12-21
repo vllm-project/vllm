@@ -78,6 +78,7 @@ from vllm.model_executor.model_loader.base_loader import (
     unbind_model_loader,
 )
 from vllm.model_executor.model_loader.reload.staging import mark_staging_thread
+from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.model_executor.model_loader.weight_utils import (
     release_checkpoint_page_cache,
 )
@@ -120,11 +121,6 @@ from vllm.utils.torch_utils import (
 from vllm.utils.vmm_driver import vmm_unavailable_reason
 from vllm.v1.attention.backends.utils import record_kv_cache_layout
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-from vllm.v1.engine import (
-    WeightCheckerModel,
-    WeightChecksumsResult,
-    WeightResetResult,
-)
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
@@ -283,6 +279,7 @@ class Worker(WorkerBase):
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
+        self._weights_asleep = False
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
@@ -371,6 +368,7 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
+        self._weights_asleep = True
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
 
@@ -393,6 +391,8 @@ class Worker(WorkerBase):
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         self.sleep_mode_backend.resume(tags)
+        if tags is None or "weights" in tags:
+            self._weights_asleep = False
         wake_kv_cache = tags is None or "kv_cache" in tags
         # Back the extensible KV cache before the connector re-registers it.
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
@@ -416,6 +416,8 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None and "kv_cache" in tags:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.discard(tags)
+        if "weights" in tags:
+            self._weights_asleep = True
 
     def checkpoint_prepare(self) -> None:
         # Connectors are created after the communicators, so release them first.
@@ -433,33 +435,11 @@ class Worker(WorkerBase):
 
     def compute_weight_checksums(
         self, model: WeightCheckerModel = "target"
-    ) -> WeightChecksumsResult:
-        return compute_worker_weight_checksums(
-            model,
-            self.parallel_config,
-            self.speculative_config,
-            self.get_model(),
-            self.get_draft_model(),
-            weight_update_in_progress=(
-                self._weight_update_active or self.has_incomplete_weight_update()
-            ),
-        )
+    ) -> dict[str, str]:
+        return compute_worker_weight_checksums(self, model)
 
-    def reset_weights(self, model: WeightCheckerModel = "target") -> WeightResetResult:
-        result = reset_worker_weights(
-            model,
-            self.parallel_config,
-            self.speculative_config,
-            self.get_model(),
-            self.get_draft_model(),
-            supports_draft_weight_updates=self.supports_draft_weight_updates(),
-            weight_update_in_progress=(
-                self._weight_update_active or self.has_incomplete_weight_update()
-            ),
-        )
-        if result["status"] == "ok":
-            self.synchronize_device()
-        return result
+    def reset_weights(self, model: WeightCheckerModel = "target") -> None:
+        reset_worker_weights(self, model)
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
         if tag == "kv_cache" and self.vllm_config.cache_config.kv_cache_host_pinned:
@@ -1473,36 +1453,37 @@ class Worker(WorkerBase):
     def get_draft_model(self) -> nn.Module | None:
         return self.model_runner.get_draft_model()
 
+    def _has_resident_draft_config(self) -> bool:
+        spec = self.speculative_config
+        return (
+            spec is not None
+            and spec.draft_model_config is not None
+            and not spec.prefill_context_kv_only
+        )
+
+    def _resident_draft(self) -> nn.Module | None:
+        return self.get_draft_model() if self._has_resident_draft_config() else None
+
     def supports_draft_weight_updates(self) -> bool:
         engine = self.weight_transfer_engine
-        speculative_config = self.speculative_config
         return (
             engine is not None
             and engine.supports_draft_weight_update
-            and self.model_runner.get_draft_model() is not None
-            and speculative_config is not None
-            and speculative_config.draft_model_config is not None
-            and not speculative_config.prefill_context_kv_only
+            and self._resident_draft() is not None
         )
 
     def _set_draft_weight_update_target(self) -> None:
         assert self.weight_transfer_engine is not None
-
-        draft_model = self.get_draft_model()
+        draft_model = self._resident_draft()
         if draft_model is None:
             raise RuntimeError(
-                "Draft model weight update requested, but no draft model is configured."
+                "Draft model weight update requested, but no resident draft model "
+                "is configured."
             )
-
-        speculative_config = self.speculative_config
-        if speculative_config is None or speculative_config.draft_model_config is None:
-            raise RuntimeError(
-                "Draft model weight update requested, but no draft model "
-                "config is configured."
-            )
-
+        assert self.speculative_config is not None
+        assert self.speculative_config.draft_model_config is not None
         self.weight_transfer_engine.set_weight_update_target(
-            draft_model, speculative_config.draft_model_config
+            draft_model, self.speculative_config.draft_model_config
         )
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:

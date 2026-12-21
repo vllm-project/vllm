@@ -5,7 +5,7 @@ import enum
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal
 
 import msgspec
 import numpy as np
@@ -32,39 +32,6 @@ from vllm.v1.serial_utils import UtilityResult
 # - "wait": Wait for in-flight requests to complete before pausing.
 # - "keep": Freeze requests in queue; they resume on resume_generation().
 PauseMode = Literal["abort", "wait", "keep"]
-WeightCheckerModel = Literal["target", "draft", "both"]
-
-
-class WeightCheckerConflict(TypedDict):
-    status: Literal["conflict"]
-    error: str
-
-
-class WeightChecksumsOk(TypedDict):
-    status: Literal["ok"]
-    checksums: dict[str, str]
-
-
-WeightChecksumsResult = WeightChecksumsOk | WeightCheckerConflict
-
-
-class WeightResetOk(TypedDict):
-    status: Literal["ok"]
-
-
-WeightResetResult = WeightResetOk | WeightCheckerConflict
-
-DISTRIBUTED_RESET_CONFLICT_NOTE = (
-    "In distributed runs, other workers may already have reset their weights. "
-    "Keep inference paused until all affected weights are restored."
-)
-
-
-def format_reset_conflict(error: str) -> WeightCheckerConflict:
-    if DISTRIBUTED_RESET_CONFLICT_NOTE not in error:
-        error = f"{error} {DISTRIBUTED_RESET_CONFLICT_NOTE}"
-    return {"status": "conflict", "error": error}
-
 
 # These are possible values of RequestOutput.finish_reason,
 # so form part of the external API.

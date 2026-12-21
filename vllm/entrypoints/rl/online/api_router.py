@@ -17,7 +17,11 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.rl.online.metrics import weight_operation_metrics
 from vllm.logger import init_logger
-from vllm.v1.engine import PauseMode, WeightCheckerModel
+from vllm.model_executor.model_loader.weight_checksum import (
+    WeightCheckerModel,
+    extract_weight_checker_conflict,
+)
+from vllm.v1.engine import PauseMode
 
 logger = init_logger(__name__)
 
@@ -250,6 +254,12 @@ async def weight_info(raw_request: Request):
     return JSONResponse(content={"weight_version": weight_version})
 
 
+DISTRIBUTED_RESET_CONFLICT_NOTE = (
+    "In distributed runs, other workers may already have reset their weights. "
+    "Keep inference paused until all affected weights are restored."
+)
+
+
 class WeightCheckerRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -267,11 +277,15 @@ async def weight_checker(
     action, model, baseline = body.action, body.model, body.baseline
     client = engine_client(raw_request)
     if action == "reset":
-        result = await client.reset_weights(model)
-        if result["status"] == "conflict":
-            raise HTTPException(
-                status_code=HTTPStatus.CONFLICT.value, detail=result["error"]
-            )
+        try:
+            await client.collective_rpc("reset_weights", args=(model,))
+        except Exception as exc:
+            if (conflict := extract_weight_checker_conflict(exc)) is not None:
+                raise HTTPException(
+                    status_code=HTTPStatus.CONFLICT.value,
+                    detail=f"{conflict} {DISTRIBUTED_RESET_CONFLICT_NOTE}",
+                ) from exc
+            raise
         return JSONResponse(content={"status": "reset"})
     if action == "compare" and baseline is None:
         raise HTTPException(
@@ -289,14 +303,17 @@ async def weight_checker(
 async def _weight_checksums(
     client: EngineClient, model: WeightCheckerModel = "target"
 ) -> dict[str, str]:
-    checksums: dict[str, str] = {}
-    for worker_result in await client.compute_weight_checksums(model):
-        if worker_result["status"] == "conflict":
+    try:
+        workers = await client.compute_weight_checksums(model)
+    except Exception as exc:
+        if (conflict := extract_weight_checker_conflict(exc)) is not None:
             raise HTTPException(
                 status_code=HTTPStatus.CONFLICT.value,
-                detail=worker_result["error"],
-            )
-        worker_checksums = worker_result["checksums"]
+                detail=conflict,
+            ) from exc
+        raise
+    checksums: dict[str, str] = {}
+    for worker_checksums in workers:
         if duplicates := checksums.keys() & worker_checksums.keys():
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,

@@ -6,12 +6,13 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::utils::Json;
 use crate::utils::utility_call_error;
-use vllm_engine_core_client::EngineCoreClient;
+use vllm_engine_core_client::{EngineCoreClient, Error as EngineCoreClientError};
 
 // Require strings: externally tagged enums also accept objects like {"reset": null}.
 #[derive(Debug, Deserialize)]
@@ -116,34 +117,32 @@ impl<'de> Deserialize<'de> for WeightCheckerRequest {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum WorkerChecksums {
-    Ok { checksums: BTreeMap<String, String> },
-    Conflict { error: String },
-}
-
+const WEIGHT_CHECKER_CONFLICT_PREFIX: &str = "Weight checker conflict: ";
+const MULTIPROC_ERROR_SUFFIX: &str = "', please check the stack trace above for the root cause";
 const DISTRIBUTED_RESET_CONFLICT_NOTE: &str = "In distributed runs, other workers may already have reset their weights. Keep inference paused until all affected weights are restored.";
 
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum WeightResetResult {
-    Ok,
-    Conflict { error: String },
+fn extract_weight_checker_conflict(error: &EngineCoreClientError) -> Option<String> {
+    match error {
+        EngineCoreClientError::UtilityCallFailed { message, .. } => {
+            let (_, tail) = message.split_once(WEIGHT_CHECKER_CONFLICT_PREFIX)?;
+            let reason = tail.lines().next().unwrap_or(tail);
+            Some(reason.strip_suffix(MULTIPROC_ERROR_SUFFIX).unwrap_or(reason).to_string())
+        }
+        EngineCoreClientError::Shared(inner) => extract_weight_checker_conflict(inner),
+        _ => None,
+    }
 }
 
-fn check_reset_results(results: Vec<WeightResetResult>) -> Result<(), ApiError> {
-    for result in results {
-        if let WeightResetResult::Conflict { error } = result {
-            let message = if error.contains(DISTRIBUTED_RESET_CONFLICT_NOTE) {
-                error
-            } else {
-                format!("{error} {DISTRIBUTED_RESET_CONFLICT_NOTE}")
-            };
-            return Err(ApiError::Conflict { message });
-        }
+fn weight_checker_error(method: &str, error: EngineCoreClientError, is_reset: bool) -> ApiError {
+    if let Some(reason) = extract_weight_checker_conflict(&error) {
+        let message = if is_reset {
+            format!("{reason} {DISTRIBUTED_RESET_CONFLICT_NOTE}")
+        } else {
+            reason
+        };
+        return ApiError::Conflict { message };
     }
-    Ok(())
+    utility_call_error(method, error)
 }
 
 #[derive(Serialize)]
@@ -183,11 +182,15 @@ pub async fn weight_checker(
             }
         }
         WeightCheckerAction::Reset => {
-            let results: Vec<WeightResetResult> = client
-                .call_utility("reset_weights", (body.model.as_str(),))
+            client
+                .collective_rpc(
+                    "reset_weights",
+                    None,
+                    vec![JsonValue::String(body.model.as_str().to_string())],
+                    BTreeMap::<String, JsonValue>::new(),
+                )
                 .await
-                .map_err(|error| utility_call_error("reset_weights", error))?;
-            check_reset_results(results)?;
+                .map_err(|error| weight_checker_error("reset_weights", error, true))?;
             WeightCheckerResponse::Reset { status: "reset" }
         }
     };
@@ -199,18 +202,20 @@ pub(crate) async fn weight_checksums(
     client: &EngineCoreClient,
     model: WeightCheckerModel,
 ) -> Result<BTreeMap<String, String>, ApiError> {
-    let results: Vec<Vec<WorkerChecksums>> = client
-        .call_utility("compute_weight_checksums", (model.as_str(),))
+    let workers = client
+        .collective_rpc(
+            "compute_weight_checksums",
+            None,
+            vec![JsonValue::String(model.as_str().to_string())],
+            BTreeMap::<String, JsonValue>::new(),
+        )
         .await
-        .map_err(|error| utility_call_error("compute_weight_checksums", error))?;
+        .map_err(|error| weight_checker_error("compute_weight_checksums", error, false))?;
     let mut checksums = BTreeMap::new();
-    for worker in results.into_iter().flatten() {
-        let worker = match worker {
-            WorkerChecksums::Ok { checksums } => checksums,
-            WorkerChecksums::Conflict { error } => {
-                return Err(ApiError::Conflict { message: error });
-            }
-        };
+    for worker in workers {
+        let worker: BTreeMap<String, String> = rmpv::ext::from_value(worker).map_err(|error| {
+            ApiError::server_error(format!("invalid weight checksums: {error}"))
+        })?;
         for (key, digest) in worker {
             if checksums.contains_key(&key) {
                 return Err(ApiError::server_error(format!(
@@ -243,47 +248,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn check_reset_results_handles_distributed_conflicts_without_duplicating_note() {
-        assert!(check_reset_results(vec![WeightResetResult::Ok, WeightResetResult::Ok]).is_ok());
-
-        for (results, reason) in [
-            (
-                vec![
-                    WeightResetResult::Ok,
-                    WeightResetResult::Conflict {
-                        error: "Missing resident draft model".to_string(),
-                    },
-                ],
-                "Missing resident draft model",
+    fn weight_checker_error_maps_conflicts_and_preserves_server_errors() {
+        let reason = "Cannot reset weights while weight memory is asleep.";
+        for message in [
+            format!(
+                "Call to collective_rpc method failed: {WEIGHT_CHECKER_CONFLICT_PREFIX}{reason}"
             ),
-            (
-                vec![
-                    WeightResetResult::Conflict {
-                        error: "Cannot reset weights while weight memory is asleep.".to_string(),
-                    },
-                    WeightResetResult::Ok,
-                ],
-                "Cannot reset weights while weight memory is asleep.",
-            ),
-            (
-                vec![WeightResetResult::Conflict {
-                    error: format!(
-                        "Cannot reset weights while weight memory is asleep. {DISTRIBUTED_RESET_CONFLICT_NOTE}"
-                    ),
-                }],
-                "Cannot reset weights while weight memory is asleep.",
+            format!(
+                "Call to collective_rpc method failed: Worker failed with error '{WEIGHT_CHECKER_CONFLICT_PREFIX}{reason}{MULTIPROC_ERROR_SUFFIX}"
             ),
         ] {
-            let err = check_reset_results(results).unwrap_err();
-            match err {
+            let make_err = || EngineCoreClientError::UtilityCallFailed {
+                method: "collective_rpc".to_string(),
+                call_id: 1_u64.into(),
+                message: message.clone(),
+            };
+            match weight_checker_error("reset_weights", make_err(), true) {
                 ApiError::Conflict { message } => {
                     assert_eq!(
                         message,
                         format!("{reason} {DISTRIBUTED_RESET_CONFLICT_NOTE}")
                     );
                 }
-                other => panic!("expected conflict, got {other:?}"),
+                other => panic!("expected conflict for reset, got {other:?}"),
+            }
+            match weight_checker_error(
+                "compute_weight_checksums",
+                EngineCoreClientError::Shared(Arc::new(make_err())),
+                false,
+            ) {
+                ApiError::Conflict { message } => assert_eq!(message, reason),
+                other => panic!("expected conflict for checksum, got {other:?}"),
             }
         }
+
+        let server_err = EngineCoreClientError::UtilityCallFailed {
+            method: "collective_rpc".to_string(),
+            call_id: 2_u64.into(),
+            message: "Call to collective_rpc method failed: CUDA out of memory".to_string(),
+        };
+        assert!(matches!(
+            weight_checker_error("reset_weights", server_err, true),
+            ApiError::ServerError { .. }
+        ));
     }
 }

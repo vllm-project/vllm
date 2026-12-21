@@ -241,19 +241,11 @@ def test_dplb_weight_checksums_gather_every_engine(model):
 
     async def call_utility(method, *args, engine):
         assert (method, args) == ("compute_weight_checksums", (model,))
-        return [
-            {"status": "ok", "checksums": {f"dp{engine[0]}:tp{tp}:w": "x"}}
-            for tp in (0, 1)
-        ]
+        return [{f"dp{engine[0]}:tp{tp}:w": "x"} for tp in (0, 1)]
 
     client._call_utility_async = call_utility  # type: ignore[method-assign]
     workers = asyncio.run(client.compute_weight_checksums_async(model))
-    assert [
-        key
-        for worker in workers
-        if worker["status"] == "ok"
-        for key in worker["checksums"]
-    ] == [
+    assert [key for worker in workers for key in worker] == [
         "dp0:tp0:w",
         "dp0:tp1:w",
         "dp1:tp0:w",
@@ -262,83 +254,34 @@ def test_dplb_weight_checksums_gather_every_engine(model):
 
 
 @pytest.mark.parametrize(
-    "replies, expected",
-    [
-        (
-            [{"status": "ok"}, {"status": "ok"}],
-            {"status": "ok"},
-        ),
-        (
-            [
-                {"status": "ok"},
-                {"status": "conflict", "error": "Missing resident draft model"},
-            ],
-            {
-                "status": "conflict",
-                "error": (
-                    "Missing resident draft model "
-                    "In distributed runs, other workers may already have "
-                    "reset their weights. Keep inference paused until all "
-                    "affected weights are restored."
-                ),
-            },
-        ),
-        (
-            [
-                {
-                    "status": "conflict",
-                    "error": "Cannot reset weights while weight memory is asleep.",
-                },
-                {"status": "ok"},
-            ],
-            {
-                "status": "conflict",
-                "error": (
-                    "Cannot reset weights while weight memory is asleep. "
-                    "In distributed runs, other workers may already have "
-                    "reset their weights. Keep inference paused until all "
-                    "affected weights are restored."
-                ),
-            },
-        ),
-        (
-            [
-                {
-                    "status": "conflict",
-                    "error": (
-                        "Cannot reset weights while weight memory is asleep. "
-                        "In distributed runs, other workers may already have "
-                        "reset their weights. Keep inference paused until all "
-                        "affected weights are restored."
-                    ),
-                },
-                {"status": "ok"},
-            ],
-            {
-                "status": "conflict",
-                "error": (
-                    "Cannot reset weights while weight memory is asleep. "
-                    "In distributed runs, other workers may already have "
-                    "reset their weights. Keep inference paused until all "
-                    "affected weights are restored."
-                ),
-            },
-        ),
-    ],
+    "fail_engine",
+    [None, 0, 1],
 )
-def test_dplb_reset_sends_the_selection_to_every_engine(replies, expected):
-    """A reset must reach every engine and preserve distributed recovery guidance."""
+def test_dplb_reset_sends_the_selection_to_every_engine(fail_engine):
+    """A collective_rpc reset must reach every engine and propagate any conflict."""
     client = _make_dplb_client(num_engines=2)
     calls = []
 
     async def call_utility(method, *args, engine):
         calls.append((method, args, engine))
-        return replies[client.core_engines.index(engine)]
+        if client.core_engines.index(engine) == fail_engine:
+            raise Exception(
+                "Call to collective_rpc method failed: "
+                "Weight checker conflict: Missing resident draft model"
+            )
+        return [None]
 
     client._call_utility_async = call_utility  # type: ignore[method-assign]
-    assert asyncio.run(client.reset_weights_async("both")) == expected
+    if fail_engine is None:
+        assert asyncio.run(
+            client.collective_rpc_async("reset_weights", args=("both",))
+        ) == [None]
+    else:
+        with pytest.raises(Exception, match="Missing resident draft model"):
+            asyncio.run(client.collective_rpc_async("reset_weights", args=("both",)))
     assert calls == [
-        ("reset_weights", ("both",), engine) for engine in client.core_engines
+        ("collective_rpc", ("reset_weights", None, ("both",), None), engine)
+        for engine in client.core_engines
     ]
 
 

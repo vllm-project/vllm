@@ -40,8 +40,8 @@ from vllm.distributed.weight_transfer import (
     WeightTransferTrainerFactory,
 )
 from vllm.distributed.weight_transfer.ipc_engine import IPCTrainerInitInfo
+from vllm.entrypoints.rl.online.api_router import DISTRIBUTED_RESET_CONFLICT_NOTE
 from vllm.platforms import current_platform
-from vllm.v1.engine import DISTRIBUTED_RESET_CONFLICT_NOTE
 
 
 def weight_checker(

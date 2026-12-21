@@ -63,9 +63,6 @@ from vllm.v1.engine import (
     EngineHealthState,
     KVCacheGroupMetadata,
     PauseMode,
-    WeightCheckerModel,
-    WeightChecksumsResult,
-    WeightResetResult,
 )
 from vllm.v1.engine.admission_control import SharedAdmissionStats
 from vllm.v1.engine.core_client import EngineCoreClient
@@ -1389,14 +1386,9 @@ class AsyncLLM(EngineClient):
         return await self.engine_core.is_sleeping_async()
 
     async def compute_weight_checksums(
-        self, model: WeightCheckerModel = "target"
-    ) -> list[WeightChecksumsResult]:
+        self, model: str = "target"
+    ) -> list[dict[str, str]]:
         return await self.engine_core.compute_weight_checksums_async(model)
-
-    async def reset_weights(
-        self, model: WeightCheckerModel = "target"
-    ) -> WeightResetResult:
-        return await self.engine_core.reset_weights_async(model)
 
     async def add_lora(self, lora_request: LoRARequest) -> bool:
         """Load a new LoRA adapter into the engine for future requests."""

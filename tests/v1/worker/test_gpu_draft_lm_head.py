@@ -29,7 +29,6 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
 from vllm.v1.worker import weight_checker as worker_weight_checker
 from vllm.v1.worker.gpu_worker import Worker
-from vllm.v1.worker.weight_checker import reset_worker_weights
 
 # Not a multiple of the vocab padding, so the head has padded rows.
 VOCAB, HIDDEN = 4000, 512
@@ -247,20 +246,6 @@ def test_draft_reset_recovers_quantized_head_without_loading_source(
         target_model_config=model_config,
         target_parallel_config=ParallelConfig(),
     )
-    assert reset_worker_weights(
-        "draft",
-        default_vllm_config.parallel_config,
-        spec,
-        target,
-        drafter,
-        supports_draft_weight_updates=True,
-    ) == {"status": "ok"}
-    assert (
-        compute_tensor_digests(drafter)["lm_head.weight"]
-        != draft_before["lm_head.weight"]
-    )
-    assert compute_tensor_digests(target) == target_before
-
     worker = _draft_update_worker(
         default_vllm_config,
         drafter,
@@ -270,6 +255,19 @@ def test_draft_reset_recovers_quantized_head_without_loading_source(
         ),
         finish_weight_update=lambda: finalize_layerwise_reload(drafter, None),
     )
+    worker.parallel_config = default_vllm_config.parallel_config
+    worker.speculative_config = spec
+    worker._weights_asleep = False
+    worker.model_runner = SimpleNamespace(
+        get_model=lambda: target, get_draft_model=lambda: drafter
+    )
+    worker.reset_weights("draft")
+    assert (
+        compute_tensor_digests(drafter)["lm_head.weight"]
+        != draft_before["lm_head.weight"]
+    )
+    assert compute_tensor_digests(target) == target_before
+
     worker.start_draft_weight_update()
     worker.update_weights({})
     worker.finish_weight_update()

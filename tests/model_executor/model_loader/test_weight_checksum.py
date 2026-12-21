@@ -13,17 +13,14 @@ from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.model_executor import parameter
 from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import (
+    WeightCheckerConflictError,
     compute_tensor_digests,
+    extract_weight_checker_conflict,
     has_weight_data,
     zero_weights,
 )
-from vllm.v1.engine import DISTRIBUTED_RESET_CONFLICT_NOTE
-from vllm.v1.engine.core import EngineCore
 from vllm.v1.worker import weight_checker as worker_weight_checker
-from vllm.v1.worker.weight_checker import (
-    compute_worker_weight_checksums,
-    reset_worker_weights,
-)
+from vllm.v1.worker.gpu_worker import Worker
 
 pytestmark = pytest.mark.cpu_test
 
@@ -106,10 +103,40 @@ def test_zero_weights_preserves_shared_parameters():
     assert compute_tensor_digests(draft) == draft_digests
 
 
-def _patch_dist_groups(monkeypatch) -> None:
-    group = SimpleNamespace(rank_in_group=0, is_last_rank=True)
+def _patch_dist_groups(monkeypatch, *, is_last_rank: bool = True) -> None:
+    group = SimpleNamespace(rank_in_group=0, is_last_rank=is_last_rank)
     for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
         monkeypatch.setattr(worker_weight_checker, name, lambda: group)
+
+
+def _make_worker(
+    parallel_config: ParallelConfig,
+    speculative_config: SpeculativeConfig | None,
+    target_model: nn.Module,
+    draft_model: nn.Module | None = None,
+    *,
+    supports_draft_weight_update: bool = False,
+    weight_update_active: bool = False,
+    incomplete_weight_update: bool = False,
+    weights_asleep: bool = False,
+) -> Worker:
+    worker = object.__new__(Worker)
+    worker.parallel_config = parallel_config
+    worker.speculative_config = speculative_config
+    worker.model_runner = SimpleNamespace(
+        get_model=lambda: target_model,
+        get_draft_model=lambda: draft_model,
+    )
+    worker.weight_transfer_engine = (
+        SimpleNamespace(supports_draft_weight_update=True)
+        if supports_draft_weight_update
+        else None
+    )
+    worker._weight_update_active = weight_update_active
+    worker._incomplete_weight_updates = {False} if incomplete_weight_update else set()
+    worker._weights_asleep = weights_asleep
+    worker.synchronize_device = lambda: None
+    return worker
 
 
 def _draft_spec_config(tmp_path, *, prefill_context_kv_only: bool = False):
@@ -146,15 +173,22 @@ def test_dense_dp_replicas_get_distinct_key_prefixes(tmp_path, monkeypatch):
         pc = ParallelConfig(data_parallel_size=2, data_parallel_rank=dp_rank)
         # Dense DP resets data_parallel_rank to 0 in each engine.
         pc.reconfigure_for_independent_dp_rank()
-        t = compute_worker_weight_checksums("target", pc, spec, model, draft)
-        d = compute_worker_weight_checksums("draft", pc, spec, model, draft)
-        b = compute_worker_weight_checksums("both", pc, spec, model, draft)
-        assert t["status"] == "ok"
-        assert d["status"] == "ok"
-        assert b["status"] == "ok"
-        assert b["checksums"] == {**t["checksums"], **d["checksums"]}
-        keys.extend(t["checksums"])
+        worker = _make_worker(pc, spec, model, draft)
+        t = worker.compute_weight_checksums("target")
+        d = worker.compute_weight_checksums("draft")
+        b = worker.compute_weight_checksums("both")
+        assert b == {**t, **d}
+        keys.extend(t)
     assert keys == ["dp0:pp0:pcp0:tp0:weight", "dp1:pp0:pcp0:tp0:weight"]
+
+    # Non-last PP stages carry no draft model and skip draft digests without conflict.
+    _patch_dist_groups(monkeypatch, is_last_rank=False)
+    pp2 = ParallelConfig(pipeline_parallel_size=2, nnodes=2)
+    worker = _make_worker(pp2, spec, model, None)
+    assert worker.compute_weight_checksums("draft") == {}
+    assert worker.compute_weight_checksums("both") == worker.compute_weight_checksums(
+        "target"
+    )
 
 
 def test_weight_checker_conflict_guards_preserve_weights(tmp_path, monkeypatch):
@@ -172,93 +206,97 @@ def test_weight_checker_conflict_guards_preserve_weights(tmp_path, monkeypatch):
     empty.weight = nn.Parameter(torch.empty(0))
     assert not has_weight_data(empty)
 
-    c = compute_worker_weight_checksums(
-        "target", pc, None, target, weight_update_in_progress=True
-    )
-    r = reset_worker_weights("target", pc, None, target, weight_update_in_progress=True)
-    assert c["status"] == "conflict"
-    assert r["status"] == "conflict"
-    assert (
-        "active or incomplete weight update" in c["error"]
-        and "active or incomplete weight update" in r["error"]
-    )
+    asleep = _make_worker(pc, spec, target, draft, weights_asleep=True)
+    with pytest.raises(WeightCheckerConflictError, match="asleep"):
+        asleep.compute_weight_checksums("both")
+    with pytest.raises(WeightCheckerConflictError, match="asleep"):
+        asleep.reset_weights("both")
+
+    for kw in ({"weight_update_active": True}, {"incomplete_weight_update": True}):
+        busy = _make_worker(pc, None, target, **kw)
+        with pytest.raises(
+            WeightCheckerConflictError, match="active or incomplete weight update"
+        ):
+            busy.compute_weight_checksums("target")
+        with pytest.raises(
+            WeightCheckerConflictError, match="active or incomplete weight update"
+        ):
+            busy.reset_weights("target")
 
     for invalid_spec in (None, ngram, kv_only):
-        for sel in ("draft", "both"):
-            c = compute_worker_weight_checksums(sel, pc, invalid_spec, target, draft)
-            r = reset_worker_weights(
-                sel, pc, invalid_spec, target, draft, supports_draft_weight_updates=True
-            )
-            assert c["status"] == "conflict"
-            assert r["status"] == "conflict"
-            assert "resident speculative draft model" in c["error"]
-
-    c = compute_worker_weight_checksums("draft", pc, spec, target, None)
-    assert c["status"] == "conflict" and "Missing resident draft model" in c["error"]
-    r = reset_worker_weights(
-        "draft", pc, spec, target, None, supports_draft_weight_updates=True
-    )
-    assert r["status"] == "conflict" and "Missing resident draft model" in r["error"]
-
-    c = compute_worker_weight_checksums("draft", pc, spec, target, empty)
-    assert c["status"] == "conflict" and "nonempty weights" in c["error"]
-    r = reset_worker_weights(
-        "draft", pc, spec, target, draft, supports_draft_weight_updates=False
-    )
-    assert r["status"] == "conflict" and "supports draft weight updates" in r["error"]
-
-    for sel in ("draft", "both"):
-        r = reset_worker_weights(
-            sel, pp2, spec, target, draft, supports_draft_weight_updates=True
+        worker = _make_worker(
+            pc, invalid_spec, target, draft, supports_draft_weight_update=True
         )
-        assert r["status"] == "conflict" and "pipeline parallelism" in r["error"]
+        for sel in ("draft", "both"):
+            with pytest.raises(
+                WeightCheckerConflictError, match="resident speculative draft model"
+            ):
+                worker.compute_weight_checksums(sel)
+            with pytest.raises(
+                WeightCheckerConflictError, match="resident speculative draft model"
+            ):
+                worker.reset_weights(sel)
+
+    missing = _make_worker(pc, spec, target, None, supports_draft_weight_update=True)
+    with pytest.raises(
+        WeightCheckerConflictError, match="Missing resident draft model"
+    ):
+        missing.compute_weight_checksums("draft")
+    with pytest.raises(
+        WeightCheckerConflictError, match="Missing resident draft model"
+    ):
+        missing.reset_weights("draft")
+
+    empty_worker = _make_worker(pc, spec, target, empty)
+    with pytest.raises(WeightCheckerConflictError, match="nonempty weights"):
+        empty_worker.compute_weight_checksums("draft")
+
+    no_backend = _make_worker(
+        pc, spec, target, draft, supports_draft_weight_update=False
+    )
+    with pytest.raises(
+        WeightCheckerConflictError, match="supports draft weight updates"
+    ):
+        no_backend.reset_weights("draft")
+
+    pp_worker = _make_worker(pc, spec, target, draft, supports_draft_weight_update=True)
+    pp_worker.parallel_config = pp2
+    for sel in ("draft", "both"):
+        with pytest.raises(WeightCheckerConflictError, match="pipeline parallelism"):
+            pp_worker.reset_weights(sel)
 
     draft.refresh_derived_weights = lambda: None
+    derived_worker = _make_worker(
+        pc, spec, target, draft, supports_draft_weight_update=True
+    )
     for sel in ("draft", "both"):
-        r = reset_worker_weights(
-            sel, pc, spec, target, draft, supports_draft_weight_updates=True
-        )
-        assert r["status"] == "conflict" and "derived weights" in r["error"]
+        with pytest.raises(WeightCheckerConflictError, match="derived weights"):
+            derived_worker.reset_weights(sel)
 
     assert (compute_tensor_digests(target), compute_tensor_digests(draft)) == before
 
 
-def test_engine_core_weight_checker_conflict_handling():
-    core = object.__new__(EngineCore)
-    core.model_executor = SimpleNamespace(
-        sleeping_tags={"weights"},
-        collective_rpc=lambda *a, **k: (_ for _ in ()).throw(
-            AssertionError("collective_rpc must not run while weights are asleep")
-        ),
-    )
-    c = core.compute_weight_checksums("both")
-    assert len(c) == 1 and c[0]["status"] == "conflict"
-    assert "asleep" in c[0]["error"]
-    assert DISTRIBUTED_RESET_CONFLICT_NOTE not in c[0]["error"]
-    r = core.reset_weights("both")
-    assert r["status"] == "conflict"
-    assert "asleep" in r["error"]
-    assert DISTRIBUTED_RESET_CONFLICT_NOTE in r["error"]
-
-    core.model_executor = SimpleNamespace(
-        sleeping_tags=set(),
-        collective_rpc=lambda *a, **k: [{"status": "ok"}, {"status": "ok"}],
-    )
-    assert core.reset_weights("both") == {"status": "ok"}
-
-    for worker_replies in (
-        [{"status": "ok"}, {"status": "conflict", "error": "Missing draft"}],
-        [{"status": "conflict", "error": "Missing draft"}, {"status": "ok"}],
-    ):
-        core.model_executor = SimpleNamespace(
-            sleeping_tags=set(),
-            collective_rpc=lambda *a, replies=worker_replies, **k: replies,
+def test_extract_weight_checker_conflict_survives_rpc_wrapping():
+    reason = "Cannot reset weights while weight memory is asleep."
+    direct = WeightCheckerConflictError(reason)
+    assert extract_weight_checker_conflict(direct) == reason
+    assert (
+        extract_weight_checker_conflict(
+            Exception(f"Call to collective_rpc method failed: {direct}")
         )
-        r = core.reset_weights("both")
-        assert r == {
-            "status": "conflict",
-            "error": f"Missing draft {DISTRIBUTED_RESET_CONFLICT_NOTE}",
-        }
+        == reason
+    )
+    assert (
+        extract_weight_checker_conflict(
+            Exception(
+                "Call to collective_rpc method failed: "
+                f"Worker failed with error '{direct}', "
+                "please check the stack trace above for the root cause"
+            )
+        )
+        == reason
+    )
+    assert extract_weight_checker_conflict(RuntimeError("CUDA out of memory")) is None
 
 
 _ACCEL_TYPE = (
