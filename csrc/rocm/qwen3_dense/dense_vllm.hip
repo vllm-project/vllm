@@ -115,9 +115,14 @@ struct AttnSmem {
   float tmp[kQPK][kDim];
   float cs[kRot];
   float sn[kRot];
-  float p[kQPK][kMaxChunk];
-  float vred[2][kQPK][kDim];  // P.V partials of the two token halves
-  int blk[kMaxChunk / 16];  // first cache cell of each 16-position pass of this chunk
+  union {
+    struct {
+      float p[kQPK][kMaxChunk];
+      float vred[2][kQPK][kDim];
+      int blk[kMaxChunk / 16];
+    } softmax;
+    float value_partials[16][kQPK][kDim];
+  };
 };
 
 struct Smem {
@@ -442,7 +447,7 @@ __device__ void attention(const Args& a, Smem& sm, int layer, int pos, int conte
     if constexpr (kQPK == 4) s.tmp[h0 + 2][i] = qb;
     // The loops below step 16 positions at a time from a multiple of 16, and a block holds at
     // least 16 (mk_vllm_dense_bind), so each pass stays in one block.
-    if (t < (t1 - t0 + 15) / 16) s.blk[t] = kv_cell(a, t0 + 16 * t);
+    if (t < (t1 - t0 + 15) / 16) s.softmax.blk[t] = kv_cell(a, t0 + 16 * t);
     lds_sync();
     s.q[h0][i] = rope_neox(s, s.tmp[h0], qa, i);
     if constexpr (kQPK == 4) s.q[h0 + 2][i] = rope_neox(s, s.tmp[h0 + 2], qb, i);
@@ -464,7 +469,7 @@ __device__ void attention(const Args& a, Smem& sm, int layer, int pos, int conte
 #pragma unroll 2
     for (int base = t0; base < t1; base += 16) {
       const int tok = base + sub;
-      const int cell = s.blk[(base - t0) >> 4] + sub;
+      const int cell = s.softmax.blk[(base - t0) >> 4] + sub;
       float sc[kQPK] = {};
       if (tok < t1) {
         const u4v kk = *(const u4v*)(kc + k_off(a, cell, g, 8 * part));
@@ -485,14 +490,14 @@ __device__ void attention(const Args& a, Smem& sm, int layer, int pos, int conte
 #pragma unroll
         for (int h = 1; h < kQPK; h++)
           if (part == h) mine = sc[h];
-        s.p[part][tok - t0] = mine * scale;
+        s.softmax.p[part][tok - t0] = mine * scale;
       }
     }
     lds_sync();
 
     const int n = t1 - t0;
     float mx = -INFINITY;
-    for (int j = j0; j < n; j += kTPH) mx = fmaxf(mx, s.p[hs][j]);
+    for (int j = j0; j < n; j += kTPH) mx = fmaxf(mx, s.softmax.p[hs][j]);
     mx = wave_max(mx);
     if (lane == 0) sm.red[wv] = mx;
     lds_sync();
@@ -504,8 +509,8 @@ __device__ void attention(const Args& a, Smem& sm, int layer, int pos, int conte
     }
     float ls = 0.f;
     for (int j = j0; j < n; j += kTPH) {
-      const float e = expf(s.p[hs][j] - mx);
-      s.p[hs][j] = e;
+      const float e = expf(s.softmax.p[hs][j] - mx);
+      s.softmax.p[hs][j] = e;
       ls += e;
     }
     ls = wave_sum(ls);
@@ -523,33 +528,56 @@ __device__ void attention(const Args& a, Smem& sm, int layer, int pos, int conte
       a.part_l[(kQPK * g + hs) * kMaxSplits + c] = ls;
     }
 
+    if (a.rdna_kv) {
+      // A lane owns one token stripe and eight contiguous dimensions. Reuse
+      // the score scratch for the 16 token-stripe partials after all reads.
+      float partial[kQPK][8] = {};
+      for (int base = t0; base < t1; base += 16) {
+        const int tok = base + sub;
+        if (tok >= t1) continue;
+        const int cell = s.softmax.blk[(base - t0) >> 4] + sub;
+        const u4v vec = *(const u4v*)(vc + rdna_off(cell, g, 8 * part));
+        const unsigned words[4] = {vec.x, vec.y, vec.z, vec.w};
+#pragma unroll
+        for (int h = 0; h < kQPK; ++h) {
+          const float probability = s.softmax.p[h][tok - t0];
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const float value = (e & 1) ? bf16_hi(words[e / 2]) : bf16_lo(words[e / 2]);
+            partial[h][e] = __builtin_fmaf(probability, value, partial[h][e]);
+          }
+        }
+      }
+      lds_sync();
+#pragma unroll
+      for (int h = 0; h < kQPK; ++h)
+        for (int e = 0; e < 8; ++e)
+          s.value_partials[sub][h][8 * part + e] = partial[h][e];
+      lds_sync();
+#pragma unroll
+      for (int qh = 0; qh < kQPK / 2; ++qh) {
+        const int h = h0 + 2 * qh;
+        float sum = 0.f;
+#pragma unroll
+        for (int row = 0; row < 16; ++row) sum += s.value_partials[row][h][i];
+        a.part_acc[((kQPK * g + h) * kMaxSplits + c) * kDim + i] = sum;
+      }
+      lds_sync();
+      continue;
+    }
     float acc[kQPK] = {};
     const int hd = t & 127;
 #pragma unroll 2
     for (int base = t0; base < t1; base += 16) {
       const int tok0 = base + 8 * (t >> 7);
       if (tok0 < t1) {
-        const int cell = s.blk[(base - t0) >> 4] + 8 * (t >> 7);
-        if (a.rdna_kv) {
-          // Adjacent lanes read adjacent head dimensions. Check each token
-          // before reading a partial page.
-#pragma unroll
-          for (int e = 0; e < 8; ++e) {
-            if (tok0 + e >= t1) break;
-            const float v = bf16_to_f32(vc[rdna_off(cell + e, g, hd)]);
-#pragma unroll
-            for (int h = 0; h < kQPK; ++h) {
-              acc[h] = __builtin_fmaf(s.p[h][tok0 + e - t0], v, acc[h]);
-            }
-          }
-          continue;
-        }
+        const int cell = s.softmax.blk[(base - t0) >> 4] + 8 * (t >> 7);
         const u4v vv = *(const u4v*)(vc + v_off(a, cell, g, hd));
         const unsigned vw[4] = {vv.x, vv.y, vv.z, vv.w};
         float pr[kQPK][8];
 #pragma unroll
         for (int h = 0; h < kQPK; h++) {
-          const float4 p0 = *(const float4*)&s.p[h][tok0 - t0], p1 = *(const float4*)&s.p[h][tok0 - t0 + 4];
+          const float4 p0 = *(const float4*)&s.softmax.p[h][tok0 - t0], p1 = *(const float4*)&s.softmax.p[h][tok0 - t0 + 4];
           pr[h][0] = p0.x, pr[h][1] = p0.y, pr[h][2] = p0.z, pr[h][3] = p0.w;
           pr[h][4] = p1.x, pr[h][5] = p1.y, pr[h][6] = p1.z, pr[h][7] = p1.w;
         }
@@ -564,12 +592,12 @@ __device__ void attention(const Args& a, Smem& sm, int layer, int pos, int conte
       }
     }
 #pragma unroll
-    for (int h = 0; h < kQPK; h++) s.vred[t >> 7][h][hd] = acc[h];
+    for (int h = 0; h < kQPK; h++) s.softmax.vred[t >> 7][h][hd] = acc[h];
     lds_sync();
 #pragma unroll
     for (int k = 0; k < kQPK / 2; k++) {
       const int h = h0 + 2 * k;
-      const float out = s.vred[0][h][i] + s.vred[1][h][i];
+      const float out = s.softmax.vred[0][h][i] + s.softmax.vred[1][h][i];
       a.part_acc[((unsigned)(kQPK * g + h) * kMaxSplits + c) * kDim + i] = out;
     }
   }

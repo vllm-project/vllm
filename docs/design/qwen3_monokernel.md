@@ -8,7 +8,9 @@ vocabulary projection and sampler.
 
 Use Model Runner V2 with BF16 weights and KV, 16-token pages, and tensor,
 pipeline and data parallel sizes of one. The native kernel shares the selected
-ROCM_RDNA_ATTN cache with stock prefill and fallback. Explicit ROCM_ATTN is also
+ROCM_RDNA_ATTN cache with stock prefill and fallback. Decode reads contiguous
+value vectors across the head dimension and reduces their token partials in
+shared memory. Explicit ROCM_ATTN is also
 supported for its planar cache. Use `--monokernel` to enable BF16 decode.
 Disable prefix caching, extensible KV cache and async scheduling.
 
