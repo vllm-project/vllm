@@ -29,6 +29,7 @@ Typical usage inside a transformer decoder layer::
     hidden_states = self.mlp_hc.combine(hidden_states, residual)
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import torch
@@ -263,6 +264,19 @@ def resolve_aux_hidden_state_source(spec_config: object | None) -> str:
     draft_model_config = getattr(spec_config, "draft_model_config", None)
     draft_hf_cfg = getattr(draft_model_config, "hf_config", None)
     aux_source = getattr(draft_hf_cfg, "aux_hidden_state", None)
+    if aux_source is None or aux_source == "":
+        dflash_cfg = getattr(draft_hf_cfg, "dflash_config", None)
+        if isinstance(dflash_cfg, Mapping):
+            aux_source = dflash_cfg.get("aux_hidden_state")
+        elif dflash_cfg is not None:
+            aux_source = getattr(dflash_cfg, "aux_hidden_state", None)
+    if (aux_source is None or aux_source == "") and method in ("dflash", "dspark"):
+        specforge_meta = getattr(draft_hf_cfg, "specforge_artifact", None)
+        if (
+            isinstance(specforge_meta, Mapping)
+            and specforge_meta.get("format") == "sglang"
+        ):
+            aux_source = "hc_mix"
     if aux_source is None or aux_source == "":
         if method == "extract_hidden_states":
             raise ValueError(

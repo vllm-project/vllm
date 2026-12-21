@@ -9,7 +9,10 @@ For Qwen4Exp, set `aux_hidden_state` alongside `eagle_aux_hidden_state_layer_ids
 in `speculative_config.draft_model_config.hf_config`. Use `"hc_mean"` for the
 mean across Hyper-Connection streams or `"hc_mix"` for the mixed block input.
 At the last layer boundary, `"hc_mix"` uses the final mixer output. Use the
-same setting when serving the trained draft.
+same setting when serving the trained draft (`dflash_config.aux_hidden_state`
+is also recognized, and SpecForge DFlash/DSpark checkpoints with
+`specforge_artifact.format == "sglang"` default to `"hc_mix"` unless overridden
+via `--hf-overrides`).
 
 ## Offline Example
 
