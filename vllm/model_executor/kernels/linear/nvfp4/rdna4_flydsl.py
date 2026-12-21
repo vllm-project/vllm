@@ -138,22 +138,24 @@ direct_register_custom_op(
 class Rdna4FlydslNvFp4LinearKernel(NvFp4LinearKernel):
     """Dense NVFP4 with dynamic per-token FP8 activations on RDNA 4."""
 
-    @classmethod
-    def is_supported(
-        cls, compute_capability: int | None = None
-    ) -> tuple[bool, str | None]:
+    @staticmethod
+    def is_rdna4_device() -> bool:
         if not current_platform.is_rocm():
-            return False, "RDNA 4 NVFP4 requires ROCm"
-        from vllm.platforms.rocm import on_rdna4
-
+            return False
         if torch.cuda.is_initialized():
             arch = torch.cuda.get_device_properties(
                 torch.accelerator.current_device_index()
             ).gcnArchName
-            supported = arch.split(":")[0] in ("gfx1200", "gfx1201")
-        else:
-            supported = on_rdna4()
-        if not supported:
+            return arch.split(":")[0] in ("gfx1200", "gfx1201")
+        from vllm.platforms.rocm import on_rdna4
+
+        return on_rdna4()
+
+    @classmethod
+    def is_supported(
+        cls, compute_capability: int | None = None
+    ) -> tuple[bool, str | None]:
+        if not cls.is_rdna4_device():
             return False, "RDNA 4 NVFP4 requires gfx1200 or gfx1201"
         if not _has_flydsl():
             return False, "RDNA 4 NVFP4 requires flydsl >= 0.4.1"
@@ -183,8 +185,6 @@ class Rdna4FlydslNvFp4LinearKernel(NvFp4LinearKernel):
             or layer.weight_global_scale.dtype != torch.float32
         ):
             raise ValueError("Expected a scalar FP32 weight scale")
-        layer.nvfp4_out_features = layer.weight.shape[0]
-        layer.nvfp4_in_features = layer.weight.shape[1] * 2
         weight, scales = prepare_nvfp4_weights(layer.weight, layer.weight_scale)
         replace_parameter(layer, "weight", weight)
         replace_parameter(layer, "weight_scale", scales)
@@ -197,7 +197,7 @@ class Rdna4FlydslNvFp4LinearKernel(NvFp4LinearKernel):
     ) -> torch.Tensor:
         if x.dtype not in (torch.bfloat16, torch.float16):
             raise ValueError("RDNA 4 NVFP4 requires BF16 or FP16 inputs")
-        if x.shape[-1] != layer.nvfp4_in_features:
+        if x.shape[-1] != layer.input_size_per_partition:
             raise ValueError("Activation width does not match the NVFP4 checkpoint")
         out = torch.ops.vllm.rdna4_nvfp4_gemm(
             x.reshape(-1, x.size(-1)).contiguous(),
@@ -205,8 +205,8 @@ class Rdna4FlydslNvFp4LinearKernel(NvFp4LinearKernel):
             layer.weight_scale,
             layer.weight_global_scale.reshape(1),
             None if self.config.use_a16 else layer.input_global_scale_inv,
-            layer.nvfp4_out_features,
+            layer.output_size_per_partition,
         )
         if bias is not None:
             out = out + bias
-        return out.reshape(*x.shape[:-1], layer.nvfp4_out_features)
+        return out.reshape(*x.shape[:-1], layer.output_size_per_partition)

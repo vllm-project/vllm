@@ -1483,7 +1483,9 @@ def init_nvfp4_linear_kernel(
     platform = current_platform._enum
     possible = list(_POSSIBLE_NVFP4_KERNELS.get(platform, []))
     # FP8 activation rounding changes the numerics. Require an explicit opt-in.
-    if linear_backend != "flydsl" and Rdna4FlydslNvFp4LinearKernel in possible:
+    if Rdna4FlydslNvFp4LinearKernel in possible and (
+        linear_backend != "flydsl" or not Rdna4FlydslNvFp4LinearKernel.is_rdna4_device()
+    ):
         possible.remove(Rdna4FlydslNvFp4LinearKernel)
     if use_a16:
         possible = [kernel for kernel in possible if kernel in a16_kernels]

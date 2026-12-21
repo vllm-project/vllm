@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -18,6 +19,7 @@ from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
 from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
+from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
 from vllm.model_executor.kernels.linear.nvfp4.emulation import (
     EmulationNvFp4LinearKernel,
 )
@@ -60,7 +62,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
-from vllm.platforms import current_platform
+from vllm.platforms import PlatformEnum, current_platform
 from vllm.transformers_utils.repo_utils import hf_api
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import set_random_seed
@@ -1000,6 +1002,42 @@ def test_nvfp4_dense_emulation(
     assert torch.equal(layer.weight_scale.view(torch.uint8), original_scale)
 
 
+@pytest.mark.cpu_test
+def test_nvfp4_flydsl_cdna_keeps_emulation(monkeypatch):
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="flydsl"))
+    with set_current_vllm_config(config):
+        monkeypatch.setattr(current_platform, "_enum", PlatformEnum.ROCM)
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda index: SimpleNamespace(gcnArchName="gfx942:xnack-"),
+        )
+        assert isinstance(init_nvfp4_linear_kernel(), EmulationNvFp4LinearKernel)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("use_a16", [False, True])
+def test_nvfp4_flydsl_preprocessed_weights(monkeypatch, use_a16):
+    # IPC attaches packed tensors without running the kernel's repack step.
+    cls = Rdna4FlydslNvFp4LinearKernel
+    monkeypatch.setattr(cls, "is_supported", staticmethod(lambda: (True, None)))
+
+    kernel = cls(NvFp4LinearLayerConfig(use_a16=use_a16))
+    layer = torch.nn.Module()
+    layer.input_size_per_partition = 80
+    layer.output_size_per_partition = 67
+    with torch.device("meta"):
+        layer.weight = torch.empty(2, 2, 64, 32, dtype=torch.uint8)
+        layer.weight_scale = torch.empty(2, 2, 64, 4, dtype=torch.uint8)
+        layer.weight_global_scale = torch.ones(())
+        if not use_a16:
+            layer.input_global_scale_inv = torch.ones(())
+        x = torch.empty(2, 3, 80, dtype=torch.bfloat16)
+        assert kernel.apply_weights(layer, x).shape == (2, 3, 67)
+
+
 @pytest.mark.skipif(
     not Rdna4FlydslNvFp4LinearKernel.is_supported()[0],
     reason="Requires RDNA 4 and FlyDSL >= 0.4.1",
@@ -1133,6 +1171,8 @@ def test_rdna4_nvfp4_flydsl(
     assert isinstance(kernel, Rdna4FlydslNvFp4LinearKernel)
 
     layer = torch.nn.Module()
+    layer.input_size_per_partition = k
+    layer.output_size_per_partition = n
     layer.weight = torch.nn.Parameter(
         torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8),
         requires_grad=False,
