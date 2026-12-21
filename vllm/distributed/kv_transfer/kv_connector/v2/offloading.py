@@ -99,6 +99,7 @@ class _GroupLayout:
 @dataclass(slots=True)
 class _PendingOp:
     keys: tuple[OffloadKey, ...]
+    positions: tuple[int, ...]
     ctx: ReqContext
     trigger: StoreTrigger | None
 
@@ -107,6 +108,7 @@ class _PendingOp:
 class _LoadPlan:
     end_tokens: int
     keys: list[OffloadKey]
+    positions: list[int]
     ctx: ReqContext
 
 
@@ -336,22 +338,29 @@ class OffloadingStoreConnector(KVStoreConnector):
 
             chosen_end = 0
             chosen_keys: list[OffloadKey] = []
+            chosen_positions: list[int] = []
             chosen_ctx: ReqContext | None = None
             candidate = full_limit
             while candidate > local_hit_tokens:
                 keys: list[OffloadKey] = []
-                positions: dict[OffloadKey, int] = {}
+                positions: list[int] = []
+                position_map: dict[OffloadKey, int] = {}
                 for hits in trimmed:
                     for key, pos in hits:
                         if pos > candidate:
                             break
                         keys.append(key)
-                        positions[key] = pos
+                        positions.append(pos)
+                        position_map[key] = pos
                 if keys:
-                    commit_ctx = _make_req_context(request, positions)
-                    if self._manager.commit_hits(keys, commit_ctx) is not None:
+                    commit_ctx = _make_req_context(request, position_map)
+                    if (
+                        self._manager.commit_hits(keys, positions, commit_ctx)
+                        is not None
+                    ):
                         chosen_end = candidate
                         chosen_keys = keys
+                        chosen_positions = positions
                         chosen_ctx = commit_ctx
                         break
                 candidate -= self._hit_alignment
@@ -364,6 +373,7 @@ class OffloadingStoreConnector(KVStoreConnector):
             self._pending_loads[request.request_id] = _LoadPlan(
                 end_tokens=chosen_end,
                 keys=chosen_keys,
+                positions=chosen_positions,
                 ctx=chosen_ctx,
             )
             return LookupOutcome(
@@ -376,7 +386,7 @@ class OffloadingStoreConnector(KVStoreConnector):
         plan = self._pending_loads.pop(request_id, None)
         if plan is not None:
             with self._manager.lock:
-                self._manager.commit_hits((), plan.ctx)
+                self._manager.commit_hits((), (), plan.ctx)
 
     def prepare_load(
         self,
@@ -391,24 +401,21 @@ class OffloadingStoreConnector(KVStoreConnector):
 
         target_end = num_local_tokens + num_external_tokens
         if target_end < plan.end_tokens:
-            keys = [
-                k
-                for k in plan.keys
-                if (pos := plan.ctx.get_offload_key_position(k)) is not None
-                and pos <= target_end
+            kept = [
+                (k, pos)
+                for k, pos in zip(plan.keys, plan.positions, strict=True)
+                if pos <= target_end
             ]
-            if not keys:
+            if not kept:
                 return []
+            keys = [k for k, _ in kept]
+            positions = [pos for _, pos in kept]
             # Align target_end to the last kept chunk boundary so GPU block
             # counts always match the selected CPU chunks.
-            aligned_end = max(
-                pos
-                for k in keys
-                if (pos := plan.ctx.get_offload_key_position(k)) is not None
-            )
-            target_end = min(target_end, aligned_end)
+            target_end = min(target_end, max(positions))
         else:
             keys = plan.keys
+            positions = plan.positions
             if not keys:
                 return []
 
@@ -434,12 +441,12 @@ class OffloadingStoreConnector(KVStoreConnector):
             )
 
         with self._manager.lock:
-            cpu_spec = self._manager.prepare_load(keys, plan.ctx)
+            cpu_spec = self._manager.prepare_load(keys, positions, plan.ctx)
         assert isinstance(cpu_spec, CPULoadStoreSpec)
 
         op_id = self._alloc_op_id()
         self._in_flight[op_id] = _PendingOp(
-            keys=tuple(keys), ctx=plan.ctx, trigger=None
+            keys=tuple(keys), positions=tuple(positions), ctx=plan.ctx, trigger=None
         )
         if self._chunks_being_loaded is not None:
             self._chunks_being_loaded.update(keys)
@@ -490,6 +497,7 @@ class OffloadingStoreConnector(KVStoreConnector):
         blocks_by_gid = {g.group_id: g for g in gpu_blocks.groups}
 
         candidates: list[OffloadKey] = []
+        candidate_positions: list[int] = []
         key_positions: dict[OffloadKey, int] = {}
         key_meta: dict[OffloadKey, tuple[int, int, list[int]]] = {}
         offered_ends: list[int] = list(next_idxs)
@@ -509,8 +517,10 @@ class OffloadingStoreConnector(KVStoreConnector):
                     break
                 chunk_bids = full.block_ids[b_start:b_end]
                 key = _chunk_key(g, block_hashes, chunk_idx)
+                pos = (chunk_idx + 1) * g.tokens_per_chunk
                 candidates.append(key)
-                key_positions[key] = (chunk_idx + 1) * g.tokens_per_chunk
+                candidate_positions.append(pos)
+                key_positions[key] = pos
                 key_meta[key] = (g_pos, chunk_idx, chunk_bids)
                 offered_ends[g_pos] = chunk_idx + 1
 
@@ -521,6 +531,7 @@ class OffloadingStoreConnector(KVStoreConnector):
         with self._manager.lock:
             out = self._manager.prepare_store(
                 candidates,
+                candidate_positions,
                 ctx,
                 trigger=StoreTrigger.ON_COMPUTE,
                 drain=drain,
@@ -585,6 +596,7 @@ class OffloadingStoreConnector(KVStoreConnector):
             op_id = self._alloc_op_id()
             self._in_flight[op_id] = _PendingOp(
                 keys=tuple(job_keys),
+                positions=tuple(key_positions[k] for k in job_keys),
                 ctx=ctx,
                 trigger=StoreTrigger.ON_COMPUTE,
             )
@@ -657,6 +669,7 @@ class OffloadingStoreConnector(KVStoreConnector):
             transfers.append(
                 CompletedTransfer(
                     keys=op.keys,
+                    positions=op.positions,
                     req_context=op.ctx,
                     trigger=op.trigger,
                     success=done.ok,
