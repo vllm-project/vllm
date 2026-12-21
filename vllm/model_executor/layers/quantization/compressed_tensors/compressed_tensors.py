@@ -1293,14 +1293,11 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
         """Initialize placeholder scales and zero points to enable loading of
         quantized params from compressed-tensors checkpoints.
         """
+        quant_config = cast(CompressedTensorsConfig, self.quant_config)
+        kv_cache_scheme = quant_config.kv_cache_scheme
         strategy = None  # for backward compatibility
-        if (
-            hasattr(self.quant_config, "kv_cache_scheme")
-            and self.quant_config.kv_cache_scheme is not None
-        ):
-            strategy = QuantizationStrategy(
-                self.quant_config.kv_cache_scheme["strategy"]
-            )
+        if kv_cache_scheme is not None:
+            strategy = QuantizationStrategy(kv_cache_scheme["strategy"])
 
         n_scales = int(layer.num_kv_heads) if strategy == "attn_head" else 1
 
@@ -1348,13 +1345,15 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
                 # LLM-Compressor stores scales as 3D tensors of shape [num_heads, 1, 1]
                 loaded_weight = loaded_weight.flatten()
 
+                total_num_kv_heads = quant_config.total_num_kv_heads
+                assert total_num_kv_heads is not None
+
                 # FlashAttn expects [num_kv_heads] instead of [num_heads] for q_scale.
                 # We reduce by taking the max scale in each attention head group.
                 if kind == "q":
-                    reduction_factor = (
-                        self.quant_config.total_num_heads  # type: ignore[attr-defined]
-                        // self.quant_config.total_num_kv_heads  # type: ignore[attr-defined]
-                    )
+                    total_num_heads = quant_config.total_num_heads
+                    assert total_num_heads is not None
+                    reduction_factor = total_num_heads // total_num_kv_heads
                     loaded_weight = torch.amax(
                         loaded_weight.view(-1, reduction_factor), dim=1
                     )
@@ -1362,7 +1361,7 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
                 tp_rank = get_tensor_model_parallel_rank()
                 tp_size = get_tensor_model_parallel_world_size()
 
-                if layer.num_kv_heads * tp_size == self.quant_config.total_num_kv_heads:  # type: ignore[attr-defined]
+                if layer.num_kv_heads * tp_size == total_num_kv_heads:
                     # heads evenly distributed
                     loaded_weight = loaded_weight[
                         tp_rank * layer.num_kv_heads : (tp_rank + 1)
@@ -1371,7 +1370,7 @@ class CompressedTensorsKVCacheMethod(BaseKVCacheMethod):
                 else:
                     # heads replicated to match TP size
                     assert layer.num_kv_heads == 1
-                    replicas = tp_size // self.quant_config.total_num_kv_heads  # type: ignore[attr-defined]
+                    replicas = tp_size // total_num_kv_heads
                     shard_rank = tp_rank // replicas
                     loaded_weight = loaded_weight[shard_rank : shard_rank + 1]
 

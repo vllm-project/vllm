@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from math import gcd
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import regex as re
 import torch
@@ -413,7 +413,7 @@ class HummingLinearMethod(LinearMethodBase):
                     for name, _ in list(layer.named_parameters()):
                         if name != "bias":
                             delattr(layer, name)
-                    self.__class__ = UnquantizedLinearMethod
+                    cast(LinearMethodBase, self).__class__ = UnquantizedLinearMethod
                     tensor = torch.empty(
                         (
                             layer.output_partition_sizes_sum,
@@ -604,6 +604,12 @@ class HummingLinearMethod(LinearMethodBase):
         return self.humming(x, skip_bias_add=bias is None)
 
 
+class _HummingSublayerConfig(TypedDict):
+    shape_n: int
+    shape_k: int
+    tensors_attrs: dict[str, dict[str, Any]]
+
+
 class HummingMoEMethod(FusedMoEMethodBase):
     def __init__(
         self, quant_config: HummingLayerQuantizationConfig, moe: "FusedMoEConfig"
@@ -726,7 +732,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
         # (e.g., weight, weight_scale, etc.).
         # The weight names of sublayer start with the prefix "{sublayer_name}_"
         w13_output_size = intermediate_size_per_partition * self.moe.w13_num_shards
-        layer.sublayer_configs = {
+        sublayer_configs: dict[str, _HummingSublayerConfig] = {
             "w13": {
                 "shape_n": w13_output_size,
                 "shape_k": hidden_size,
@@ -751,7 +757,9 @@ class HummingMoEMethod(FusedMoEMethodBase):
             },
         }
 
-        for sublayer_name, configs in layer.sublayer_configs.items():
+        layer.sublayer_configs = sublayer_configs
+
+        for sublayer_name, configs in sublayer_configs.items():
             for name, attrs in configs["tensors_attrs"].items():
                 tensor = torch.empty(attrs["shape"], dtype=attrs["dtype"])
                 param = torch.nn.Parameter(tensor, requires_grad=False)

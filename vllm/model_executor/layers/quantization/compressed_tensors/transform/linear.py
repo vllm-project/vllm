@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable, Generator
 from itertools import accumulate
+from typing import cast
 
 import torch
 from compressed_tensors.transform import (
@@ -82,8 +83,7 @@ class CompressedTensorsLinearTransformMethod(LinearMethodBase):
         layer.requires_unquantized_input = bool(self.input_tfms)
 
         # get weight loader for transforms
-        weight_loader: Callable = extra_weight_attrs.get("weight_loader")  # type: ignore[assignment]
-
+        weight_loader = cast(Callable, extra_weight_attrs.get("weight_loader"))
         # HACK: UnquantizedLinearMethod does not support weight loader v2, but
         # transforms (specifically SharedWeightParameter) requires
         # weight loader v2. Until UnquantizedLinearMethod supports v2, we must
