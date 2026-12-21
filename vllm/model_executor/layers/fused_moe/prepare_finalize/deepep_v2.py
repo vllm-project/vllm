@@ -550,6 +550,10 @@ def _globalize_recv_topk_idx(
 ) -> torch.Tensor:
     N, topk = recv_topk_idx.shape
     n = N * topk
+    if n == 0:
+        return recv_topk_idx
+    if psum_recv_per_rank.numel() == 0:
+        return recv_topk_idx.fill_(-1)
     BLOCK = 1024
     grid = (triton.cdiv(n, BLOCK),)
     _globalize_recv_topk_idx_kernel[grid](
