@@ -1577,11 +1577,11 @@ def test_mamba_n1_p_side_truncation():
 
 
 def _bind_mamba_checkpoints(sched, backoff: bool = True) -> None:
-    """Stand in for a bound KVCacheManager with a 16-token Mamba prefix
-    caching group, with `mamba_checkpoint_backoff` set to `backoff`."""
+    """Bind a 16-token Mamba prefix caching checkpoint lookup, with
+    `mamba_checkpoint_backoff` set to `backoff`."""
     sched._mamba_checkpoint_backoff = backoff
-    sched._kv_cache_manager = SimpleNamespace(
-        get_state_checkpoint_tokens=lambda num_tokens: get_reusable_prefix_length(
+    sched.bind_state_checkpoint_tokens(
+        lambda num_tokens: get_reusable_prefix_length(
             num_tokens, 0, alignment_tokens=16
         )
     )
