@@ -36,7 +36,7 @@ def _row(
     decodes: float = 0.0,
     queued: float = 0.0,
 ) -> _RankRow:
-    """A row of a rank that steps back to back, unless `step_time` is given."""
+    """A row of a rank that steps with others, unless `step_time` is given."""
     if step_time is None:
         step_time = period
     return _RankRow(done, step_time, period, done_tokens, work, x, decodes, queued)
@@ -71,7 +71,7 @@ def _warm(
     truth: tuple[float, float, float] = TRUTH,
 ) -> None:
     decode_only = [_row(done=1, period=T_DEC, decodes=16)] * RANKS
-    for _ in range(3):  # cold-start samples for median
+    for _ in range(4):  # 1 skipped + 3 cold-start samples for median
         hold.update(decode_only)
     _measure(hold, rng, 100, max_work, truth)
 
@@ -90,7 +90,7 @@ def _alone_step(tokens: int, scale: float = 1.0) -> list[_RankRow]:
 
 def _warm_alone(hold: PrefillHoldPolicy, rng: random.Random) -> None:
     """`_warm` for an engine that steps alone."""
-    for _ in range(3):
+    for _ in range(4):
         hold.update([_row(done=1, period=T_DEC, decodes=16)])
     for _ in range(100):
         hold.update(_alone_step(rng.randint(256, 8192), rng.uniform(0.99, 1.01)))
@@ -109,7 +109,8 @@ def test_cold_start_median_and_stall_recovery():
     rejected, while `_MAX_STALL_REJECTS` consecutive high steps adapt to a true
     regime shift."""
     hold = _policy()
-    # The 3 cold-start samples include a 0.5s compile spike.
+    # First sync skipped; next 3 samples include a 0.5s compile spike.
+    hold.update([_row(done=1, period=0.02, decodes=16)] * RANKS)
     hold.update([_row(done=1, period=0.50, decodes=16)] * RANKS)
     assert hold._t_dec == pytest.approx(0.50)
     # Sample 2 takes min, immediately dropping the compile spike.
@@ -257,20 +258,6 @@ def test_async_released_step_is_not_time_held():
     assert hold.update(_one_rank_queued(period=0.6)) == "wait"
     assert hold._rent > 0.0
     assert hold.update(_one_rank_queued(period=0.6)) == "deadline"
-
-
-def test_step_lasts_as_long_as_on_its_slowest_rank():
-    """Ranks step together, so a step lasts as long as on the slowest rank that
-    ran requests in it; a rank that ran none reports no step."""
-    hold = _policy()
-    hold.update(
-        [
-            _row(done=1, step_time=0.030, period=0.031, decodes=16),
-            _row(done=1, step_time=0.025, period=0.031, decodes=16),
-            _row(period=0.031),
-        ]
-    )
-    assert hold._t_dec == pytest.approx(0.030)
 
 
 def test_idle_n_avail_and_no_local_decode_boundaries():

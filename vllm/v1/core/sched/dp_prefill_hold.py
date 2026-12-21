@@ -56,8 +56,10 @@ class _RankRow(NamedTuple):
 
     # 1 if a step of this rank finished since its previous row, else 0.
     done: float
-    # Seconds that step took, from its scheduling or the previous step's finish
-    # if later, so that time the rank sat idle is not part of it.
+    # Seconds a step took. Ranks that step together report `period`, the time
+    # between their syncs. A rank that steps alone reports the step it finished,
+    # from its scheduling or the previous step's finish if later, which leaves
+    # out any time it sat idle.
     step_time: float
     # Seconds since this rank's previous row.
     period: float
@@ -300,15 +302,20 @@ class PrefillHoldPolicy:
         self._held: float | None = None
         self._rent = 0.0
         self._prev_queued = 0.0
+        self._skip_sample = True
         self._reasons: dict[str, int] = {}
         self._logged_at = 0.0
 
-    def reset(self) -> None:
-        """Releases the hold; called when all ranks go idle."""
+    def _clear_hold(self) -> None:
         self.hold = False
         self._held = None
         self._rent = 0.0
         self._prev_queued = 0.0
+
+    def reset(self) -> None:
+        """Called when all ranks go idle."""
+        self._clear_hold()
+        self._skip_sample = True
 
     def prefill_budget(self, decodes: float) -> int:
         """Token budget left for prefill after `decodes` running decode requests."""
@@ -331,7 +338,7 @@ class PrefillHoldPolicy:
         if not rows or any(
             len(r) != ROW_SIZE or any(not math.isfinite(v) for v in r) for r in rows
         ):
-            self.reset()
+            self._clear_hold()
             self._reasons["invalid"] = self._reasons.get("invalid", 0) + 1
             return "invalid"
 
@@ -371,10 +378,11 @@ class PrefillHoldPolicy:
         return reason
 
     def _learn(self, rows: list[_RankRow]) -> None:
-        # Ranks step together, so a step lasts as long as on its slowest rank;
-        # a rank that ran no request in it reports none.
-        step = max((r.step_time for r in rows if r.done), default=0.0)
-        if step <= 0.0:
+        if self._skip_sample:
+            self._skip_sample = False
+            return
+        step = sum(r.step_time for r in rows) / len(rows)
+        if step <= 0.0 or not any(r.done for r in rows):
             return
         max_tok = max(r.done_tokens for r in rows)
         if max_tok > 0.0:
@@ -580,10 +588,12 @@ class PrefillHold:
         period = 0.0 if self._last_sync is None else now - self._last_sync
         self._last_sync = now
 
-        done = step_time = done_tokens = 0.0
+        done = done_tokens = 0.0
+        step_time = 0.0 if self.local else period
         if self._done_tokens is not None:
             done = 1.0
-            step_time = self._done_time
+            if self.local:
+                step_time = self._done_time
             done_tokens = float(self._done_tokens)
             self._done_tokens = None
 
@@ -701,7 +711,8 @@ class PrefillHold:
         self.hold = self.policy.hold
 
     def reset(self) -> None:
-        """Called when every rank goes idle."""
+        """Called when every rank goes idle, so that ranks that step together
+        do not time the idle gap as a step."""
         self.policy.reset()
         self._pending.clear()
         self._done_tokens = None
