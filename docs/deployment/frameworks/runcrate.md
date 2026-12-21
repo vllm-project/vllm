@@ -1,11 +1,11 @@
 # Runcrate
 
-[Runcrate](https://www.runcrate.ai/?utm_source=vllm&utm_medium=directory&utm_campaign=gpu_pricing) rents GPU virtual machines by the hour, from RTX A6000 and L40S up to H100, H200, B200 and B300. This guide starts a single-GPU instance with the `runcrate` CLI, runs the vLLM OpenAI-compatible server on it in the official Docker image, and serves it at an HTTPS address protected by a vLLM API key.
+[Runcrate](https://www.runcrate.ai) is an AI cloud offering on-demand GPU instances by the hour, including RTX 5090, RTX A6000, L40S, A100, H100, H200, B200, B300, and MI300X, with egress-free storage volumes. This guide starts a single-GPU instance with the `runcrate` CLI, runs the vLLM OpenAI-compatible server on it in the official Docker image, and serves it at an HTTPS address protected by a vLLM API key.
 
 ## Prerequisites
 
 - A Runcrate account with credit, and an API key from **Dashboard > Keys**.
-- The [Runcrate CLI](https://www.runcrate.ai/docs/cli/installation?utm_source=vllm&utm_medium=directory&utm_campaign=gpu_pricing):
+- The [Runcrate CLI](https://www.runcrate.ai/docs/cli/installation):
 
     ```bash
     curl -sSL https://runcrate.ai/install.sh | sh
@@ -135,7 +135,7 @@ curl -s -o /dev/null -w '%{http_code}\n' "$VLLM_URL/v1/models"
 
 ## Larger models
 
-For a model that does not fit on one GPU, create the instance with several GPUs on the same machine, for example `--gpu H100:4`, and add `--tensor-parallel-size 4` after the model name in the `docker run` command. Gated models such as Llama also need a Hugging Face token: add `-e HF_TOKEN=<token>` to `docker run`.
+For a model that does not fit on one GPU, create the instance with several GPUs on the same machine, for example `--gpu H200:8`, `--gpu RTX5090:8`, `--gpu A100_80G:8`, `--gpu B300:8`, or `--gpu MI300X:8` (with vLLM's ROCm Docker image on AMD hosts), and add `--tensor-parallel-size 8` after the model name in the `docker run` command. Gated models such as Llama also need a Hugging Face token: add `-e HF_TOKEN=<token>` to `docker run`.
 
 ## Clean up
 
