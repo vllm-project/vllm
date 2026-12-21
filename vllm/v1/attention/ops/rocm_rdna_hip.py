@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Lookup of the RDNA3.5 attention kernels built into `_rocm_C`.
+"""Lookup of the RDNA attention kernels registered in `torch.ops._rocm_C`.
 
 Each entry of `csrc/rocm/rdna_{decode,prefill}_configs.h` is one
 build, with its shape and launch knobs as compile-time constants; those of
-`rdna_decode_batch_configs.h` serve a batch.
+`rdna_decode_batch_configs.h` serve a batch. Each header has a table per GPU
+family: gfx1151's (1536 VGPRs a SIMD lane), gfx1150's (1024), which gfx1152
+and gfx1153 also use, and RDNA4's gfx1201's, which gfx1200 also uses.
+`_rocm_C` lists the builds of the current device's tables.
 """
 
 import contextlib
+import enum
 import functools
 from dataclasses import dataclass
 
@@ -15,7 +19,14 @@ import numpy as np
 import torch
 
 
-@dataclass(frozen=True)
+class KVLayout(enum.IntEnum):
+    """Order of the head and token axes of a KV cache block."""
+
+    NHD = 0
+    HND = 1
+
+
+@dataclass(frozen=True, slots=True)
 class KernelVariant:
     """One decode build: its shape and launch knobs."""
 
@@ -24,7 +35,7 @@ class KernelVariant:
     num_kv_heads: int
     max_query_len: int
     page_size: int
-    layout: int  # 0 = NHD, 1 = HND
+    layout: KVLayout
     # Most KV segments per (kv head, row group).
     max_segments: int = 1
     # Workgroups sharing a kv head's query rows.
@@ -101,7 +112,6 @@ DECODE_CONFIG_FIELDS = (
     "v_in_lds",
     "dot_product",
 )
-_HND = 1
 
 
 def config_fields(variant: KernelVariant) -> list[int]:
@@ -128,7 +138,7 @@ def _lookup_key(v: KernelVariant) -> tuple:
 def _built_fields(op_name: str, fields: tuple[str, ...]) -> list[dict[str, int]]:
     """The entries of a table in _rocm_C as fields, by index."""
     with contextlib.suppress(ImportError):
-        import vllm._rocm_C  # noqa: F401
+        import vllm._C_stable_libtorch  # noqa: F401
     try:
         flat = getattr(torch.ops._rocm_C, op_name)()
     except (AttributeError, RuntimeError):
@@ -152,7 +162,7 @@ def _builds(batched: int = 0) -> list[KernelVariant]:
     """The decode builds in _rocm_C, by index."""
     op = "rdna_decode_batch_configs" if batched else "rdna_decode_configs"
     return [
-        KernelVariant(**f, layout=_HND, batched=batched)
+        KernelVariant(**f, layout=KVLayout.HND, batched=batched)
         for f in _built_configs(op, DECODE_CONFIG_FIELDS)
     ]
 
@@ -173,13 +183,13 @@ def variant_for(
     head_size: int,
     max_query_len: int,
     page_size: int,
-    layout: int,
+    layout: KVLayout,
     window: int,
     dtype: torch.dtype,
     batch: bool = False,
 ) -> KernelVariant | None:
     """The build for one call, or None."""
-    if layout != _HND:
+    if layout != KVLayout.HND:
         return None
     return _by_key().get(
         (
@@ -303,7 +313,7 @@ PREFILL_CONFIG_FIELDS = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PrefillVariant:
     """One prefill build: its shape, smallest M and launch knobs."""
 
@@ -393,13 +403,13 @@ def prefill_variant_for(
     num_kv_heads: int,
     head_size: int,
     page_size: int,
-    layout: int,
+    layout: KVLayout,
     window: int,
     dtype: torch.dtype,
     num_tokens: int,
 ) -> PrefillVariant | None:
     """The row for num_tokens query tokens, or None."""
-    if layout != _HND or num_tokens < PREFILL_MIN_M:
+    if layout != KVLayout.HND or num_tokens < PREFILL_MIN_M:
         return None
     rows = prefill_variants(
         num_q_heads, num_kv_heads, head_size, page_size, window, dtype
@@ -494,7 +504,7 @@ def prefill_batch_variant_for(
     num_kv_heads: int,
     head_size: int,
     page_size: int,
-    layout: int,
+    layout: KVLayout,
     window: int,
     dtype: torch.dtype,
     query_start_loc: np.ndarray,
@@ -509,7 +519,7 @@ def prefill_batch_variant_for(
     rows = prefill_variants(
         num_q_heads, num_kv_heads, head_size, page_size, window, dtype
     )
-    if cell is not None and layout == _HND:
+    if cell is not None and layout == KVLayout.HND:
         row = next((v for v in rows if v.min_query_len == cell[0]), None)
         if row is not None:
             return row, cell[1]
