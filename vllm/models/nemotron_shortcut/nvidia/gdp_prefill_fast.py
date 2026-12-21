@@ -44,6 +44,7 @@ import threading
 import torch
 
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
 
@@ -85,7 +86,18 @@ def _layout(t):
 
 
 def _flashinfer_call(
-    q, k, v, g, beta, num_householder, initial_state, cu_seqlens, output
+    q,
+    k,
+    v,
+    g,
+    beta,
+    num_householder,
+    initial_state,
+    cu_seqlens,
+    output,
+    *,
+    backend="auto",
+    cu_seqlens_cpu=None,
 ):
     from flashinfer.gdp_prefill import chunk_gated_delta_product
 
@@ -99,6 +111,8 @@ def _flashinfer_call(
         initial_state=initial_state,
         output_final_state=True,
         cu_seqlens=cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        backend=backend,
         use_qk_l2norm_in_kernel=False,
         output=output,
     )
@@ -265,7 +279,23 @@ def gdp_prefill(
     initial_state: torch.Tensor,
     cu_seqlens: torch.Tensor,
     output: torch.Tensor | None = None,
+    *,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    if current_platform.is_device_capability(90):
+        return _flashinfer_call(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            num_householder,
+            initial_state,
+            cu_seqlens,
+            output,
+            backend="cake",
+            cu_seqlens_cpu=cu_seqlens_cpu,
+        )
     device = q.device
     stream = torch._C._cuda_getCurrentRawStream(device.index)
     # The device as well as the stream: every device's default stream is 0.
