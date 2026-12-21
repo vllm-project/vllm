@@ -187,21 +187,20 @@ class ColModernVBertMultiModalProcessor(
                 self.info.ctx.model_config.model,
                 revision=self.info.ctx.model_config.revision,
             )
-            mm_kwargs = self.info.ctx.get_merged_mm_kwargs(hf_kwargs)
+            device_normalize = self.info.ctx.get_mm_config().mm_device_do_normalize
+            norm_kwargs = (
+                {"do_rescale": False, "do_normalize": False} if device_normalize else {}
+            )
             image_outputs = image_processor(
                 images=images,
                 do_image_splitting=False,
                 return_tensors="pt",
-                **{
-                    key: mm_kwargs[key]
-                    for key in ("do_rescale", "do_normalize")
-                    if key in mm_kwargs
-                },
+                **norm_kwargs,
             )
             result.update(image_outputs)
 
             # The HF processor pads into a float32 buffer; restore raw uint8 pixels.
-            if self.info.ctx.get_mm_config().mm_device_do_normalize:
+            if device_normalize:
                 result["pixel_values"] = result["pixel_values"].to(torch.uint8)
 
         processed_data = result
