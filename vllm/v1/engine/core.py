@@ -2081,7 +2081,6 @@ class EngineCoreProc(EngineCore):
         if (
             not model_executed
             and not self._deferred_inputs
-            and not getattr(self, "engines_running", False)
             and self.scheduler.has_requests()
             and not (not self.batch_queue and self._wait_for_kv_transfers())
         ):
@@ -2102,11 +2101,6 @@ class EngineCoreProc(EngineCore):
             or self._deferred_inputs
             or not self.scheduler.waits_only_for_kv_transfers()
         ):
-            return False
-        if getattr(self, "engines_running", False):
-            # In a running DP wave, never block on input_queue; drain reports
-            # non-blockingly so DPEngineCoreProc keeps executing dummy batches.
-            self._apply_kv_transfer_reports()
             return False
         if self.shutdown_state == EngineShutdownState.REQUESTED:
             # Return immediately so run_busy_loop() enters _handle_shutdown()

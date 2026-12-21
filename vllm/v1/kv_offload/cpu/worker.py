@@ -442,7 +442,6 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             canonical_layout,
         )
         self._engine = engine
-        self.order_with_compute_stream: bool = True
 
         # job_id -> transfer
         self._job_transfers: dict[int, Transfer] = {}
@@ -500,8 +499,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # the step that allocates it for the load and cannot retract zeroing
         # shipped in an earlier step for a since-reallocated block; with async
         # scheduling nothing else orders that zeroing against this copy.
-        if self.order_with_compute_stream:
-            stream.wait_for_compute()
+        stream.wait_for_compute()
         if self._transfers:
             last_transfer: Transfer = self._transfers[-1]
             # assure job will start only after the previous one completes
@@ -540,12 +538,10 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         # success
         return True
 
-    def completion_event(
-        self, job_id: int, event: torch.Event | None = None
-    ) -> torch.Event | None:
+    def completion_event(self, job_id: int) -> torch.Event | None:
         """See `OffloadingWorker.completion_event`."""
         transfer = self._job_transfers.get(job_id)
-        return None if transfer is None else transfer.stream.completion_event(event)
+        return None if transfer is None else transfer.stream.completion_event()
 
     def get_finished(self) -> list[TransferResult]:
         # A fatal load may still write device blocks. Completing it would let
@@ -765,24 +761,14 @@ class CPUOffloadingWorker(OffloadingWorker):
         handler = self._expedited_load_handler if expedited else self._load_handler
         return handler.transfer_async(job_id, device_ptrs, src_spec)
 
-    def disable_compute_stream_wait(self) -> None:
-        """Skip ordering transfers after the calling thread's compute stream.
-        Used when the caller already enforces GPU completion dependencies on a
-        dedicated connector thread."""
-        self._store_handler.order_with_compute_stream = False
-        self._load_handler.order_with_compute_stream = False
-        self._expedited_load_handler.order_with_compute_stream = False
-
-    def completion_event(
-        self, job_id: int, event: torch.Event | None = None
-    ) -> torch.Event | None:
+    def completion_event(self, job_id: int) -> torch.Event | None:
         for handler in (
             self._store_handler,
             self._load_handler,
             self._expedited_load_handler,
         ):
-            if (recorded := handler.completion_event(job_id, event)) is not None:
-                return recorded
+            if (event := handler.completion_event(job_id)) is not None:
+                return event
         return None
 
     def get_finished(self) -> list[TransferResult]:

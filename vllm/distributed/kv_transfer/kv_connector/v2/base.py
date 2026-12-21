@@ -113,11 +113,6 @@ class KVStoreConnector(ABC):
         performing an external lookup (e.g. failed-load recomputation)."""
         return
 
-    def wants_save(self, request_id: str, num_computed_tokens: int) -> bool:
-        """Fast pre-check before materializing `RequestInfo` and calling
-        `prepare_save()` on a scheduling step."""
-        return True
-
     @abstractmethod
     def lookup(
         self,

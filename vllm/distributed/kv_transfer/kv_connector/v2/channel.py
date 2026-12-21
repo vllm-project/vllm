@@ -43,18 +43,12 @@ if TYPE_CHECKING:
 
 
 def _send_mandatory(
-    socket: zmq.Socket,
-    routing_id: bytes,
-    payload: bytes,
-    timeout_s: float,
-    stop_fd: int | None = None,
-    is_stopping: Callable[[], bool] | None = None,
+    socket: zmq.Socket, routing_id: bytes, payload: bytes, timeout_s: float
 ) -> None:
     """Send to `routing_id` on a ROUTER with `ROUTER_MANDATORY`, waiting for
     that peer's first message if it has not connected yet. Messages that
     arrive meanwhile are discarded unread."""
     deadline = time.monotonic() + timeout_s
-    poller: zmq.Poller | None = None
     while True:
         try:
             socket.send_multipart([routing_id, payload], copy=False)
@@ -63,33 +57,11 @@ def _send_mandatory(
             if e.errno != zmq.EHOSTUNREACH:
                 raise
         timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
-        if stop_fd is None:
-            if not socket.poll(timeout_ms):
-                raise TimeoutError(
-                    f"KV connector channel peer did not connect within {timeout_s} s "
-                    "(VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)"
-                )
-        else:
-            if poller is None:
-                poller = zmq.Poller()
-                poller.register(socket, zmq.POLLIN)
-                poller.register(stop_fd, zmq.POLLIN)
-            ready = dict(poller.poll(timeout_ms))
-            if stop_fd in ready:
-                with contextlib.suppress(BlockingIOError):
-                    while os.read(stop_fd, 4096):
-                        pass
-                if is_stopping is None or is_stopping():
-                    raise RuntimeError(
-                        "KV connector channel stopped before peer connected"
-                    )
-                if socket not in ready:
-                    continue
-            if socket not in ready:
-                raise TimeoutError(
-                    f"KV connector channel peer did not connect within {timeout_s} s "
-                    "(VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)"
-                )
+        if not socket.poll(timeout_ms):
+            raise TimeoutError(
+                f"KV connector channel peer did not connect within {timeout_s} s "
+                "(VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)"
+            )
         socket.recv_multipart()
 
 
@@ -130,23 +102,10 @@ class WorkerChannel:
         # Tells the engine core that it can send to this routing id.
         self.commands.send(b"")
 
-    def send(
-        self,
-        report: Report,
-        *,
-        stop_fd: int | None = None,
-        is_stopping: Callable[[], bool] | None = None,
-    ) -> None:
+    def send(self, report: Report) -> None:
         payload = encode(report)
         if not self._reached:
-            _send_mandatory(
-                self.reports,
-                self._engine_id,
-                payload,
-                self._timeout_s,
-                stop_fd=stop_fd,
-                is_stopping=is_stopping,
-            )
+            _send_mandatory(self.reports, self._engine_id, payload, self._timeout_s)
             self._reached = True
             return
         try:
@@ -307,8 +266,6 @@ class EngineChannel:
 
     def take(self) -> list[tuple[int, Report]]:
         """The reports received so far, as (worker rank, report)."""
-        if self._incoming.empty():
-            return []
         reports: list[tuple[int, Report]] = []
         while True:
             try:

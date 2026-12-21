@@ -1075,9 +1075,8 @@ def test_v2_offloading_prompt_only_preemption_and_oversized_drain(tmp_path):
         )
         store.on_transfers_done([FinishedJob(job, True)])
 
-        # Decode adds tokens past num_prompt_tokens=32: skipped via wants_save()
-        # without constructing RequestInfo or resolving block tables.
-        assert not store.wants_save("r1", 64)
+        # Decode adds tokens past num_prompt_tokens=32: skipped without
+        # resolving block tables.
         decode_info = RequestInfo(
             request_id="r1", num_prompt_tokens=32, num_tokens=64, num_computed_tokens=64
         )
@@ -1088,7 +1087,6 @@ def test_v2_offloading_prompt_only_preemption_and_oversized_drain(tmp_path):
         # load recompute) resets save cursors so recomputed chunks offload.
         assert store.reset_cache()
         store.on_request_restarted("r1")
-        assert store.wants_save("r1", 32)
         assert len(store.prepare_save(prefill_info, hashes, resolve_blocks, 32)) == 1
     finally:
         store.shutdown()

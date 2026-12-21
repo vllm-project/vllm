@@ -116,12 +116,10 @@ class CopyStream(ABC):
 
         """
 
-    def completion_event(
-        self, event: "torch.Event | None" = None
-    ) -> "torch.Event | None":
+    def completion_event(self) -> "torch.Event | None":
         """An event that completes with the last submitted transfer and that
         another thread can wait on without spinning; None if the mechanism
-        has none. If `event` is given, it is recorded and returned for pooling."""
+        has none."""
         return None
 
 

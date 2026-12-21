@@ -218,13 +218,6 @@ class KVTransferJobs:
         `(finished_loads, failed_loads)`."""
         # Consecutive finished jobs for the same connector are delivered in one
         # batch; a connector switch or failure flushes to preserve ordering.
-        if not reports:
-            if not self._finished_loads and not self._failed_loads:
-                return set(), set()
-            finished_loads, failed_loads = self._finished_loads, self._failed_loads
-            self._finished_loads, self._failed_loads = set(), set()
-            return finished_loads, failed_loads
-
         pending_connector: str | None = None
         finished: list[FinishedJob] = []
 

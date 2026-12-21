@@ -80,7 +80,6 @@ class KVConnectorV2:
     ):
         self._kv_cache_manager = kv_cache_manager
         self._stores: dict[str, KVStoreConnector] = dict(stores)
-        self._store_list: tuple[KVStoreConnector, ...] = tuple(self._stores.values())
         _, self._hash_block_size = resolve_kv_cache_block_sizes(
             kv_cache_config, vllm_config
         )
@@ -113,12 +112,12 @@ class KVConnectorV2:
 
     def on_new_request(self, request: "Request") -> None:
         info = _make_request_info(request)
-        for store in self._store_list:
+        for store in self._stores.values():
             store.on_new_request(info)
 
     def on_request_restarted(self, request_id: str) -> None:
         self.cancel_load_plan(request_id)
-        for store in self._store_list:
+        for store in self._stores.values():
             store.on_request_restarted(request_id)
 
     def lookup_external_hit(
@@ -264,34 +263,23 @@ class KVConnectorV2:
                     resolve_blocks,
                 )
 
-            for store in self._store_list:
+            for store in self._stores.values():
                 if store.has_held_requests():
                     specs.extend(store.retry_held_saves(resolve_held))
 
-        # Offer newly computed KV for scheduled requests. Check `wants_save()`
-        # before allocating RequestInfo or closures so steady-state decode
-        # steps with no eligible chunk do zero allocations.
-        hash_block_size = self._hash_block_size
-        stores = self._store_list
+        # Offer newly computed KV for scheduled requests (lazy block resolution
+        # avoids copying block tables on decode steps with no new chunks).
         for req_id, scheduled in scheduler_output.num_scheduled_tokens.items():
             request = requests[req_id]
-            hashed_tokens = len(request.block_hashes) * hash_block_size
+            hashed_tokens = len(request.block_hashes) * self._hash_block_size
             num_computed_after = min(
                 request.num_computed_tokens + scheduled, hashed_tokens
             )
-            info: RequestInfo | None = None
-            resolve_blocks: Callable[[], GPUBlocks] | None = None
-            for store in stores:
-                if not store.wants_save(req_id, num_computed_after):
-                    continue
-                if info is None:
-                    info = _make_request_info(
-                        request, num_computed_tokens=num_computed_after
-                    )
-                    resolve_blocks = self._lazy_gpu_blocks(
-                        lambda r=req_id: self._kv_cache_manager.get_block_ids(r)
-                    )
-                assert resolve_blocks is not None
+            info = _make_request_info(request, num_computed_tokens=num_computed_after)
+            resolve_blocks = self._lazy_gpu_blocks(
+                lambda r=req_id: self._kv_cache_manager.get_block_ids(r)
+            )
+            for store in self._stores.values():
                 specs.extend(
                     store.prepare_save(
                         info,
@@ -301,11 +289,10 @@ class KVConnectorV2:
                     )
                 )
 
-        for store in stores:
+        for store in self._stores.values():
             store.on_schedule_end()
 
-        if self._held_requests:
-            self._collect_released_requests()
+        self._collect_released_requests()
         self.jobs.dispatch(specs, step=step)
 
     def _on_transfers_done(
@@ -375,8 +362,7 @@ class KVConnectorV2:
         finished_loads, failed_loads = self.jobs.take_outcomes(
             on_done=self._on_transfers_done
         )
-        if self._held_requests:
-            self._collect_released_requests()
+        self._collect_released_requests()
         if not (finished_loads or failed_loads or self._released_requests):
             return None
         released = self._released_requests
@@ -426,7 +412,7 @@ class KVConnectorV2:
 
     def get_stats(self) -> "KVConnectorStats | None":
         combined: KVConnectorStats | None = None
-        for store in self._store_list:
+        for store in self._stores.values():
             stats = store.get_stats()
             if stats is None or stats.is_empty():
                 continue
