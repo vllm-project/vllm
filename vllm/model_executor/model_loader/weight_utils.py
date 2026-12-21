@@ -760,7 +760,7 @@ def filter_safetensors_files_by_weight_name(
 ) -> list[str]:
     """Drop safetensors shards in which `is_unused_weight` accepts every tensor.
 
-    Loaders that read whole files (InstantTensor, fastsafetensors, multi-thread,
+    Loaders that read whole files (fastsafetensors, multi-thread,
     eager, prefetch) cannot skip single tensors, so dropping shards is their
     only way to avoid reading weights the model does not load.
 
@@ -1427,6 +1427,7 @@ def instanttensor_weights_iterator(
     use_tqdm_on_load: bool,
     local_expert_ids: set[int] | None = None,
     *,
+    is_unused_weight: Callable[[str], bool] | None = None,
     ep_filter_enabled: bool = False,
     load_engram_on_cpu: bool = False,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
@@ -1457,6 +1458,8 @@ def instanttensor_weights_iterator(
     for path in hf_weights_files:
         with safe_open(path, framework="pt") as metadata:
             for name in metadata.keys():  # noqa: SIM118
+                if is_unused_weight is not None and is_unused_weight(name):
+                    continue
                 # Engram tables can exceed device memory before TP sharding.
                 if load_engram_on_cpu and _ENGRAM_WEIGHT_RE.search(name) is not None:
                     cpu_weights.setdefault(path, []).append(name)
@@ -1470,7 +1473,7 @@ def instanttensor_weights_iterator(
         should_skip_weight(name, empty_expert_ids) for name in gpu_weight_names
     )
     tensor_filter: list[str] | None = None
-    if cpu_weights or filter_experts:
+    if is_unused_weight is not None or cpu_weights or filter_experts:
         process_group = None
         tensor_filter = [
             name
@@ -1478,7 +1481,8 @@ def instanttensor_weights_iterator(
             if not should_skip_weight(name, local_expert_ids)
         ]
 
-    if gpu_weight_names:
+    # The model and expert filters together may leave only CPU tables.
+    if gpu_weight_names and (is_unused_weight is None or tensor_filter):
         # copy=True keeps tensors valid after InstantTensor reuses its buffer.
         with (
             instanttensor.safe_open(
