@@ -9,7 +9,7 @@ import gc
 import json
 import sys
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -414,6 +414,15 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     _warmup_flashinfer_attention(worker)
 
 
+def _linear_kernels(model: torch.nn.Module) -> Iterator[tuple[torch.nn.Module, object]]:
+    """Yield each layer with the linear kernel of its quant method or scheme."""
+    for module in model.modules():
+        for holder_name in ("quant_method", "scheme"):
+            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
+            if kernel is not None:
+                yield module, kernel
+
+
 def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
     if envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS is not None:
         return set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS) or None
@@ -427,14 +436,12 @@ def _flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
         # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
         # an extensible KV cache has not committed yet.
         skip_ops.add("trtllm_batch_decode_mla")
-    for module in runner.get_model().modules():
-        for holder_name in ("quant_method", "scheme"):
-            kernel = getattr(getattr(module, holder_name, None), "kernel", None)
-            # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
-            # fallback is already the heuristic; all mm_fp4 backends share
-            # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
-            if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
-                skip_ops.add("fp4_gemm")
+    for _, kernel in _linear_kernels(runner.get_model()):
+        # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
+        # fallback is already the heuristic; all mm_fp4 backends share
+        # the "fp4_gemm" op name, so skip only when cute-dsl is selected.
+        if isinstance(kernel, FlashInferCuteDslNvFp4LinearKernel):
+            skip_ops.add("fp4_gemm")
     return skip_ops or None
 
 
@@ -644,6 +651,7 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
         get_tp_group,
         get_world_group,
     )
+    from vllm.model_executor.kernels.linear import FlashInferCutedslMxfp8LinearKernel
 
     world = get_world_group()
     pp_size = get_pp_group().world_size
@@ -704,6 +712,10 @@ def flashinfer_autotune(runner: "GPUModelRunner", *, skip_attn: bool = False) ->
                 _run_flashinfer_autotune_mm_encoder(runner)
             replayssm_autotune_warmup(runner)
             _autotune_kimi_k3_kda_qkvg(runner.get_model())
+            if "mxfp8_gemm" not in (skip_ops or ()):
+                for layer, kernel in _linear_kernels(runner.get_model()):
+                    if isinstance(kernel, FlashInferCutedslMxfp8LinearKernel):
+                        kernel.autotune_small_m(layer)
     finally:
         set_autotune_process_group(None)
 
