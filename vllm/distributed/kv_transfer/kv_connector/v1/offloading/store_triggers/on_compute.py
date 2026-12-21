@@ -140,13 +140,14 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         next_idxs = self._next_stored_chunk_idxs.get(req_id)
         if next_idxs is None:
             next_idxs = [0] * len(req_status.group_states)
-            # Tokens beyond a local prefix hit were loaded by a sibling
-            # connector (e.g. the decode side of PD). Their producer already
-            # stored them, so chunk-level offload starts after them.
+            # Tokens loaded by a sibling connector (e.g. the decode side of
+            # PD) were already stored by their producer, so chunk-level offload
+            # starts after them. A local GPU prefix hit alone is unaffected.
+            prefill_stats = req_status.req.prefill_stats
             if (
                 req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
-                and req_status.req.num_computed_tokens
-                > req_status.num_locally_computed_tokens
+                and prefill_stats is not None
+                and prefill_stats.num_external_cached_tokens > 0
             ):
                 computed_offloadable_tokens = req_status.num_offloadable_tokens(
                     req_status.req.num_computed_tokens
