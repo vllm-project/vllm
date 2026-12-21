@@ -98,7 +98,7 @@ class CompileArtifactWarmupCache(WarmupCache):
             self._store_sources = [STORE_BACKENDS[name]() for name in self._store_names]
         return self._store_sources
 
-    def adopt(
+    def pull(
         self,
         transport: "SeedTransport | None",
         *,
@@ -192,7 +192,7 @@ class CompileArtifactWarmupCache(WarmupCache):
             return True
         return False
 
-    def publish(self, *, model: torch.nn.Module | None = None) -> None:
+    def push(self, *, model: torch.nn.Module | None = None) -> None:
         if (
             self._key is None
             and self._vllm_config is not None

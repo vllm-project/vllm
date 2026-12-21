@@ -83,7 +83,7 @@ class FlashInferWarmupCache(WarmupCache):
             and not is_flashinfer_autotune_v2_enabled(self._vllm_config)
         )
 
-    def adopt(
+    def pull(
         self,
         transport: "SeedTransport | None",
         *,
@@ -99,7 +99,7 @@ class FlashInferWarmupCache(WarmupCache):
         ):
             transport.adopt(self, model)
 
-    def publish(self, *, model: "torch.nn.Module | None" = None) -> None:
+    def push(self, *, model: "torch.nn.Module | None" = None) -> None:
         if model is None or not self._store_names or not self._supports_v1_cache():
             return
         self._publish_autotune_table(model)

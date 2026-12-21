@@ -15,13 +15,13 @@ if TYPE_CHECKING:
 class WarmupCache(Seedable):
     """One warmup cache shared across peers (daemons or engines)."""
 
-    def adopt(
+    def pull(
         self,
         transport: "SeedTransport | None",
         *,
         model: "torch.nn.Module | None" = None,
     ) -> None:
-        """Adopt cached artifacts from shared stores or a peer."""
+        """Pull cached artifacts from shared stores or a peer."""
 
-    def publish(self, *, model: "torch.nn.Module | None" = None) -> None:
-        """Publish warmed-up artifacts to shared stores."""
+    def push(self, *, model: "torch.nn.Module | None" = None) -> None:
+        """Push warmed-up artifacts to shared stores."""
