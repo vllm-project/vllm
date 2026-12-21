@@ -1142,8 +1142,10 @@ class HiSparseCoordinator:
                     and page_idx not in state.in_flight_transfers
                 ):
                     if defer_pool_free:
-                        # Blocks return via free_blocks() without reuse
-                        # watchers, so drop any GPU-copy index entry now.
+                        # Even shared blocks can have all owners queued for
+                        # free_blocks(), which installs no reuse watcher.
+                        # Drop the lookup even if a later prefix hit has to
+                        # read from host while another owner is still live.
                         host_hash = self._gpu_copy_by_block.get(block.block_id)
                         if host_hash is not None:
                             self._drop_gpu_copy(host_hash)

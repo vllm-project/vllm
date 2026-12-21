@@ -2360,6 +2360,39 @@ def test_hisparse_deferred_free_drops_gpu_copy_index():
     assert _device_block_ids(manager, "resumed")[:3] == [0, 0, 0]
 
 
+def test_hisparse_deferred_free_preserves_shared_gpu_copies():
+    """Dropping the lookup must not evict a live request's resident pages."""
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE))
+    original = make_request("original", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert _allocate_scheduled(manager, original, num_new_tokens=len(tokens))
+    _publish_hisparse_pages(manager)
+
+    shared = make_request("shared", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    computed, num_computed, _ = manager.get_computed_blocks(shared)
+    assert num_computed == 3 * HISPARSE_BLOCK_SIZE
+    assert _allocate_scheduled(
+        manager,
+        shared,
+        num_new_tokens=len(tokens) - num_computed,
+        num_new_computed_tokens=num_computed,
+        new_computed_blocks=computed,
+    )
+    blocks = manager.get_blocks("original").blocks[2][:3]
+    ids = [block.block_id for block in blocks]
+    assert _device_block_ids(manager, "shared")[:3] == ids
+    assert [block.ref_cnt for block in blocks] == [2, 2, 2]
+
+    deferred = manager.pop_blocks_for_free(original)
+    assert not get_hisparse_coordinator(manager).gpu_copies
+    assert _device_block_ids(manager, "shared")[:3] == ids
+    assert [block.ref_cnt for block in blocks] == [2, 2, 2]
+
+    manager.free_blocks(deferred)
+    assert _device_block_ids(manager, "shared")[:3] == ids
+    assert [block.ref_cnt for block in blocks] == [1, 1, 1]
+
+
 def test_hisparse_external_import_uses_hard_gpu_footprint():
     """An external prefix larger than device capacity must remain admissible.
 
