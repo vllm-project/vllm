@@ -1093,3 +1093,149 @@ def test_parallel_spec_decode_bitmask_matches_serial(
     finally:
         manager.executor_for_fillmask = None
         manager.clear_backend()
+
+
+def test_parallel_spec_bitmask_exception_rolls_back_and_waits(tokenizer):
+    """If one worker raises mid-spec, its grammar still rolls back and all
+    other workers finish writing before grammar_bitmask() propagates."""
+    import threading
+    import time
+
+    manager, _ = _build_harness(
+        tokenizer, "xgrammar", reasoning_ended=True, num_spec_tokens=2
+    )
+    valid = _to_token_ids(tokenizer, (":", ' "'))[:2]
+
+    worker_finished = threading.Event()
+    rollback_counts: list[int] = []
+
+    class _FailingGrammar:
+        def __init__(self, inner):
+            self._inner = inner
+            self._calls = 0
+
+        def is_terminated(self) -> bool:
+            return self._inner.is_terminated()
+
+        def fill_bitmask(self, bitmask, idx: int) -> None:
+            self._calls += 1
+            if self._calls == 2:
+                raise RuntimeError("injected xgrammar error")
+            self._inner.fill_bitmask(bitmask, idx)
+
+        def accept_tokens(self, req_id: str, tokens: list[int]) -> bool:
+            return self._inner.accept_tokens(req_id, tokens)
+
+        def rollback(self, k: int) -> None:
+            rollback_counts.append(k)
+            self._inner.rollback(k)
+
+    class _SlowGrammar:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def is_terminated(self) -> bool:
+            return self._inner.is_terminated()
+
+        def fill_bitmask(self, bitmask, idx: int) -> None:
+            time.sleep(0.05)
+            self._inner.fill_bitmask(bitmask, idx)
+            worker_finished.set()
+
+        def accept_tokens(self, req_id: str, tokens: list[int]) -> bool:
+            return self._inner.accept_tokens(req_id, tokens)
+
+        def rollback(self, k: int) -> None:
+            self._inner.rollback(k)
+
+    _, req_fail = _build_harness(
+        tokenizer, "xgrammar", prefix='{"a"', reasoning_ended=True, num_spec_tokens=2
+    )
+    req_fail.request_id = "fail_req"
+    req_fail.structured_output_request.grammar = _FailingGrammar(
+        req_fail.structured_output_request.grammar
+    )
+
+    _, req_slow = _build_harness(
+        tokenizer, "xgrammar", prefix='{"a"', reasoning_ended=True, num_spec_tokens=2
+    )
+    req_slow.request_id = "slow_req"
+    req_slow.structured_output_request.grammar = _SlowGrammar(
+        req_slow.structured_output_request.grammar
+    )
+
+    try:
+        manager.fill_bitmask_parallel_threshold = 0
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            manager.executor_for_fillmask = executor
+            with pytest.raises(RuntimeError, match="injected xgrammar error"):
+                manager.grammar_bitmask(
+                    {"fail_req": req_fail, "slow_req": req_slow},
+                    ["fail_req", "slow_req"],
+                    {"fail_req": valid, "slow_req": valid},
+                )
+        assert rollback_counts == [1]
+        assert worker_finished.is_set()
+    finally:
+        manager.executor_for_fillmask = None
+        manager.clear_backend()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_parallel_spec_bitmask_mixed_reasoning_matches_serial(
+    tokenizer, backend: StructuredOutputsBackend
+):
+    """Mixed batch of reasoning-active, reasoning-boundary, JSON-active, and
+    padded spec requests matches serial execution bit-for-bit."""
+    marker, end = _to_token_ids(tokenizer, (IMPLICIT_THINK_END, THINK_END))
+    manager, _ = _build_harness(
+        tokenizer,
+        backend,
+        reasoning_ended=False,
+        reasoning_parser_kwargs={"marker": marker, "end_marker": end},
+        num_spec_tokens=2,
+    )
+    manager.reasoner_cls = MockEngineReasoner
+
+    json_draft = _to_token_ids(tokenizer, (":", ' "'))[:2]
+    cross_draft = [end, _to_token_ids(tokenizer, ("{",))[0]]
+    think_draft = _to_token_ids(tokenizer, ("hello", " world"))[:2]
+
+    requests, req_ids, spec_tokens = {}, [], {}
+    for idx in range(12):
+        mode = idx % 4
+        _, req = _build_harness(
+            tokenizer,
+            backend,
+            prefix='{"a"' if mode >= 2 else "",
+            reasoning_ended=(mode >= 2),
+            reasoning_parser_kwargs={"marker": marker, "end_marker": end},
+            num_spec_tokens=2,
+        )
+        req.request_id = f"mix_{idx}"
+        requests[req.request_id] = req
+        req_ids.append(req.request_id)
+        if mode == 0:
+            spec_tokens[req.request_id] = think_draft
+        elif mode == 1:
+            spec_tokens[req.request_id] = cross_draft
+        elif mode == 2:
+            spec_tokens[req.request_id] = json_draft
+        else:
+            spec_tokens[req.request_id] = [json_draft[0], -1]
+
+    try:
+        manager.fill_bitmask_parallel_threshold = 10_000
+        serial = manager.grammar_bitmask(requests, req_ids, spec_tokens).copy()
+
+        manager.fill_bitmask_parallel_threshold = 0
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            manager.executor_for_fillmask = executor
+            par1 = manager.grammar_bitmask(requests, req_ids, spec_tokens).copy()
+            par2 = manager.grammar_bitmask(requests, req_ids, spec_tokens).copy()
+
+        assert np.array_equal(par1, serial)
+        assert np.array_equal(par2, serial)
+    finally:
+        manager.executor_for_fillmask = None
+        manager.clear_backend()
