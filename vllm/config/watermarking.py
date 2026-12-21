@@ -98,9 +98,11 @@ class WatermarkConfig:
     """Override request-level opt-outs; unsupported decoding remains unwatermarked."""
 
     # SBW-specific fields
-    sbw_scheme: SBWScheme = "selfhash"
-    """SBW seeding scheme: 'selfhash' (anchored minhash PRF, default) or
-    'lefthash' (additive PRF, faster)."""
+    sbw_scheme: SBWScheme = "lefthash"
+    """SBW seeding scheme: 'lefthash' (additive PRF, default) or
+    'selfhash' (anchored minhash PRF, opt-in). Lefthash had a narrower spread of
+    false-positive rates across the tested keys. Assess the deployed selfhash
+    key on unwatermarked text before use; see the watermarking docs."""
     sbw_gamma: float = Field(default=0.5, gt=0.0, lt=1.0)
     """SBW green-list fraction in (0, 1)."""
     sbw_delta: float = Field(default=2.0, ge=0.0)

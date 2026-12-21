@@ -11,20 +11,20 @@ single fused kernel with zero intermediate allocations.
 Reference
 ---------
 Ceppi & Sanchez, "Flip, Don't Shuffle: Watermarking LLMs at the Speed of
-Inference", EMNLP 2026. https://arxiv.org/abs/2609.03844
+Inference", EMNLP 2026. https://aclanthology.org/2026.emnlp-main.2124/
 
 Two seeding schemes are supported
 ----------------------------------
-selfhash (default)
+lefthash (default)
+    Additive PRF.  Seed per context row:
+        seed = key * sum(context)
+
+selfhash
     Anchored minhash PRF.  Seed per (context, v):
         seed = min(
             min_i( key * h(context[i]) * h(v) ),   # prefix minhash
             key * h(v) * h(v),                       # self-term (anchor)
         )
-
-lefthash
-    Additive PRF.  Seed per context row:
-        seed = key * sum(context)
 """
 
 import math
@@ -32,12 +32,15 @@ import math
 import torch
 
 from vllm.config.watermarking import _SBW_DEFAULT_CONTEXT_WIDTH, SBWScheme
+from vllm.logger import init_logger
 from vllm.v1.watermarking.detector import WatermarkDetector
 from vllm.v1.watermarking.watermarker import (
     RandomSampler,
     Watermarker,
     WatermarkSample,
 )
+
+logger = init_logger(__name__)
 
 # ---------------------------------------------------------------------------
 # Philox 4x32-10 constants (SBW convention; different key derivation from
@@ -257,7 +260,7 @@ class SBWWatermarker(Watermarker):
         key: 64-bit integer secret key.
         context_width: Number of prior tokens used as PRF context.
             Defaults: selfhash → 4, lefthash → 1 (matching the sbw library).
-        scheme: "selfhash" (default) or "lefthash".
+        scheme: "lefthash" (default) or "selfhash".
         gamma: Green-list fraction in (0, 1).  Default 0.5.
         delta: Logit bias added to green tokens.  Default 2.0.
 
@@ -267,7 +270,7 @@ class SBWWatermarker(Watermarker):
         self,
         key: int,
         context_width: int | None = None,
-        scheme: SBWScheme = "selfhash",
+        scheme: SBWScheme = "lefthash",
         gamma: float = 0.5,
         delta: float = 2.0,
     ) -> None:
@@ -276,6 +279,16 @@ class SBWWatermarker(Watermarker):
         if scheme not in ("selfhash", "lefthash"):
             raise ValueError(
                 f"SBW scheme must be 'selfhash' or 'lefthash', got {scheme!r}"
+            )
+        if scheme == "selfhash":
+            logger.warning_once(
+                "SBW selfhash anchors each token's seed to its own hash, so a "
+                "token's green/red verdict is one fixed value per key wherever "
+                "the anchor wins the minhash. On repetitive natural text a key "
+                "whose frequent-token verdicts skew green over-flags "
+                "unwatermarked text (and red-skewing keys under-detect). "
+                "Assess the deployed key on held-out unwatermarked text, or "
+                "use the calibrated lefthash default."
             )
         if not 0.0 < gamma < 1.0:
             raise ValueError(f"gamma must be in (0, 1), got {gamma}")
@@ -430,7 +443,7 @@ class SBWWatermarkDetector(WatermarkDetector):
         self,
         key: int,
         context_width: int | None = None,
-        scheme: SBWScheme = "selfhash",
+        scheme: SBWScheme = "lefthash",
         gamma: float = 0.5,
         p_value_threshold: float = 0.01,
         deduplicate_contexts: bool = True,

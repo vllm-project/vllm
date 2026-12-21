@@ -200,9 +200,16 @@ def test_sbw_greedy_decoding_is_watermarked(vllm_runner):
     signal is embedded even without sampling randomness. Gumbel requires
     temperature > 0 because its noise needs the randomness from sampling.
     """
-    watermark_config = {"key": 42, "algorithm": "sbw", "context_width": 4}
+    watermark_config = {
+        "key": 42,
+        "algorithm": "sbw",
+        "sbw_scheme": "selfhash",
+        "context_width": 4,
+    }
     detector = SBWWatermarkDetector(
-        key=watermark_config["key"], context_width=watermark_config["context_width"]
+        key=watermark_config["key"],
+        scheme="selfhash",
+        context_width=watermark_config["context_width"],
     )
 
     runner = vllm_runner(
@@ -263,8 +270,17 @@ def test_sbw_beam_search_is_watermarked(vllm_runner):
     """
     from vllm.sampling_params import BeamSearchParams
 
-    watermark_config = {"key": 42, "algorithm": "sbw", "context_width": 4}
-    detector = SBWWatermarkDetector(key=42, context_width=4)
+    watermark_config = {
+        "key": 42,
+        "algorithm": "sbw",
+        "sbw_scheme": "selfhash",
+        "context_width": 4,
+    }
+    detector = SBWWatermarkDetector(
+        key=watermark_config["key"],
+        scheme="selfhash",
+        context_width=watermark_config["context_width"],
+    )
 
     runner = vllm_runner(
         "facebook/opt-125m",

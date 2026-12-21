@@ -276,15 +276,18 @@ Because SBW adds a logit bias rather than noise, greedy requests
 tokens.
 
 Reference: Ceppi & Sanchez, "Flip, Don't Shuffle: Watermarking LLMs at the
-Speed of Inference", EMNLP 2026. <https://arxiv.org/abs/2609.03844>
+Speed of Inference", EMNLP 2026. <https://aclanthology.org/2026.emnlp-main.2124/>
 
 Two seeding schemes are available via `sbw_scheme`:
 
-- `selfhash` (default): anchored minhash PRF. The seed depends on both the
-  context tokens and the candidate token. Default `context_width` is 4.
-- `lefthash`: additive PRF. One seed per context row, independent of the
-  candidate token. Faster but less robust to substitution attacks. Default
-  `context_width` is 1, equivalent to SBW-1 from the paper.
+- `lefthash` (default): additive PRF. One seed per context row, independent
+  of the candidate token. It had a narrower range of false-positive rates
+  across the tested keys. Default `context_width` is 1, equivalent to SBW-1
+  from the paper.
+- `selfhash`: anchored minhash PRF. The seed depends on both the context
+  tokens and the candidate token, which makes watermarked text more robust
+  to substitution attacks - at the price of a per-key false-positive
+  lottery (see Limitations). Default `context_width` is 4.
 
 `sbw_gamma` sets the green-list fraction and defaults to 0.5. `sbw_delta`
 sets the logit bias for green tokens and defaults to 2.0.
@@ -363,7 +366,10 @@ correction to the resulting p-values.
 Gumbel-max detection scores repeated contexts once by default so identical PRF
 random vectors are not treated as independent evidence. Keep
 `deduplicate_contexts=True` unless the detector's calibration has been adjusted
-for correlated scores.
+for correlated scores. SBW detection additionally counts each
+`(seed, target)` PRF evaluation once: distinct contexts can produce the same
+seed (the selfhash minimum is a many-to-one map over the context), and one
+evaluation replayed is one draw, not independent evidence.
 
 The p-value calculation assumes that scored PRF inputs are independent.
 For `alpha` values other than `0`, `0.5`, or `1`, the dual-key Gumbel null
@@ -375,7 +381,12 @@ A deployment uses one fixed key, so repeated structures across documents reuse
 the same PRF values and can make the empirical false-positive rate key-dependent
 even when contexts are deduplicated within each document.
 Measure the false-positive rate on representative unwatermarked traffic with the
-deployed key before relying on `is_watermarked` for decisions.
+deployed key before relying on `is_watermarked` for decisions. For the `selfhash`
+scheme this calibration is mandatory rather than advisory: its anchor-minhash
+seeding concentrates fixed per-key verdicts on frequent tokens, so some keys
+over-flag unwatermarked text (see Limitations for the measured per-key spread).
+The `lefthash` default stayed within 2.6% worst-key at the 1% level across the
+reference measurement.
 
 A minimal HTTP detector is available in
 `examples/basic/online_serving/watermark_detection_server.py`:
@@ -405,6 +416,21 @@ watermarked output or to modify watermarked text so it is no longer detected.
 - Models that replace the vLLM sampler with a custom sampler cannot use
   configured watermarking.
 - Global custom logits processors are not supported.
+- SBW `selfhash` carries a per-key false-positive lottery: wherever the
+  anchor term wins the minhash, a token's green/red verdict is one fixed
+  value per key, and a key whose frequent-token verdicts skew green
+  over-flags unwatermarked text (measured on Qwen3-4B CNN/DailyMail
+  continuations: mean false-positive rate 1.1% over 32 keys after
+  draw-level deduplication, but with a heavy per-key tail - the worst key
+  flagged 40% of stock documents before deduplication, 2% after; lefthash
+  stayed within 2.6% worst-key across the same measurement). Before using
+  `selfhash` in a deployment, assess the key on held-out unwatermarked
+  traffic and pick one whose false-positive rate is acceptable; the
+  detection-power cost of the assessment is negligible (97% detection at
+  the default delta on the same corpus). The `lefthash` default needs no
+  such assessment but is less robust to substitution attacks and detects
+  somewhat less at the same delta (91% vs 97% at delta 2.0 on the same
+  corpus).
 - The Rust frontend does not yet apply the watermark to beam search: its
   per-step requests force the watermark off, so a watermarked beam request
   emits a server-side warning and runs without the watermark. The Python

@@ -58,6 +58,14 @@ def test_sbw_config_creates_watermarker():
     assert isinstance(wm, SBWWatermarker)
 
 
+def test_sbw_config_defaults_to_lefthash():
+    """Default SBW to lefthash and its single-token context."""
+    wm = create_watermarker(WatermarkConfig(key=42, algorithm="sbw"))
+    assert isinstance(wm, SBWWatermarker)
+    assert wm.scheme == "lefthash"
+    assert wm.context_width == 1
+
+
 def test_sbw_config_selfhash_default_context_width():
     wm = create_watermarker(
         WatermarkConfig(key=42, algorithm="sbw", sbw_scheme="selfhash")
@@ -120,6 +128,22 @@ class TestSBWWatermarkerValidation:
     def test_context_width_zero_invalid(self):
         with pytest.raises(ValueError, match="context_width"):
             SBWWatermarker(key=42, context_width=0)
+
+    def test_selfhash_construction_warns_about_key_assessment(self, monkeypatch):
+        """Selfhash warns that the deployed key needs false-positive assessment."""
+        messages: list[str] = []
+        monkeypatch.setattr(
+            "vllm.v1.watermarking.sbw.logger.warning_once",
+            lambda message, *args, **kwargs: messages.append(message),
+        )
+        SBWWatermarker(key=42, scheme="selfhash")
+        assert len(messages) == 1
+        assert "Assess the deployed key" in messages[0]
+
+        # The lefthash default is calibrated: no warning.
+        messages.clear()
+        SBWWatermarker(key=42)
+        assert messages == []
 
 
 # ---------------------------------------------------------------------------
@@ -302,7 +326,7 @@ class TestSBWDetector:
     def test_unwatermarked_text_not_detected(self):
         """Random tokens should not be flagged as watermarked."""
         torch.manual_seed(42)
-        detector = SBWWatermarkDetector(key=15485863)
+        detector = SBWWatermarkDetector(key=15485863, scheme="selfhash")
         tokens = torch.randint(0, 1000, (300,)).tolist()
         detection = detector.detect(tokens)
         # p-value should not be very small (test at very conservative threshold).
