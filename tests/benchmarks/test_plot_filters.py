@@ -13,7 +13,23 @@ from vllm.benchmarks.sweep.plot import (
     PlotLessThan,
     PlotLessThanOrEqualTo,
     PlotNotEqualTo,
+    _prepare_plot_data,
 )
+
+
+def test_structured_curve_labels():
+    records = [
+        {"config": {"mode": 1, "level": 2}, "sizes": [2, 4], "tp": 2},
+        {"config": {"level": 2, "mode": 1}, "sizes": [2, 4], "tp": 2},
+        {"config": {"mode": 2, "level": 2}, "sizes": [2, 4], "tp": 2},
+    ]
+    curve_by = ["config", "sizes", "tp"]
+    df = pd.DataFrame.from_records(_prepare_plot_data(records, curve_by))
+
+    assert df.groupby(curve_by).size().to_dict() == {
+        ('{"level": 2, "mode": 1}', "[2, 4]", 2): 2,
+        ('{"level": 2, "mode": 2}', "[2, 4]", 2): 1,
+    }
 
 
 class TestPlotFilters:

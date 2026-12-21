@@ -187,22 +187,19 @@ def _json_load_bytes(path: Path) -> list[dict[str, object]]:
         return json.load(f)
 
 
-def _convert_inf_nan_strings(data: list[dict[str, object]]) -> list[dict[str, object]]:
-    """Convert string values "inf", "-inf", and "nan" to their float equivalents.
-
-    This handles the case where JSON serialization represents inf/nan as strings.
-    """
+def _prepare_plot_data(
+    data: list[dict[str, object]], curve_by: list[str]
+) -> list[dict[str, object]]:
+    """Restore non-finite numbers and make structured curve labels sortable."""
     converted_data = []
     for record in data:
         converted_record: dict[str, object] = {}
         for key, value in record.items():
-            if isinstance(value, str):
-                if value in ["inf", "-inf", "nan"]:
-                    converted_record[key] = float(value)
-                else:
-                    converted_record[key] = value
-            else:
-                converted_record[key] = value
+            if isinstance(value, str) and value in ("inf", "-inf", "nan"):
+                value = float(value)
+            elif key in curve_by and isinstance(value, (dict, list)):
+                value = json.dumps(value, sort_keys=True)
+            converted_record[key] = value
         converted_data.append(converted_record)
     return converted_data
 
@@ -302,8 +299,7 @@ def _plot_fig(
         print("[END FIGURE]")
         return
 
-    # Convert string "inf", "-inf", and "nan" to their float equivalents
-    fig_data = _convert_inf_nan_strings(fig_data)
+    fig_data = _prepare_plot_data(fig_data, curve_by)
     df = pd.DataFrame.from_records(fig_data)
 
     if var_x not in df.columns:
@@ -582,7 +578,9 @@ class SweepPlotArgs:
             type=str,
             default=None,
             help="A comma-separated list of variables, such that a separate curve "
-            "is created for each combination of these variables.",
+            "is created for each combination of these variables. "
+            "JSON objects and arrays are shown as labels. Object key order "
+            "does not affect grouping.",
         )
         parser.add_argument(
             "--var-x",
