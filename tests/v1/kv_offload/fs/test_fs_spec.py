@@ -127,7 +127,7 @@ def test_store_events_need_the_global_and_tier_flags(
     )
     manager = spec.get_manager(None)
     stored, failed = make_offload_key(b"a", 0), make_offload_key(b"b", 0)
-    ctx = ReqContext(req_id="r1", _offload_key_positions={stored: 16, failed: 32})
+    ctx = ReqContext(req_id="r1")
     trigger = StoreTrigger.ON_COMPUTE
     manager.prepare_store([stored, failed], [16, 32], ctx, trigger=trigger)
 

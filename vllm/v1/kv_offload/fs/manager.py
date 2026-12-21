@@ -171,10 +171,7 @@ class FSOffloadingManager(OffloadingManager):
                             removed=False,
                             locality=self.locality,
                             req_id=transfer.req_context.req_id,
-                            positions=[
-                                transfer.req_context.get_offload_key_position(key)
-                                for key in transfer.keys
-                            ],
+                            positions=list(transfer.positions),
                         )
                     )
             elif not transfer.success:
