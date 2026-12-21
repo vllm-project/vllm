@@ -346,6 +346,7 @@ class ModelArchConfigConvertorBase:
             "hy_v4_flash",
             "hy_v4_mtp",
             "hy_v4_dfly",
+            "joyai_llm_flash",
         ):
             # check is deepseek_v4 model
             if get_compress_ratios(self.hf_text_config):
@@ -826,6 +827,9 @@ class Gemma4MTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def get_num_hidden_layers(self) -> int:
         return getattr(self.hf_text_config, "num_hidden_layers", 0)
 
+class JoyAILLMFlashMTPModelArchConfigConvertor(ModelArchConfigConvertorBase):
+    def get_num_hidden_layers(self) -> int:
+        return getattr(self.hf_text_config, "num_nextn_predict_layers", 0)
 
 class Gemma4ModelArchConfigConvertor(ModelArchConfigConvertorBase):
     def __init__(
@@ -933,4 +937,5 @@ MODEL_ARCH_CONFIG_CONVERTORS = {
     "step3p5_mtp": Step3p5MTPModelArchConfigConvertor,
     "timm_wrapper": TerratorchModelArchConfigConvertor,
     "zamba2": Zamba2ModelArchConfigConvertor,
+    "joyai_llm_flash_mtp": JoyAILLMFlashMTPModelArchConfigConvertor,
 }

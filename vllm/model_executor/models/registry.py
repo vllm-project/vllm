@@ -822,6 +822,7 @@ _SPECULATIVE_DECODING_MODELS = {
     "HYV4MTPModel": ("vllm.models.hy_v4", "HYV4MTP"),
     "HYV4DFlyModel": ("vllm.models.hy_v4", "HYV4DFlyForCausalLM"),
     "KimiK3MTPModel": ("vllm.models.kimi_k3", "KimiK3MTP"),
+    "JoyAILLMFlashMTPModel": ("joyai_llm_flash_mtp", "JoyAILLMFlashMTP"),
 }
 
 _TRANSFORMERS_SUPPORTED_MODELS = {

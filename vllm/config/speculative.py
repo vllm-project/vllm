@@ -108,6 +108,7 @@ MTPModelTypes = Literal[
     "inkling_mtp",
     "glm5_next_mtp",
     "mistral5_mtp",
+    "joyai_llm_flash_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
@@ -1282,6 +1283,13 @@ class SpeculativeConfig:
             hf_config.model_type = "step5_mtp"
             n_predict = getattr(hf_config, "num_nextn_predict_layers", 1)
             hf_config.update({"n_predict": n_predict, "architectures": ["Step5MTP"]})
+
+        if hf_config.model_type == "joyai_llm_flash":
+            hf_config.model_type = "joyai_llm_flash_mtp"
+            n_predict = getattr(hf_config, "num_nextn_predict_layers", None)
+            hf_config.update(
+                {"n_predict": n_predict, "architectures": ["JoyAILLMFlashMTPModel"]}
+            )
 
         if initial_architecture == "MistralLarge3ForCausalLM":
             hf_config.update({"architectures": ["EagleMistralLarge3ForCausalLM"]})
