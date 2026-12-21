@@ -32,6 +32,7 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `Llama_Nemotron_Nano_VL` | `Llama-3.1-Nemotron-Nano-VL-8B` | ✅︎ | ❌︎ | ❌︎ |
 | `LlavaOnevisionForConditionalGeneration` | `LLaVA-OneVision` | ✅︎ | ✅︎ | ❌︎ |
 | `Mistral3ForConditionalGeneration` | `Mistral 3` | ✅︎ | ❌︎ | ❌︎ |
+| `Ovis` | `Ovis1.6`, `Ovis2` | ✅︎ | ❌︎ | ❌︎ |
 | `Phi4ForCausalLMV` | `Phi-4-reasoning-vision` | ✅︎ | ❌︎ | ❌︎ |
 | `PixtralForConditionalGeneration` | `Pixtral`, Mistral-format `Mistral 3` | ✅︎ | ❌︎ | ❌︎ |
 | `Qwen2VLForConditionalGeneration` | `Qwen2-VL` | ✅︎ | ✅︎ | ❌︎ |
@@ -62,6 +63,10 @@ Audio frontend optimizations also apply when encoder graphs are disabled.
 ### LLaVA-OneVision capture limits
 
 LLaVA-OneVision declares each vision tile as a fixed-size item on its encoder path. The manager captures integer tile counts using the path's minimum token budget. For the usual 729-token tiles, the default `encoder_cudagraph_max_token_budget` of 5120 covers up to seven image tiles or video frames per batch. Larger any-resolution images and videos with more than seven frames use the eager encoder path. Increase `encoder_cudagraph_max_token_budget` or supply `encoder_cudagraph_token_budgets` to capture larger groups within the model and frame limits. For example, a maximum budget of 8192 covers up to eleven 729-token tiles or frames.
+
+### Ovis capture limits
+
+Ovis declares each image tile (a full-resolution Siglip or AIMv2 input) as a fixed-size item on its encoder path. The token count per tile is the patch grid rounded up to a multiple of `hidden_stride` and merged (e.g., 196 tokens for the 384x384 Siglip backbone of Ovis1.6-Llama3.2-3B). The graph covers the visual tokenizer and the visual-token embedding; indicator embeddings are looked up and interleaved outside the graph. Tiled images contribute one item per tile.
 
 ## Motivation
 

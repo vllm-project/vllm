@@ -401,6 +401,23 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         },
         marks=[pytest.mark.core_model],
     ),
+    "ovis": VitCudagraphTestConfig(
+        model="ATH-MaaS/Ovis1.6-Llama3.2-3B",
+        modalities=["image"],
+        image_prompt=(
+            "<|start_header_id|>user<|end_header_id|>\n\n<image>\n"
+            "What is in this image?<|eot_id|>"
+            "<|start_header_id|>assistant<|end_header_id|>\n\n"
+        ),
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="Ovis",
+            ),
+        },
+        marks=[pytest.mark.core_model],
+    ),
     "idefics3": VitCudagraphTestConfig(
         model="HuggingFaceTB/SmolVLM-256M-Instruct",
         modalities=["image"],
@@ -1903,3 +1920,114 @@ def test_eagle2_5_vl_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.mlp1[1].to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+def _check_ovis_encoder_outputs(worker, batches):
+    """Compare graph replay with eager on the same random images."""
+    import torch
+
+    from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
+
+    runner = worker.model_runner
+    assert isinstance(runner, MMEncoderModelRunner)
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    # One 384x384 patch = 196 visual tokens (Siglip grid 27x27, merged by
+    # hidden_stride=2), so budgets are whole patches.
+    assert manager.path_token_budgets == {"default": [196, 784]}
+    device = runner.device
+
+    with torch.inference_mode():
+        for pixel_inputs, indicator_inputs, (new_hits, new_misses) in batches:
+            # Move synthetic inputs onto the device, as the collated
+            # batches produced by `group_and_batch_mm_kwargs` would be.
+            if isinstance(pixel_inputs, list):
+                pixel_inputs = [pv.to(device) for pv in pixel_inputs]
+            else:
+                pixel_inputs = pixel_inputs.to(device)
+            if isinstance(indicator_inputs, list):
+                indicator_inputs = [ind.to(device) for ind in indicator_inputs]
+            else:
+                indicator_inputs = indicator_inputs.to(device)
+            kwargs = {
+                "pixel_values": pixel_inputs,
+                "indicator_tokens": indicator_inputs,
+            }
+            num_images = (
+                len(pixel_inputs)
+                if isinstance(pixel_inputs, list)
+                else pixel_inputs.shape[0]
+            )
+            before = manager.get_cumulative_stats()
+            actual = [output.clone() for output in manager.execute(kwargs)]
+            after = manager.get_cumulative_stats()
+            expected = runner.model.embed_multimodal(**kwargs)
+            assert len(actual) == len(expected) == num_images
+            for output, reference in zip(actual, expected):
+                assert output.shape == reference.shape
+                torch.testing.assert_close(output, reference, rtol=0.016, atol=0.016)
+            # Hits and misses count items, not replays.
+            assert after["graph_hits"] - before["graph_hits"] == new_hits
+            assert after["graph_misses"] - before["graph_misses"] == new_misses
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_ovis_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
+    """Replay equals eager on whole-patch budgets, ragged tiles included."""
+    import torch
+
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config = MODEL_CONFIGS["ovis"]
+    image_size = 384
+
+    def random_pixels(num_images, num_patches, seed):
+        gen = torch.Generator().manual_seed(seed)
+        pixels = torch.rand(
+            (num_images, num_patches, 3, image_size, image_size),
+            generator=gen,
+            dtype=torch.float32,
+        )
+        # Indicator ids inside the visual tokenizer vocab: 3 per image
+        # for single-patch images (start/prefix/end) and p + 1 when
+        # tiled, matching the processor's placeholder layout.
+        indicators = torch.randint(
+            0, 1000, (num_images, 3), generator=gen, dtype=torch.long
+        )
+        return pixels, indicators
+
+    uniform_pv, uniform_ind = random_pixels(2, 1, seed=1)
+    tiled_pv, tiled_ind = random_pixels(1, 2, seed=2)
+    ragged_pv = [
+        random_pixels(1, 1, seed=3)[0].squeeze(0),
+        random_pixels(1, 2, seed=4)[0].squeeze(0),
+    ]
+    ragged_ind = [
+        random_pixels(1, 1, seed=6)[1].squeeze(0),
+        random_pixels(1, 2, seed=7)[1].squeeze(0),
+    ]
+    eager_pv, eager_ind = random_pixels(4, 1, seed=5)
+
+    batches = [
+        # (pixel_values, indicator_tokens, expected new (hits, misses))
+        (uniform_pv, uniform_ind, (2, 0)),
+        (uniform_pv, uniform_ind, (2, 0)),  # again within budget 784
+        (tiled_pv, tiled_ind, (1, 0)),  # one image with two patches
+        (ragged_pv, ragged_ind, (2, 0)),  # ragged batch (1 + 2 patches)
+        (eager_pv, eager_ind, (0, 4)),
+        # exceeds max items 3 -> eager
+    ]
+    with vllm_runner(
+        config.model,
+        mm_encoder_only=True,
+        dtype="bfloat16",
+        max_model_len=4096,
+        max_num_seqs=1,
+        limit_mm_per_prompt={"image": 4},
+        compilation_config={
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [196, 784],
+            "encoder_cudagraph_max_vision_items_per_batch": 3,
+        },
+        **config.vllm_runner_kwargs,
+    ) as model:
+        model.llm.collective_rpc(partial(_check_ovis_encoder_outputs, batches=batches))

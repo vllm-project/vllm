@@ -19,8 +19,8 @@
 """PyTorch Ovis model."""
 
 import math
-from collections.abc import Iterable, Mapping
-from typing import Annotated, Literal
+from collections.abc import Hashable, Iterable, Mapping
+from typing import Annotated, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -37,6 +37,7 @@ from vllm.model_executor.models.aimv2 import AIMv2Model
 from vllm.model_executor.models.siglip import SiglipVisionModel
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
+    StageMissingLayer,
     flatten_bn,
     init_vllm_registered_model,
     maybe_prefix,
@@ -61,6 +62,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsPP,
     supports_pp,
@@ -406,7 +408,7 @@ class OvisMultiModalProcessor(BaseMultiModalProcessor[OvisProcessingInfo]):
     info=OvisProcessingInfo,
     dummy_inputs=OvisDummyInputsBuilder,
 )
-class Ovis(nn.Module, SupportsMultiModal, SupportsPP):
+class Ovis(nn.Module, SupportsMultiModal, SupportsPP, SupportsEncoderCudaGraph):
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("image"):
@@ -442,10 +444,37 @@ class Ovis(nn.Module, SupportsMultiModal, SupportsPP):
         self.image_pad_token_id = IMAGE_PAD_TOKEN_ID_MAP[text_model_type]
 
         language_model = self.get_language_model()
-        assert supports_pp(language_model)
+        # In `--mm-encoder-only` mode the language model is intentionally
+        # wrapped in `StageMissingLayer`; only assert PP composability for
+        # the real module.
+        assert supports_pp(language_model) or isinstance(
+            language_model, StageMissingLayer
+        )
         self.make_empty_intermediate_tensors = (
             language_model.make_empty_intermediate_tensors
         )
+
+        # --- Encoder CUDA graph support (Siglip / AIMv2 backbones only) ---
+        backbone_config = config.visual_tokenizer_config.backbone_config
+        if backbone_config.model_type in ("siglip_vision_model", "aimv2_vision_model"):
+            grid = backbone_config.image_size // backbone_config.patch_size
+            num_backbone_tokens = grid**2
+            if config.visual_tokenizer_config.drop_cls_token:
+                num_backbone_tokens -= 1
+            sqrt_l = math.isqrt(num_backbone_tokens)
+            if sqrt_l**2 == num_backbone_tokens:
+                # Mirror the patch-merge math in `VisualTokenizer.encode`:
+                # the sequence is zero-padded up to a multiple of
+                # `hidden_stride` and then merged.
+                hidden_stride = config.visual_tokenizer_config.hidden_stride
+                pl = (hidden_stride - (sqrt_l % hidden_stride)) % hidden_stride
+                self._encoder_cg_tokens_per_patch = (
+                    (sqrt_l + pl) // hidden_stride
+                ) ** 2
+            else:
+                self._encoder_cg_tokens_per_patch = 0
+        else:
+            self._encoder_cg_tokens_per_patch = 0
 
     def _parse_and_validate_image_input(
         self, **kwargs: object
@@ -518,6 +547,254 @@ class Ovis(nn.Module, SupportsMultiModal, SupportsPP):
         image_features = self._process_image_input(image_input)
 
         return image_features
+
+    # ------------------------------------------------------------------
+    # SupportsEncoderCudaGraph protocol methods
+    # ------------------------------------------------------------------
+
+    def _encoder_cg_features(self, pixel_patches: torch.Tensor) -> torch.Tensor:
+        """Shared encoder path: visual tokenizer -> visual embedding.
+
+        Returns a flat [num_patches * tokens_per_patch, hidden_size] tensor.
+        """
+        target_dtype = self.visual_tokenizer.dtype
+        visual_tokens = self.visual_tokenizer(pixel_patches.to(target_dtype))
+        visual_embeds = self.vte(visual_tokens)
+        return visual_embeds.view(-1, self.config.hidden_size)
+
+    def _ovis_patches_per_item(self, mm_kwargs: dict[str, Any]) -> list[int]:
+        """Number of encoder patches for each image in the batch.
+
+        Batched `pixel_values` are stacked as [num_items, patches, 3, H, W]
+        when item shapes match, or kept as a list of [patches, 3, H, W]
+        tensors when ragged (tiled images).
+        """
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, list):
+            return [pv.shape[0] for pv in pixel_values]
+        # Uniformly stacked: dim 0 is the item dim, dim 1 the patch dim.
+        return [pixel_values.shape[1]] * pixel_values.shape[0]
+
+    def _ovis_indicator_sizes(self, mm_kwargs: dict[str, Any]) -> list[int]:
+        """Number of indicator tokens for each image in the batch."""
+        indicator_tokens = mm_kwargs["indicator_tokens"]
+        if isinstance(indicator_tokens, list):
+            return [t.shape[0] for t in indicator_tokens]
+        # Uniformly stacked [num_items, indicators_per_item].
+        return [indicator_tokens.shape[-1]] * indicator_tokens.shape[0]
+
+    def get_encoder_cudagraph_config(self):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        out_hidden_size = self.config.hidden_size
+        empty = EncoderCudaGraphConfig(
+            modalities=[],
+            buffer_keys=[],
+            out_hidden_size=out_hidden_size,
+        )
+        if self._encoder_cg_tokens_per_patch == 0:
+            return empty
+        # Pipeline-parallel stage slicing removes modules from this rank.
+        if isinstance(self.visual_tokenizer, StageMissingLayer) or isinstance(
+            self.vte, StageMissingLayer
+        ):
+            return empty
+        # Non-UVA CPU offloading leaves offloaded parameters on CPU outside
+        # forward; dynamic-FP8 encoder attention mutates scales inside the
+        # forward, which must not be recorded into a graph.
+        weights_on_accelerator = all(
+            p.device.type != "cpu"
+            for module in (self.visual_tokenizer, self.vte)
+            for p in module.parameters()
+        )
+        has_dynamic_fp8 = any(
+            bool(getattr(m, "_fp8_dynamic_scale", False))
+            for m in self.visual_tokenizer.modules()
+        )
+        if not weights_on_accelerator or has_dynamic_fp8:
+            return empty
+        # Siglip/AIMv2 use standard ViT attention (no rotary embeddings, no
+        # variable-length sequence metadata), so the only graph-recorded
+        # buffer is pixel_values itself.
+        return EncoderCudaGraphConfig(
+            modalities=["image"],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+        )
+
+    def get_max_frames_per_video(self) -> int:
+        return 1
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        # Min: one patch -> tokens_per_patch output tokens.
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return (self._encoder_cg_tokens_per_patch, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        tokens_per_patch = self._encoder_cg_tokens_per_patch
+        patches_per_item = self._ovis_patches_per_item(mm_kwargs)
+        indicator_sizes = self._ovis_indicator_sizes(mm_kwargs)
+        specs = []
+        for num_patches, num_indicators in zip(patches_per_item, indicator_sizes):
+            # Output tokens per image = visual tokens + indicator tokens
+            # interleaved around them by `postprocess_encoder_output`.
+            specs.append(
+                EncoderItemSpec(
+                    input_size=num_patches,
+                    output_tokens=(num_patches * tokens_per_patch + num_indicators),
+                )
+            )
+        return specs
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        indicator_tokens = mm_kwargs["indicator_tokens"]
+
+        if isinstance(pixel_values, list):
+            selected_pixel_values = [pixel_values[i] for i in indices]
+        else:
+            # Dim 0 is the item dim; keep the item dim for replay flattening.
+            selected_pixel_values = pixel_values[indices]
+
+        if isinstance(indicator_tokens, list):
+            selected_indicators = [indicator_tokens[i] for i in indices]
+        else:
+            selected_indicators = indicator_tokens[indices]
+
+        return {
+            "pixel_values": selected_pixel_values,
+            "indicator_tokens": selected_indicators,
+        }
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        tokens_per_patch = self._encoder_cg_tokens_per_patch
+        # Every replay batch fits sum(patches * tokens_per_patch) <= budget.
+        max_patches = max(token_budget // tokens_per_patch, 1)
+        image_size = self.config.visual_tokenizer_config.backbone_config.image_size
+        dummy_pixel_values = torch.zeros(
+            max_patches,
+            3,
+            image_size,
+            image_size,
+            device=device,
+            dtype=dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(
+            values={"pixel_values": dummy_pixel_values},
+        )
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ):
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        return EncoderCudaGraphReplayBuffers(
+            values={
+                "pixel_values": flatten_bn(mm_kwargs["pixel_values"], concat=True),
+            },
+        )
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self._encoder_cg_features(values["pixel_values"])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        return self._encoder_cg_features(
+            flatten_bn(mm_kwargs["pixel_values"], concat=True)
+        )
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        """Assemble per-image embeddings from flat visual features.
+
+        The graph only covers `visual_tokenizer` + `vte` on the flat patch
+        buffer; indicator embeddings are looked up outside the graph and
+        interleaved per image, matching `_process_image_input`.
+        """
+        assert batch_mm_kwargs is not None
+        hidden_size = self.config.hidden_size
+        tokens_per_patch = self._encoder_cg_tokens_per_patch
+        flat_visual = outputs["default"]
+        patches_per_item = self._ovis_patches_per_item(batch_mm_kwargs)
+        indicator_sizes = self._ovis_indicator_sizes(batch_mm_kwargs)
+
+        indicator_tokens = batch_mm_kwargs["indicator_tokens"]
+        if isinstance(indicator_tokens, list):
+            flat_indicator_ids = torch.cat(indicator_tokens, dim=0)
+        else:
+            flat_indicator_ids = indicator_tokens.reshape(-1)
+        indicator_embeds = self.vte(flat_indicator_ids)
+
+        visual_offset = 0
+        indicator_offset = 0
+        for idx, num_patches, num_indicators in zip(
+            indices, patches_per_item, indicator_sizes
+        ):
+            visual = flat_visual[
+                visual_offset : visual_offset + num_patches * tokens_per_patch
+            ].view(num_patches, tokens_per_patch, hidden_size)
+            visual_offset += num_patches * tokens_per_patch
+
+            inds = indicator_embeds[
+                indicator_offset : indicator_offset + num_indicators
+            ]
+            indicator_offset += num_indicators
+
+            parts = []
+            for i in range(num_patches):
+                parts.append(torch.cat([inds[i : i + 1], visual[i]], dim=0))
+            parts.append(inds[num_patches:])
+            # torch.cat copies, so `dest` never aliases the graph output
+            # buffer even with clone=False.
+            dest[idx] = torch.cat(parts, dim=0)
 
     def forward(
         self,
