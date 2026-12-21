@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-jetspecpp-qwen38"
+version = "0.0.1"
+description = "Experimental JetSpec++ speculator for Qwen3.8-27B on vLLM"
+readme = "README.md"
+requires-python = ">=3.12"
+
+[project.entry-points."vllm.general_plugins"]
+jetspecpp = "vllm_jetspecpp.config:register"
+
+[tool.setuptools]
+packages = ["vllm_jetspecpp"]
