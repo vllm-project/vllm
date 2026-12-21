@@ -225,7 +225,7 @@ def _resize_video_frames(
             frames_hwc = frames.permute(0, 2, 3, 1)
         else:
             frames_hwc = frames
-        if frames_hwc.is_cuda:
+        if frames_hwc.is_cuda or frames_hwc.is_xpu:
             tchw = frames_hwc.permute(0, 3, 1, 2).float()
             resized = F.interpolate(
                 tchw,
