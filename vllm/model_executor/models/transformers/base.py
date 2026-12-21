@@ -67,6 +67,7 @@ from vllm.model_executor.layers.linear import (
     UnquantizedLinearMethod,
     adjust_block_scale_shard,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
@@ -120,6 +121,7 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from transformers import PreTrainedModel
@@ -201,6 +203,12 @@ class Base(
         self.model_config = vllm_config.model_config
         self.parallel_config = vllm_config.parallel_config
         self.quant_config = vllm_config.quant_config
+        # The size of the blocks that an FP8 checkpoint stores one scale for
+        self.fp8_block_size = (
+            self.quant_config.weight_block_size
+            if isinstance(self.quant_config, Fp8Config)
+            else None
+        )
 
         self.pp_group = get_pp_group()
         self.tp_group = get_tp_group()
@@ -445,7 +453,7 @@ class Base(
         self.weight_converters: list[WeightConverter] = []
         supported_ops = ["Chunk", "Split", "Concatenate"]
         # Before 5.21, converter patterns also match longer names (e.g. a quantized
-        # checkpoint's `gate_up_proj_scale_inv`), which `Transpose` can't size
+        # checkpoint's `gate_up_proj_scale_inv`)
         if Version(transformers.__version__) >= Version("5.21.0"):
             supported_ops.append("Transpose")
 
@@ -462,6 +470,17 @@ class Base(
                 for op in mapping.operations
             ):
                 self.weight_converters.append(mapping)
+                # Block FP8 checkpoints store a weight's scales transposed with it
+                ops = {type(op).__name__ for op in mapping.operations}
+                if self.fp8_block_size and ops == {"Transpose"}:
+                    sources = mapping._original_source_patterns
+                    targets = mapping._original_target_patterns
+                    scales = mapping.copy(
+                        [f"{source}_scale_inv" for source in sources],
+                        [f"{target}_scale_inv" for target in targets],
+                        operations=mapping.operations,
+                    )
+                    self.weight_converters.append(scales)
 
         # Standardise base model prefix
         bmp = self.model.base_model_prefix
@@ -1104,14 +1123,18 @@ class Base(
 
         def get_parameter(name: str) -> torch.Tensor:
             """A tensor shaped like the Transformers weight `name` (its module's, for
-            a bias), which `Split` and `Transpose(check_dims=True)` read. vLLM's
-            layers keep the full sizes when sharded or fused."""
+            a bias) or like its block scales, which `Split` and
+            `Transpose(check_dims=True)` read. vLLM's layers keep the full sizes when
+            sharded or fused."""
             module, shard_id = loaded_by(name) or (None, None)
+            weight_name = name.removesuffix("_scale_inv")
             shape = None
             if isinstance(module, RoutedExperts):
                 mapping = module.get_expert_mapping(include_fused=True)
                 # The fused gate and up (first shard `w1`) or down (`w2`) weights
-                shard = next((s for _, w, _, s in mapping if name.endswith(w)), None)
+                shard = next(
+                    (s for _, w, _, s in mapping if weight_name.endswith(w)), None
+                )
                 if shard is not None:
                     cfg = module.moe_config
                     hidden, inter = cfg.hidden_dim_unpadded, cfg.intermediate_size
@@ -1134,6 +1157,14 @@ class Base(
                 shard_id, int
             ):
                 shape = (module.output_sizes[shard_id], module.input_size)
+            if shape is not None and name != weight_name:
+                grid = tuple(map(cdiv, shape[-2:], self.fp8_block_size))
+                if 1 < grid[0] == grid[1] and shape[-2] != shape[-1]:
+                    raise ValueError(
+                        f"Cannot tell if {name!r} is transposed: its {grid} blocks fit "
+                        "both layouts of the weight."
+                    )
+                shape = (*shape[:-2], *grid)
             if shape is None:
                 raise ValueError(
                     f"Cannot size {name!r} for a weight converter from "
@@ -1220,9 +1251,16 @@ class Base(
             if len(target.collected_tensors) == len(converter.source_patterns):
                 converted = pending.pop(renamed).convert(renamed, unfused, self.config)
                 # Any other converter may only leave it as it is (e.g. a `Transpose`
-                # with `check_dims` of a tensor already laid out like the weight)
+                # with `check_dims` of a tensor already laid out like the weight), or
+                # transpose an FP8 weight and its block scales
                 changed = any(t is not tensor for t in converted.values())
-                if quantized and not is_split and changed:
+                stored_fp8 = tensor.dtype == torch.float8_e4m3fn or (
+                    renamed.endswith("_scale_inv")
+                )
+                transposes_blocks = (
+                    ops == {"Transpose"} and self.fp8_block_size and stored_fp8
+                )
+                if quantized and changed and not (is_split or transposes_blocks):
                     raise ValueError(
                         f"Cannot convert {name!r} into {converter.target_patterns}: "
                         "converting into a quantized module is not supported."

@@ -1411,13 +1411,17 @@ def test_init_parameters_keeps_declared_dtype_and_requires_grad():
 class _LoadPathStub(nn.Module):
     """A module with the `Base` methods that its weight loading calls."""
 
+    fp8_block_size = None
     _apply_conversion_mapping = Base._apply_conversion_mapping
     _drop_ignored_unexpected = Base._drop_ignored_unexpected
 
 
-def _stub_for(model: nn.Module, *conversions) -> _LoadPathStub:
+def _stub_for(
+    model: nn.Module, *conversions, fp8_block_size: list[int] | None = None
+) -> _LoadPathStub:
     """A stub whose `self.model` is `model`, loading with `conversions`."""
     stub = _LoadPathStub()
+    stub.fp8_block_size = fp8_block_size
     stub.config = PreTrainedConfig()
     stub.model = model
     model.base_model_prefix = "model"
@@ -1617,21 +1621,28 @@ def test_joining_into_a_quantized_module_is_rejected():
     assert [name for name, _ in convert(wte)] == ["model.embed_tokens.weight"]
 
 
-def _experts_stub(converter: WeightConverter, **kwargs) -> _LoadPathStub:
-    """4 fused `mlp.experts` of hidden size 32 and intermediate size 64, loading with
-    `converter`."""
+def _experts_stub(
+    converter: WeightConverter, hidden_size=32, quant_config=None, **kwargs
+) -> _LoadPathStub:
+    """4 fused `mlp.experts` of intermediate size 64, loading with `converter`."""
     model = nn.Module()
     model.mlp = nn.Module()
     model.mlp.experts = FusedMoEFactory(
         num_experts=4,
         top_k=2,
-        hidden_size=32,
+        hidden_size=hidden_size,
         intermediate_size=64,
         prefix="model.mlp.experts",
         routed_experts_cls=TransformersRoutedExperts,
+        quant_config=quant_config,
         **kwargs,
     )
-    return _stub_for(model, converter)
+    block_size = quant_config.weight_block_size if quant_config else None
+    return _stub_for(model, converter, fp8_block_size=block_size)
+
+
+def _fp8(block_size: list[int] | None = None) -> Fp8Config:
+    return Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=block_size)
 
 
 _CHECK_DIMS_CASES = {
@@ -1645,57 +1656,90 @@ _CHECK_DIMS_CASES = {
 
 
 @requires_transpose
+@pytest.mark.parametrize("block_fp8", [False, True])
 @pytest.mark.parametrize(
     ("proj", "shape", "experts_transposed", "loads_transposed"),
     list(_CHECK_DIMS_CASES.values()),
     ids=list(_CHECK_DIMS_CASES),
 )
 def test_convert_weights_transposes_fused_experts(
-    proj, shape, experts_transposed, loads_transposed, dist_init, default_vllm_config
+    proj,
+    shape,
+    experts_transposed,
+    loads_transposed,
+    block_fp8,
+    dist_init,
+    default_vllm_config,
 ):
     """Qwen3-VL-MoE's `Transpose(check_dims=True)` transposes fused experts unless
     they are already in Transformers' layout, sized from vLLM's experts, also into
-    experts that vLLM loads transposed."""
+    experts that vLLM loads transposed. An FP8 checkpoint's block scales follow."""
     name = f"mlp.experts.{proj}"
     check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
     stub = _experts_stub(
         WeightConverter(name, name, operations=[check_dims]),
         is_fused_checkpoint_transposed=experts_transposed,
+        quant_config=_fp8([32, 32]) if block_fp8 else None,
     )
-    tensor = torch.rand(shape)
+    tensors = {"": torch.rand(shape)}
+    if block_fp8:
+        tensors[""] = tensors[""].to(torch.float8_e4m3fn)
+        tensors["_scale_inv"] = torch.rand(shape[0], shape[1] // 32, shape[2] // 32)
 
-    Base.load_weights(stub, [(f"model.{name}", tensor)])
+    Base.load_weights(stub, [(f"model.{name}{k}", t) for k, t in tensors.items()])
 
     experts = stub.model.mlp.experts.routed_experts
-    param = experts.w2_weight if proj == "down_proj" else experts.w13_weight
-    torch.testing.assert_close(param, tensor.mT if loads_transposed else tensor)
+    weight = "w2_weight" if proj == "down_proj" else "w13_weight"
+    for suffix, tensor in tensors.items():
+        param = getattr(experts, f"{weight}{suffix}")
+        assert torch.equal(param, tensor.mT if loads_transposed else tensor)
 
 
 @requires_transpose
 @pytest.mark.parametrize(
-    ("shape", "kept"),
-    [((4, 32, 128), False), ((4, 128, 32), True)],
-    ids=["released", "saved_by_transformers"],
+    ("shape", "dtype", "quant_config", "kept"),
+    [
+        ((4, 32, 128), torch.float8_e4m3fn, _fp8(), False),
+        ((4, 128, 32), torch.float8_e4m3fn, _fp8(), True),
+        ((4, 32, 128), torch.bfloat16, _fp8([32, 32]), False),
+    ],
+    ids=["released", "saved_by_transformers", "unquantized_into_block_fp8"],
 )
 def test_convert_weights_into_quantized_experts(
-    shape, kept, dist_init, default_vllm_config
+    shape, dtype, quant_config, kept, dist_init, default_vllm_config
 ):
     """Converting into quantized fused experts is rejected like converting into other
     quantized layers, unless the converter leaves the tensor as it is (Qwen3-VL-MoE's
-    `check_dims` on experts already in Transformers' layout)."""
+    `check_dims` on experts already in Transformers' layout) or transposes a block FP8
+    one (above)."""
     name = "mlp.experts.gate_up_proj"
     check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
     convert = _experts_stub(
         WeightConverter(name, name, operations=[check_dims]),
-        quant_config=Fp8Config(is_checkpoint_fp8_serialized=True),
+        quant_config=quant_config,
     )._apply_conversion_mapping
-    weight = (f"model.{name}", torch.rand(shape).to(torch.float8_e4m3fn))
+    weight = (f"model.{name}", torch.rand(shape).to(dtype))
 
     if kept:
         assert dict(convert([weight]))[weight[0]] is weight[1]
     else:
         with pytest.raises(ValueError, match="quantized module is not supported"):
             list(convert([weight]))
+
+
+@requires_transpose
+def test_ambiguous_block_scales_are_rejected(dist_init, default_vllm_config):
+    """The 2 x 2 block scales of a 48 x 64 weight fit both of its layouts."""
+    name = "mlp.experts.down_proj"
+    check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
+    convert = _experts_stub(
+        WeightConverter(name, name, operations=[check_dims]),
+        hidden_size=48,
+        quant_config=_fp8([32, 32]),
+    )._apply_conversion_mapping
+
+    with pytest.raises(ValueError, match="fit both layouts"):
+        list(convert([(f"model.{name}_scale_inv", torch.rand(4, 2, 2))]))
 
 
 def test_convert_weights_skips_transpose_before_transformers_5_21(monkeypatch):
