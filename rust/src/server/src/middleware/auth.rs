@@ -84,16 +84,11 @@ mod tests {
 
     #[test]
     fn constant_time_eq_checks_sha256_digests() {
-        assert!(constant_time_eq(
-            &hash_api_key("secret").unwrap(),
-            &hash_api_key("secret").unwrap()
-        ));
+        let digest = hash_api_key("secret").unwrap();
+        assert!(constant_time_eq(&digest, &hash_api_key("secret").unwrap()));
+        assert!(!constant_time_eq(&digest, &hash_api_key("secrex").unwrap()));
         assert!(!constant_time_eq(
-            &hash_api_key("secret").unwrap(),
-            &hash_api_key("secrex").unwrap()
-        ));
-        assert!(!constant_time_eq(
-            &hash_api_key("secret").unwrap(),
+            &digest,
             &hash_api_key("secret-more").unwrap()
         ));
     }

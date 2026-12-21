@@ -11,7 +11,6 @@ path = "src/main.rs"
 [features]
 default = []
 native-tls-vendored = ["dep:native-tls-vendored"]
-openssl-api-key-hash = ["vllm-server/openssl-api-key-hash"]
 
 [dependencies]
 anyhow.workspace = true

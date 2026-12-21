@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use openssl::error::ErrorStack;
+use openssl::hash::{MessageDigest, hash};
 use serde_json::Value;
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, Instant, sleep_until};
@@ -29,22 +30,11 @@ const SHUTDOWN_REFCOUNT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) type ApiKeyHash = [u8; 32];
 
-#[cfg(feature = "openssl-api-key-hash")]
 pub(crate) fn hash_api_key(api_key: &str) -> Result<ApiKeyHash, ErrorStack> {
-    use openssl::hash::{MessageDigest, hash};
-
-    // EVP selects the digest implementation using OpenSSL's provider policy.
     let digest = hash(MessageDigest::sha256(), api_key.as_bytes())?;
     let mut api_key_hash = [0; 32];
     api_key_hash.copy_from_slice(&digest);
     Ok(api_key_hash)
-}
-
-#[cfg(not(feature = "openssl-api-key-hash"))]
-pub(crate) fn hash_api_key(api_key: &str) -> Result<ApiKeyHash, ErrorStack> {
-    use sha2::{Digest, Sha256};
-
-    Ok(Sha256::digest(api_key.as_bytes()).into())
 }
 
 /// Shared router state for the minimal single-model OpenAI server.
