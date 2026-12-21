@@ -441,11 +441,14 @@ class MuseSparkDSparkForCausalLM(Qwen3DSparkForCausalLM):
             elif "lm_head" not in name:
                 name = "model." + name
             model_weights[name] = loaded_weight
+        orig_to_new_substr: dict[str, str | None] = {
+            "model.embed_tokens": None,
+            "model.mask_embedding": None,
+        }
+        if self.model.confidence_head is None:
+            orig_to_new_substr["model.confidence_head"] = None
         mapper = WeightsMapper(
-            orig_to_new_substr={
-                "model.embed_tokens": None,
-                "model.mask_embedding": None,
-            },
+            orig_to_new_substr=orig_to_new_substr,
             orig_to_new_stacked=self.hf_to_vllm_mapper.orig_to_new_stacked,
         )
         return AutoWeightsLoader(self).load_weights(

@@ -309,6 +309,10 @@ class CohereDSparkModel(DFlashQwen3ForCausalLM):
         def remap():
             yield "draft_id_to_target_id", offsets
             for name, weight in tensors.items():
+                if self.model.confidence_head is None and name.startswith(
+                    "confidence_head."
+                ):
+                    continue
                 yield name if name == "lm_head.weight" else f"model.{name}", weight
 
         loaded = AutoWeightsLoader(self).load_weights(remap())
