@@ -11,7 +11,10 @@ from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
-from vllm.models.deepseek_v4.attention import DeepseekV4Attention
+from vllm.models.deepseek_v4.attention import (
+    CompressedAttention,
+    DeepseekV4Attention,
+)
 from vllm.models.deepseek_v4.common.ops import (
     build_flashinfer_mixed_sparse_indices,
     compute_global_topk_indices_and_lens,
@@ -209,8 +212,8 @@ class DeepseekSparseSWAFlashInferBackend(DeepseekSparseSWABackend):
         return DeepseekSparseSWAFlashInferMetadataBuilder
 
 
-class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
-    """FlashInfer TRTLLM-gen sparse MLA attention layer for SM100 DeepSeek V4."""
+class FlashInferCompressedAttention(CompressedAttention):
+    """`CompressedAttention` on FlashInfer's TRTLLM-gen sparse MLA (SM100)."""
 
     backend_cls = DeepseekV4FlashInferMLASparseBackend
     swa_backend_cls = DeepseekSparseSWAFlashInferBackend
@@ -220,47 +223,8 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         return pad_to_supported_q_heads(num_heads)
 
-    def _o_proj(
-        self, o: torch.Tensor | QuantizedActivation, positions: torch.Tensor
-    ) -> torch.Tensor:
-        z = self.wo_a.grouped_forward(
-            o,
-            positions,
-            self.rotary_emb.cos_sin_cache,
-            n_groups=self.n_local_groups,
-            heads_per_group=self.n_local_heads // self.n_local_groups,
-            nope_dim=self.nope_head_dim,
-            rope_dim=self.rope_head_dim,
-            o_lora_rank=self.o_lora_rank,
-            einsum_recipe=self._einsum_recipe,
-            tma_aligned_scales=self._tma_aligned_scales,
-        )
-        return self.wo_b(z.flatten(1))
-
-    def _alloc_attn_out(
-        self, num_tokens: int, hidden_states: torch.Tensor
-    ) -> torch.Tensor | QuantizedActivation:
-        if self._fuse_rope_quant:
-            return rope_quant_attn_out(num_tokens, hidden_states.device)
-        return super()._alloc_attn_out(num_tokens, hidden_states)
-
     def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
         super().__init__(vllm_config, *args, **kwargs)
-        self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
-        # RopeQuant derives each query's RoPE position as seq_len - q_len + i,
-        # which matches `positions` for DSpark's non-causal draft block too,
-        # since every call passes the real per-request seq_lens. The one
-        # exception is a draft block running past max_model_len, whose clamped
-        # positions it does not reproduce; that only costs those drafts.
-        reason = rope_quant_unsupported_reason(self, vllm_config)
-        self._fuse_rope_quant = reason is None
-        if reason is None:
-            logger.info_once(
-                "FLASHINFER_MLA_SPARSE_DSV4 fuses the inverse RoPE and FP8 "
-                "quant of the attention output."
-            )
-        else:
-            logger.debug_once("FLASHINFER_MLA_SPARSE_DSV4 RopeQuant off: %s", reason)
         # Per-tensor FP8 scale buffers + precomputed scalar BMM scales. Only the
         # per-tensor FP8 cache path consumes these; bf16 reads ``self.scale``.
         if self.kv_cache_torch_dtype != torch.float8_e4m3fn:
@@ -626,8 +590,56 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
             )
 
 
-class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
-    """DeepSeek V4 sparse MLA attention through FlashInfer's SM120 kernels."""
+class DeepseekV4FlashInferMLAAttention(
+    FlashInferCompressedAttention, DeepseekV4Attention
+):
+    """FlashInfer TRTLLM-gen sparse MLA attention layer for SM100 DeepSeek V4."""
+
+    def _o_proj(
+        self, o: torch.Tensor | QuantizedActivation, positions: torch.Tensor
+    ) -> torch.Tensor:
+        z = self.wo_a.grouped_forward(
+            o,
+            positions,
+            self.rotary_emb.cos_sin_cache,
+            n_groups=self.n_local_groups,
+            heads_per_group=self.n_local_heads // self.n_local_groups,
+            nope_dim=self.nope_head_dim,
+            rope_dim=self.rope_head_dim,
+            o_lora_rank=self.o_lora_rank,
+            einsum_recipe=self._einsum_recipe,
+            tma_aligned_scales=self._tma_aligned_scales,
+        )
+        return self.wo_b(z.flatten(1))
+
+    def _alloc_attn_out(
+        self, num_tokens: int, hidden_states: torch.Tensor
+    ) -> torch.Tensor | QuantizedActivation:
+        if self._fuse_rope_quant:
+            return rope_quant_attn_out(num_tokens, hidden_states.device)
+        return super()._alloc_attn_out(num_tokens, hidden_states)
+
+    def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
+        super().__init__(vllm_config, *args, **kwargs)
+        self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
+        # RopeQuant derives each query's RoPE position as seq_len - q_len + i,
+        # which matches `positions` for DSpark's non-causal draft block too,
+        # since every call passes the real per-request seq_lens. The one
+        # exception is a draft block running past max_model_len, whose clamped
+        # positions it does not reproduce; that only costs those drafts.
+        reason = rope_quant_unsupported_reason(self, vllm_config)
+        self._fuse_rope_quant = reason is None
+        if reason is None:
+            logger.info_once(
+                "FLASHINFER_MLA_SPARSE_DSV4 fuses the inverse RoPE and FP8 "
+                "quant of the attention output."
+            )
+        else:
+            logger.debug_once("FLASHINFER_MLA_SPARSE_DSV4 RopeQuant off: %s", reason)
+
+
+class FlashInferSM120CompressedAttention(CompressedAttention):
+    """`CompressedAttention` on FlashInfer's SM120 sparse MLA kernels."""
 
     backend_cls = DeepseekV4FlashInferMLASparseBackend
     swa_backend_cls = DeepseekSparseSWAFlashInferBackend
@@ -648,21 +660,6 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
         return pad_to_supported_q_heads(num_heads)
-
-    def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        z = self.wo_a.grouped_forward(
-            o,
-            positions,
-            self.rotary_emb.cos_sin_cache,
-            n_groups=self.n_local_groups,
-            heads_per_group=self.n_local_heads // self.n_local_groups,
-            nope_dim=self.nope_head_dim,
-            rope_dim=self.rope_head_dim,
-            o_lora_rank=self.o_lora_rank,
-            einsum_recipe=self._einsum_recipe,
-            tma_aligned_scales=self._tma_aligned_scales,
-        )
-        return self.wo_b(z.flatten(1))
 
     def __init__(self, vllm_config: VllmConfig, *args, **kwargs) -> None:
         super().__init__(vllm_config, *args, **kwargs)
@@ -689,7 +686,6 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         _require_flashinfer_dsv4_workspace_bytes(
             64 * self.padded_heads * (splits * (512 * 2 + 4) + 4)
         )
-        self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
         # Per-tensor FP8 cache path scales.
         if self.kv_cache_torch_dtype != torch.float8_e4m3fn:
             return
@@ -1005,3 +1001,28 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 extra_sparse_indices=extra_sparse_indices_chunk,
                 extra_sparse_topk_lens=extra_sparse_lengths_chunk,
             )
+
+
+class DeepseekV4FlashInferSM120Attention(
+    FlashInferSM120CompressedAttention, DeepseekV4Attention
+):
+    """DeepSeek V4 sparse MLA attention through FlashInfer's SM120 kernels."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe()
+
+    def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        z = self.wo_a.grouped_forward(
+            o,
+            positions,
+            self.rotary_emb.cos_sin_cache,
+            n_groups=self.n_local_groups,
+            heads_per_group=self.n_local_heads // self.n_local_groups,
+            nope_dim=self.nope_head_dim,
+            rope_dim=self.rope_head_dim,
+            o_lora_rank=self.o_lora_rank,
+            einsum_recipe=self._einsum_recipe,
+            tma_aligned_scales=self._tma_aligned_scales,
+        )
+        return self.wo_b(z.flatten(1))
