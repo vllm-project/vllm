@@ -262,12 +262,13 @@ def vit_flashinfer_wrapper(
         batch_offsets_v = offsets * v.stride(0)
         sequence_lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).view(-1, 1, 1, 1)
         sequence_lengths_kv = sequence_lengths
-        if max_seqlen is None:
-            # The packed token count is a safe bound without a device sync.
+        # The packed token count bounds every sequence without a device sync.
+        if max_seqlen is None or (
+            isinstance(max_seqlen, torch.Tensor) and not max_seqlen.is_cpu
+        ):
             max_seqlen_int = q.shape[0]
         else:
-            with gpu_sync_allowed():
-                max_seqlen_int = int(max_seqlen)
+            max_seqlen_int = int(max_seqlen)
         max_seqlen_kv = max_seqlen_int
     else:
         assert max_seqlen is not None

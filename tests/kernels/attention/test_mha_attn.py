@@ -641,9 +641,9 @@ def test_mha_attn_fixed_length_flashinfer(flatten_heads, dtype):
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="FlashInfer requires CUDA")
 @pytest.mark.parametrize("contiguous_values", [False, True])
-@pytest.mark.parametrize("with_max_seqlen", [False, True])
+@pytest.mark.parametrize("max_seqlen_device", [None, "cpu", "cuda", "meta"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_mha_attn_flashinfer_token_offsets(contiguous_values, with_max_seqlen, dtype):
+def test_mha_attn_flashinfer_token_offsets(contiguous_values, max_seqlen_device, dtype):
     """Packed images keep their boundaries with ordinary token offsets."""
     from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 
@@ -669,11 +669,11 @@ def test_mha_attn_flashinfer_token_offsets(contiguous_values, with_max_seqlen, d
             ],
             dim=1,
         )
-        output = attn(
-            q,
-            k,
-            v,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=torch.tensor(31) if with_max_seqlen else None,
+        # A meta scalar has no storage, so a host read would fail the test.
+        max_seqlen = (
+            torch.tensor(31, device=max_seqlen_device)
+            if max_seqlen_device is not None
+            else None
         )
+        output = attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
         torch.testing.assert_close(output, expected, atol=1e-2, rtol=1e-2)
