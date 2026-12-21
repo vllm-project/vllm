@@ -17,6 +17,10 @@ import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from vllm.distributed.device_communicators.custom_all_reduce import (
+    _all_ranks_true,
+    _can_p2p,
+)
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -83,6 +87,17 @@ class FlashInferPcieIpcAllReduce:
                 "group to be on one node."
             )
             return
+        # The IPC workspace maps every peer's buffer, so all ranks need P2P.
+        # Agreed across ranks so every rank raises, rather than some ranks
+        # failing later inside the workspace with a CUDART error.
+        if not _all_ranks_true(tune_group, _can_p2p(self.rank, self.world_size)):
+            raise ValueError(
+                "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 requires CUDA peer "
+                f"access between all {self.world_size} TP ranks, which this "
+                "platform does not provide. Unset "
+                "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC to use another "
+                "all-reduce backend."
+            )
 
         # Setup is deferred until kernel_warmup, where the model hidden size and
         # exact CUDA Graph buckets are known. Until then dispatch falls through.

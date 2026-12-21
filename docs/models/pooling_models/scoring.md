@@ -166,6 +166,9 @@ A code example can be found here: [examples/basic/offline_inference/score.py](..
 
 ## Online Serving
 
+If scoring or reranking returns an `input_text` length error, shorten or split
+the input before retrying, even when token truncation is enabled.
+
 ### Score API
 
 Our Score API (`/score`, `/v1/score`) is similar to `LLM.score`, compute similarity scores between two input prompts.
@@ -177,6 +180,7 @@ The following Score API parameters are supported:
 ```python
 --8<-- "vllm/entrypoints/pooling/base/protocol.py:pooling-common-params"
 --8<-- "vllm/entrypoints/pooling/base/protocol.py:pooling-common-extra-params"
+--8<-- "vllm/entrypoints/pooling/base/protocol.py:multimodal-extra-params"
 --8<-- "vllm/entrypoints/pooling/base/protocol.py:classify-extra-params"
 --8<-- "vllm/entrypoints/pooling/scoring/protocol.py:scoring-common-params"
 --8<-- "vllm/entrypoints/pooling/scoring/protocol.py:score-request-params"
@@ -389,6 +393,7 @@ The following rerank api parameters are supported:
 ```python
 --8<-- "vllm/entrypoints/pooling/base/protocol.py:pooling-common-params"
 --8<-- "vllm/entrypoints/pooling/base/protocol.py:pooling-common-extra-params"
+--8<-- "vllm/entrypoints/pooling/base/protocol.py:multimodal-extra-params"
 --8<-- "vllm/entrypoints/pooling/base/protocol.py:classify-extra-params"
 --8<-- "vllm/entrypoints/pooling/scoring/protocol.py:scoring-common-params"
 --8<-- "vllm/entrypoints/pooling/scoring/protocol.py:rerank-request-params"

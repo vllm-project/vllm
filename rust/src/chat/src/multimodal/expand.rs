@@ -34,7 +34,7 @@ impl<'a> ExpansionLane<'a> {
             marker_token_ids: &media.placeholder.marker_token_ids,
             embed_token_id: media.placeholder.embed_token_id,
             placeholder_token: &media.placeholder.token,
-            replacements: media.replacements.iter().collect(),
+            replacements: media.replacements.iter().map(AsRef::as_ref).collect(),
         })
     }
 }
@@ -167,26 +167,25 @@ mod tests {
         embed_token_id: u32,
         replacements: Vec<PromptReplacement>,
     ) -> PreparedMedia {
-        PreparedMedia {
+        PreparedMedia::from_preprocessed(
             modality,
-            placeholder: ResolvedPlaceholder {
+            ResolvedPlaceholder {
                 token: placeholder_token.to_string(),
                 marker_token_ids: vec![marker_token_id],
                 embed_token_id,
             },
             replacements,
-            items: Vec::new(),
-        }
+            Vec::new(),
+        )
     }
 
     #[test]
     fn expand_prompt_tokens_matches_multi_token_placeholder() {
         let marker_token_ids = vec![40, 41, 42];
-        let replacement = PromptReplacement::repeated(
+        let replacement = PromptReplacement::sequence(
             Modality::Image,
             "<image-placeholder>",
-            QWEN3_IMAGE_PAD_ID as TokenId,
-            2,
+            vec![QWEN3_IMAGE_PAD_ID as TokenId; 2],
         );
         let prepared = vec![PreparedMedia {
             modality: Modality::Image,
@@ -195,7 +194,7 @@ mod tests {
                 marker_token_ids: marker_token_ids.clone(),
                 embed_token_id: QWEN3_IMAGE_PAD_ID,
             },
-            replacements: vec![replacement],
+            replacements: vec![replacement.into()],
             items: Vec::new(),
         }];
         let mut prompt_token_ids = vec![1, 40, 41, 42, 2];
@@ -427,24 +426,21 @@ mod tests {
         ];
         let prepared = vec![
             qwen3_image_prepared(vec![
-                PromptReplacement::repeated(
+                PromptReplacement::sequence(
                     Modality::Image,
                     "<|image_pad|>",
-                    QWEN3_IMAGE_PAD_ID as TokenId,
-                    2,
+                    vec![QWEN3_IMAGE_PAD_ID as TokenId; 2],
                 ),
-                PromptReplacement::repeated(
+                PromptReplacement::sequence(
                     Modality::Image,
                     "<|image_pad|>",
-                    QWEN3_IMAGE_PAD_ID as TokenId,
-                    3,
+                    vec![QWEN3_IMAGE_PAD_ID as TokenId; 3],
                 ),
             ]),
-            qwen3_video_prepared(vec![PromptReplacement::repeated(
+            qwen3_video_prepared(vec![PromptReplacement::sequence(
                 Modality::Video,
                 "<|video_pad|>",
-                QWEN3_VIDEO_PAD_ID as TokenId,
-                4,
+                vec![QWEN3_VIDEO_PAD_ID as TokenId; 4],
             )]),
         ];
 
@@ -489,13 +485,14 @@ mod tests {
         const VISION_END_ID: u32 = 151653;
 
         let mut prompt_token_ids = vec![1, VISION_START_ID, QWEN3_VIDEO_PAD_ID, VISION_END_ID, 2];
-        let replacement = PromptReplacement::repeated(
-            Modality::Video,
-            "<|video_pad|>",
-            QWEN3_VIDEO_PAD_ID as TokenId,
-            3,
-        )
-        .with_structural_prefix(1);
+        let replacement = PromptReplacement {
+            structural_prefix: 1,
+            ..PromptReplacement::sequence(
+                Modality::Video,
+                "<|video_pad|>",
+                vec![QWEN3_VIDEO_PAD_ID as TokenId; 3],
+            )
+        };
         let prepared = vec![qwen3_video_prepared(vec![replacement])];
 
         let ranges = expand_prompt_token_ids(&mut prompt_token_ids, &prepared).unwrap();
@@ -518,11 +515,10 @@ mod tests {
     }
 
     fn qwen3_audio_replacement(tokens: usize) -> PromptReplacement {
-        PromptReplacement::repeated(
+        PromptReplacement::sequence(
             Modality::Audio,
             "<|audio_pad|>",
-            QWEN3_AUDIO_PAD_ID as TokenId,
-            tokens,
+            vec![QWEN3_AUDIO_PAD_ID as TokenId; tokens],
         )
     }
 
@@ -571,17 +567,15 @@ mod tests {
         let mut prompt_token_ids = vec![1, QWEN3_IMAGE_PAD_ID, 2];
         let original_prompt_token_ids = prompt_token_ids.clone();
         let prepared = vec![
-            qwen3_image_prepared(vec![PromptReplacement::repeated(
+            qwen3_image_prepared(vec![PromptReplacement::sequence(
                 Modality::Image,
                 "<|image_pad|>",
-                QWEN3_IMAGE_PAD_ID as TokenId,
-                2,
+                vec![QWEN3_IMAGE_PAD_ID as TokenId; 2],
             )]),
-            qwen3_video_prepared(vec![PromptReplacement::repeated(
+            qwen3_video_prepared(vec![PromptReplacement::sequence(
                 Modality::Video,
                 "<|video_pad|>",
-                QWEN3_VIDEO_PAD_ID as TokenId,
-                4,
+                vec![QWEN3_VIDEO_PAD_ID as TokenId; 4],
             )]),
         ];
 
@@ -663,16 +657,16 @@ mod tests {
         [start, embed, end]: [u32; 3],
         replacements: Vec<PromptReplacement>,
     ) -> PreparedMedia {
-        PreparedMedia {
+        PreparedMedia::from_preprocessed(
             modality,
-            placeholder: ResolvedPlaceholder {
+            ResolvedPlaceholder {
                 token: placeholder_token.to_string(),
                 marker_token_ids: vec![start, embed, end],
                 embed_token_id: embed,
             },
             replacements,
-            items: Vec::new(),
-        }
+            Vec::new(),
+        )
     }
 
     fn hy4_vl_image_prepared(replacements: Vec<PromptReplacement>) -> PreparedMedia {

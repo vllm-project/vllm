@@ -2,29 +2,34 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use expect_test::{ExpectFile, expect, expect_file};
+use serde::Deserialize;
 use thiserror_ext::AsReport as _;
+use vllm_text::backend::hf::{ResolvedModelFiles, TokenizerSource};
+use vllm_text::tokenizer::DynTokenizer;
+use vllm_tokenizer::test_utils::TestTokenizer;
+use vllm_tokenizer::{HuggingFaceTokenizer, Tokenizer as _};
 
 use super::HarmonyChatRenderer;
-use super::encoding::harmony_encoding;
 use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::error::{Error, ErrorKind};
 use crate::event::{AssistantContentBlock, AssistantToolCall};
-use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
+use crate::renderer::test_utils::{
+    FixtureFile, FixtureRequestOptions, fixture_chat_request, tool_search_request,
+};
 use crate::request::{ChatContentPart, ChatMessage, ChatRequest, GenerationPromptMode};
 
 const PINNED_DATE: &str = "2025-06-28";
+const FIXTURE_OPTIONS: FixtureRequestOptions = FixtureRequestOptions {
+    enable_thinking: None,
+    no_generation_prompt_when_last_assistant: false,
+};
 
 fn fixture_request(input_name: &str) -> ChatRequest {
-    fixture_chat_request(
-        &fixture_path(input_name),
-        FixtureRequestOptions {
-            enable_thinking: None,
-            no_generation_prompt_when_last_assistant: false,
-        },
-    )
+    fixture_chat_request(&fixture_path(input_name), FIXTURE_OPTIONS)
 }
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -34,9 +39,25 @@ fn fixture_path(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Byte-level tokenizer with the GPT-OSS IDs of the Harmony formatting tokens,
+/// so rendered prompts decode back to their exact text.
+fn test_tokenizer() -> TestTokenizer {
+    TestTokenizer::new()
+        .with_special_token("<|channel|>", 200005)
+        .with_special_token("<|start|>", 200006)
+        .with_special_token("<|end|>", 200007)
+        .with_special_token("<|message|>", 200008)
+        .with_special_token("<|call|>", 200012)
+}
+
 fn test_renderer(use_system_instructions: bool) -> HarmonyChatRenderer {
-    HarmonyChatRenderer::with_options(Default::default(), PINNED_DATE, use_system_instructions)
-        .unwrap()
+    HarmonyChatRenderer::with_options(
+        Arc::new(test_tokenizer()),
+        Default::default(),
+        PINNED_DATE,
+        use_system_instructions,
+    )
+    .unwrap()
 }
 
 fn render_token_ids(request: &ChatRequest) -> Vec<u32> {
@@ -58,7 +79,7 @@ fn render_prompt_text(request: &ChatRequest) -> String {
 
 fn render_prompt_text_with(renderer: &HarmonyChatRenderer, request: &ChatRequest) -> String {
     let token_ids = render_token_ids_with(renderer, request);
-    harmony_encoding().unwrap().tokenizer().decode_utf8(&token_ids).unwrap()
+    test_tokenizer().decode(&token_ids, false).unwrap()
 }
 
 fn assert_fixture(input_name: &str, expected: ExpectFile) {
@@ -127,11 +148,33 @@ fn renders_tool_roundtrip_fixture() {
     );
 }
 
+/// Python's Harmony path drops the tools of developer messages; the Rust
+/// renderer declares them, which also adds the function-call line to the
+/// system message.
+#[test]
+fn renders_mid_conversation_developer_tools_fixture() {
+    assert_fixture(
+        "mid_developer_tools.json",
+        expect_file!["fixtures/mid_developer_tools.txt"],
+    );
+}
+
 #[test]
 fn drops_stale_analysis_fixture() {
     assert_fixture(
         "drop_analysis.json",
         expect_file!["fixtures/drop_analysis.txt"],
+    );
+}
+
+/// An answer behind an empty first text part is still a `final` answer, and
+/// earlier analysis before it is dropped. Python checks only the first part
+/// and drops this answer.
+#[test]
+fn renders_answer_after_empty_first_part_fixture() {
+    assert_fixture(
+        "empty_first_final_part.json",
+        expect_file!["fixtures/empty_first_final_part.txt"],
     );
 }
 
@@ -149,6 +192,7 @@ fn rejects_invalid_reasoning_effort() {
 #[test]
 fn normalized_reasoning_respects_harmony_capability_and_deployment_effort() {
     let renderer = HarmonyChatRenderer::with_options(
+        Arc::new(test_tokenizer()),
         [("reasoning_effort".to_string(), serde_json::json!("low"))].into(),
         PINNED_DATE,
         false,
@@ -161,10 +205,8 @@ fn normalized_reasoning_respects_harmony_capability_and_deployment_effort() {
         .template_kwargs
         .insert("enable_thinking".into(), serde_json::json!(true));
     let rendered = renderer.render(&request).unwrap();
-    let prompt = harmony_encoding()
-        .unwrap()
-        .tokenizer()
-        .decode_utf8(rendered.prompt.into_token_ids().unwrap())
+    let prompt = test_tokenizer()
+        .decode(&rendered.prompt.into_token_ids().unwrap(), false)
         .unwrap();
     assert!(prompt.contains("Reasoning: low"));
     assert_eq!(
@@ -249,4 +291,72 @@ fn no_generation_prompt_omits_trailing_assistant_start() {
     let rendered = render_prompt_text(&request);
 
     assert!(!rendered.ends_with("<|start|>assistant"));
+}
+
+/// Python-generated cases, see `fixtures/generate_python_parity.py`.
+#[derive(Deserialize)]
+struct PythonParityFixtures {
+    system_start_date: String,
+    cases: Vec<PythonParityCase>,
+}
+
+#[derive(Deserialize)]
+struct PythonParityCase {
+    name: String,
+    system_instructions: bool,
+    request: FixtureFile,
+    text: String,
+    token_ids: Vec<u32>,
+}
+
+/// Token IDs match Python vLLM's Harmony path, with both tokenizer backends
+/// of the GPT-OSS checkpoint.
+#[tokio::test]
+async fn matches_python_token_ids() {
+    let fixtures: PythonParityFixtures =
+        serde_json::from_str(include_str!("fixtures/python_parity.json")).unwrap();
+    let files = ResolvedModelFiles::new("openai/gpt-oss-20b", None).await.unwrap();
+    let Some(TokenizerSource::HuggingFace(path)) = files.tokenizer else {
+        panic!("gpt-oss ships a tokenizer.json");
+    };
+    let tokenizers = [
+        HuggingFaceTokenizer::new_hf,
+        HuggingFaceTokenizer::new_fastokens,
+    ]
+    .map(|constructor| Arc::new(constructor(&path).unwrap()) as DynTokenizer);
+
+    for case in fixtures.cases {
+        let request = case.request.into_chat_request(FIXTURE_OPTIONS);
+        for tokenizer in &tokenizers {
+            let renderer = HarmonyChatRenderer::with_options(
+                tokenizer.clone(),
+                Default::default(),
+                fixtures.system_start_date.as_str(),
+                case.system_instructions,
+            )
+            .unwrap();
+            let rendered = render_token_ids_with(&renderer, &request);
+            let name = &case.name;
+            assert_eq!(
+                tokenizer.decode(&rendered, false).unwrap(),
+                case.text,
+                "{name}"
+            );
+            assert_eq!(rendered, case.token_ids, "{name}");
+        }
+    }
+}
+
+/// Harmony has no form of a tool reference: a tool search result is written
+/// as the referenced tools' schema lines.
+#[test]
+fn tool_references_render_as_schema_lines() {
+    let mut request = tool_search_request(&["get_weather", "get_time"]);
+    request.chat_options.template_kwargs.clear();
+    let prompt = render_prompt_text(&request);
+    let result = prompt.split_once("<|start|>functions.tool_search").unwrap().1;
+    let result = result.split_once("<|end|>").unwrap().0;
+    expect![[r#"
+        <|channel|>commentary to=assistant<|message|>{"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}, "type": "function", "description": "Weather"}
+        {"name": "get_time", "parameters": {"type": "object"}, "type": "function", "description": "Time"}"#]].assert_eq(result);
 }

@@ -6,9 +6,6 @@ from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
-from vllm.logger import init_logger
-
-logger = init_logger(__name__)
 
 router = APIRouter()
 

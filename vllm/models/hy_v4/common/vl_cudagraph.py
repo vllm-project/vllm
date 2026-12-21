@@ -33,7 +33,7 @@ sharding and eager fallback.
 """
 
 from collections.abc import Hashable
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -71,8 +71,6 @@ class HYV4VLEncoderCudaGraphMixin:
     Expects `self.visual`/`self.config`/`self.model_config` from the
     host model.
     """
-
-    supports_encoder_cudagraph: ClassVar[Literal[True]] = True
 
     # Provided by the host model; declared here so mixin methods type-check.
     visual: "HYV4VisionTransformer | None"
