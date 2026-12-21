@@ -21,11 +21,12 @@ from vllm.model_executor.layers.quantization.utils.humming.schema import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    ScaleLayout,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kInt8DynamicTokenSym,
-    kMxfp8DynamicRowMajorSF,
-    kNvfp4DynamicRowMajorSF,
+    kMxfp8Dynamic,
+    kNvfp4Dynamic,
 )
 from vllm.model_executor.utils import (
     get_live_param,
@@ -256,9 +257,13 @@ class HummingLinearForward:
     zero_bias: torch.Tensor | None
     hadamard_block_size: int
     quant_key: QuantKey | None
+    scale_layout: ScaleLayout | None
 
     def input_quant_key(self) -> QuantKey | None:
         return self.quant_key
+
+    def input_scale_layout(self) -> ScaleLayout | None:
+        return self.scale_layout
 
     @classmethod
     def from_layer(
@@ -281,8 +286,8 @@ class HummingLinearForward:
         tensors["input_scale_2"] = (
             get_live_param(layer, "input_scale_2") if mode.has_secondary_scale else None
         )
-        # Pre-quantized inputs bypass Hadamard rotation and require row-major scales.
-        quant_key = None
+        # Pre-quantized inputs bypass Hadamard rotation.
+        quant_key = scale_layout = None
         if hadamard_block_size <= 1:
             match (
                 mode,
@@ -302,15 +307,15 @@ class HummingLinearForward:
                     16,
                     hd.float8e4m3,
                 ) if layer_config.use_block_scaled_mma:
-                    quant_key = kNvfp4DynamicRowMajorSF
+                    quant_key, scale_layout = kNvfp4Dynamic, ScaleLayout.ROW_MAJOR
                 case (
                     Mode.DynamicGroup,
                     hd.float8e4m3,
                     32,
                     hd.float8e8m0,
                 ) if layer_config.use_block_scaled_mma:
-                    quant_key = kMxfp8DynamicRowMajorSF
-        if quant_key == kNvfp4DynamicRowMajorSF:
+                    quant_key, scale_layout = kMxfp8Dynamic, ScaleLayout.ROW_MAJOR
+        if quant_key == kNvfp4Dynamic:
             scale2 = tensors["input_scale_2"]
             assert scale2 is not None
             set_kernel_parameter(
@@ -332,6 +337,7 @@ class HummingLinearForward:
             zero_bias=get_live_param(layer, "zero_bias"),
             hadamard_block_size=hadamard_block_size,
             quant_key=quant_key,
+            scale_layout=scale_layout,
         )
         expose_input_quant_key(layer, fwd)
         return fwd
@@ -339,7 +345,7 @@ class HummingLinearForward:
     def __call__(
         self, x: torch.Tensor | QuantizedActivation, skip_bias_add: bool
     ) -> torch.Tensor:
-        qa = as_quantized_activation(x, self.quant_key)
+        qa = as_quantized_activation(x, self.quant_key, self.scale_layout)
         if qa is None:
             assert isinstance(x, torch.Tensor)
             orig_shape = x.shape

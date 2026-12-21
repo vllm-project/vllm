@@ -3,9 +3,9 @@
 """TP all-reduce + residual add + Gemma RMSNorm + consumer input quant.
 
 Calls FlashInfer's `kARResidualRMSNormOut{FP8,FP4}Quant` patterns directly
-(no torch.compile custom op) for static FP8 and swizzled NVFP4; dynamic
-FP8/INT8, row-major NVFP4, and MXFP8 have no fused FlashInfer AR+quant pattern
-and run FlashInfer AR+norm followed by the standalone quantizer.
+(no torch.compile custom op) for static FP8 and NVFP4; dynamic FP8/INT8 and
+MXFP8 have no fused FlashInfer AR+quant pattern and run FlashInfer AR+norm
+followed by the standalone quantizer.
 
 Returns None when the fused kernel does not apply (FlashInfer or a supported
 workspace unavailable, or a batch above the workspace budget); the caller
@@ -32,14 +32,13 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    ScaleLayout,
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kInt8DynamicTokenSym,
     kMxfp8Dynamic,
-    kMxfp8DynamicRowMajorSF,
     kNvfp4Dynamic,
-    kNvfp4DynamicRowMajorSF,
 )
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -112,18 +111,20 @@ def fused_allreduce_gemma_rms_norm_quant(
     eps: float,
     scale: torch.Tensor | None,
     key: QuantKey,
+    scale_layout: ScaleLayout | None = None,
 ) -> tuple[QuantizedActivation, torch.Tensor, torch.Tensor] | None:
     """Fused `gemma_rms_norm(all_reduce(hidden_states) + residual)` + quant.
 
     `hidden_states` is the per-rank partial of a row-parallel linear;
     `scale` is the consumer's static FP8 input scale or NVFP4 global scale
-    inverse, or None for dynamic FP8/INT8/MXFP8. Returns the quantized
-    normed activation, the normed activation in `hidden_states`' dtype, and
-    the new residual (written into the `hidden_states` buffer), or None when
-    the fused kernel does not apply.
+    inverse, or None for dynamic FP8/INT8/MXFP8; `scale_layout` the
+    consumer's NVFP4/MXFP8 block-scale layout (None: swizzled 128x4).
+    Returns the quantized normed activation, the normed activation in
+    `hidden_states`' dtype, and the new residual (written into the
+    `hidden_states` buffer), or None when the fused kernel does not apply.
     """
     tp_size = get_tensor_model_parallel_world_size()
-    mxfp8 = key in (kMxfp8Dynamic, kMxfp8DynamicRowMajorSF)
+    swizzled = scale_layout is None
     workspace = _get_workspace(hidden_states, tp_size)
     if workspace is None:
         return None
@@ -139,11 +140,14 @@ def fused_allreduce_gemma_rms_norm_quant(
             dtype=torch.uint8,
             device=hidden_states.device,
         )
-        # 128x4-swizzled block scales, as scaled_fp4_quant lays them out.
+        # Block scales as scaled_fp4_quant lays them out.
+        sf_shape = (
+            (round_up(num_tokens, 128), round_up(hidden_size // 16, 4) // 4)
+            if swizzled
+            else (num_tokens, hidden_size // 64)
+        )
         scale_out = torch.empty(
-            (round_up(num_tokens, 128), round_up(hidden_size // 16, 4) // 4),
-            dtype=torch.int32,
-            device=hidden_states.device,
+            sf_shape, dtype=torch.int32, device=hidden_states.device
         ).view(current_platform.fp8_dtype())
     elif key == kFp8StaticTensorSym:
         pattern = patterns.kARResidualRMSNormOutFP8Quant
@@ -170,7 +174,9 @@ def fused_allreduce_gemma_rms_norm_quant(
         rms_gamma=weight,
         rms_eps=eps,
         scale_factor=scale,
-        layout_code=flashinfer_comm.QuantizationSFLayout.SWIZZLED_128x4,
+        layout_code=flashinfer_comm.QuantizationSFLayout.SWIZZLED_128x4
+        if swizzled
+        else flashinfer_comm.QuantizationSFLayout.LINEAR,
         use_oneshot=None,
         fp32_acc=True,
         weight_bias=_GEMMA_WEIGHT_BIAS,
@@ -188,14 +194,9 @@ def fused_allreduce_gemma_rms_norm_quant(
         quant_out, scale_out, _ = ops.scaled_int8_quant(
             norm_out, None, None, symmetric=True
         )
-    elif key == kNvfp4DynamicRowMajorSF:
-        assert scale is not None
-        quant_out, scale_out = ops.scaled_fp4_quant(
-            norm_out, scale, is_sf_swizzled_layout=False
-        )
-    elif mxfp8:
+    elif key == kMxfp8Dynamic:
         quant_out, scale_out = mxfp8_e4m3_quantize(
-            norm_out, is_sf_swizzled_layout=key == kMxfp8Dynamic
+            norm_out, is_sf_swizzled_layout=swizzled
         )
     qa = QuantizedActivation(
         data=quant_out,
@@ -203,5 +204,6 @@ def fused_allreduce_gemma_rms_norm_quant(
         orig_dtype=hidden_states.dtype,
         orig_shape=hidden_states.shape,
         quant_key=key,
+        scale_layout=scale_layout,
     )
     return qa, norm_out, hidden_states

@@ -58,12 +58,11 @@ def _worker(local_rank, world_size, port):
         mxfp8_e4m3_quantize,
     )
     from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        ScaleLayout,
         kFp8DynamicTokenSym,
         kFp8StaticTensorSym,
         kMxfp8Dynamic,
-        kMxfp8DynamicRowMajorSF,
         kNvfp4Dynamic,
-        kNvfp4DynamicRowMajorSF,
     )
     from vllm.models.qwen3_5.nvidia.model import Qwen3_5RMSNorm
     from vllm.utils.import_utils import has_humming
@@ -76,17 +75,17 @@ def _worker(local_rank, world_size, port):
     get_current_vllm_config().model_config = ModelConfig()
     dtype = torch.bfloat16
 
-    def make_linear(key):
+    def make_linear(key, layout):
         """A loaded linear whose input quant the norm can fuse."""
         input_scale = None
-        if key in (kMxfp8Dynamic, kMxfp8DynamicRowMajorSF):
+        if key == kMxfp8Dynamic:
             quant_config = ModelOptMxFp8Config.from_config({"quant_method": "mxfp8"})
         elif key == kFp8DynamicTokenSym:
             # Online PTPC FP8: per-channel weights, per-token inputs.
             quant_config = OnlineQuantizationConfig(
                 resolve_quantization_config("fp8_per_channel", None)
             )
-        elif key in (kNvfp4Dynamic, kNvfp4DynamicRowMajorSF):
+        elif key == kNvfp4Dynamic:
             quant_config = ModelOptNvFp4Config(
                 is_checkpoint_nvfp4_serialized=True,
                 kv_cache_quant_algo=None,
@@ -103,10 +102,10 @@ def _worker(local_rank, world_size, port):
             input_scale = 0.11
         kernel_cfg = get_current_vllm_config().kernel_config
         with pytest.MonkeyPatch.context() as mp, torch.device(device):
-            if key in (kMxfp8DynamicRowMajorSF, kNvfp4DynamicRowMajorSF):
+            if layout == ScaleLayout.ROW_MAJOR:
                 mp.setattr(kernel_cfg, "linear_backend", "humming")
             # Keep NVFP4 W4A4 active on SM10x instead of falling back to FP8.
-            if key == kNvfp4DynamicRowMajorSF:
+            if layout == ScaleLayout.ROW_MAJOR and key == kNvfp4Dynamic:
                 mp.setattr(envs, "VLLM_STRICT_QUANT_SCHEME", True)
             linear = ReplicatedLinear(
                 HIDDEN_SIZE,
@@ -127,12 +126,15 @@ def _worker(local_rank, world_size, port):
         return linear
 
     keys = [kFp8StaticTensorSym, kFp8DynamicTokenSym, kNvfp4Dynamic, kMxfp8Dynamic]
+    cases = [(key, None) for key in keys]
     if has_humming():
-        keys.extend([kMxfp8DynamicRowMajorSF, kNvfp4DynamicRowMajorSF])
-    linears = {key: make_linear(key) for key in keys}
+        cases += [(kMxfp8Dynamic, ScaleLayout.ROW_MAJOR)]
+        cases += [(kNvfp4Dynamic, ScaleLayout.ROW_MAJOR)]
+    linears = {case: make_linear(*case) for case in cases}
 
-    def run_one(key, allreduce, num_tokens):
-        linear = None if key is None else linears[key]
+    def run_one(case, allreduce, num_tokens):
+        linear = None if case is None else linears[case]
+        key, layout = (None, None) if case is None else case
         set_random_seed(42)
         norm = Qwen3_5RMSNorm(HIDDEN_SIZE, eps=1e-6, reduce_inputs=allreduce).cuda()
         with torch.no_grad():
@@ -164,7 +166,7 @@ def _worker(local_rank, world_size, port):
             return
 
         assert qa is not None and y is not None
-        assert qa.quant_key == key
+        assert qa.quant_key == key and qa.scale_layout == layout
         # FlashInfer's AR+norm(+quant) matches its AR+norm bitwise; the Triton
         # norm-quant (no all-reduce, or above the workspace budget) reduces the
         # sum of squares in a different order than FlashInfer's norm, so
@@ -176,19 +178,18 @@ def _worker(local_rank, world_size, port):
             assert (y != ref_y).float().mean().item() <= 1e-4
             torch.testing.assert_close(y, ref_y, rtol=2**-7, atol=0)
 
-        if key in (kMxfp8Dynamic, kMxfp8DynamicRowMajorSF):
-            swizzled = key == kMxfp8Dynamic
+        swizzled = layout is None
+        if key == kMxfp8Dynamic:
             ref_q, ref_sf = mxfp8_e4m3_quantize(y, is_sf_swizzled_layout=swizzled)
             assert qa.scale.is_contiguous()
             assert torch.equal(qa.scale, ref_sf)
             assert torch.equal(_fp8_codes(qa.data), _fp8_codes(ref_q))
-            if not allreduce and key == kMxfp8DynamicRowMajorSF:
+            if not allreduce and not swizzled:
                 fused_out, _ = linear(qa)
                 unfused_out, _ = linear(y)
                 torch.testing.assert_close(fused_out, unfused_out, atol=0, rtol=0)
             return
-        if key in (kNvfp4Dynamic, kNvfp4DynamicRowMajorSF):
-            swizzled = key == kNvfp4Dynamic
+        if key == kNvfp4Dynamic:
             ref_q, ref_sf = ops.scaled_fp4_quant(
                 ref_y, linear.input_global_scale_inv, is_sf_swizzled_layout=swizzled
             )
@@ -227,10 +228,10 @@ def _worker(local_rank, world_size, port):
             assert (dist > 0).float().mean().item() <= 1e-4
             assert sf_mismatch <= 1e-4
 
-    for key in keys:
+    for case in cases:
         for num_tokens in (1, 17, 333, FALLBACK_TOKENS):
-            run_one(key, True, num_tokens)
-        run_one(key, False, 17)
+            run_one(case, True, num_tokens)
+        run_one(case, False, 17)
     for allreduce in (False, True):
         run_one(None, allreduce, 17)
     cleanup_dist_env_and_memory()

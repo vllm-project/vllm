@@ -77,6 +77,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
+    ScaleLayout,
     kFp8Dynamic128Sym,
     kFp8DynamicTensorSym,
     kFp8DynamicTokenSym,
@@ -85,9 +86,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8StaticTensorSym,
     kInt8DynamicTokenSym,
     kMxfp8Dynamic,
-    kMxfp8DynamicRowMajorSF,
     kNvfp4Dynamic,
-    kNvfp4DynamicRowMajorSF,
 )
 from vllm.platforms import current_platform
 from vllm.utils.import_utils import has_humming
@@ -294,7 +293,7 @@ def test_xpu_w8a8_fp8_prequantized_nd_input_matches_unfused(default_vllm_config)
         (
             100,
             192,
-            kMxfp8DynamicRowMajorSF,
+            kMxfp8Dynamic,
             {
                 "quant_method": "humming",
                 "dtype": "float8e4m3",
@@ -306,7 +305,7 @@ def test_xpu_w8a8_fp8_prequantized_nd_input_matches_unfused(default_vllm_config)
         (
             100,
             5120,
-            kNvfp4DynamicRowMajorSF,
+            kNvfp4Dynamic,
             {
                 "quant_method": "humming",
                 "dtype": "float4e2m1",
@@ -324,6 +323,8 @@ def test_humming_prequantized_nd_input_matches_unfused(
 ):
     if not current_platform.has_device_capability(min_cc):
         pytest.skip(f"requires SM{min_cc}+")
+    block_scaled = key in (kMxfp8Dynamic, kNvfp4Dynamic)
+    layout = ScaleLayout.ROW_MAJOR if block_scaled else None
     import vllm._custom_ops as ops
     import vllm.utils.humming as hm
     from vllm.model_executor.layers.quantization.utils.humming import (
@@ -357,7 +358,7 @@ def test_humming_prequantized_nd_input_matches_unfused(
                 requires_grad=False,
             ),
         )
-    elif key == kNvfp4DynamicRowMajorSF:
+    elif key == kNvfp4Dynamic:
         layer.register_parameter(
             "input_scale_2",
             torch.nn.Parameter(
@@ -371,7 +372,9 @@ def test_humming_prequantized_nd_input_matches_unfused(
         input_schema=quant_key_to_input_schema(key),
         allow_input_schema_fallback=False,
     )
-    assert get_input_quant_key(layer) == key
+    assert get_input_quant_key(layer, layout) == key
+    # Producers that do not write the consumer's scale layout never see the key.
+    assert block_scaled == (get_input_quant_key(layer) is None)
 
     x = torch.randn(2, 5, k, generator=g, device="cuda", dtype=torch.bfloat16)
     x_2d = x.flatten(0, 1)
@@ -383,7 +386,7 @@ def test_humming_prequantized_nd_input_matches_unfused(
         x_q, x_s = QuantFP8(static=False, group_shape=GroupShape.PER_TOKEN)(x_2d)
     elif key == kInt8DynamicTokenSym:
         x_q, x_s, _ = ops.scaled_int8_quant(x_2d, None, None, symmetric=True)
-    elif key == kMxfp8DynamicRowMajorSF:
+    elif key == kMxfp8Dynamic:
         x_q, x_s = mxfp8_e4m3_quantize(x_2d)
     else:
         x_q, x_s = ops.scaled_fp4_quant(
@@ -395,18 +398,19 @@ def test_humming_prequantized_nd_input_matches_unfused(
         orig_dtype=x.dtype,
         orig_shape=x.shape,
         quant_key=key,
+        scale_layout=layout,
     )
 
     fused = fwd(qa, skip_bias_add=True)
     unfused = fwd(x, skip_bias_add=True)
     assert fused.shape == (*x.shape[:-1], n)
-    if key in (kFp8StaticTensorSym, kMxfp8DynamicRowMajorSF):
+    if key in (kFp8StaticTensorSym, kMxfp8Dynamic):
         # Power-of-2 scales round identically in both quantizers.
         torch.testing.assert_close(fused, unfused, atol=0, rtol=0)
     else:
         # Standalone vs Humming quantizers differ at rounding boundaries
         # (`x / scale` vs `x * inv_scale`, and `cvt.rn` vs upward-rounded E4M3).
-        tol = 0.12 if key == kNvfp4DynamicRowMajorSF else 1e-2
+        tol = 0.12 if key == kNvfp4Dynamic else 1e-2
         rel = (fused.float() - unfused.float()).norm() / unfused.float().norm()
         assert rel < tol
 
@@ -456,11 +460,12 @@ def test_humming_hadamard_hides_input_quant_key(default_vllm_config):
     fwd = prepare_humming_linear(
         layer,
         w_cfg,
-        input_schema=quant_key_to_input_schema(kNvfp4DynamicRowMajorSF),
+        input_schema=quant_key_to_input_schema(kNvfp4Dynamic),
         allow_input_schema_fallback=False,
         hadamard_block_size=16,
     )
     assert fwd.hadamard_block_size == 16
+    assert get_input_quant_key(layer, ScaleLayout.ROW_MAJOR) is None
     assert get_input_quant_key(layer) is None
 
 
@@ -499,9 +504,11 @@ def test_as_quantized_activation_validates_key():
         as_quantized_activation(qa, None)
     assert as_quantized_activation(torch.zeros(2, 4), kFp8StaticTensorSym) is None
     assert as_quantized_activation(qa, kFp8StaticTensorSym) is qa
-    for sw_key, rm_key in (
-        (kNvfp4Dynamic, kNvfp4DynamicRowMajorSF),
-        (kMxfp8Dynamic, kMxfp8DynamicRowMajorSF),
-    ):
+    for key in (kNvfp4Dynamic, kMxfp8Dynamic):
+        swizzled = replace(qa, quant_key=key)
         with pytest.raises(AssertionError):
-            as_quantized_activation(replace(qa, quant_key=sw_key), rm_key)
+            as_quantized_activation(swizzled, key, ScaleLayout.ROW_MAJOR)
+        row_major = replace(swizzled, scale_layout=ScaleLayout.ROW_MAJOR)
+        with pytest.raises(AssertionError):
+            as_quantized_activation(row_major, key)
+        assert as_quantized_activation(row_major, key, ScaleLayout.ROW_MAJOR)

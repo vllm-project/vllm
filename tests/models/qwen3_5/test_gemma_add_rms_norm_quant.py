@@ -11,14 +11,13 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    ScaleLayout,
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kInt8DynamicTokenSym,
     kMxfp8Dynamic,
-    kMxfp8DynamicRowMajorSF,
     kNvfp4Dynamic,
-    kNvfp4DynamicRowMajorSF,
 )
 from vllm.platforms import current_platform
 
@@ -59,21 +58,25 @@ def _swizzled_sf_rows(sf: torch.Tensor, m: int, h: int) -> torch.Tensor:
 @pytest.mark.parametrize("H", [5120, 2112])
 @pytest.mark.parametrize("num_tokens", NUM_TOKENS)
 @pytest.mark.parametrize(
-    "key",
+    "key, layout",
     [
-        pytest.param(kFp8StaticTensorSym, id="fp8"),
-        pytest.param(kFp8DynamicTokenSym, id="fp8_token"),
-        pytest.param(kNvfp4Dynamic, id="nvfp4"),
-        pytest.param(kNvfp4DynamicRowMajorSF, id="nvfp4_row_major_sf"),
-        pytest.param(kMxfp8Dynamic, id="mxfp8"),
-        pytest.param(kMxfp8DynamicRowMajorSF, id="mxfp8_row_major_sf"),
-        pytest.param(kInt8DynamicTokenSym, id="int8_token"),
+        pytest.param(kFp8StaticTensorSym, None, id="fp8"),
+        pytest.param(kFp8DynamicTokenSym, None, id="fp8_token"),
+        pytest.param(kNvfp4Dynamic, None, id="nvfp4"),
+        pytest.param(kNvfp4Dynamic, ScaleLayout.ROW_MAJOR, id="nvfp4_row_major_sf"),
+        pytest.param(kMxfp8Dynamic, None, id="mxfp8"),
+        pytest.param(kMxfp8Dynamic, ScaleLayout.ROW_MAJOR, id="mxfp8_row_major_sf"),
+        pytest.param(kInt8DynamicTokenSym, None, id="int8_token"),
     ],
 )
 @pytest.mark.parametrize("has_residual", [True, False])
 @torch.inference_mode()
 def test_gemma_add_rms_norm_quant_matches_chain(
-    H: int, num_tokens: int, key: QuantKey, has_residual: bool
+    H: int,
+    num_tokens: int,
+    key: QuantKey,
+    layout: ScaleLayout | None,
+    has_residual: bool,
 ):
     from flashinfer.norm import gemma_fused_add_rmsnorm, gemma_rmsnorm
 
@@ -84,9 +87,9 @@ def test_gemma_add_rms_norm_quant_matches_chain(
         gemma_add_rms_norm_quant,
     )
 
-    nvfp4 = key in (kNvfp4Dynamic, kNvfp4DynamicRowMajorSF)
-    mxfp8 = key in (kMxfp8Dynamic, kMxfp8DynamicRowMajorSF)
-    swizzled = key in (kNvfp4Dynamic, kMxfp8Dynamic)
+    nvfp4 = key == kNvfp4Dynamic
+    mxfp8 = key == kMxfp8Dynamic
+    swizzled = layout is None
     int8 = key == kInt8DynamicTokenSym
     if nvfp4 and not current_platform.has_device_capability(100):
         pytest.skip("scaled_fp4_quant reference needs SM100+")
@@ -117,7 +120,14 @@ def test_gemma_add_rms_norm_quant_matches_chain(
     x_in = x.clone()
     res = residual.clone()
     q, sf, y = gemma_add_rms_norm_quant(
-        x_in, res if has_residual else None, w, 1e-6, scale, key, write_y=True
+        x_in,
+        res if has_residual else None,
+        w,
+        1e-6,
+        scale,
+        key,
+        write_y=True,
+        scale_layout=layout,
     )
 
     torch.testing.assert_close(x_in, x, rtol=0, atol=0)

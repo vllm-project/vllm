@@ -19,14 +19,13 @@ import torch
 import vllm.envs as envs
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    ScaleLayout,
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kInt8DynamicTokenSym,
     kMxfp8Dynamic,
-    kMxfp8DynamicRowMajorSF,
     kNvfp4Dynamic,
-    kNvfp4DynamicRowMajorSF,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
@@ -40,16 +39,17 @@ FP8_MIN_SCALE = tl.constexpr(1.0 / (448.0 * 512.0))
 FP8_GROUP_EPS = tl.constexpr(1e-10)
 FP8_GROUP_SIZE = 128
 
-# Consumer input quant key -> (QUANT epilogue, SCALE_LAYOUT).
-_QUANT = {
-    kFp8StaticTensorSym: ("fp8", "none"),
-    kFp8DynamicTokenSym: ("fp8_token", "none"),
-    kFp8Dynamic128Sym: ("fp8_group128", "none"),
-    kInt8DynamicTokenSym: ("int8_token", "none"),
-    kNvfp4Dynamic: ("nvfp4", "swizzled_128x4"),
-    kNvfp4DynamicRowMajorSF: ("nvfp4", "row_major"),
-    kMxfp8Dynamic: ("mxfp8", "swizzled_128x4"),
-    kMxfp8DynamicRowMajorSF: ("mxfp8", "row_major"),
+# Consumer (input quant key, scale layout) -> (QUANT epilogue, SCALE_LAYOUT).
+# A None layout is the CUDA consumers' 128x4 swizzled convention.
+NORM_QUANT = {
+    (kFp8StaticTensorSym, None): ("fp8", "none"),
+    (kFp8DynamicTokenSym, None): ("fp8_token", "none"),
+    (kFp8Dynamic128Sym, None): ("fp8_group128", "none"),
+    (kInt8DynamicTokenSym, None): ("int8_token", "none"),
+    (kNvfp4Dynamic, None): ("nvfp4", "swizzled_128x4"),
+    (kNvfp4Dynamic, ScaleLayout.ROW_MAJOR): ("nvfp4", "row_major"),
+    (kMxfp8Dynamic, None): ("mxfp8", "swizzled_128x4"),
+    (kMxfp8Dynamic, ScaleLayout.ROW_MAJOR): ("mxfp8", "row_major"),
 }
 
 
@@ -263,6 +263,7 @@ def gemma_add_rms_norm_quant(
     scale: torch.Tensor | None,
     key: QuantKey,
     write_y: bool = False,
+    scale_layout: ScaleLayout | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Gemma RMSNorm of `x (+ residual)` quantized for the next linear.
 
@@ -276,9 +277,10 @@ def gemma_add_rms_norm_quant(
         key: the consumer's input quant key: static per-tensor FP8, dynamic
             per-token FP8/INT8, dynamic per-token-group-128 FP8 (needs
             `hidden % 128 == 0`), NVFP4 (`hidden % 64 == 0`), or MXFP8
-            (`hidden % 128 == 0`), with swizzled 128x4 or row-major block
-            scales.
+            (`hidden % 128 == 0`).
         write_y: also return the bf16 normed activation.
+        scale_layout: the consumer's NVFP4/MXFP8 block-scale layout (None:
+            swizzled 128x4).
 
     Returns:
         `(q, block_scale, y)`: quantized activation, its scales in the
@@ -290,12 +292,12 @@ def gemma_add_rms_norm_quant(
     assert x.dtype in (torch.bfloat16, torch.float16)
     assert residual is None or (residual.shape == x.shape and residual.is_contiguous())
     assert weight.shape == (x.shape[1],) and weight.is_contiguous()
-    quant, scale_layout = _QUANT[key]
+    quant, sf_layout = NORM_QUANT[key, scale_layout]
     assert (scale is not None) == (quant in ("fp8", "nvfp4"))
     if scale is not None:
         assert scale.numel() == 1 and scale.dtype == torch.float32
     M, H = x.shape
-    swizzled = scale_layout == "swizzled_128x4"
+    swizzled = sf_layout == "swizzled_128x4"
     grid_m = M
     if quant == "fp8_token":
         q = torch.empty((M, H), dtype=FP8_DTYPE, device=x.device)
@@ -350,7 +352,7 @@ def gemma_add_rms_norm_quant(
         H=H,
         HAS_RESIDUAL=residual is not None,
         QUANT=quant,
-        SCALE_LAYOUT=scale_layout,
+        SCALE_LAYOUT=sf_layout,
         WRITE_Y=write_y,
         num_warps=16 if use_16_warps else large_m_warps,
         launch_pdl=current_platform.is_arch_support_pdl(),

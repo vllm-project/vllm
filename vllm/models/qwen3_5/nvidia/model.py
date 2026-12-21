@@ -48,6 +48,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
+    get_input_scale_layout,
 )
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -65,14 +66,11 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
+    ScaleLayout,
     kFp8Dynamic128Sym,
-    kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
-    kInt8DynamicTokenSym,
     kMxfp8Dynamic,
-    kMxfp8DynamicRowMajorSF,
     kNvfp4Dynamic,
-    kNvfp4DynamicRowMajorSF,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -133,34 +131,35 @@ from vllm.utils.flashinfer import has_flashinfer
 from ..common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 from .ops.fused_norm_quant import (
     FP8_DTYPE,
+    NORM_QUANT,
     gemma_add_rms_norm,
     gemma_add_rms_norm_quant,
 )
 
 
-def _norm_quant_key(linear: nn.Module) -> QuantKey | None:
-    """The input quant key of `linear` that the fused norms can produce.
+def _norm_quant_spec(
+    linear: nn.Module,
+) -> tuple[QuantKey, ScaleLayout | None] | None:
+    """The input quant key and scale layout of `linear` that the fused norms
+    can produce.
 
     Checked per call: keys are exposed after weight loading, and LoRA hides
     them (requires_unquantized_input).
     """
-    key = get_input_quant_key(linear)
-    if key in (kFp8StaticTensorSym, kFp8DynamicTokenSym, kInt8DynamicTokenSym):
-        return key
-    if (
-        key in (kFp8Dynamic128Sym, kMxfp8Dynamic, kMxfp8DynamicRowMajorSF)
-        and linear.input_size_per_partition % 128 == 0
-    ):
-        return key
+    layout = get_input_scale_layout(linear)
+    key = get_input_quant_key(linear, layout)
+    if (key, layout) not in NORM_QUANT:
+        return None
+    if key in (kFp8Dynamic128Sym, kMxfp8Dynamic):
+        return (key, layout) if linear.input_size_per_partition % 128 == 0 else None
     # The norm writes block scales for K = hidden_size in whole 4-column tiles;
-    # only swizzled NVFP4 consumers also require unpadded weights.
-    if (
-        key in (kNvfp4Dynamic, kNvfp4DynamicRowMajorSF)
-        and linear.input_size_per_partition % 64 == 0
-        and (key == kNvfp4DynamicRowMajorSF or nvfp4_weight_padding_bytes(linear) == 0)
+    # swizzled NVFP4 consumers also require unpadded weights.
+    if key == kNvfp4Dynamic and (
+        linear.input_size_per_partition % 64
+        or (layout is None and nvfp4_weight_padding_bytes(linear))
     ):
-        return key
-    return None
+        return None
+    return key, layout
 
 
 def _fused_gdn_gated_rms_norm_quant(
@@ -248,8 +247,8 @@ class Qwen3_5RMSNorm(nn.Module):
         `write_y`; else None) and the residual (x when `residual` is None).
         """
         allreduce = self.reduce_inputs and residual is not None
-        key = None if linear is None else _norm_quant_key(linear)
-        if key is None:
+        spec = None if linear is None else _norm_quant_spec(linear)
+        if spec is None:
             if allreduce:
                 assert residual is not None
                 from vllm.model_executor.layers.fused_allreduce_gemma_rms_norm import (
@@ -262,7 +261,8 @@ class Qwen3_5RMSNorm(nn.Module):
             return None, *self(x, residual)
 
         assert linear is not None
-        if key in (kNvfp4Dynamic, kNvfp4DynamicRowMajorSF):
+        key, layout = spec
+        if key == kNvfp4Dynamic:
             scale = linear.input_global_scale_inv
         elif key == kFp8StaticTensorSym:
             scale = linear.input_scale
@@ -275,7 +275,7 @@ class Qwen3_5RMSNorm(nn.Module):
             )
 
             out = fused_allreduce_gemma_rms_norm_quant(
-                x, residual, self.weight, self.variance_epsilon, scale, key
+                x, residual, self.weight, self.variance_epsilon, scale, key, layout
             )
             if out is not None:
                 return out
@@ -283,7 +283,7 @@ class Qwen3_5RMSNorm(nn.Module):
             # budget): explicit all-reduce, then the Triton norm-quant.
             x = tensor_model_parallel_all_reduce(x)
         q, block_scale, y = gemma_add_rms_norm_quant(
-            x, residual, self.weight, self.variance_epsilon, scale, key, write_y
+            x, residual, self.weight, self.variance_epsilon, scale, key, write_y, layout
         )
         qa = QuantizedActivation(
             data=q,
@@ -291,6 +291,7 @@ class Qwen3_5RMSNorm(nn.Module):
             orig_dtype=x.dtype,
             orig_shape=x.shape,
             quant_key=key,
+            scale_layout=layout,
         )
         return qa, y, x if residual is None else residual
 
