@@ -371,7 +371,7 @@ class ModelArchConfigConvertorBase:
         """Whether the bidirectional block spans the whole prompt.
 
         PaliGemma marks every prompt token (image, BOS, prefix text and the
-        trailing newline) with ``token_type_ids == 0``, and Transformers makes
+        trailing newline) with `token_type_ids == 0`, and Transformers makes
         that whole prefix one bidirectional block. Other PrefixLM models only
         attend bidirectionally within each image span.
         """
