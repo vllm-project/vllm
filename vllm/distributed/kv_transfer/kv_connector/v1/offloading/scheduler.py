@@ -135,6 +135,20 @@ def _manager_lookup(
     return scheduler.manager.lookup(key, req_context, record_sync=False)
 
 
+def _peek_lookup(
+    scheduler,
+    key: OffloadKey,
+    req_context: ReqContext,
+    *,
+    probe: _LookupProbe,
+) -> LookupResult:
+    """A read-only lookup in `probe.peek_tier` (ready chunks only)."""
+    assert probe.peek_tier is not None
+    if probe.peek_tier.lookup(key, req_context, record_sync=False) is LookupResult.HIT:
+        return LookupResult.HIT
+    return LookupResult.MISS
+
+
 def _create_req_context(req: Request) -> ReqContext:
     params = req.kv_transfer_params
     return ReqContext(
@@ -523,19 +537,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
 
-    def _lookup_key(
-        self, key: OffloadKey, req_context: ReqContext, probe: _LookupProbe
-    ) -> LookupResult:
-        """The manager's lookup, or a read-only lookup in `probe.peek_tier`."""
-        if probe.peek_tier is None:
-            return _manager_lookup(self, key, req_context, probe=probe)
-        if (
-            probe.peek_tier.lookup(key, req_context, record_sync=False)
-            is LookupResult.HIT
-        ):
-            return LookupResult.HIT
-        return LookupResult.MISS
-
     def _maximal_prefix_lookup(
         self,
         keys: Iterable[OffloadKey],
@@ -553,14 +554,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_readable_prefix = 0
         in_readable_prefix = True
         defer_lookup = False
+        # Chosen once per walk, so the per-key loop is the same as without a
+        # peek tier.
+        lookup = _manager_lookup if probe.peek_tier is None else _peek_lookup
+        record_lookups = probe.scheduling and probe.peek_tier is None
         for local_idx, key in enumerate(keys):
-            result = self._lookup_key(key, req_context, probe)
+            result = lookup(self, key, req_context, probe=probe)
             match result:
                 case LookupResult.HIT | LookupResult.HIT_PENDING:
                     # HIT_PENDING is present, just not readable yet (a store or
                     # promotion is in flight). It counts as a hit, and the
                     # request defers until the committed set is readable.
-                    if probe.scheduling and probe.peek_tier is None:
+                    if record_lookups:
                         self._events_tracker.record_lookup(
                             req,
                             group_config,
@@ -602,8 +607,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         defer_lookup = False
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
+        lookup = _manager_lookup if probe.peek_tier is None else _peek_lookup
         for idx in range(len(keys) - 1, -1, -1):
-            match self._lookup_key(keys[idx], req_context, probe):
+            match lookup(self, keys[idx], req_context, probe=probe):
                 case LookupResult.HIT:
                     probe.readable_keys.add(keys[idx])
                     consecutive_hits += 1

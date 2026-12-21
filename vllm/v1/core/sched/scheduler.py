@@ -460,6 +460,9 @@ class Scheduler(SchedulerInterface):
         )
         self.cache_aware_key = self.scheduler_config.cache_aware_admission_key
         self.cache_aware_max_wait = self.scheduler_config.cache_aware_admission_max_wait
+        # Request id -> (GPU-aligned hit, connector-ready tokens beyond it) for
+        # the requests in the cache-aware admission window.
+        self._ready_tokens_memo: dict[str, tuple[int, int]] = {}
 
         self.has_mamba_layers = kv_cache_config.has_mamba_layers
         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -3290,6 +3293,14 @@ class Scheduler(SchedulerInterface):
             return True, -self.kv_cache_manager.get_num_cached_tokens(request)
 
         order = sorted(slots, key=lambda i: (sort_key(i), i))
+        if self._ready_tokens_memo:
+            # Keep only the requests still in the window.
+            memo = self._ready_tokens_memo
+            self._ready_tokens_memo = {
+                head[i].request_id: memo[head[i].request_id]
+                for i in slots
+                if head[i].request_id in memo
+            }
         if order == slots:
             return
 
@@ -3303,13 +3314,25 @@ class Scheduler(SchedulerInterface):
             self.waiting.prepend_request(request)
 
     def _num_uncached_prompt_tokens(self, request: Request) -> int:
-        """Prompt tokens neither the GPU prefix cache nor the connector has."""
+        """Prompt tokens neither the GPU prefix cache nor the connector has.
+
+        The connector's ready count is looked up when a request enters the
+        window and again only when its GPU hit changes, not on every step, so
+        the cost per step does not grow with the prompt length. The connector's
+        tier can change in between, which can only make the ranking stale;
+        admission looks the request up again.
+        """
         num_cached = self.kv_cache_manager.get_num_cached_tokens(request)
         if self.connector is not None:
             # Admission loads external tokens from a block boundary, and takes
             # them over a local sub-block tail only if that reaches further.
             aligned = num_cached - num_cached % self.block_size
-            external = self.connector.get_num_ready_matched_tokens(request, aligned)
+            memo = self._ready_tokens_memo.get(request.request_id)
+            if memo is not None and memo[0] == aligned:
+                external = memo[1]
+            else:
+                external = self.connector.get_num_ready_matched_tokens(request, aligned)
+                self._ready_tokens_memo[request.request_id] = (aligned, external)
             num_cached = max(num_cached, aligned + external)
         return request.num_prompt_tokens - num_cached
 

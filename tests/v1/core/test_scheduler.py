@@ -1820,6 +1820,52 @@ def test_cache_aware_admission_max_wait_goes_first():
     assert [r.request_id for r in scheduler.waiting] == ["short", "long"]
 
 
+def test_cache_aware_admission_uncached_key_reads_ready_tokens_once():
+    """The connector's ready count is read once per request while its GPU hit
+    is unchanged, however many steps the request waits, and again once the hit
+    changes."""
+    scheduler, warm, cold = _setup_cache_aware(
+        cache_aware_admission_window=4,
+        cache_aware_admission_key="uncached",
+        use_kv_connector=MockKVConfig(ready_tokens=16),
+        max_num_seqs=1,
+    )
+    # A running request takes the only slot, so nothing waiting is admitted.
+    (blocker,) = create_requests(num_requests=1, num_tokens=16, req_ids=["blocker"])
+    scheduler.add_request(blocker)
+    assert "blocker" in scheduler.schedule().num_scheduled_tokens
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
+
+    connector = scheduler.connector
+    assert connector is not None
+    calls: dict[str, list[int]] = {}
+    read_ready = connector.get_num_ready_matched_tokens
+
+    def counted(request, num_computed_tokens):
+        calls.setdefault(request.request_id, []).append(num_computed_tokens)
+        return read_ready(request, num_computed_tokens)
+
+    connector.get_num_ready_matched_tokens = counted
+    kv_cache_manager = scheduler.kv_cache_manager
+    warm_hit = kv_cache_manager.get_num_cached_tokens(warm)
+    warm_hit -= warm_hit % scheduler.block_size
+    for _ in range(3):
+        assert not scheduler.schedule().scheduled_new_reqs
+    assert calls == {"cold": [0], "warm": [warm_hit]}
+
+    # Cache the first 32 tokens of `cold`'s prompt: only its hit changes.
+    seed = create_requests(
+        num_requests=2, num_tokens=32, req_ids=["unused", "cold_seed"]
+    )[1]
+    assert kv_cache_manager.allocate_slots(seed, 32) is not None
+    kv_cache_manager.free(seed)
+    assert kv_cache_manager.get_num_cached_tokens(cold) == 32
+    for _ in range(2):
+        assert not scheduler.schedule().scheduled_new_reqs
+    assert calls == {"cold": [0, 32], "warm": [warm_hit]}
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
