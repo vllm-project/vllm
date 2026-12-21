@@ -658,7 +658,8 @@ class ReqMeta:
 @dataclass
 class MoRIIOConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     blocks_to_zero: set[int]
-    # WRITE producer: transfers whose decode blocks arrived (write_admission).
+    # WRITE producer: transfers whose decode blocks arrived
+    # (prefill_admission="after_decode_alloc").
     allocated_transfer_ids: set[TransferId] = field(default_factory=set)
 
     def aggregate(

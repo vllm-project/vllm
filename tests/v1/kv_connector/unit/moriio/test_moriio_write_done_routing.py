@@ -38,6 +38,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import
     MoRIIOConnector,
     MoRIIOConnectorScheduler,
     MoRIIOConnectorWorker,
+    _prefill_waits_for_decode_alloc,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
     MoRIIOWrapper,
@@ -685,7 +686,7 @@ def test_write_scheduler_waits_for_worker_ack_past_defer_deadline():
     scheduler = SimpleNamespace(
         is_producer=True,
         mode=MoRIIOMode.WRITE,
-        _write_admission=False,
+        _wait_for_decode_alloc=False,
         _defer_timeout=60.0,
         _deferred_send_deadlines={"req-1": (time.monotonic() - 1.0, "tA")},
         _pending_sent_acks={},
@@ -703,20 +704,20 @@ def test_write_scheduler_waits_for_worker_ack_past_defer_deadline():
     assert scheduler._deferred_send_deadlines == {}
 
 
-@pytest.mark.parametrize("write_admission", [False, True])
-def test_write_producer_admits_request_after_decode_blocks(write_admission):
+@pytest.mark.parametrize("wait_for_decode_alloc", [False, True])
+def test_write_producer_admits_request_after_decode_blocks(wait_for_decode_alloc):
     wrapper = _real_wrapper()
-    if write_admission:
+    if wait_for_decode_alloc:
         wrapper.new_allocated_transfer_ids = []
     worker = SimpleNamespace(
-        _write_admission=write_admission,
+        _wait_for_decode_alloc=wait_for_decode_alloc,
         moriio_wrapper=wrapper,
         _failed_read_block_ids_to_zero=set(),
     )
     scheduler = SimpleNamespace(
         is_producer=True,
         mode=MoRIIOMode.WRITE,
-        _write_admission=write_admission,
+        _wait_for_decode_alloc=wait_for_decode_alloc,
         _allocated_transfer_ids=set(),
         _defer_timeout=60.0,
         _deferred_send_deadlines={},
@@ -725,7 +726,7 @@ def test_write_producer_admits_request_after_decode_blocks(write_admission):
     request = SimpleNamespace(
         kv_transfer_params={"do_remote_decode": True, "transfer_id": "tA"}
     )
-    expected = (None, False) if write_admission else (0, False)
+    expected = (None, False) if wait_for_decode_alloc else (0, False)
     assert (
         MoRIIOConnectorScheduler.get_num_new_matched_tokens(scheduler, request, 0)
         == expected
@@ -736,7 +737,7 @@ def test_write_producer_admits_request_after_decode_blocks(write_admission):
             {"type": "remote_blocks", "transfer_id": "tA", "block_notify_list": [1]}
         )
     meta = MoRIIOConnectorWorker.build_connector_worker_meta(worker)
-    assert wrapper.new_allocated_transfer_ids == ([] if write_admission else None)
+    assert wrapper.new_allocated_transfer_ids == ([] if wait_for_decode_alloc else None)
     output = SimpleNamespace(finished_sending=set(), kv_connector_worker_meta=meta)
     MoRIIOConnectorScheduler.update_connector_output(scheduler, output)
 
@@ -1207,3 +1208,23 @@ def test_parked_ack_of_an_aborted_prefill_is_dropped_after_the_defer_timeout(
     assert producer.connector._pending_sent_acks == {}
     assert request.request_id not in producer.scheduler.requests
     assert producer.free_blocks() == free_before
+
+
+@pytest.mark.parametrize(
+    ("extra", "mode", "expected"),
+    [
+        ({}, MoRIIOMode.WRITE, False),
+        ({"prefill_admission": "immediate"}, MoRIIOMode.WRITE, False),
+        ({"prefill_admission": "after_decode_alloc"}, MoRIIOMode.WRITE, True),
+        ({"prefill_admission": "after_decode_alloc"}, MoRIIOMode.READ, False),
+    ],
+)
+def test_prefill_admission_config(extra, mode, expected):
+    config = SimpleNamespace(kv_connector_extra_config=extra)
+    assert _prefill_waits_for_decode_alloc(config, mode) is expected
+
+
+def test_prefill_admission_rejects_unknown_value():
+    config = SimpleNamespace(kv_connector_extra_config={"prefill_admission": "on"})
+    with pytest.raises(ValueError, match="prefill_admission"):
+        _prefill_waits_for_decode_alloc(config, MoRIIOMode.WRITE)

@@ -1024,8 +1024,8 @@ class MoRIIOWrapper:
         self.lock = threading.Lock()
         self.done_req_ids: list[MoRIIOTransferAck] = []
         self.done_remote_allocate_req_dict: dict[TransferId, RemoteAllocInfo] = {}
-        # WRITE admission: transfers allocated since the worker last reported
-        # them. None when admission is off.
+        # prefill_admission="after_decode_alloc": transfers allocated since the
+        # worker last reported them. None otherwise.
         self.new_allocated_transfer_ids: list[TransferId] | None = None
         self.done_write_cache_req_ids: list[str] = []
         self.failed_write_cache_req_ids: list[str] = []
