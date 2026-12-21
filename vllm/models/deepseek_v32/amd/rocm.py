@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from dataclasses import replace
 from typing import cast
 
 import torch
@@ -390,6 +391,13 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
         if self._fp8_kv_needs_view:
             kv_cache = kv_cache.view(current_platform.fp8_dtype())
 
+        if (
+            self.indexer is not None
+            and getattr(self.indexer.k_cache, "gather_shardq_topk", False)
+            and attn_metadata.shardq is not None
+        ):
+            # Gathered top-k rows are in token order: attend head-sharded.
+            attn_metadata = replace(attn_metadata, shardq=None)
         q = mqa_q[:num_actual]
         self._forward_mqa(
             q if self._fp8_query else (ql_nope[:num_actual], q),
