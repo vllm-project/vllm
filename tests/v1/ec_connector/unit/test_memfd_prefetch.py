@@ -85,16 +85,16 @@ def test_quota_pending_refill_after_ack():
     try:
         pool.add("A", {"a": SPEC})
         pool.add("B", {"b": SPEC})
-        wait(lambda: pool.stats()["active_reads"] == 0)
-        assert pool.stats()["prefetch_bytes"] == 40
-        assert pool.stats()["pending_items"] == 1
+        wait(lambda: not pool.arena.has_active_reads())
+        assert pool.arena._occupied(pool.arena._entries["a"]) == 40
+        assert set(pool.arena._pending) == {"b"}
         spec = StoreLoadSpec("a", SPEC, 0, "A")
         assert pool.ready("L", spec)
         pool.dispatch({"L": spec})
         pool.complete({}, {"L"})
-        wait(lambda: pool.stats()["completed"] == 2)
-        assert pool.stats()["prefetch_bytes"] <= 40
-        assert pool.stats()["pending_items"] == 0
+        wait(lambda: pool.ready("B", StoreLoadSpec("b", SPEC, 0, "B")))
+        assert pool.arena._occupied(pool.arena._entries["b"]) <= 40
+        assert not pool.arena._pending
     finally:
         pool.close()
 
@@ -114,8 +114,9 @@ def test_cancel_inflight_get_retains_ownership_until_native_finishes():
         pool.add("R", {"a": SPEC})
         assert entered.wait(5)
         pool.cancel("R")
-        assert pool.stats()["active_reads"] == 1
-        assert pool.stats()["retained_bytes"] >= 40
+        assert pool.arena.has_active_reads()
+        assert pool.has_pending()
+        assert pool.arena._occupied(pool.arena._entries["a"]) >= 40
     finally:
         release.set()
         pool.close()
@@ -128,12 +129,10 @@ def test_worker_h2d_completion_ack_controls_shared_range(monkeypatch):
     done = threading.Event()
     try:
         pool.add("R", {"a": SPEC})
-        wait(lambda: pool.stats()["active_reads"] == 0)
+        wait(lambda: not pool.arena.has_active_reads())
         spec = StoreLoadSpec("a", SPEC, 0, "R")
         assert pool.ready("L", spec)
-        loader.submit_memfd(
-            pool.dispatch({"L": spec}), pool.descriptor, "cpu", pool.stats()
-        )
+        loader.submit_memfd(pool.dispatch({"L": spec}), pool.descriptor, "cpu")
         source = next(iter(loader._shared_readers.values()))
         monkeypatch.setattr(
             source.client, "copy_completed", lambda copy, wait=False: done.is_set()
@@ -143,12 +142,13 @@ def test_worker_h2d_completion_ack_controls_shared_range(monkeypatch):
         assert results == {"L": True} and not copied and not cache
         pool.complete(results, copied)
         pool.cancel("R")
-        assert pool.stats()["leased_items"] == 1
+        assert pool.arena._entries["a"].users == 1
         done.set()
         results, copied = loader.progress(cache, "cpu", lambda *args: None)
         assert copied == {"L"}
         pool.complete(results, copied)
-        assert pool.stats()["leased_items"] == 0
+        assert not pool._leases and not pool._normal_loads
+        assert not pool.has_pending()
     finally:
         done.set()
         loader.shutdown()
@@ -172,16 +172,16 @@ def test_real_connector_admits_completed_misses_without_reserving(
     scheduler._prefetch_buffer_bytes = 320
     request = _store_request("R", {key: SPEC for key in identifiers})
     scheduler.on_new_request(request)
-    wait(lambda: pool.stats()["active_reads"] == 0)
+    wait(lambda: not pool.arena.has_active_reads())
     assert scheduler.ensure_cache_available(request, 0)
     assert manager.num_free_slots == 16
     assert not manager.request_cached_ids
     assert not scheduler._store_loading.has_pending()
     meta = scheduler.build_connector_meta(_empty_store_step())
     assert not meta.store_shared_loads
-    assert meta.store_prefetch_stats["scheduler_miss_fastpath"] == len(identifiers)
+    assert len(native.read_keys) == len(identifiers)
     assert scheduler.ensure_cache_available(request, 0)
-    assert pool.stats()["scheduler_miss_fastpath"] == len(identifiers)
+    assert len(native.read_keys) == len(identifiers)
     scheduler.request_finished(request)
     assert "R" not in scheduler._store_loading._tried
 
@@ -265,7 +265,7 @@ def test_completed_pending_miss_is_consumed_before_next_admission(monkeypatch, o
         assert manager.num_free_slots == 16 - 2 * len(expected)
         assert not scheduler.ensure_cache_available(request, 0)
         finish.set()
-        wait(lambda: pool.stats()["active_reads"] == 0)
+        wait(lambda: not pool.arena.has_active_reads())
         if outcome == "unsafe":
             with pytest.raises(EmbeddingStoreError, match="unconfirmed"):
                 scheduler.ensure_cache_available(request, 0)
@@ -282,7 +282,7 @@ def test_completed_pending_miss_is_consumed_before_next_admission(monkeypatch, o
 
             step = MsgpackDecoder(type(step)).decode(MsgpackEncoder().encode(step))
             loader.submit_memfd(
-                step.store_shared_loads, step.store_shared_region, "cpu", pool.stats()
+                step.store_shared_loads, step.store_shared_region, "cpu"
             )
             cache = {}
             results, copied = loader.progress(cache, "cpu", lambda *args: None)
@@ -299,7 +299,7 @@ def test_completed_pending_miss_is_consumed_before_next_admission(monkeypatch, o
         assert not scheduler.build_connector_meta(
             _empty_store_step()
         ).store_shared_loads
-        assert pool.stats()["leased_items"] == 0
+        assert not pool._leases and not pool._normal_loads
         assert manager.num_free_slots == (14 if "a" in expected else 16)
     finally:
         finish.set()
