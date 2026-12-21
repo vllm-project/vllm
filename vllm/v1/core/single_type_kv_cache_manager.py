@@ -1635,6 +1635,8 @@ class SparseSlidingWindowManager(_TailBackedSlidingWindowManager):
     activations.
     """
 
+    snapshot_storage = "window"
+
     @classmethod
     def _max_boundary_blocks(
         cls, params: _TailBackedSlidingWindowManager.Params, block_size: int

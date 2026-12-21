@@ -117,7 +117,7 @@ def _kimi_groups() -> list[KVCacheGroup]:
     return [*(_mamba_group(f"kda{i}") for i in range(3)), _fa_group(name="mla")]
 
 
-# Layouts every cache scenario runs on. `fa` alone runs block mode.
+# Layouts every snapshot scenario runs on.
 LAYOUTS = {
     "fa": lambda: [_fa_group()],
     "fa2": lambda: [_fa_group(), _fa_group(name="attn2")],
@@ -129,6 +129,14 @@ LAYOUTS = {
         _swa_group(40),
         _swa_group(4, name="conv", same_step_hits=False),
     ],
+    "sparse-swa": lambda: [
+        _fa_group(),
+        _swa_group(40),
+        _manager_group(
+            SparseSlidingWindowManager, sliding_window=4, same_step_hits=False
+        ),
+    ],
+    "fa+replay": lambda: [_fa_group(), _swa_group(bounded_replay=True)],
     "swa+mamba": lambda: [_fa_group(), _swa_group(), _mamba_group()],
     "kimi": _kimi_groups,
     # The hash block (16) is below the Mamba block: hits inside it.
@@ -140,7 +148,6 @@ LAYOUTS = {
         _swa_group(bounded_replay=True),
     ],
 }
-INDEX_LAYOUTS = [layout for layout in LAYOUTS if layout != "fa"]
 
 
 def _scheduler(
@@ -289,6 +296,16 @@ def _hit(scheduler: Scheduler, tokens: list[int]) -> int:
     return num_hit
 
 
+@pytest.mark.parametrize("layout", ["conv", "sparse-swa"])
+def test_conv_hit_waits_for_writer(layout: str):
+    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=128)
+    first, repeat = _request(list(range(53))), _request(list(range(53)))
+    scheduler.add_request(first)
+    scheduler.add_request(repeat)
+    assert _step(scheduler).num_scheduled_tokens == {first.request_id: 53}
+    assert _step(scheduler).num_scheduled_tokens == {repeat.request_id: 5}
+
+
 @pytest.mark.parametrize("layout", ["swa", "conv", "swa+mamba"])
 def test_window_layout_keeps_the_decode_crossed_window(layout: str):
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400)
@@ -297,7 +314,7 @@ def test_window_layout_keeps_the_decode_crossed_window(layout: str):
     assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
 
 
-@pytest.mark.parametrize("layout", ["swa", "mamba", "swa+mamba"])
+@pytest.mark.parametrize("layout", ["swa", "mamba", "swa+mamba", "sparse-swa"])
 @pytest.mark.parametrize("processed", [95, 96, 97, 127, 128, 129])
 def test_reuse_window_before_and_after_a_decode_boundary(layout: str, processed: int):
     scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400)
@@ -330,7 +347,7 @@ def _reaches_itself(obj: object) -> bool:
     return False
 
 
-@pytest.mark.parametrize("layout", INDEX_LAYOUTS)
+@pytest.mark.parametrize("layout", LAYOUTS)
 def test_nodes_form_no_reference_cycle(layout: str):
     """Nodes are hidden from the cyclic GC, so a cycle through one would
     leak: after multi-turn sessions under eviction, no node reaches itself."""
@@ -509,7 +526,7 @@ def _trace_prompts(rng: random.Random, num: int) -> list[list[int]]:
 # every hash block inside the full-attention block); and a prefix match unit
 # below every block.
 CASES = [
-    *((layout, 1, None) for layout in INDEX_LAYOUTS),
+    *((layout, 1, None) for layout in LAYOUTS),
     *((layout, dcp, None) for layout in ("fa2", "mamba", "kimi") for dcp in (2, 4)),
     ("mamba", 1, 8),
     ("kimi", 1, 8),
@@ -994,16 +1011,8 @@ def test_rejected_commit_adds_no_key():
 
 ROUTING = {
     **{name: (make, 1) for name, make in LAYOUTS.items()},
-    "fa+replay": (lambda: [_fa_group(), _swa_group(bounded_replay=True)], 1),
     "mamba-only": (lambda: [_mamba_group()], 1),
     "swa-dcp": (LAYOUTS["swa"], 2),
-    "sparse-swa": (
-        lambda: [
-            _fa_group(),
-            _manager_group(SparseSlidingWindowManager, sliding_window=40),
-        ],
-        1,
-    ),
     "hisparse": (lambda: [_manager_group(HiSparseHostManager)], 1),
     "sink": (
         lambda: [_manager_group(SinkFullAttentionManager, sink_len=BS)],
@@ -1145,19 +1154,21 @@ def test_remote_state_cannot_replace_missing_window():
         ("fa2", None, "block"),
         ("mamba", "block", "block"),
         ("fa", None, "block"),
-        ("fa", "snapshot", "block"),
-        ("fa+replay", "snapshot", "block"),
+        ("fa", "snapshot", "snapshot"),
+        ("fa+replay", None, "block"),
+        ("fa+replay", "snapshot", "snapshot"),
         ("mamba-only", None, "block"),
         ("mamba-only", "snapshot", "without full-attention"),
         ("swa-dcp", "snapshot", "decode context parallelism"),
-        ("sparse-swa", "snapshot", "SparseSlidingWindowManager"),
+        ("sparse-swa", None, "snapshot"),
+        ("sparse-swa", "snapshot", "snapshot"),
         ("hisparse", "snapshot", "HiSparseHostManager"),
         ("sink", "snapshot", "SinkFullAttentionManager"),
     ],
 )
 def test_mode_selection(layout: str, mode: str | None, expected: str):
     """`auto` (None) picks snapshots where supported; `snapshot` rejects the
-    rest; one cacheable full-attention group runs block mode."""
+    rest. Explicit snapshot mode must build the index even for one group."""
     groups, dcp = ROUTING[layout]
     if expected not in ("snapshot", "block"):
         with pytest.raises(ValueError, match=f"does not support.*{expected}"):

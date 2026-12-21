@@ -313,10 +313,9 @@ class CacheConfig:
     - "auto" (default): use snapshots on supported hybrid layouts. Keep
       block mode for full-attention layouts and unsupported setups.
     - "block": opt out of snapshots. Match and evict individual blocks.
-    - "snapshot": require a supported setup. Index each prefix the engine can
-      resume from (for hybrid models, this requires a saved state).
-      Match the longest resumable prefix. Eviction considers deprioritized
-      checkpoints first, then other eligible snapshots in LRU order.
+    - "snapshot": require a snapshot index, even for full attention alone.
+      Match the longest resumable prefix and evict eligible snapshots in
+      LRU order. Unsupported setups fail at startup.
       See "Snapshot mode" in `docs/features/automatic_prefix_caching.md`
       for supported setups."""
     prefix_cache_retention_interval: int | None = Field(default=0, ge=0)

@@ -1081,10 +1081,9 @@ def get_kv_cache_coordinator(
 
         groups = kv_cache_config.kv_cache_groups
         cached = [g for g in groups if g.prefix_cacheable]
-        if (len(cached) == 1 and snapshot_storage(cached[0]) == "prefix") or (
-            prefix_caching_mode == "auto"
-            and groups
-            and all(g.manager_cls is FullAttentionManager for g in groups)
+        if prefix_caching_mode == "auto" and (
+            (len(cached) == 1 and snapshot_storage(cached[0]) == "prefix")
+            or (groups and all(g.manager_cls is FullAttentionManager for g in groups))
         ):
             # Every common full-block boundary is already a recovery point.
             logger.info_once("Using block prefix caching for full attention.")
@@ -1110,7 +1109,10 @@ def get_kv_cache_coordinator(
             metrics_collector=metrics_collector,
             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
         )
-    if len(kv_cache_config.kv_cache_groups) == 1:
+    if (
+        len(kv_cache_config.kv_cache_groups) == 1
+        and multi_group_cls is HybridKVCacheCoordinator
+    ):
         return UnitaryKVCacheCoordinator(
             kv_cache_config,
             max_model_len,
