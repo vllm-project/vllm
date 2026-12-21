@@ -148,6 +148,7 @@ def test_dspark_adaptive_verification_separates_graph_cache():
         # Per-tensor FP8 is refused for the Muse Spark draft.
         ("MuseSparkDSparkModel", "quantization", "fp8"),
         ("MuseSparkDSparkModel", "quantization", "fp8_per_tensor"),
+        ("DSparkV41DraftModel", "target_lm_head_quantization", "fp8"),
     ],
 )
 def test_dspark_refuses_unsupported_draft_quantization(architecture, field, value):
@@ -170,6 +171,51 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
     )
     setattr(spec, field, value)
     with pytest.raises(ValueError, match=field):
+        DSparkSpeculatorConfig.apply_options(spec)
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "gfx950", "elastic_ep", "accepted"),
+    [
+        (2, True, False, True),
+        (1, True, False, False),
+        (4, True, False, False),
+        (2, False, False, False),
+        (2, True, True, False),
+    ],
+)
+def test_dspark_target_lm_head_quantization_needs_tp2_on_gfx950(
+    monkeypatch, tp_size, gfx950, elastic_ep, accepted
+):
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda capability: capability == ((9, 5) if gfx950 else (9, 4)),
+    )
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="dspark"),
+        architectures=["DSparkV41DraftModel"],
+        dtype=torch.bfloat16,
+        head_dtype=torch.bfloat16,
+    )
+    spec = SimpleNamespace(
+        draft_model_config=model_config,
+        target_model_config=model_config,
+        target_parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp_size, enable_elastic_ep=elastic_ep
+        ),
+        dspark_draft_topk=None,
+        use_confidence_head=None,
+        quantization=None,
+        draft_lm_head_quantization=QuantizationConfigArgs(
+            lm_head="fp8_per_channel"
+        ).lm_head,
+        target_lm_head_quantization="fp8",
+        num_speculative_tokens=7,
+    )
+    refusal = pytest.raises(ValueError, match="target_lm_head_quantization")
+    with nullcontext() if accepted else refusal:
         DSparkSpeculatorConfig.apply_options(spec)
 
 
