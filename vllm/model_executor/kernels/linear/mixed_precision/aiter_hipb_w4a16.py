@@ -109,8 +109,8 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
         scalar_types.uint4,  # asymmetric (zero_points)
     ]
     SUPPORTED_GROUP_SIZES = (-1, 32, 64, 128)
-    # hipBLASLt has no per-channel W4A16 kernel: per-channel weights run as
-    # this group size with the channel's scale repeated across the groups.
+    # AITER's W4A16 GEMM takes per-group scales only: per-channel weights run
+    # as this group size with the channel's scale repeated across the groups.
     PER_CHANNEL_GROUP_SIZE = 128
     # The first failure of AITER's support query (e.g. its JIT build), so the
     # remaining layers do not retry it.
