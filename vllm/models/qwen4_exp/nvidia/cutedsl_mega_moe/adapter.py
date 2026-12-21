@@ -123,6 +123,8 @@ def qwen4_mega_moe_weights(
         tensor = getattr(weights, name)
         if tensor.dtype != torch.float32 or not tensor.is_contiguous():
             raise ValueError(f"the megakernel needs a contiguous fp32 {name}")
+    if not weights.a1_gscale.item() > 0:
+        raise ValueError("the megakernel needs a positive a1_gscale")
     return weights
 
 

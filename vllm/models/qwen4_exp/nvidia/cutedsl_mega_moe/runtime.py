@@ -354,7 +354,7 @@ class Qwen4MegaMoEWorkspace:
                 self.cap,
                 self.geo,
                 self.geo.num_ranks * self._tc_tokens,
-                own_hint=min(own_hint, self.cap),
+                own_hint=own_hint,
                 evict_first=evict_first,
                 lamport=lamport,
             )

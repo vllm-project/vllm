@@ -177,6 +177,8 @@ class _Layout:
             n += 1
         self.nstages = n
         assert self._place(n) <= cap, self.smem
+        # one CTA per SM: a CTA can claim a job while it waits for all of TMEM
+        assert 2 * self.smem > cap
         # own tables: the experts' row masks live in the ring while the
         # tables are built
         self.mask = 0
@@ -730,6 +732,8 @@ class TcGemm:
                 pos = pos + cute.arch.popc(bits)
             if les[k] >= 0:
                 plist[pos] = Uint16(p)
+        # the weight copies overwrite the masks
+        cute.arch.fence_proxy("async.shared", space="cta")
         cute.arch.barrier()
 
     @cute.jit

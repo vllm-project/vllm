@@ -232,6 +232,7 @@ def ld_landed(addr, mask, n: int, stride: int, vec: int, sentinel: int):
 
 
 def _ld_landed_ptx(n, stride, vec, sentinel, masked):
+    assert not masked or n <= 32
     nw = n * vec
     sfx = {1: "", 2: ".v2", 4: ".v4"}[vec]
     t = ["{ .reg .pred p;"]

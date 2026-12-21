@@ -1883,6 +1883,9 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tmem.free(tmem_ptr)
 
         cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(self.direct_write_home_rank):
+            # the home ranks read the direct writes once FC2 is complete
+            cute.arch.cp_async_bulk_wait_group(0)
 
     @cute.jit
     def _put_tile_info(self, sInfo, index, fields):

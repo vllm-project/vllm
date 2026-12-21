@@ -50,19 +50,20 @@ def _max_active_clusters(
     cluster_shape_mn: tuple[int, int], device: torch.device
 ) -> int:
     """Persistent grid size."""
+    cluster_size = cluster_shape_mn[0] * cluster_shape_mn[1]
     try:
-        return cutlass.utils.HardwareInfo().get_max_active_clusters(
-            cluster_shape_mn[0] * cluster_shape_mn[1]
-        )
+        return cutlass.utils.HardwareInfo().get_max_active_clusters(cluster_size)
     except Exception as exc:
         # The DSL's hardware probe can fail in spawned subprocesses whose
-        # driver context is not current; the SM count is a safe upper bound.
+        # driver context is not current; one cluster per `cluster_size` SMs is
+        # a safe upper bound.
         logger.warning(
-            "cutlass get_max_active_clusters failed (%s: %s); using sm_count.",
+            "cutlass get_max_active_clusters failed (%s: %s); using sm_count // %d.",
             type(exc).__name__,
             exc,
+            cluster_size,
         )
-        return _num_sms(device)
+        return _num_sms(device) // cluster_size
 
 
 def _check_sm100(device: torch.device) -> None:
@@ -215,13 +216,15 @@ def fc1(
         None if pusher is None else pusher.key(),
         evict_first_b,
         prefetch_first_tiles,
-        sfa_warp,
+        k if sfa_warp else 0,
         mcast_tiles,
         prefetch_tables is not None,
     )
     compiled = _fc1_cache.get(key)
     if compiled is None:
         _check_sm100(a.device)
+        # the pusher runs on the persistent grid's first pusher.num_ctas CTAs
+        assert pusher is None or mac >= pusher.num_ctas
         gemm = BlockScaledContiguousGatherGroupedGemmKernel(
             sf_vec_size=SF_VEC_SIZE,
             mma_tiler_mn=_MMA_TILER_MN,

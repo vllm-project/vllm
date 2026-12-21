@@ -30,7 +30,8 @@ LAMPORT_ROWS = 512
 LAMPORT_DISPATCH_ROWS = 512
 # Words of the Lamport dispatch landing rows are armed with 0x88888888: no
 # NVFP4 word with -0 elements written as +0 takes it, nor a scale word (E4M3
-# scales are non-negative), an expert id or -1.
+# scales are non-negative: `a1_gscale` > 0); the dispatch sends an expert id
+# equal to it as -1 and a router weight equal to it one ulp off.
 DISPATCH_SENTINEL = -0x77777778
 # Bytes between the two epoch-parity sets of `recv_m` and `rhist`.
 RECV_M_SET = 64
