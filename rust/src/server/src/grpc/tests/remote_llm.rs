@@ -130,6 +130,7 @@ fn frontend_app(llm: impl vllm_llm::Llm) -> axum::Router {
     let state = AppState::new(vec!["test-model".to_string()], chat).with_api_server_options(
         ApiServerOptions {
             enable_prompt_tokens_details: true,
+            enable_scale_out: true,
             ..Default::default()
         },
     );
@@ -958,6 +959,49 @@ async fn remote_llm_request_and_finish_reason_parity_matches_local() {
             );
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_weight_versions_cover_the_whole_choice() {
+    let (app, server_task, engine_task) =
+        remote_llm_app(FakeTextBackend::default(), |dealer, push| {
+            boxed_test_future(async move {
+                for _ in 0..2 {
+                    let id = recv_add_request(dealer).await.request_id;
+                    for (version, tokens, finish) in [
+                        ("v7", vec![17, 31], None),
+                        ("v8", vec![42], Some(EngineCoreFinishReason::Length)),
+                    ] {
+                        let batch = RequestBatchOutputs {
+                            outputs: vec![request_output(&id, tokens, finish)],
+                            weight_version: Some(version.into()),
+                            ..Default::default()
+                        };
+                        send_outputs(push, batch.into()).await;
+                    }
+                }
+            })
+        })
+        .await;
+    for stream in [false, true] {
+        let body =
+            json!({"token_ids": [1, 2], "sampling_params": {"max_tokens": 3}, "stream": stream});
+        let (status, response) = post_json(app.clone(), "/inference/v1/generate", &body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let versions = json!([
+            {"version": "v7", "start": 0, "end": 2},
+            {"version": "v8", "start": 2, "end": 3}
+        ]);
+        if stream {
+            assert!(response[0]["choices"][0]["weight_versions"].is_null());
+            assert_eq!(response[1]["choices"][0]["weight_versions"], versions);
+        } else {
+            assert_eq!(response["choices"][0]["weight_versions"], versions);
+        }
+    }
+    finish_engine(engine_task).await;
+    server_task.abort();
 }
 
 /// Prompt and sample logprobs (including candidate token entries, ranks, and

@@ -27,7 +27,7 @@ use vllm_engine_core_client::protocol::output::StopReason;
 use vllm_llm::{
     BoxGenerateOutputStream, Error, FinishReason, GenerateOutput, GeneratePromptInfo,
     GenerateRequest, GenerationTask, Llm, LlmInfo, NotReady, PromptCacheUsage, Result,
-    WeightVersions,
+    WeightVersionSpan, WeightVersions,
 };
 
 use vllm_proto as pb;
@@ -306,10 +306,22 @@ async fn generate_outputs_from_proto(
                 )));
             }
         }
+        let weight_versions = match terminal.and_then(|info| info.weight_versions.as_ref()) {
+            Some(versions) => WeightVersions::from_final_spans(
+                versions.spans.iter().map(|span| WeightVersionSpan {
+                    version: Arc::from(span.version.as_str()),
+                    start: span.start as usize,
+                    end: span.end as usize,
+                }),
+                output_tokens as usize,
+            )
+            .ok_or_else(|| remote_error("invalid worker weight-version spans"))?,
+            None => WeightVersions::new(None, out.token_ids.len()),
+        };
         y.yield_ok(GenerateOutput {
             request_id: request_id.clone(),
             prompt_info: prompt.take(),
-            weight_versions: WeightVersions::new(None, out.token_ids.len()),
+            weight_versions,
             token_ids: out.token_ids,
             logprobs,
             finish_reason,

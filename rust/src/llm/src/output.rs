@@ -205,9 +205,8 @@ pub struct GenerateOutput {
     pub sampling_mask: Option<SamplingMask>,
     /// Per-request speculative-decoding metrics, present on terminal outputs.
     pub spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
-    /// Weight-version labels of `token_ids`. Consumers append the labels of
-    /// every output they keep and build the spans when the request finishes,
-    /// so text decoding can drop the labels of tokens cut off by a stop string.
+    /// Weight-version labels for this delta or the whole sequence at finish.
+    /// Consumers combine them with [`WeightVersions::append`].
     pub weight_versions: WeightVersions,
     /// Routed-expert rows the engine sent with this output. Consumers append
     /// the rows of every output they keep and concatenate them when the
