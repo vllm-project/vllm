@@ -29,7 +29,7 @@ import torch
 import zmq
 
 import vllm.envs as envs
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, VllmConfig, get_layers_from_vllm_config
 from vllm.config.utils import hash_config, hash_factors
 from vllm.distributed import (
     get_dcp_group,
@@ -93,6 +93,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.store_service i
 from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
 from vllm.distributed.utils import get_default_pp_partition, get_pp_indices
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.utils.math_utils import cdiv
 from vllm.utils.network_utils import get_ip, make_zmq_socket
@@ -1870,7 +1871,35 @@ class MooncakeStoreWorker:
         self.coord = MooncakeStoreCoordinator.from_kv_cache_config(
             kv_cache_config, vllm_config, self.block_size, self.hash_block_size
         )
-        self._kv_cache_groups = self.coord.kv_cache_groups
+        shared_layers: dict[str, str] = {}
+        if getattr(
+            getattr(vllm_config, "compilation_config", None),
+            "static_forward_context",
+            None,
+        ):
+            attn_layers = get_layers_from_vllm_config(
+                vllm_config,
+                AttentionLayerBase,  # type: ignore[type-abstract]
+            )
+            shared_layers = {
+                name: layer.kv_sharing_target_layer_name
+                for name, layer in attn_layers.items()
+                if layer.kv_sharing_target_layer_name is not None
+            }
+        self._kv_cache_groups = (
+            [
+                group.for_layers(
+                    {
+                        name
+                        for name in group.layer_names
+                        if shared_layers.get(name) not in group.kv_cache_specs
+                    }
+                )
+                for group in self.coord.kv_cache_groups
+            ]
+            if shared_layers
+            else self.coord.kv_cache_groups
+        )
         self._group_tp_replication_factors = (
             self._compute_group_tp_replication_factors()
         )

@@ -3664,6 +3664,7 @@ def pp_stage_worker(tmp_path, monkeypatch, exchange_pp_prefixes):
         *,
         num_layers: int = 2,
         draft_layers: tuple[str, ...] = (),
+        shared_layers: dict[str, str] | None = None,
         **config,
     ):
         """One attention group holds the model's layers. The draft model's
@@ -3689,13 +3690,35 @@ def pp_stage_worker(tmp_path, monkeypatch, exchange_pp_prefixes):
             kv_cache_tensors=[],
             kv_cache_groups=[group.for_layers(stage_layers[rank])],
         )
+        vllm_config = _make_vllm_config(
+            rank=rank,
+            pipeline_parallel_size=pp_size,
+            extra_config=extra_config,
+            **config,
+        )
+        if shared_layers:
+            from vllm.model_executor.layers.attention_layer_base import (
+                AttentionLayerBase,
+            )
+
+            class _FakeAttnLayer(AttentionLayerBase):
+                def __init__(self, target: str | None = None):
+                    self.kv_sharing_target_layer_name = target
+
+                def get_attn_backend(self):
+                    raise NotImplementedError
+
+                def get_kv_cache_config(self, vllm_config):
+                    raise NotImplementedError
+
+            vllm_config.compilation_config = SimpleNamespace(
+                static_forward_context={
+                    name: _FakeAttnLayer(shared_layers.get(name))
+                    for name in stage_layers[rank]
+                }
+            )
         return worker.MooncakeStoreWorker(
-            _make_vllm_config(
-                rank=rank,
-                pipeline_parallel_size=pp_size,
-                extra_config=extra_config,
-                **config,
-            ),
+            vllm_config,
             as_pipeline_stage(kv_cache_config, [group], stage_layers),
         )
 
@@ -3808,6 +3831,97 @@ def test_store_pp_size_stores_draft_model_layers_with_the_last_range(
         first_range = len(_layout_keys(stages[0]))
         assert without_draft[:first_range] == with_draft[:first_range]
         assert set(without_draft[first_range:]).isdisjoint(with_draft[first_range:])
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    ("store_config", "layout_cls"),
+    [({}, RankLocalStoreLayout), ({"store_tp_size": 2}, HeadMajorStoreLayout)],
+)
+def test_kv_sharing_alias_layers_are_omitted_from_store_layout(
+    pp_stage_worker, store_config, layout_cls
+):
+    """Layers that alias another layer's KV cache in the same group (such as
+    Gemma 3n/4 cross-layer sharing or DFly/MTP draft layers) are excluded from
+    Store layouts and registration so target blocks are not stored or loaded
+    twice and keys match instances without aliases."""
+    aliased_draft = ("draft.model.layers.0.self_attn.attn",)
+    target_layer = "model.layers.1.self_attn.attn"
+
+    base_worker = pp_stage_worker(1, 0, store_config, num_layers=2)
+    aliased_worker = pp_stage_worker(
+        1,
+        0,
+        store_config,
+        num_layers=2,
+        draft_layers=aliased_draft,
+        shared_layers={aliased_draft[0]: target_layer},
+    )
+
+    base_layout = base_worker.token_dbs[0].store_layout
+    aliased_layout = aliased_worker.token_dbs[0].store_layout
+    assert type(aliased_layout) is layout_cls
+    assert aliased_worker._kv_cache_groups[0].layer_names == [
+        "model.layers.0.self_attn.attn",
+        target_layer,
+    ]
+    assert _layout_keys(aliased_layout) == _layout_keys(base_layout)
+    if isinstance(aliased_layout, RankLocalStoreLayout):
+        assert aliased_draft[0] not in aliased_layout.range_objects.layers
+
+    # Registering aliased KV tensors produces the exact same transfer segments
+    # as registering only the owning target layers.
+    raw = torch.zeros(10 * 2 * _PP_ATTENTION.page_size_bytes, dtype=torch.int8)
+    layer0, layer1 = dense_kv_cache_views(
+        raw, _PP_ATTENTION, 10, 2, KVCacheLayout.LBHNC
+    )
+    kv_caches = {
+        "model.layers.0.self_attn.attn": layer0,
+        target_layer: layer1,
+        aliased_draft[0]: layer1,
+    }
+    for w in (base_worker, aliased_worker):
+        w.can_put = False
+        w.can_get = False
+        w.store = MagicMock()
+        w.store.register_buffer.return_value = 0
+        w.register_kv_caches(kv_caches)
+
+    shard_ids = base_layout.local_shard_ids
+    assert aliased_layout.local_shard_ids == shard_ids
+    ranges = [(0, 16)] * len(shard_ids)
+    assert aliased_layout.prepare_values(
+        ranges, [0], shard_ids
+    ) == base_layout.prepare_values(ranges, [0], shard_ids)
+
+
+@pytest.mark.cpu_test
+def test_kv_sharing_dedup_handles_transitive_chains_and_external_targets(
+    pp_stage_worker,
+):
+    """Transitive alias chains in the same group collapse to the owning target,
+    while aliases whose target is not in the group are preserved."""
+    layer0 = "model.layers.0.self_attn.attn"
+    layer1 = "model.layers.1.self_attn.attn"
+    layer2 = "model.layers.2.self_attn.attn"
+    layer3 = "model.layers.3.self_attn.attn"
+
+    w = pp_stage_worker(
+        1,
+        0,
+        {},
+        num_layers=4,
+        shared_layers={
+            layer1: layer0,
+            layer2: layer1,
+            layer3: "external.layer.self_attn.attn",
+        },
+    )
+
+    assert w._kv_cache_groups[0].layer_names == [layer0, layer3]
+    layout = w.token_dbs[0].store_layout
+    assert isinstance(layout, RankLocalStoreLayout)
+    assert set(layout.range_objects.layers) == {layer0, layer3}
 
 
 @pytest.mark.cpu_test
