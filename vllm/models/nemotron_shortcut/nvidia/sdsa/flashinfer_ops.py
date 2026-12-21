@@ -14,6 +14,8 @@ one error that lists everything missing, instead of failing in the first step.
 import functools
 import importlib
 
+from vllm.platforms import current_platform
+
 # Each module SDSA imports from, and the names it takes from it.
 _REQUIRED: dict[str, tuple[str, ...]] = {
     "flashinfer.sdsa": (
@@ -50,8 +52,15 @@ def _missing(required: dict[str, tuple[str, ...]]) -> tuple[str, ...]:
 
 @functools.cache
 def missing_requirements() -> tuple[str, ...]:
-    """The modules and names in _REQUIRED that cannot be imported."""
-    return _missing(_REQUIRED)
+    """The kernels for this device that cannot be imported."""
+    required = _REQUIRED
+    if current_platform.is_device_capability(90):
+        required = {
+            module: names
+            for module, names in required.items()
+            if module not in ("flashinfer.decode", "flashinfer.utils")
+        }
+    return _missing(required)
 
 
 @functools.cache
