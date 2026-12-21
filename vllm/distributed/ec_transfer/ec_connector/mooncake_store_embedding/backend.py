@@ -46,9 +46,16 @@ class MooncakeEmbeddingStoreBackend:
         max_pending_bytes: int,
         defer_saves: bool = False,
         put_workers: int = 1,
+        max_put_pool_bytes: int | None = None,
     ) -> None:
         if type(put_workers) is not int or put_workers <= 0:
             raise ValueError("store_put_workers must be a positive integer")
+        if max_put_pool_bytes is not None and (
+            type(max_put_pool_bytes) is not int or max_put_pool_bytes <= 0
+        ):
+            raise ValueError("store_max_put_pool_bytes must be a positive integer")
+        self.max_put_pool_bytes = max_put_pool_bytes
+        self._put_pool_bytes = 0
         self.store_client = store_client
         self.namespace = namespace
         self.max_pending_bytes = max_pending_bytes
@@ -78,6 +85,8 @@ class MooncakeEmbeddingStoreBackend:
                 "put_completed",
                 "shared_pool_objects",
                 "source_fallback_objects",
+                "put_pool_limit_objects",
+                "high_water_put_pool_bytes",
                 "high_water_pending_items",
                 "high_water_pending_bytes",
             ),
@@ -93,7 +102,7 @@ class MooncakeEmbeddingStoreBackend:
         self.reap()
         self._enqueue_save(identifier, tensor)
 
-    def save_admission_stats(self) -> dict[str, int]:
+    def save_admission_stats(self) -> dict[str, int | None]:
         """Cheap counters; no tensors, GPU copies, RPCs, or synchronization."""
         with self._pending_lock:
             return {
@@ -101,6 +110,8 @@ class MooncakeEmbeddingStoreBackend:
                 "pending_items": len(self._pending),
                 "pending_bytes": self._pending_bytes,
                 "max_pending_bytes": self.max_pending_bytes,
+                "put_pool_bytes": self._put_pool_bytes,
+                "max_put_pool_bytes": self.max_put_pool_bytes,
             }
 
     def prepare_saves(self, expected_tensors: Mapping[str, TensorSpec]) -> None:
@@ -245,6 +256,7 @@ class MooncakeEmbeddingStoreBackend:
         staged: list[torch.Tensor] | None = None,
         release: Callable[[bool], None] | None = None,
         retain: Callable[[list[int]], Callable[[bool], None]] | None = None,
+        pool_region_bytes: list[int] | None = None,
     ) -> None:
         """Hand staged bytes to PUT, or retain the original per-object fallback.
 
@@ -260,6 +272,30 @@ class MooncakeEmbeddingStoreBackend:
                 for identifier, index in positions.items()
                 if identifier in self._deferred
             ]
+            pool_charge = 0
+            if staged is not None and (
+                self.max_put_pool_bytes is not None or pool_region_bytes is not None
+            ):
+                if retain is None or release is not None:
+                    raise ValueError("PUT pool limits require selective region leases")
+                if pool_region_bytes is None or len(pool_region_bytes) != len(staged):
+                    raise ValueError("PUT pool limits require aligned region sizes")
+                if any(
+                    type(size) is not int or size <= 0 for size in pool_region_bytes
+                ):
+                    raise ValueError("PUT region sizes must be positive integers")
+                admitted = []
+                for item in selected:
+                    size = pool_region_bytes[item[2]]
+                    if self.max_put_pool_bytes is not None and (
+                        self._put_pool_bytes + pool_charge + size
+                        > self.max_put_pool_bytes
+                    ):
+                        self._save_admission["put_pool_limit_objects"] += 1
+                    else:
+                        admitted.append(item)
+                        pool_charge += size
+                selected = admitted
             if not selected:
                 if release is not None:
                     release(True)
@@ -276,6 +312,10 @@ class MooncakeEmbeddingStoreBackend:
                 else "source_fallback_objects"
             )
             self._save_admission[route] += len(selected)
+            self._put_pool_bytes += pool_charge
+            self._save_admission["high_water_put_pool_bytes"] = max(
+                self._save_admission["high_water_put_pool_bytes"], self._put_pool_bytes
+            )
             accepted: Future[bool] = Future()
 
             def publish():
@@ -328,6 +368,9 @@ class MooncakeEmbeddingStoreBackend:
                             future.set_exception(failure)
                     if release is not None:
                         release(safe)
+                    if safe and pool_charge:
+                        with self._pending_lock:
+                            self._put_pool_bytes -= pool_charge
 
             try:
                 self._executor.submit(publish)
@@ -335,6 +378,7 @@ class MooncakeEmbeddingStoreBackend:
                 accepted.set_result(False)
                 if release is not None:
                     release(True)
+                self._put_pool_bytes -= pool_charge
                 raise
             for identifier, _, _ in selected:
                 self._deferred.remove(identifier)

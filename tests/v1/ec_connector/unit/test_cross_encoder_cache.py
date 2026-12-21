@@ -654,3 +654,138 @@ def test_parallel_put_headers_are_isolated_and_unknown_io_retains_owners(unsafe)
         finish_a.set()
         finish_b.set()
         publisher._executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("result", [0, -200, -800])
+def test_put_pool_quota_preserves_p2p_and_releases_only_safe_puts(result):
+    """A slow PUT can pin one aligned range, while excess saves still publish."""
+    import threading
+
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.memory import (
+        ProducerMemoryPool,
+    )
+
+    class Transfer:
+        def register_memory(self, tensor):
+            return 0
+
+        def unregister_memory(self, tensor):
+            return True
+
+    class Store(MemoryStore):
+        def __init__(self):
+            super().__init__()
+            self.entered = threading.Event()
+            self.finish = threading.Event()
+
+        def batch_put_from_multi_buffers(self, keys, pointers, sizes, config):
+            self.entered.set()
+            assert self.finish.wait(5)
+            if result == 0:
+                return super().batch_put_from_multi_buffers(
+                    keys, pointers, sizes, config
+                )
+            return [result] * len(keys)
+
+    native = Store()
+    client = store_client.MooncakeEmbeddingStoreClient(native)
+    publisher = store_backend.MooncakeEmbeddingStoreBackend(
+        client,
+        KEY,
+        max_pending_bytes=1024,
+        defer_saves=True,
+        max_put_pool_bytes=256,
+    )
+    pool = ProducerMemoryPool(512, Transfer())
+    values = [torch.arange(4, dtype=torch.float32).reshape(2, 2) for _ in range(2)]
+    publisher.prepare_saves({key: SPEC for key in ("a", "b")})
+    for key, value in zip(("a", "b"), values):
+        publisher.save_output(key, value)
+    staged = pool.stage(values)
+    assert staged is not None
+    client.register_put_pool(pool.tensor)
+    settled = threading.Event()
+
+    def retain(indices):
+        lease = pool.retain(staged, indices)
+
+        def release(safe):
+            if safe:
+                pool.release(lease)
+            else:
+                pool.poison(lease)
+            settled.set()
+
+        return release
+
+    try:
+        publisher.submit_deferred(
+            ["a", "b"],
+            staged.tensors,
+            retain=retain,
+            pool_region_bytes=[size for _, size in staged.regions],
+        )
+        assert native.entered.wait(5)
+        stats = publisher.save_admission_stats()
+        assert stats["put_pool_bytes"] == 256
+        assert stats["put_pool_limit_objects"] == 1
+        assert stats["shared_pool_objects"] == 1
+        pool.release(staged)
+        reused = pool.stage([values[1]])
+        assert reused is not None  # P2P-only sibling is not pinned by PUT.
+        reused.tensors[0].fill_(99)
+        pool.release(reused)
+        publisher.submit_deferred(["a", "b"])  # Existing original-tensor fallback.
+        native.finish.set()
+        assert settled.wait(5)
+        publisher._executor.shutdown(wait=True)
+        if result == -800:
+            with pytest.raises(store_client.EmbeddingStoreError):
+                publisher.reap()
+            assert publisher.save_admission_stats()["put_pool_bytes"] == 256
+        else:
+            publisher.reap()
+            assert publisher.save_admission_stats()["put_pool_bytes"] == 0
+            assert publisher.save_admission_stats()["source_fallback_objects"] == 1
+            if result == 0:
+                assert len(native.objects) == 2
+                assert all(
+                    obj.endswith(values[0].numpy().tobytes())
+                    for obj in native.objects.values()
+                )
+    finally:
+        native.finish.set()
+        publisher._executor.shutdown(wait=True)
+        if not client._poisoned:
+            client.close()
+            pool.close()
+
+
+@pytest.mark.parametrize("limit", [1, 256, 1024])
+def test_put_pool_limit_config_is_independent_of_pending_storage(limit):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
+        MooncakeECConfig,
+    )
+
+    config = create_ec_vllm_config(ec_role="ec_producer")
+    config.ec_transfer_config.ec_connector_extra_config.update(
+        store_max_put_pool_bytes=limit,
+        store_max_pending_bytes=4096,
+    )
+    parsed = MooncakeECConfig.from_vllm_config(config)
+    assert parsed.store_max_put_pool_bytes == limit
+    assert parsed.store_max_pending_bytes == 4096
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_put_pool_limit_rejects_invalid_configuration(limit):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
+        MooncakeECConfig,
+    )
+
+    config = create_ec_vllm_config(ec_role="ec_producer")
+    config.ec_transfer_config.ec_connector_extra_config["store_max_put_pool_bytes"] = (
+        limit
+    )
+    with pytest.raises(ValueError, match="store_max_put_pool_bytes"):
+        MooncakeECConfig.from_vllm_config(config)
