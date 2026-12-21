@@ -1277,12 +1277,9 @@ class GptOssModel(nn.Module, EagleModelMixin):
         if not separator or not expert_id_str.isdigit():
             return None
         expert_id = int(expert_id_str)
-        for base_layer_prefix in ("", "base_layer."):
-            fused_name = (
-                f"{prefix}.mlp.experts.{base_layer_prefix}routed_experts.{param_suffix}"
-            )
-            if fused_name in params_dict:
-                return expert_id, fused_name, shard_id
+        fused_name = f"{prefix}.mlp.experts.routed_experts.{param_suffix}"
+        if fused_name in params_dict:
+            return expert_id, fused_name, shard_id
         return None
 
     @classmethod

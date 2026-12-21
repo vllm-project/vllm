@@ -4,7 +4,7 @@ meta:
   provider: "GLM (Z-AI)"
   description: "GLM-5.3 — Frontier Coding with Emergent Cyber Capabilities"
   date_added: 2026-08-28
-  date_updated: 2026-12-13
+  date_updated: 2026-12-16
   tasks:
     - text
   performance_headline: "Latest GLM-5 series MoE — native FP8 by default, 5-token MTP, 1M context"
@@ -108,8 +108,27 @@ features:
           - "--speculative-config"
           - '{"method":"dspark","model":"RedHatAI/GLM-5.3-speculator.dspark","num_speculative_tokens":8}'
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool per data-parallel replica sized to serve the full 1,048,576-token context on each GPU; under PD, on decode."
+    args:
+      - "--max-model-len"
+      - "1048576"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    pd_roles: [decode]
+    hardware: { default: unsupported, h100: supported, h200: supported, b200: supported, gb200: supported, b300: supported, gb300: supported }
+    strategies: [single_node_tp, single_node_tep, multi_node_tp, multi_node_tep, pd_cluster]
+    hardware_overrides:
+      h100: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 88 } } }
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 220 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 702 } } }
+      gb200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 878 } } }
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 2063 } } }
+      gb300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 790 } } }
+
 opt_in_features:
   - spec_decoding
+  - hisparse
 
 variants:
   default:
@@ -241,6 +260,10 @@ hardware_overrides:
     extra_env:
       VLLM_ROCM_USE_AITER: "1"
       VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: "1"
+  mi350x: &gfx950_sparse_mla
+    extra_env:
+      VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA: "1"
+  mi355x: *gfx950_sparse_mla
 
 strategy_overrides: {}
 
@@ -322,6 +345,11 @@ guide: |
     --linear-backend aiter \
     --moe-backend aiter
   ```
+
+  On MI350X/MI355X (gfx950), the command builder also sets `VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1`,
+  which runs sparse MLA on AITER's Triton kernel. On vLLM builds that include
+  [vllm-project/vllm#70230](https://github.com/vllm-project/vllm/pull/70230), this also lets long
+  prefills shard by token across TP ranks (ShardQ).
 
   Earlier validation on 8x MI325X with `vllm/vllm-openai-rocm:v0.29.0` served
   `--max-model-len 524288` at `--gpu-memory-utilization 0.80`, reporting a 1,477,168-token

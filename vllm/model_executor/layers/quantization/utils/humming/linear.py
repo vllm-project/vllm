@@ -3,10 +3,12 @@
 """Prepare and execute Humming linear layers."""
 
 import json
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 
+import vllm.utils.humming as _hm
 from vllm import envs
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
@@ -125,14 +127,14 @@ def convert_linear_layer_to_humming_standard(
         replace_parameter(layer, name, tensor)
 
 
-def prepare_humming_linear_layer_config(
+def prepare_humming_linear(
     layer: LinearBase,
     quant_config: dict,
     input_quant_config: dict | None = None,
     *,
     input_schema: "BaseInputSchema | None" = None,
     allow_input_schema_fallback: bool = True,
-) -> "LayerConfig":
+) -> "HummingLinearForward":
     from vllm.utils.humming import (
         BaseInputSchema,
         BaseWeightSchema,
@@ -218,48 +220,66 @@ def prepare_humming_linear_layer_config(
         layer.register_buffer("zero_bias", zero_bias)
     replace_layer_parameters(layer, tensors, list(layer._parameters))
 
-    return config
+    return HummingLinearForward.from_layer(
+        layer, config, weight_schema.hadamard_block_size
+    )
 
 
-def get_humming_linear_compute_config() -> str:
-    return json.dumps(
-        {
-            "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
-            "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
-            "gemm_type": "dense",
+@dataclass(frozen=True)
+class HummingLinearForward:
+    """The forward of one Humming linear layer, with its arguments resolved once
+    `process_weights_after_loading` has settled the layer's parameters."""
+
+    layer_config: "LayerConfig"
+    compute_config: str
+    locks: torch.Tensor
+    tensors: dict[str, torch.Tensor | None]
+    bias: torch.Tensor | None
+    zero_bias: torch.Tensor | None
+    hadamard_block_size: int | None
+
+    @classmethod
+    def from_layer(
+        cls,
+        layer: torch.nn.Module,
+        layer_config: "LayerConfig",
+        hadamard_block_size: int | None,
+    ) -> "HummingLinearForward":
+        mode = layer_config.input_quant_mode
+        tensors = {
+            name: get_live_param(layer, name)
+            for name in ("weight", "weight_scale", "zero_point", "weight_scale_2")
         }
-    )
+        tensors["input_scale"] = (
+            get_live_param(layer, "input_scale") if mode.should_quantize else None
+        )
+        tensors["input_scale_2"] = (
+            get_live_param(layer, "input_scale_2") if mode.has_secondary_scale else None
+        )
+        return cls(
+            layer_config=layer_config,
+            compute_config=json.dumps(
+                {
+                    "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
+                    "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
+                    "gemm_type": "dense",
+                }
+            ),
+            locks=_hm.create_humming_locks(layer.weight.device),
+            tensors=tensors,
+            bias=get_live_param(layer, "bias"),
+            zero_bias=get_live_param(layer, "zero_bias"),
+            hadamard_block_size=hadamard_block_size,
+        )
 
-
-def apply_humming_linear(
-    layer: LinearBase,
-    x: torch.Tensor,
-    *,
-    skip_bias_add: bool = False,
-    layer_config: "LayerConfig",
-    compute_config: str,
-    locks: torch.Tensor,
-) -> torch.Tensor:
-    from vllm.utils.humming import humming_forward
-
-    mode = layer_config.input_quant_mode
-    input_scale = get_live_param(layer, "input_scale") if mode.should_quantize else None
-    input_scale_2 = (
-        get_live_param(layer, "input_scale_2") if mode.has_secondary_scale else None
-    )
-    flatten_inputs = x.reshape(-1, x.size(-1))
-    output = humming_forward(
-        layer_config,
-        inputs=flatten_inputs,
-        weight=layer.weight,
-        weight_scale=get_live_param(layer, "weight_scale"),
-        zero_point=get_live_param(layer, "zero_point"),
-        bias=get_live_param(layer, "zero_bias" if skip_bias_add else "bias"),
-        weight_scale_2=get_live_param(layer, "weight_scale_2"),
-        input_scale=input_scale,
-        input_scale_2=input_scale_2,
-        hadamard_block_size=layer.weight_schema.hadamard_block_size,
-        locks=locks,
-        compute_config=compute_config,
-    )
-    return output.view(*x.shape[:-1], output.size(-1))
+    def __call__(self, x: torch.Tensor, skip_bias_add: bool) -> torch.Tensor:
+        output = _hm.humming_forward(
+            self.layer_config,
+            inputs=x.reshape(-1, x.size(-1)),
+            bias=self.zero_bias if skip_bias_add else self.bias,
+            hadamard_block_size=self.hadamard_block_size,
+            locks=self.locks,
+            compute_config=self.compute_config,
+            **self.tensors,
+        )
+        return output.view(*x.shape[:-1], output.size(-1))

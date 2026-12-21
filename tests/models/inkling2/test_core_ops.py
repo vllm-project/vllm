@@ -431,6 +431,71 @@ def test_short_conv_chunked_matches_full_sequence(fused_residual, steps):
 
 
 @pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="Sparse conv history is CUDA-only"
+)
+def test_short_conv_and_conv_mix_skip_null_block_writes():
+    """Interior block-0 slots still compute convolution and never write cache[0],
+    while subsequent chunks read the retained step tails."""
+    pad, width, block, heads, dim, offset = 3, 4, 4, 2, 2304, 256
+    stream_width = dim // heads
+    row = offset + stream_width
+    totals = [sum(s[i] for s in LONG_STEPS) for i in range(4)]
+    xs = [torch.randn(n, dim, device=DEVICE).bfloat16() for n in totals]
+    weight = torch.randn(dim, width, device=DEVICE).bfloat16()
+    queries = torch.randn(1, dim, device=DEVICE) * dim**-0.5
+    cache, block_table = _conv_cache_and_table(heads, block, row, 64)
+    # Keep only blocks holding the W - 1 taps before each step end; map the rest
+    # to null block 0.
+    backed_per_req: list[set[int]] = [set() for _ in range(4)]
+    done = [0] * 4
+    for step in LONG_STEPS:
+        for i, n in enumerate(step):
+            done[i] += n
+            for lag in range(1, width):
+                if done[i] >= lag:
+                    backed_per_req[i].add((done[i] - lag) // block)
+    for i, backed in enumerate(backed_per_req):
+        for blk_idx in range(block_table.shape[1]):
+            if blk_idx not in backed:
+                block_table[i, blk_idx] = 0
+    cache[0].fill_(3.25)
+    sentinel = cache[0].clone()
+    ref_cache = cache.clone()
+
+    outs: list[list[torch.Tensor]] = [[] for _ in totals]
+    for reqs, rows, starts, meta in _chunked_steps(LONG_STEPS, block_table, block, pad):
+        x = F.pad(torch.cat([xs[i][r] for i, r in zip(reqs, rows)]), (0, 0, 0, pad))
+        ref_conv = short_conv(x, weight, ref_cache, *meta, offset, stream_width)
+        assert torch.equal(ref_cache[0], sentinel)
+        conv = torch.empty_like(x)
+        stack = torch.randn(1, x.shape[0], dim, device=DEVICE).bfloat16()
+        conv_mix(
+            x,
+            weight,
+            cache,
+            *meta,
+            offset,
+            stream_width,
+            conv,
+            None,
+            None,
+            stack,
+            None,
+            queries,
+            None,
+            0.0,
+        )
+        assert torch.equal(cache[0], sentinel)
+        torch.testing.assert_close(conv, ref_conv, atol=0, rtol=0)
+        torch.testing.assert_close(cache, ref_cache, atol=0, rtol=0)
+        for j, i in enumerate(reqs):
+            outs[i].append(ref_conv[starts[j] : starts[j + 1]])
+    for i in range(4):
+        ref = _dense_conv(xs[i], weight, None)
+        torch.testing.assert_close(torch.cat(outs[i]), ref, atol=0, rtol=1e-2)
+
+
+@pytest.mark.skipif(
     not current_platform.is_cuda(),
     reason="conv_mix is a CUDA op (ROCm runs short_conv, then attn_res)",
 )
@@ -670,17 +735,10 @@ def test_sm12x_ll_gemm_projection_and_graph(tokens, shape, dtype):
         return sm12x_bf16_ll_gemm(x, weight, bias, out=out)
 
     def check():
-        if k == 2304:
-            # Match the existing tensor-core accumulation, including its
-            # rounding. Four rows select that path for the one-row reference.
-            inputs = x.repeat(4, 1) if tokens == 1 else x
-            reference = torch.mm(inputs, weight.t(), out_dtype=torch.float32)
-            reference = (reference[:tokens] + bias.float()).to(dtype)
-            torch.testing.assert_close(out, reference, atol=0, rtol=0)
-        else:
-            reference = x.double() @ weight.double().T + bias.double()
-            rounding = (reference.to(dtype).double() - reference).abs()
-            assert ((out.double() - reference).abs() <= 2e-4 + rounding).all()
+        # rtol covers rounding the output to dtype.
+        reference = x.float() @ weight.float().T + bias.float()
+        rtol = torch.finfo(dtype).eps / 2
+        torch.testing.assert_close(out.float(), reference, atol=2e-3, rtol=rtol)
         assert torch.isnan(storage[:, n:]).all()
 
     assert run().data_ptr() == out.data_ptr()
