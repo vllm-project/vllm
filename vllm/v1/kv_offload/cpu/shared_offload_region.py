@@ -93,6 +93,10 @@ def _libc_prctl() -> Callable[..., int]:
     return prctl_fn
 
 
+def _is_process_thp_disabled() -> bool:
+    return _libc_prctl()(_PR_GET_THP_DISABLE, 0, 0, 0, 0) == 1
+
+
 def _clear_process_thp_disable() -> bool:
     """Re-enable THP when the process inherited PR_SET_THP_DISABLE.
 
@@ -100,9 +104,9 @@ def _clear_process_thp_disable() -> bool:
     success because deferred pre-faulting (``prefault``) can run long after the
     region is constructed.
     """
-    prctl_fn = _libc_prctl()
-    if prctl_fn(_PR_GET_THP_DISABLE, 0, 0, 0, 0) != 1:
+    if not _is_process_thp_disabled():
         return False
+    prctl_fn = _libc_prctl()
     if prctl_fn(_PR_SET_THP_DISABLE, 0, 0, 0, 0) != 0:
         err = ctypes.get_errno()
         raise OSError(err, "Failed to enable THP for the CPU offload region")
@@ -384,6 +388,7 @@ class SharedOffloadRegion:
             self._worker_area_end = (rank + 1) * cpu_page_size
         created_path = False
         barriers_remaining = 2 if populate_shard is not None else 1
+        thp_cleared = False
         try:
             try:
                 self.fd = os.open(
@@ -487,9 +492,11 @@ class SharedOffloadRegion:
                 self._map_segments()
             exclude_from_core_dump(self.mmap_obj)
             if use_thp:
+                was_disabled = _is_process_thp_disabled()
                 self._thp_range = _enable_thp(
                     self.mmap_obj, self.total_size_bytes, self._mmap_offset
                 )
+                thp_cleared = was_disabled and not _is_process_thp_disabled()
             if barrier is not None:
                 barriers_remaining -= 1
                 barrier()
@@ -527,6 +534,8 @@ class SharedOffloadRegion:
                         )
             if not path_unlinked:
                 self._unlink_for_abort()
+            if thp_cleared:
+                _restore_process_thp_disable()
             raise
 
         self._created_for_peers = created_path and not mmap_path and not unlink_owner
@@ -551,6 +560,8 @@ class SharedOffloadRegion:
                 self._mmap_view.release()
                 self._mmap_view = None
             self.abort_startup_cleanup()
+            if thp_cleared:
+                _restore_process_thp_disable()
             raise
 
     def _initialize_buffer(self, rank: int | None, cpu_page_size: int) -> None:

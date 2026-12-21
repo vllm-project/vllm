@@ -1798,6 +1798,33 @@ def test_enable_thp_restores_process_flag_on_madvise_failure(monkeypatch):
     assert restored == [True]
 
 
+def test_region_restores_thp_disable_on_later_setup_failure(iid, monkeypatch):
+    restored = []
+    state = {"disabled": True}
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: 2 << 20)
+    monkeypatch.setattr(
+        region_module, "_is_process_thp_disabled", lambda: state["disabled"]
+    )
+
+    def _fake_enable(_mmap_obj, total_size, offset=0):
+        state["disabled"] = False
+        return offset, total_size
+
+    monkeypatch.setattr(region_module, "_enable_thp", _fake_enable)
+    monkeypatch.setattr(
+        region_module,
+        "_restore_process_thp_disable",
+        lambda: restored.append(True),
+    )
+
+    def _failing_barrier():
+        raise RuntimeError("barrier failed")
+
+    with pytest.raises(RuntimeError, match="barrier failed"):
+        _make_region(iid, use_thp=True, barrier=_failing_barrier)
+    assert restored == [True]
+
+
 def test_region_requests_thp_when_enabled(iid, monkeypatch):
     calls = []
     monkeypatch.setattr(
