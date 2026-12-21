@@ -509,6 +509,7 @@ def reshape_and_cache_kernel_flash_diffkv(
     head_size_k: tl.constexpr,
     head_size_v: tl.constexpr,
     block_size: tl.constexpr,
+    num_slots: tl.int64,
     # FP8 flags
     FP8_KV_CACHE: tl.constexpr,
     # tune parameters
@@ -516,8 +517,8 @@ def reshape_and_cache_kernel_flash_diffkv(
 ):
     token_idx = tl.program_id(axis=0)
     slot_idx = tl.load(slot_mapping_ptr + token_idx).to(tl.int64)
-    if slot_idx < 0:
-        # Padding token that should be ignored.
+    if slot_idx < 0 or slot_idx >= num_slots:
+        # Padding token or slot past the cache pool that should be ignored.
         return
 
     tile_i = tl.program_id(axis=1)
@@ -583,6 +584,7 @@ def triton_reshape_and_cache_flash_diffkv(
     head_size_k = key.shape[2]
     head_size_v = value.shape[2]
     block_size = kv_cache.shape[1]
+    num_slots = kv_cache.shape[0] * block_size
 
     k_stride = key.stride()[0]
     v_stride = value.stride()[0]
@@ -635,6 +637,7 @@ def triton_reshape_and_cache_flash_diffkv(
         head_size_k=head_size_k,
         head_size_v=head_size_v,
         block_size=block_size,
+        num_slots=num_slots,
         # FP8 flags
         FP8_KV_CACHE=FP8_KV_CACHE,
         # autotune parameters
