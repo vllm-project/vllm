@@ -7,6 +7,7 @@ from typing import Any, ClassVar, Generic, Self, TypeVar
 
 import torch
 
+from vllm.config.kernel import LinearBackend
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 
 
@@ -120,6 +121,9 @@ _LinearConfigT = TypeVar("_LinearConfigT")
 
 class LinearKernel(ABC, Generic[_LinearConfigT]):
     """Base class of every quantized linear kernel."""
+
+    # The `--linear-backend` value that selects this kernel, if any.
+    backend: ClassVar[LinearBackend | None] = None
 
     def __init__(self, config: _LinearConfigT) -> None:
         assert self.can_implement(config)[0]
