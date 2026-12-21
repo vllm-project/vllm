@@ -212,8 +212,6 @@ def layer_norm_gated_fwd(
     if residual is not None:
         residual_dtype = residual.dtype
     T, D = x.shape
-    if g_stride_n is None:
-        g_stride_n = D
     assert T % H == 0
     if residual is not None:
         assert residual.shape == (T, D)
@@ -221,6 +219,34 @@ def layer_norm_gated_fwd(
         assert weight.shape == (D,)
     if bias is not None:
         assert bias.shape == (D,)
+    # The kernels use flat row offsets, so materialize non-contiguous operands
+    # in the layout they assume. A tiled-kernel gate can keep its row stride
+    # through g_stride_n.
+    x = x.contiguous()
+    if residual is not None:
+        residual = residual.contiguous()
+    if weight is not None:
+        weight = weight.contiguous()
+    if bias is not None:
+        bias = bias.contiguous()
+    if not g.is_contiguous():
+        row_strided_gate = D <= 512 and g.stride(-1) == 1
+        if g.ndim == 3:
+            row_strided_gate = (
+                row_strided_gate
+                and g.shape[-2] == H
+                and g.shape[-1] == D
+                and (H == 1 or g.stride(1) == D)
+            )
+        else:
+            row_strided_gate = row_strided_gate and g.ndim == 2 and H == 1
+        if row_strided_gate:
+            g_stride_n = g.stride(0)
+        else:
+            g = g.contiguous()
+            g_stride_n = H * D
+    elif g_stride_n is None:
+        g_stride_n = H * D
     # allocate output
     y = x if out_dtype is None else torch.empty_like(x, dtype=out_dtype)
     if residual is not None or (
