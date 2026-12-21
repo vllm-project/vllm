@@ -1451,7 +1451,7 @@ class VllmConfig:
                     "AuxOutput Connector is incompatible with "
                     "adaptive speculative verification."
                 )
-            if getattr(self.speculative_config, "tree_num_drafts", None) is not None:
+            if self.speculative_config.tree_num_drafts is not None:
                 raise ValueError(
                     "AuxOutput Connector is incompatible with "
                     "tree speculative verification."
@@ -1574,7 +1574,7 @@ class VllmConfig:
                     "requires fixed verification boundaries; disable "
                     "adaptive verification"
                 )
-            if getattr(speculative_config, "tree_num_drafts", None) is not None:
+            if speculative_config.tree_num_drafts is not None:
                 raise ValueError(
                     "sampling distribution replay with speculative decoding "
                     "requires fixed linear verification; disable tree verification"

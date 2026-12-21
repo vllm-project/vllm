@@ -193,7 +193,6 @@ class TritonAttentionMetadataBuilder(AttentionMetadataBuilder[TritonAttentionMet
         if (
             speculative_config is not None
             and speculative_config.tree_num_drafts is not None
-            and kv_cache_spec.kv_quant_mode != KVQuantMode.INT4_PER_TOKEN_HEAD
         ):
             tree_qlen = 1 + int(speculative_config.tree_num_drafts)
             cap = tree_3d_token_cap(
@@ -624,13 +623,7 @@ class TritonAttentionImpl(DualPlaneTreeVerifyMixin, AttentionImpl):
     def _extra_tree_verify_unsupported_reasons(
         self, layer: torch.nn.Module
     ) -> tuple[tuple[bool, str], ...]:
-        return (
-            (
-                self._is_per_token_head_quant,
-                f"quantized kv_cache_dtype={self.kv_cache_dtype!r}",
-            ),
-            (self.chunk_lookback >= 0, f"chunk_lookback={self.chunk_lookback}"),
-        )
+        return ((self.chunk_lookback >= 0, f"chunk_lookback={self.chunk_lookback}"),)
 
     def forward(
         self,
@@ -761,7 +754,6 @@ class TritonAttentionImpl(DualPlaneTreeVerifyMixin, AttentionImpl):
                 value_cache=value_cache,
                 output=output,
                 attn_metadata=attn_metadata,
-                output_scale=output_scale,
             )
 
         unified_attention(

@@ -22,6 +22,7 @@ vLLM supports a variety of methods of speculative decoding. Model-based methods 
 - [Custom Speculators (Experimental)](#custom-speculators-experimental)
 - [Dynamic Speculative Decoding](dynamic_speculative_decoding.md)
 - [Adaptive Verification](adaptive_verification.md)
+- [Tree Speculation](tree_speculation.md)
 - [FLy Verification (Lossy)](fly.md)
 - [Per-Request Acceptance Metrics](acceptance_metrics.md)
 

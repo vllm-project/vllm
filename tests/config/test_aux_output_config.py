@@ -43,7 +43,7 @@ def _config(
             enable_prefix_caching=enable_prefix_caching,
         ),
         speculative_config=(
-            SimpleNamespace(enable_adaptive_verification=True)
+            SimpleNamespace(enable_adaptive_verification=True, tree_num_drafts=None)
             if adaptive_verification
             else None
         ),

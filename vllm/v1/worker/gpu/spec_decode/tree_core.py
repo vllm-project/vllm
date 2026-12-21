@@ -495,20 +495,16 @@ class TreeRejectionSampler:
 
         logprobs_tensors: LogprobsTensors | None = None
         if node_logprobs is not None:
-            expanded_logits = num_logits != num_reqs
-            cu_list: list[int] | None = None
-            cu_tensor: torch.Tensor | None = None
-            if expanded_logits:
-                if input_batch.cu_num_logits_np is not None:
-                    cu_list = input_batch.cu_num_logits_np.tolist()
-                else:
-                    cu_tensor = input_batch.cu_num_logits.clone()
+            cu_list = (
+                input_batch.cu_num_logits_np.tolist()
+                if num_logits != num_reqs
+                else None
+            )
             logprobs_tensors = LogprobsTensors(
                 logprob_token_ids=node_logprobs.logprob_token_ids[row_perm],
                 logprobs=node_logprobs.logprobs[row_perm],
                 selected_token_ranks=node_logprobs.selected_token_ranks[row_perm],
                 cu_num_generated_tokens=cu_list,
-                cu_num_generated_tokens_tensor=cu_tensor,
             )
 
         return SamplerOutput(
@@ -629,7 +625,9 @@ def validate_tree_runner_config(vllm_config: VllmConfig) -> None:
         (pc.decode_context_parallel_size > 1, "decode context parallelism (DCP > 1)"),
         (
             kv_tc is not None and kv_tc.is_kv_transfer_instance,
-            f"KV transfer connectors ({getattr(kv_tc, 'kv_connector', None)!r})",
+            f"KV transfer connectors ({kv_tc.kv_connector!r})"
+            if kv_tc is not None
+            else "",
         ),
         (
             vllm_config.attention_config.use_non_causal,
@@ -665,7 +663,7 @@ def validate_tree_target_attention_layers(
     target_layers = {
         name: layer
         for name, layer in all_layers.items()
-        if name not in draft_layer_names and not getattr(layer, "is_draft_layer", False)
+        if name not in draft_layer_names and not layer.is_draft_layer
     }
     if not target_layers:
         raise ValueError(
@@ -676,9 +674,8 @@ def validate_tree_target_attention_layers(
     seen_impl_ids: set[int] = set()
     for layer_name, layer in target_layers.items():
         backend = layer.get_attn_backend()
-        backend_ns = getattr(backend, "__dict__", {})
         if not (
-            "supports_spec_tree_verify" in backend_ns
+            "supports_spec_tree_verify" in backend.__dict__
             and backend.supports_spec_tree_verify
         ):
             raise ValueError(
@@ -687,16 +684,14 @@ def validate_tree_target_attention_layers(
                 "speculative tree verification (on CUDA, use "
                 "`FLASH_ATTN` or `TRITON_ATTN`)."
             )
-        impl = getattr(layer, "impl", None)
-        get_variants = getattr(impl, "get_impl_variants", None)
-        if callable(get_variants):
-            variants = get_variants()
-            if len(variants) != 1 or variants[0] is not impl:
-                raise ValueError(
-                    f"Target attention layer {layer_name!r} uses composite impl "
-                    f"{type(impl).__name__}, which is not supported for "
-                    "speculative tree verification."
-                )
+        impl = layer.impl
+        variants = impl.get_impl_variants()
+        if len(variants) != 1 or variants[0] is not impl:
+            raise ValueError(
+                f"Target attention layer {layer_name!r} uses composite impl "
+                f"{type(impl).__name__}, which is not supported for "
+                "speculative tree verification."
+            )
         missing = [
             m
             for m in (
@@ -705,21 +700,17 @@ def validate_tree_target_attention_layers(
                 "allocate_tree_scratch",
                 "commit_accepted_tree_kv",
             )
-            if impl is None
-            or not callable(getattr(impl, m, None))
-            or getattr(type(impl), m, None) is getattr(AttentionImplBase, m)
+            if getattr(type(impl), m) is getattr(AttentionImplBase, m)
         ]
         if missing:
             raise ValueError(
                 f"Target attention layer {layer_name!r} impl {type(impl).__name__} "
                 f"is missing required tree-verify methods: {', '.join(missing)}."
             )
-        assert impl is not None
         impl.validate_spec_tree_verify(
             layer,
             dtype,
             is_mm_prefix_lm=bool(vllm_config.model_config.is_mm_prefix_lm),
-            rswa_window=vllm_config.model_config.rswa_window,
         )
         if id(impl) not in seen_impl_ids:
             seen_impl_ids.add(id(impl))
@@ -813,7 +804,8 @@ def bind_tree_attention_layers(
                 else list(group.layer_names)
             )
             for layer_name in names:
-                impl = getattr(static_ctx.get(layer_name), "impl", None)
+                layer = static_ctx.get(layer_name)
+                impl = layer.impl if layer is not None else None
                 if impl is None or id(impl) not in expected_impl_ids:
                     raise ValueError(
                         f"Target attention layer {layer_name!r} is missing a "
@@ -861,7 +853,7 @@ def commit_accepted_tree_states(
         layer_meta = (
             attn_metadata.get(layer_name) if attn_metadata is not None else None
         )
-        commit_bt = getattr(layer_meta, "block_table", None)
+        commit_bt = layer_meta.block_table if layer_meta is not None else None
         if commit_bt is None:
             commit_bt = mapped_bts.get(id(group))
             if commit_bt is None:
