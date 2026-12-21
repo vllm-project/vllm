@@ -19,14 +19,13 @@ def verify_cpu_config(vllm_config: "VllmConfig") -> None:
     """Reject runtime configurations unsupported by Qwen4Exp on CPU."""
     if current_platform.get_cpu_architecture() != CpuArchEnum.X86:
         raise NotImplementedError("Qwen4Exp CPU support currently requires x86-64.")
-    if not torch.cpu._is_amx_tile_supported():
+    if not (
+        torch.cpu._is_avx512_bf16_supported()
+        and hasattr(torch.ops._C, "qsa_sparse_attention_cpu")
+        and hasattr(torch.ops._C, "qsa_sparse_decode_vec_cpu")
+    ):
         raise NotImplementedError(
-            "Qwen4Exp CPU support requires an x86-64 CPU with AMX support."
-        )
-    if not hasattr(torch.ops._C, "qsa_sparse_attention_cpu"):
-        raise NotImplementedError(
-            "Qwen4Exp CPU support requires the AMX QSA kernels, which this vLLM "
-            "build does not include."
+            "Qwen4Exp CPU support requires an x86-64 CPU with AVX512-BF16."
         )
     if vllm_config.parallel_config.pipeline_parallel_size > 1:
         raise NotImplementedError(

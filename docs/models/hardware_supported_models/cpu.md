@@ -69,7 +69,8 @@ For converter usage and interactive model/hardware discovery, see the
 | TheBloke/Mistral-7B-Instruct-v0.2-AWQ | MistralForCausalLM | ✅ | — |
 
 !!! note "Qwen4 MoE / Qwen3.8-Flash-Next on CPU"
-    These models need an x86-64 CPU with AMX, the CPU build with Triton-CPU, and
+    These models need an x86-64 CPU with AVX512-BF16 (AMX kernels are used when
+    the CPU has AMX), the CPU build with Triton-CPU, and
     `--language-model-only`. Activations and the KV cache are BF16. MTP
     speculative decoding is supported, for example
     `--speculative-config '{"method": "mtp", "num_speculative_tokens": 3}'`;

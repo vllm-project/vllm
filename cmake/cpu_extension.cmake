@@ -602,6 +602,7 @@ if (ENABLE_X86_ISA)
         "csrc/cpu/sgl-kernels/hyperconnection.cpp"
         "csrc/cpu/sgl-kernels/gdn.cpp"
         "csrc/cpu/sgl-kernels/qwen_moe.cpp"
+        "csrc/cpu/qsa_vec.cpp"
         "csrc/cpu/sgl-kernels/topk.cpp"
         "csrc/cpu/sgl-kernels/indexer.cpp")
 

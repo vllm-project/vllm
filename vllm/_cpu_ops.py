@@ -1585,6 +1585,34 @@ def qsa_sparse_attention_cpu(
     )
 
 
+def qsa_sparse_decode_vec_cpu(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    block_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor,
+    seq_lens: torch.Tensor,
+    compress_ratio: int,
+    scale: float,
+    output: torch.Tensor,
+) -> None:
+    torch.ops._C.qsa_sparse_decode_vec_cpu(
+        query,
+        key_cache,
+        value_cache,
+        block_indices,
+        block_table,
+        token_to_req,
+        query_positions,
+        seq_lens,
+        compress_ratio,
+        scale,
+        output,
+    )
+
+
 def qsa_store_cache_rows_cpu(
     cache: torch.Tensor,
     slot_mapping: torch.Tensor,
