@@ -60,6 +60,8 @@ def _paged_kv_cache_offsets(
     BLOCK_DMODEL: tl.constexpr,
     INTERLEAVED_V_PACK_FACTOR: tl.constexpr = 0,
     MASK_BLOCK_TABLE: tl.constexpr = False,
+    num_blocks=0,
+    block_table_width=0,
 ):
     """Compute paged K/V cache element offsets for a tile of token positions.
 
@@ -73,24 +75,22 @@ def _paged_kv_cache_offsets(
         head_size, x] when `INTERLEAVED_V_PACK_FACTOR` (= x) > 0.
     Returns `(off_k, off_v)` with shapes [D, N] and [N, D] respectively.
 
-    When `MASK_BLOCK_TABLE` is set, the block-table load is masked with
-    `token_valid` so padded lanes (a tile that extends past the end of the
-    sequence) cannot read a block-table entry past this batch's row. Invalid
-    lanes resolve to block 0 (always in-bounds) and are dropped by the caller's
-    later K/V load mask. When it is not set, `token_valid` is unused and the
-    load is emitted exactly as before.
+    Block-table loads are masked to the batch row (`block_table_width`) and
+    clamped to `[0, num_blocks)` so padded lanes and invalid page ids resolve to
+    block 0 instead of reading out of bounds. When `MASK_BLOCK_TABLE` is set the
+    load is also masked with `token_valid`; those lanes are dropped by the
+    caller's later K/V load mask.
     """
     bn_logical = token_indices // PHYSICAL_BLOCK_SIZE
+    valid_lane = bn_logical < block_table_width
     if MASK_BLOCK_TABLE:
-        bn = tl.load(
-            B_Loc + cur_batch * stride_b_loc_b + bn_logical * stride_b_loc_s,
-            mask=token_valid,
-            other=0,
-        ).to(tl.int64)
-    else:
-        bn = tl.load(
-            B_Loc + cur_batch * stride_b_loc_b + bn_logical * stride_b_loc_s
-        ).to(tl.int64)
+        valid_lane = valid_lane & token_valid
+    bn = tl.load(
+        B_Loc + cur_batch * stride_b_loc_b + bn_logical * stride_b_loc_s,
+        mask=valid_lane,
+        other=0,
+    ).to(tl.int64)
+    bn = tl.where((bn >= 0) & (bn < num_blocks), bn, 0)
     internal = token_indices % PHYSICAL_BLOCK_SIZE
     off_k = (
         bn[None, :] * stride_k_cache_bs
@@ -161,6 +161,8 @@ def _fwd_kernel(
     stride_v_cache_h,
     stride_v_cache_d,
     stride_v_cache_bl,
+    num_blocks,
+    block_table_width,
     num_queries_per_kv: tl.constexpr,
     IN_PRECISION: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -304,6 +306,8 @@ def _fwd_kernel(
             PHYSICAL_BLOCK_SIZE,
             BLOCK_DMODEL,
             INTERLEAVED_V_PACK_FACTOR,
+            num_blocks=num_blocks,
+            block_table_width=block_table_width,
         )
 
         if (
@@ -446,6 +450,8 @@ def _fwd_kernel(
                 BLOCK_DMODEL,
                 INTERLEAVED_V_PACK_FACTOR,
                 MASK_BLOCK_TABLE=True,
+                num_blocks=num_blocks,
+                block_table_width=block_table_width,
             )
             k_cur_load = tl.load(
                 K_cache + off_k_cur,
@@ -575,6 +581,8 @@ def _fwd_kernel_alibi(
     stride_v_cache_h,
     stride_v_cache_d,
     stride_v_cache_bl,
+    num_blocks,
+    block_table_width,
     num_queries_per_kv: int,
     IN_PRECISION: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -641,9 +649,11 @@ def _fwd_kernel_alibi(
             B_Loc
             + cur_batch * stride_b_loc_b
             + ((start_n + offs_n) // block_size) * stride_b_loc_s,
-            mask=(start_n + offs_n) < cur_batch_ctx_len,
+            mask=((start_n + offs_n) < cur_batch_ctx_len)
+            & (((start_n + offs_n) // block_size) < block_table_width),
             other=0,
         ).to(tl.int64)
+        bn = tl.where((bn >= 0) & (bn < num_blocks), bn, 0)
         off_k = (
             bn[None, :] * stride_k_cache_bs
             + cur_kv_head * stride_k_cache_h
@@ -920,6 +930,15 @@ def context_attention_fwd(
 
     assert batch + 1 == len(b_start_loc)
 
+    max_seq_len = 0 if max_seq_len is None else max_seq_len
+    block_size = v_cache.shape[3]
+    required_blocks = triton.cdiv(max_seq_len, block_size)
+    assert b_loc.shape[0] >= batch and b_loc.shape[1] >= required_blocks, (
+        f"b_loc shape {tuple(b_loc.shape)} does not cover {batch} requests "
+        f"with {required_blocks} blocks per request "
+        f"(max_seq_len={max_seq_len}, block_size={block_size})"
+    )
+
     # 0 means "disable"
     if sliding_window is None or sliding_window <= 0:
         sliding_window = 0
@@ -986,6 +1005,8 @@ def context_attention_fwd(
             v_cache.stride(1),
             v_cache.stride(2),
             v_cache.stride(3),  # [num_blocks, num_kv_heads, head_size, block_size]
+            num_blocks=k_cache.shape[0],
+            block_table_width=b_loc.shape[1],
             num_queries_per_kv=num_queries_per_kv,
             IN_PRECISION=IN_PRECISION,
             BLOCK_M=BLOCK,
@@ -999,7 +1020,6 @@ def context_attention_fwd(
         )
         return
 
-    max_seq_len = 0 if max_seq_len is None else max_seq_len
     extra_kargs: dict[str, Any] = {}
     if current_platform.is_rocm():
         extra_kargs = {}
@@ -1066,6 +1086,8 @@ def context_attention_fwd(
         stride_v_cache_h=v_cache.stride(1),
         stride_v_cache_d=v_cache.stride(2),
         stride_v_cache_bl=v_cache.stride(3),
+        num_blocks=k_cache.shape[0],
+        block_table_width=b_loc.shape[1],
         BLOCK_SIZE=TRITON_BLOCK_SIZE,
         PHYSICAL_BLOCK_SIZE=real_block_size,
         num_queries_per_kv=num_queries_per_kv,

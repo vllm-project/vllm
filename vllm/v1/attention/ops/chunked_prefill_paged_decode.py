@@ -82,6 +82,8 @@ def kernel_paged_attention_2d(
     stride_v_cache_3: tl.int64,  # int
     filter_by_query_len: tl.constexpr,  # bool
     query_start_len_ptr,  # [num_seqs+1]
+    num_blocks,
+    block_table_width,
     USE_SINKS: tl.constexpr,  # bool
     USE_FP8: tl.constexpr,
     INTERLEAVED_V_PACK_FACTOR: tl.constexpr,
@@ -168,15 +170,25 @@ def kernel_paged_attention_2d(
         abs_token_idx = start_n + offs_n
         if SINGLE_BLOCK_TILE:
             # The tile lies inside one physical block: load its ID once.
+            l_block_idx = start_n // PHYSICAL_BLOCK_SIZE
             p_block_idx = tl.load(
-                block_tables_ptr + block_table_offset + start_n // PHYSICAL_BLOCK_SIZE
+                block_tables_ptr + block_table_offset + l_block_idx,
+                mask=l_block_idx < block_table_width,
+                other=0,
             ) + tl.zeros([BLOCK_SIZE], dtype=tl.int32)
             internal_offsets = start_n % PHYSICAL_BLOCK_SIZE + offs_n
         else:
             l_block_idx = abs_token_idx // PHYSICAL_BLOCK_SIZE
             # Vectorized loading of physical block IDs
-            p_block_idx = tl.load(block_tables_ptr + block_table_offset + l_block_idx)
+            p_block_idx = tl.load(
+                block_tables_ptr + block_table_offset + l_block_idx,
+                mask=(abs_token_idx < seq_len) & (l_block_idx < block_table_width),
+                other=0,
+            )
             internal_offsets = abs_token_idx % PHYSICAL_BLOCK_SIZE
+        p_block_idx = tl.where(
+            (p_block_idx >= 0) & (p_block_idx < num_blocks), p_block_idx, 0
+        )
 
         # 5D addressing logic of K
         k_offset = (
@@ -338,6 +350,17 @@ def chunked_prefill_paged_decode(
     if sm_scale is None:
         sm_scale = 1.0 / (query.shape[2] ** 0.5)
 
+    max_seq_len = 0 if max_seq_len is None else max_seq_len
+    block_size = value_cache.shape[3]
+    required_blocks = triton.cdiv(max_seq_len, block_size)
+    assert block_table.shape[0] >= len(seq_lens) and (
+        block_table.shape[1] >= required_blocks
+    ), (
+        f"block_table shape {tuple(block_table.shape)} does not cover "
+        f"{len(seq_lens)} sequences with {required_blocks} blocks per sequence "
+        f"(max_seq_len={max_seq_len}, block_size={block_size})"
+    )
+
     use_alibi_slopes = alibi_slopes is not None
 
     if sliding_window is None or sliding_window <= 0:
@@ -373,7 +396,6 @@ def chunked_prefill_paged_decode(
             causal=causal,
         )
 
-    block_size = value_cache.shape[3]
     num_seqs = len(seq_lens)
     num_query_heads = query.shape[1]
     # key may be None in cross-attention decode (already cached from encoder)
@@ -561,6 +583,8 @@ def chunked_prefill_paged_decode(
             stride_v_cache_3=value_cache.stride(3),
             filter_by_query_len=True,
             query_start_len_ptr=query_start_loc,
+            num_blocks=key_cache.shape[0],
+            block_table_width=block_table.shape[1],
             USE_SINKS=sinks is not None,
             USE_FP8=output_scale is not None,
             INTERLEAVED_V_PACK_FACTOR=interleaved_v_pack_factor,

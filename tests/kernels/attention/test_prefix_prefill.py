@@ -1340,3 +1340,173 @@ def test_qwen3_nonstandard_block_size(
         op=op,
         interleave_v=interleave_v,
     )
+
+
+def _tiny_paged_inputs():
+    num_heads, num_kv_heads, head_size, block_size = 2, 1, 16, 16
+    x = 16 // torch.float16.itemsize
+    q = torch.zeros(1, num_heads, head_size, dtype=torch.float16)
+    k = torch.zeros(1, num_kv_heads, head_size, dtype=torch.float16)
+    v = torch.zeros_like(k)
+    o = torch.zeros_like(q)
+    k_cache = torch.zeros(
+        2, num_kv_heads, head_size // x, block_size, x, dtype=torch.float16
+    )
+    v_cache = torch.zeros(2, num_kv_heads, head_size, block_size, dtype=torch.float16)
+    scale = torch.tensor(1.0)
+    return q, k, v, o, k_cache, v_cache, scale
+
+
+@pytest.mark.parametrize("alibi", [False, True])
+def test_context_attention_fwd_rejects_short_block_table(alibi: bool) -> None:
+    """A block-table row narrower than max_seq_len requires must fail up front."""
+    q, k, v, o, k_cache, v_cache, scale = _tiny_paged_inputs()
+    with pytest.raises(AssertionError, match="does not cover 1 requests with 2 blocks"):
+        context_attention_fwd(
+            q=q,
+            k=k,
+            v=v,
+            o=o,
+            kv_cache_dtype="auto",
+            k_cache=k_cache,
+            v_cache=v_cache,
+            b_loc=torch.tensor([[0]], dtype=torch.int32),
+            b_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            b_seq_len=torch.tensor([32], dtype=torch.int32),
+            max_seq_len=32,
+            max_input_len=1,
+            k_scale=scale,
+            v_scale=scale,
+            alibi_slopes=torch.ones(2, dtype=torch.float32) if alibi else None,
+        )
+
+
+def test_chunked_prefill_paged_decode_rejects_short_block_table() -> None:
+    """The decode entry point must reject a block table too narrow for seq_lens."""
+    q, k, v, o, k_cache, v_cache, scale = _tiny_paged_inputs()
+    with pytest.raises(
+        AssertionError, match="does not cover 1 sequences with 2 blocks"
+    ):
+        chunked_prefill_paged_decode(
+            query=q,
+            key=k,
+            value=v,
+            output=o,
+            kv_cache_dtype="auto",
+            key_cache=k_cache,
+            value_cache=v_cache,
+            block_table=torch.tensor([[0]], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
+            seq_lens=torch.tensor([32], dtype=torch.int32),
+            max_seq_len=32,
+            max_query_len=1,
+            k_scale=scale,
+            v_scale=scale,
+        )
+
+
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_context_attention_fwd_clamps_out_of_range_page_id(device: str) -> None:
+    """Page ids outside the cache pool resolve to block 0 instead of OOB reads."""
+    torch.manual_seed(0)
+    head_size, block_size = 16, 16
+    num_blocks = 1
+    x = 16 // torch.float16.itemsize
+    # Extra backing page holds sentinel data; the visible cache has num_blocks pages.
+    k_backing = torch.full(
+        (2, 1, head_size // x, block_size, x),
+        1000.0,
+        dtype=torch.float16,
+        device=device,
+    )
+    v_backing = torch.full(
+        (2, 1, head_size, block_size), 1000.0, dtype=torch.float16, device=device
+    )
+    k_cache, v_cache = k_backing[:num_blocks], v_backing[:num_blocks]
+    k_cache.zero_()
+    v_cache.zero_()
+    q = torch.randn(1, 1, head_size, dtype=torch.float16, device=device)
+    o_valid = torch.zeros_like(q)
+    o_bad = torch.zeros_like(q)
+    scale = torch.tensor(1.0, device=device)
+    kwargs = dict(
+        q=q,
+        k=None,
+        v=None,
+        kv_cache_dtype="auto",
+        k_cache=k_cache,
+        v_cache=v_cache,
+        b_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        b_seq_len=torch.tensor([1], dtype=torch.int32, device=device),
+        max_seq_len=1,
+        max_input_len=1,
+        k_scale=scale,
+        v_scale=scale,
+    )
+    context_attention_fwd(
+        o=o_valid, b_loc=torch.tensor([[0]], dtype=torch.int32, device=device), **kwargs
+    )
+    context_attention_fwd(
+        o=o_bad,
+        b_loc=torch.tensor([[num_blocks]], dtype=torch.int32, device=device),
+        **kwargs,
+    )
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(o_bad, o_valid, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("device", CUDA_DEVICES)
+@torch.inference_mode()
+def test_chunked_prefill_paged_decode_clamps_out_of_range_page_id(
+    device: str,
+) -> None:
+    """The decode kernel clamps out-of-range page ids to block 0."""
+    torch.manual_seed(0)
+    head_size, block_size = 16, 16
+    num_blocks = 1
+    x = 16 // torch.float16.itemsize
+    k_backing = torch.full(
+        (2, 1, head_size // x, block_size, x),
+        1000.0,
+        dtype=torch.float16,
+        device=device,
+    )
+    v_backing = torch.full(
+        (2, 1, head_size, block_size), 1000.0, dtype=torch.float16, device=device
+    )
+    k_cache, v_cache = k_backing[:num_blocks], v_backing[:num_blocks]
+    k_cache.zero_()
+    v_cache.zero_()
+    query = torch.randn(1, 1, head_size, dtype=torch.float16, device=device)
+    key = torch.randn(1, 1, head_size, dtype=torch.float16, device=device)
+    value = torch.randn_like(key)
+    o_valid = torch.zeros_like(query)
+    o_bad = torch.zeros_like(query)
+    scale = torch.tensor(1.0, device=device)
+    kwargs = dict(
+        query=query,
+        key=key,
+        value=value,
+        kv_cache_dtype="auto",
+        key_cache=k_cache,
+        value_cache=v_cache,
+        query_start_loc=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        seq_lens=torch.tensor([1], dtype=torch.int32, device=device),
+        max_seq_len=1,
+        max_query_len=1,
+        k_scale=scale,
+        v_scale=scale,
+    )
+    chunked_prefill_paged_decode(
+        output=o_valid,
+        block_table=torch.tensor([[0]], dtype=torch.int32, device=device),
+        **kwargs,
+    )
+    chunked_prefill_paged_decode(
+        output=o_bad,
+        block_table=torch.tensor([[num_blocks]], dtype=torch.int32, device=device),
+        **kwargs,
+    )
+    torch.accelerator.synchronize()
+    torch.testing.assert_close(o_bad, o_valid, atol=0, rtol=0)
