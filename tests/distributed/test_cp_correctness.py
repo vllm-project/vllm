@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Two-GPU generation checks against the same model and TP size without CP."""
+"""Two-GPU generation checks across TP, PCP, and DCP layouts."""
 
 import math
 
@@ -96,9 +96,7 @@ def _lite_runner(vllm_runner, mode: CUDAGraphMode, **parallel):
 
 def _natural_pcp_prompts(
     model_id: str = "deepseek-ai/DeepSeek-V2-Lite-Chat",
-) -> tuple[
-    TokensPrompt, list[TokensPrompt], TokensPrompt, TokensPrompt
-]:
+) -> tuple[TokensPrompt, list[TokensPrompt], TokensPrompt, TokensPrompt]:
     """Build exact-length natural-text prompts so BF16 logits stay peaked."""
     from transformers import AutoTokenizer
 
@@ -232,6 +230,8 @@ def test_lite_pcp_owner_and_cache(vllm_runner):
 
 
 def _glm53_sparse_runner(vllm_runner, *, tp_size: int, pcp_size: int):
+    # PCP expands the worker world by pcp_size. Keep TP=1 in the PCP leg so
+    # both comparison legs use two GPUs.
     return vllm_runner(
         _GLM53_SMALL,
         seed=0,
