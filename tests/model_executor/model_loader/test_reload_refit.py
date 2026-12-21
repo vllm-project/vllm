@@ -396,7 +396,6 @@ class RefitCase:
     # cache after it, as RL colocated with training does
     sleep: bool = False
     adapter: str | None = None  # a LoRA adapter every prompt is also decoded on
-    mode: str = "auto"  # the refit engine's `VLLM_RELOAD_MODE`
 
     @property
     def tp(self) -> int:
@@ -462,7 +461,6 @@ REFIT_CASES = [
             lora_split_k_reduction="kernel",
         ),
         adapter="vllm/Qwen3-0.6B-Meow-LoRA",
-        mode="direct",  # `auto` reloads LoRA models layerwise
         marks=NIGHTLY,
     ),
     RefitCase("qwen3", "fp8-block", "inference-optimization/Qwen3-0.6B-FP8_BLOCK"),
@@ -552,7 +550,7 @@ async def test_refit_equals_fresh(
 
     result: dict[str, object] = {"unchanged_in_b": unchanged}
     # the default mode: direct with weight updates
-    async with _engine(folder_a, case, case.mode, monkeypatch) as engine:
+    async with _engine(folder_a, case, "auto", monkeypatch) as engine:
         cold_a_tokens = await _generate(engine, case)
         if case.adapter:  # it must change what the base model decodes
             n = len(PROMPTS)
