@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """ShardQ token split and exchanges (vllm/v1/attention/ops/shardq.py)."""
 
+import dataclasses
 from types import SimpleNamespace
 
 import numpy as np
@@ -19,6 +20,7 @@ from vllm.config import (
     CUDAGraphMode,
     HiSparseConfig,
     ModelConfig,
+    SpeculativeConfig,
     VllmConfig,
     set_current_vllm_config,
 )
@@ -573,6 +575,126 @@ def test_indexer_build_survives_next_build(monkeypatch):
     torch.accelerator.synchronize()
     for got, want in zip(queued, expected):
         torch.testing.assert_close(got.cpu(), want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_indexer_shardq_decodes_use_device_query_start_loc(monkeypatch):
+    """Adaptive verification trims drafts on device and only spreads the draft
+    budget evenly on host, so on a ShardQ step the indexer's decode metadata
+    must follow the device query_start_loc, not the host one ShardQ renumbers."""
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder,
+    )
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    device = torch.device("cuda")
+    config = create_vllm_config(max_model_len=8192)
+    config.model_config.hf_text_config.index_topk = 2048
+    config.attention_config.sparse_mla_shard_q_min_tokens = 1024
+    config.attention_config.sparse_mla_shard_q_min_avg_context = None
+    config.speculative_config = SpeculativeConfig(
+        method="ngram", num_speculative_tokens=5, enable_adaptive_verification=True
+    )
+    config.compilation_config.static_forward_context = {
+        "indexer": SimpleNamespace(use_shardq=True)
+    }
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=0)
+    )
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=MLAAttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        ),
+        layer_names=["indexer"],
+        vllm_config=config,
+        device=device,
+        block_table_width=128,
+    )
+    # Three verification requests admitted 5, 1 and 3 drafts on device, then a
+    # prefill long enough for ShardQ.
+    exact = create_common_attn_metadata(
+        BatchSpec(seq_lens=[3000, 3000, 3000, 4096], query_lens=[6, 2, 4, 2048]),
+        64,
+        device,
+    )
+    # The host keeps the same totals but spreads the 9 drafts evenly.
+    host_qsl = exact.query_start_loc_cpu.clone()
+    host_qsl[1:4] = torch.tensor([4, 8, 12], dtype=host_qsl.dtype)
+    trimmed = dataclasses.replace(exact, query_start_loc_cpu=host_qsl)
+
+    def decode_fields(common):
+        metadata = builder.build(0, common)
+        assert metadata.prefill is not None
+        assert metadata.prefill.shardq_split is not None
+        decode = metadata.decode
+        assert decode is not None
+        names = ("seq_lens", "decode_lens", "per_req_decode_lens", "indices")
+        return {
+            n: getattr(decode, n).clone()
+            for n in names
+            if getattr(decode, n) is not None
+        }
+
+    want = decode_fields(exact)
+    got = decode_fields(trimmed)
+    for name, value in want.items():
+        torch.testing.assert_close(got[name], value, msg=name)
+
+
+def _adaptive_verification_batch() -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Host (even-split) and device (admitted) query offsets for two decode
+    (verification) requests plus two prefill requests, over a 6-token draft
+    budget."""
+    # Host metadata: the budget is split evenly, 3 drafts per request.
+    qsl_host = torch.tensor([0, 3, 6, 10, 12], dtype=torch.int32)
+    # Device: adaptive verification admitted 5 drafts to request 0 and 1 to
+    # request 1. The total is unchanged, only the boundaries move.
+    qsl_device = torch.tensor([0, 5, 6, 10, 12], dtype=torch.int32)
+    # The decode-token total is invariant under the redistribution.
+    return qsl_host, qsl_device, 6
+
+
+def test_shardq_renumber_follows_device_admitted_boundaries():
+    from vllm.v1.attention.backends.mla.indexer import (
+        shardq_renumber_query_start_loc,
+    )
+
+    qsl_host, qsl_device, _ = _adaptive_verification_batch()
+    # TP1 gather: the decode rows in place, then this rank's prefill rows.
+    gather_indices = torch.arange(12, dtype=torch.int32)
+
+    renumbered = shardq_renumber_query_start_loc(gather_indices, qsl_device)
+
+    # Decode rows keep their original positions in the gathered layout, so
+    # each request's renumbered boundary is its own boundary in the device
+    # offsets: request 0's drafts run [0, 5), not the even split's [0, 3).
+    assert renumbered.tolist() == [0, 5, 6, 10, 12]
+
+    # The host-derived renumbering is exact only for the prefill region:
+    # prefill rows carry no draft tokens, so their boundaries move by the
+    # (invariant) decode total alone. Its decode region repeats the even
+    # split and disagrees with the device one.
+    host_renumbered = torch.searchsorted(gather_indices, qsl_host, out_int32=True)
+    # Requests 2 and 3 are the prefills.
+    assert host_renumbered[2:].tolist() == renumbered[2:].tolist()
+    assert host_renumbered[1].item() != renumbered[1].item()
+
+
+def test_shardq_renumbers_local_prefill_rows_per_rank():
+    from vllm.v1.attention.backends.mla.indexer import (
+        shardq_renumber_query_start_loc,
+    )
+
+    _, qsl_device, _ = _adaptive_verification_batch()
+    # TP2, rank 1: decodes stay in place and this rank owns prefill rows 4
+    # and 5 (request 3's two tokens; request 2's four rows live on rank 0).
+    gather_indices = torch.tensor([0, 1, 2, 3, 4, 5, 10, 11], dtype=torch.int32)
+
+    renumbered = shardq_renumber_query_start_loc(gather_indices, qsl_device)
+
+    # Request 2 owns no rows on this rank (empty range); request 3's two
+    # rows follow the decode region compactly.
+    assert renumbered.tolist() == [0, 5, 6, 6, 8]
 
 
 def _check_builder_shardq_route(rank, world, port, hisparse=False):
