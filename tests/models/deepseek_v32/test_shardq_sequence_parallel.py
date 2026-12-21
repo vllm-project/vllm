@@ -277,6 +277,8 @@ def test_shardq_keeps_tp_weights_and_projects_local_rows(
                 else 2048,
             },
             gpu_memory_utilization=0.1,
+            # A fixed KV cache keeps the test's memory the same on any GPU size.
+            kv_cache_memory_bytes=1 << 30,
         ) as runner:
             caplog_vllm.clear()
             layouts.append(runner.llm.collective_rpc(_layout))
