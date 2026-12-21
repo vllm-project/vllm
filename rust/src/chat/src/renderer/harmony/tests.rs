@@ -312,7 +312,6 @@ struct PythonParityCase {
 /// Token IDs match Python vLLM's Harmony path, with both tokenizer backends
 /// of the GPT-OSS checkpoint.
 #[tokio::test]
-#[serial_test::file_serial(hf_gpt_oss)]
 async fn matches_python_token_ids() {
     let fixtures: PythonParityFixtures =
         serde_json::from_str(include_str!("fixtures/python_parity.json")).unwrap();

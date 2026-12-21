@@ -9,8 +9,8 @@
 //! processes.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
@@ -22,6 +22,7 @@ use crate::{Error, Result};
 use vllm_engine_core_client::protocol::multimodal::{
     MmBatchedField, MmFeatureSpec, MmField, MmFieldElem, MmKwargValue, MmKwargsItem,
 };
+use vllm_metrics::MmCacheHandles;
 use vllm_shm_object_storage::{
     PutFailure, SignedHandle, SingleWriterShmObjectStorage, SingleWriterShmRingBuffer,
 };
@@ -80,6 +81,8 @@ pub struct MmProcessorShmCache<Entry: MmCacheEntry> {
     /// Per-engine world size (TP*PP); 0 until `set_n_readers` is called.
     n_readers: AtomicU32,
     warned_oversize: AtomicBool,
+    /// Lookup counters of the engine that reads this cache.
+    metrics: OnceLock<MmCacheHandles>,
 }
 
 impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
@@ -95,6 +98,7 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
             )?),
             n_readers: AtomicU32::new(0),
             warned_oversize: AtomicBool::new(false),
+            metrics: OnceLock::new(),
         })
     }
 
@@ -112,6 +116,12 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
         let mut inner = self.inner.lock();
         inner.set_n_readers(n_readers);
         self.n_readers.store(n_readers, Ordering::Release);
+    }
+
+    /// Set the counters that [`MmCachePins::record_lookups`] records in; only the
+    /// first call takes effect.
+    pub fn set_metrics(&self, metrics: MmCacheHandles) {
+        let _ = self.metrics.set(metrics);
     }
 
     /// Remove the segment's name once every reader has opened it, so a crash
@@ -139,6 +149,9 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
     /// Clear the cache (used by /reset_mm_cache).
     pub fn clear(&self) {
         self.inner.lock().clear();
+        if let Some(metrics) = self.metrics.get() {
+            metrics.reset_recent();
+        }
     }
 
     /// Number of cached multimodal items.
@@ -216,6 +229,14 @@ impl<Entry: MmCacheEntry> MmCachePins<Entry> {
     /// See [`MmProcessorShmCache::is_cached`].
     pub fn is_cached(&self, hash: &str) -> bool {
         self.cache.is_cached(hash)
+    }
+
+    /// Record that the request looked up `queries` media items in this cache
+    /// and `hits` of them were cached.
+    pub fn record_lookups(&self, queries: usize, hits: usize) {
+        if let Some(metrics) = self.cache.metrics.get() {
+            metrics.record(queries as u64, hits as u64);
+        }
     }
 
     /// Pin the item and return the entry with a signed address in place of its payload.

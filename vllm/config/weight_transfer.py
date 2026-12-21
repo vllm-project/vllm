@@ -16,6 +16,7 @@ class WeightTransferConfig:
             "sparse_nccl",
             "sparse_disk",
             "sharded_rdt",
+            "sharded_nixl",
             "nccl_m2n",
             "inproc",
         ]

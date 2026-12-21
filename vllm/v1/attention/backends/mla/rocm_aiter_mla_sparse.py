@@ -65,6 +65,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
     rocm_sparse_attn_prefill,
     rocm_sparse_decode_bf16_num_splits,
 )
+from vllm.v1.attention.ops.shardq import gather_full_sinks_
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayout
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -276,9 +277,11 @@ def _use_rocm_sparse_triton(
     speculative verification rows have the same capability requirements as
     plain decode rows.
     """
+    from vllm.platforms.rocm import on_gfx1250
+
     return (
         not kv_cache_dtype.startswith("fp8")
-        and head_size == kv_lora_rank
+        and (head_size == kv_lora_rank or on_gfx1250())
         and (num_prefills > 0 or num_decodes > 0)
     )
 
@@ -676,10 +679,6 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
         return "ROCM_AITER_MLA_SPARSE"
 
     @staticmethod
-    def get_metadata_cls() -> type["ROCMAiterMLASparseMetadata"]:
-        return ROCMAiterMLASparseMetadata
-
-    @staticmethod
     def get_builder_cls() -> type["ROCMAiterMLASparseMetadataBuilder"]:
         return ROCMAiterMLASparseMetadataBuilder
 
@@ -786,6 +785,42 @@ class ROCMAiterMLASparseBackend(AttentionBackend):
             return None
         return cls.hisparse_unsupported_reason(
             head_size, dtype, kv_cache_dtype, has_sink
+        )
+
+    @staticmethod
+    def fp8_row_layout_unsupported_reason(
+        head_size: int,
+        kv_cache_dtype: str | None,
+        triton_sparse_mla: bool,
+    ) -> str | None:
+        """AITER decodes the 512 + 64 MLA row layout only.
+
+        Its decode kernels take no head size, so a narrower row would be read
+        past its end rather than rejected; AITER asserts 576 instead. A
+        rope-free model has no rope half, so fp8 cannot reach that kernel. The
+        Triton fallback needs VLLM_ROCM_USE_AITER and
+        VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA (the latter is inert without the
+        former, and the lane is gfx950 only), so only offer it where it exists.
+        DCP decode already runs aiter's Triton kernel, so it is exempt.
+        """
+        from vllm.platforms.rocm import get_cdna_version
+
+        if kv_cache_dtype not in ("fp8", "fp8_e4m3"):
+            return None
+        if head_size == 576 or triton_sparse_mla:
+            return None
+        if get_cdna_version() == 4:
+            remedy = (
+                " Set VLLM_ROCM_USE_AITER=1 and "
+                "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA=1 to use the Triton "
+                "kernel, or use a bfloat16 KV cache."
+            )
+        else:
+            remedy = " Use a bfloat16 KV cache."
+        return (
+            "AITER sparse MLA decodes the 512 + 64 MLA row layout only, and a "
+            f"{head_size}-element row cannot use an {kv_cache_dtype} KV "
+            f"cache.{remedy}"
         )
 
     @staticmethod
@@ -928,9 +963,6 @@ class ROCMAiterMLASparseMetadataBuilder(
         )
         # Bounds the KV-split heuristic (see `_sparse_decode_max_split`).
         self._num_compute_units = current_platform.num_compute_units()
-        self.max_model_len_tensor = torch.tensor(
-            [self.model_config.max_model_len], device=device, dtype=torch.int32
-        )
         # this is ignored by `flash_mla_with_kvcache` if indices not None
         self.dummy_block_table = torch.empty(
             (1, 1), dtype=torch.int32, device=self.device
@@ -1306,37 +1338,9 @@ class ROCMAiterMLASparseMetadataBuilder(
         shard.attn_out_dtype = self.model_dtype
 
 
-# Take from
-# https://github.com/deepseek-ai/FlashMLA/blob/main/tests/test_flash_mla_prefill.py#L72
-def reference_mla_sparse_prefill(
-    q: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor, sm_scale: float, d_v: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    import math
-
-    def log2sumexp2(a: torch.Tensor, dim: int) -> torch.Tensor:
-        return torch.logsumexp(a * math.log(2), dim=dim) * math.log2(math.e)
-
-    skv = kv.shape[0]
-    sq = q.shape[0]
-    topk = indices.shape[-1]
-    dqk = q.shape[-1]
-    indices = indices[:, 0, :]  # [s_q, topk]
-    invalid_indices_mask = (indices < 0) | (indices >= skv)
-    indices[invalid_indices_mask] = 0
-    qs = q  # [s_q, h_q, d_qk]
-    kvs = kv[:, 0, :][indices].view(sq, topk, dqk)  # [s_q, topk, d_qk]
-
-    attn_score = (qs @ kvs.transpose(1, 2)).float()  # [s_q, h_q, topk]
-    attn_score.masked_fill_(invalid_indices_mask.unsqueeze(1), float("-inf"))
-    attn_score *= sm_scale * math.log2(math.e)
-    lse = log2sumexp2(attn_score, dim=-1)  # [s_q, h_q]
-    attn_score = torch.exp2(attn_score - lse.unsqueeze(-1))  # [s_q, h_q, topk]
-    result = attn_score.to(q.dtype) @ kvs[:, :, :d_v]
-    return (result, lse)
-
-
 class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
     supports_dcp = True
+    supports_shardq: ClassVar[bool] = True
     can_return_lse_for_decode = True
     use_aiter_sparse_mla = False
     use_hisparse = False
@@ -1377,6 +1381,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             if self.dcp_world_size > 1:
                 raise ValueError("DCP not supported with attention sinks")
         self.sinks: torch.Tensor | None = sinks
+        self._sinks_full: torch.Tensor | None = None
         super().__init__(
             num_heads,
             head_size,
@@ -1462,17 +1467,32 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                 ((self.dcp_world_size * shard_rows, row_bytes), torch.uint8),
             )
             current_workspace_manager().get_simultaneous(*self.pcp_dcp_workspace_specs)
-
+        triton_lane_declined: str | None = None
         if rocm_aiter_ops.is_triton_sparse_mla_enabled():
-            reason = self._aiter_sparse_mla_unsupported_reason(vllm_config)
-            if reason is None:
+            triton_lane_declined = self._aiter_sparse_mla_unsupported_reason(
+                vllm_config
+            )
+            if triton_lane_declined is None:
                 self.use_aiter_sparse_mla = True
             else:
                 logger.warning_once(
                     "VLLM_ROCM_USE_AITER_TRITON_SPARSE_MLA is set, but %s; "
                     "using the default sparse MLA path instead.",
-                    reason,
+                    triton_lane_declined,
                 )
+        # Without the Triton lane, AITER's decode kernel is the only path left.
+        reason = ROCMAiterMLASparseBackend.fp8_row_layout_unsupported_reason(
+            rank + self.qk_rope_head_dim,
+            kv_cache_dtype,
+            self.use_aiter_sparse_mla,
+        )
+        if reason is not None:
+            if triton_lane_declined is not None:
+                reason = (
+                    f"{reason} (the Triton lane was declined: {triton_lane_declined})"
+                )
+            raise ValueError(reason)
+
         # ShardQ queries carry every rank's heads; only Triton takes any count.
         self.use_shardq = self.use_shardq and (
             kv_cache_dtype == "fp8_ds_mla" or self.use_aiter_sparse_mla
@@ -1513,9 +1533,15 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
             )
             current_workspace_manager().get_simultaneous(*self._hisparse_scratch_specs)
 
+    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+        super().process_weights_after_loading(act_dtype)
+        if self.sinks is None or not self.use_shardq:
+            return
+        self._sinks_full = gather_full_sinks_(self.sinks, self._sinks_full)
+
     def _attn_sink(self, q: torch.Tensor) -> torch.Tensor | None:
         """Returns the sinks for the heads of `q`."""
-        return self.sinks
+        return self.sinks if q.shape[1] == self.num_heads else self._sinks_full
 
     def _aiter_sparse_mla_unsupported_reason(
         self, vllm_config: VllmConfig
@@ -1641,7 +1667,9 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
                     q.shape[1],
                     min(attn_metadata.max_seq_len, attn_metadata.topk_tokens),
                 )
+                # Split-K writes the full K row as V; only valid without rope.
                 if attn_metadata.num_decode_tokens == num_tokens
+                and q.shape[-1] == self.kv_lora_rank
                 else 1
             )
             if decode_num_splits > 1:
