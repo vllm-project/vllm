@@ -82,15 +82,11 @@ from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.renderers import (
-    ChatParams,
+    RawChatParams,
     TokenizeParams,
-    map_reasoning_effort,
     merge_kwargs,
 )
-from vllm.renderers.chat_utils import (
-    ChatCompletionMessageParam,
-    ChatTemplateContentFormatOption,
-)
+from vllm.renderers.chat_utils import ChatCompletionMessageParam
 from vllm.sampling_params import (
     RequestOutputKind,
     SamplingParams,
@@ -742,46 +738,27 @@ class ResponsesRequest(OpenAIBaseModel):
     def _validate_top_logprobs(cls, value: object) -> object:
         return validate_integer_input(value, "top_logprobs")
 
-    def build_chat_params(
-        self,
-        default_template: str | None,
-        default_template_content_format: ChatTemplateContentFormatOption,
-        reasoning_effort_map: dict[str, str] | None = None,
-    ) -> ChatParams:
+    def build_chat_params(self) -> RawChatParams:
         from .utils import should_continue_final_message
 
         # Check if we should continue the final message (partial completion)
         # This enables Anthropic-style partial message completion where the
         # user provides an incomplete assistant message to continue from.
         continue_final = should_continue_final_message(self.input)
-
         reasoning = self.reasoning
-        reasoning_effort = map_reasoning_effort(
-            None if reasoning is None else reasoning.effort, reasoning_effort_map
-        )
 
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=not continue_final,
             continue_final_message=continue_final,
-            reasoning_effort=reasoning_effort,
         )
 
-        # When reasoning is requested, activate thinking for models whose
-        # chat templates require explicit opt-in (e.g., Gemma4 defaults
-        # enable_thinking to false). For templates that don't declare the
-        # variable, resolve_chat_template_kwargs filters it out harmlessly.
-        user_kwargs = self.chat_template_kwargs or {}
-        if reasoning_effort is not None and "enable_thinking" not in user_kwargs:
-            extra_kwargs["enable_thinking"] = reasoning_effort != "none"
-
-        return ChatParams(
-            chat_template=default_template,
-            chat_template_content_format=default_template_content_format,
+        return RawChatParams(
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
                 extra_kwargs,
             ),
             media_io_kwargs=self.media_io_kwargs,
+            reasoning_effort=reasoning.effort if reasoning is not None else None,
             tool_choice=self.tool_choice if self.tools else None,
             parallel_tool_calls=self.parallel_tool_calls is not False,
         )
@@ -992,6 +969,7 @@ class ResponsesRequest(OpenAIBaseModel):
         - reasoning     -> ResponseReasoningItem (auto-generates id)
         - message(role=assistant) -> ResponseOutputMessage (auto-generates
           id/status and annotations)
+        - agent_message -> user message (see `_agent_message_to_user_message`)
 
         Invalid structures are left for Pydantic to reject.
         """
@@ -1076,11 +1054,60 @@ class ResponsesRequest(OpenAIBaseModel):
                     )
                     processed_input.append(item)
 
+            elif item_type == "agent_message":
+                processed_input.append(
+                    cls._agent_message_to_user_message(normalized_item)
+                )
+
             else:
                 processed_input.append(normalized_item)
 
         data["input"] = processed_input
         return data
+
+    @staticmethod
+    def _agent_message_to_user_message(item: dict[str, Any]) -> dict[str, Any]:
+        """Convert an `agent_message` item (Responses multi-agent beta, sent by
+        clients such as Codex) into a user message for the receiving agent.
+
+        `encrypted_content` is passed through as text: clients put plain text
+        there for non-OpenAI providers. Adjacent text parts are joined so that
+        renderers that give each part its own turn do not split the message.
+        """
+        content = item.get("content")
+        if not isinstance(content, list):
+            raise VLLMValidationError(
+                "agent_message input item needs a list of content parts",
+                parameter="input",
+            )
+
+        parts: list[dict[str, Any]] = []
+        texts: list[str] = []
+        for part in content:
+            part_type = part.get("type") if isinstance(part, dict) else None
+            if part_type == "input_image":
+                if texts:
+                    parts.append({"type": "input_text", "text": "".join(texts)})
+                    texts = []
+                parts.append(part)
+                continue
+            if part_type == "input_text":
+                text = part.get("text")
+            elif part_type == "encrypted_content":
+                text = part.get("encrypted_content")
+            else:
+                text = None
+            if not isinstance(text, str):
+                raise VLLMValidationError(
+                    f"Unsupported or malformed content part {part_type!r} in "
+                    "agent_message input item",
+                    parameter="input",
+                )
+            texts.append(text)
+        if texts:
+            parts.append({"type": "input_text", "text": "".join(texts)})
+
+        return {"type": "message", "role": "user", "content": parts}
 
     @staticmethod
     def _parse_tool_search_item(
@@ -1170,34 +1197,6 @@ class ResponsesRequest(OpenAIBaseModel):
             normalized_item["content"] = normalized_content
 
         return normalized_item
-
-    @model_validator(mode="before")
-    @classmethod
-    def check_custom_tool_format(cls, data):
-        if not isinstance(data, dict):
-            return data
-        tools = data.get("tools")
-        if not isinstance(tools, list):
-            return data
-        for tool in tools:
-            if isinstance(tool, dict):
-                tool_dict = tool
-            elif hasattr(tool, "model_dump"):
-                tool_dict = tool.model_dump()
-            else:
-                continue
-            tool_format = tool_dict.get("format")
-            if (
-                tool_dict.get("type") == "custom"
-                and isinstance(tool_format, dict)
-                and tool_format.get("type") == "grammar"
-            ):
-                raise VLLMValidationError(
-                    "Custom tools with a grammar format are not supported; "
-                    "only free-form text custom tools are accepted.",
-                    parameter="tools",
-                )
-        return data
 
     @model_validator(mode="before")
     @classmethod
