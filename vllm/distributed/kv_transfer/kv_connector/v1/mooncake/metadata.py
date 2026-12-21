@@ -6,7 +6,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from vllm.distributed.kv_transfer.kv_connector.utils import EngineId
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorHandshakeMetadata,
+    KVConnectorMetadata,
+)
 
 ReqId = str  # Internal scheduler request ID
 TransferId = str  # KV transfer coordination ID (shared by P/D)
@@ -24,13 +27,56 @@ class PushReqMeta:
     num_computed_tokens: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class MooncakeHandshakeMetadata(KVConnectorHandshakeMetadata):
+    """Producer worker ZMQ endpoint reported to the scheduler at startup."""
+
+    worker_addr: str
+
+
+def _parse_remote_worker_addrs(raw: Any) -> dict[int, dict[int, str]] | None:
+    """Validate and normalize `{tp_rank: {pp_rank: worker_addr}}`."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    parsed: dict[int, dict[int, str]] = {}
+    try:
+        for tp_key, pp_map in raw.items():
+            if isinstance(tp_key, bool):
+                return None
+            tp_rank = int(tp_key)
+            if tp_rank < 0 or not isinstance(pp_map, dict) or not pp_map:
+                return None
+            parsed_pp: dict[int, str] = {}
+            for pp_key, addr in pp_map.items():
+                if isinstance(pp_key, bool):
+                    return None
+                pp_rank = int(pp_key)
+                if pp_rank < 0 or not isinstance(addr, str) or not addr:
+                    return None
+                parsed_pp[pp_rank] = addr
+            if len(parsed_pp) != len(pp_map):
+                return None
+            parsed[tp_rank] = parsed_pp
+    except (TypeError, ValueError):
+        return None
+    if len(parsed) != len(raw) or set(parsed) != set(range(len(parsed))):
+        return None
+    return parsed
+
+
+def _has_remote_prefill_peer(params: dict[str, Any]) -> bool:
+    return _parse_remote_worker_addrs(
+        params.get("remote_worker_addrs")
+    ) is not None or bool(params.get("remote_bootstrap_addr"))
+
+
 @dataclass(slots=True)
 class PullReqMeta:
     d_req_id: ReqId
     transfer_id: TransferId
     local_block_ids: list[list[int]]
     remote_engine_id: EngineId
-    remote_bootstrap_addr: str
+    remote_bootstrap_addr: str | None = None
     # Set expire time to avoid infinitely sending requests.
     expire_time: float = float("inf")
     # Designed for one D pairing to multiple P
@@ -39,6 +85,7 @@ class PullReqMeta:
     # destination blocks to prevent write-after-free from delayed peer writes.
     failed: bool = False
     num_external_tokens: int = 0
+    remote_worker_addrs: dict[int, dict[int, str]] | None = None
 
 
 @dataclass(slots=True)
@@ -67,8 +114,9 @@ class SendBlockMeta:
 class LeaseHeartbeat:
     """Transfers that one P engine holds for this D engine under a lease."""
 
-    remote_bootstrap_addr: str
+    remote_bootstrap_addr: str | None
     transfer_ids: list[TransferId]
+    remote_worker_addrs: dict[int, dict[int, str]] | None = None
 
 
 class MooncakeConnectorMetadata(KVConnectorMetadata):
@@ -99,16 +147,20 @@ class MooncakeConnectorMetadata(KVConnectorMetadata):
         load_remote_cache: bool = True,
         num_external_tokens: int = 0,
     ):
-        transfer_id = kv_transfer_params["transfer_id"]
         if load_remote_cache:
+            transfer_id = kv_transfer_params["transfer_id"]
             remote_engine_id = kv_transfer_params["remote_engine_id"]
             self.reqs_to_recv[remote_engine_id][request_id] = PullReqMeta(
                 d_req_id=request_id,
                 local_block_ids=local_block_ids,
                 remote_engine_id=remote_engine_id,
-                remote_bootstrap_addr=kv_transfer_params["remote_bootstrap_addr"],
+                remote_bootstrap_addr=kv_transfer_params.get("remote_bootstrap_addr"),
                 transfer_id=transfer_id,
                 num_external_tokens=num_external_tokens,
+                remote_worker_addrs=_parse_remote_worker_addrs(
+                    kv_transfer_params.get("remote_worker_addrs")
+                ),
             )
         else:
+            transfer_id = kv_transfer_params.get("transfer_id") or request_id
             self.reqs_to_send[request_id] = (transfer_id, local_block_ids)

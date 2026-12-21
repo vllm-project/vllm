@@ -1308,7 +1308,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # potantially caused by a bug in the driver (535 series),
     # if might be helpful to set VLLM_SKIP_P2P_CHECK=0
     # so that vLLM can verify if p2p is actually working.
-    # See https://github.com/vllm-project/vllm/blob/a9b15c606fea67a072416ea0ea115261a2756058/vllm/distributed/device_communicators/custom_all_reduce_utils.py#L101-L108 for details. # noqa
+    # See the custom all-reduce utility for details.
     "VLLM_SKIP_P2P_CHECK": lambda: os.getenv("VLLM_SKIP_P2P_CHECK", "1") == "1",
     # How a PP stage sends its intermediate tensors to the next stage (with CUDA
     # copy engines, also the last stage's sampled and draft tokens to the other
@@ -2015,7 +2015,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_CONNECTOR_TIMEOUT": lambda: float(
         os.getenv("VLLM_MOONCAKE_CONNECTOR_TIMEOUT", "30.0")
     ),
-    # Port used for Mooncake handshake between remote agents.
+    # Port used for the embedded Mooncake bootstrap server (default: 8998).
+    # Set to 0 in request mode to disable the embedded bootstrap server when
+    # using stateless proxies that forward returned kv_transfer_params verbatim.
     "VLLM_MOONCAKE_BOOTSTRAP_PORT": lambda: int(
         os.getenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "8998")
     ),
@@ -2408,7 +2410,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # execution is not beneficial (most likely because of the input clone)
     # TODO(alexm-redhat): Tune to be more dynamic based on GPU type
     "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD": lambda: int(
-        int(os.getenv("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256))
+        os.getenv("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256)
     ),
     # Token-count cutoff for multi-stream overlap of the attention input
     # GEMM with auxiliary GEMMs (e.g. fused_wqa_wkv overlapped with indexer
