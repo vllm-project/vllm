@@ -236,7 +236,6 @@ def store_admission_scheduler(monkeypatch, request):
     config.lora_config = None
     config.ec_transfer_config.ec_connector_extra_config.update(
         cross_encoder_cache=True,
-        store_prefetch=False,
         store_read_buffer_bytes=getattr(request, "param", 80),
     )
     instance = scheduler.ECMooncakeScheduler(config)

@@ -76,9 +76,9 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `store_max_put_pool_bytes` | unset | Optional positive byte limit per Encoder on aligned shared-send-pool regions retained by PUT. Excess objects use the original-tensor PUT fallback without waiting for quota. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
 | `store_cpu_buffer_bytes` | `134217728` (128 MiB) | Registered shared CPU read capacity per Encoder. Must be positive. `store_read_buffer_bytes` is an alias. |
-| `store_prefetch` | Value of `cross_encoder_cache` | Enable bounded payload read-ahead at Scheduler enqueue. |
+| `store_prefetch` | `false` | Enable bounded payload read-ahead at Scheduler enqueue. |
 | `store_prefetch_workers` | `4` | Positive number of background prefetch read threads. |
-| `store_prefetch_buffer_bytes` | Half the read capacity | Prefetch quota within the CPU read pool. |
+| `store_prefetch_buffer_bytes` | Half the read capacity when prefetch is enabled; otherwise `0` | Prefetch quota within the CPU read pool. |
 
 Reads use GET directly: a missing object is reported by GET and falls back to
 encoding. There is no separate existence-prefetch client or TTL. Optional prefetch reads
@@ -126,8 +126,8 @@ must consistently identify the same input; see [cached inputs](multimodal_inputs
 
 Set `store_prefetch: true` in the producer connector configuration to start
 background payload GETs when requests enter the Scheduler. Prefetch defaults
-to enabled when `cross_encoder_cache` is enabled. Payload prefetch always uses
-the Scheduler-owned memfd pool. `store_prefetch_workers` defaults to 4. The optional
+to disabled, including when `cross_encoder_cache` is enabled. Payload prefetch
+always uses the Scheduler-owned memfd pool. `store_prefetch_workers` defaults to 4. The optional
 `store_prefetch_buffer_bytes` quota defaults to half of
 `store_cpu_buffer_bytes`, and must be positive and strictly smaller than that
 shared read capacity. `store_read_buffer_bytes` remains a compatible alias;

@@ -132,7 +132,7 @@ class MooncakeECConfig:
                 )
         if get("store_prefetch_backend", "memfd") != "memfd":
             raise ValueError("Only memfd payload prefetch is supported")
-        prefetch = get("store_prefetch", shared_reuse)
+        prefetch = get("store_prefetch", False)
         if not isinstance(prefetch, bool):
             raise ValueError("store_prefetch must be a boolean")
         if prefetch and not shared_reuse:
