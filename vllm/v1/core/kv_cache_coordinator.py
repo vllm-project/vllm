@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from functools import partial
 from itertools import chain
 from operator import itemgetter
 
@@ -14,7 +14,6 @@ from vllm.v1.core.kv_cache_utils import (
     KVCacheBlock,
     null_head_len,
     partial_hash_hits_enabled,
-    resolve_dcp_kv_block_size,
     trim_null_head,
 )
 from vllm.v1.core.prefix_cache_lookup import (
@@ -150,43 +149,7 @@ class KVCacheCoordinator(ABC):
             retention = None
         self.retention_interval = retention
 
-        full = [g for g in lookups if g.manager_cls.requires_full_context]
-        limited = [g for g in lookups if not g.manager_cls.requires_full_context]
-        self.snapshot_cache: SnapshotCache | None = None
-        if index_snapshots:
-            windows = [g for g in limited if not g.manager_cls.can_refill_context]
-            # Dense overlapping windows are cheaper to look up directly.
-            dense = retention is None and any(
-                g.manager_cls.sliding_window_reach(g.manager_config)
-                >= 2 * scheduler_block_size
-                for g in windows
-            )
-            # Full attention already indexes every block by hash.
-            index_snapshots = bool(windows) and not dense
-
-        if index_snapshots:
-            # Block lookup applies DCP scaling in the managers.
-            if dcp_world_size > 1:
-                for i, group in enumerate(full):
-                    size = resolve_dcp_kv_block_size(
-                        groups[group.group_ids[0]], dcp_world_size
-                    )
-                    full[i] = group._replace(block_size=size)
-            self.snapshot_cache = SnapshotCache(hash_block_size, limited + full)
-
-        # Put full attention first to bound the search for other groups.
-        self.attention_groups = full + limited
-        self.full_attention_group_id = full[0].group_ids[0] if full else None
-        # A longer full-attention match tells prefill where to save window state.
-        self._detect_shared_prefix = bool(
-            full and limited and not full[0].manager_cls.retains_longer_hit
-        )
-        # Per request, how far we have checked completed tokens for snapshots.
-        self._snapshot_cursor: dict[str, int] = {}
-        if enable_snapshot_cache:
-            pool_cls = partial(SnapshotBlockPool, snapshot_cache=self.snapshot_cache)
-        else:
-            pool_cls = BlockPool
+        pool_cls = SnapshotBlockPool if enable_snapshot_cache else BlockPool
         self.block_pool = pool_cls(
             num_gpu_blocks=kv_cache_config.num_blocks,
             enable_caching=enable_caching,
@@ -211,14 +174,53 @@ class KVCacheCoordinator(ABC):
             )
             for i, kv_cache_group in enumerate(groups)
         )
-        self.group_block_sizes = tuple(m.block_size for m in self.single_type_managers)
+        managers = self.single_type_managers
+        self.group_block_sizes = tuple(m.block_size for m in managers)
+
+        full = [g for g in lookups if g.manager_cls.requires_full_context]
+        limited = [g for g in lookups if not g.manager_cls.requires_full_context]
+        if index_snapshots:
+            windows = [g for g in limited if not g.manager_cls.can_refill_context]
+            # Dense overlapping windows are cheaper to look up directly.
+            dense = retention is None and any(
+                g.manager_cls.sliding_window_reach(g.manager_config)
+                >= 2 * scheduler_block_size
+                for g in windows
+            )
+            # Full attention already indexes every block by hash.
+            index_snapshots = bool(windows) and not dense
+
+        self.snapshot_cache: SnapshotCache | None = None
+        if index_snapshots:
+            assert isinstance(self.block_pool, SnapshotBlockPool)
+            # Block lookup applies DCP scaling in the managers.
+            if dcp_world_size > 1:
+                full = [
+                    g._replace(block_size=self.group_block_sizes[g.group_ids[0]])
+                    for g in full
+                ]
+            self.snapshot_cache = SnapshotCache(
+                hash_block_size,
+                limited + full,
+                [weakref.proxy(m.block_pool) for m in managers],
+            )
+            self.block_pool.snapshot_cache = self.snapshot_cache
+
+        # Put full attention first to bound the search for other groups.
+        self.attention_groups = full + limited
+        self.full_attention_group_id = full[0].group_ids[0] if full else None
+        # A longer full-attention match tells prefill where to save window state.
+        self._detect_shared_prefix = bool(
+            full and limited and not full[0].manager_cls.retains_longer_hit
+        )
+        # Per request, how far we have checked completed tokens for snapshots.
+        self._snapshot_cursor: dict[str, int] = {}
 
         # For models using only Mamba, block_size is set to max_model_len when
         # prefix caching is disabled, and hash_block_size validation is skipped.
         if not enable_caching:
             return
 
-        managers = self.single_type_managers
         if len(managers) == 1:
             assert hash_block_size == self.group_block_sizes[0], (
                 "UnitaryKVCacheCoordinator assumes hash_block_size == block_size"

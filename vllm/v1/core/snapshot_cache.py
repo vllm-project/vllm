@@ -12,6 +12,7 @@ from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 
 if TYPE_CHECKING:
+    from vllm.v1.core.block_pool import BlockPool
     from vllm.v1.core.snapshot_block_pool import SnapshotBlockPool
     from vllm.v1.kv_cache_interface import PrefixLookupGroup
 
@@ -48,8 +49,10 @@ class SnapshotCache:
         self,
         hash_block_size: int,
         groups: Sequence[PrefixLookupGroup],
+        block_pools: list[BlockPool],
     ) -> None:
         self.hash_block_size = hash_block_size
+        self.block_pools = block_pools
         self.nodes: dict[BlockHash, SnapshotNode] = {}
         self.max_tokens = 0
         self._evict_first: OrderedDict[BlockHash, None] = OrderedDict()
@@ -132,7 +135,7 @@ class SnapshotCache:
         if key in self.lru:
             self._evict_first[key] = self.lru.pop(key)
 
-    def evict_until_free(self, pool: SnapshotBlockPool, num_blocks: int) -> None:
+    def evict(self, pool: SnapshotBlockPool, num_blocks: int) -> None:
         """Evict snapshots until the requesting pool can satisfy the allocation."""
         # A shared prefix gets one trip to the back of LRU per allocation.
         remaining = len(self._evict_first) + len(self.lru)
@@ -163,8 +166,8 @@ class SnapshotCache:
     ) -> None:
         self.nodes[prefix_hash] = node
         self.max_tokens = max(self.max_tokens, node.num_tokens)
-        for block in chain.from_iterable(node.blocks):
-            block.retain_for_snapshot()
+        for pool, blocks in zip(self.block_pools, node.blocks):
+            pool.retain_cache_blocks(blocks)
 
         decode = node.num_tokens > num_prompt_tokens
         if decode:
@@ -192,7 +195,7 @@ class SnapshotCache:
                 and block.block_hash not in held
             ):
                 node.blocks[gid].append(block)
-                block.retain_for_snapshot()
+                self.block_pools[gid].retain_cache_blocks((block,))
 
     def preview_evictions(self, limit: int) -> Iterator[KVCacheBlock]:
         """Preview lazy offload candidates without changing snapshot ownership."""
@@ -243,8 +246,8 @@ class SnapshotCache:
 
     def clear(self) -> None:
         for node in self.nodes.values():
-            for block in chain.from_iterable(node.blocks):
-                block.release_from_snapshot()
+            for pool, blocks in zip(self.block_pools, node.blocks):
+                pool.release_cache_blocks(blocks)
         self.nodes.clear()
         self.max_tokens = 0
         self.lru.clear()
@@ -263,8 +266,7 @@ class SnapshotCache:
                     invalid = invalid or any(b.block_hash is None for b in blocks)
                 elif lost := [b for b in blocks if b.block_hash is None]:
                     # The next request may refill the missing context.
-                    for block in lost:
-                        block.release_from_snapshot()
+                    self.block_pools[gid].release_cache_blocks(lost)
                     node.blocks[gid] = [b for b in blocks if b.block_hash is not None]
             if invalid:
                 self.lru.pop(key, None)
@@ -289,8 +291,7 @@ class SnapshotCache:
             child.parent = node.parent
             self._transfer_blocks(node, child)
         for gid in groups:
-            for block in node.blocks[gid]:
-                block.release_from_snapshot()
+            self.block_pools[gid].release_cache_blocks(node.blocks[gid])
 
     def _transfer_blocks(self, parent: SnapshotNode, child: SnapshotNode) -> None:
         """The last child takes over the parent's references. Others need their own."""
@@ -302,8 +303,7 @@ class SnapshotCache:
                 continue
             if parent.children:
                 inherited = blocks[start:end]
-                for block in inherited:
-                    block.retain_for_snapshot()
+                self.block_pools[gid].retain_cache_blocks(inherited)
             elif start == 0:
                 # Avoid copying a growing prefix down a chain of evictions.
                 inherited = blocks

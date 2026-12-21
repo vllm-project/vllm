@@ -873,6 +873,22 @@ class BlockPool:
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
 
+    def retain_cache_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Keep snapshot blocks off the free queue without pinning capacity."""
+        for block in blocks:
+            if block.prev_free_block is not None:
+                self.free_block_queue.remove(block)
+            block.cache_ref_cnt += 1
+
+    def release_cache_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Return idle blocks to the free queue after the last snapshot."""
+        for block in blocks:
+            assert block.cache_ref_cnt > 0
+            block.cache_ref_cnt -= 1
+            # Copied or invalidated blocks already lost their hashes.
+            if block.total_ref_cnt == 0 and block.block_hash is not None:
+                self.free_block_queue.append(block)
+
     def is_block_writable(self, block: KVCacheBlock) -> bool:
         """Return whether a block can be mutated by its sole owner."""
         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None

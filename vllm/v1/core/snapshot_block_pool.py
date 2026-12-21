@@ -28,12 +28,7 @@ class SnapshotBlockPool(BlockPool):
     """
 
     use_block_based_apc = False
-
-    def __init__(
-        self, *args, snapshot_cache: SnapshotCache | None = None, **kwargs
-    ) -> None:
-        super().__init__(*args, **kwargs)
-        self.snapshot_cache = snapshot_cache
+    snapshot_cache: SnapshotCache | None = None
 
     @property
     def max_snapshot_tokens(self) -> int:
@@ -63,8 +58,8 @@ class SnapshotBlockPool(BlockPool):
             blocks = node.blocks[get_group_id(key)] if node else None
             if blocks and blocks[-1] is src_block:
                 blocks[-1] = dst_block
-                src_block.release_from_snapshot()
-                dst_block.retain_for_snapshot()
+                self.release_cache_blocks((src_block,))
+                self.retain_cache_blocks((dst_block,))
         assert not src_block.cache_ref_cnt
         return moved_hashes
 
@@ -73,7 +68,7 @@ class SnapshotBlockPool(BlockPool):
         queue = self.free_block_queue
         if queue.num_free_blocks < num_blocks <= self.get_num_free_blocks():
             assert self.snapshot_cache is not None
-            self.snapshot_cache.evict_until_free(self, num_blocks)
+            self.snapshot_cache.evict(self, num_blocks)
         return super().get_new_blocks(num_blocks)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
@@ -146,6 +141,5 @@ class SnapshotSharedEventQueueBlockPool(SharedEventQueueBlockPool, SnapshotBlock
 
     def __init__(self, *, event_owner: BlockPool, **kwargs) -> None:
         assert isinstance(event_owner, SnapshotBlockPool)
-        super().__init__(
-            event_owner=event_owner, snapshot_cache=event_owner.snapshot_cache, **kwargs
-        )
+        super().__init__(event_owner=event_owner, **kwargs)
+        self.snapshot_cache = event_owner.snapshot_cache

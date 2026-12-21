@@ -600,11 +600,18 @@ def test_hisparse_host_prefix_can_be_completed_by_indexer_offload(imported_token
 
 
 @pytest.mark.parametrize("evict_host", [False, True])
-def test_hisparse_full_attention_eviction(evict_host):
+@pytest.mark.parametrize("with_mamba", [False, True])
+def test_hisparse_prefix_eviction(evict_host, with_mamba):
     """Pressure on either pool shortens the reusable prefix."""
-    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
-    assert not manager.uses_snapshots
     size = HISPARSE_BLOCK_SIZE
+    config = make_hisparse_kv_cache_config(32, 16)
+    if with_mamba:
+        mamba = _make_hybrid_kv_cache_config(size, config.num_blocks, ["mamba"])
+        config.kv_cache_groups.insert(0, mamba.kv_cache_groups[0])
+    manager = make_kv_cache_manager(
+        config, max_model_len=128, enable_caching=True, hash_block_size=size
+    )
+    assert manager.uses_snapshots == with_mamba
     tokens = list(range(4 * size))
     request = make_request("original", tokens, size, sha256)
     assert _allocate_scheduled(manager, request, len(tokens))
@@ -614,10 +621,10 @@ def test_hisparse_full_attention_eviction(evict_host):
     resumed = make_request("resumed", tokens + [99], size, sha256)
     assert manager.get_computed_blocks(resumed)[1] == 4 * size
     pool = _host_manager(manager).block_pool if evict_host else manager.block_pool
-    # Leave room for only the first three pages.
+    # Three pages fit, but the only Mamba state is at the fourth page.
     taken = pool.get_new_blocks(pool.get_num_free_blocks() - 3)
     assert all(pool.blocks[block.block_id] is block for block in taken)
-    assert manager.get_computed_blocks(resumed)[1] == 3 * size
+    assert manager.get_computed_blocks(resumed)[1] == (0 if with_mamba else 3 * size)
     pool.free_blocks(taken)
     assert manager.reset_prefix_cache()
 

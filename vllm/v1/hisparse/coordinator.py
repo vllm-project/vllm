@@ -140,6 +140,9 @@ class HiSparseCoordinator:
                 self.host_manager = manager
                 manager.coordinator = self
                 manager.bind_host_pool(num_host_blocks)
+                cache = kv_cache_manager.coordinator.snapshot_cache
+                if cache is not None:
+                    cache.block_pools[group_id] = weakref.proxy(manager.block_pool)
         self.read_from_host_watermark = 0
         if self.device_managers:
             assert self.host_manager is not None
