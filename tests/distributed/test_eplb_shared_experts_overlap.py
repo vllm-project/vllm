@@ -81,8 +81,6 @@ def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
         return False
     if a.device != b.device:
         return False
-    if a.untyped_storage().data_ptr() != b.untyped_storage().data_ptr():
-        return False
 
     a_lo, a_hi = _bounding_byte_range(a)
     b_lo, b_hi = _bounding_byte_range(b)
@@ -165,6 +163,17 @@ def test_tensors_overlap_exact_alias_checks():
     interleaved = torch.empty(16)
     assert not _tensors_overlap(interleaved[::2], interleaved[1::2])
 
+    # Separate Storage objects backed by overlapping vs disjoint byte slices.
+    raw = bytearray(64)
+    mv = memoryview(raw)
+    t_a = torch.frombuffer(mv[0:32], dtype=torch.uint8)
+    t_b = torch.frombuffer(mv[16:48], dtype=torch.uint8)
+    t_c = torch.frombuffer(mv[32:64], dtype=torch.uint8)
+    assert t_a.untyped_storage().data_ptr() != t_b.untyped_storage().data_ptr()
+    assert t_a.untyped_storage().data_ptr() != t_c.untyped_storage().data_ptr()
+    assert _tensors_overlap(t_a, t_b)
+    assert not _tensors_overlap(t_a, t_c)
+
     # Same param, slice view, transposed view, and registered buffer.
     base = torch.zeros(4, 8)
     assert _tensors_overlap(base, base)
@@ -190,13 +199,6 @@ class _SharedMLP(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate, up = self.up(x).chunk(2, dim=-1)
         return self.down(nn.functional.silu(gate) * up) * self.scale_buf
-
-
-class _ExternalHolder(nn.Module):
-    def __init__(self, shared_mlp: nn.Module, shared_wrapper: nn.Module):
-        super().__init__()
-        self.shared_mlp = shared_mlp
-        self.shared_wrapper = shared_wrapper
 
 
 @override_parallel_groups(SingleRankGroup())
@@ -252,7 +254,7 @@ def test_real_moe_runner_eplb_weights_exclude_shared_experts(monkeypatch):
 
         # An external nn.Module referencing both runner and shared experts
         # must also not leak shared parameters into EPLB weight collection.
-        _holder = _ExternalHolder(shared_mlp, runner.shared_experts)
+        _holder = nn.ModuleList([shared_mlp, runner.shared_experts])
 
         shared_tensors = [
             *shared_mlp.named_parameters(),
