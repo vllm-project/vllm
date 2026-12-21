@@ -369,13 +369,6 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             not w2_config.input_quant_mode.should_quantize
             and self.quant_config.w2_hadamard_block_size <= 1
         )
-        # Unpacked weight shapes, from which the LoRA kernels pick tile sizes.
-        self._lora_w13_shape = torch.empty(
-            (self.num_experts, gate_up_dim, hidden_dim), device="meta"
-        )
-        self._lora_w2_shape = torch.empty(
-            (self.num_experts, hidden_dim, intermediate_dim), device="meta"
-        )
 
     def process_input(
         self,
@@ -1049,8 +1042,6 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
                 topk_ids=topk_ids,
                 topk_weights=topk_weights,
                 expert_map=expert_map,
-                w1=self._lora_w13_shape,
-                w2=self._lora_w2_shape,
                 num_tokens=num_tokens,
                 top_k_num=top_k,
             )
@@ -1100,8 +1091,6 @@ class HummingIndexedExperts(LoRAExpertsMixin, HummingExpertsBase):
                 num_tokens_post_padded_lora=num_tokens_padded,
                 token_lora_mapping=token_lora_mapping,
                 num_tokens=num_tokens,
-                w1=self._lora_w13_shape,
-                w2=self._lora_w2_shape,
                 top_k_num=top_k,
             )
 
