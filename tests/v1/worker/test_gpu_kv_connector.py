@@ -132,8 +132,11 @@ def test_phased_connector_submits_at_two_points(
     connector.pre_forward(output, input_batch, attn_metadata=attn_metadata)
     start_load_kv = connector.kv_connector.start_load_kv
     assert isinstance(start_load_kv, Mock)
+    # When pre_forward returns, only BEFORE_FORWARD has been called.
+    assert [c.kwargs["phase"] for c in start_load_kv.call_args_list] == [
+        LoadPhase.BEFORE_FORWARD
+    ]
 
-    # Before the forward: only the loads this step reads.
     connector.post_forward(set())
     phases = [c.kwargs["phase"] for c in start_load_kv.call_args_list]
     assert phases == [LoadPhase.BEFORE_FORWARD, LoadPhase.AFTER_FORWARD]

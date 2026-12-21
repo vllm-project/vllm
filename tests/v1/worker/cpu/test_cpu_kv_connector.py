@@ -168,6 +168,9 @@ def test_cpu_kv_connector_splits_loads_by_phase(
     input_batch = _input_batch()
 
     connector.pre_forward(scheduler_output, input_batch, attn_metadata={})
+    # When pre_forward returns, only BEFORE_FORWARD has been called.
+    phases = [kwargs["phase"] for _context, kwargs in backend.load_calls]
+    assert phases == [LoadPhase.BEFORE_FORWARD]
     connector.finish_forward()
     connector.post_forward({"finished"})
 
