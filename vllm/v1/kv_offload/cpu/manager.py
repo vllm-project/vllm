@@ -55,6 +55,9 @@ class _RequestCacheAccess:
 
     key_groups: dict[int, list[OffloadKey]] = field(default_factory=dict)
     seen_keys: set[OffloadKey] = field(default_factory=set)
+    # Keys another request was still writing when this request offered them.
+    # Drains and retains treat them as part of this request's prefix.
+    offered_pending_keys: set[OffloadKey] = field(default_factory=set)
     inserted_keys: set[OffloadKey] = field(default_factory=set)
     # Chunks stored from the GPU by key, without tiering promotions. Recorded only
     # for a request-scoped cpu.invalidate, which drops them when the request finishes.
@@ -113,7 +116,8 @@ class CPUOffloadingManager(OffloadingManager):
         self.stores_skipped_in_current_batch: int = 0
         self.allocation_sizes_in_current_batch: list[int] = []
         # Unfinished requests' cache accesses, by req_id. Dropped when the
-        # request finishes or the cache is reset. A req_id is assumed unique
+        # request finishes. A reset keeps only counted_keys and whether the
+        # request has a request-scoped invalidate. A req_id is assumed unique
         # for the lifetime of its request.
         self._request_accesses: dict[str, _RequestCacheAccess] = {}
         # Recently finished req_ids, oldest first.
@@ -449,8 +453,12 @@ class CPUOffloadingManager(OffloadingManager):
             chunk = self._policy.get(key)
             if chunk is None:
                 keys_to_store.append(key)
-            elif chunk.is_ready and not chunk.invalidated:
+            elif chunk.invalidated:
+                continue
+            elif chunk.is_ready:
                 ready_existing_keys.append(key)
+            else:
+                state.offered_pending_keys.add(key)
 
         if self.counts is not None:
             admitted_keys: list[OffloadKey] = []
@@ -492,9 +500,10 @@ class CPUOffloadingManager(OffloadingManager):
         # a chunk that was already stored must remain in the cache after this call.
         protected = set(keys)
         if drain:
-            # A drain extends the request's prefix, inserted or reused; evicting
-            # that prefix would make the stored suffix unreachable.
-            protected |= state.seen_keys
+            # A drain extends the request's prefix: inserted, reused, or pending
+            # when offered. Evicting that prefix would make the stored suffix
+            # unreachable.
+            protected |= state.seen_keys | state.offered_pending_keys
 
         keys_to_retry: list[OffloadKey] = []
         if allow_partial:
@@ -674,7 +683,9 @@ class CPUOffloadingManager(OffloadingManager):
             return
         stored_chunks = state.stored_chunks
         # Keys a request-scoped invalidate drops are not retained.
-        keys = state.seen_keys - (stored_chunks or {}).keys()
+        keys = (state.seen_keys | state.offered_pending_keys) - (
+            stored_chunks or {}
+        ).keys()
         # After policy finalization and all of the request's prepare_store calls.
         outcomes = self._retention.on_request_finished(req_context, keys)
         self._count_hint_keys(RETAIN_ACTION_TYPE, outcomes)
@@ -720,23 +731,33 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def reset_cache(self) -> None:
-        assert not self._quarantined_chunk_ids, (
-            "reset_cache with quarantined chunks: a failed write may still touch them"
-        )
+        """Clear all cached chunks. Keep `counts`: it is admission history
+        keyed by content, which a reset does not invalidate."""
         # Clear ALL chunks unconditionally. The scheduler's _stale_job_threshold
         # guarantees that complete_load / complete_store are never called for
         # pre-reset jobs, so no lazy cleanup is needed. The scheduler also
         # flushes in-flight load job IDs to the workers before any new stores
         # can begin, preventing a cross-direction data race on reused offload chunk IDs.
         self._policy.clear()
-        self._request_accesses.clear()
+        self._request_accesses = {
+            req_id: _RequestCacheAccess(
+                stored_chunks={} if state.stored_chunks is not None else None,
+                counted_keys=state.counted_keys,
+            )
+            for req_id, state in self._request_accesses.items()
+            if state.counted_keys or state.stored_chunks is not None
+        }
         self._finished_req_ids.clear()
         self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
 
-        self._free_list.clear()
-        self._num_allocated_chunks = 0
+        # Quarantined chunks stay allocated: a failed write may still touch them.
+        self._free_list = [
+            chunk_id
+            for chunk_id in reversed(range(self._num_allocated_chunks))
+            if chunk_id not in self._quarantined_chunk_ids
+        ]
 
     def quarantine_store(self, keys: Collection[OffloadKey]) -> None:
         """Fail pending writes without returning their chunks to the pool.
@@ -750,6 +771,7 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk is None or chunk.is_ready:
                 continue
             self._policy.remove(key)
+            self._retention.on_chunk_evicted(key)
             self._num_write_pending_chunks -= 1
             self._quarantined_chunk_ids.add(chunk.chunk_id)
             held.append(key)
@@ -802,12 +824,13 @@ class CPUOffloadingManager(OffloadingManager):
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats, self._chunk_stats = self._chunk_stats, OffloadingConnectorStats()
 
-        # Compute cache usage.
-        num_used = (
+        resident = (
             self._num_allocated_chunks
             - len(self._free_list)
-            - self._num_evictable_cache_chunks
+            - len(self._quarantined_chunk_ids)
         )
+        # Compute cache usage.
+        num_used = resident - self._num_evictable_cache_chunks
         usage = num_used / self._num_chunks if self._num_chunks > 0 else 0.0
         stats.set_gauge(CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC, usage)
 
@@ -832,7 +855,6 @@ class CPUOffloadingManager(OffloadingManager):
         # reports the resident set and the part of it under a lease. The
         # resident set also covers write-pending chunks -- a lease outliving an
         # eviction can retain one before its write completes.
-        resident = self._num_allocated_chunks - len(self._free_list)
         retained = self._retention.resident_retained
         assert retained <= resident
         retained_perc = retained / self._num_chunks if self._num_chunks > 0 else 0.0
