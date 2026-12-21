@@ -934,6 +934,7 @@ class Qwen4ExpForCausalLM(
             hf_config.linear_conv_kernel_dim,
             num_spec,
             cache_config.replayssm_buffer_len if cache_config.use_replayssm else None,
+            mamba_ssm_cache_dtype=cache_config.mamba_ssm_cache_dtype,
         )
 
     @classmethod

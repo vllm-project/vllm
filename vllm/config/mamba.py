@@ -36,6 +36,17 @@ MambaSSUAlgorithm = Literal["auto", "simple", "vertical", "horizontal"]
 _FLOAT_SSM_DTYPES = ("auto", "float32", "float16", "bfloat16")
 
 
+def is_qwen_gdn(model: Any) -> bool:
+    """Use the resolved target class. A linear block alone also matches KDA."""
+    return getattr(model, "architecture", None) in (
+        "Qwen3_5ForCausalLM",
+        "Qwen3_5MoeForCausalLM",
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen3NextForCausalLM",
+    )
+
+
 def decode_backend_ssm_dtypes(
     backend: MambaBackendEnum, use_replayssm: bool
 ) -> tuple[str, ...]:

@@ -51,11 +51,15 @@ class GatedDeltaNetAttention(PluggableLayer, MambaBase):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
         spec = super().get_kv_cache_spec(vllm_config)
-        if len(spec.shapes) != 2:
+        assert len(spec.shapes) == len(spec.dtypes), (
+            f"GatedDeltaNet MambaSpec shapes/dtypes mismatch: "
+            f"len(shapes)={len(spec.shapes)} != len(dtypes)={len(spec.dtypes)}"
+        )
+        if len(spec.shapes) not in (2, 3):
             return spec
         # The conv state is `Q | K | V`, `dim(Q) == dim(K)`, with `V` as long
         # as the `[v_heads, v_dim, k_dim]` temporal state's heads.
-        conv, temporal = spec.shapes
+        conv, temporal = spec.shapes[0], spec.shapes[1]
         value = temporal[0] * temporal[1]
         key = (conv[0 if is_conv_state_dim_first() else 1] - value) // 2
         return create_conv_temporal_state_spec(spec, {"q": key, "k": key, "v": value})
