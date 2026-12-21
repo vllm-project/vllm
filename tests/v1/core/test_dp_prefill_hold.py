@@ -346,6 +346,33 @@ def test_local_row_effective_budget_and_long_prefill_threshold():
     assert row.queued == 1
 
 
+def test_local_row_does_not_depend_on_running_prefill_order():
+    """The running prefills are an unordered set, so the row they add up to
+    must not depend on the order they are visited in."""
+    scheduler, hold = _hold_scheduler(
+        10.0,
+        max_num_batched_tokens=250,
+        max_model_len=2048,
+        long_prefill_token_threshold=200,
+        enable_chunked_prefill=True,
+    )
+    requests = create_requests(num_requests=2, num_tokens=420, req_ids=["a", "b"])
+    for request in requests:
+        scheduler.add_request(request)
+    for _ in range(2):
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {"a": 200, "b": 50}
+        _finish_step(scheduler, output)
+
+    # "a" has 20 tokens left and "b" 320, capped at 200: 220 of the 250 budget.
+    rows = []
+    for chunks in (requests, requests[::-1]):
+        scheduler._prefill_reservations = chunks
+        row = hold.local_row()
+        rows.append((row.work, row.x, row.queued))
+    assert rows == [(1.0, 220.0, 2.0)] * 2
+
+
 @pytest.mark.parametrize("num_spec_tokens", [None, 3])
 def test_full_prefix_hit_excluded(num_spec_tokens: int | None):
     """A full prefix hit leaves 1 token (never deferred): it is not reported as

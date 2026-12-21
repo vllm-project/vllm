@@ -579,9 +579,10 @@ class PrefillHold:
         )
 
     def _prefill_queue(self, chunks: Iterable["Request"]) -> Iterator[int | None]:
-        """Yield queued requests' tokens left to prefill in admission order,
-        then `None` if slots or KV blocks run out."""
-        for req in sorted(chunks, key=lambda r: r.arrival_time):
+        """Yield the tokens each queued request has left to prefill: the
+        running prefills in any order, then the waiting requests in admission
+        order, then `None` if slots or KV blocks run out."""
+        for req in chunks:
             remaining = req.num_tokens - req.num_computed_tokens
             if remaining > 0:
                 yield remaining
