@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from itertools import chain
 
 from typing_extensions import override
@@ -9,7 +9,6 @@ from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.policies.base import (
     CachePolicy,
     ChunkStatus,
-    order_request_keys,
 )
 from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
@@ -92,10 +91,13 @@ class LRUCachePolicy(CachePolicy):
 
     @override
     def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
+        self,
+        key: OffloadKey,
+        chunk: ChunkStatus,
+        position: int | None,
+        req_context: ReqContext,
     ) -> None:
         self.chunks[key] = chunk
-        position = req_context.get_offload_key_position(key)
         if position is None:
             self._next_rank += 1
             self._ranks[key] = (self._next_rank, 0)
@@ -114,11 +116,12 @@ class LRUCachePolicy(CachePolicy):
     def on_request_access(
         self,
         keys: Iterable[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
     ) -> None:
         request_rank = self._get_request_rank(req_context)
         for key in keys:
-            position = req_context.get_offload_key_position(key)
+            position = positions.get(key)
             if position is None or key not in self.chunks:
                 continue
             # All batches share one request rank; later positions precede
@@ -136,14 +139,14 @@ class LRUCachePolicy(CachePolicy):
     @override
     def on_request_finished(
         self,
-        key_groups: Sequence[Sequence[OffloadKey]],
+        keys: Sequence[OffloadKey],
         insertion_only_keys: set[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
         del insertion_only_keys, reused_keys
         self._request_ranks.pop(req_context.req_id, None)
-        self._update_recency(reversed(order_request_keys(key_groups, req_context)))
+        self._update_recency(reversed(keys))
 
     @override
     def clear(self) -> None:
