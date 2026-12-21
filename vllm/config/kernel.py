@@ -669,20 +669,22 @@ class KernelConfig:
       the budget
     """
 
-    b12x_moe_compressed_scales: bool | None = None
-    """Keep FP4 MoE block scales in the compressed scale format (CSF) on the
-    GPU with the B12X MoE backend. B12X expands the routed experts' scales on
+    enable_compressed_scales: bool | None = None
+    """Keep quantized weight scales losslessly compressed in GPU memory, on the
+    kernel backends that support it. The backend expands the scales it needs on
     each call, which saves memory at some latency at higher batch sizes.
 
-    - None: Use the default of each format (default). NVFP4 checkpoints with
-      `csf` scales stay compressed (2.57 GiB less on
-      Qwen3.8-Flash-Next-FP4-Local). MXFP4 E8M0 scales stay uncompressed.
-    - True: Also compress the MXFP4 scales of eligible W4A8 layers at load
-      (3.53 GiB less per rank on GLM-5.3-Flash TP2).
-    - False: Decode NVFP4 `csf` scales at load."""
+    - None: Use the default of each backend (default). The B12X MoE backend
+      keeps NVFP4 `csf` checkpoint scales compressed (2.57 GiB less on
+      Qwen3.8-Flash-Next-FP4-Local). Other scales stay uncompressed.
+    - True: Compress wherever the selected backend supports it. B12X also
+      compresses the MXFP4 scales of eligible W4A8 MoE layers at load (3.53 GiB
+      less per rank on GLM-5.3-Flash TP2).
+    - False: Keep every scale uncompressed. B12X decodes NVFP4 `csf` scales at
+      load."""
 
     b12x_moe_uncompressed_scales: bool = False
-    """Deprecated: use `b12x_moe_compressed_scales=False` instead."""
+    """Deprecated: use `enable_compressed_scales=False` instead."""
 
     @field_validator("moe_backend", mode="before")
     @classmethod
@@ -719,25 +721,26 @@ class KernelConfig:
         return value
 
     @model_validator(mode="after")
-    def _validate_b12x_compressed_scales(self) -> "KernelConfig":
+    def _validate_compressed_scales(self) -> "KernelConfig":
         if not self.b12x_moe_uncompressed_scales:
             return self
-        if self.b12x_moe_compressed_scales:
+        if self.enable_compressed_scales:
             raise ValueError(
                 "b12x_moe_uncompressed_scales conflicts with "
-                "b12x_moe_compressed_scales=True"
+                "enable_compressed_scales=True"
             )
         logger.warning_once(
             "b12x_moe_uncompressed_scales is deprecated. Use "
-            "b12x_moe_compressed_scales=False instead."
+            "enable_compressed_scales=False instead."
         )
         return self
 
-    def b12x_moe_keeps_compressed_scales(self, *, mxfp4: bool) -> bool:
-        """Whether B12X keeps the MoE block scales of this FP4 format in CSF."""
-        if self.b12x_moe_compressed_scales is not None:
-            return self.b12x_moe_compressed_scales
-        return not mxfp4 and not self.b12x_moe_uncompressed_scales
+    def compressed_scales_enabled(self, *, backend_default: bool) -> bool:
+        """Whether a backend keeps its scales compressed, given its default."""
+        if self.enable_compressed_scales is not None:
+            return self.enable_compressed_scales
+        # The deprecated option only turned off the B12X NVFP4 default.
+        return backend_default and not self.b12x_moe_uncompressed_scales
 
     def compile_factors(self, *, include_ir_impls: bool = True) -> CompileFactors:
         """Produces a hash unique to the pass configuration.

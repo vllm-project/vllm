@@ -708,25 +708,26 @@ def test_explicit_b12x_nvfp4_selection(
     "compressed,nvfp4,mxfp4",
     [(None, True, False), (True, True, True), (False, False, False)],
 )
-def test_b12x_compressed_scales_resolve_per_format(
+def test_compressed_scales_resolve_per_backend_default(
     compressed: bool | None, nvfp4: bool, mxfp4: bool
 ) -> None:
-    kernel_config = KernelConfig(b12x_moe_compressed_scales=compressed)
-    assert kernel_config.b12x_moe_keeps_compressed_scales(mxfp4=False) is nvfp4
-    assert kernel_config.b12x_moe_keeps_compressed_scales(mxfp4=True) is mxfp4
+    # B12X keeps NVFP4 `csf` scales compressed by default, and MXFP4 scales not.
+    kernel_config = KernelConfig(enable_compressed_scales=compressed)
+    assert kernel_config.compressed_scales_enabled(backend_default=True) is nvfp4
+    assert kernel_config.compressed_scales_enabled(backend_default=False) is mxfp4
 
 
 def test_b12x_uncompressed_scales_conflicts_with_compressed_scales() -> None:
     with pytest.raises(ValueError, match="conflicts"):
-        KernelConfig(b12x_moe_compressed_scales=True, b12x_moe_uncompressed_scales=True)
+        KernelConfig(enable_compressed_scales=True, b12x_moe_uncompressed_scales=True)
 
 
 @pytest.mark.parametrize(
     "fields,compressed",
     [
         ({}, True),
-        ({"b12x_moe_compressed_scales": True}, True),
-        ({"b12x_moe_compressed_scales": False}, False),
+        ({"enable_compressed_scales": True}, True),
+        ({"enable_compressed_scales": False}, False),
         ({"b12x_moe_uncompressed_scales": True}, False),
     ],
 )
@@ -1889,7 +1890,7 @@ def test_b12x_mxfp4_csf_checkpoint_loading_preserves_generation(
             gpu_memory_utilization=0.5,
             seed=29,
             compilation_config={"cudagraph_capture_sizes": [1, 2, 4]},
-            kernel_config={"b12x_moe_compressed_scales": compressed},
+            kernel_config={"enable_compressed_scales": compressed},
         ) as llm:
             llm.apply_model(check_resident_scales)
             completion = (
@@ -2003,7 +2004,7 @@ def test_b12x_mxfp4_resident_scales_match_plain_scales(
             quant = mxfp4_oracle.make_mxfp4_moe_quant_config(
                 backend, layer.w13_weight_scale, layer.w2_weight_scale
             )
-            kernel_config = KernelConfig(b12x_moe_compressed_scales=compressed)
+            kernel_config = KernelConfig(enable_compressed_scales=compressed)
             with set_current_vllm_config(VllmConfig(kernel_config=kernel_config)):
                 kernel = mxfp4_oracle.make_mxfp4_moe_kernel(
                     quant, config, B12xExperts, backend
