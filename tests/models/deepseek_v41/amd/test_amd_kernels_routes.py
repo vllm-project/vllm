@@ -308,61 +308,60 @@ def test_dense_mxfp8_matches_stock(vllm_config, prefix, n, k, codes, m):
 
 @pytest.mark.parametrize("m", [79, 80, 260, 666])
 def test_wq_b_rope_matches_stock(vllm_config, m):
-    """`wq_b_rope` against the stock wq_b + `rope_insert` on the same MXFP8
-    rows: the same fp8 q and KV cache bytes; None, having launched nothing, at
-    the rows the entry declines (below 80 and 257-287)."""
-    from aiter.ops.shuffle import shuffle_scale_a16w4
-    from amd_kernels.attention import rope_fp8_kv_insert
-
+    """`wq_b_rope` on `norm_dual`'s rows against the stock wq_b + `rope_insert`
+    on them: the same fp8 q and KV cache bytes; None, having launched nothing,
+    at the rows the entry declines (below 80 and 257-287) and on rows without
+    the shuffled scales. The handoff from `norm_dual` under graph replay."""
     from vllm.models.deepseek_v41.amd import akr_attn
 
     gen = torch.Generator(device="cuda").manual_seed(m)
-    wq_b = _mxfp8_linear(vllm_config, 32768, 1280, "model.layers.0.attn.wq_b", 3)
-    x = torch.randn(m, 1280, device="cuda", generator=gen).bfloat16()
-    qr = _codes(x)
-    full = torch.full(((m + 31) // 32 * 32, 40), 127, dtype=torch.uint8, device="cuda")
-    full[:m] = qr.scale
+
+    def randn(*shape):
+        return torch.randn(*shape, device="cuda", generator=gen)
+
     cache = torch.zeros(m // 32 + 4, 32, 512, dtype=torch.float8_e4m3fn, device="cuda")
-    slots = torch.randperm(cache.shape[0] * 32, device="cuda", generator=gen)[:m]
     layer = types.SimpleNamespace(
-        wq_b=wq_b,
+        wq_b=_mxfp8_linear(vllm_config, 32768, 1280, "model.layers.0.attn.wq_b", 3),
+        indexer=None,
+        q_lora_rank=1280,
         n_local_heads=64,
         head_dim=512,
-        rotary_emb=types.SimpleNamespace(
-            cos_sin_cache=torch.randn(4096, 64, device="cuda", generator=gen)
-        ),
+        eps=1e-6,
+        q_norm=types.SimpleNamespace(weight=(1 + 0.1 * randn(1280)).bfloat16()),
+        kv_norm=types.SimpleNamespace(weight=(1 + 0.1 * randn(512)).bfloat16()),
+        rotary_emb=types.SimpleNamespace(cos_sin_cache=randn(4096, 64)),
         swa_cache_layer=types.SimpleNamespace(prefix="swa", kv_cache=cache),
         _flashinfer_fp8_kv_scale=torch.ones(1, device="cuda"),
         _flashinfer_fp8_q_scale_inv=torch.ones(1, device="cuda"),
     )
+    handle = akr_attn._prepare_wq_b_rope(layer)
+    assert not isinstance(handle, str), handle
     layer.akr = types.SimpleNamespace(
-        wq_b_rope=akr_attn._prepare_wq_b_rope(layer),
-        wq_b_rope_scale=(qr.data, shuffle_scale_a16w4(full, 1, False)),
+        norm_dual=None, wq_b_rope=handle, rope_insert=True
     )
-    assert not isinstance(layer.akr.wq_b_rope, str), layer.akr.wq_b_rope
-    kv = torch.randn(m, 512, device="cuda", generator=gen).bfloat16()
+    x = randn(m, 1280 + 512).bfloat16()
+    qr, kv = akr_attn.norm_dual(layer, x)
     positions = torch.randint(0, 4096, (m,), device="cuda", generator=gen)
+    slots = torch.randperm(cache.shape[0] * 32, device="cuda", generator=gen)[:m]
     md = {"swa": types.SimpleNamespace(slot_mapping=slots)}
+    plain = akr_routes.quant_activation(qr.data, qr.scale, qr.orig_dtype)
+    assert akr_attn.wq_b_rope_insert(layer, plain, kv, positions, md) is None
     q_fp8 = akr_attn.wq_b_rope_insert(layer, qr, kv, positions, md)
     assert (q_fp8 is not None) == (80 <= m <= 256 or m >= 288)
     if q_fp8 is None:
         return
-    q, _ = wq_b(qr)
-    ref_q = torch.empty_like(q_fp8)
-    ref_cache = torch.zeros_like(cache)
-    rope_fp8_kv_insert(
-        q.view(m, 64, 512),
-        kv,
-        ref_q,
-        ref_cache,
-        slots,
-        positions,
-        layer.rotary_emb.cos_sin_cache,
-        layer._flashinfer_fp8_kv_scale,
-        layer._flashinfer_fp8_q_scale_inv,
+    q = layer.wq_b(qr)[0].view(m, 64, 512)
+    got = (q_fp8, cache.clone())
+    cache.zero_()
+    ref = (akr_attn.rope_insert(layer, q, kv, positions, md), cache)
+    for a, b in zip(got, ref):
+        assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    _check_replay(
+        lambda: akr_attn.wq_b_rope_insert(
+            layer, *akr_attn.norm_dual(layer, x), positions, md
+        ).view(torch.uint8),
+        x.normal_,
     )
-    assert torch.equal(q_fp8.view(torch.uint8), ref_q.view(torch.uint8))
-    assert torch.equal(cache.view(torch.uint8), ref_cache.view(torch.uint8))
 
 
 def _attn(vllm_config, seed):

@@ -20,12 +20,13 @@ Routes:
   fp8 cast in its epilogue, then the KV RoPE + fp8 SWA insert
   (`attention.mxfp8_q_rope_fp8_kv_insert`); replaces `wq_b` + `rope_insert`
   where it serves. `norm_dual` then also writes the scales in the GEMM's
-  shuffled layout.
+  shuffled layout, carried with its rows (`ShuffledScaleActivation`).
 
 Every function returns None (or False) without any work done where the route
 does not serve the call, and the caller runs the stock code.
 """
 
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -55,6 +56,16 @@ INPUT_ROUTES = (
 _ROUTES = (*INPUT_ROUTES, "indexer", "sparse_mla", "wo_a", "wo_b")
 
 
+@dataclass(slots=True)
+class ShuffledScaleActivation(QuantizedActivation):
+    """`norm_dual`'s MXFP8 rows that also carry their E8M0 scales in the
+    shuffled layout route `wq_b_rope`'s GEMM reads
+    (`[ceil(rows / 32) * 32, K / 32]`). Every other consumer takes it as the
+    plain `QuantizedActivation` it is."""
+
+    scale_shuffled: torch.Tensor
+
+
 class LayerState:
     """`DeepseekV41ROCMAiterMLAAttention.akr`: per-layer state of the attention
     routes (this module's, `akr_indexer`'s and `akr_mla`'s), bound at load."""
@@ -67,8 +78,6 @@ class LayerState:
             layer._plain_fp8_kv and not layer.use_pcp and ROUTES.on("wq_b_rope")
         )
         self.wq_b_rope: Any = None  # the prepared handle, bound at load
-        # (codes, shuffled scales) of this step's `norm_dual` call
-        self.wq_b_rope_scale: tuple[torch.Tensor, torch.Tensor] | None = None
         # both wq_b linears take MXFP8 input (decided on the first call)
         self.norm_dual: bool | None = None
         self.dense_gemm: Any = None  # fused wq_a + wkv
@@ -184,8 +193,12 @@ def norm_dual(layer, qr_kv: torch.Tensor):
             (padded, layer.q_lora_rank // 32), dtype=torch.uint8, device=qr_kv.device
         )
     codes, scale, kv_out = rmsnorm_dual_mxfp8(*args, scale=scale, **kw)
-    st.wq_b_rope_scale = (codes, kw["scale_shuffled"]) if kw else None
-    return quant_activation(codes, scale, qr_kv.dtype), kv_out
+    qr = quant_activation(codes, scale, qr_kv.dtype)
+    if kw:
+        qr = ShuffledScaleActivation(
+            codes, scale, qr.orig_dtype, qr.orig_shape, qr.quant_key, **kw
+        )
+    return qr, kv_out
 
 
 # ---------------------------------------------------------------- kv_score
@@ -339,14 +352,10 @@ def rope_insert(layer, q, kv, positions, attn_metadata) -> torch.Tensor | None:
 def wq_b_rope_insert(layer, qr, kv, positions, attn_metadata) -> torch.Tensor | None:
     """fp8 q `[T, H, D]` from `norm_dual`'s MXFP8 rows, having inserted the fp8
     KV rows; None for the stock wq_b + `_fused_qnorm_rope_kv_insert`."""
-    st = layer.akr
-    handle, sh = st.wq_b_rope, st.wq_b_rope_scale
-    st.wq_b_rope_scale = None
+    handle = layer.akr.wq_b_rope
     if (
         handle is None
-        or sh is None
-        or not isinstance(qr, QuantizedActivation)
-        or sh[0] is not qr.data
+        or not isinstance(qr, ShuffledScaleActivation)
         or not decode_rows(qr.data.shape[0])
     ):
         return None
@@ -368,7 +377,7 @@ def wq_b_rope_insert(layer, qr, kv, positions, attn_metadata) -> torch.Tensor | 
     )
     args = (
         qr.data,
-        sh[1],
+        qr.scale_shuffled,
         kv,
         q_fp8,
         cache,
