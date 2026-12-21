@@ -272,6 +272,10 @@ class EPLBConfig:
 
     The file must have been written by `save_placement_path` on a model with
     the same topology (num_moe_layers, num_physical_experts).
+
+    Works with every model, unlike `initial_placement`: the experts load in the
+    default placement and are moved once at start-up. `rebalance=False` then
+    keeps them there. The two options cannot be combined.
     """
 
     save_placement_path: str | None = None
@@ -279,7 +283,7 @@ class EPLBConfig:
     If set, write the current physical_to_logical_map to this path after every
     rearrangement.  The most recent rearrangement overwrites the previous file.
     Use in a short profiling run to capture a good placement, then pass the
-    result to `init_placement_path` in the serving run.
+    result to `init_placement_path` in the serving run. Needs `rebalance=True`.
     """
 
     enable_migration_batching: bool = False
@@ -303,6 +307,16 @@ class EPLBConfig:
             raise ValueError(
                 "use_async must be False with the evenmoe EPLB policy: the "
                 "balancer plans synchronously on the caller's thread."
+            )
+        if self.initial_placement is not None and self.init_placement_path is not None:
+            raise ValueError(
+                "initial_placement and init_placement_path both set the "
+                "placement the experts start from; set only one."
+            )
+        if self.save_placement_path is not None and not self.rebalance:
+            raise ValueError(
+                "save_placement_path is written after a rearrangement, and "
+                "rebalance=False never rearranges."
             )
         if not self.l2_algorithm:
             self.l2_algorithm = envs.VLLM_EVENMOE_L2_ALGORITHM
@@ -937,6 +951,7 @@ class ParallelConfig:
             self.eplb_config.num_redundant_experts,
             ep_size=self._expert_parallel_size,
             num_logical_experts=num_logical_experts,
+            rebalance=self.eplb_config.rebalance,
         )
         if reason is not None:
             # The reason comes from the balancer: which deployments a
@@ -965,12 +980,7 @@ class ParallelConfig:
             num_logical_experts: The number of logical experts from the model.
 
         """
-        # The EP group spans the TP x PCP x DP ranks.
-        ep_size = (
-            self.tensor_parallel_size
-            * self.prefill_context_parallel_size
-            * self.data_parallel_size
-        )
+        ep_size = self._expert_parallel_size
         if self.enable_eplb and self.eplb_config.initial_placement is not None:
             from vllm.distributed.eplb import initial_placement
 
@@ -980,6 +990,10 @@ class ParallelConfig:
             redundant = plan.num_redundant_experts(num_logical_experts, ep_size)
             if self.eplb_config.num_redundant_experts is None:
                 self.eplb_config.num_redundant_experts = redundant
+                if self.eplb_config.l2_algorithm:
+                    self._decide_l2_applicability(
+                        num_logical_experts=num_logical_experts
+                    )
             elif self.eplb_config.num_redundant_experts != redundant:
                 raise ValueError(
                     f"EPLB initial_placement {plan.path} needs "

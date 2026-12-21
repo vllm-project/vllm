@@ -1985,6 +1985,7 @@ def l2_inapplicable_reason(
     *,
     ep_size: int | None = None,
     num_logical_experts: int | None = None,
+    rebalance: bool = True,
 ) -> str | None:
     """Why the named policy cannot act on this deployment, or None.
 
@@ -2002,6 +2003,10 @@ def l2_inapplicable_reason(
     experts to all split evenly across ranks) can state it before the server
     starts. EvenMoE skips the checks that need a value left at None, so the
     answer is never wrong for being asked early -- only less complete.
+
+    `rebalance` is `EPLBConfig.rebalance`. False pins the initial placement, so
+    a pipeline that routes by what its own planner publishes with each new
+    placement has nothing to route by.
 
     Answered from the env switch rather than from a built layer because this
     runs during configuration validation, before any model exists. A layer
@@ -2034,6 +2039,11 @@ def l2_inapplicable_reason(
             return (
                 f"{algorithm!r} requires placement policy {required!r}, but "
                 f"VLLM_EVENMOE_L1_ALGORITHM selects {selected!r}"
+            )
+        if not rebalance:
+            return (
+                f"{algorithm!r} routes by the placements {required!r} plans "
+                "while serving, but rebalance=False keeps the initial one"
             )
     from vllm.model_executor.layers.fused_moe.shared_expert_fusion import (
         shared_expert_fusion_enabled,

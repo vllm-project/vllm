@@ -296,8 +296,8 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing: `"default"`, `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) or `"evenmoe"` (EvenMoE, formerly MoE Load Balancer; see below) | `"default"` |
 | `l2_algorithm` | EvenMoE replica-routing expression (only with `policy: "evenmoe"`); empty keeps vLLM's built-in replica choice | `""` |
-| `init_placement_path` | Load a saved expert placement at start-up instead of the trivial layout | `null` |
-| `save_placement_path` | Save the expert placement to this path after every rearrangement | `null` |
+| `init_placement_path` | Start from an expert placement written by `save_placement_path`, moving the loaded experts into it; cannot be combined with `initial_placement` | `null` |
+| `save_placement_path` | Save the expert placement to this path after every rearrangement; needs `rebalance: true` | `null` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
@@ -369,7 +369,10 @@ vllm serve deepseek-ai/DeepSeek-V3 \
 `use_async` must be `false` with this policy: the balancer plans synchronously on the caller's
 thread. To fit a placement once and serve with it held, run a short profiling serve with
 `"save_placement_path": "/path/placement.pt"` and start production with
-`"init_placement_path": "/path/placement.pt"` and a `step_interval` that is never reached.
+`"init_placement_path": "/path/placement.pt"` and `"rebalance": false`. Unlike the
+[`initial_placement` plan](#static-expert-placement), the checkpoint works with every model: the experts
+load in the default placement and are then moved. `ultraep` re-plans while serving and needs
+`"rebalance": true`.
 
 Tuning knobs for the online UltraEP refresh (all read through `vllm.envs`):
 

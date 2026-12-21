@@ -12,6 +12,7 @@ may only change *which physical replica* serves a token, never which logical
 expert the router chose.
 """
 
+import numpy as np
 import pytest
 import torch
 
@@ -543,6 +544,54 @@ def test_l2_applicability_is_decided_on_the_config_the_run_uses(monkeypatch):
     # disable that never applied to any run.
     idle = ParallelConfig(eplb_config=EPLBConfig(l2_algorithm="ultraep"))
     assert idle.eplb_config.l2_algorithm == "ultraep"
+
+
+def test_l2_applicability_waits_for_the_placement_plan(monkeypatch, tmp_path):
+    """An `initial_placement` plan sets the redundancy, so reading it settles
+    whether an L2 policy has replicas to choose between."""
+    from vllm.config.parallel import EPLBConfig, ParallelConfig
+
+    monkeypatch.setenv("VLLM_EVENMOE_L1_ALGORITHM", "ultraep")
+    plan = tmp_path / "plan.npz"
+    np.savez(plan, phys2log=np.arange(256)[None], layer_ids=[0], world_size=2)
+    config = ParallelConfig(
+        data_parallel_size=2,
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(initial_placement=str(plan), l2_algorithm="ultraep"),
+    )
+    assert config.eplb_config.l2_algorithm == "ultraep"
+    config.compute_eplb_num_redundant_experts(num_logical_experts=256)
+    assert config.eplb_config.num_redundant_experts == 0
+    assert config.eplb_config.l2_algorithm == ""
+
+
+def _resolved_l2(algorithm: str, rebalance: bool = True, **topology) -> str:
+    """The L2 expression a run with two redundant experts ends up with."""
+    from vllm.config.parallel import EPLBConfig, ParallelConfig
+
+    config = ParallelConfig(
+        **topology,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(
+            l2_algorithm=algorithm, num_redundant_experts=2, rebalance=rebalance
+        ),
+    )
+    return config.eplb_config.l2_algorithm
+
+
+def test_a_held_placement_has_no_ultraep_plan_to_route_by(monkeypatch):
+    """`ultraep` routes by the quota its planner publishes with every placement
+    it plans while serving. rebalance=False plans none, while `lplb` only needs
+    the replicas to be there."""
+    monkeypatch.setenv("VLLM_EVENMOE_L1_ALGORITHM", "ultraep")
+    assert _resolved_l2("ultraep", data_parallel_size=2) == "ultraep"
+    assert _resolved_l2("ultraep", rebalance=False, data_parallel_size=2) == ""
+
+    monkeypatch.setenv("VLLM_EVENMOE_L1_ALGORITHM", "auto")
+    assert _resolved_l2("lplb", rebalance=False, data_parallel_size=2) == "lplb"
 
 
 def test_placement_commit_refreshes_policy_state():

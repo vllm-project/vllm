@@ -755,11 +755,16 @@ class EplbState:
         # A policy whose placement before any statistics is its own layout
         # supplies it here, and it is installed exactly as a checkpoint is:
         # by moving the loaded weights (see `_install_initial_placement`).
-        # A checkpoint takes precedence -- it is the placement the operator
-        # asked for. Optional hook, like `wants_per_rank_weight` below: the
-        # built-in policies have no layout of their own and keep the trivial one.
+        # A checkpoint or an `EPLBConfig.initial_placement` plan takes
+        # precedence -- it is the placement the operator asked for. Optional
+        # hook, like `wants_per_rank_weight` below: the built-in policies have
+        # no layout of their own and keep the trivial one.
         initial_placement = getattr(self.policy, "initial_placement", None)
-        if pending_init_p2l is None and initial_placement is not None:
+        if (
+            pending_init_p2l is None
+            and initial_map is None
+            and initial_placement is not None
+        ):
             ep_size = get_ep_group().world_size
             num_nodes = get_node_count()
             if ep_size % num_nodes != 0:
@@ -806,7 +811,7 @@ class EplbState:
 
         communicator: EplbCommunicator | None = None
         expert_buffer: list[torch.Tensor] | None = []
-        if eplb_config.rebalance:
+        if eplb_config.rebalance or pending_init_p2l is not None:
             backend = eplb_config.communicator
             assert backend is not None, (
                 "EPLB communicator backend must be set by ParallelConfig"
@@ -817,14 +822,19 @@ class EplbState:
                 else [torch.empty_like(w) for w in model.expert_weights[0]]
             )
             communicator = self.create_model_communicator(
-                group_coordinator=get_eplb_group(),
+                # The EPLB group exists only when rebalancing. Without it, the
+                # one move into the initial placement uses the EP group: no
+                # forward pass is running yet.
+                group_coordinator=(
+                    get_eplb_group() if eplb_config.rebalance else get_ep_group()
+                ),
                 model=model,
                 expert_buffer=expert_buffer,
             )
             expert_buffer = communicator.owned_expert_buffer or expert_buffer
             # Compile the copy-back kernels now rather than mid-serving.
             copy_rows(model.expert_weights[0], [0], model.expert_weights[0], [0])
-        else:
+        if not eplb_config.rebalance:
             # A static placement: nothing is recorded and nothing moves.
             self._update_layer_should_record()
         assert expert_buffer is not None
@@ -859,6 +869,10 @@ class EplbState:
         # is actually on the device.
         if pending_init_p2l is not None:
             self._install_initial_placement(model_state, pending_init_p2l)
+            if not eplb_config.rebalance:
+                # Nothing moves after this.
+                model_state.communicator = None
+                model_state.expert_buffer = []
 
         # Optional: hand L2 replica choice to EvenMoE.  A no-op
         # unless an L2 algorithm is configured, in which case vLLM's fused
@@ -901,13 +915,14 @@ class EplbState:
                 # placement mid-run has to move weight to match it, and that is
                 # this file's machinery, not something a policy brings its own
                 # copy of -- see EvenMoeRoutingRuntime._commit_placement_weights.
-                expert_buffer=expert_buffer,
-                communicator=communicator,
+                expert_buffer=model_state.expert_buffer,
+                communicator=model_state.communicator,
                 # A step interval that the run can actually reach means the
                 # placement will be re-planned, which is the case a captured
                 # graph cannot follow when the policy keeps solver state.
                 rearranges=(
-                    self.expert_rearrangement_step_interval
+                    eplb_config.rebalance
+                    and self.expert_rearrangement_step_interval
                     < _REARRANGEMENT_EFFECTIVELY_DISABLED
                 ),
             )
@@ -931,7 +946,7 @@ class EplbState:
         move makes every slot claim an expert it does not hold. That is invisible
         to a throughput benchmark -- the run is exactly as fast, only the text is
         wrong -- so it is done here rather than being left to the periodic
-        rearrangement, which `step_interval` may disable.
+        rearrangement, which `step_interval` or `rebalance` may disable.
 
         Args:
             model_state: The model whose experts should be moved.
@@ -940,6 +955,7 @@ class EplbState:
 
         """
         ep_group = get_ep_group().device_group
+        assert model_state.communicator is not None
         rearrange_expert_weights_inplace(
             model_state.physical_to_logical_map,
             target_physical_to_logical_map,
