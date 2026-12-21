@@ -1273,6 +1273,8 @@ class Platform:
             if (
                 narrow_row
                 and not pad_mamba
+                # A pipeline stage sees only its own layers.
+                and parallel_config.pipeline_parallel_size == 1
                 and all(layout.is_block_outermost for layout in layouts)
             ):
                 # Round down instead if the MLA pages one step lower still hold the

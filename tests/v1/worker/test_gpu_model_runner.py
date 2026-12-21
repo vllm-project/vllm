@@ -462,19 +462,20 @@ def test_xpu_gdn_rounding_rejected_by_a_sibling_backend_raises(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("backends", "num_spec_tokens", "num_mla", "block_size", "mamba_page_size_padded"),
+    ("backends", "num_spec_tokens", "num_mla", "pp_size", "block_size", "padded"),
     [
         # Without draft tokens the 528-byte row keeps the padded 656-byte estimate.
-        ([_mock_backend([64])], 0, 1, 3328, 3328 * 656),
-        ([_mock_backend([64]), KpoolTailBackend], 0, 1, 3328, 3328 * 656),
+        ([_mock_backend([64])], 0, 1, 1, 3328, True),
+        ([_mock_backend([64]), KpoolTailBackend], 0, 1, 1, 3328, True),
         # KPOOL_TAIL supports only BLHNC, which packs Mamba states unpadded.
-        ([_mock_backend([64]), KpoolTailBackend], 1, 1, 4224, None),
+        ([_mock_backend([64]), KpoolTailBackend], 1, 1, 1, 4224, False),
         # 13 rows of 4096 tokens hold 12 of the 34 states, a group of three.
-        ([_mock_backend([64]), KpoolTailBackend], 1, 13, 4096, None),
+        ([_mock_backend([64]), KpoolTailBackend], 1, 13, 1, 4096, False),
+        ([_mock_backend([64]), KpoolTailBackend], 1, 13, 2, 4224, False),
     ],
 )
 def test_hybrid_mla_block_alignment(
-    monkeypatch, backends, num_spec_tokens, num_mla, block_size, mamba_page_size_padded
+    monkeypatch, backends, num_spec_tokens, num_mla, pp_size, block_size, padded
 ):
     monkeypatch.setattr(
         Platform, "_find_non_ssm_backends", classmethod(lambda cls, c: backends)
@@ -512,13 +513,16 @@ def test_hybrid_mla_block_alignment(
     vllm_config.speculative_config = SimpleNamespace(
         num_speculative_tokens=num_spec_tokens, prefill_skip_draft_verification=True
     )
+    vllm_config.parallel_config.pipeline_parallel_size = pp_size
 
     Platform._align_hybrid_block_size(vllm_config, backends[0])
 
     assert vllm_config.cache_config.block_size == block_size
-    assert vllm_config.cache_config.mamba_page_size_padded == mamba_page_size_padded
+    assert vllm_config.cache_config.mamba_page_size_padded == (
+        block_size * 656 if padded else None
+    )
     assert vllm_config.cache_config.packed_attn_page_size == (
-        None if mamba_page_size_padded else block_size * 528
+        None if padded else block_size * 528
     )
 
 
