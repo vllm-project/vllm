@@ -12,6 +12,8 @@ may only change *which physical replica* serves a token, never which logical
 expert the router chose.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -867,6 +869,70 @@ def test_replica_routing_sees_every_replica_not_just_the_local_one():
     assert st.requires_rank_dispatch_map
     st_snapshot = st._snapshot(_layer_state(st), 0)
     assert int(st_snapshot.logical_to_physical_count[0]) == 1
+
+
+def test_a_routing_policy_picks_replicas_before_megamoe_staging(monkeypatch):
+    """MegaMoE picks replicas itself while it stages its inputs, by a hash. A
+    routing policy has to pick them first, and staging must then leave the
+    physical ids it is handed alone."""
+    from vllm.model_executor.layers.fused_moe import deep_gemm_mega_moe
+    from vllm.model_executor.layers.fused_moe.router import base_router
+
+    experts = deep_gemm_mega_moe.DeepGemmMegaMoEExperts.__new__(
+        deep_gemm_mega_moe.DeepGemmMegaMoEExperts
+    )
+    torch.nn.Module.__init__(experts)
+    experts.prefix = "model.layers.3.mlp.experts"
+    experts.max_num_tokens = 4
+    experts.num_shared_experts = 0
+    experts.shared_spec = None
+    experts.weight_format = deep_gemm_mega_moe.MEGA_MOE_MXFP4
+    experts.capture_fn = None
+    experts._kernel_kwargs = {}
+    experts._block_m_from_mean_tokens = False
+    experts.eplb_state = SimpleNamespace(
+        logical_to_physical_map=torch.empty(1),
+        logical_replica_count=torch.empty(1),
+        expert_load_view=torch.empty(1),
+        should_record_tensor=torch.empty(1),
+        num_unpadded_tokens_tensors=[torch.tensor(2)],
+    )
+    monkeypatch.setattr(experts, "_synchronize_first_launch", lambda: None)
+    monkeypatch.setattr(
+        experts,
+        "get_symm_buffer",
+        lambda: SimpleNamespace(
+            x=torch.empty(4, 8),
+            x_sf=torch.empty(4, 1),
+            topk_idx=torch.empty(4, 2),
+            topk_weights=torch.empty(4, 2),
+        ),
+    )
+    monkeypatch.setattr("vllm.utils.deep_gemm._import_deep_gemm", SimpleNamespace)
+
+    physical_ids = torch.tensor([[5, 6], [7, 4]])
+    monkeypatch.setattr(
+        "vllm.distributed.eplb.evenmoe_runtime.get_evenmoe_routing", object
+    )
+    monkeypatch.setattr(
+        base_router,
+        "eplb_map_to_physical_and_record",
+        lambda topk_ids, **kwargs: physical_ids,
+    )
+    staged = {}
+
+    class StagingReached(Exception):
+        pass
+
+    def stage(hidden_states, topk_weights, topk_ids, *args, eplb_state, **kwargs):
+        staged.update(topk_ids=topk_ids, eplb_state=eplb_state)
+        raise StagingReached
+
+    monkeypatch.setattr(deep_gemm_mega_moe, "prepare_megamoe_inputs", stage)
+    with pytest.raises(StagingReached):
+        experts(torch.empty(2, 8), torch.empty(2, 2), torch.tensor([[1, 2], [3, 0]]))
+    assert staged["topk_ids"] is physical_ids
+    assert staged["eplb_state"] is None
 
 
 def test_ultraep_quota_and_candidates_reach_the_snapshot_only_when_set():
