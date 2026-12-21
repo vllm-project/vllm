@@ -10,7 +10,7 @@ from typing import cast
 from unittest.mock import Mock
 
 import pytest
-from transformers import DiffusionGemmaConfig, PreTrainedConfig
+from transformers import DeepseekV3Config, DiffusionGemmaConfig, PreTrainedConfig
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 
 from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
@@ -542,14 +542,8 @@ def test_transformers_heterogeneous_config_is_resolved_per_layer():
 
 def test_heterogeneous_mla_config_is_resolved_per_layer():
     """An MLA layer caches its own latent, so its rank sizes its KV rows."""
-    hf_config = _HeterogeneousConfig(
-        per_layer={"kv_lora_rank": [512, 512, 256]},
-        num_hidden_layers=3,
-        hidden_size=64,
-        num_attention_heads=8,
-        qk_nope_head_dim=128,
-        qk_rope_head_dim=64,
-        v_head_dim=128,
+    hf_config = DeepseekV3Config(
+        num_hidden_layers=3, per_layer_config={2: {"kv_lora_rank": 256}}
     )
 
     arch = ModelArchConfigConvertorBase(hf_config, hf_config).convert()

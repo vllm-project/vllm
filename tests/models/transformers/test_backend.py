@@ -968,8 +968,10 @@ def test_attention_dispatch_is_required():
         Base._create_attention_instances(model)
 
 
-@pytest.mark.parametrize("kv_lora_ranks", [(32, 32), (16, 32)])
-def test_mla_layers_use_their_own_dims(monkeypatch, kv_lora_ranks):
+@pytest.mark.parametrize(
+    "kv_lora_ranks,windows", [((32, 32), [None, None]), ((16, 32), [None, 4])]
+)
+def test_mla_layers_use_their_own_dims(monkeypatch, kv_lora_ranks, windows):
     """The model-wide config only describes a layer if every layer is the same."""
     modules, attention_fusers, fusers = {}, {}, {}
     for i, rank in enumerate(kv_lora_ranks):
@@ -986,7 +988,9 @@ def test_mla_layers_use_their_own_dims(monkeypatch, kv_lora_ranks):
         attention_fusers[i] = (prefix, AttentionFuser.match(None, attention))
         fusers[prefix] = [MLAFuser.match(trace(attention), attention)]
     text_config = model.config
-    text_config.layer_types = ["full_attention", "sliding_attention"]
+    text_config.layer_types = [
+        "sliding_attention" if window else "full_attention" for window in windows
+    ]
     text_config.sliding_window = 4
     # Stands in for `MLAAttention`, recording what each layer is built with.
     monkeypatch.setattr(base, "MLAAttention", SimpleNamespace)
@@ -1016,7 +1020,7 @@ def test_mla_layers_use_their_own_dims(monkeypatch, kv_lora_ranks):
         (layer.kv_lora_rank, layer.qk_nope_head_dim, layer.v_head_dim)
         for layer in layers
     ] == [(rank, rank // 2, rank // 2) for rank in kv_lora_ranks]
-    assert [layer.sliding_window for layer in layers] == [None, 4]
+    assert [getattr(layer, "sliding_window", None) for layer in layers] == windows
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)

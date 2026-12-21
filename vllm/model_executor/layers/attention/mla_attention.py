@@ -535,6 +535,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.sliding_window = sliding_window
         self.num_kv_heads = 1
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.mla_dims = MLADims.from_layer(self)
 
         if cache_config is not None:
             kv_cache_dtype: CacheDType | str = cache_config.cache_dtype
@@ -573,7 +574,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 use_sparse=use_sparse,
                 num_heads=self.num_heads,
                 has_sliding_window=sliding_window is not None,
-                mla_dims=MLADims.from_layer(self),
+                mla_dims=self.mla_dims,
             )
 
         normalized_kv_cache_dtype = _canonicalize_sparse_mla_kv_cache_dtype(
