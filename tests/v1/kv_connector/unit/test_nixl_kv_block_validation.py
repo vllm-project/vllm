@@ -86,8 +86,16 @@ class CopyingFakeNixlWrapper(FakeNixlWrapper):
         return handle
 
     def make_prepped_xfer(
-        self, xfer_type, local, local_ids, remote, remote_ids, notif_msg=None
+        self,
+        xfer_type: str,
+        local_xfer_side_handle: int,
+        local_block_descs_ids: list[int],
+        remote_xfer_side_handle: int,
+        remote_block_descs_ids: list[int],
+        notif_msg: bytes | None = None,
     ) -> int:
+        local, local_ids = local_xfer_side_handle, local_block_descs_ids
+        remote, remote_ids = remote_xfer_side_handle, remote_block_descs_ids
         handle = super().make_prepped_xfer(
             xfer_type, local, local_ids, remote, remote_ids, notif_msg
         )
