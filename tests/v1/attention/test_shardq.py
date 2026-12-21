@@ -376,6 +376,10 @@ def test_build_shardq_split_requires_long_mean_context(
         model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=2048)),
     )
     assert (build_shardq_split(metadata, vllm_config) is not None) == expected
+    # A caller's floor only raises the configured one.
+    lowered = build_shardq_split(metadata, vllm_config, min_avg_context=1)
+    assert (lowered is not None) == expected
+    assert build_shardq_split(metadata, vllm_config, min_avg_context=65536) is None
 
 
 @pytest.mark.parametrize(
@@ -573,6 +577,42 @@ def test_indexer_build_survives_next_build(monkeypatch):
     torch.accelerator.synchronize()
     for got, want in zip(queued, expected):
         torch.testing.assert_close(got.cpu(), want)
+
+
+@pytest.mark.parametrize("layer_floor,split", [(4096, True), (8192, False)])
+def test_indexer_build_applies_layer_min_avg_context(monkeypatch, layer_floor, split):
+    """A layer's shardq_min_avg_context raises the builder's mean-context floor."""
+    from vllm.v1.attention.backends.mla.indexer import (
+        DeepseekV32IndexerMetadataBuilder,
+    )
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    device = torch.device("cuda")
+    config = create_vllm_config(max_model_len=8192)
+    config.model_config.hf_text_config.index_topk = 2048
+    config.attention_config.sparse_mla_shard_q_min_tokens = 1024
+    config.attention_config.sparse_mla_shard_q_min_avg_context = None
+    config.compilation_config.static_forward_context = {
+        "indexer": SimpleNamespace(use_shardq=True, shardq_min_avg_context=layer_floor)
+    }
+    monkeypatch.setattr(
+        shardq, "get_tp_group", lambda: SimpleNamespace(world_size=2, rank_in_group=0)
+    )
+    builder = DeepseekV32IndexerMetadataBuilder(
+        kv_cache_spec=MLAAttentionSpec(
+            block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+        ),
+        layer_names=["indexer"],
+        vllm_config=config,
+        device=device,
+        block_table_width=128,
+    )
+    step = create_common_attn_metadata(
+        BatchSpec(seq_lens=[8192, 4096], query_lens=[3000, 1200]), 64, device
+    )
+    prefill = builder.build(0, step).prefill
+    assert prefill is not None
+    assert (prefill.shardq_gather_indices is not None) == split
 
 
 def _check_builder_shardq_route(rank, world, port, hisparse=False):

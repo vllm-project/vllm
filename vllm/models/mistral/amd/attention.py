@@ -10,7 +10,7 @@ from transformers import PreTrainedConfig
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -37,6 +37,23 @@ from vllm.v1.attention.backends.mla.index_group import (
 
 class _MistralMLA(MLAAttention):
     supports_pcp_dcp: ClassVar[bool] = True
+
+
+# Below this mean context the top-k exchange costs more than the split saves.
+_INDEXER_SHARDQ_MIN_AVG_CONTEXT = 13312
+
+
+def _indexer_only_shardq(vllm_config: VllmConfig, attn: MLAAttention) -> bool:
+    parallel = vllm_config.parallel_config
+    cudagraph_mode = vllm_config.compilation_config.cudagraph_mode or CUDAGraphMode.NONE
+    return (
+        not attn.use_shardq
+        and vllm_config.attention_config.sparse_mla_shard_q
+        and parallel.tensor_parallel_size > 1
+        and parallel.decode_context_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and cudagraph_mode.mixed_mode() != CUDAGraphMode.FULL
+    )
 
 
 class MistralMLAAttention(nn.Module):
@@ -170,6 +187,11 @@ class MistralMLAAttention(nn.Module):
             sliding_window=sliding_window,
             shardq_eligible=not non_causal,
         )
+        if self.indexer is not None and _indexer_only_shardq(vllm_config, self.attn):
+            # Attention stays head-sharded: only the indexer takes the ShardQ split.
+            k_cache = self.indexer.k_cache
+            k_cache.use_shardq = k_cache.gather_shardq_topk = True
+            k_cache.shardq_min_avg_context = _INDEXER_SHARDQ_MIN_AVG_CONTEXT
 
     def _project_qkv(
         self,
