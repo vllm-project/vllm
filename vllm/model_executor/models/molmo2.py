@@ -747,17 +747,11 @@ def _prepare_molmo2_pooling(
     else:
         query = to_pool.mean(-2, keepdim=True)
 
-    row_valid = valid.any(-1)
-    # Rows with no valid patch (CUDA graph padding) would NaN under a
-    # fully-masked attention row; let them attend to everything instead and
-    # mask their output afterwards via `row_valid`.
-    attn_valid = valid | ~row_valid.unsqueeze(-1)
-
     return (
         to_pool,
         query,
-        attn_valid.reshape(-1, 1, 1, pool_size),
-        row_valid,
+        valid.reshape(-1, 1, 1, pool_size),
+        valid.any(-1),
     )
 
 
@@ -887,6 +881,10 @@ class Molmo2VisionBackbone(nn.Module, SupportsQuant):
             masked_average=self.adapter_config.pooling_attention_mask,
         )
         attn_mask = valid if self.adapter_config.pooling_attention_mask else None
+
+        if not filter_valid and attn_mask is not None:
+            # Graph padding must not create fully masked attention rows.
+            attn_mask = attn_mask | ~valid_token.reshape(-1, 1, 1, 1)
 
         pooled_features = self.image_pooling_2d(query, to_pool, attn_mask=attn_mask)
         pooled_features = pooled_features.reshape(
@@ -2597,13 +2595,11 @@ class Molmo2ForConditionalGeneration(
         device = self.vision_backbone.device
         pixel_values = mm_kwargs["pixel_values"].to(device, non_blocking=True)
         token_pooling = mm_kwargs["image_token_pooling"].to(device, non_blocking=True)
-        raw_image_tokens = mm_kwargs["image_tokens"]
-        patch_positions = (
-            (raw_image_tokens == self.img_patch_id)
-            .nonzero(as_tuple=True)[0]
-            .to(device, non_blocking=True)
-        )
-        image_tokens = raw_image_tokens.to(device, non_blocking=True)
+        image_tokens = mm_kwargs["image_tokens"].to(device, non_blocking=True)
+        # Each unpadded pooling row corresponds to one patch token.
+        patch_positions = torch.nonzero_static(
+            image_tokens == self.img_patch_id, size=token_pooling.shape[0]
+        ).flatten()
         return EncoderCudaGraphReplayBuffers(
             values={
                 "pixel_values": pixel_values,
@@ -2631,14 +2627,10 @@ class Molmo2ForConditionalGeneration(
         mm_kwargs: dict[str, Any],
         path: str = "default",
     ) -> torch.Tensor:
-        image_input = Molmo2ImageInputs(
-            pixel_values=mm_kwargs["pixel_values"],
-            token_pooling=mm_kwargs["image_token_pooling"],
-            num_pooled_patches=mm_kwargs["image_num_pooled_patches"],
-            image_tokens=mm_kwargs["image_tokens"],
-            num_image_tokens=mm_kwargs["num_image_tokens"],
+        buffers = self.prepare_encoder_cudagraph_replay_buffers(
+            mm_kwargs, len(mm_kwargs["num_image_tokens"]), 0, path=path
         )
-        return torch.cat(list(self._process_image_input(image_input)), dim=0)
+        return self.encoder_cudagraph_forward(buffers.values, path=path)
 
     def embed_input_ids(
         self,
