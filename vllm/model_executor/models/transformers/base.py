@@ -16,7 +16,6 @@
 # limitations under the License.
 """Transformers modeling backend base class."""
 
-import os
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from copy import deepcopy
@@ -76,10 +75,7 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.interfaces_base import VllmModel
 from vllm.model_executor.models.transformers.fuser import BaseFuser, Fusers
 from vllm.model_executor.models.transformers.fusers import AttentionFuser, MLAFuser
-from vllm.model_executor.models.transformers.fusers.attention import (
-    VLLM_ATTN_IMPL,
-    VLLM_MLA_ATTN_IMPL,
-)
+from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
 from vllm.model_executor.models.transformers.utils import (
     attrsetter,
     can_enable_torch_compile,
@@ -821,39 +817,63 @@ class Base(
     def _create_attention_instances(self, prefix: str = ""):
         """Create `Attention` instances to inform KV cache allocation."""
         text_config = self.text_config
-        attn_cls = self._get_attn_cls()
+        model_arch_config = self.model_config.model_arch_config
+        attn_classes = {i: self._get_attn_cls(i) for i in range(*self._pp_indices())}
+        # `[i]` is the whole-model config unless the checkpoint is heterogeneous, in
+        # which case it is this layer's own geometry.
+        arch_configs = {i: model_arch_config[i] for i in attn_classes}
 
-        if attn_cls is MLAAttention:
-            text_config._attn_implementation = VLLM_MLA_ATTN_IMPL
-        elif getattr(text_config, "kv_lora_rank", None) is not None:
-            # MLA model not using MLAAttention: recompute head_size for full attn
-            qk_nope_head_dim = getattr(text_config, "qk_nope_head_dim", 0)
-            qk_rope_head_dim = getattr(text_config, "qk_rope_head_dim", 0)
-            if qk_head_dim := qk_nope_head_dim + qk_rope_head_dim:
-                self.model_config.model_arch_config.head_size = qk_head_dim
+        # Full attention gets the latent of an MLA layer expanded for every head
+        expanded_head_sizes = {}
+        for i, attn_cls in attn_classes.items():
+            attn_module = self.get_submodule(self.attention_fusers[i][0])
+            is_mla = getattr(attn_module, "kv_lora_rank", None) is not None
+            if is_mla and issubclass(attn_cls, Attention):
+                expanded_head_sizes[i] = (
+                    attn_module.qk_nope_head_dim + attn_module.qk_rope_head_dim
+                )
+        full_layers = [i for i, c in attn_classes.items() if issubclass(c, Attention)]
+        if (
+            full_layers
+            and self.model_config.use_mla
+            and self.parallel_config.decode_context_parallel_size > 1
+        ):
+            raise ValueError(
+                "Decode context parallelism needs every layer of an MLA model to keep "
+                f"a latent KV cache, but layers {full_layers} use full attention."
+            )
+        if len(full_layers) == len(attn_classes):
+            if expanded_head_sizes:
+                model_arch_config.head_size = max(expanded_head_sizes.values())
+            # Layers which aren't MLA by config say nothing about other pipeline ranks
+            if any(arch_configs[i].is_deepseek_mla for i in full_layers):
+                model_arch_config.is_deepseek_mla = False
+        layer_types = getattr(text_config, "layer_types", None)
+        if full_layers and self.model_config.use_mla:
+            if self.vllm_config.kv_transfer_config is not None:
+                raise ValueError(
+                    "KV connectors aren't supported for an MLA model whose layers "
+                    f"{full_layers} use full attention."
+                )
+            if layer_types and "indexed_attention" in layer_types:
+                raise ValueError(
+                    "Sparse attention isn't supported for an MLA model whose layers "
+                    f"{full_layers} use full attention."
+                )
 
         logits_soft_cap = getattr(text_config, "attn_logit_softcapping", None)
-        layer_types = getattr(text_config, "layer_types", None)
 
-        start, end = self._pp_indices()
-
-        for i in range(start, end):
-            if i not in self.attention_fusers:
-                layer = (
-                    f"{i} ({layer_types[i]})"
-                    if layer_types and i < len(layer_types)
-                    else str(i)
-                )
-                raise ValueError(
-                    f"Layer {layer} does not dispatch through the Transformers "
-                    "attention interface and vLLM has no other way to handle it."
-                )
+        for i, attn_cls in attn_classes.items():
             attn_prefix, attn_fuser = self.attention_fusers[i]
             attn_module = self.get_submodule(attn_prefix)
-
-            # `[i]` is the whole-model config unless the checkpoint is
-            # heterogeneous, in which case it is this layer's own geometry.
-            arch_config = self.model_config.model_arch_config[i]
+            arch_config = arch_configs[i]
+            if i in expanded_head_sizes:
+                arch_config = replace(
+                    arch_config,
+                    is_deepseek_mla=False,
+                    head_size=expanded_head_sizes[i],
+                    total_num_kv_heads=arch_config.total_num_attention_heads,
+                )
             num_heads = self.model_config.get_num_attention_heads(
                 self.parallel_config, arch_config
             )
@@ -875,14 +895,8 @@ class Base(
 
             if attn_cls is MLAAttention:
                 mla_fuser = next(
-                    (f for f in self.fusers[attn_prefix] if isinstance(f, MLAFuser)),
-                    None,
+                    f for f in self.fusers[attn_prefix] if isinstance(f, MLAFuser)
                 )
-                if mla_fuser is None:
-                    raise ValueError(
-                        f"Layer {i} ({attn_prefix}) did not fuse as MLA, but the rest "
-                        "of the model did, so its latent KV cache cannot be allocated."
-                    )
                 kwargs.update(
                     qk_nope_head_dim=attn_module.qk_nope_head_dim,
                     qk_rope_head_dim=attn_module.qk_rope_head_dim,
@@ -922,28 +936,39 @@ class Base(
         if any(p.endswith(f".{VLLM_ATTN_ATTR}") for p in attn_prefixes):
             self.hf_to_vllm_mapper |= NESTED_ATTN_SCALE_MAPPER
 
-    def _get_attn_cls(self) -> type[AttentionLayerBase]:
-        """Return the `Attention` class to use for this model's layers."""
+    @cached_property
+    def _is_bidirectional(self) -> bool:
+        """Whether this model's layers attend to later positions too."""
         # Some checkpoints make a decoder bidirectional in the config (gte-Qwen2)
         is_bidirectional = getattr(self.text_config, "is_causal", True) is False
         # A VLM's text model may be bidirectional over the multimodal prefix
         is_prefix_lm = self.model_config.is_multimodal_model
         has_encoder = has_bidirectional_attention(self.model) and not is_prefix_lm
-        if is_bidirectional or has_encoder:
-            return EncoderOnlyAttention
-        if self.model_config.use_mla:
-            if any(
-                isinstance(fuser, MLAFuser)
-                for fusers in self.fusers.values()
-                for fuser in fusers
-            ):
-                return MLAAttention
-            logger.warning_once(
-                "This model uses MLA but `MLAFuser` failed to match and/or fuse any "
-                "MLA attention layers. Falling back to full attention with a padded "
-                "`value` head dimension."
+        return is_bidirectional or has_encoder
+
+    def _get_attn_cls(self, layer_idx: int) -> type[AttentionLayerBase]:
+        """Return the attention class to use for layer `layer_idx`."""
+        layer_types = getattr(self.text_config, "layer_types", None) or []
+        layer_type = layer_types[layer_idx] if layer_idx < len(layer_types) else None
+        if layer_idx not in self.attention_fusers:
+            layer = f"{layer_idx} ({layer_type})" if layer_type else str(layer_idx)
+            raise ValueError(
+                f"Layer {layer} does not dispatch through the Transformers "
+                "attention interface and vLLM has no other way to handle it."
             )
-            os.environ["VLLM_MLA_DISABLE"] = "1"
+        if self._is_bidirectional:
+            return EncoderOnlyAttention
+        attn_prefix, attn_fuser = self.attention_fusers[layer_idx]
+        if any(isinstance(fuser, MLAFuser) for fuser in self.fusers[attn_prefix]):
+            return MLAAttention
+        arch_config = self.model_config.model_arch_config[layer_idx]
+        if self.model_config.use_mla and arch_config.is_deepseek_mla:
+            logger.warning_once(
+                "This model uses MLA but `MLAFuser` failed to match and/or fuse %s. "
+                "Falling back to full attention with a padded `value` head dimension "
+                "for its layers.",
+                attn_fuser.source_cls,
+            )
         return Attention
 
     def init_parameters(self, module: nn.Module, dtype: torch.dtype | None = None):

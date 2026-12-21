@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 VLLM_ATTN_IMPL = "vllm"
-VLLM_MLA_ATTN_IMPL = "vllm_mla"
 
 
 def _is_interface_lookup(node: ast.expr | None) -> bool:
@@ -115,8 +114,7 @@ class AttentionFuser(BaseFuser):
         """Whether `module` will actually dispatch to vLLM."""
         config = getattr(module, "config", None)
         # Only patched in the text config, this excludes attention based mm encoders
-        vllm_attn_impls = {VLLM_ATTN_IMPL, VLLM_MLA_ATTN_IMPL}
-        return getattr(config, "_attn_implementation", None) in vllm_attn_impls
+        return getattr(config, "_attn_implementation", None) == VLLM_ATTN_IMPL
 
     def fuse(
         self,

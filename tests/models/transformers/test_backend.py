@@ -7,6 +7,7 @@ import contextlib
 import os
 import tempfile
 from collections import Counter
+from collections.abc import Container
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -25,17 +26,21 @@ from transformers import (
     core_model_loading,
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from vllm.config import (
+    KVTransferConfig,
     ModelConfig,
     ParallelConfig,
     SpeculativeConfig,
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.model_arch import ModelArchitectureConfig
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
+from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -55,6 +60,7 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
+from vllm.model_executor.models.transformers.fuser import get_fuser
 from vllm.model_executor.models.transformers.fusers import AttentionFuser, MLAFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
 from vllm.model_executor.models.transformers.fx_utils import trace
@@ -73,6 +79,9 @@ from vllm.model_executor.parameter import (
     PackedvLLMParameter,
     PerTensorScaleParameter,
     RowvLLMParameter,
+)
+from vllm.transformers_utils.model_arch_config_convertor import (
+    ModelArchConfigConvertorBase,
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -954,18 +963,126 @@ def test_attention_layer_index_falls_back_to_position():
 
 def test_attention_dispatch_is_required():
     """Models selected by the permissive registry fail clearly without dispatch."""
-    model = SimpleNamespace(
-        text_config=SimpleNamespace(num_hidden_layers=1),
-        attention_fusers={},
-        _get_attn_cls=lambda: None,
-        _pp_indices=lambda: (0, 1),
-    )
+    model = SimpleNamespace(text_config=SimpleNamespace(), attention_fusers={})
 
     with pytest.raises(
         ValueError,
         match="Layer 0 does not dispatch through the Transformers attention interface",
     ):
-        Base._create_attention_instances(model)
+        Base._get_attn_cls(model, 0)
+
+
+class RecordedAttention(Attention):
+    """Records what the backend builds it with."""
+
+    def __init__(self, **kwargs):
+        nn.Module.__init__(self)
+        self.kwargs = kwargs
+
+
+class RecordedMLAAttention(MLAAttention):
+    """Records what the backend calls it with."""
+
+    def __init__(self, **kwargs):
+        nn.Module.__init__(self)
+        self.v_head_dim = kwargs["v_head_dim"]
+
+    def forward(self, q, kv_c_normed, k_pe, output_shape=None, *args, **kwargs):
+        self.latent_shape = kv_c_normed.shape
+        return q.new_empty(output_shape)
+
+
+def build_mla_backend(kv_lora_ranks: list[int], unfused: Container = ()) -> Base:
+    """A backend whose layers have these latent sizes, up to building attention."""
+    dims = dict(qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128)
+    models = [build_model("deepseek_v3", kv_lora_rank=r, **dims) for r in kv_lora_ranks]
+    model_config = ModelConfig.__new__(ModelConfig)
+    model_config.hf_text_config = models[0].config
+    model_config.model_arch_config = ModelArchitectureConfig.from_layers(
+        [ModelArchConfigConvertorBase(m.config, m.config).convert() for m in models]
+    )
+
+    backend = Base.__new__(Base)
+    nn.Module.__init__(backend)
+    backend.model = nn.ModuleList(models)
+    backend.text_config = models[0].config
+    backend.model_config = model_config
+    backend.parallel_config = ParallelConfig()
+    backend.cache_config = backend.quant_config = None
+    backend.hf_to_vllm_mapper = WeightsMapper()
+    backend.fusers, backend.attention_fusers = {}, {}
+    backend._is_bidirectional = False
+    backend._pp_indices = lambda: (0, NUM_LAYERS)
+    backend.vllm_config = vllm_config = SimpleNamespace(
+        model_config=model_config, kv_transfer_config=None
+    )
+    for i in range(NUM_LAYERS):
+        prefix = f"model.{i}.layers.{i}.self_attn"
+        attention = backend.get_submodule(prefix)
+        backend.attention_fusers[i] = (prefix, get_fuser(attention, AttentionFuser))
+        fuser = get_fuser(attention, MLAFuser)
+        fused = i not in unfused and fuser.validate(attention, vllm_config)
+        backend.fusers[prefix] = [fuser] if fused else []
+    return backend
+
+
+@pytest.mark.parametrize(
+    "kv_lora_ranks, unfused, start_layer, use_mla",
+    [
+        # No shared MLA backend supports a latent of 1024 + 64
+        ([512, 1024, 512, 1024], (), 0, True),
+        # Another pipeline rank holds the MLA layers
+        ([512, 512, 1024, 1024], (), 2, True),
+        # The config asks for MLA, but some layers or all of them don't fuse
+        ([512] * 4, (1, 3), 0, True),
+        ([512] * 4, range(4), 0, False),
+    ],
+)
+def test_attention_class_is_chosen_per_layer(
+    kv_lora_ranks, unfused, start_layer, use_mla, monkeypatch
+):
+    """A layer which can't use MLA gets its latent expanded for full attention."""
+    monkeypatch.setattr(base, "Attention", RecordedAttention)
+    monkeypatch.setattr(base, "MLAAttention", RecordedMLAAttention)
+    backend = build_mla_backend(kv_lora_ranks, unfused)
+    backend._pp_indices = lambda: (start_layer, NUM_LAYERS)
+
+    backend._create_attention_instances()
+
+    # A rank without MLA layers must not claim that the whole model has none
+    assert backend.model_config.use_mla == use_mla
+    assert use_mla or backend.model_config.get_head_size() == 128 + 64
+    assert "VLLM_MLA_DISABLE" not in os.environ
+    for i in range(start_layer, NUM_LAYERS):
+        attention = backend.model[i].layers[i].self_attn
+        if kv_lora_ranks[i] == 512 and i not in unfused:
+            query, k_pe = torch.empty(1, 4, 3, 192), torch.empty(1, 1, 3, 64)
+            interface = ALL_ATTENTION_FUNCTIONS[VLLM_ATTN_IMPL]
+            interface(attention, query, torch.empty(1, 3, 512), k_pe, None)
+            assert attention.attn.latent_shape == (3, 512)
+        else:
+            assert type(attention.attn) is RecordedAttention
+            assert attention.attn.kwargs["head_size"] == 128 + 64
+            assert attention.attn.kwargs["num_kv_heads"] == 4
+
+
+@pytest.mark.parametrize(
+    "feature", ["Decode context parallelism", "KV connectors", "Sparse attention"]
+)
+def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
+    """These could be silently wrong for a model with both kinds of layers."""
+    monkeypatch.setattr(base, "Attention", RecordedAttention)
+    monkeypatch.setattr(base, "MLAAttention", RecordedMLAAttention)
+    backend = build_mla_backend([512, 1024, 512, 1024])
+    if feature == "KV connectors":
+        backend.vllm_config.kv_transfer_config = KVTransferConfig()
+    elif feature == "Sparse attention":
+        backend.text_config.layer_types = ["indexed_attention"] * NUM_LAYERS
+    else:
+        backend.parallel_config.decode_context_parallel_size = 2
+
+    with pytest.raises(ValueError, match=rf"{feature}.* layers \[1, 3\]"):
+        backend._create_attention_instances()
 
 
 @pytest.mark.parametrize(
@@ -1009,7 +1126,7 @@ def test_mla_layers_use_their_own_dims(monkeypatch, kv_lora_ranks, windows):
         attention_fusers=attention_fusers,
         fusers=fusers,
         get_submodule=modules.__getitem__,
-        _get_attn_cls=lambda: SimpleNamespace,
+        _get_attn_cls=lambda layer_idx: SimpleNamespace,
         _pp_indices=lambda: (0, 2),
     )
 

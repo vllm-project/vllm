@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.models.transformers.base import VLLM_ATTN_ATTR
 from vllm.model_executor.models.transformers.causal import CausalMixin
 from vllm.model_executor.models.transformers.legacy import LegacyMixin
@@ -44,7 +45,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 if TYPE_CHECKING:
     import torch
 
-    from vllm.model_executor.layers.attention import Attention, MLAAttention
+    from vllm.model_executor.layers.attention import Attention
 
 
 def check_sinks(
@@ -78,6 +79,10 @@ def vllm_attention_forward(
     **kwargs,
 ):
     self_attn = getattr(module, VLLM_ATTN_ATTR)
+    if isinstance(self_attn, MLAAttention):
+        return vllm_mla_attention_forward(
+            module, query, key, value, attention_mask, **kwargs
+        )
     check_sinks(module, self_attn, kwargs.get("s_aux"))
     hidden = query.shape[-2]
     head_dim_qk = query.shape[-1]
@@ -126,7 +131,6 @@ def vllm_mla_attention_forward(
 
 
 ALL_ATTENTION_FUNCTIONS.register("vllm", vllm_attention_forward)
-ALL_ATTENTION_FUNCTIONS.register("vllm_mla", vllm_mla_attention_forward)
 
 
 # Text only models

@@ -418,9 +418,8 @@ def test_getitem_rejects_negative_indices():
 @pytest.mark.parametrize(
     "varying",
     [
-        # `bool` is an `int`; collapsing this one with `max` would make `use_mla`
-        # true model wide and silently discard every per-layer KV head count.
-        {"is_deepseek_mla": True},
+        # `bool` is an `int`, but must not collapse with `max` like one.
+        {"is_mm_prefix_lm": True},
         {"quantization_config": {"quant_method": "fp8"}},
         {"rswa_window": 512},
     ],
@@ -543,7 +542,8 @@ def test_transformers_heterogeneous_config_is_resolved_per_layer():
 def test_heterogeneous_mla_config_is_resolved_per_layer():
     """An MLA layer caches its own latent, so its rank sizes its KV rows."""
     hf_config = DeepseekV3Config(
-        num_hidden_layers=3, per_layer_config={2: {"kv_lora_rank": 256}}
+        num_hidden_layers=4,
+        per_layer_config={2: {"kv_lora_rank": 256}, 3: {"kv_lora_rank": 1024}},
     )
 
     arch = ModelArchConfigConvertorBase(hf_config, hf_config).convert()
@@ -551,6 +551,8 @@ def test_heterogeneous_mla_config_is_resolved_per_layer():
     assert arch.is_deepseek_mla
     assert arch.head_size == 576
     assert [arch[i].head_size for i in range(3)] == [576, 576, 320]
+    # No shared MLA backend supports a latent of 1024 + 64
+    assert [arch[i].is_deepseek_mla for i in range(4)] == [True, True, True, False]
 
 
 def test_heterogeneous_config_varying_nothing_vllm_reads():

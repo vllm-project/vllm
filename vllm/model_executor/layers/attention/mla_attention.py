@@ -2272,9 +2272,6 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
 
-    # The dimension of the attention heads
-    head_dim: int | None = None
-
     prefill: MLACommonPrefillMetadata | None = None
     decode: D | None = None
     # Set on token-sharded TP prefill steps (see vllm.v1.attention.ops.shardq).
@@ -2284,12 +2281,6 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
     def dcp_gathered_context(self) -> "DcpShardQContext | None":
         """The gathered context of a DCP ShardQ step, or None."""
         return None if self.shardq is None else self.shardq.gathered_context
-
-    def __post_init__(self):
-        if self.head_dim is not None and not MLACommonBackend.supports_head_size(
-            self.head_dim
-        ):
-            raise ValueError(f"Head dimension {self.head_dim} is not supported by MLA.")
 
 
 M = TypeVar("M", bound=MLACommonMetadata)
@@ -3172,7 +3163,6 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             num_actual_tokens=num_tokens,
             query_start_loc=query_start_loc,
             slot_mapping=slot_mapping,
-            head_dim=self.model_config.get_head_size(),
             # MLACommonMetadata Chunk prefill specific
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,

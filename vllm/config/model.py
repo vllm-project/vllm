@@ -1962,11 +1962,11 @@ class ModelConfig:
         Pass `arch_config` (from `model_arch_config[layer_idx]`) to size a
         single layer of a heterogeneous model rather than the model as a whole.
         """
-        if self.use_mla:
+        arch_config = arch_config or self.model_arch_config
+        if self.use_mla and arch_config.is_deepseek_mla:
             # When using MLA during decode it becomes MQA
             return 1
 
-        arch_config = arch_config or self.model_arch_config
         total_num_kv_heads = arch_config.total_num_kv_heads
         # If tensor parallelism is used, we divide the number of KV heads by
         # the tensor parallel size. We will replicate the KV heads in the
