@@ -309,6 +309,7 @@ def test_aiter_kv_workspace_only_for_cache_readers(
     layer.impl.alibi_slopes = None  # type: ignore[attr-defined]
     layer.impl.sinks = None  # type: ignore[attr-defined]
     layer.impl._fast_verify = False  # type: ignore[attr-defined]
+    layer.impl.use_opus_prefill = False  # type: ignore[attr-defined]
     layer.kv_sharing_target_layer_name = "source" if sharing else None
     layer.kv_cache_update_bypass = bypass
     monkeypatch.setattr(
