@@ -44,6 +44,12 @@ def _number(value: str, scale: int = 1, maximum: int | None = None) -> int | Non
 
 def parse_samples(output: str, timestamp_ns: int) -> list[dict]:
     events = []
+    quota = os.getenv("VLLM_CI_HAMI_GPUMEM_MIB")
+    hami = (
+        quota is not None
+        or os.getenv("BUILDKITE_AGENT_META_DATA_QUEUE") == "b200-k8s-hami"
+    )
+    quota_mib = int(quota) if quota and quota.isdecimal() else 0
     for row in csv.reader(io.StringIO(output)):
         if len(row) != 7 or len(events) >= MAX_DEVICES:
             continue
@@ -58,6 +64,16 @@ def parse_samples(output: str, timestamp_ns: int) -> list[dict]:
         # Parent-device memory on a MIG GPU is not the job's allocated memory.
         if mig.lower() == "enabled":
             attributes["gpu.status"] = "unsupported_mig"
+        elif hami:
+            # HAMi virtualizes memory, but utilization covers the shared GPU.
+            # A physical device total means the quota hook may be missing.
+            attributes["gpu.status"] = "unavailable_hami_memory"
+            if quota_mib and total == quota:
+                usage = _number(used, 1024**2, maximum=quota_mib)
+                if usage is not None:
+                    attributes["gpu.memory.used"] = usage
+                    attributes["gpu.memory.total"] = quota_mib * 1024**2
+                    attributes["gpu.status"] = "hami_memory_only"
         else:
             for key, value in (
                 ("gpu.utilization", _number(util, maximum=100)),

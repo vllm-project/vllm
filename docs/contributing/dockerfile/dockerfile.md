@@ -34,9 +34,20 @@ The `vllm-runtime-base` stage explicitly installs the current Ubuntu
 certificate removals when the image is rebuilt. This complements the Python
 `certifi` bundle used by other HTTP clients.
 
-The `extensions-build` stage can also produce an optional source-built Triton
-wheel. `vllm-openai-base` installs that wheel after its other Python
-dependencies so dependency resolution cannot restore an older Triton version.
+`vllm-runtime-base` also deletes six large CUDA static archives that vLLM and
+FlashInfer runtime JIT do not link: `libcublas_static.a`, `libcublasLt_static.a`,
+`libcurand_static.a`, `libnvrtc_static.a`, `libnvrtc-builtins_static.a` and
+`libnvptxcompiler_static.a`. The shared libraries stay. An image built on top
+that links one of them statically can reinstall the package that ships it.
+For example, to restore both cuBLAS archives on CUDA 13.2, run this command as root.
+
+```sh
+apt-get update && apt-get install -y --reinstall libcublas-dev-13-2
+```
+
+Use the matching `libcurand-dev-*` or `cuda-nvrtc-dev-*` package for cuRAND or
+NVRTC. On a stock `nvidia/cuda` devel image, `dpkg -S` names the package for
+`libnvptxcompiler_static.a`.
 
 When `INSTALL_KV_CONNECTORS=true`, `vllm-openai-base` also installs a minimal
 AWS EFA userspace (libfabric, aws-ofi-nccl and hwloc), which NIXL's LIBFABRIC
@@ -57,6 +68,9 @@ EFA, set it per connector:
 `docker/Dockerfile.efa` builds the `-efa` images on top of such a
 `vllm-openai` image. It replaces DeepEP with the amazon-contributing fork for
 NCCL GIN over EFA and sets `NCCL_NET_PLUGIN=ofi` and `NCCL_TUNER_PLUGIN=ofi`.
+The DeepEP rebuild includes SM107 when the base image's CUDA compiler supports
+`sm_107a`. Set the `DEEPEP_CUDA_ARCH_LIST` build argument to override the
+default list.
 
 ```bash
 docker build -f docker/Dockerfile.efa \

@@ -8,6 +8,9 @@ import pytest
 from prometheus_client import Counter, Gauge, Histogram
 
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorLogging
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    OffloadingWorkerMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     KV_OFFLOAD_CONFIG_INFO,
     OffloadingConnectorStats,
@@ -28,6 +31,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 from vllm.v1.kv_offload.tiering.base import TieringOffloadingMetrics
+from vllm.v1.outputs import KVConnectorOutput
 
 LOAD_BYTES = _TransferMetricName.LOAD_BYTES
 LOAD_TIME = _TransferMetricName.LOAD_TIME
@@ -38,6 +42,7 @@ STORE_SIZE = _TransferMetricName.STORE_SIZE
 STORES_SKIPPED = "vllm:kv_offload_stores_skipped"
 PENDING_STORES = "vllm:kv_offload_pending_stores"
 LOOKUP_LATENCY = "vllm:kv_offload_lookup_latency_seconds"
+READY = "vllm:kv_offload_ready"
 MY_COUNTER = "my_counter"
 MY_LABEL = "my_label"
 
@@ -772,26 +777,19 @@ def test_prom_metrics_multi_engine_routing():
     assert engine1.increments == [100]
 
 
-def test_prom_metrics_rejects_undeclared_metric():
-    """observe() asserts if a metric was never declared in metadata."""
-    prom_metrics = OffloadPromMetrics(
-        vllm_config=_FakeVllmConfig(store_threshold=0),
-        metric_types={
-            Gauge: _FakeMetric,
-            Counter: _FakeMetric,
-            Histogram: _FakeMetric,
-        },
-        labelnames=["model_name", "engine"],
-        per_engine_labelvalues={0: ["model", "0"]},
-    )
+def test_prom_metrics_skips_undeclared_metric_and_warns_once(caplog_vllm):
+    prom_metrics = _prom_metrics()
+    stats = OffloadingConnectorStats()
+    unknown = "vllm:undeclared_offload_counter"
+    stats.increase_counter(unknown, 1)
+    stats.increase_counter(LOAD_BYTES, 7)
 
-    with pytest.raises(AssertionError):
-        prom_metrics.observe(
-            {
-                _StatsKey.TYPES: {"unknown:metric": _MetricType.COUNTER},
-                _StatsKey.DATA: {"unknown:metric": {(): 1}},
-            }
-        )
+    for _ in range(2):
+        prom_metrics.observe(stats.data)
+
+    assert caplog_vllm.text.count(unknown) == 1
+    assert (0, unknown, ()) not in prom_metrics.offloading_metrics
+    assert prom_metrics.offloading_metrics[(0, LOAD_BYTES, ())].increments == [7, 7]
 
 
 def _prom_metrics(
@@ -802,7 +800,7 @@ def _prom_metrics(
     spec_cls = _spec_cls_with_metric_definitions(metric_definitions or {}, info_keys)
     with patch.object(OffloadingSpecFactory, "get_spec_cls", return_value=spec_cls):
         return OffloadPromMetrics(
-            vllm_config=_FakeVllmConfig(store_threshold=0),  # type: ignore[arg-type]
+            vllm_config=_FakeVllmConfig(store_threshold=0),
             metric_types={
                 Gauge: _FakeMetric,
                 Counter: _FakeMetric,
@@ -1053,7 +1051,7 @@ def test_aggregate_keeps_the_config_info_of_the_other_payload():
 
     worker_stats.aggregate(scheduler_stats)
 
-    assert worker_stats.data[_StatsKey.INFO] == [{"cpu_num_chunks": 512}]
+    assert worker_stats.data[_StatsKey.INFO] == [{"cpu_num_chunks": "512"}]
     assert worker_stats.data[_StatsKey.DATA][LOAD_BYTES] == {(): 100}
 
 
@@ -1067,7 +1065,7 @@ def test_aggregate_keeps_the_config_info_of_a_later_payload():
 
     stats.aggregate(later_stats)
 
-    assert stats.data[_StatsKey.INFO] == [{"cpu_num_chunks": 512}]
+    assert stats.data[_StatsKey.INFO] == [{"cpu_num_chunks": "512"}]
 
 
 def test_metric_sections_leave_out_the_config_info():
@@ -1121,4 +1119,53 @@ def test_scheduler_sends_the_config_info_once(request_runner):
 
     assert stats is not None
     assert stats.data[_StatsKey.INFO] == [{}]
-    assert runner.connector_scheduler.get_stats() is None
+    stats = runner.connector_scheduler.get_stats()
+    assert stats is not None
+    assert stats.data.get(_StatsKey.INFO) is None
+
+
+def test_scheduler_reports_ready_on_every_payload_without_async_init(
+    request_runner,
+):
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+
+    for _ in range(2):
+        stats = runner.connector_scheduler.get_stats()
+        assert stats is not None
+        assert stats.data[_StatsKey.DATA][READY] == {(): 1}
+
+
+def test_scheduler_reports_ready_once_every_worker_is(request_runner):
+    """Under async_init the gauge reads 0 until every worker has reported
+    ready, and every payload carries it."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+        worker_count=2,
+        extra_config_overrides={"async_init": True},
+    )
+    scheduler = runner.connector_scheduler
+
+    def report_ready(rank: int) -> None:
+        scheduler.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=OffloadingWorkerMetadata(ready_ranks={rank})
+            )
+        )
+
+    def ready() -> dict[tuple[str, ...], int | float]:
+        stats = scheduler.get_stats()
+        assert stats is not None
+        return stats.data[_StatsKey.DATA][READY]
+
+    assert ready() == {(): 0}
+    report_ready(0)
+    assert ready() == {(): 0}
+    report_ready(1)
+    assert ready() == {(): 1}
+    assert ready() == {(): 1}
