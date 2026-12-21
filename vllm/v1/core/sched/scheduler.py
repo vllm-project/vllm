@@ -5238,6 +5238,7 @@ class Scheduler(SchedulerInterface):
             if parked is not None:
                 # Already off the allocator (the liveness bound got here
                 # first): the record it was waiting for will never come.
+                self._kv_transfer_req_ids.discard(req_id)
                 if not parked.permanent:
                     self._parked_async_claims[req_id] = parked._replace(permanent=True)
                     logger.error(
@@ -5261,6 +5262,7 @@ class Scheduler(SchedulerInterface):
                 )
                 continue
             self._park_async_claim(request, permanent=True)
+            self._kv_transfer_req_ids.discard(req_id)
             self._req_transfer_attestations.pop(req_id, None)
             self._req_pending_async_reports.pop(req_id, None)
             self._req_async_report_deferrals.pop(req_id, None)
