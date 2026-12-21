@@ -51,6 +51,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import (
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     HB_NOTIF_PREFIX,
     KV_CHECKSUM_NOTIF_PREFIX,
+    PUSH_CANCEL_NOTIF_PREFIX,
     PUSH_REG_NOTIF_PREFIX,
     NixlConnectorMetadata,
     RemoteMeta,
@@ -74,6 +75,12 @@ logger = init_logger(__name__)
 _PUSH_WRITER_POLL_INTERVAL_MS = 1.0
 # Interval (s) between warnings about expired leases held for in-flight WRITEs.
 _HELD_LEASE_WARNING_INTERVAL_S = 30.0
+# How long (s) P remembers a transfer it pushed or cancelled, so a PUSH_CANCEL
+# or a late PUSH_REG for it is not answered twice. Longer than D's default
+# registration timeout (decoder_kv_blocks_ttl, 480 s).
+_CLOSED_TRANSFER_TTL_S = 600.0
+# What P needs from a PUSH_CANCEL to reach D's ranks.
+_CANCEL_ACK_KEYS = {"decode_engine_id", "decode_host", "decode_port", "decode_tp_size"}
 
 
 class NixlPushConnectorWorker(NixlBaseConnectorWorker):
@@ -126,6 +133,9 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         # not yet been matched with a finished P request. Keyed by transfer_id
         # since D request ids can repeat across D instances.
         self._pending_d_registrations: dict[TransferId, dict[str, Any]] = {}
+        # P-side: transfers this rank has answered (WRITE started or cancel
+        # acked) -> when to forget them. Insertion order is expiry order.
+        self._closed_transfers: dict[TransferId, float] = {}
         # Requests being submitted or with WRITEs in flight -> destination
         # engine. Guarded by ``_sending_transfers_lock``.
         self._inflight_pushes: dict[ReqId, EngineId] = {}
@@ -133,6 +143,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
 
         # Cross-thread channels.
         self._reg_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+        # D-side cancels to send, and P-side cancel acks whose P->D handshake
+        # has just completed.
+        self._cancel_send_inbox: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+        self._deferred_ack_inbox: queue.Queue[dict[str, Any]] = queue.Queue()
         self._finished_blocks_inbox = queue.Queue[
             tuple[str, BlockIds, TransferId, bytes | None]
         ]()
@@ -228,6 +242,10 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             for req_id, reg_data in metadata.push_registrations.items():
                 self._reg_send_inbox.put((req_id, reg_data))
             self._push_writer_wake.set()
+        if metadata.push_cancels:
+            for req_id, reg_data in metadata.push_cancels.items():
+                self._cancel_send_inbox.put((req_id, reg_data))
+            self._push_writer_wake.set()
 
         # Batch + lease tracking (same as pull).
         for req_id in metadata.reqs_in_batch:
@@ -276,6 +294,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                         break
                     self._send_registration_to_p(rid, rd)
 
+                # 1b. D cancels, after the registrations they follow.
+                while True:
+                    try:
+                        rid, rd = self._cancel_send_inbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._send_cancel_to_p(rid, rd)
+
                 # 2. Deferred P→D pushes whose handshake just completed; do xfer now
                 while True:
                     try:
@@ -283,6 +309,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     except queue.Empty:
                         break
                     self._do_start_push_kv(rid, blocks, rd)
+                while True:
+                    try:
+                        rd = self._deferred_ack_inbox.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._ack_push_cancel(rd)
 
                 # 3. P-side finished blocks; match against pending regs.
                 while True:
@@ -312,8 +344,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                     for notif in notifs:
                         if notif.startswith(PUSH_REG_NOTIF_PREFIX):
                             self._handle_push_reg_notif(notif)
+                        elif notif.startswith(PUSH_CANCEL_NOTIF_PREFIX):
+                            self._handle_push_cancel_notif(notif)
                         else:
                             self._pending_completion_notifs.put(notif)
+
+                self._evict_closed_transfers()
             except Exception:
                 logger.exception("nixl-push-writer error; continuing")
 
@@ -341,9 +377,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             logger.warning("PUSH_REG notif for %s missing transfer_id; dropping", rid)
             return
 
+        if transfer_id in self._closed_transfers:
+            # Already pushed, or D cancelled it (this PUSH_REG came late).
+            logger.debug("Dropping PUSH_REG for closed transfer %s", transfer_id)
+            return
         match = self._pop_matching_finished_blocks(transfer_id)
         if match is not None:
             fin_id, blocks = match
+            self._close_transfer(transfer_id)
             self._do_start_push_kv(fin_id, blocks, reg_data)
         else:
             self._pending_d_registrations[transfer_id] = reg_data
@@ -351,11 +392,157 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def _handle_finished_blocks(
         self, request_id: str, blocks: BlockIds, transfer_id: TransferId
     ) -> None:
+        if transfer_id in self._closed_transfers:
+            # D cancelled the transfer before this request finished: no WRITE.
+            # The blocks stay leased until the lease expires, as for a request
+            # no D registered for.
+            logger.debug("Not pushing KV for %s: transfer cancelled.", request_id)
+            return
         matched = self._pending_d_registrations.pop(transfer_id, None)
         if matched is not None:
+            self._close_transfer(transfer_id)
             self._do_start_push_kv(request_id, blocks, matched)
             return
         self._push_finished_blocks[request_id] = (blocks, transfer_id)
+
+    # --- Cancels (writer thread) --------------------------------------- #
+
+    def _close_transfer(self, transfer_id: TransferId) -> None:
+        self._closed_transfers[transfer_id] = (
+            time.perf_counter() + _CLOSED_TRANSFER_TTL_S
+        )
+
+    def _evict_closed_transfers(self) -> None:
+        now = time.perf_counter()
+        while self._closed_transfers:
+            transfer_id, expiry = next(iter(self._closed_transfers.items()))
+            if expiry > now:
+                break
+            del self._closed_transfers[transfer_id]
+
+    def _send_cancel_to_p(self, req_id: str, reg_data: dict[str, Any]) -> None:
+        """D side: send PUSH_CANCEL to the P agents the PUSH_REG went to. A
+        handshake still in flight was started by the PUSH_REG, which already
+        fails the receive if it does not complete."""
+        fut = self._ensure_handshake(
+            reg_data["remote_engine_id"],
+            reg_data["remote_host"],
+            reg_data["remote_port"],
+            reg_data["remote_tp_size"],
+            pp_size=reg_data.get("remote_pp_size", 1),
+            notif_agents_only=True,
+        )
+        if fut is None:
+            self._do_send_cancel_notif(req_id, reg_data)
+            return
+
+        def _on_handshake(
+            f: Future[tuple[dict[tuple[int, int], str], float]],
+            rid: str = req_id,
+            rd: dict[str, Any] = reg_data,
+        ) -> None:
+            if f.exception() is None:
+                self._cancel_send_inbox.put((rid, rd))
+                self._push_writer_wake.set()
+
+        fut.add_done_callback(_on_handshake)
+
+    def _do_send_cancel_notif(self, req_id: str, reg_data: dict[str, Any]) -> None:
+        engine_id = reg_data["remote_engine_id"]
+        notif_msg = PUSH_CANCEL_NOTIF_PREFIX + msgspec.msgpack.encode(reg_data)
+        with self._handshake_lock:
+            agents = dict(self._remote_agents.get(engine_id) or {})
+        for rank, agent_name in agents.items():
+            try:
+                self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_msg)
+            except Exception as e:
+                self._log_failure(
+                    failure_type="push_cancel_notif_failed",
+                    req_id=req_id,
+                    error=e,
+                    remote_rank=rank,
+                )
+                self.xfer_stats.record_failed_notification()
+
+    def _handle_push_cancel_notif(self, notif: bytes) -> None:
+        """P side: D finished a request before its KV arrived. Drop the
+        registration unless this rank already started the WRITE (its
+        completion notif answers D), and answer D in its place."""
+        try:
+            reg_data = msgspec.msgpack.decode(notif[len(PUSH_CANCEL_NOTIF_PREFIX) :])
+        except Exception:
+            logger.exception("Failed to decode PUSH_CANCEL notification payload")
+            return
+        if (
+            not isinstance(reg_data, dict)
+            or not isinstance(reg_data.get("transfer_id"), str)
+            or not isinstance(reg_data.get("request_id"), str)
+            or not reg_data.keys() >= _CANCEL_ACK_KEYS
+        ):
+            logger.warning("Malformed PUSH_CANCEL notif; dropping")
+            return
+        transfer_id = reg_data["transfer_id"]
+        if transfer_id in self._closed_transfers:
+            # WRITE started, or another D rank's PUSH_CANCEL was answered.
+            return
+        self._close_transfer(transfer_id)
+        self._pending_d_registrations.pop(transfer_id, None)
+        self._ack_push_cancel(reg_data)
+
+    def _ack_push_cancel(self, reg_data: dict[str, Any]) -> None:
+        """Send D the completion notif the WRITE would have sent, to each D
+        rank this rank writes to, so D's count for the request completes."""
+        decode_engine_id = reg_data["decode_engine_id"]
+        fut = self._ensure_handshake(
+            decode_engine_id,
+            reg_data["decode_host"],
+            reg_data["decode_port"],
+            reg_data["decode_tp_size"],
+            dcp_size=self.dcp_size,
+        )
+        if fut is not None:
+
+            def _on_handshake(
+                f: Future[tuple[dict[tuple[int, int], str], float]],
+                rd: dict[str, Any] = reg_data,
+            ) -> None:
+                if (e := f.exception()) is not None:
+                    self._log_failure(
+                        failure_type="push_cancel_handshake_failed",
+                        req_id=rd["request_id"],
+                        error=e,
+                    )
+                    return
+                self._deferred_ack_inbox.put(rd)
+                self._push_writer_wake.set()
+
+            fut.add_done_callback(_on_handshake)
+            return
+
+        if decode_engine_id not in self.source_ranks:
+            logger.warning(
+                "No KV layout for engine %s; cannot answer the cancel of %s",
+                decode_engine_id,
+                reg_data["request_id"],
+            )
+            return
+        notif_msg = f"{reg_data['request_id']}:{self.world_size}".encode()
+        with self._handshake_lock:
+            agents = dict(self._remote_agents.get(decode_engine_id) or {})
+        for rank in self._push_dst_ranks(decode_engine_id):
+            # D runs PP=1 in push mode: its agents are keyed (0, tp_rank).
+            if (agent_name := agents.get((0, rank))) is None:
+                continue
+            try:
+                self.nixl_wrapper.send_notif(agent_name, notif_msg=notif_msg)
+            except Exception as e:
+                self._log_failure(
+                    failure_type="push_cancel_ack_failed",
+                    req_id=reg_data["request_id"],
+                    error=e,
+                    remote_rank=rank,
+                )
+                self.xfer_stats.record_failed_notification()
 
     # --- D-side registration send (writer thread) ---------------------- #
 
@@ -499,6 +686,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 and request_id not in self._reqs_to_process
             ):
                 logger.warning("Not pushing KV for %s: already released.", request_id)
+                # No WRITE will answer D, so a PUSH_CANCEL for it must.
+                self._closed_transfers.pop(registration_data.get("transfer_id"), None)
                 return
             self._inflight_pushes[request_id] = registration_data["decode_engine_id"]
         try:
@@ -605,6 +794,12 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             return (list(block_ids),)
         return block_ids
 
+    def _push_dst_ranks(self, engine_id: EngineId) -> list[int]:
+        """The D ranks this rank WRITEs to. Each D rank takes the byte ranges
+        the specs slice for it, so KV that D's ranks replicate (e.g. MLA's
+        latent) is written to every one."""
+        return sorted(set().union(*self.source_ranks[engine_id]))
+
     def _xfer_blocks_for_req(self, req_id: str, meta: ReqMeta):
         """Issue WRITE transfers to one or more remote TP ranks."""
         assert meta.remote is not None and self.transfer_topo is not None
@@ -630,9 +825,7 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 for g, group in enumerate(block_ids)
             ]
 
-        # Each D rank takes the byte ranges the specs slice for it, so KV that
-        # D's ranks replicate (e.g. MLA's latent) is written to every one.
-        ranks = sorted(set().union(*source_ranks))
+        ranks = self._push_dst_ranks(engine_id)
         handles: list[int] = []
         for rank in ranks:
             logger.debug(

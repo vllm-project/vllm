@@ -365,6 +365,16 @@ Two per-request timers are armed on the scheduler:
   and trip the assertion in the base worker's ``get_finished``. The
   outbound WRITE is dropped on the floor; D's lease watchdog handles
   the missing completion.
+* **D finishes a request before its KV arrives (e.g. an abort)** — the
+  scheduler holds the request's blocks until the worker reports the receive
+  done, and D sends ``PUSH_CANCEL:<msgpack registration>`` to the P agents
+  that got the ``PUSH_REG``. A P rank that has not started the WRITE drops the
+  registration, remembers the ``transfer_id`` so a late ``PUSH_REG`` or its
+  own finished blocks push nothing, and sends each D rank it writes to the
+  completion notif the WRITE would have sent. A P rank that already started
+  the WRITE does not answer: the WRITE's own notif does. D frees the blocks
+  once every P rank has answered either way; if P is unreachable, the blocks
+  stay held, as before.
 
 ## Summary
 

@@ -42,6 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPushConnector
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+    PUSH_CANCEL_NOTIF_PREFIX,
     PUSH_REG_NOTIF_PREFIX,
     NixlAgentMetadata,
     NixlConnectorMetadata,
@@ -406,6 +407,65 @@ class TestPushScheduler:
         assert d_req.request_id not in sched._push_pending_registrations
         assert d_req.request_id not in meta.push_registrations
 
+    @staticmethod
+    def _build_meta(sched) -> NixlConnectorMetadata:
+        scheduler_output = MagicMock()
+        scheduler_output.scheduled_new_reqs = []
+        scheduler_output.scheduled_cached_reqs = MagicMock(
+            req_ids=[], resumed_req_ids=set()
+        )
+        with patch.object(
+            sched.__class__.__mro__[1],
+            "build_connector_meta",
+            return_value=NixlConnectorMetadata(),
+        ):
+            return sched.build_connector_meta(scheduler_output)
+
+    def test_d_side_finish_before_kv_holds_blocks_and_cancels(self):
+        """D aborts after staging its PUSH_REG and before the WRITE lands: the
+        blocks stay held, and the registration goes to the workers again as a
+        cancel, in the same step as the registration itself."""
+        from vllm.v1.request import RequestStatus
+
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        d_req = _make_request(request_id="req-d-abort")
+        sched.update_state_after_alloc(
+            d_req, _BlocksMock(([10, 11],)), num_external_tokens=32
+        )
+        registration = sched._push_pending_registrations[d_req.request_id]
+        d_req.status = RequestStatus.FINISHED_ABORTED
+
+        result = sched.request_finished(d_req, ([10, 11],))
+
+        assert result == (True, None)
+        assert sched.has_pending_push_work() is True
+        meta = self._build_meta(sched)
+        assert meta.push_registrations == {d_req.request_id: registration}
+        assert meta.push_cancels == {d_req.request_id: registration}
+        assert sched.has_pending_push_work() is False
+
+    def test_d_side_finish_after_kv_does_not_cancel(self):
+        """Once the KV arrived, finishing the request frees its blocks and
+        sends no cancel."""
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        d_req = _make_request(request_id="req-d-done")
+        sched.update_state_after_alloc(
+            d_req, _BlocksMock(([10, 11],)), num_external_tokens=32
+        )
+        sched.update_connector_output(
+            KVConnectorOutput(
+                finished_sending=set(),
+                finished_recving={d_req.request_id},
+                invalid_block_ids=set(),
+            )
+        )
+
+        assert sched.request_finished(d_req, ([10, 11],)) == (False, None)
+        assert sched._push_pending_cancels == {}
+        assert self._build_meta(sched).push_cancels == {}
+
 
 # ----------------------------------------------------------------- #
 #  Worker-side tests                                                 #
@@ -436,7 +496,10 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w._push_kv_checksums = {}
         w._received_kv_checksums = {}
         w._pending_d_registrations = {}
+        w._closed_transfers = {}
         w._reg_send_inbox = queue.Queue()
+        w._cancel_send_inbox = queue.Queue()
+        w._deferred_ack_inbox = queue.Queue()
         w._finished_blocks_inbox = queue.Queue()
         w._pending_completion_notifs = queue.Queue()
         w._evict_finished_inbox = queue.Queue()
@@ -475,6 +538,7 @@ class _StubWriterWorker(NixlPushConnectorWorker):
         w.dcp_size = 1
         w.engine_id = "test-decode-engine"
         w._remote_agents = {}
+        w.source_ranks = {}
         w._failed_remote_engines = set()
         w._disconnected_remote_engines = set()
         w._invalid_remote_engines = set()
@@ -773,6 +837,224 @@ class TestPushWriterTransferId:
         # Then
         assert w.start_push_calls == []
         assert w._pending_d_registrations == {}
+
+
+def _cancel_notif(request_id: str, **kwargs: Any) -> bytes:
+    return PUSH_CANCEL_NOTIF_PREFIX + msgspec.msgpack.encode(
+        _registration_data(request_id, **kwargs)
+    )
+
+
+def _reg_notif(request_id: str, **kwargs: Any) -> bytes:
+    return PUSH_REG_NOTIF_PREFIX + msgspec.msgpack.encode(
+        _registration_data(request_id, **kwargs)
+    )
+
+
+class TestPushCancel:
+    """#48633 C1: D cancels a request it finished before the KV arrived. P
+    drops the registration and answers each D rank it writes to with the
+    completion notif a WRITE would send, unless it already started the WRITE,
+    whose own notif answers D."""
+
+    @staticmethod
+    def _p_worker(monkeypatch: pytest.MonkeyPatch) -> _StubWriterWorker:
+        w = _StubWriterWorker.fresh()
+        w.nixl_wrapper = MagicMock()
+        monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: None)
+        # This P rank writes to D ranks 0 and 1 (D runs twice its TP).
+        w._remote_agents["decode-engine"] = {(0, 0): "d-agent-0", (0, 1): "d-agent-1"}
+        w.source_ranks["decode-engine"] = [(0, 1)]
+        return w
+
+    @staticmethod
+    def _sent(w: _StubWriterWorker) -> list[tuple[str, bytes]]:
+        return [
+            (call.args[0], call.kwargs["notif_msg"])
+            for call in w.nixl_wrapper.send_notif.call_args_list
+        ]
+
+    def test_start_load_kv_queues_cancels_for_the_writer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        w = _StubWriterWorker.fresh()
+        monkeypatch.setattr(w, "_send_heartbeats", lambda metadata: None)
+        meta = NixlConnectorMetadata()
+        meta.push_cancels = {"req-D": _registration_data("req-D")}
+
+        w.start_load_kv(meta)
+
+        assert w._cancel_send_inbox.get_nowait() == (
+            "req-D",
+            _registration_data("req-D"),
+        )
+        assert w._push_writer_wake.is_set()
+
+    def test_d_sends_cancel_to_every_p_agent(self, monkeypatch: pytest.MonkeyPatch):
+        w = _StubWriterWorker.fresh()
+        w.nixl_wrapper = MagicMock()
+        monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: None)
+        w._remote_agents["prefill-engine"] = {(0, 0): "p-agent-0", (0, 1): "p-agent-1"}
+
+        w._send_cancel_to_p("req-D", _registration_data("req-D"))
+
+        sent = self._sent(w)
+        assert sorted(agent for agent, _ in sent) == ["p-agent-0", "p-agent-1"]
+        for _, notif in sent:
+            assert notif.startswith(PUSH_CANCEL_NOTIF_PREFIX)
+            payload = msgspec.msgpack.decode(notif[len(PUSH_CANCEL_NOTIF_PREFIX) :])
+            assert payload["request_id"] == "req-D"
+            assert payload["transfer_id"] == "xfer-0"
+
+    def test_cancel_drops_parked_registration_and_acks_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        w = self._p_worker(monkeypatch)
+        w._handle_push_reg_notif(_reg_notif("req-d"))
+        assert "xfer-0" in w._pending_d_registrations
+
+        # Each D rank sends its own PUSH_CANCEL.
+        w._handle_push_cancel_notif(_cancel_notif("req-d"))
+        w._handle_push_cancel_notif(_cancel_notif("req-d"))
+
+        assert w._pending_d_registrations == {}
+        assert self._sent(w) == [("d-agent-0", b"req-d:1"), ("d-agent-1", b"req-d:1")]
+        # P's request finishing later pushes nothing and parks nothing.
+        w._handle_finished_blocks("req-p", ([1, 2],), "xfer-0")
+        assert w.start_push_calls == []
+        assert w._push_finished_blocks == {}
+
+    def test_registration_after_cancel_is_dropped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        w = self._p_worker(monkeypatch)
+        w._handle_push_cancel_notif(_cancel_notif("req-d"))
+
+        w._handle_push_reg_notif(_reg_notif("req-d"))
+        w._handle_finished_blocks("req-p", ([1, 2],), "xfer-0")
+
+        assert len(self._sent(w)) == 2
+        assert w._pending_d_registrations == {}
+        assert w.start_push_calls == []
+
+    def test_cancel_after_write_started_is_not_acked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """An ack on top of the WRITE's completion notif would complete D's
+        count before other P ranks' WRITEs land."""
+        w = self._p_worker(monkeypatch)
+        w._handle_finished_blocks("req-p", ([1, 2],), "xfer-0")
+        w._handle_push_reg_notif(_reg_notif("req-d"))
+        assert [call[0] for call in w.start_push_calls] == ["req-p"]
+
+        w._handle_push_cancel_notif(_cancel_notif("req-d"))
+
+        w.nixl_wrapper.send_notif.assert_not_called()
+
+    def test_cancel_is_acked_when_the_matched_request_was_released(
+        self, monkeypatch: pytest.MonkeyPatch, caplog
+    ):
+        """A match whose P request already released its blocks starts no
+        WRITE, so the cancel still gets its ack."""
+        caplog.set_level(
+            logging.CRITICAL,
+            logger=("vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker"),
+        )
+        w = self._p_worker(monkeypatch)
+        monkeypatch.setattr(
+            w,
+            "_do_start_push_kv",
+            lambda *args: NixlPushConnectorWorker._do_start_push_kv(w, *args),
+        )
+        w._handle_finished_blocks("req-p", ([1, 2],), "xfer-0")
+        w._handle_push_reg_notif(_reg_notif("req-d"))
+
+        w._handle_push_cancel_notif(_cancel_notif("req-d"))
+
+        assert self._sent(w) == [("d-agent-0", b"req-d:1"), ("d-agent-1", b"req-d:1")]
+
+    def test_ack_waits_for_the_p_to_d_handshake(self, monkeypatch: pytest.MonkeyPatch):
+        w = self._p_worker(monkeypatch)
+        fut: Future = Future()
+        monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: fut)
+
+        w._handle_push_cancel_notif(_cancel_notif("req-d"))
+        assert self._sent(w) == []
+
+        fut.set_result(({(0, 0): "d-agent-0"}, 0.0))
+        assert w._push_writer_wake.is_set()
+        rd = w._deferred_ack_inbox.get_nowait()
+        monkeypatch.setattr(w, "_ensure_handshake", lambda *a, **k: None)
+        w._ack_push_cancel(rd)
+        assert self._sent(w) == [("d-agent-0", b"req-d:1"), ("d-agent-1", b"req-d:1")]
+
+    def test_malformed_cancel_is_dropped(self, monkeypatch: pytest.MonkeyPatch, caplog):
+        caplog.set_level(
+            logging.CRITICAL,
+            logger=("vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker"),
+        )
+        w = self._p_worker(monkeypatch)
+        w._handle_push_reg_notif(_reg_notif("req-d"))
+
+        w._handle_push_cancel_notif(PUSH_CANCEL_NOTIF_PREFIX + b"\xff\xff")
+        w._handle_push_cancel_notif(_cancel_notif("req-d", transfer_id=None))
+
+        assert "xfer-0" in w._pending_d_registrations
+        assert w._closed_transfers == {}
+        w.nixl_wrapper.send_notif.assert_not_called()
+
+    def test_closed_transfers_expire_in_order(self):
+        w = _StubWriterWorker.fresh()
+        now = time.perf_counter()
+        w._closed_transfers = {"xfer-old": now - 1.0, "xfer-new": now + 60.0}
+
+        w._evict_closed_transfers()
+
+        assert list(w._closed_transfers) == ["xfer-new"]
+
+    def test_writer_loop_routes_cancel_notifs(self, monkeypatch: pytest.MonkeyPatch):
+        w = _StubWriterWorker.fresh()
+        w.nixl_wrapper = MagicMock()
+        batches = [{"d-agent": [_cancel_notif("req-d")]}]
+        w.nixl_wrapper.get_new_notifs.side_effect = lambda: (
+            batches.pop() if batches else {}
+        )
+        handled = threading.Event()
+        seen: list[bytes] = []
+
+        def _handle(notif: bytes) -> None:
+            seen.append(notif)
+            handled.set()
+
+        monkeypatch.setattr(w, "_handle_push_cancel_notif", _handle)
+        w._push_writer_wake.set()
+        t = threading.Thread(target=w._push_writer_loop, daemon=True)
+        t.start()
+        try:
+            assert handled.wait(timeout=2.0)
+        finally:
+            w._push_writer_stop.set()
+            w._push_writer_wake.set()
+            t.join(timeout=2)
+
+        assert seen == [_cancel_notif("req-d")]
+        assert w._pending_completion_notifs.empty()
+
+    def test_d_receive_completes_once_every_p_rank_answered(self):
+        """Two P ranks write here: one WRITE's completion notif and the other
+        rank's cancel ack complete the request together, not either alone."""
+        w = _StubWriterWorker.fresh()
+        request_id = "req-recv"
+        w._recving_metadata[request_id] = MagicMock()
+        w._push_senders[_recv_engine_id(w, request_id)] = {0: 2}
+
+        w._pending_completion_notifs.put(f"{request_id}:2".encode())
+        w._get_new_notifs()
+        assert request_id not in w._recving_transfers
+
+        w._pending_completion_notifs.put(f"{request_id}:2".encode())
+        w._get_new_notifs()
+        assert request_id in w._recving_transfers
 
 
 class TestPushWriterStartLoadKv:

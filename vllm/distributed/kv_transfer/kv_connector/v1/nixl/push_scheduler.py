@@ -84,6 +84,11 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # to detect "registered but never fulfilled" failures (e.g. the P
         # node disappeared after registration). Keyed by D request_id.
         self._push_registration_deadlines: dict[ReqId, float] = {}
+        # D-side: registrations whose KV has not arrived yet, and the ones of
+        # those requests that finished first, for D workers to cancel on the
+        # next ``build_connector_meta`` call.
+        self._push_awaiting_kv: dict[ReqId, dict[str, Any]] = {}
+        self._push_pending_cancels: dict[ReqId, dict[str, Any]] = {}
 
         # P-side: block IDs for finished requests, kept for the lease and
         # used to drive ``has_pending_push_work``.
@@ -190,7 +195,7 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # ``remote_*`` fields are P's coordinates (from D's perspective).
         # ``decode_*`` fields are D's own info that P needs for the
         # reverse handshake before WRITE-ing.
-        self._push_pending_registrations[request.request_id] = {
+        registration = {
             "request_id": request.request_id,
             "transfer_id": params["transfer_id"],
             "decode_engine_id": self.engine_id,
@@ -204,6 +209,8 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             "remote_tp_size": params["tp_size"],
             "remote_pp_size": params.get("pp_size", 1),
         }
+        self._push_pending_registrations[request.request_id] = registration
+        self._push_awaiting_kv[request.request_id] = registration
         self._push_registration_deadlines[request.request_id] = (
             time.perf_counter() + self._push_registration_timeout
         )
@@ -260,6 +267,15 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
             self._reqs_need_recv[request.request_id] = (request, [], (), False)
             params["do_remote_prefill"] = False
             return False, None
+
+        registration = self._push_awaiting_kv.pop(request.request_id, None)
+        if registration is not None:
+            # D finished the request (e.g. an abort) before its KV arrived, so
+            # P may still WRITE into its blocks: hold them until the worker
+            # reports the receive done, on the WRITE's completion notif or on
+            # P's answer to this cancel.
+            self._push_pending_cancels[request.request_id] = registration
+            return True, None
 
         # Push connector only acts on the P-side terminal path; D-side
         # finishing without a remote prefill is a no-op.
@@ -364,6 +380,10 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         if self._push_pending_registrations:
             meta.push_registrations = dict(self._push_pending_registrations)
             self._push_pending_registrations.clear()
+        # D side: cancels for requests that finished before their KV arrived.
+        if self._push_pending_cancels:
+            meta.push_cancels = dict(self._push_pending_cancels)
+            self._push_pending_cancels.clear()
 
         # P side: package newly finished blocks for P workers to match against
         # any D registrations they have received via NIXL notifications.
@@ -380,9 +400,13 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
     def has_pending_push_work(self) -> bool:
         # Keep the engine main loop alive while we have:
         # - finished P blocks awaiting WRITE completion, or
-        # - pending D registrations the worker has not yet shipped, or
+        # - pending D registrations or cancels the worker has not yet shipped,
         # - newly finished blocks not yet shipped to P workers.
-        return bool(self._finished_request_blocks or self._push_pending_registrations)
+        return bool(
+            self._finished_request_blocks
+            or self._push_pending_registrations
+            or self._push_pending_cancels
+        )
 
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         """Clean up finished request blocks after push completes."""
@@ -393,3 +417,4 @@ class NixlPushConnectorScheduler(NixlBaseConnectorScheduler):
         # watchdog so we don't trip an expiration on a fulfilled request.
         for req_id in connector_output.finished_recving or ():
             self._push_registration_deadlines.pop(req_id, None)
+            self._push_awaiting_kv.pop(req_id, None)
