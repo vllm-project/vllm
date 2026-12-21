@@ -118,7 +118,8 @@ def test_adaptive_indexer_uses_configured_max_decode_len():
 @requires_accelerator
 def test_padded_batch_without_query_tokens_builds_no_decode_rows():
     """A FULL-graph DBO microbatch lying entirely in padding holds a request
-    with no query token, which must not become zero-width decode rows."""
+    with no query token. It must not become zero-width decode rows, and the
+    captured graph replaying on it must not see a larger batch's schedule."""
     device = torch.device(DEVICE_TYPE)
     kv_cache_spec = MLAAttentionSpec(
         block_size=64,
@@ -165,10 +166,15 @@ def test_padded_batch_without_query_tokens_builds_no_decode_rows():
         causal=True,
     )
 
+    stale = (builder.scheduler_metadata_buffer, builder.decode_seq_lens_buffer)
+    for buffer in stale:
+        buffer.fill_(7)
+
     metadata = builder.build(0, common)
 
     assert metadata.decode is None
     assert metadata.num_decode_tokens == 0
+    assert not any(buffer.any() for buffer in stale)
 
 
 @requires_accelerator
