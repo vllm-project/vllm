@@ -107,6 +107,7 @@ def test_sliding_window_spec_unifies_without_padding(
             block_size=primary_block_size,
             skip_page_size_padded=skip_page_size_padded,
             mamba_page_size_padded=None,
+            packed_attn_page_size=None,
         ),
         speculative_config=None,
     )
@@ -301,21 +302,22 @@ def _ultraquant_target_spec(block_size: int) -> AttentionSpec:
 
 
 @pytest.mark.parametrize(
+    "page_hint", ["mamba_page_size_padded", "packed_attn_page_size"]
+)
+@pytest.mark.parametrize(
     "kv_cache_dtype,dtype,expected_block",
     [("auto", torch.bfloat16, 784), ("fp8", torch.float8_e4m3fn, 1568)],
 )
-def test_draft_sliding_window_fits_hybrid_page(kv_cache_dtype, dtype, expected_block):
+def test_draft_sliding_window_fits_hybrid_page(
+    kv_cache_dtype, dtype, expected_block, page_hint
+):
     # UltraQuant hybrid target: 3136-token manager block, 3,411,968 B page. At
     # 3136 tokens the draft page would be 4x (bf16) or 2x (fp8) the target
     # page, and unify would pad every target page up to it.
     manager_block = 3136
     target_spec = _ultraquant_target_spec(manager_block)
-    vllm_config = VllmConfig(
-        cache_config=CacheConfig(
-            block_size=manager_block,
-            mamba_page_size_padded=target_spec.page_size_bytes,
-        )
-    )
+    vllm_config = VllmConfig(cache_config=CacheConfig(block_size=manager_block))
+    setattr(vllm_config.cache_config, page_hint, target_spec.page_size_bytes)
     draft_config = Attention.get_kv_cache_config(
         _draft_sw_layer(kv_cache_dtype, dtype), vllm_config
     )

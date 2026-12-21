@@ -324,6 +324,9 @@ class CacheConfig:
     mamba_page_size_padded: int | None = None
     """ Optional override for mamba page size; used by hybrid mamba/attention
     models to ensure exact alignment with attention page size."""
+    packed_attn_page_size: int | None = field(default=None, init=False)
+    """Attention page size of a hybrid model whose Mamba pages are not padded to
+    it; sliding-window draft layers fit their pages into it."""
     skip_page_size_padded: int | None = None
     """Optional override for the page size of layers skipped from KV cache
     quantization (`--kv-cache-dtype-skip-layers`) and of sliding-window layers
@@ -478,6 +481,7 @@ class CacheConfig:
             "prefix_match_unit",
             "enable_mamba_shared_prefix_checkpoint",
             "mamba_page_size_padded",
+            "packed_attn_page_size",
             "skip_page_size_padded",
             "user_specified_block_size",
             "_block_size_resolved",
