@@ -32,6 +32,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
     get_reusable_prefix_length,
     is_mamba_prefill_checkpoint_valid,
+    replay_boundaries,
 )
 from vllm.v1.request import Request, RequestStatus
 
@@ -657,8 +658,6 @@ class SingleTypeKVCacheManager(ABC):
         request: Request,
         num_tokens: int,
         retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
     ) -> None:
         """Cache the blocks for the request.
 
@@ -671,8 +670,6 @@ class SingleTypeKVCacheManager(ABC):
                 (replay / shared-prefix); a positive multiple of
                 `scheduler_block_size` keeps a tail once per that-sized segment
                 (SWA only; Mamba accepts only `None` or `0`).
-            replay_boundaries: Positions a later request replaying this prompt
-                can resume at, from `replay_boundaries`.
 
         """
         if not self.prefix_cacheable(self.manager_config):
@@ -687,7 +684,11 @@ class SingleTypeKVCacheManager(ABC):
         # Token boundaries whose reachable tail must be retained under sparse
         # retention: every position a replaying sibling can resume at (see
         # ``replay_boundaries``) and any detected shared-prefix junction.
-        reachable_boundaries = [*replay_boundaries]
+        reachable_boundaries = list(
+            replay_boundaries(
+                request.num_prompt_tokens, self.block_pool.num_hash_lookahead_tokens
+            )
+        )
         if request.shared_prefix_boundary:
             reachable_boundaries.append(request.shared_prefix_boundary)
 
@@ -994,14 +995,11 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         request: Request,
         num_tokens: int,
         retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
     ) -> None:
         super().cache_blocks(
             request,
             num_tokens,
             retention_interval=retention_interval,
-            replay_boundaries=replay_boundaries,
         )
         hash_block_size = self.block_pool.hash_block_size
         if self.block_size == hash_block_size:
@@ -1196,15 +1194,12 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
         request: Request,
         num_tokens: int,
         retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
     ) -> None:
         num_cached_before = self.num_cached_block.get(request.request_id, 0)
         super().cache_blocks(
             request,
             num_tokens,
             retention_interval,
-            replay_boundaries=replay_boundaries,
         )
         if self.same_step_hits:
             return
@@ -1882,8 +1877,6 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         request: Request,
         num_tokens: int,
         retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
     ) -> None:
         return
 
@@ -2852,15 +2845,12 @@ class MambaManager(SingleTypeKVCacheManager):
         request: Request,
         num_tokens: int,
         retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
     ) -> None:
         num_cached_blocks_before = self.num_cached_block.get(request.request_id, 0)
         super().cache_blocks(
             request,
             num_tokens,
             retention_interval=retention_interval,
-            replay_boundaries=replay_boundaries,
         )
         num_cached_blocks_after = self.num_cached_block.get(request.request_id, 0)
         if self.prefix_caching:
@@ -3109,8 +3099,6 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         request: Request,
         num_tokens: int,
         retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
     ) -> None:
         # We do not cache blocks for cross-attention to be shared between
         # requests, so this method is not relevant.
@@ -3277,15 +3265,12 @@ class HiSparseHostManager(FullAttentionManager):
         request: Request,
         num_tokens: int,
         retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
     ) -> None:
         assert self.coordinator is not None
         self.coordinator.publish_when_host_synced(
             request,
             num_tokens,
             retention_interval,
-            replay_boundaries=replay_boundaries,
         )
 
     def publish_blocks(
@@ -3293,14 +3278,11 @@ class HiSparseHostManager(FullAttentionManager):
         request: Request,
         num_tokens: int,
         retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
     ) -> None:
         super().cache_blocks(
             request,
             num_tokens,
             retention_interval=retention_interval,
-            replay_boundaries=replay_boundaries,
         )
 
     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
@@ -3324,8 +3306,6 @@ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
         request: Request,
         num_tokens: int,
         retention_interval: int | None = None,
-        *,
-        replay_boundaries: Sequence[int],
     ) -> None:
         return None
 

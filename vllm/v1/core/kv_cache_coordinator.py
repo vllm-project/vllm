@@ -25,7 +25,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
-    get_reusable_prefix_length,
     prefix_lookup_groups,
 )
 from vllm.v1.request import Request
@@ -70,28 +69,6 @@ def _validate_prefix_cache_retention_interval(
             "must be non-negative and a multiple of scheduler_block_size "
             f"({scheduler_block_size})."
         )
-
-
-def replay_boundaries(
-    num_prompt_tokens: int,
-    num_hash_lookahead_tokens: int,
-) -> tuple[int, int]:
-    """Prompt positions that sparse retention keeps reachable.
-
-    - Resend of the same prompt: `get_reusable_prefix_length`, which leaves
-      the last token for logits and the lookahead tokens for the hash.
-    - Request extending the prompt (e.g. the next turn): the full prompt. With
-      Mamba and L >= 2 this adds nothing: the state is freed before its
-      lookahead hash exists.
-
-    `reachable_block_mask` floors both to the hit alignment, so they keep
-    different tails only when a boundary falls in the prompt's last
-    `max(1, num_hash_lookahead_tokens)` tokens.
-    """
-    resend = get_reusable_prefix_length(
-        num_prompt_tokens, num_hash_lookahead_tokens=num_hash_lookahead_tokens
-    )
-    return resend, num_prompt_tokens
 
 
 class KVCacheCoordinator(ABC):
@@ -357,10 +334,6 @@ class KVCacheCoordinator(ABC):
                 (including tokens that are already cached).
 
         """
-        boundaries = replay_boundaries(
-            request.num_prompt_tokens,
-            num_hash_lookahead_tokens=self.block_pool.num_hash_lookahead_tokens,
-        )
         num_cacheable_tokens = self.get_num_cacheable_tokens(num_computed_tokens)
         for manager in self.single_type_managers:
             if not manager.enable_caching:
@@ -369,7 +342,6 @@ class KVCacheCoordinator(ABC):
                 request,
                 num_cacheable_tokens,
                 retention_interval=self.retention_interval,
-                replay_boundaries=boundaries,
             )
 
     def emit_cached_block_events(
