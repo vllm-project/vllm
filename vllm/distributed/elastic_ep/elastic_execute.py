@@ -735,6 +735,12 @@ class ElasticEPScalingExecutor:
             self.warm_and_capture()
 
     def warm_and_capture(self) -> None:
+        # Wait for in-flight staging before recapturing so background CUDA work
+        # cannot invalidate the capture.
+        future = getattr(self.worker, "_staging_future", None)
+        if future is not None:
+            future.exception()
+
         # Not at module level: the frontend imports this module too.
         from vllm.v1.worker.gpu.warmup import preserve_serving_state
 

@@ -90,3 +90,21 @@ class MyEngine(WeightTransferEngine[MyInitInfo, MyUpdateInfo]):
   CPU-side scheduling runs at the same time.
 - **Bound bandwidth.** Staging traffic shares disk, NIC and PCIe with serving
   traffic (EP all-to-all, KV transfer).
+
+## CUDA Graph Capture
+
+CUDA graph capture runs on the worker thread during startup and can also run
+again during elastic EP reconfiguration. While a graph is being captured with
+the default global error mode, CUDA work from any background thread can
+invalidate the capture: blocking pageable H2D copies, fresh device allocations,
+`tensor.to("cuda")`, and device synchronizations all fail with
+`cudaErrorStreamCaptureUnsupported` or `cudaErrorStreamCaptureInvalidated`.
+Preallocated pinned H2D copies on a side stream and in-place kernels are safe.
+
+A worker extension can coordinate with capture by implementing
+`before_cuda_graph_capture(self)` and `after_cuda_graph_capture(self)` to pause
+and resume its background CUDA work, or by waiting on the worker's
+`cuda_graph_capture_done` event (or `wait_for_cuda_graph_capture()`) before
+issuing CUDA calls from a thread started during model loading. In-flight
+`stage_weights` work is also awaited before elastic EP recaptures graphs, and
+staging itself should still keep the GPU idle and avoid device-wide syncs.

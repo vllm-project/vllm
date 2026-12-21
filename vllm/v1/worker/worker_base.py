@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import threading
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 import torch
@@ -42,6 +44,76 @@ else:
 logger = init_logger(__name__)
 
 _R = TypeVar("_R")
+
+_CUDA_GRAPH_CAPTURE_START_HOOKS = (
+    "before_cuda_graph_capture",
+    "before_cudagraph_capture",
+    "on_cuda_graph_capture_start",
+    "on_cuda_graph_capture_begin",
+    "on_cudagraph_capture_start",
+    "on_cudagraph_capture_begin",
+    "pre_cuda_graph_capture",
+    "start_cuda_graph_capture",
+)
+_CUDA_GRAPH_CAPTURE_END_HOOKS = (
+    "after_cuda_graph_capture",
+    "after_cudagraph_capture",
+    "on_cuda_graph_capture_end",
+    "on_cuda_graph_capture_finish",
+    "on_cuda_graph_capture_done",
+    "on_cudagraph_capture_end",
+    "on_cudagraph_capture_finish",
+    "on_cudagraph_capture_done",
+    "post_cuda_graph_capture",
+    "post_cudagraph_capture",
+    "end_cuda_graph_capture",
+    "finish_cuda_graph_capture",
+)
+_CAPTURE_HOOK_DEPTH_ATTR = "_worker_extension_capture_hook_depth"
+
+
+def _find_capture_hook(
+    target: Any, names: tuple[str, ...]
+) -> Callable[..., Any] | None:
+    for name in names:
+        hook = getattr(target, name, None)
+        if callable(hook):
+            return hook
+    return None
+
+
+@contextmanager
+def worker_extension_cuda_graph_capture_hooks(
+    worker: Any, extension_cls: type | None = None
+):
+    """Let worker extensions pause CUDA work around graph capture."""
+    if getattr(worker, _CAPTURE_HOOK_DEPTH_ATTR, 0) > 0:
+        yield
+        return
+
+    target = extension_cls if extension_cls is not None else worker
+    start = _find_capture_hook(target, _CUDA_GRAPH_CAPTURE_START_HOOKS)
+    end = _find_capture_hook(target, _CUDA_GRAPH_CAPTURE_END_HOOKS)
+
+    def invoke(hook: Callable[..., Any]) -> None:
+        if extension_cls is not None:
+            hook(worker)
+        else:
+            hook()
+
+    setattr(worker, _CAPTURE_HOOK_DEPTH_ATTR, 1)
+    started = False
+    try:
+        if start is not None:
+            invoke(start)
+        started = True
+        yield
+    finally:
+        try:
+            if started and end is not None:
+                invoke(end)
+        finally:
+            setattr(worker, _CAPTURE_HOOK_DEPTH_ATTR, 0)
 
 
 class CompilationTimes(NamedTuple):
@@ -104,6 +176,9 @@ class WorkerBase:
         self.device: torch.device | None = None
         self.model_runner: nn.Module | None = None
 
+        # Set after the initial CUDA graph capture phase finishes.
+        self.cuda_graph_capture_done = threading.Event()
+
         # IR op priority and torch-wrap state are constant for the worker's
         # lifetime.
         vllm_config.kernel_config.ir_op_priority.set_default()
@@ -132,6 +207,10 @@ class WorkerBase:
         self.vllm_config.parallel_config.cp_kv_cache_interleave_size = (
             cp_kv_cache_interleave_size
         )
+
+    def wait_for_cuda_graph_capture(self) -> None:
+        """Block until the initial CUDA graph capture phase has completed."""
+        self.cuda_graph_capture_done.wait()
 
     def compile_or_warm_up_model(self) -> CompilationTimes:
         """Prepare model for execution through compilation/warmup.
@@ -417,6 +496,18 @@ class WorkerWrapperBase:
         assert self.vllm_config is not None
         with set_current_vllm_config(self.vllm_config):
             self.worker.initialize_from_config(kv_cache_config)
+
+    def determine_available_memory(self) -> int:
+        with worker_extension_cuda_graph_capture_hooks(
+            self.worker, self._worker_extension_cls
+        ):
+            return self.worker.determine_available_memory()
+
+    def compile_or_warm_up_model(self) -> CompilationTimes:
+        with worker_extension_cuda_graph_capture_hooks(
+            self.worker, self._worker_extension_cls
+        ):
+            return self.worker.compile_or_warm_up_model()
 
     def extend_kv_cache(self, num_blocks: int) -> None:
         # The KV connector created here reads the current config.

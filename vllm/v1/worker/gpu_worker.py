@@ -150,7 +150,11 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
-from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
+from vllm.v1.worker.worker_base import (
+    CompilationTimes,
+    WorkerBase,
+    worker_extension_cuda_graph_capture_hooks,
+)
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
@@ -174,6 +178,12 @@ def _min_across_ranks(value: int) -> int:
     """Minimum of value over the world group: every rank of this engine and of
     those that run in lockstep with it (MoE data parallel, external launcher)."""
     return all_reduce_int(get_world_group().cpu_group, value)
+
+
+def _wait_for_staging(worker: Any) -> None:
+    future = getattr(worker, "_staging_future", None)
+    if future is not None:
+        future.exception()
 
 
 def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
@@ -894,7 +904,8 @@ class Worker(WorkerBase):
             current_platform.is_cuda_alike() or current_platform.is_xpu()
         )
         if may_capture_graphs and envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS:
-            cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
+            with worker_extension_cuda_graph_capture_hooks(self):
+                cudagraph_memory_estimate = self.model_runner.profile_cudagraph_memory()
 
         init_free_memory = self.init_snapshot.free_memory
         free_gpu_memory = profile_result.after_profile.free_memory
@@ -1168,11 +1179,13 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        _wait_for_staging(self)
         # Warmup forwards record expert load like real ones.
         with self.model_runner.eplb.suppress():
             return self._compile_or_warm_up_model()
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
+        _wait_for_staging(self)
         if self.cache_config.enable_extensible_kv_cache:
             # Track the transient peak of the warmup steps themselves; they
             # reach shapes (spec-decode drafts, encoder batches) profiling
@@ -1258,6 +1271,7 @@ class Worker(WorkerBase):
             with (
                 startup_timing.phase("CUDA graph capture"),
                 self._get_cudagraph_capture_context(),
+                worker_extension_cuda_graph_capture_hooks(self),
             ):
                 cuda_graph_memory_bytes = self.model_runner.capture_model()
 
@@ -1409,6 +1423,10 @@ class Worker(WorkerBase):
                     requested_memory=int(self.requested_memory),
                 )
             )
+
+        capture_done = getattr(self, "cuda_graph_capture_done", None)
+        if capture_done is not None:
+            capture_done.set()
 
         return CompilationTimes(
             language_model=self.compilation_config.compilation_time,
