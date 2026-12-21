@@ -561,9 +561,11 @@ def generate_sparse_seqlen_triton(
     num_tokens: int,
     max_query_len: int,
 ):
-    num_seqs = cu_query_lens.size(0) - 1
     # zero initialize the tensor to make sure invalid positions will be zero
     out = torch.zeros([num_tokens], dtype=torch.int32, device=cu_query_lens.device)
+    if seq_lens.numel() == 0 or cu_query_lens.numel() == 0 or num_tokens == 0:
+        return out
+    num_seqs = cu_query_lens.size(0) - 1
     block_size = 64
     num_block_per_row = triton.cdiv(max_query_len, block_size)
     grid = (

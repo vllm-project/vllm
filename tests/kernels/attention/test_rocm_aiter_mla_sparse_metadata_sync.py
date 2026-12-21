@@ -931,3 +931,56 @@ def test_sparse_metadata_workload_length_dtype_matrix(
     else:
         assert result.work_meta_data is builder._mla_work_meta_data
         assert result.reduce_indptr is builder._mla_reduce_indptr
+
+
+class _RecordingSparseSeqlenKernel:
+    def __init__(self) -> None:
+        self.grids: list[tuple[int, int]] = []
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.grids.append(tuple(grid))
+
+        return launch
+
+
+@pytest.mark.parametrize(
+    ("seq_lens", "cu_query_lens", "num_tokens", "max_query_len"),
+    [
+        ([], [0, 2, 5], 5, 2),
+        ([6, 4], [], 5, 2),
+        ([6, 4], [0, 2, 5], 0, 2),
+    ],
+)
+def test_generate_sparse_seqlen_skips_kernel_for_zero_sized_tensors(
+    monkeypatch, seq_lens, cu_query_lens, num_tokens, max_query_len
+):
+    """Zero-sized tensor arguments return zero output without launching."""
+    device = torch.device("cuda")
+    kernel = _RecordingSparseSeqlenKernel()
+    monkeypatch.setattr(sparse_mod, "generate_sparse_seqlen_kernel", kernel)
+
+    out = sparse_mod.generate_sparse_seqlen_triton(
+        torch.tensor(seq_lens, dtype=torch.int32, device=device),
+        torch.tensor(cu_query_lens, dtype=torch.int32, device=device),
+        topk_token=8,
+        num_tokens=num_tokens,
+        max_query_len=max_query_len,
+    )
+
+    assert kernel.grids == []
+    assert out.tolist() == [0] * num_tokens
+
+
+def test_generate_sparse_seqlen_valid_inputs():
+    """Non-empty inputs keep producing the per-query sparse seqlens."""
+    device = torch.device("cuda")
+    out = sparse_mod.generate_sparse_seqlen_triton(
+        torch.tensor([6, 4], dtype=torch.int32, device=device),
+        torch.tensor([0, 2, 5], dtype=torch.int32, device=device),
+        topk_token=8,
+        num_tokens=5,
+        max_query_len=2,
+    )
+
+    assert out.tolist() == [5, 6, 2, 3, 4]
