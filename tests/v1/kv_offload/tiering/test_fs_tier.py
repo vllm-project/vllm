@@ -13,6 +13,7 @@ import os
 import signal
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -22,8 +23,12 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.tiering.conftest import (
+    CASCADE_SIZES,
+    finish_store_cascade,
+    make_cascade_primary,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
+    run_store_cascade,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
 from vllm.v1.kv_offload.base import (
@@ -44,6 +49,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import ParentContext, TransferJob
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
@@ -51,6 +57,7 @@ from vllm.v1.kv_offload.tiering.fs.manager import (
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 from vllm.v1.kv_offload.tiering.manager import (
+    TieringOffloadingManager,
     TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
@@ -615,6 +622,319 @@ def test_shutdown_discards_pending_tasks(fs_tier):
     assert all(not t.is_alive() for t in tier._pool._threads)
 
 
+_END_STEP = ScheduleEndContext(
+    new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+)
+
+
+@pytest.fixture
+def paced_fs_tier(tmp_path):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, mmap.PAGESIZE, torch.uint8)
+    tier = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+        store_pacing=True,
+    )
+    yield tier
+    tier.shutdown()
+
+
+def test_store_pacing_with_backpressure_raises_at_construction(tmp_path):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    with pytest.raises(ValueError, match="store_pacing and backpressure"):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            backpressure_detector=EMABackpressureDetector(0.01, 0.002),
+            store_pacing=True,
+        )
+
+
+def test_paced_store_reports_one_result_after_its_slices(paced_fs_tier):
+    """A paced store goes out from on_schedule_end() in slices, and reports
+    one result once every key is written."""
+    tier = paced_fs_tier
+    keys = [key(i) for i in range(6)]
+    tier.submit_store(make_job(1, keys))
+    assert drain(tier) == []
+
+    tier.on_schedule_end(_END_STEP)
+    [result] = drain(tier)
+    assert result.job_id == 1 and result.success
+    assert result.transfer_bytes == len(keys) * tier.block_size_bytes
+    assert result.finished_at is not None
+    assert all(os.path.exists(tier.file_mapper.get_file_name(k)) for k in keys)
+
+
+def test_paced_store_fails_when_a_slice_fails(paced_fs_tier, monkeypatch):
+    import vllm.v1.kv_offload.tiering.fs.manager as mgr_mod
+
+    def failing_batch_store_block(*args, **kwargs):
+        raise OSError("injected store failure")
+
+    monkeypatch.setattr(mgr_mod, "batch_store_block", failing_batch_store_block)
+    tier = paced_fs_tier
+    tier.submit_store(make_job(1, [key(i) for i in range(6)]))
+
+    tier.on_schedule_end(_END_STEP)
+    [result] = drain(tier)
+    assert result.job_id == 1 and not result.success
+    assert result.transfer_bytes == 0
+    assert list(tier.get_finished_jobs()) == []
+
+
+@contextmanager
+def _gated_load(monkeypatch):
+    import vllm.v1.kv_offload.tiering.fs.manager as mgr_mod
+
+    started = threading.Event()
+    resume = threading.Event()
+    load = mgr_mod.batch_load_block
+
+    def gated_load(*args, **kwargs):
+        started.set()
+        assert resume.wait(timeout=5.0)
+        load(*args, **kwargs)
+
+    monkeypatch.setattr(mgr_mod, "batch_load_block", gated_load)
+    try:
+        yield started
+    finally:
+        resume.set()
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_load_completion_refills_paced_stores_mid_step(
+    paced_fs_tier, monkeypatch, present
+):
+    """A load holds a small store until the worker finishes, even on a miss."""
+    tier = paced_fs_tier
+    if present:
+        tier.submit_store(make_job(0, [key(9)]))
+        tier.on_schedule_end(_END_STEP)
+        [seed] = drain(tier)
+        assert seed.success
+
+    path = tier.file_mapper.get_file_name(key(0))
+    with _gated_load(monkeypatch) as started:
+        tier.submit_load(make_job(1, [key(9)], [7], is_promotion=True))
+        assert started.wait(timeout=5.0)
+        tier.submit_store(make_job(2, [key(0)]))
+        tier.on_schedule_end(_END_STEP)
+        assert not os.path.exists(path)
+
+    # No poll or second schedule end before the workers go idle.
+    assert sorted((r.job_id, r.success) for r in drain(tier)) == [
+        (1, present),
+        (2, True),
+    ]
+    assert os.path.exists(path)
+
+
+def test_unmaterialized_load_refills_paced_stores(paced_fs_tier):
+    """A failed allocation ends the load even though it never reaches disk."""
+    tier = paced_fs_tier
+    job = TieringTransferJob(
+        job_id=1,
+        req_context=_CTX,
+        is_promotion=True,
+        keys=[key(9)],
+        alloc_fn=lambda keys, positions, ctx: None,
+    )
+    with tier.manager_lock:
+        tier.submit_load(job)
+        tier.submit_store(make_job(2, [key(0)]))
+        tier.on_schedule_end(_END_STEP)
+    assert sorted((r.job_id, r.success) for r in drain(tier)) == [(1, True), (2, True)]
+    assert os.path.exists(tier.file_mapper.get_file_name(key(0)))
+
+
+def test_paced_fs_store_not_held_by_lookup_retry(paced_fs_tier):
+    """FS metadata probes run on a separate thread."""
+    tier = paced_fs_tier
+    assert tier.lookup(key(9), _CTX) is LookupResult.RETRY
+    tier.submit_store(make_job(2, [key(0)]))
+
+    tier.on_schedule_end(_END_STEP)
+    assert [(r.job_id, r.success) for r in drain(tier)] == [(2, True)]
+
+
+def test_paced_catch_up_writes_in_parallel_and_refills_during_a_load(
+    paced_fs_tier, monkeypatch
+):
+    """Two writes start together. The next one goes out before the load ends."""
+    import vllm.v1.kv_offload.tiering.fs.manager as mgr_mod
+
+    tier = paced_fs_tier
+    keys = [key(i) for i in range(128)]
+    both_writing = threading.Barrier(2, timeout=2.0)
+    writes = iter(range(len(keys)))
+    store = mgr_mod.batch_store_block
+
+    def paired_store(paths, *args, **kwargs):
+        assert len(paths) == 4
+        if next(writes) < 2:
+            both_writing.wait()
+        return store(paths, *args, **kwargs)
+
+    monkeypatch.setattr(mgr_mod, "batch_store_block", paired_store)
+    with _gated_load(monkeypatch) as started:
+        tier.submit_load(make_job(1, [key(999)], [7], is_promotion=True))
+        assert started.wait(timeout=5.0)
+        tier.submit_store(make_job(2, keys, [i % 7 for i in range(len(keys))]))
+        tier.on_schedule_end(_END_STEP)
+        paths = [Path(tier.file_mapper.get_file_name(k)) for k in keys]
+        deadline = time.monotonic() + 3.0
+        while not all(p.exists() for p in paths):
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+    assert sorted((r.job_id, r.success) for r in drain(tier)) == [(1, False), (2, True)]
+    assert all(p.exists() for p in paths)
+
+
+def test_drain_jobs_fails_paced_stores_not_sent_yet(paced_fs_tier):
+    tier = paced_fs_tier
+    tier.submit_store(make_job(1, [key(0)]))
+
+    tier.drain_jobs()
+
+    results = list(tier.get_finished_jobs())
+    assert [(r.job_id, r.success) for r in results] == [(1, False)]
+    assert not os.path.exists(tier.file_mapper.get_file_name(key(0)))
+
+
+def test_non_bool_store_pacing_raises_at_construction(tmp_path):
+    """A string such as "false" from a JSON config must not enable pacing."""
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, _BLOCK_ELEMENTS)
+    with pytest.raises(ValueError, match="store_pacing must be a bool"):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            store_pacing="false",
+        )
+
+
+def _make_paced_fs_tier(tmp_path, readers: int, writers: int):
+    tensor = _page_aligned_zero_tensor(_NUM_BLOCKS, mmap.PAGESIZE, torch.uint8)
+    tier = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=readers,
+        n_write_threads=writers,
+        store_pacing=True,
+    )
+    return tier, tensor
+
+
+def test_lone_write_group_runs_queued_load_before_more_stores(tmp_path, monkeypatch):
+    """Shared workers must not refill their own store queue ahead of a load."""
+    import vllm.v1.kv_offload.tiering.fs.manager as mgr_mod
+
+    tier, _ = _make_paced_fs_tier(tmp_path, readers=0, writers=1)
+    ops: list[str] = []
+    started = threading.Event()
+    resume = threading.Event()
+    store, load = mgr_mod.batch_store_block, mgr_mod.batch_load_block
+
+    def gated_store(*args, **kwargs):
+        ops.append("store")
+        started.set()
+        assert resume.wait(timeout=5.0)
+        return store(*args, **kwargs)
+
+    def logged_load(*args, **kwargs):
+        ops.append("load")
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(mgr_mod, "batch_store_block", gated_store)
+    monkeypatch.setattr(mgr_mod, "batch_load_block", logged_load)
+    try:
+        # Enough held keys to catch up while the load waits.
+        keys = [key(i) for i in range(40)]
+        tier.submit_store(make_job(1, keys, [i % _NUM_BLOCKS for i in range(40)]))
+        tier.on_schedule_end(_END_STEP)
+        assert started.wait(timeout=5.0)
+        tier.submit_load(make_job(2, [key(99)], [7], is_promotion=True))
+        resume.set()
+        drain(tier)
+        assert ops == ["store", "load"]
+    finally:
+        resume.set()
+        tier.shutdown()
+
+
+@pytest.mark.parametrize(("readers", "writers"), [(2, 2), (0, 2)])
+def test_paced_store_load_data_integrity_across_slices(tmp_path, readers, writers):
+    """Every key of a multi-slice paced store loads back its own bytes, with
+    out-of-order, non-contiguous chunk ids on both sides."""
+    tier, tensor = _make_paced_fs_tier(tmp_path, readers, writers)
+    try:
+        for cid in range(_NUM_BLOCKS):
+            tensor[cid] = 0x11 * (cid + 1)
+        store_ids = [6, 1, 4, 0, 7, 2, 5]
+        load_ids = [3, 0, 7, 5, 2, 6, 1]
+        keys = [key(i) for i in range(len(store_ids))]
+        tier.submit_store(make_job(1, keys, store_ids))
+        results: list = []
+        deadline = time.monotonic() + 5.0
+        while not results:
+            assert time.monotonic() < deadline
+            tier.on_schedule_end(_END_STEP)
+            results = drain(tier)
+        assert [(r.job_id, r.success) for r in results] == [(1, True)]
+
+        tensor[:] = 0
+        tier.submit_load(make_job(2, keys, load_ids, is_promotion=True))
+        [result] = drain(tier)
+        assert result.success
+        for store_id, load_id in zip(store_ids, load_ids):
+            assert bool((tensor[load_id] == 0x11 * (store_id + 1)).all()), load_id
+    finally:
+        tier.shutdown()
+
+
+@pytest.mark.parametrize("sizes", CASCADE_SIZES)
+def test_paced_fs_stores_progress_during_load(
+    tmp_path, manager_lock, monkeypatch, sizes
+):
+    primary = make_cascade_primary(tmp_path)
+    tier = FileSystemTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+        store_pacing=True,
+    )
+    manager = TieringOffloadingManager(manager_lock, primary, [tier])
+    try:
+        with _gated_load(monkeypatch) as started:
+            keys = run_store_cascade(manager, sizes, load_started=started)
+            paths = [Path(tier.file_mapper.get_file_name(k)) for k in keys]
+            # Workers may still be writing when the scheduler finishes the loop.
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if sum(p.exists() for p in paths) >= 4:
+                    break
+                time.sleep(0.001)
+            assert sum(p.exists() for p in paths) >= 4
+        finish_store_cascade(manager, keys)
+        assert all(p.stat().st_size == tier.block_size_bytes for p in paths)
+    finally:
+        manager.shutdown()
+
+
 @pytest.mark.parametrize("batch_size", [0, 1, 2, 5])
 @pytest.mark.parametrize("use_c_ext", [True, False])
 def test_store_load_data_integrity(fs_tier, monkeypatch, use_c_ext, batch_size):
@@ -792,6 +1112,54 @@ def test_store_short_write_names_likely_cause(tmp_path, monkeypatch, use_c_ext):
     )
     # Neither the block nor its temp file is left behind.
     assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("slow_reads", [True, False])
+def test_dedicated_threads_keep_the_other_queue_runnable(slow_reads):
+    """Both slow tasks must run on one worker while the other queue progresses."""
+    pool = DualQueueThreadPool[int](1, 1, dedicated_threads=True)
+    slow, fast = pool.enqueue_load, pool.enqueue_store
+    if not slow_reads:
+        slow, fast = fast, slow
+    started = threading.Event()
+    resume = threading.Event()
+    done = threading.Event()
+    workers = set()
+
+    def wait():
+        workers.add(threading.get_ident())
+        started.set()
+        assert resume.wait(timeout=5.0)
+
+    try:
+        slow(1, 2, [wait, wait])
+        assert started.wait(timeout=5.0)
+        fast(2, 1, [done.set])
+        assert done.wait(timeout=5.0)
+        resume.set()
+        pool.wait_idle()
+        assert len(workers) == 1
+        assert sorted((j.job_id, j.success) for j in pool.get_finished()) == [
+            (1, True),
+            (2, True),
+        ]
+    finally:
+        resume.set()
+        pool.shutdown()
+
+
+@pytest.mark.parametrize(("readers", "writers"), [(0, 1), (1, 0)])
+def test_single_thread_group_serves_both_queues(readers, writers):
+    pool = DualQueueThreadPool[int](readers, writers, dedicated_threads=True)
+    try:
+        for i, enqueue in enumerate((pool.enqueue_load, pool.enqueue_store)):
+            done = threading.Event()
+            enqueue(i, 1, [done.set])
+            assert done.wait(timeout=5.0)
+        pool.wait_idle()
+        assert [j.job_id for j in pool.get_finished()] == [0, 1]
+    finally:
+        pool.shutdown()
 
 
 def test_wait_idle_blocks_until_tasks_complete(monkeypatch):

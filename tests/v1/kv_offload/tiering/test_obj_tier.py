@@ -22,8 +22,12 @@ import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
 from tests.v1.kv_offload.tiering.conftest import (
+    CASCADE_SIZES,
+    finish_store_cascade,
+    make_cascade_primary,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
+    run_store_cascade,
 )
 from vllm.v1.kv_offload.base import (
     Locality,
@@ -42,6 +46,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -242,7 +247,7 @@ class MockNixlAgent:
         backends=None,
         skip_desc_merge=False,
     ):
-        handle = SimpleNamespace(_id=self._handle_counter)
+        handle = SimpleNamespace(_id=self._handle_counter, op=op)
         local_idxs = [int(i) for i in local_indices]
         remote_idxs = [int(i) for i in remote_indices]
         assert len(local_idxs) == len(remote_idxs)
@@ -916,6 +921,163 @@ class TestMockObjTierFailures:
         assert not manager.has_pending_work()
         assert agent.check_xfer_state.call_count == 2
         assert release_xfer.call_count == 2
+
+
+class TestMockObjTierStorePacing:
+    _END_STEP = ScheduleEndContext(
+        new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
+    )
+
+    def test_store_pacing_with_backpressure_raises_at_construction(self):
+        with pytest.raises(ValueError, match="store_pacing and backpressure"):
+            _make_tier(
+                store_pacing=True,
+                backpressure_detector=EMABackpressureDetector(0.01, 0.002),
+            )
+
+    def test_non_bool_store_pacing_raises_at_construction(self):
+        with pytest.raises(ValueError, match="store_pacing must be a bool"):
+            _make_tier(store_pacing="false")
+
+    @pytest.mark.parametrize("sizes", CASCADE_SIZES)
+    @pytest.mark.parametrize("read", ["load", "retry"])
+    def test_paced_obj_stores_progress_during_reads(
+        self, tmp_path, manager_lock, make_tier, sizes, read
+    ):
+        primary = make_cascade_primary(tmp_path)
+        objects: dict[str, bytes] = {}
+        tier, agent = make_tier(
+            primary_kv_view=primary.get_kv_memoryview(),
+            lock=manager_lock,
+            store_pacing=True,
+            shared_objects=objects,
+        )
+        manager = TieringOffloadingManager(manager_lock, primary, [tier])
+        poll = agent.check_xfer_state
+
+        def hold_load(handle):
+            return "PROC" if handle.op == "READ" else poll(handle)
+
+        try:
+            agent.check_xfer_state = hold_load
+            keys = run_store_cascade(manager, sizes, retry=read == "retry")
+            # The held promotion has one seed object of its own.
+            expected = len(keys) + int(read == "load")
+            assert len(objects) == expected
+            agent.check_xfer_state = poll
+            finish_store_cascade(manager, keys)
+            assert len(objects) == expected
+            assert lookup_and_wait(tier, keys) == [LookupResult.HIT] * len(keys)
+        finally:
+            manager.shutdown()
+
+    @pytest.mark.parametrize("read", ["load", "lookup"])
+    def test_paced_store_waits_for_a_read_on_the_tier(self, make_tier, read):
+        """A store is held while a load or a RETRY lookup waits on the tier,
+        and goes out at the first step end after the read is answered."""
+        tier, _ = make_tier(num_blocks=8, store_pacing=True)
+        if read == "load":
+            tier.submit_load(make_job(1, [key(9)], [7]))
+        else:
+            assert tier.lookup(key(9), _CTX) is LookupResult.RETRY
+        tier.submit_store(make_job(2, [key(i) for i in range(4)]))
+
+        tier.on_schedule_end(self._END_STEP)
+        assert [r.job_id for r in drain(tier)] == ([1] if read == "load" else [])
+
+        tier.on_schedule_end(self._END_STEP)
+        assert [(r.job_id, r.success) for r in drain(tier)] == [(2, True)]
+
+    @pytest.mark.parametrize("retry", [False, True])
+    def test_catch_up_slices_complete_independently(self, make_tier, retry):
+        """At the high watermark, even a pending lookup allows twelve slices."""
+        objects: dict[str, bytes] = {}
+        tier, _ = make_tier(
+            num_blocks=96,
+            store_pacing=True,
+            shared_objects=objects,
+            offloading_spec=_make_events_spec(True),
+            enable_kv_events=True,
+        )
+        if retry:
+            assert tier.lookup(key(99), _CTX) is LookupResult.RETRY
+        keys = [key(i) for i in range(96)]
+        tier.submit_store(make_job(1, keys))
+
+        tier.on_schedule_end(self._END_STEP)
+        assert list(tier.get_finished_jobs()) == []
+        assert len(objects) == 12 * 4
+        assert list(tier.take_events()) == []
+
+        tier.on_schedule_end(self._END_STEP)
+        [result] = tier.get_finished_jobs()
+        assert len(objects) == len(keys)
+        assert list(tier.get_finished_jobs()) == []
+        assert result.job_id == 1 and result.success
+        assert result.transfer_bytes == len(keys) * tier.block_size_bytes
+        assert result.finished_at is not None
+        [event] = tier.take_events()
+        assert event.keys == keys
+
+    def test_slice_failing_at_submit_fails_its_store_once(self, make_tier):
+        """A slice whose transfer fails as it is submitted fails the store, which
+        still reports a single result for all its slices."""
+        tier, agent = make_tier(num_blocks=8, store_pacing=True)
+        agent.make_prepped_xfer = lambda *a, **k: None
+        tier.submit_store(make_job(1, [key(i) for i in range(6)]))
+
+        tier.on_schedule_end(self._END_STEP)
+
+        [result] = tier.get_finished_jobs()
+        assert result.job_id == 1 and not result.success
+        assert result.transfer_bytes == 0
+        assert result.finished_at is not None
+        assert list(tier.get_finished_jobs()) == []
+
+    def test_rejected_load_does_not_delay_stores(self, make_tier):
+        tier, agent = make_tier(store_pacing=True)
+        with patch.object(agent, "make_prepped_xfer", return_value=None):
+            tier.submit_load(make_job(1, [key(9)]))
+        tier.submit_store(make_job(2, [key(0)]))
+        tier.on_schedule_end(self._END_STEP)
+        assert [(r.job_id, r.success) for r in tier.get_finished_jobs()] == [
+            (1, False),
+            (2, True),
+        ]
+
+    def test_drain_cancels_unsent_and_partly_sent_stores(self, make_tier):
+        tier, _ = make_tier(num_blocks=8, store_pacing=True)
+        tier.submit_store(make_job(1, [key(i) for i in range(6)]))
+        tier.submit_store(make_job(2, [key(6)], [6]))
+        tier.on_schedule_end(self._END_STEP)
+        tier.drain_jobs()
+        assert sorted((r.job_id, r.success) for r in tier.get_finished_jobs()) == [
+            (1, False),
+            (2, False),
+        ]
+        assert list(tier.get_finished_jobs()) == []
+
+    def test_pacing_respects_deferred_region_setup(self, make_tier):
+        spec = TieringOffloadingSpec(make_offloading_config())
+        spec.async_init = True
+        tier, _ = make_tier(offloading_spec=spec, store_pacing=True)
+        assert not tier.on_new_request(_CTX).receives_stores
+        tier.on_schedule_end(self._END_STEP)
+        tier.start_background_init()
+        deadline = time.monotonic() + 5.0
+        while not tier.is_ready():
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+
+        new = ReqContext(req_id="after-setup")
+        assert tier.on_new_request(new).receives_stores
+        tier.submit_store(make_job(1, [key(0)]))
+        tier.submit_store(make_job(2, [key(1)], req_context=new))
+        tier.on_schedule_end(self._END_STEP)
+        assert [(r.job_id, r.success) for r in tier.get_finished_jobs()] == [
+            (1, False),
+            (2, True),
+        ]
 
 
 class TestMockObjTierShutdown:

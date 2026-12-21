@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Shared fixtures and helpers for the tiering tests."""
 
+import mmap
 import threading
 import time
 from collections.abc import Callable
+from pathlib import Path
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 import torch
 
@@ -26,12 +29,15 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     ScheduleEndContext,
     StoreTrigger,
+    make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import SecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
+    TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 
@@ -240,3 +246,123 @@ def run_eviction_and_cross_tp_restart_promotion(
             manager2.on_request_finished(restart_ctx)
     finally:
         manager2.shutdown()
+
+
+def make_store_job(job_id: int, num_keys: int) -> TieringTransferJob:
+    keys = [make_offload_key(f"{job_id}-{i}".encode(), 0) for i in range(num_keys)]
+    return TieringTransferJob(
+        job_id=job_id,
+        req_context=ReqContext(req_id=f"req{job_id}"),
+        keys=keys,
+        is_promotion=False,
+        chunk_ids=np.arange(num_keys, dtype=np.int32),
+    )
+
+
+# With reads, 1,578 chunks yield through 473 held keys and reach the cap at 946.
+_CASCADE_CHUNKS = 1578
+CASCADE_SIZES = [
+    (6,),
+    (473,),
+    (474,),
+    (560,),
+    (946,),
+    pytest.param((1,) * 40 + (6,) * 40, id="small-jobs"),
+]
+_STEP = ScheduleEndContext(new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=())
+_READER = ReqContext(req_id="reader")
+_WRITER = ReqContext(req_id="writer")
+
+
+def make_cascade_primary(tmp_path: Path) -> CPUPrimaryTierOffloadingManager:
+    """Give each key a real, page-aligned primary slot."""
+    region = SharedOffloadRegion(
+        engine_id="paced-cascade",
+        num_chunks=_CASCADE_CHUNKS,
+        rank=None,
+        kv_bytes_per_chunk=mmap.PAGESIZE,
+        cpu_page_size=mmap.PAGESIZE,
+        unlink_owner=True,
+        private=True,
+        mmap_path=str(tmp_path / "primary"),
+    )
+    return CPUPrimaryTierOffloadingManager(
+        num_chunks=_CASCADE_CHUNKS, mmap_region=region
+    )
+
+
+def run_store_cascade(
+    manager: TieringOffloadingManager,
+    sizes: tuple[int, ...],
+    *,
+    retry: bool = False,
+    load_started: threading.Event | None = None,
+) -> list[OffloadKey]:
+    """Cascade one job per step under a held promotion or fresh RETRYs."""
+    with manager.lock:
+        manager.on_new_request(_READER)
+        manager.on_new_request(_WRITER)
+        if not retry:
+            # Seed only the secondary so the manager has to promote this key.
+            tier = manager.secondary_tiers[0]
+            seed = make_store_job(-1, 1)
+            [read_key] = seed.keys
+            tier.submit_store(seed)
+            tier.on_schedule_end(_STEP)
+            tier.drain_jobs()
+            [result] = tier.get_finished_jobs()
+            assert result.success
+            deadline = time.monotonic() + 5.0
+            while manager.lookup(read_key, _READER) is LookupResult.RETRY:
+                assert time.monotonic() < deadline
+                manager.on_schedule_end(_STEP)
+                time.sleep(0.001)
+            assert (
+                manager.commit_hits([read_key], positions_for([read_key]), _READER)
+                is not None
+            )
+            manager.on_schedule_end(_STEP)
+    if load_started is not None:
+        assert load_started.wait(timeout=5.0)
+
+    keys: list[OffloadKey] = []
+    trigger = StoreTrigger.ON_COMPUTE
+    for step in range(128):
+        with manager.lock:
+            if retry:
+                probe = make_offload_key(f"probe-{step}".encode(), 0)
+                assert manager.lookup(probe, _READER) is LookupResult.RETRY
+            else:
+                assert manager.lookup(read_key, _READER) is LookupResult.HIT_PENDING
+            if step < len(sizes):
+                batch = list(make_store_job(step, sizes[step]).keys)
+                batch_positions = positions_for(batch)
+                out = manager.prepare_store(
+                    batch, batch_positions, _WRITER, trigger=trigger
+                )
+                assert out is not None and list(out.keys_to_store) == batch
+                manager.complete_store(batch, batch_positions, _WRITER, trigger=trigger)
+                assert manager.primary_tier.is_evictable(batch[0]) is False
+                keys.extend(batch)
+            manager.on_schedule_end(_STEP)
+    return keys
+
+
+def finish_store_cascade(
+    manager: TieringOffloadingManager, keys: list[OffloadKey]
+) -> None:
+    """Stop reading and step until all jobs and their primary pins are gone."""
+    deadline = time.monotonic() + 5.0
+    while True:
+        with manager.lock:
+            manager.on_schedule_end(_STEP)
+            if not manager.has_pending_work():
+                break
+        assert time.monotonic() < deadline
+        time.sleep(0.001)
+    with manager.lock:
+        primary = manager.primary_tier
+        assert all(primary.is_evictable(k) for k in keys)
+        assert primary.get_num_available_chunks() == _CASCADE_CHUNKS
+        manager.on_request_finished(_READER)
+        manager.on_request_finished(_WRITER)

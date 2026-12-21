@@ -392,6 +392,12 @@ Secondary tiers, such as `fs` and `obj`, accept an optional `access_mode` field 
 | `read` | Serves loads only. The tier is never written to except possibly at initialization for probing. Use it to consume a cache populated by another instance. |
 | `write` | Accepts stores only. Lookups always miss, so the tier never serves loads. Use it to populate a shared cache that other instances read. |
 
+Set `store_pacing` to `true` on an `fs` or `obj` tier to give reads priority over writes. The default is `false`. Each store slice contains at most four chunks. The tier probes write throughput to adjust how many slices it keeps in flight. Below the catch-up threshold, queued stores yield to reads for up to four scheduling steps before the tier allows one slice in flight. For `obj`, a lookup that returns RETRY counts as a read at the next store release. Filesystem metadata probes run separately.
+
+Each store job holds its CPU chunks until all its slices finish. To free those chunks, the tier starts increasing write concurrency when unfinished jobs hold more than 30% of the primary tier's chunks (rounded down, with a minimum of 32 chunks). Without pending reads, catch-up starts at half that threshold. At twice the threshold the tier allows up to 12 slices in flight for `obj` or one per write thread for `fs`.
+
+A tier cannot combine `store_pacing` with `backpressure`. A top-level `backpressure` setting applies to every tier, so configure it individually on the other tiers.
+
 A block held only by a secondary tier is promoted to the CPU tier when a request commits to loading it, not when it is looked up, so a request the scheduler skips moves nothing. A request commits all of its blocks or none: if the CPU tier cannot take every promotion the request needs, nothing is promoted and the request recomputes. A peer's P2P lookup promotes such a block through the same claim that pins resident blocks.
 
 ### Threading model
@@ -420,8 +426,11 @@ The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
+| `store_pacing` | no | `false` | Give loads priority over stores (see [Secondary Tiers](#secondary-tiers)). |
 
-Each thread group prefers its own queue but pulls from the other when its primary queue is empty, so a write-heavy or read-heavy burst won't leave the off-priority queue waiting. Size the totals to your storage's effective concurrency.
+By default, idle workers help the other queue. With `store_pacing` enabled, read and write threads serve only their own queues. If either group has zero threads, the other serves both queues. Size the totals to your storage's effective concurrency.
+
+With multiple dedicated read threads, the tier also raises write concurrency linearly as pending loads occupy more than half the read threads. Once all read threads are busy, the tier can use every write thread. With dedicated threads, workers can start another slice as soon as a load or store finishes, within the same scheduler step.
 
 #### On-Disk Layout
 
@@ -465,6 +474,7 @@ Set `type: "obj"` to use the object-storage tier. The `client` field selects the
 | `enable_kv_events` | no | `false` | Publish `BlockStored` KV events (medium `STORAGE`) for successfully stored blocks. Requires KV cache events to be enabled globally. |
 | `locality` | no | unspecified | `LOCAL` or `REMOTE` relative to the publishing vLLM instance. Included in the tier's KV events only when explicitly configured. |
 | `access_mode` | no | `readwrite` | `read`, `write`, or `readwrite` (see [Secondary Tiers](#secondary-tiers)). |
+| `store_pacing` | no | `false` | Give loads, and lookups that return RETRY, priority over stores (see [Secondary Tiers](#secondary-tiers)). |
 
 Object keys follow the same run-configuration digest scheme as the filesystem tier (see [On-Disk Layout](#on-disk-layout)) and are stored under the optional `prefix`. The [Cross-Process Sharing](#cross-process-sharing) behavior applies to shared buckets as well, so instances sharing a bucket produce identical keys for identical content; set a shared `PYTHONHASHSEED` if you want a custom seed. At startup the tier probes object store connectivity and fails fast with a configuration error if the bucket is unreachable.
 
