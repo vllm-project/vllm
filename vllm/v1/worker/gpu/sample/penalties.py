@@ -195,6 +195,25 @@ def apply_penalties(
     output_bin_counts: torch.Tensor,
 ) -> None:
     num_tokens, vocab_size = logits.shape
+    # The kernel flat-indexes these tensors through their data pointers, so
+    # non-contiguous views must be materialized before the launch.
+    expanded_idx_mapping = expanded_idx_mapping.contiguous()
+    token_ids = token_ids.contiguous()
+    expanded_local_pos = expanded_local_pos.contiguous()
+    repetition_penalty = repetition_penalty.contiguous()
+    frequency_penalty = frequency_penalty.contiguous()
+    presence_penalty = presence_penalty.contiguous()
+    # The row-strided tensors are read/written in place with unit inner stride.
+    for name, tensor in (
+        ("logits", logits),
+        ("prompt_bin_mask", prompt_bin_mask),
+        ("output_bin_counts", output_bin_counts),
+    ):
+        if tensor.stride(-1) != 1:
+            raise ValueError(
+                f"{name} must have unit stride along the last dimension, "
+                f"got stride {tensor.stride()}"
+            )
     grid = lambda meta: (num_tokens, triton.cdiv(vocab_size, meta["BLOCK_SIZE"]))
     _penalties_kernel[grid](
         logits,
