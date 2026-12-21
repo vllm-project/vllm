@@ -5,6 +5,7 @@ output RMSNorm before the top-k sum, plus a shared expert."""
 
 from collections.abc import Iterable
 
+import regex as re
 import torch
 from torch import nn
 
@@ -34,7 +35,8 @@ from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
     TrtLlmMxfp4ExpertsModularBase,
 )
 from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
-    TrtLlmNvFp4ExpertsModular,
+    TrtLlmNvFp4ExpertsBase,
+    TrtLlmNvFp4ExpertsMonolithic,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.post_expert_norm import (
@@ -47,10 +49,10 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
-    CompressedTensorsConfig,
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptMxFp8Config,
+    ModelOptNvFp4FusedMoE,
 )
-from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4Config
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -63,6 +65,31 @@ from vllm.utils.torch_utils import aux_stream
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
 from .ops.moe import pack_routes
+
+_NVFP4_SLAB = re.compile(
+    r"(up_proj|down_proj)(?:_(weight_scale_2|weight_scale|input_scale))?"
+    r"\[(\d+):(\d+)\]"
+)
+
+
+def _nvfp4_expert_rows(
+    name: str, weight: torch.Tensor, num_experts: int
+) -> Iterable[tuple[str, torch.Tensor]]:
+    slab = _NVFP4_SLAB.fullmatch(name)
+    if slab is None:
+        yield name, weight
+        return
+    proj, field, lo, hi = slab.groups()
+    start, end = int(lo), int(hi)
+    if (
+        not 0 <= start < end <= num_experts
+        or weight.ndim == 0
+        or weight.shape[0] != end - start
+    ):
+        raise ValueError(f"Invalid expert range for {name}")
+    # Logical IDs let RoutedExperts handle replicas and remote input scales.
+    for i, row in enumerate(weight.unbind(), start):
+        yield f"{i}.{proj}.{field or 'weight'}", row
 
 
 def non_expert_linear_quant_config(
@@ -183,15 +210,8 @@ class ErgoMoE(nn.Module):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
-        is_prequant_experts = isinstance(
-            vllm_config.quant_config, (Mxfp4Config, ModelOptMxFp8Config)
-        )
-        # Compressed-tensors checkpoints (RedHatAI/Ergo-NVFP4) also store
-        # pre-quantized stacked experts, in the same [E, out, in] layout as the
-        # ModelOpt ones, so they take no load-time transposition either.
-        is_stacked_prequant_experts = is_prequant_experts or isinstance(
-            vllm_config.quant_config, CompressedTensorsConfig
-        )
+        quant = vllm_config.quant_config
+        mx_experts = isinstance(quant, (Mxfp4Config, ModelOptMxFp8Config))
 
         self.gate = GateLinear(
             hidden_size,
@@ -223,15 +243,15 @@ class ErgoMoE(nn.Module):
             num_redundant_experts=self.n_redundant_experts,
             # The reference runs its MXFP8 and MXFP4 experts on MXFP8
             # activations.
-            qat_activation_key=kMxfp8Dynamic if is_prequant_experts else None,
-            # Pre-quantized experts are stored `[E, out, in]`, others `[E, in, out]`.
-            is_fused_checkpoint_transposed=not is_stacked_prequant_experts,
-            # The post-gemm2 hook re-finalizes every route (per-expert output
-            # norms, round_routes), which monolithic router-fused kernels
-            # cannot express; the oracle then picks the modular variants.
-            require_decomposed_backend=True,
+            qat_activation_key=kMxfp8Dynamic if mx_experts else None,
+            # Stacked MX experts are stored `[E, out, in]`, others `[E, in, out]`;
+            # NVFP4 slabs load per expert.
+            is_fused_checkpoint_transposed=not mx_experts,
         )
         routed_experts = self.experts.routed_experts
+        self.nvfp4_experts = isinstance(
+            routed_experts.quant_method, ModelOptNvFp4FusedMoE
+        )
         moe_parallel = routed_experts.moe_config.moe_parallel_config
         # Without EP the experts are TP-sharded and their rows partial: the
         # hook all-reduces them with the shared expert's before the norm.
@@ -305,15 +325,14 @@ class ErgoMoE(nn.Module):
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         for name, weight in weights:
-            if name.startswith(("experts.up_proj", "experts.down_proj")):
-                # Stacked checkpoints may address the routed experts through
-                # the `experts.` submodule (compressed-tensors MoEExpertPacker
-                # output); RoutedExperts.load_weights rebuilds that prefix from
-                # its own layer_name.
-                name = name.removeprefix("experts.")
             if name.startswith(("up_proj", "down_proj")):
                 # Stacked `[E, ...]` routed experts and their scales.
-                experts_loaded = self.experts.load_weights([(name, weight)])
+                rows = (
+                    _nvfp4_expert_rows(name, weight, self.n_logical_experts)
+                    if self.nvfp4_experts
+                    else [(name, weight)]
+                )
+                experts_loaded = self.experts.load_weights(rows)
                 loaded.update(f"experts.{n}" for n in experts_loaded)
                 continue
             param = params[name]
@@ -332,16 +351,17 @@ class ErgoMoE(nn.Module):
             MarlinExperts,
             TritonExperts,
             TrtLlmMxfp4ExpertsModularBase,
-            TrtLlmNvFp4ExpertsModular,
+            TrtLlmNvFp4ExpertsBase,
         )
         if not isinstance(experts, hookable):
             raise NotImplementedError(
                 "Ergo normalizes every route before the top-k sum, which needs "
-                "DeepGEMM, Humming, Marlin, Triton or TRTLLM-Gen MXFP4/NVFP4 "
-                f"experts; got {type(experts).__name__} from "
-                f"{type(quant_method).__name__}."
+                "DeepGEMM, Humming, Marlin, Triton or TRTLLM-Gen MXFP4/NVFP4; got "
+                f"{type(experts).__name__} from {type(quant_method).__name__}."
             )
         experts.post_gemm2_hook = self._finalize_routes
+        if isinstance(experts, TrtLlmNvFp4ExpertsMonolithic):
+            experts.include_topk_ids = True
 
     def _finalize_routes(
         self, unfinalized: UnfinalizedMoEOutput, output: torch.Tensor
@@ -351,6 +371,11 @@ class ErgoMoE(nn.Module):
         permuted_idx: torch.Tensor | None = unfinalized.expanded_idx_to_permuted_idx
         if self.tp_experts:
             assert self._tp_shared is not None
+            # A modular launch has no offset into the full shared output.
+            if output.shape[0] != self._tp_shared.shape[0]:
+                raise NotImplementedError(
+                    "Chunked Ergo TP-sharded experts are unsupported; use EP."
+                )
             rows = tensor_model_parallel_all_reduce(
                 pack_routes(routed, permuted_idx, self._tp_shared)
             )

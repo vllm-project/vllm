@@ -117,6 +117,7 @@ def FusedMoEFactory(
     swiglu_beta: float | None = None,
     activation_situ_beta: float | None = None,
     activation_situ_linear_beta: float | None = None,
+    activation_clamped_relu2_limit: float | None = None,
     qat_activation_key: QuantKey | None = None,
     e_score_correction_bias: torch.Tensor | None = None,
     apply_router_weight_on_input: bool = False,
@@ -149,7 +150,6 @@ def FusedMoEFactory(
     routed_experts_args: dict[str, Any] | None = None,
     skip_padding: bool = False,
     intermediate_size_unpadded: int | None = None,
-    require_decomposed_backend: bool = False,
 ) -> MoERunner:
     """Factory function for creating MoE execution pipeline.
 
@@ -192,6 +192,7 @@ def FusedMoEFactory(
         swiglu_limit: SwiGLU activation limit
         activation_situ_beta: SituGLU activation beta
         activation_situ_linear_beta: SituGLU linear beta
+        activation_clamped_relu2_limit: Clamp scale of clamped_relu2_no_mul
         qat_activation_key: Activation quantization scheme the experts were
             trained against, for checkpoints that do not record it
         e_score_correction_bias: Expert score correction bias tensor
@@ -236,9 +237,6 @@ def FusedMoEFactory(
             VLLM_MOE_SKIP_PADDING.
         intermediate_size_unpadded: Global intermediate size the checkpoint
             holds, when `intermediate_size` is padded (None = not padded)
-        require_decomposed_backend: Force decomposed (modular) MoE kernels:
-            set when the model adjusts routes after routing (post_gemm2_hook),
-            which monolithic router-fused kernels cannot express.
 
     Returns:
         MoERunner: Configured MoE execution pipeline ready for forward passes
@@ -413,7 +411,6 @@ def FusedMoEFactory(
         has_hash_routing=hash_indices_table is not None,
         require_decomposed_backend=(
             not router.supports_monolithic_kernels
-            or require_decomposed_backend
             or (
                 expert_substitution is not None
                 and not expert_substitution.supports_monolithic_routing(
@@ -429,6 +426,7 @@ def FusedMoEFactory(
         swiglu_beta=swiglu_beta,
         activation_situ_beta=activation_situ_beta,
         activation_situ_linear_beta=activation_situ_linear_beta,
+        activation_clamped_relu2_limit=activation_clamped_relu2_limit,
         qat_activation_key=qat_activation_key,
         max_capture_size=vllm_config.compilation_config.max_cudagraph_capture_size,
         skip_final_all_reduce=skip_final_all_reduce,
