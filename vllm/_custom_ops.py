@@ -819,6 +819,9 @@ def cutlass_scaled_mm(
     # Massage the input to be 2D
     target_shape = (*a.shape[:-1], b.shape[1])
     a = a.view(-1, a.shape[-1])
+    if a.shape[0] == 0:
+        # CUTLASS does not support zero-row kernel launches.
+        return torch.empty(target_shape, dtype=out_dtype, device=a.device)
 
     cutlass_compatible_b = b.shape[0] % 16 == 0 and b.shape[1] % 16 == 0
     if current_platform.is_rocm() or not cutlass_compatible_b:
@@ -858,6 +861,9 @@ def cutlass_scaled_mm_azp(
     target_shape = (*a.shape[:-1], b.shape[1])
     a = a.view(-1, a.shape[-1])
     assert azp is None or azp.numel() == a.shape[0]
+    if a.shape[0] == 0:
+        # CUTLASS does not support zero-row kernel launches.
+        return torch.empty(target_shape, dtype=out_dtype, device=a.device)
 
     out = torch.empty((a.shape[0], b.shape[1]), dtype=out_dtype, device=a.device)
     torch.ops._C.cutlass_scaled_mm_azp(out, a, b, scale_a, scale_b, azp_adj, azp, bias)
