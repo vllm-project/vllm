@@ -28,9 +28,8 @@ def select_compressed_attn_cls(vllm_config: VllmConfig) -> type[CompressedAttent
         AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM120,
     ):
         raise ValueError(
-            f"{backend.name} is not a DeepSeek V4 attention backend. "
-            "Use FLASHINFER_MLA_SPARSE_DSV4 for DeepSeek V4 FlashInfer "
-            "sparse MLA."
+            f"{backend.name} does not support compressed KV states. "
+            "Use FLASHINFER_MLA_SPARSE_DSV4 for FlashInfer sparse MLA."
         )
     if backend == AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV4:
         if device_capability is not None and device_capability.major == 12:

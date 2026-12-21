@@ -930,6 +930,10 @@ class VllmConfig:
         # Multimodal wrappers (e.g. Pixtral) may host a breakable text model.
         text_config = getattr(model_config, "hf_text_config", None)
         architectures.update(getattr(text_config, "architectures", None) or ())
+        # These run native DeepSeek-V4's attention, which needs breakable graphs
+        compress_rates = getattr(text_config, "compress_rates", None)
+        if compress_rates and model_config.using_transformers_backend():
+            return True
         return bool(architectures & default_breakable_cudagraph_architectures())
 
     def _uses_breakable_cudagraph_for_batch_invariance(self) -> bool:

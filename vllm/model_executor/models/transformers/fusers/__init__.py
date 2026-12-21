@@ -9,6 +9,10 @@ from vllm.model_executor.models.transformers.fusers.base import (
     StackedFuser,
 )
 from vllm.model_executor.models.transformers.fusers.glu import GLUFuser
+from vllm.model_executor.models.transformers.fusers.kv_compressor import (
+    KVCompressor,
+    KVCompressorFuser,
+)
 from vllm.model_executor.models.transformers.fusers.merged_column import (
     MergedColumnParallelFuser,
 )
@@ -24,6 +28,8 @@ __all__ = [
     "RewriteFuser",
     "StackedFuser",
     "GLUFuser",
+    "KVCompressor",
+    "KVCompressorFuser",
     "MergedColumnParallelFuser",
     "MLAFuser",
     "MoEBlockFuser",

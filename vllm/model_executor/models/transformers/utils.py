@@ -418,8 +418,11 @@ def can_enable_torch_compile(vllm_config: "VllmConfig") -> bool:
 
     - The model uses dynamic rope scaling that can still rescale within
       `max_model_len` (otherwise `maybe_disable_dynamic_rope_update` removes it).
+    - The model has compressed KV states, whose kernels cannot be traced.
     """
     text_config = vllm_config.model_config.hf_config.get_text_config()
+    if getattr(text_config, "compress_rates", None):
+        return False
     rope_types = {rp["rope_type"] for rp in iter_rope_parameters(text_config)}
     return "dynamic" not in rope_types or dynamic_rope_update_is_noop(vllm_config)
 

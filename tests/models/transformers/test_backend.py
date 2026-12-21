@@ -66,7 +66,7 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
-from vllm.model_executor.models.transformers.fuser import get_fuser
+from vllm.model_executor.models.transformers.fuser import get_fuser, get_fusers
 from vllm.model_executor.models.transformers.fusers import AttentionFuser, MLAFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
 from vllm.model_executor.models.transformers.fx_utils import trace
@@ -81,6 +81,7 @@ from vllm.model_executor.models.utils import (
     StageMissingLayer,
     WeightsMapper,
     _model_to_pp_missing_layer_names,
+    extract_layer_index,
 )
 from vllm.model_executor.parameter import (
     BasevLLMParameter,
@@ -90,6 +91,8 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
+from vllm.models.deepseek_v4.attention import CompressedAttention
+from vllm.platforms import current_platform
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
@@ -1162,6 +1165,215 @@ def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
 
     with pytest.raises(ValueError, match=rf"{feature}.* layers \[1, 3\]"):
         backend._create_attention_instances()
+
+
+@pytest.mark.parametrize(
+    "layer_type,is_cuda",
+    [("compressed_sparse_attention", True), ("heavily_compressed_attention", False)],
+)
+def test_unsupported_compressed_attention_is_rejected(monkeypatch, layer_type, is_cuda):
+    """Full attention over a compressed layer's window would be silently wrong."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: is_cuda)
+    model = SimpleNamespace(
+        text_config=SimpleNamespace(
+            layer_types=[layer_type], compress_rates={layer_type: 4}
+        ),
+        attention_fusers={0: ("layers.0.self_attn", None)},
+        fusers={"layers.0.self_attn": []},
+        model_config=SimpleNamespace(use_mla=False, model_arch_config=[None]),
+        _is_bidirectional=False,
+    )
+
+    with pytest.raises(NotImplementedError, match=f"Layer 0 uses `{layer_type}`"):
+        Base._get_attn_cls(model, 0)
+
+
+class RecordedCompressor(nn.Module):
+    """Stands in for `DeepseekCompressor`."""
+
+    def __init__(self, config, ratio):
+        super().__init__()
+        self.ape = nn.Parameter(torch.empty(ratio, config.head_dim))
+        self.fused_wkv_wgate = nn.Linear(config.hidden_size, 2 * config.head_dim)
+        self.norm = nn.RMSNorm(config.head_dim)
+
+    def forward(self, kv_score, positions, rotary_emb):
+        self.num_tokens = len(kv_score), len(positions)
+
+
+class RecordedCompressedAttention(CompressedAttention):
+    """Records what the backend builds and calls it with."""
+
+    get_padded_num_q_heads = forward_mqa = None
+
+    def __init__(self, vllm_config, prefix, scale, topk_indices_buffer):
+        nn.Module.__init__(self)
+        config = vllm_config.model_config.hf_config
+        self.scale, self.head_dim = scale, config.head_dim
+        self.n_local_heads = config.num_attention_heads
+        self.attn_sink = nn.Parameter(torch.empty(self.n_local_heads))
+        self.rotary_emb = self.compressor = None
+        layer_type = config.layer_types[extract_layer_index(prefix)]
+        if ratio := config.compress_rates.get(layer_type):
+            self.compressor = RecordedCompressor(config, ratio)
+
+    def attend(self, q, kv):
+        self.num_tokens = len(q), len(kv)
+        return q
+
+
+@pytest.fixture
+def compressed_backend(monkeypatch) -> Base:
+    """A backend on DeepSeek-V4 with its attention built, whose weights are mapped by
+    `hf_to_vllm_mapper`."""
+    layer_types = ["sliding_attention", "heavily_compressed_attention"] * 2
+    hf_model = build_model("deepseek_v4", layer_types=layer_types)
+    config = hf_model.config
+    config._attn_implementation = VLLM_ATTN_IMPL
+    compressor_cls = type(hf_model.layers[1].self_attn.compressor)
+    # Older Transformers versions don't name it
+    monkeypatch.setattr(
+        compressor_cls, "kernel_layer_name", "KVCompressor", raising=False
+    )
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v4.nvidia.compressed_attention.select_compressed_attn_cls",
+        lambda vllm_config: RecordedCompressedAttention,
+    )
+
+    backend = Base.__new__(Base)
+    nn.Module.__init__(backend)
+    backend.model, backend.text_config = hf_model, config
+    backend.model_config = SimpleNamespace(
+        hf_config=config,
+        use_mla=False,
+        model_arch_config=[SimpleNamespace(head_size=config.head_dim)] * NUM_LAYERS,
+        get_num_attention_heads=lambda parallel_config, arch_config: 4,
+    )
+    backend.vllm_config = SimpleNamespace(
+        model_config=backend.model_config,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8),
+    )
+    backend.parallel_config = backend.cache_config = backend.quant_config = None
+    backend._is_bidirectional = False
+    backend._pp_indices = lambda: (0, NUM_LAYERS)
+    backend.attention_fusers, stacked = {}, {}
+    names = [f"model.{name}" for name, _ in hf_model.named_parameters()]
+    backend.compressor_weights = [name for name in names if ".compressor." in name]
+    for i, layer in enumerate(hf_model.layers):
+        prefix, attention = f"model.layers.{i}.self_attn", layer.self_attn
+        backend.attention_fusers[i] = (prefix, get_fuser(attention, AttentionFuser))
+        if attention.compressor is not None:
+            # Not from the cache, which would keep the patched class
+            fuser = get_fusers.__wrapped__(attention.compressor)[0]
+            prefix = f"{prefix}.compressor"
+            attention.compressor = fuser.fuse(attention.compressor, prefix, None)
+            stacked |= fuser.orig_to_new_stacked(prefix)
+    backend.hf_to_vllm_mapper = WeightsMapper(orig_to_new_stacked=stacked)
+    with torch.device("meta"):
+        backend._create_attention_instances()
+    return backend
+
+
+def test_compressed_attention_gets_the_new_tokens_only(compressed_backend):
+    """VLLM's compressor fills the cache that its attention reads."""
+    num_tokens, config = 3, compressed_backend.text_config
+    hidden_states = torch.empty(1, num_tokens, config.hidden_size, device="meta")
+    position_ids = torch.empty(1, num_tokens, dtype=torch.long, device="meta")
+    rope = (torch.empty(1, num_tokens, 2, device="meta"),) * 2
+    mask = torch.empty(1, 1, num_tokens, num_tokens, device="meta")
+    inputs = (
+        hidden_states,
+        {"main": rope, "compress": rope},
+        position_ids,
+        {"sliding_attention": mask, "compression": None},
+    )
+    for layer in compressed_backend.model.layers:
+        attention = layer.self_attn
+        output, _ = attention(*inputs)
+        assert output.shape == hidden_states.shape
+        assert attention.sinks is attention.attn.attn_sink
+        assert attention.attn.scale == attention.scaling
+        assert attention.attn.num_tokens == (num_tokens, num_tokens)
+        if attention.compressor is not None:
+            compressor = attention.attn.compressor
+            assert compressor.num_tokens == (num_tokens, num_tokens)
+
+    attention.attn.n_local_heads //= 2  # As with 2 tensor parallel ranks
+    with pytest.raises(ValueError, match="tensor parallel plan"):
+        attention(*inputs)
+
+
+def test_compressed_attention_loads_the_compressor_weights(compressed_backend):
+    """Every checkpoint name reaches the parameter that vLLM's layer applies."""
+    weights: dict[str, tuple[str, int | None]] = {
+        "position_bias": ("compressor.ape", None),
+        "kv_norm.weight": ("compressor.norm.weight", None),
+        "kv_proj.weight": ("compressor.fused_wkv_wgate.weight", 0),
+        "gate_proj.weight": ("compressor.fused_wkv_wgate.weight", 1),
+    }
+    for name in compressed_backend.compressor_weights:
+        attention, _, weight = name.partition(".compressor.")
+        native, shard_id = weights[weight]
+        mapped = compressed_backend.hf_to_vllm_mapper._map_name_with_shard(name)
+        assert mapped is not None and mapped[1] == shard_id
+        param = compressed_backend.get_parameter(mapped[0])
+        assert param is compressed_backend.get_parameter(f"{attention}.attn.{native}")
+
+
+class EchoCompressedAttention(CompressedAttention):
+    """Attention of 2 local heads that returns its queries."""
+
+    def __init__(self, kv_cache_dtype: torch.dtype, padded_heads: int):
+        nn.Module.__init__(self)
+        self.n_local_heads, self.padded_heads, self.head_dim = 2, padded_heads, 8
+        self.kv_cache_torch_dtype = kv_cache_dtype
+        self.indexer = None
+        self.rotary_emb = SimpleNamespace(cos_sin_cache="cos_sin")
+        self.swa_cache_layer = SimpleNamespace(prefix="swa", kv_cache="window")
+
+    @classmethod
+    def get_padded_num_q_heads(cls, num_heads):
+        return num_heads
+
+    def forward_mqa(self, q, kv, positions, output):
+        assert q.is_contiguous()
+        self.q_dtype = q.dtype
+        output.copy_(q)
+
+
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "padded_heads"), [(torch.uint8, 2), (torch.float8_e4m3fn, 4)]
+)
+def test_attend_caches_the_kv_and_pads_the_queries(
+    monkeypatch, kv_cache_dtype, padded_heads
+):
+    """The model applied RoPE already, so the insert must not rotate again."""
+    inserts = []
+    monkeypatch.setattr(
+        torch.ops._C,
+        "fused_deepseek_v4_kv_rope_insert",
+        lambda *args: inserts.append(args),
+        raising=False,
+    )
+    swa_metadata = SimpleNamespace(slot_mapping="slots", block_size=16)
+    context = SimpleNamespace(attn_metadata={"swa": swa_metadata})
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v4.attention.get_forward_context", lambda: context
+    )
+    attn = EchoCompressedAttention(kv_cache_dtype, padded_heads)
+    q = torch.randint(-8, 8, (2, 3, 8)).to(torch.bfloat16).transpose(0, 1)
+    kv = torch.ones(3, 8, dtype=torch.bfloat16)
+
+    out = attn.attend(q, kv)
+
+    torch.testing.assert_close(out, q)
+    is_fp8_row = kv_cache_dtype == torch.float8_e4m3fn
+    assert attn.q_dtype == (kv_cache_dtype if is_fp8_row else q.dtype)
+    ((insert_kv, cache, slots, positions, cos_sin, block_size, *_),) = inserts
+    assert insert_kv is kv
+    assert (cache, slots, cos_sin, block_size) == ("window", "slots", "cos_sin", 16)
+    assert positions.tolist() == [0, 0, 0]
 
 
 @pytest.mark.parametrize(

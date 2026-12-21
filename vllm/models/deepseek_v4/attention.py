@@ -199,6 +199,7 @@ class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
         prefix: str,
         topk_indices_buffer: torch.Tensor | None = None,
         aux_stream_list: list[torch.cuda.Stream] | None = None,
+        scale: float | None = None,
     ) -> None:
         super().__init__()
         config = vllm_config.model_config.hf_config
@@ -233,7 +234,7 @@ class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
         else:
             self.compress_ratio = 1
         self.eps = config.rms_norm_eps
-        self.scale = self.head_dim**-0.5
+        self.scale = self.head_dim**-0.5 if scale is None else scale
 
         # Padded Q head count is dictated by the platform subclass.
         self.padded_heads = self.get_padded_num_q_heads(self.n_local_heads)
@@ -432,6 +433,59 @@ class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
         # MLA attention writes into the pre-allocated `out` buffer
         # (see _alloc_attn_out).
         self.forward_mqa(q, kv, positions, out)
+
+    def compress(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> None:
+        """Cache the compressed entries of the new tokens, before `attend` reads them.
+
+        For models that apply the norms and RoPE themselves (CUDA only).
+        """
+        assert self.compressor is not None
+        kv_score = self.compressor.fused_wkv_wgate(hidden_states)
+        self.compressor(kv_score, positions, self.rotary_emb)
+
+    def attend(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        """Cache `kv` in the window and attend to the window and compressed history.
+
+        For models that apply the norms and RoPE themselves (CUDA only).
+
+        Args:
+            q: Queries of shape [num_tokens, n_local_heads, head_dim].
+            kv: Shared key and value of shape [num_tokens, head_dim].
+
+        Returns:
+            The attention output, in the shape of `q`.
+
+        """
+        # The insert applies RoPE, which is the identity at position 0. The attention
+        # only reads the length.
+        positions = torch.zeros(q.shape[0], dtype=torch.int64, device=q.device)
+        attn_metadata = get_forward_context().attn_metadata
+        # A profile run has no cache to insert into
+        if isinstance(attn_metadata, dict):
+            swa_metadata = cast(
+                "DeepseekSparseSWAMetadata",
+                attn_metadata[self.swa_cache_layer.prefix],
+            )
+            torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                kv,
+                self.swa_cache_layer.kv_cache,
+                swa_metadata.slot_mapping,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                swa_metadata.block_size,
+                getattr(self, "_flashinfer_fp8_kv_scale", None),
+                False,
+            )
+        if missing_heads := self.padded_heads - self.n_local_heads:
+            q = F.pad(q, (0, 0, 0, missing_heads))
+        q = q.contiguous()
+        if self.kv_cache_torch_dtype == torch.float8_e4m3fn:
+            # The FP8 query scale is 1
+            fp8_max = torch.finfo(torch.float8_e4m3fn).max
+            q = q.clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
+        out = kv.new_empty(kv.shape[0], self.padded_heads, self.head_dim)
+        self._sparse_indexer_and_attn(kv, None, None, None, q, kv, positions, out)
+        return out[:, : self.n_local_heads]
 
     def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
         # [B, H=1, N, C] -> [B, N, C]

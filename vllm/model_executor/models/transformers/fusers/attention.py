@@ -125,13 +125,12 @@ class AttentionFuser(BaseFuser):
         tp_plan: dict[str, Style] | None = None,
     ) -> nn.Module:
         if (sinks := self.sinks(module)) is not None:
-            assert isinstance(self.s_aux_expr, ast.Attribute)
             size = sinks.numel() // vllm_config.parallel_config.tensor_parallel_size
             device = vllm_config.device_config.device
             data = torch.empty(size, dtype=sinks.dtype, device=device)
             sinks_param = nn.Parameter(data, requires_grad=False)
             set_weight_attrs(sinks_param, {"weight_loader": sharded_weight_loader(0)})
-            setattr(module, self.s_aux_expr.attr, sinks_param)
+            self.set_sinks(module, sinks_param)
         return module
 
     def layer_index(self, module: nn.Module, prefix: str) -> int | None:
@@ -153,6 +152,11 @@ class AttentionFuser(BaseFuser):
                 f"{type(module).__name__}."
             )
         return float(scale)
+
+    def set_sinks(self, module: nn.Module, sinks: nn.Parameter) -> None:
+        """Replace the parameter that `module` passes as its sinks."""
+        assert isinstance(self.s_aux_expr, ast.Attribute)
+        setattr(module, self.s_aux_expr.attr, sinks)
 
     def sinks(self, module: nn.Module) -> nn.Parameter | None:
         """The per-head sink tensor `module` passes to the interface, or `None`."""

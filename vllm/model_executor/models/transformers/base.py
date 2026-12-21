@@ -74,7 +74,11 @@ from vllm.model_executor.models.interfaces import (
 )
 from vllm.model_executor.models.interfaces_base import VllmModel
 from vllm.model_executor.models.transformers.fuser import BaseFuser, Fusers
-from vllm.model_executor.models.transformers.fusers import AttentionFuser, MLAFuser
+from vllm.model_executor.models.transformers.fusers import (
+    AttentionFuser,
+    KVCompressor,
+    MLAFuser,
+)
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
 from vllm.model_executor.models.transformers.utils import (
     attrsetter,
@@ -110,6 +114,8 @@ from vllm.model_executor.parameter import (
     BlockQuantScaleParameter,
     PerTensorScaleParameter,
 )
+from vllm.models.deepseek_v4.attention import CompressedAttention
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 if TYPE_CHECKING:
@@ -647,6 +653,7 @@ class Base(
         - Vocab `nn.Embedding`s with vLLM's `VocabParallelEmbedding`
         - RMSNorm (detected from their dataflow) with vLLM's `RMSNorm`or `GemmaRMSNorm`
         - `nn.LayerNorm` with vLLM's `LayerNorm`
+        - KV compressors with a `KVCompressor` on vLLM's compressor and cache
         """
         tp_plan = self._tp_plan()
 
@@ -896,7 +903,15 @@ class Base(
                 prefix=maybe_prefix(prefix, f"{attn_prefix}.{VLLM_ATTN_ATTR}"),
             )
 
-            if attn_cls is MLAAttention:
+            if issubclass(attn_cls, CompressedAttention):
+                # Reads the rest from the config, like native DeepSeek-V4
+                kwargs = dict(
+                    vllm_config=self.vllm_config,
+                    prefix=kwargs["prefix"],
+                    scale=scale,
+                    topk_indices_buffer=self._topk_indices_buffer,
+                )
+            elif attn_cls is MLAAttention:
                 mla_fuser = next(
                     f for f in self.fusers[attn_prefix] if isinstance(f, MLAFuser)
                 )
@@ -924,6 +939,8 @@ class Base(
                     kwargs["sinks"] = sinks
 
             attn_instance = attn_cls(**kwargs)
+            if isinstance(attn_instance, CompressedAttention):
+                self._bind_compressed_attention(attn_module, attn_fuser, attn_instance)
 
             # Attach the instance to the module it serves, which is the only way it
             # is in the module tree at all: a plain dict is invisible to
@@ -938,6 +955,35 @@ class Base(
         attn_prefixes = (prefix for prefix, _ in self.attention_fusers.values())
         if any(p.endswith(f".{VLLM_ATTN_ATTR}") for p in attn_prefixes):
             self.hf_to_vllm_mapper |= NESTED_ATTN_SCALE_MAPPER
+
+    @cached_property
+    def _topk_indices_buffer(self) -> torch.Tensor:
+        """The compressed entries selected for each token, shared by all layers."""
+        return torch.empty(
+            self.vllm_config.scheduler_config.max_num_batched_tokens,
+            self.text_config.index_topk,
+            dtype=torch.int32,
+        )
+
+    def _bind_compressed_attention(
+        self, module: nn.Module, fuser: AttentionFuser, attn: CompressedAttention
+    ):
+        """Load the sinks and the compressor of `module` into `attn`, which applies
+        them."""
+        if fuser.sinks(module) is not None:
+            fuser.set_sinks(module, attn.attn_sink)
+            attn.has_sink = True
+        if attn.compressor is None:
+            return
+        compressors = [m for m in module.children() if isinstance(m, KVCompressor)]
+        if len(compressors) != 1:
+            raise ValueError(
+                f"vLLM replaces the KV compressor of {type(module).__name__}, which "
+                "needs to be a child with the Transformers kernel layer name "
+                f"`{KVCompressor.__name__}`, as DeepSeek-V4 has it from Transformers "
+                f"5.28 on. Found {len(compressors)} of them."
+            )
+        compressors[0].bind(attn)
 
     @cached_property
     def _is_bidirectional(self) -> bool:
@@ -961,6 +1007,24 @@ class Base(
             )
         if self._is_bidirectional:
             return EncoderOnlyAttention
+        compress_rates = getattr(self.text_config, "compress_rates", None)
+        # The sliding window layers of these models share the KV states as well
+        if compress_rates and layer_type in {*compress_rates, "sliding_attention"}:
+            if layer_type == "compressed_sparse_attention":
+                raise NotImplementedError(
+                    f"Layer {layer_idx} uses `{layer_type}`, which the Transformers "
+                    "modeling backend does not support yet."
+                )
+            if not current_platform.is_cuda():
+                raise NotImplementedError(
+                    f"Layer {layer_idx} uses `{layer_type}` with compressed KV states, "
+                    "which the Transformers modeling backend only supports on CUDA."
+                )
+            from vllm.models.deepseek_v4.nvidia.compressed_attention import (
+                select_compressed_attn_cls,
+            )
+
+            return select_compressed_attn_cls(self.vllm_config)
         attn_prefix, attn_fuser = self.attention_fusers[layer_idx]
         if any(isinstance(fuser, MLAFuser) for fuser in self.fusers[attn_prefix]):
             return MLAAttention

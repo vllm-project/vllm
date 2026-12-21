@@ -1686,6 +1686,22 @@ def test_breakable_cudagraph_platform_default(
         default_breakable_cudagraph_architectures.cache_clear()
 
 
+@pytest.mark.parametrize("is_transformers_backend", [False, True])
+def test_breakable_cudagraph_default_for_compressed_attention(is_transformers_backend):
+    """The Transformers backend needs breakable graphs for these models, whatever their
+    architecture is called."""
+    model_config = SimpleNamespace(
+        architectures=["SomeForCausalLM"],
+        hf_text_config=SimpleNamespace(
+            compress_rates={"heavily_compressed_attention": 128}
+        ),
+        using_transformers_backend=lambda: is_transformers_backend,
+    )
+    config = SimpleNamespace(model_config=model_config)
+    enabled = VllmConfig._uses_breakable_cudagraph_by_default(config)
+    assert enabled is is_transformers_backend
+
+
 @pytest.mark.parametrize(
     "case,hidden,heads,intermediate,tp,expected",
     [

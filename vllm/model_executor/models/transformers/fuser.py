@@ -13,6 +13,7 @@ from vllm.model_executor.models.transformers.fusers import (
     AttentionFuser,
     BaseFuser,
     GLUFuser,
+    KVCompressorFuser,
     MergedColumnParallelFuser,
     MLAFuser,
     PackedQKVFuser,
@@ -43,6 +44,7 @@ def key(module: nn.Module) -> tuple:
 
 FUSERS: tuple[type[BaseFuser], ...] = (
     # Order these by priority, e.g. QKV would be preferred over MergedColumnParallel
+    KVCompressorFuser,
     MLAFuser,
     GLUFuser,
     QKVFuser,

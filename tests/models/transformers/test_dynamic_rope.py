@@ -76,6 +76,16 @@ def test_can_enable_torch_compile(rope_parameters, max_model_len, compilable):
     assert can_enable_torch_compile(vllm_config) is compilable
 
 
+def test_compressed_attention_disables_torch_compile():
+    """Its kernels cannot be traced."""
+    config = SimpleNamespace(
+        rope_parameters={"rope_type": "default"},
+        compress_rates={"heavily_compressed_attention": 128},
+    )
+    config.get_text_config = lambda: config
+    assert not can_enable_torch_compile(make_vllm_config(config, 64))
+
+
 @pytest.mark.parametrize(
     "config,rotary_cls,max_model_len,ref_len",
     [
