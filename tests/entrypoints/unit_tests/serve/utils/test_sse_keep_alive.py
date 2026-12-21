@@ -8,8 +8,12 @@ from starlette.responses import StreamingResponse
 
 from vllm.entrypoints.serve.utils.sse_keep_alive import (
     SSE_KEEP_ALIVE_COMMENT,
+    ClosingStreamingResponse,
+    sse_streaming_response,
     with_sse_keep_alive,
 )
+from vllm.v1.engine.admission_control import AdmissionReleasingStream
+from vllm.v1.engine.output_processor import OutputProcessor
 
 # --- Disabled path ----------------------------------------------------------
 
@@ -256,3 +260,93 @@ async def test_streaming_response_disconnect_closes_upstream():
         if t is not asyncio.current_task() and not t.done()
     ]
     assert pending == []
+
+
+@pytest.mark.asyncio
+async def test_with_sse_keep_alive_concurrent_aclose_retry_releases_reservation():
+    """A failed concurrent aclose() while anext() is running must allow a
+    subsequent aclose() retry to close upstream and release the reservation."""
+    op = OutputProcessor(None, collect_stats=False)
+    res = op.reserve_admission_slots(1)
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def gen():
+        entered.set()
+        await proceed.wait()
+        yield 'data: {"error": "failed"}\n\n'
+
+    wrapped = with_sse_keep_alive(AdmissionReleasingStream(gen(), res), 1.0)
+    next_task = asyncio.create_task(anext(wrapped))
+    await entered.wait()
+
+    with pytest.raises(RuntimeError, match="already running"):
+        await wrapped.aclose()
+    assert res.remaining == 1
+
+    proceed.set()
+    assert "error" in await next_task
+
+    await wrapped.aclose()
+    assert res.remaining == 0
+    assert op.num_reserved_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_sse_streaming_response_leaves_plain_streams_unwrapped():
+    async def gen():
+        yield "data: ok\n\n"
+
+    response = sse_streaming_response(gen(), 0.0)
+    assert type(response) is StreamingResponse
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keep_alive_interval", [0.0, 1.0])
+@pytest.mark.parametrize(
+    "disconnect_at",
+    ["response_start", "waiting_first_chunk", "error_frame_send"],
+)
+async def test_sse_streaming_response_releases_reservation_on_disconnect_without_gc(
+    keep_alive_interval: float,
+    disconnect_at: str,
+):
+    """Client disconnect before start, while waiting, or mid-send must release
+    the reservation deterministically before __call__ returns (no GC needed)."""
+    op = OutputProcessor(None, collect_stats=False)
+    res = op.reserve_admission_slots(1)
+    disconnect_ready = asyncio.Event()
+
+    async def gen():
+        if disconnect_at == "waiting_first_chunk":
+            disconnect_ready.set()
+            await asyncio.Event().wait()
+        yield 'data: {"error": "pre-registration failure"}\n\n'
+        yield "data: [DONE]\n\n"
+
+    stream = AdmissionReleasingStream(gen(), res)
+    response = sse_streaming_response(stream, keep_alive_interval)
+    assert isinstance(response, ClosingStreamingResponse)
+
+    async def receive():
+        await disconnect_ready.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if (
+            disconnect_at == "response_start"
+            and (message["type"] == "http.response.start")
+            or disconnect_at == "error_frame_send"
+            and (message["type"] == "http.response.body")
+        ):
+            disconnect_ready.set()
+            await asyncio.Event().wait()
+
+    await response(
+        {"type": "http", "asgi": {"spec_version": "2.3"}},
+        receive,
+        send,
+    )
+    # Deterministic release: verified while `response` is still alive, no GC.
+    assert res.remaining == 0
+    assert op.num_reserved_requests == 0

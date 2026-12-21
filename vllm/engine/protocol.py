@@ -30,6 +30,7 @@ from vllm.v1.kv_hints import KvHintsEnvelope
 
 if TYPE_CHECKING:
     from vllm.v1.engine import PauseMode
+    from vllm.v1.engine.admission_control import AdmissionReservation
 
 
 @dataclass(slots=True)
@@ -94,6 +95,15 @@ class EngineClient(ABC):
 
         """
 
+    def reserve_admission(self, n: int = 1) -> "AdmissionReservation | None":
+        """Check admission and reserve `n` request slots before preprocessing.
+
+        Engines that do not track pre-registration reservations fall back to a
+        read-only `check_admission(n)` and return `None`.
+        """
+        self.check_admission(n)
+        return None
+
     @abstractmethod
     def generate(
         self,
@@ -114,6 +124,7 @@ class EngineClient(ABC):
         kv_hints: KvHintsEnvelope | None = None,
         reasoning_ended: bool | None = None,
         reasoning_parser_kwargs: dict[str, Any] | None = None,
+        admission_reservation: "AdmissionReservation | None" = None,
     ) -> AsyncGenerator[RequestOutput, None]:
         """Generate outputs for a request."""
         ...

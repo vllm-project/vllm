@@ -15,8 +15,10 @@ These tests cover:
 
 import argparse
 import asyncio
+import gc
 import logging
 import multiprocessing
+import weakref
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from types import SimpleNamespace
@@ -42,7 +44,10 @@ from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 from vllm.utils.argparse_utils import human_readable_int
 from vllm.v1.engine import EngineCoreRequest
-from vllm.v1.engine.admission_control import SharedAdmissionStats
+from vllm.v1.engine.admission_control import (
+    AdmissionReleasingStream,
+    SharedAdmissionStats,
+)
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.metrics.loggers import StatLoggerManager
@@ -80,6 +85,7 @@ def _make_async_llm(
     llm.output_processor = MagicMock()
     llm.output_processor.get_num_unfinished_requests.return_value = num_unfinished
     llm.output_processor.get_num_queued_tokens.return_value = num_queued_tokens
+    llm.output_processor.num_reserved_requests = 0
     llm.logger_manager = None
     llm.admission_stats = None
     return llm
@@ -414,7 +420,7 @@ async def test_concurrent_single_request_admission_respects_limit():
     )
     output_processor.has_request.side_effect = request_states.__contains__
 
-    def add_request(request, *_args):
+    def add_request(request, *_args, **_kwargs):
         request_states[request.request_id] = _make_req_state(
             len(request.prompt_token_ids)
         )
@@ -589,3 +595,356 @@ def test_human_readable_int_parses_notation(input_str: str, expected: int):
 def test_human_readable_int_rejects_invalid(invalid: str):
     with pytest.raises((argparse.ArgumentTypeError, ValueError)):
         human_readable_int(invalid)
+
+
+# ---------------------------------------------------------------------------
+# Pre-registration admission reservations (#58192)
+# ---------------------------------------------------------------------------
+
+
+def _make_reservation_llm(
+    max_reqs: int | None,
+    *,
+    max_tokens: int | None = None,
+    shared_stats: SharedAdmissionStats | None = None,
+    add_request_async: Callable[[EngineCoreRequest], Awaitable[None]] | None = None,
+) -> AsyncLLM:
+    async def _noop_add(_request: EngineCoreRequest) -> None:
+        await asyncio.sleep(0)
+
+    llm = _make_request_test_llm(
+        max_reqs or 1,
+        add_request_async or _noop_add,
+    )
+    llm.scheduler_config = SimpleNamespace(
+        max_num_queued_reqs=max_reqs,
+        max_num_queued_tokens=max_tokens,
+    )
+    llm.admission_stats = shared_stats
+    llm.output_processor.admission_stats = shared_stats
+    return llm
+
+
+def test_reserve_admission_disabled_and_basic_lifecycle():
+    disabled = _make_reservation_llm(None)
+    assert disabled.reserve_admission(2) is None
+    assert disabled.output_processor.num_reserved_requests == 0
+
+    llm = _make_reservation_llm(1)
+    _attach_prometheus_logger(llm)
+
+    res = llm.reserve_admission(1)
+    assert res is not None and res.remaining == 1
+    assert llm.output_processor.num_reserved_requests == 1
+    assert llm.get_num_unfinished_requests() == 0
+
+    with pytest.raises(QueueOverflowError):
+        llm.reserve_admission(1)
+    assert _admission_rejection_count("max_num_queued_reqs") == 1
+
+    # Release is idempotent and restores capacity.
+    res.release()
+    res.release()
+    assert res.remaining == 0
+    assert llm.output_processor.num_reserved_requests == 0
+    with llm.reserve_admission(1) as res2:
+        assert res2 is not None and llm.output_processor.num_reserved_requests == 1
+    assert llm.output_processor.num_reserved_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_token_cap_enforced_at_preflight_and_handoff():
+    """Token cap blocks both preflight reserve (leaving 0 reserved) and
+    hand-over if prefill backlog fills during render."""
+    server_0, server_1 = _make_shared_stats()
+    llm = _make_reservation_llm(3, max_tokens=5, shared_stats=server_0)
+    _attach_prometheus_logger(llm)
+
+    # A reserves 1 slot while token backlog is 0.
+    res_a = llm.reserve_admission(1)
+    assert res_a is not None and server_1.get_num_requests() == 1
+
+    # B enters prefill with 5 tokens, reaching the token cap.
+    req_b = _make_engine_request("req-b", 1)
+    req_b.prompt_token_ids = [1, 2, 3, 4, 5]
+    await llm.add_request("req-b", req_b, req_b.params)
+    assert llm.get_num_queued_tokens() == 5
+
+    # Preflight reserve hits token cap without leaking a slot.
+    with pytest.raises(MaxQueuedTokensError):
+        llm.reserve_admission(1)
+    assert llm.output_processor.num_reserved_requests == 1
+    assert server_1.get_num_requests() == 2
+
+    # Hand-over for A must also hit token cap and release A's reservation.
+    req_a = _make_engine_request("req-a", 1)
+    with res_a, pytest.raises(MaxQueuedTokensError):
+        await llm.add_request("req-a", req_a, req_a.params, admission_reservation=res_a)
+
+    assert res_a.remaining == 0
+    assert llm.output_processor.num_reserved_requests == 0
+    assert llm.output_processor.get_num_unfinished_requests() == 1
+    assert server_1.get_num_requests() == 1
+    assert _admission_rejection_count("max_num_queued_tokens") == 2
+    assert _admission_rejection_count("max_num_queued_reqs") == 0
+
+
+@pytest.mark.asyncio
+async def test_reservation_handoff_preserves_occupancy_across_servers(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Handoff from reserved -> unfinished publishes U + R once with no dip."""
+    server_0, server_1 = _make_shared_stats()
+    published: list[int] = []
+    orig_set = server_0.set_num_requests
+    monkeypatch.setattr(
+        server_0,
+        "set_num_requests",
+        lambda count: (published.append(count), orig_set(count))[1],
+    )
+
+    llm = _make_reservation_llm(1, shared_stats=server_0)
+    res = llm.reserve_admission(1)
+    assert res is not None and published == [1]
+
+    sibling = _make_reservation_llm(1, shared_stats=server_1)
+    with pytest.raises(QueueOverflowError):
+        sibling.reserve_admission(1)
+
+    req = _make_engine_request("req-1", 1)
+    await llm.add_request("req-1", req, req.params, admission_reservation=res)
+    assert res.remaining == 0
+    assert llm.output_processor.num_reserved_requests == 0
+    assert llm.output_processor.get_num_unfinished_requests() == 1
+    assert published == [1, 1]
+
+    await llm.abort("req-1", internal=True)
+    assert server_1.get_num_requests() == 0
+    assert published == [1, 1, 0]
+
+
+@pytest.mark.asyncio
+async def test_reservation_isolation_out_of_order_and_invalid_callers():
+    """Out-of-order handoff, unreserved theft, cross-engine, and streaming inputs."""
+    llm_a = _make_reservation_llm(3)
+    llm_b = _make_reservation_llm(2)
+
+    res_a = llm_a.reserve_admission(2)
+    res_b = llm_a.reserve_admission(1)
+    assert res_a is not None and res_b is not None
+
+    # Unreserved request cannot steal reserved slots.
+    with pytest.raises(QueueOverflowError):
+        req_c = _make_engine_request("req-c", 1)
+        await llm_a.add_request("req-c", req_c, req_c.params)
+    assert (res_a.remaining, res_b.remaining) == (2, 1)
+
+    # Cross-engine and streaming-input handoff are rejected without consuming.
+    with pytest.raises(ValueError, match="does not belong"):
+        req_x = _make_engine_request("req-x", 1)
+        await llm_b.add_request(
+            "req-x", req_x, req_x.params, admission_reservation=res_b
+        )
+
+    async def empty_stream():
+        if False:
+            yield  # pragma: no cover
+
+    with pytest.raises(ValueError, match="streaming inputs"):
+        await llm_a.add_request(
+            "req-s", empty_stream(), SamplingParams(), admission_reservation=res_b
+        )
+    assert res_b.remaining == 1
+
+    # B registers out-of-order; A cancels -> only B remains.
+    req_b = _make_engine_request("req-b", 1)
+    await llm_a.add_request("req-b", req_b, req_b.params, admission_reservation=res_b)
+    res_a.release()
+    assert llm_a.output_processor.get_num_unfinished_requests() == 1
+    assert llm_a.output_processor.num_reserved_requests == 0
+
+
+@pytest.mark.asyncio
+async def test_parallel_reservation_handoff_cancel_and_partial_failure(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """n>1 reservation covers exact-cap handoff, submit cancellation, and
+    partial OutputProcessor registration failure."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_add(_request: EngineCoreRequest) -> None:
+        started.set()
+        await release.wait()
+
+    server_0, server_1 = _make_shared_stats()
+    llm = _make_reservation_llm(3, shared_stats=server_0, add_request_async=gated_add)
+
+    # 1. Exact cap n=3 handoff.
+    release.set()
+    res = llm.reserve_admission(3)
+    assert res is not None and server_1.get_num_requests() == 3
+    req = _make_engine_request("p-ok", 3)
+    await llm.add_request("p-ok", req, req.params, admission_reservation=res)
+    assert (res.remaining, llm.output_processor.get_num_unfinished_requests()) == (0, 3)
+    await llm.abort("p-ok", internal=True)
+    assert server_1.get_num_requests() == 0
+
+    # 2. Cancellation during core submission aborts all children.
+    started.clear()
+    release.clear()
+    res2 = llm.reserve_admission(3)
+    assert res2 is not None
+    req2 = _make_engine_request("p-cancel", 3)
+    task = asyncio.create_task(
+        llm.add_request("p-cancel", req2, req2.params, admission_reservation=res2)
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    res2.release()
+    assert (
+        llm.output_processor.num_reserved_requests,
+        llm.output_processor.get_num_unfinished_requests(),
+        server_1.get_num_requests(),
+    ) == (0, 0, 0)
+
+    # 3. Failure registering child 1 cleans up child 0 and remaining 2 slots.
+    orig_add = llm.output_processor.add_request
+    calls = 0
+
+    def fail_second(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("boom on child 1")
+        return orig_add(*args, **kwargs)
+
+    monkeypatch.setattr(llm.output_processor, "add_request", fail_second)
+    res3 = llm.reserve_admission(3)
+    assert res3 is not None
+    req3 = _make_engine_request("p-fail", 3)
+    with res3, pytest.raises(RuntimeError, match="boom on child 1"):
+        await llm.add_request("p-fail", req3, req3.params, admission_reservation=res3)
+    assert (
+        res3.remaining,
+        llm.output_processor.num_reserved_requests,
+        llm.output_processor.get_num_unfinished_requests(),
+        server_1.get_num_requests(),
+    ) == (0, 0, 0, 0)
+
+
+@pytest.mark.asyncio
+async def test_admission_releasing_stream_and_no_async_llm_cycle():
+    llm = _make_reservation_llm(4)
+    op = llm.output_processor
+
+    # Exhaustion, error, unstarted aclose, and GC finalizer all release.
+    async def gen_ok():
+        yield "a"
+
+    async def gen_err():
+        raise RuntimeError("boom")
+        yield "never"
+
+    res1 = llm.reserve_admission(1)
+    assert res1 is not None
+    assert [x async for x in AdmissionReleasingStream(gen_ok(), res1)] == ["a"]
+    assert res1.remaining == 0
+
+    res2 = llm.reserve_admission(1)
+    assert res2 is not None
+    with pytest.raises(RuntimeError, match="boom"):
+        await anext(AdmissionReleasingStream(gen_err(), res2))
+    assert res2.remaining == 0
+
+    res3 = llm.reserve_admission(1)
+    assert res3 is not None
+    await AdmissionReleasingStream(gen_ok(), res3).aclose()
+    assert res3.remaining == 0
+
+    # Concurrent anext() / aclose() guards must not release prematurely.
+    entered, proceed = asyncio.Event(), asyncio.Event()
+
+    async def gen_slow():
+        try:
+            entered.set()
+            await proceed.wait()
+            yield "ok"
+        finally:
+            entered.set()
+            await proceed.wait()
+
+    res4 = llm.reserve_admission(1)
+    assert res4 is not None
+    stream4 = AdmissionReleasingStream(gen_slow(), res4)
+    t_next = asyncio.create_task(anext(stream4))
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    with pytest.raises(RuntimeError, match="already running"):
+        await stream4.aclose()
+    with pytest.raises(RuntimeError, match="already running"):
+        await anext(stream4)
+    assert res4.remaining == 1
+
+    proceed.set()
+    assert await asyncio.wait_for(t_next, timeout=5) == "ok"
+
+    entered.clear()
+    proceed.clear()
+    t_close = asyncio.create_task(stream4.aclose())
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    with pytest.raises(RuntimeError, match="already running"):
+        await stream4.aclose()
+    assert not t_close.done() and res4.remaining == 1
+    proceed.set()
+    await asyncio.wait_for(t_close, timeout=5)
+    assert res4.remaining == 0
+
+    # Invalid asend/athrow and caught athrow must keep open reservation;
+    # GeneratorExit must release it.
+    async def gen_catch():
+        try:
+            yield "first"
+        except ValueError:
+            yield "recovered"
+
+    res4b = llm.reserve_admission(1)
+    assert res4b is not None
+    stream4b = AdmissionReleasingStream(gen_catch(), res4b)
+    from typing import Any
+
+    bad_send: Any = 1
+    bad_exc: Any = 123
+    with pytest.raises(TypeError):
+        await stream4b.asend(bad_send)
+    with pytest.raises(TypeError):
+        await stream4b.athrow(bad_exc)
+    with pytest.raises(TypeError):
+        await stream4b.athrow(ValueError("x"), "extra", None)
+    assert res4b.remaining == 1
+    assert await anext(stream4b) == "first"
+    assert await stream4b.athrow(ValueError("soft")) == "recovered"
+    assert res4b.remaining == 1
+    with pytest.raises(GeneratorExit):
+        await stream4b.athrow(GeneratorExit)
+    assert res4b.remaining == 0
+
+    # Uniterated stream GC finalizer releases on the event loop; reservation
+    # does not create a reference cycle with AsyncLLM.
+    res5 = llm.reserve_admission(1)
+    assert res5 is not None
+    s5 = AdmissionReleasingStream(gen_ok(), res5)
+    del s5
+    gc.collect()
+    await asyncio.sleep(0)
+    assert res5.remaining == 0 and op.num_reserved_requests == 0
+
+    res6 = llm.reserve_admission(1)
+    assert res6 is not None
+    llm_ref = weakref.ref(llm)
+    del llm
+    gc.collect()
+    assert llm_ref() is None
+    res6.release()
+    assert op.num_reserved_requests == 0
