@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use sha2::{Digest, Sha256};
+
 use tokio::sync::oneshot;
 use tracing::trace;
 
@@ -14,6 +16,7 @@ pub(crate) use crate::client::output_channel::{OutputReceiver, OutputSender};
 use crate::client::stream::EngineCoreStreamOutput;
 use crate::error::{Error, Result};
 use crate::protocol::output::{EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput};
+use crate::protocol::request::EngineCoreRequest;
 use crate::protocol::stats::SchedulerStats;
 use crate::protocol::utility::UtilityOutput;
 use crate::transport::ConnectedEngine;
@@ -41,6 +44,25 @@ struct TrackedRequest {
     lora: Option<LoraRequestState>,
     admission_stats_generation: Option<u64>,
     observer: Option<Box<dyn RequestObserver>>,
+}
+
+/// What a request says about the engine it should run on.
+#[derive(Debug, Clone, Copy)]
+pub enum RoutingHint<'a> {
+    /// Route to this data-parallel rank, bypassing load balancing.
+    Rank(u32),
+    /// Keep the turns of this session on one engine so that they reuse its
+    /// prefix cache, unless that engine is more than one request busier than
+    /// the least-loaded one.
+    Session(&'a str),
+}
+
+impl<'a> RoutingHint<'a> {
+    /// The hint an add request carries; an explicit rank wins over a session.
+    pub fn for_request(request: &'a EngineCoreRequest) -> Option<Self> {
+        (request.data_parallel_rank.map(Self::Rank))
+            .or_else(|| request.session_id.as_deref().map(Self::Session))
+    }
 }
 
 /// Frontend-side view of one LoRA request's scheduling phase.
@@ -167,9 +189,8 @@ impl RequestRegistry {
     /// Register a newly added request. Create the per-request output channel
     /// bound to its `request_id` and return the selected engine id.
     ///
-    /// When `data_parallel_rank` is provided, the request is routed directly to
-    /// the engine at that rank index, bypassing load balancing. Otherwise
-    /// the engine with the lowest routing score is chosen.
+    /// `routing` picks the engine as [`RoutingHint`] describes. Without it the
+    /// engine with the lowest routing score is chosen.
     ///
     /// `stream_interval` sets how many new tokens the channel batches into one
     /// delivery after the first output; see [`OutputSender::send`].
@@ -177,14 +198,14 @@ impl RequestRegistry {
         &mut self,
         request_id: String,
         lora_name: Option<String>,
-        data_parallel_rank: Option<u32>,
+        routing: Option<RoutingHint<'_>>,
         stream_interval: NonZeroU32,
     ) -> Result<(EngineId, OutputReceiver)> {
         if self.requests.contains_key(&request_id) {
             return Err(Error::DuplicateRequestId { request_id });
         }
 
-        let engine_id = self.choose_engine_for_request(data_parallel_rank)?;
+        let engine_id = self.choose_engine_for_request(routing)?;
         let (tx, rx) = output_channel(stream_interval);
         let lora = lora_name.map(|adapter_name| LoraRequestState {
             adapter_name,
@@ -220,8 +241,8 @@ impl RequestRegistry {
         tracked.observer = Some(observer);
     }
 
-    fn choose_engine_for_request(&mut self, data_parallel_rank: Option<u32>) -> Result<EngineId> {
-        if let Some(rank) = data_parallel_rank {
+    fn choose_engine_for_request(&mut self, routing: Option<RoutingHint<'_>>) -> Result<EngineId> {
+        if let Some(RoutingHint::Rank(rank)) = routing {
             let engine_id = u16::try_from(rank).ok().map(EngineId::from_engine_index);
             return engine_id
                 .filter(|engine_id| self.routing_per_engine.contains_key(engine_id))
@@ -235,12 +256,23 @@ impl RequestRegistry {
                 });
         }
 
-        Ok(self
-            .routing_per_engine
-            .iter()
-            .min_by_key(|(_, state)| state.routing_score())
-            .map(|(engine_id, _)| engine_id.clone())
-            .expect("request registry must contain at least one engine"))
+        let (least_loaded, min_score) = (self.routing_per_engine.iter())
+            .map(|(engine_id, state)| (engine_id, state.routing_score()))
+            .min_by_key(|(_, score)| *score)
+            .expect("request registry must contain at least one engine");
+        if let Some(RoutingHint::Session(session_id)) = routing {
+            // The digest of the Python frontend, so that a session maps to
+            // the same rank whichever frontend routes it.
+            let digest = Sha256::digest(session_id.as_bytes());
+            let hash = u64::from_le_bytes(digest[..8].try_into().expect("a digest has 32 bytes"));
+            let index = (hash % self.routing_per_engine.len() as u64) as usize;
+            let session_engine = (self.routing_per_engine.iter().nth(index))
+                .filter(|(_, state)| state.routing_score() <= min_score + 1);
+            if let Some((engine_id, _)) = session_engine {
+                return Ok(engine_id.clone());
+            }
+        }
+        Ok(least_loaded.clone())
     }
 
     /// Filter the given request IDs to the subset that are still tracked as
@@ -532,15 +564,17 @@ mod tests {
     use std::num::NonZeroU32;
 
     use crate::EngineId;
+    use crate::client::state::RoutingHint::Rank;
     use crate::client::state::{
         EngineLoadSnapshot, EngineRoutingState, OutputReceiver, RequestObserver, RequestRegistry,
-        UtilityRegistry,
+        RoutingHint, UtilityRegistry,
     };
     use crate::client::stream::EngineCoreStreamOutput;
     use crate::mock_engine::default_ready_response;
     use crate::protocol::output::{
         EngineCoreEvent, EngineCoreEventType, EngineCoreFinishReason, EngineCoreOutput,
     };
+    use crate::protocol::request::EngineCoreRequest;
     use crate::transport::ConnectedEngine;
 
     fn connected_engine(engine_id: EngineId) -> ConnectedEngine {
@@ -1054,7 +1088,12 @@ mod tests {
                 for index in 0..running {
                     let request_id = format!("old-{rank}-{index}");
                     registry
-                        .register(request_id.clone(), None, Some(rank as u32), NonZeroU32::MIN)
+                        .register(
+                            request_id.clone(),
+                            None,
+                            Some(Rank(rank as u32)),
+                            NonZeroU32::MIN,
+                        )
                         .unwrap();
                     old_requests.push(request_id);
                 }
@@ -1124,7 +1163,12 @@ mod tests {
         );
         for index in 0..4 {
             registry
-                .register(format!("pinned-{index}"), None, Some(0), NonZeroU32::MIN)
+                .register(
+                    format!("pinned-{index}"),
+                    None,
+                    Some(Rank(0)),
+                    NonZeroU32::MIN,
+                )
                 .unwrap();
         }
 
@@ -1164,7 +1208,9 @@ mod tests {
                 },
             );
         }
-        registry.register("pinned".into(), None, Some(9), NonZeroU32::MIN).unwrap();
+        registry
+            .register("pinned".into(), None, Some(Rank(9)), NonZeroU32::MIN)
+            .unwrap();
         let mut chosen = Vec::new();
         for index in 0..3 {
             let (engine, _) =
@@ -1260,18 +1306,21 @@ mod tests {
         ]);
 
         // Explicitly target rank 2 (third engine).
-        let (chosen, _) =
-            registry.register("req-1".to_string(), None, Some(2), NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-1".to_string(), None, Some(Rank(2)), NonZeroU32::MIN)
+            .unwrap();
         assert_eq!(chosen, engine_2);
 
         // Explicitly target rank 0 (first engine).
-        let (chosen, _) =
-            registry.register("req-2".to_string(), None, Some(0), NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-2".to_string(), None, Some(Rank(0)), NonZeroU32::MIN)
+            .unwrap();
         assert_eq!(chosen, engine_0);
 
         // Explicitly target rank 1.
-        let (chosen, _) =
-            registry.register("req-3".to_string(), None, Some(1), NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-3".to_string(), None, Some(Rank(1)), NonZeroU32::MIN)
+            .unwrap();
         assert_eq!(chosen, engine_1);
     }
 
@@ -1289,9 +1338,49 @@ mod tests {
 
         // Now engine_0 has 1 in-flight. Without dp_rank, next would go to engine_1.
         // But with dp_rank=0, it should still go to engine_0.
-        let (chosen, _) =
-            registry.register("req-dp".to_string(), None, Some(0), NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-dp".to_string(), None, Some(Rank(0)), NonZeroU32::MIN)
+            .unwrap();
         assert_eq!(chosen, engine_0);
+    }
+
+    #[test]
+    fn register_keeps_a_session_on_its_engine_until_it_is_two_requests_busier() {
+        let engine_0 = EngineId::from_engine_index(0);
+        let engine_1 = EngineId::from_engine_index(1);
+        let mut registry = RequestRegistry::new(&[
+            connected_engine(engine_0.clone()),
+            connected_engine(engine_1.clone()),
+        ]);
+        // "session-2" maps to rank 1 of two engines.
+        let session = Some(RoutingHint::Session("session-2"));
+        let mut route = |request_id: &str| {
+            registry
+                .register(request_id.to_string(), None, session, NonZeroU32::MIN)
+                .unwrap()
+                .0
+        };
+
+        // Both engines idle: least-loaded routing alone would pick rank 0.
+        assert_eq!(route("turn-1"), engine_1);
+        // One request busier than rank 0: the session stays.
+        assert_eq!(route("turn-2"), engine_1);
+        // Two requests busier: it goes to the least-loaded engine.
+        assert_eq!(route("turn-3"), engine_0);
+    }
+
+    #[test]
+    fn routing_hint_prefers_an_explicit_rank_over_a_session() {
+        let mut request = EngineCoreRequest {
+            session_id: Some("session-2".to_string()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            RoutingHint::for_request(&request),
+            Some(RoutingHint::Session("session-2"))
+        ));
+        request.data_parallel_rank = Some(0);
+        assert!(matches!(RoutingHint::for_request(&request), Some(Rank(0))));
     }
 
     #[test]
@@ -1302,7 +1391,7 @@ mod tests {
         ]);
 
         let error = registry
-            .register("req-1".to_string(), None, Some(2), NonZeroU32::MIN)
+            .register("req-1".to_string(), None, Some(Rank(2)), NonZeroU32::MIN)
             .unwrap_err();
         assert!(matches!(
             error,
@@ -1318,12 +1407,13 @@ mod tests {
         let engine_3 = EngineId::from_engine_index(3);
         let mut registry = RequestRegistry::new(&[connected_engine(engine_3.clone())]);
 
-        let (chosen, _) =
-            registry.register("req-ok".to_string(), None, Some(3), NonZeroU32::MIN).unwrap();
+        let (chosen, _) = registry
+            .register("req-ok".to_string(), None, Some(Rank(3)), NonZeroU32::MIN)
+            .unwrap();
         assert_eq!(chosen, engine_3);
 
         let error = registry
-            .register("req-bad".to_string(), None, Some(0), NonZeroU32::MIN)
+            .register("req-bad".to_string(), None, Some(Rank(0)), NonZeroU32::MIN)
             .unwrap_err();
         assert!(matches!(
             error,

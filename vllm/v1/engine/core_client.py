@@ -1934,10 +1934,8 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
                 # request per API server process above the lowest. The engine
                 # is a hash of the session id, so every API server process
                 # picks the same one.
-                digest = hashlib.blake2b(
-                    request.session_id.encode(), digest_size=8
-                ).digest()
-                session_index = int.from_bytes(digest, "little") % num_engines
+                digest = hashlib.sha256(request.session_id.encode()).digest()
+                session_index = int.from_bytes(digest[:8], "little") % num_engines
                 if known_loads[session_index] <= min(known_loads) + self.client_count:
                     eng_index = session_index
             # Increment local waiting count for better balancing between stats
