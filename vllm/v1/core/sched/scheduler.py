@@ -60,7 +60,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
-from vllm.v1.core.sched.request_queue import FCFSRequestQueue, RequestQueue
+from vllm.v1.core.sched.request_queue import RequestQueue
 from vllm.v1.core.sched.utils import check_stop, remove_all
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.engine import (
@@ -525,10 +525,10 @@ class Scheduler(SchedulerInterface):
 
         self._pause_state: PauseState = PauseState.UNPAUSED
 
-        # Running requests still prefilling, in the order they started. A
-        # step takes the chunks it tries off the queue, and puts those still
-        # prefilling back once it has recorded their progress.
-        self.running_prefills: RequestQueue = FCFSRequestQueue()
+        # Running requests still prefilling, in the order of the scheduling
+        # policy. A step takes the chunks it tries off the queue, and puts
+        # those still prefilling back once it has recorded their progress.
+        self.running_prefills = self.ordering.create_queue()
         # The same requests as holders of a KV block reservation, which they
         # keep while a step has them off the queue. Also holds the requests a
         # step admits, which join the queue at its end.
@@ -1951,14 +1951,18 @@ class Scheduler(SchedulerInterface):
             if request_queue is None:
                 if not chunk:
                     break
-            elif not (
-                chunk
+            elif not chunk or not (
                 # With no running slot free, the waiting requests can only
                 # start async KV loads, which a chunk does not wait for.
-                and (
-                    loads_only
-                    or self.ordering.chunk_goes_first(
-                        running_prefills.peek_request(), request_queue.peek_request()
+                loads_only
+                # A waiting request that cannot start yet is skipped, so that
+                # the chunk is compared with the one admitted next.
+                or (
+                    self._can_start_waiting(
+                        waiting_head := request_queue.peek_request()
+                    )
+                    and self.ordering.chunk_goes_first(
+                        running_prefills.peek_request(), waiting_head
                     )
                 )
             ):

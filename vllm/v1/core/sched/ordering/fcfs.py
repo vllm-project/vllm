@@ -17,6 +17,8 @@ class FCFSOrdering(Ordering):
     threshold, moves the requests with the deepest cached prefix to the front
     of a window at the head of the waiting queue."""
 
+    running_prefills_first = True
+
     def __init__(self, context: OrderingContext) -> None:
         super().__init__(context)
         self.window = context.scheduler_config.cache_aware_admission_window

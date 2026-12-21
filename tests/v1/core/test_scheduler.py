@@ -112,6 +112,7 @@ from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputM
 
 from .utils import (
     EOS_TOKEN_ID,
+    allow_same_step_chunk_rollback,
     create_requests,
     create_scheduler,
     mock_kv,
@@ -2569,7 +2570,10 @@ def test_prefill_chunk_does_not_preempt_request_admitted_in_same_step(monkeypatc
     assert scheduler.running == [long_req, short_req]
 
 
-def test_prefill_chunk_does_not_roll_back_blocks_shared_in_same_step(monkeypatch):
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+def test_prefill_chunk_does_not_roll_back_blocks_shared_in_same_step(
+    monkeypatch, policy
+):
     """A request admitted in a step can share the blocks a chunk scheduled
     before it writes in that step. A later chunk out of KV blocks then waits,
     rather than roll back the chunk that has yet to write them."""
@@ -2581,24 +2585,100 @@ def test_prefill_chunk_does_not_roll_back_blocks_shared_in_same_step(monkeypatch
         block_size=16,
         scheduler_reserve_full_isl=False,
         enable_prefix_caching=True,
+        scheduling_policy=policy,
     )
-    writer, chunk = create_requests(2, num_tokens=160, req_ids=["writer", "chunk"])
-    (sharer,) = create_requests(1, num_tokens=160, req_ids=["sharer"])
+    writer, chunk = create_requests(2, num_tokens=160, req_ids=["1-writer", "3-chunk"])
+    (sharer,) = create_requests(1, num_tokens=160, req_ids=["2-sharer"])
     assert sharer.prompt_token_ids == writer.prompt_token_ids
     for i, request in enumerate((writer, sharer, chunk)):
-        request.arrival_time = float(i)
+        # The priority policy preempts a chunk scheduled before another only
+        # when the two tie on priority and arrival time.
+        request.arrival_time = 0.0 if policy == "priority" else float(i)
     scheduler.add_request(writer)
     scheduler.add_request(chunk)
     for _ in range(2):
-        assert _step(scheduler) == {"writer": 32, "chunk": 32}
+        assert _step(scheduler) == {"1-writer": 32, "3-chunk": 32}
 
     scheduler.add_request(sharer)
     output = scheduler.schedule()
     # The sharer adopts the 96 tokens the writer has scheduled, 32 of them in
     # this step, and takes the last free blocks.
-    assert output.num_scheduled_tokens == {"writer": 32, "sharer": 32}
+    assert output.num_scheduled_tokens == {"1-writer": 32, "2-sharer": 32}
     assert sharer.num_computed_tokens == 128
     assert not output.preempted_req_ids
+
+
+def _priority_scheduler_with_running_prefill(**kwargs):
+    scheduler = create_scheduler(
+        scheduling_policy="priority",
+        max_num_batched_tokens=48,
+        long_prefill_token_threshold=32,
+        **kwargs,
+    )
+    (low,) = create_requests(1, num_tokens=200, req_ids=["low"])
+    low.priority = 5
+    scheduler.add_request(low)
+    assert _step(scheduler) == {"low": 48}
+    return scheduler, low
+
+
+@pytest.mark.parametrize(
+    "priority, order", [(0, ["new", "low"]), (5, ["low", "new"]), (9, ["low", "new"])]
+)
+def test_priority_orders_running_prefills_with_waiting_requests(priority, order):
+    """Under the priority policy a waiting request takes the token budget
+    ahead of a running prefill of lower priority, and keeps its turn once it
+    is a running prefill itself. On equal priority the earlier arrival goes
+    first."""
+    scheduler, low = _priority_scheduler_with_running_prefill()
+    (new,) = create_requests(1, num_tokens=200, req_ids=["new"])
+    new.priority = priority
+    new.arrival_time = low.arrival_time + 1
+    scheduler.add_request(new)
+
+    expected = list(zip(order, (32, 16)))
+    assert list(_step(scheduler).items()) == expected
+    assert list(_step(scheduler).items()) == expected
+
+
+def test_priority_compares_running_prefill_with_next_startable_request():
+    """A waiting request that cannot start yet, here one still loading its KV,
+    does not stand in for the waiting requests behind it when the next running
+    prefill chunk is compared with them."""
+    scheduler = create_scheduler(
+        scheduling_policy="priority",
+        max_num_batched_tokens=48,
+        long_prefill_token_threshold=32,
+        use_kv_connector=mock_kv(matched_tokens=32, is_async=True),
+    )
+    low, loading, high = create_requests(
+        3, num_tokens=200, req_ids=["low", "loading", "high"]
+    )
+    low.priority, loading.priority, high.priority = 5, 9, 0
+    assert scheduler.connector is not None
+    scheduler.connector.get_num_new_matched_tokens = lambda request, _: (
+        (32, True) if request is loading else (0, False)
+    )
+    scheduler.add_request(low)
+    assert _step(scheduler) == {"low": 48}
+    scheduler.add_request(loading)
+    assert _step(scheduler) == {"low": 32}
+    assert list(scheduler.kv_holding_waiting) == [loading]
+
+    scheduler.add_request(high)
+    assert list(_step(scheduler).items()) == [("high", 32), ("low", 16)]
+
+
+def test_priority_running_prefill_continues_when_no_request_slot_is_free():
+    """A waiting request of higher priority that cannot be admitted for want
+    of a request slot does not hold back a running prefill."""
+    scheduler, low = _priority_scheduler_with_running_prefill(max_num_seqs=1)
+    (high,) = create_requests(1, num_tokens=200, req_ids=["high"])
+    high.priority = 0
+    scheduler.add_request(high)
+
+    assert _step(scheduler) == {"low": 32}
+    assert scheduler.running == [low]
 
 
 def test_update_from_output_routes_sampling_masks_by_request():
@@ -7544,7 +7624,8 @@ def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
         scheduler.shutdown()
 
 
-def test_same_step_preemption_refunds_encoder_compute_budget():
+def test_same_step_preemption_refunds_encoder_compute_budget(monkeypatch):
+    allow_same_step_chunk_rollback(monkeypatch)
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         scheduling_policy="priority",
@@ -7582,7 +7663,10 @@ def test_same_step_preemption_refunds_encoder_compute_budget():
 
 
 @pytest.mark.parametrize("case", ["restore", "reuse-capacity", "shared-load"])
-def test_same_step_preemption_preserves_needed_encoder_loads(tmp_path, case):
+def test_same_step_preemption_preserves_needed_encoder_loads(
+    monkeypatch, tmp_path, case
+):
+    allow_same_step_chunk_rollback(monkeypatch)
     num_blocks = {"restore": 8, "reuse-capacity": 9, "shared-load": 10}[case]
     ec_config = ECTransferConfig(
         ec_connector="ECExampleConnector",
@@ -7662,7 +7746,8 @@ def test_same_step_preemption_preserves_needed_encoder_loads(tmp_path, case):
         scheduler.shutdown()
 
 
-def test_ec_cpu_saves_wait_for_final_priority_batch():
+def test_ec_cpu_saves_wait_for_final_priority_batch(monkeypatch):
+    allow_same_step_chunk_rollback(monkeypatch)
     ec_config = ECTransferConfig(
         ec_connector="ECCPUConnector",
         ec_role="ec_both",

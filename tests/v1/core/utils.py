@@ -32,6 +32,8 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_planning
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.ordering import OrderingFactory
+from vllm.v1.core.sched.ordering.fcfs import FCFSOrdering
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
@@ -56,6 +58,24 @@ from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
 
 EOS_TOKEN_ID = 50256
+
+
+class _RollbackOrdering(FCFSOrdering):
+    def pick_victim(self, running: list[Request]) -> Request:
+        return max(running, key=lambda r: (r.priority, r.arrival_time))
+
+
+def allow_same_step_chunk_rollback(monkeypatch) -> None:
+    """Make the priority policy schedule running prefill chunks in the order
+    they started, ahead of the waiting requests, and still preempt the
+    lowest-priority running request.
+
+    A chunk scheduled in a step can then be preempted and rolled back for a
+    later one. The priority policy itself schedules chunks in priority order,
+    which leaves it a scheduled chunk to preempt only on a tie."""
+    monkeypatch.setitem(
+        OrderingFactory._registry, "priority", lambda: _RollbackOrdering
+    )
 
 
 def mock_kv(matched_tokens: int, is_async: bool, num_defers_before_matching: int = 0):

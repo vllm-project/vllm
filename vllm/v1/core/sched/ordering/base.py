@@ -22,8 +22,8 @@ class OrderingContext:
 
 class Ordering:
     """Which request goes first, of those the scheduler could serve: the order
-    waiting requests are admitted in, and the running request preempted when
-    the KV cache is exhausted.
+    waiting requests are admitted and running prefill chunks scheduled in, and
+    the running request preempted when the KV cache is exhausted.
 
     A scheduling policy (`--scheduling-policy`) is a subclass. It returns keys
     and choices; the scheduler owns the queues and applies them. Whether and
@@ -32,7 +32,7 @@ class Ordering:
 
     refreshes_queues: bool = False
     """Whether `refresh_queues` does anything."""
-    running_prefills_first: bool = True
+    running_prefills_first: bool = False
     """Whether every running prefill chunk takes the token budget before any
     waiting request. Otherwise `chunk_goes_first` decides between the next
     chunk and the next waiting request. Running decodes go before both."""
@@ -58,7 +58,8 @@ class Ordering:
 
     def create_queue(self) -> RequestQueue:
         """A queue that hands out requests in `key` order. The scheduler
-        creates one for each of its waiting queues."""
+        creates one for each of its waiting queues and one for the running
+        prefill chunks."""
         return KeyedRequestQueue(self.key)
 
     def refresh_queues(

@@ -7,8 +7,9 @@ from vllm.v1.request import Request
 
 
 class PriorityOrdering(Ordering):  # unref: ignore[unused-class]
-    """Smaller `priority` first, earlier arrival breaking ties. Preempts the
-    running request that would be admitted last."""
+    """Smaller `priority` first, earlier arrival breaking ties, among waiting
+    requests and running prefill chunks alike. Preempts the running request
+    that would be admitted last."""
 
     def key(self, request: Request) -> Any:
         return (request.priority, request.arrival_time, request.request_id)
