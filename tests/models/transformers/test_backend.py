@@ -972,7 +972,6 @@ def test_attention_dispatch_is_required():
     model = SimpleNamespace(
         text_config=SimpleNamespace(num_hidden_layers=1),
         attention_fusers={},
-        cache_offsets={},
         _get_attn_cls=lambda: None,
         _pp_indices=lambda: (0, 1),
     )
@@ -982,6 +981,33 @@ def test_attention_dispatch_is_required():
         match="Layer 0 does not dispatch through the Transformers attention interface",
     ):
         Base._create_attention_instances(model)
+
+
+@pytest.mark.skipif(
+    not hasattr(PreTrainedConfig, "cache_layer_owners"),
+    reason="Looped models need a newer transformers",
+)
+@pytest.mark.parametrize(
+    ("cache_mode", "offsets"), [("per_loop", [0, 3, 4]), ("last_loop", None)]
+)
+def test_looped_model_cache_offsets(cache_mode: str, offsets: list[int] | None):
+    """A looped layer has an `Attention` for each pass, or one if the passes share
+    their KV cache."""
+    # Layer 1 runs three times, and the extra passes use cache layers 3 and 4
+    model = build_model(
+        "dory",
+        n_input_layers=1,
+        n_output_layers=NUM_LAYERS - 2,
+        n_recurrent_loops=3,
+        recurrent_kv_cache_mode=cache_mode,
+    )
+    stub = SimpleNamespace(
+        text_config=model.config,
+        check_version=Base.check_version,
+        pp_group=SimpleNamespace(world_size=1),
+    )
+    attention = model.layers[1].self_attn
+    assert Base._get_cache_offsets(stub, 1, attention) == offsets
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)
