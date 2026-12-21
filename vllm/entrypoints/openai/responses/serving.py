@@ -26,6 +26,7 @@ from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.generate.base.protocol import (
     DeltaMessage,
     RequestResponseMetadata,
+    parser_chat_template_kwargs,
 )
 from vllm.entrypoints.generate.base.serving import (
     GenerateBaseServing,
@@ -204,7 +205,9 @@ class OpenAIServingResponses(GenerateBaseServing):
         return self.parser(
             tokenizer,
             request.tools,
-            chat_template_kwargs=chat_template_kwargs,
+            chat_template_kwargs=parser_chat_template_kwargs(
+                request.extract_structured_outputs(), chat_template_kwargs
+            ),
             model_config=self.model_config,
         )
 

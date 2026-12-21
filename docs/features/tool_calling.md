@@ -688,7 +688,7 @@ Flags: `--tool-call-parser apertus`
 
 ### Muse Models (`muse`)
 
-The Muse parser supports the ATEM tool-call format used by Muse Spark Open.
+The Python `muse` parser supports the ATEM tool-call format used by Muse Glimmer and Muse Spark Open.
 Enable tool calling with `--enable-auto-tool-choice`,
 `--tool-call-parser muse`, and `--reasoning-parser muse`. `musespark` is an
 alias for both parsers. The `muse_glimmer` entry points keep their original channel semantics, including
@@ -698,6 +698,12 @@ The parsers route `to=self` and recipient-less messages to reasoning,
 `to=user` and `to=commentary` messages to content, and tool recipients to
 ATEM tool-call extraction. `to=developer` messages are omitted. Framing
 special tokens are preserved for parsing and removed from surfaced content.
+
+With structured outputs on the Python frontend (`response_format`,
+`structured_outputs`, or Responses `text.format`), the grammar starts after
+`to=user<|message|>`. It does not constrain tool calls. Commentary is returned
+as reasoning so it does not prefix the constrained answer. This does not add
+the schema to the prompt; describe the desired output in the prompt as well.
 
 The Rust frontend also provides a Muse unified parser under `muse` and
 `musespark`, and selects it automatically for Muse Spark model names.

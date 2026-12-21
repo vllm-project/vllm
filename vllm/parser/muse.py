@@ -121,8 +121,11 @@ def muse_config() -> ParserEngineConfig:
 
 
 class MuseStreamingParserEngine(StreamingParserEngine):
+    commentary_is_reasoning = False
+
     def reset(self, initial_state: ParserState | None = None) -> None:
         super().reset(initial_state)
+        self._handed_off = False
         self._header_tail = ""
         self._header_tail_token_count = 0
         self._tool_body = ""
@@ -134,6 +137,16 @@ class MuseStreamingParserEngine(StreamingParserEngine):
         events.extend(self._process_lex_tokens(self._lexer.flush()))
         events.extend(self._flush_header_tail())
         events.extend(self._flush_unframed_text())
+        if self._handed_off and self.state is ParserState.MESSAGE_HEADER:
+            # The tool pass needs the pending recipient when the next delta
+            # starts with the message delimiter.
+            events.append(
+                SemanticEvent(
+                    EventType.TEXT_CHUNK,
+                    value=START + self._message_header_buffer,
+                    token_count=self._message_header_token_count,
+                )
+            )
         self._message_header_buffer = ""
         self._message_header_token_count = 0
         self._tool_body = ""
@@ -148,6 +161,10 @@ class MuseStreamingParserEngine(StreamingParserEngine):
         if terminal == "MSG":
             self._routed_header = True
             terminal, recipient = _route_header(self._take_header(events))
+            if recipient == "commentary" and self.commentary_is_reasoning:
+                terminal = "REASONING_HEADER"
+            if self.skip_tool_parsing and terminal == "TOOL_HEADER":
+                self._handed_off = True
             # The tool pass routes the forwarded header again.
             if recipient is not None:
                 value = f"to={recipient}{value}"
@@ -246,6 +263,10 @@ class MuseParser(ParserEngine):
     ) -> None:
         kwargs.setdefault("parser_engine_config", muse_config())
         super().__init__(tokenizer, tools, **kwargs)
+        assert isinstance(self._engine, MuseStreamingParserEngine)
+        self._engine.commentary_is_reasoning = (
+            kwargs.get("chat_template_kwargs") or {}
+        ).get("has_structured_outputs", False)
         self._has_reasoning = True
         self._reasoning_ended = False
         self._arg_converter = self._convert_args
@@ -276,7 +297,7 @@ class MuseParser(ParserEngine):
         return False
 
     def _header_ends_reasoning(self, input_ids: Sequence[int], pos: int) -> bool | None:
-        """True for a tool message, False for another role's message, else None."""
+        """Only `to=user` starts the answer grammar, not the tool handoff."""
         start = max(pos - _MAX_HEADER_TOKENS, 0)
         boundary = rfind_tokens(input_ids, self._boundary_ids, start, pos)
         begin = boundary + 1 if boundary >= 0 else start
@@ -287,7 +308,7 @@ class MuseParser(ParserEngine):
             and not header.startswith("assistant")
         ):
             return False
-        return True if _route_header(header)[0] == "TOOL_HEADER" else None
+        return True if _route_header(header)[1] == "user" else None
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         return []

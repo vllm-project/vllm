@@ -12,6 +12,7 @@ from tests.parser.engine.replay_harness import (
     replay_streaming,
     replay_with_text_holdback,
 )
+from vllm.entrypoints.generate.base.protocol import parser_chat_template_kwargs
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
     ChatCompletionToolsParam,
@@ -158,12 +159,62 @@ def test_suffix_is_kept_when_a_sibling_is_registered(chunk):
     assert _parse(raw, chunk, tools)[2] == [("Bash.fetch", {})]
 
 
-def test_reasoning_ends_only_at_a_tool_header_of_the_current_turn():
-    prompt = _tokens(
-        f"{H}{_call('get_weather', city='Paris')}{EOT}"
-        f"{START}tool get_weather{MESSAGE}21{EOT}{H}"
+@MODES
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        {},
+        {"response_format": {"type": "json_object"}},
+        {"structured_outputs": {"regex": r"\d+"}},
+        {"structured_outputs": {"choice": ["391"]}},
+        {"structured_outputs": {"grammar": 'root ::= "391"'}},
+    ],
+)
+def test_commentary_before_constrained_answer(chunk, constraint):
+    answer = '{"result":391}' if "response_format" in constraint else "391"
+    raw = f" to=commentary{MESSAGE}Wait. {EOM}{H} to=user{MESSAGE}{answer}{EOT}"
+    tokens = _tokens(raw)
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "17 * 23?"}], **constraint
     )
-    output = _tokens(f" to=self{MESSAGE}Check.{EOM}{H}" + _call("time_now"))
+    kwargs = parser_chat_template_kwargs(
+        request.extract_structured_outputs(), {"has_structured_outputs": not constraint}
+    )
+    parser_cls = ParserManager.get_parser(reasoning_parser_name="muse")
+    assert parser_cls is not None
+    parser = parser_cls(MockTokenizer(dict(VOCAB), tokens), chat_template_kwargs=kwargs)
+    if chunk is None:
+        reasoning, content, _ = parser.parse(raw, request)
+    else:
+        output = collect_output(
+            replay_streaming(parser, tokens, chunk_size=chunk, finished_on_last=True)
+        )
+        reasoning, content = output.reasoning, output.content
+    assert (reasoning or "", content) == (
+        ("Wait. ", answer) if constraint else ("", "Wait. " + answer)
+    )
+
+
+def test_header_pending_when_reasoning_ends():
+    # Hand off to the tool parser with the next recipient but not its delimiter.
+    prefix = f"{_call('time_now')}{EOM}{H} to=user"
+    raw = f"{prefix}{MESSAGE}Done.{EOT}"
+    assert _parse(raw, len(_tokens(prefix)), [_tool("time_now")]) == (
+        "",
+        "Done.",
+        [("time_now", {})],
+    )
+
+
+def test_grammar_starts_only_at_the_answer_header_of_the_current_turn():
+    prompt = _tokens(
+        f"{H} to=user{MESSAGE}Earlier.{EOT}{START}user{MESSAGE}Check again.{EOT}{H}"
+    )
+    output = _tokens(
+        f" to=self{MESSAGE}Check.{EOM}{H} to=commentary{MESSAGE}Wait.{EOM}{H}"
+        + _call("time_now")
+        + f"{EOM}{H} to=user{MESSAGE}Done.{EOT}"
+    )
     reasoner_cls = ReasoningParserManager.get_reasoning_parser("muse")
     reasoner = reasoner_cls(MockTokenizer(dict(VOCAB), prompt + output))
     ids = [tid for tid, _ in prompt + output]
@@ -172,8 +223,11 @@ def test_reasoning_ends_only_at_a_tool_header_of_the_current_turn():
         reasoner.is_reasoning_end_streaming(ids[: end + 1], ids[end : end + 1])
         for end in range(len(prompt), len(ids))
     ]
-    tool_message = len(ids) - ids[::-1].index(VOCAB[MESSAGE]) - 1
-    assert [i for i, e in enumerate(ended) if e] == [tool_message - len(prompt)]
+    answer = len(ids) - ids[::-1].index(VOCAB[MESSAGE]) - 1
+    assert [i for i, e in enumerate(ended) if e] == [answer - len(prompt)]
+    assert not reasoner.is_reasoning_end(ids[:answer])
+    assert reasoner.is_reasoning_end(ids[: answer + 1])
+    assert reasoner.is_reasoning_end_streaming(ids, ids[answer:])
 
 
 def test_reasoning_tokens_include_reasoning_after_tool_call():
