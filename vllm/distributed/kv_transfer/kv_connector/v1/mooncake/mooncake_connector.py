@@ -2281,6 +2281,8 @@ class MooncakeConnectorWorker:
                     transfer_id=transfer_id,
                     local_block_ids=[],
                     ready=asyncio.Event(),
+                    expire_time=time.perf_counter()
+                    + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
                 )
             send_meta = self.reqs_need_send[transfer_id]
             pending_reqs[d_req_id] = send_meta
@@ -2303,7 +2305,16 @@ class MooncakeConnectorWorker:
         async def wait_and_ret(
             d_req_id: ReqId, send_meta: SendBlockMeta
         ) -> tuple[ReqId, SendBlockMeta]:
-            await send_meta.ready.wait()
+            """Wait for the blocks, or for the prefiller dropping the transfer."""
+            wait_tasks = {
+                asyncio.create_task(send_meta.ready.wait()),
+                asyncio.create_task(send_meta.aborted.wait()),
+            }
+            try:
+                await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in wait_tasks:
+                    task.cancel()
             return d_req_id, send_meta
 
         wait_tasks = [
@@ -2342,10 +2353,14 @@ class MooncakeConnectorWorker:
                     else MooncakeXferResponseStatus.FINISH
                 )
                 done_reqs: list[tuple[ReqId, SendBlockMeta]] = []
+                aborted_reqs: list[ReqId] = []
                 for task in done:
                     d_req_id, send_meta = task.result()
                     del pending_reqs[d_req_id]
-                    done_reqs.append((d_req_id, send_meta))
+                    if send_meta.aborted.is_set():
+                        aborted_reqs.append(d_req_id)
+                    else:
+                        done_reqs.append((d_req_id, send_meta))
 
                 async with self._sender_transfer_semaphore:
                     ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
@@ -2433,6 +2448,13 @@ class MooncakeConnectorWorker:
                                 rejected_msg
                                 if err_msg is None
                                 else f"{rejected_msg}; {err_msg}"
+                            )
+                        if aborted_reqs:
+                            err_reqs = [*err_reqs, *aborted_reqs]
+                            err_msg = (
+                                err_msg
+                                or "The prefiller released this transfer before "
+                                "handing out its blocks."
                             )
                         err_req_set = set(err_reqs)
                         ok_ready_reqs = [

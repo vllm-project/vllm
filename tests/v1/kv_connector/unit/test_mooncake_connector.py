@@ -1917,7 +1917,7 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
             response = producer._xfer_resp_decoder.decode(payload)
             assert response.status == MooncakeXferResponseStatus.FINISH
             assert not response.ok_reqs
-            assert not response.err_reqs
+            assert response.err_reqs == ["d-req-1"]
         finally:
             producer.shutdown()
             producer.is_kv_consumer = True
@@ -4651,3 +4651,21 @@ def test_far_hybrid_mla_mamba_falls_back_to_request_finished():
     assert (
         meta.reqs_to_send == {"id-4": ("xfer-4", expected)} and not meta.reqs_to_commit
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.cpu_test
+async def test_orphan_placeholder_expires_and_wakes_pull():
+    """An unregistered pull's placeholder expires and settles its waiter."""
+    with _far_mc_worker() as h:
+        pull = await h.wait_pull(h.pull())
+        send_meta = h.w.reqs_need_send["xfer-1"]
+        assert send_meta.expire_time < float("inf")
+        send_meta.expire_time = time.perf_counter() - 1
+        h.w._expire_sends()
+        assert "xfer-1" not in h.w.reqs_need_send
+        await asyncio.wait_for(pull, timeout=5)
+        assert h.resp().err_reqs == ["d-req-1"]
+        assert h.resp().err_msg == (
+            "The prefiller released this transfer before handing out its blocks."
+        )
