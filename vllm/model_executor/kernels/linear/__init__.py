@@ -130,6 +130,9 @@ from vllm.model_executor.kernels.linear.mixed_precision.machete import (
 from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
     MarlinLinearKernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.pytorch import (
+    TorchInt4W4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.rdna3_w4a16 import (
     RDNA3W4A16LinearKernel,
 )
@@ -298,6 +301,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
 )
 from vllm.platforms import PlatformEnum, current_platform
+from vllm.scalar_type import scalar_types
 
 logger = init_logger(__name__)
 
@@ -402,6 +406,7 @@ _LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
         RowWiseTorchFp8LinearKernel,
         BlockWiseTorchFp8LinearKernel,
         TorchW8A16Fp8LinearKernel,
+        TorchInt4W4A16LinearKernel,
         TorchMxFp4LinearKernel,
         TorchMxFp8LinearKernel,
         TorchNvFp4LinearKernel,
@@ -618,6 +623,7 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
     PlatformEnum.XPU: [
         XPUW4A8IntLinearKernel,
         XPUwNa16LinearKernel,
+        TorchInt4W4A16LinearKernel,
         TritonW4A16LinearKernel,
     ],
     PlatformEnum.CPU: [
@@ -1087,6 +1093,19 @@ def choose_mp_linear_kernel(
         quantization="mixed_precision",
         compute_capability=compute_capability,
     )
+    if (
+        compute_capability in (120, 121)
+        and config.weight_type == scalar_types.uint4b8
+        and config.group_size == 128
+        and not config.zero_points
+        and config.act_type == torch.bfloat16
+        and HummingLinearKernel in platform_kernels
+        and MarlinLinearKernel in platform_kernels
+    ):
+        platform_kernels = [k for k in platform_kernels if k is not HummingLinearKernel]
+        platform_kernels.insert(
+            platform_kernels.index(MarlinLinearKernel), HummingLinearKernel
+        )
 
     prefer_batch_invariant = envs.VLLM_BATCH_INVARIANT and current_platform.is_cuda()
     if prefer_batch_invariant:
@@ -1427,8 +1446,9 @@ def init_nvfp4_linear_kernel(
     elif linear_backend == "auto" and use_a16:
         _cc = current_platform.get_device_capability()
         compute_capability = _cc.to_int() if _cc is not None else None
-        # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103,
-        # Humming then Marlin where Humming is preferred, and Marlin elsewhere.
+        # Weight-only: prefer FlashInfer CuTe-DSL W4A16 on SM100/103, Humming
+        # on SM120/121, Humming then Marlin where Humming is preferred, and Marlin
+        # elsewhere.
         cutedsl_ok, _ = FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported(
             compute_capability
         )
@@ -1436,8 +1456,15 @@ def init_nvfp4_linear_kernel(
             cutedsl_ok
             and FlashInferCuteDslNvFp4W4A16LinearKernel.can_implement(config)[0]
         )
+        humming_ok = (
+            compute_capability in (120, 121)
+            and HummingNvFp4LinearKernel.is_supported(compute_capability)[0]
+            and HummingNvFp4LinearKernel.can_implement(config)[0]
+        )
         if compute_capability in (100, 103) and cutedsl_ok:
             force_kernel = FlashInferCuteDslNvFp4W4A16LinearKernel
+        elif humming_ok:
+            force_kernel = HummingNvFp4LinearKernel
         elif not prefers_humming(compute_capability):
             force_kernel = MarlinNvFp4LinearKernel
 
@@ -1588,6 +1615,7 @@ __all__ = [
     "RDNAW8A16LinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",
+    "TorchInt4W4A16LinearKernel",
     "TritonW4A16LinearKernel",
     "XPUW4A8IntLinearKernel",
     "XPUwNa16LinearKernel",
