@@ -688,6 +688,23 @@ class TestMalformedToolSchemaDefs:
         assert self._accepts(schema, good)
         assert not self._accepts(schema, bad)
 
+    @pytest.mark.parametrize("key", ["definitions", "$defs"])
+    def test_building_schema_twice_does_not_mutate_tools(self, key):
+        tools = [self._tool(self._loc_params("loc", key))]
+        original = deepcopy(tools[0].function.parameters)
+
+        first = get_json_schema_from_tools(tools=tools, tool_choice="required")
+        second = get_json_schema_from_tools(tools=tools, tool_choice="required")
+
+        assert tools[0].function.parameters == original
+        assert first == second
+        assert isinstance(second, dict)
+        assert second[key]["Loc"] == original[key]["Loc"]
+        good = [{"name": "get_weather", "parameters": {"loc": {"city": "Paris"}}}]
+        bad = [{"name": "get_weather", "parameters": {"loc": {"town": "Paris"}}}]
+        assert self._accepts(second, good)
+        assert not self._accepts(second, bad)
+
     def test_identical_definitions_across_tools_allowed(self):
         tools = [
             self._tool(self._loc_params("a", "definitions")),

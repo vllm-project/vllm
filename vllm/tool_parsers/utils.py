@@ -442,8 +442,13 @@ def _get_tool_schema_from_name_and_params(
     }
 
 
+_DEFS_KEYS = ("$defs", "definitions")
+
+
 def _get_tool_schema_from_tool(tool: Tool) -> dict:
     name, params = _extract_tool_info(tool)
+    if params:
+        params = {k: v for k, v in params.items() if k not in _DEFS_KEYS}
     return _get_tool_schema_from_name_and_params(name, params)
 
 
@@ -459,7 +464,7 @@ def _get_tool_schema_defs(
         if params is None:
             continue
         for key, key_defs in all_defs.items():
-            defs = params.pop(key, {})
+            defs = params.get(key, {})
             if not isinstance(defs, dict):
                 raise VLLMValidationError(
                     f"`{key}` in the parameters of tool '{name}' must be an "
