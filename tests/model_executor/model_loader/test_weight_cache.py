@@ -64,6 +64,188 @@ def _state_for_model(model, backend_name):
     return state, backend
 
 
+def _private_head_model(monkeypatch):
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(0)
+        model = LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=61,
+                hidden_size=128,
+                intermediate_size=256,
+                num_hidden_layers=1,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                max_position_embeddings=128,
+                tie_word_embeddings=False,
+            )
+        )
+    sampling = SamplingParams(
+        temperature=0, max_tokens=4, ignore_eos=True, detokenize=False, logprobs=4
+    )
+    kwargs = dict(
+        skip_tokenizer_init=True,
+        dtype="float16",
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=1,
+        kv_cache_memory_bytes=8 << 20,
+        gpu_memory_utilization=0.1,
+        attention_config={"backend": "TRITON_ATTN"},
+        compilation_config={"mode": 0},
+    )
+    return model, sampling, kwargs
+
+
+def test_private_lm_head_two_engines(
+    vllm_runner, tmp_path, monkeypatch, enable_pickle, capfd
+):
+    """Two local heads on one VMM backbone match their own disk references."""
+    from safetensors.torch import save_file
+
+    model, sampling, kwargs = _private_head_model(monkeypatch)
+    base, other = tmp_path / "base", tmp_path / "other"
+    model.save_pretrained(base)
+    with torch.no_grad():
+        model.lm_head.weight.neg_()
+    model.save_pretrained(other)
+    head = tmp_path / "head.safetensors"
+    save_file({"lm_head.weight": model.lm_head.weight}, head)
+    del model
+
+    def generate(engine):
+        return engine.generate([[1, 2, 3]], sampling, return_logprobs=True)
+
+    with vllm_runner(str(base), **kwargs) as runner:
+        expected_a = generate(runner)
+    with vllm_runner(str(other), **kwargs) as runner:
+        expected_b = generate(runner)
+    assert expected_a != expected_b
+
+    with WeightCacheDaemon(
+        str(base),
+        tp_size=1,
+        extra_args=[
+            "--weight-cache-backend",
+            "vmm_ipc",
+            "--private-lm-head",
+            "--skip-tokenizer-init",
+            "--disable-flashinfer-autotune",
+            "--dtype",
+            "float16",
+            "--max-model-len",
+            "128",
+            "--attention-backend",
+            "TRITON_ATTN",
+        ],
+    ) as daemon:
+        daemon.wait_until_ready()
+
+        # An omitted head must not silently load the base checkpoint, even
+        # when the consumer uses the default fallback policy.
+        with pytest.raises(RuntimeError, match="Engine core initialization failed"):
+            vllm_runner(
+                str(base),
+                load_format="ipc_cache",
+                model_loader_extra_config={"socket_dir": daemon.socket_dir},
+                **kwargs,
+            )
+        out, err = capfd.readouterr()
+        assert "Private lm_head mode or backbone mismatch" in out + err
+
+        def engine(path, **options):
+            return vllm_runner(
+                str(base),
+                load_format="ipc_cache",
+                model_loader_extra_config={
+                    "socket_dir": daemon.socket_dir,
+                    "fallback": False,
+                    "private_lm_head": str(path),
+                },
+                **options,
+                **kwargs,
+            )
+
+        with pytest.raises(RuntimeError, match="Engine core initialization failed"):
+            engine(head, model_share_config={"export": True, "token": "test"})
+        out, err = capfd.readouterr()
+        assert "Private lm_head cannot be exported via model_share" in out + err
+
+        with engine(base / "model.safetensors") as a, engine(head) as b:
+            assert generate(a) == expected_a
+            assert generate(b) == expected_b
+            assert generate(a) == expected_a
+
+            # After inference, probe one element in this disposable model:
+            # a shared write must be visible to the peer, a private one must not.
+            def probe(m):
+                return (
+                    m.model.embed_tokens.weight[0, 0].item(),
+                    m.lm_head.weight[0, 0].item(),
+                )
+
+            def mark(m):
+                with torch.no_grad():
+                    m.model.embed_tokens.weight[0, 0].fill_(42)
+                    m.lm_head.weight[0, 0].fill_(43)
+                torch.accelerator.synchronize()
+
+            [(before, private)] = b.apply_model(probe)
+            assert before != 42 and private != 43
+            a.apply_model(mark)
+            assert b.apply_model(probe) == [(42, private)]
+
+
+def test_private_lm_head_identity_and_local_load(tmp_path, monkeypatch):
+    from safetensors.torch import save_file
+
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.preload.private_head import HEAD, load_lm_head, private_head_key
+    from vllm.preload.utils import build_weight_cache_key
+
+    model, _, _ = _private_head_model(monkeypatch)
+    model.save_pretrained(tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path), skip_tokenizer_init=True, dtype="float16"
+    ).create_engine_config()
+    mc = config.model_config
+    full = build_weight_cache_key(config, mc)
+    split = private_head_key(full, mc)
+    assert full.mismatched_fields(split) == ["private_lm_head_source"]
+
+    # Identical safetensors metadata, different backbone bytes.
+    with torch.no_grad():
+        model.model.embed_tokens.weight.neg_()
+    model.save_pretrained(tmp_path)
+    updated = build_weight_cache_key(config, mc)
+    assert full.checkpoint == updated.checkpoint
+    assert split != private_head_key(updated, mc)
+
+    device = torch.device("cpu")
+    file = tmp_path / "bad.safetensors"
+    save_file({"other": torch.ones(1)}, file)
+    with pytest.raises(ValueError, match="Missing private"):
+        load_lm_head(str(file), mc, device)
+    save_file({HEAD: torch.ones(2, 2)}, file)
+    with pytest.raises(ValueError, match="shape"):
+        load_lm_head(str(file), mc, device)
+    with pytest.raises(ValueError, match="TP=PP=1"):
+        private_head_key(replace(full, tp_size=2), mc)
+
+
+def test_private_lm_head_rejects_shared_storage():
+    from vllm.preload.private_head import HEAD, exclude_lm_head
+
+    weight = torch.ones(8, 4)
+    with pytest.raises(ValueError, match="shares storage"):
+        exclude_lm_head({HEAD: weight, "other": weight[1:]}, {})
+    with pytest.raises(ValueError, match="separate parameter"):
+        exclude_lm_head({HEAD: weight}, {"alias": HEAD})
+
+
 def _export_vmm_test_model(connection):
     from vllm.preload.ipc_backends import serial_utils
 

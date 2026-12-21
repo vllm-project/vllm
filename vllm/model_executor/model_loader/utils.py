@@ -509,6 +509,7 @@ def build_model_from_processed_weights(
     aliases: dict[str, str],
     attrs: dict[str, Any],
     load_config: LoadConfig,
+    local_parameters: dict[str, torch.Tensor] | None = None,
 ) -> nn.Module:
     """Build a model on meta and install already post-processed weights."""
     target_device, device_index = _load_device(load_config, vllm_config)
@@ -521,6 +522,19 @@ def build_model_from_processed_weights(
             )
         check_ipc_quant_support(model)
         _register_processed_tensors(model, tensors, manifest, aliases)
+        if local_parameters:
+            for name, tensor in local_parameters.items():
+                param = model.get_parameter(name)
+                if (
+                    not param.is_meta
+                    or param.shape != tensor.shape
+                    or param.dtype != tensor.dtype
+                ):
+                    raise ValueError(f"Incompatible local parameter {name}")
+                parent, _, leaf = name.rpartition(".")
+                model.get_submodule(parent).register_parameter(
+                    leaf, nn.Parameter(tensor, requires_grad=False)
+                )
         # Flags that load_weights would have set (e.g. EAGLE ownership of
         # embed_tokens / lm_head); the source ran it, this process did not.
         for name, value in attrs.items():

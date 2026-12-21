@@ -180,6 +180,11 @@ class PreloadSubcommand(CLISubcommand):
 
         EngineArgs.add_cli_args(parser)
         parser.add_argument(
+            "--private-lm-head",
+            action="store_true",
+            help="Exclude the untied Llama output head from local VMM sharing.",
+        )
+        parser.add_argument(
             "--weight-cache-backend",
             choices=IPC_BACKENDS,
             default="torch_ipc",
@@ -455,6 +460,7 @@ class PreloadSubcommand(CLISubcommand):
                         device_index=device_indices[local_rank],
                         warmup_cache_stores=warmup_cache_stores,
                         weight_cache_backend=args.weight_cache_backend,
+                        private_lm_head=args.private_lm_head,
                     ),
                     name=f"vllm-weight-cache-{role}-{global_rank}",
                 )

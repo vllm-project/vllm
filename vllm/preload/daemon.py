@@ -172,6 +172,7 @@ class WeightCacheDaemon:
         device_index: int | None = None,
         warmup_cache_stores: Iterable[str] = (),
         weight_cache_backend: str = "torch_ipc",
+        private_lm_head: bool = False,
     ):
         from vllm.preload.ipc_backends import IPC_BACKENDS
 
@@ -181,6 +182,17 @@ class WeightCacheDaemon:
         if parallel_config.enable_eplb:
             raise ValueError("The weight cache daemon does not support EPLB.")
         self.seed_config = seed_config or SeedConfig()
+        if private_lm_head and (
+            weight_cache_backend != "vmm_ipc"
+            or self.seed_config.source is not None
+            or self.seed_config.listen is not None
+            or vllm_config.speculative_config is not None
+            or vllm_config.load_config.load_format not in ("auto", "safetensors")
+        ):
+            raise ValueError(
+                "Private lm_head requires local vmm_ipc and safetensors "
+                "without seeding or speculative decoding"
+            )
         warmup_cache_stores = tuple(warmup_cache_stores)
         self.warmup_caches: list[WarmupCache] = [
             FlashInferWarmupCache(warmup_cache_stores),
@@ -242,6 +254,10 @@ class WeightCacheDaemon:
             extra_seedables=self.warmup_caches,
         )
         self.cache_key = self.model_share.cache_key
+        if private_lm_head:
+            from vllm.preload.private_head import private_head_key
+
+            self.cache_key = private_head_key(self.cache_key, self.model_config)
         self.d2d = self.model_share.transport
 
     def warmup(self) -> None:
@@ -290,6 +306,10 @@ class WeightCacheDaemon:
         assert self.model is not None
         wait_for_async_model_load(self.model)
         tensors, kinds, aliases = collect_tensors(self.model)
+        if self.cache_key.private_lm_head_source is not None:
+            from vllm.preload.private_head import exclude_lm_head
+
+            exclude_lm_head(tensors, aliases)
         manifest, source_storages = build_manifest(tensors, kinds)
         attrs = export_model_attrs(self.model)
         shared_entries = collect_shared_host_entries(tensors, manifest, source_storages)
@@ -321,7 +341,10 @@ class WeightCacheDaemon:
             aliases=aliases,
             attrs=attrs,
         )
-        self.model_share.share(self.state)
+        # A partial state cannot serve whole-model peer copies. Leave the
+        # seed state unset so local seed requests also fail closed.
+        if self.cache_key.private_lm_head_source is None:
+            self.model_share.share(self.state)
 
     def release_distributed(self) -> None:
         """Release process groups and BLAS workspaces after loading and warmup.
@@ -606,6 +629,7 @@ def _run_daemon(
     device_index: int | None = None,
     warmup_cache_stores: Iterable[str] = (),
     weight_cache_backend: str = "torch_ipc",
+    private_lm_head: bool = False,
 ) -> None:
     # Spawned daemons start with logging unconfigured, like engine workers.
     if logging_config := getattr(vllm_config, "logging_config", None):
@@ -621,6 +645,7 @@ def _run_daemon(
         device_index=device_index,
         warmup_cache_stores=warmup_cache_stores,
         weight_cache_backend=weight_cache_backend,
+        private_lm_head=private_lm_head,
     )
     daemon.load_model()
     if not daemon.serves_model:

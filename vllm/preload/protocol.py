@@ -363,6 +363,7 @@ class WeightCacheKey:
     engram_dp_shared_memory: bool = False
     engram_embedding_across_dp: bool = False
     indexer_kv_dtype: str = "auto"
+    private_lm_head_source: str | None = None
 
     @classmethod
     def from_model_config(
