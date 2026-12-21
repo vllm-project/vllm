@@ -27,39 +27,42 @@ _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK = 512
 # overhead outweighs the saving.
 _SCALED_MM_OUT_MIN_ELEMENTS = 1 << 22
 
-_SYS_PIDFD_GETFD = 438
-
 
 @lru_cache
 def _can_import_peer_memory() -> bool:
-    """XPU symmetric memory imports peer allocations with `pidfd_getfd`, which
-    container seccomp profiles block without CAP_SYS_PTRACE.
+    """Whether symmetric memory can import peer allocations. It uses
+    `pidfd_getfd`, which container seccomp profiles block without
+    CAP_SYS_PTRACE.
 
     TODO: remove once torch-xpu-ops falls back to fd passing over a Unix socket,
     see https://github.com/intel/torch-xpu-ops/issues/6763.
     """
-    import ctypes
-    import os
+    from torch.distributed import _symmetric_memory as symm
 
+    from vllm.distributed import get_tp_group
+
+    tp_group = get_tp_group()
+    reason = "a peer rank failed"
     try:
-        pidfd = os.pidfd_open(os.getpid())
-    except (AttributeError, OSError) as e:
-        reason = e.strerror or str(e) if isinstance(e, OSError) else str(e)
-    else:
-        fd = ctypes.CDLL(None, use_errno=True).syscall(
-            _SYS_PIDFD_GETFD, pidfd, pidfd, 0
-        )
-        os.close(pidfd)
-        if fd >= 0:
-            os.close(fd)
-            return True
-        reason = os.strerror(ctypes.get_errno())
+        tensor = symm.empty(1 << 10, dtype=torch.bfloat16, device=tp_group.device)
+        symm.rendezvous(tensor, tp_group.device_group.group_name)
+        ok = 1
+    except RuntimeError as e:
+        reason, ok = str(e), 0
+    # Every rank must take the same path: the fused ops are collective.
+    flag = torch.tensor([ok], device=tp_group.device)
+    torch.distributed.all_reduce(
+        flag, op=torch.distributed.ReduceOp.MIN, group=tp_group.device_group
+    )
+    if flag.item():
+        return True
 
     logger.warning_once(
-        "pidfd_getfd is unavailable (%s); falling back to unfused all-gather "
-        "GEMMs for sequence parallelism, which may degrade performance. "
-        "To enable the fused path in a container, start it with "
-        "--cap-add=SYS_PTRACE (or --security-opt seccomp=unconfined).",
+        "Symmetric memory cannot import peer allocations (%s); falling back to "
+        "unfused all-gather GEMMs for sequence parallelism, which may degrade "
+        "performance. In a container this is usually the seccomp profile "
+        "blocking pidfd_getfd: start it with --cap-add=SYS_PTRACE (or "
+        "--security-opt seccomp=unconfined).",
         reason,
     )
     return False
