@@ -34,6 +34,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
 from vllm.model_executor.model_loader.reload.direct import (
     begin_direct_reload,
     finish_direct_reload,
+    reloads_directly,
 )
 from vllm.model_executor.model_loader.reload.meta import materialize_meta_tensor
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
@@ -370,6 +371,14 @@ RELOAD_CASES = [
         "marlin",
         id="gptq-w4a16-marlin",
     ),
+    pytest.param(
+        lambda: _linear(
+            Fp8Config(weight_block_size=[128, 128]), params_dtype=torch.bfloat16
+        ),
+        "humming",
+        id="fp8-block-linear-humming",
+        marks=pytest.mark.skipif(not has_humming(), reason="needs humming"),
+    ),
     # asymmetric INT8 registers azp_adj
     *(
         pytest.param(
@@ -429,6 +438,24 @@ def test_direct_reload_keeps_kernel_tensor_addresses(
     fresh = _kernel_tensors(*_cold_start(build, default_vllm_config, seed=1)[:2])
     # bytes: random FP8/E8M0 payloads include NaN encodings
     assert [n for n in reloaded if not _same_bytes(reloaded[n], fresh[n])] == []
+
+
+@pytest.mark.skipif(not has_humming(), reason="needs humming")
+@pytest.mark.parametrize("mode", ["auto", "direct"])
+@pytest.mark.parametrize("build", FORCED_CASES, ids=FORCED_IDS)
+def test_humming_kernels_do_not_reload_directly(
+    build: Callable, mode: str, default_vllm_config, dist_init, monkeypatch
+) -> None:
+    monkeypatch.setenv("VLLM_RELOAD_MODE", mode)
+    default_vllm_config.model_config = ModelConfig()
+    default_vllm_config.kernel_config.moe_backend = "humming"
+    default_vllm_config.kernel_config.linear_backend = "humming"
+    if mode == "direct":
+        with pytest.raises(RuntimeError, match="humming kernels"):
+            _cold_start(build, default_vllm_config, seed=0)
+    else:
+        layer, _, _ = _cold_start(build, default_vllm_config, seed=0)
+        assert not reloads_directly(layer)
 
 
 def test_localized_nvfp4_shards_refilled_in_place():

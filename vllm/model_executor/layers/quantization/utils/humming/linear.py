@@ -32,6 +32,7 @@ from vllm.model_executor.utils import (
     get_live_param,
     kernel_parameters,
     move_parameter,
+    refill_derived,
     replace_parameter,
     retire_parameter,
     set_kernel_parameter,
@@ -330,7 +331,9 @@ class HummingLinearForward:
                     "gemm_type": "dense",
                 }
             ),
-            locks=_hm.create_humming_locks(layer.weight.device),
+            locks=refill_derived(
+                layer, "_humming_locks", _hm.create_humming_locks(layer.weight.device)
+            ),
             tensors=tensors,
             input_scale=input_scale,
             bias=get_live_param(layer, "bias"),

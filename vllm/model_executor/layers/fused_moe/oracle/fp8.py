@@ -22,7 +22,6 @@ from vllm.model_executor.layers.fused_moe.oracle.base import (
     make_moe_kernel,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     QuantKey,
@@ -98,8 +97,8 @@ def _get_priority_backends(
         Fp8MoeBackend.DEEPGEMM,
         Fp8MoeBackend.VLLM_CUTLASS,
         Fp8MoeBackend.TRITON,
-        Fp8MoeBackend.MARLIN,
         Fp8MoeBackend.HUMMING,
+        Fp8MoeBackend.MARLIN,
         Fp8MoeBackend.BATCHED_DEEPGEMM,
         Fp8MoeBackend.BATCHED_VLLM_CUTLASS,
         Fp8MoeBackend.BATCHED_TRITON,
@@ -108,7 +107,6 @@ def _get_priority_backends(
         Fp8MoeBackend.CPU,
         Fp8MoeBackend.HPC,
     ]
-    _AVAILABLE_BACKENDS = prioritize_humming(_AVAILABLE_BACKENDS)
 
     def _move_to_front(backends: list[Fp8MoeBackend], backend: Fp8MoeBackend) -> None:
         backends.insert(0, backends.pop(backends.index(backend)))

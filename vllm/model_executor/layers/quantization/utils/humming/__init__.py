@@ -19,10 +19,6 @@ from vllm.model_executor.layers.quantization.utils.humming.moe import (
     select_humming_moe_experts,
     stage_moe_weights_for_humming,
 )
-from vllm.model_executor.layers.quantization.utils.humming.priority import (
-    prefers_humming,
-    prioritize_humming,
-)
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     check_and_fallback_input_schema,
     humming_executed_input_quant_key,
@@ -48,8 +44,6 @@ __all__ = [
     "HummingLinearForward",
     "convert_linear_layer_to_humming_standard",
     "prepare_humming_linear",
-    "prefers_humming",
-    "prioritize_humming",
     "make_humming_moe_kernel",
     "select_humming_moe_experts",
     "input_schema_to_quant_key",

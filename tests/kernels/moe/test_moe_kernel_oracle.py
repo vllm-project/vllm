@@ -879,6 +879,14 @@ def test_fp8_marlin_moe_runs_w8a8_as_w8a16_unless_strict(monkeypatch, strict):
         ) == (Fp8MoeBackend.MARLIN, MarlinExperts)
 
 
+def test_humming_moe_rejects_partial_fp8_scale_blocks():
+    config = make_dummy_moe_config(hidden_dim=320, intermediate_size=256)
+    config.moe_backend = "humming"
+
+    with pytest.raises(ValueError, match="partial FP8 scale blocks"):
+        select_fp8_moe_backend(config, kFp8Static128BlockSym, kFp8Dynamic128Sym)
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_mxfp4_marlin_moe_runs_w4a4_as_w4a16_unless_strict(monkeypatch, strict):
     """The MXFP4 oracle probes each backend with its own activation key, so it
