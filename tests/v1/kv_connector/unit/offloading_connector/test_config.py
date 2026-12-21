@@ -3,6 +3,7 @@
 """Tests for translating vLLM cache metadata to native offloading config."""
 
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
@@ -41,6 +42,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     MambaManager,
     SlidingWindowManager,
 )
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     HiddenStateCacheSpec,
@@ -811,6 +813,19 @@ def test_preserves_data_parallel_config():
     assert offloading_config.parallel.data_parallel_rank_local == 1
 
 
+def test_external_launcher_names_offloading_region_per_dp_engine():
+    config = _make_vllm_config()
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.engine_id = "base-engine"
+    config.parallel_config.distributed_executor_backend = "external_launcher"
+    config.parallel_config.data_parallel_index = 1
+    config.parallel_config.data_parallel_size = 2
+
+    offloading_config = build_offloading_config(config, _make_kv_cache_config())
+
+    assert offloading_config.engine_id == "base-engine_dp1"
+
+
 def test_resolves_heterogeneous_hybrid_block_sizes():
     config = _make_vllm_config()
     config.cache_config.block_size = 4
@@ -1295,6 +1310,73 @@ def test_uncertifiable_canonical_layout_resets_replication(
     canon_offload_config = _get_offloading_config(canonical=True)
     assert not canon_offload_config.replicated_layout
     assert not canon_offload_config.parallel.is_parallelism_agnostic
+
+
+_GDN_HF = SimpleNamespace(
+    linear_num_key_heads=8,
+    linear_num_value_heads=16,
+    linear_key_head_dim=4,
+    linear_value_head_dim=4,
+    linear_conv_kernel_dim=4,
+)
+
+
+def _gdn_mamba_spec(tp_size: int) -> MambaSpec:
+    widths = (8 * 4 // tp_size, 8 * 4 // tp_size, 16 * 4 // tp_size)
+    return MambaSpec(
+        block_size=16,
+        shapes=((sum(widths), 4), (16 // tp_size, 4, 4)),
+        dtypes=(torch.float16, torch.float16),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+def test_canonical_layout_certifies_gdn(tp_size):
+    config = _make_vllm_config(
+        extra_config={"canonical_layout": True},
+        tensor_parallel_size=tp_size,
+    )
+    config.model_config.hf_text_config = _GDN_HF
+    group = make_kv_cache_group(
+        ["gdn"], _gdn_mamba_spec(tp_size), MambaManager, _MAMBA_ALIGN
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0,
+        kv_cache_tensors=[],
+        kv_cache_groups=[group],
+    )
+    off_config = build_offloading_config(config, kv_cache_config)
+    assert off_config.canonical_layout
+    # Rank-major GDN pages are TP-bound: canonical pages exist but are not
+    # declared parallelism-agnostic.
+    assert not off_config.parallel.is_parallelism_agnostic
+    assert off_config.canonical_gdn_tp_candidates == (1, 2, 4, 8)
+    assert off_config.canonical_gdn_rank_major
+    assert any(
+        fmt.startswith("gdn-v3-rankmajor")
+        for fmt in off_config.canonical_state_formats
+    )
+
+
+def test_canonical_layout_gdn_spec_for_other_tp_is_not_certified():
+    tp_size = 2
+    config = _make_vllm_config(
+        extra_config={"canonical_layout": True}, tensor_parallel_size=tp_size
+    )
+    config.model_config.hf_text_config = _GDN_HF
+    # A TP=4 shaped spec read at TP=2 does not match the model's head layout.
+    group = make_kv_cache_group(
+        ["gdn"], _gdn_mamba_spec(4), MambaManager, _MAMBA_ALIGN
+    )
+    kv_cache_config = KVCacheConfig(
+        num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[group]
+    )
+    off_config = build_offloading_config(config, kv_cache_config)
+    assert not off_config.parallel.is_parallelism_agnostic
+    assert not off_config.canonical_gdn_rank_major
+    assert off_config.canonical_gdn_tp_candidates == ()
+    assert off_config.canonical_state_formats == ()
 
 
 def test_canonical_layout_certifies_v2_model_runner():
