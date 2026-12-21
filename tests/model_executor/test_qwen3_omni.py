@@ -348,19 +348,29 @@ def test_qwen3_dspark_accepts_draft_vocab_at_least_target(draft_vocab_size):
 
 
 @pytest.mark.skip_global_cleanup
-def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
+@pytest.mark.parametrize(
+    ("draft_vocab_size", "quantization"), [(99, None), (100, "fp8")]
+)
+def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary(
+    draft_vocab_size, quantization
+):
     from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
     target_embedding = nn.Embedding(100, 8)
-    draft_embedding = nn.Embedding(99, 8)
-    target_model = SimpleNamespace(model=SimpleNamespace(embed_tokens=target_embedding))
+    draft_embedding = nn.Embedding(draft_vocab_size, 8)
+    target_model = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=target_embedding),
+        lm_head=nn.Linear(8, 100),
+        use_quantized_lm_head=Mock(),
+    )
     draft_model = SimpleNamespace(
         model=SimpleNamespace(embed_tokens=draft_embedding),
         has_own_embed_tokens=False,
     )
     draft_model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type="qwen3"),
-        get_vocab_size=Mock(return_value=99),
+        get_vocab_size=Mock(return_value=draft_vocab_size),
     )
     speculative_config = SimpleNamespace(
         draft_model_config=draft_model_config,
@@ -369,7 +379,8 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
         attention_backend=None,
         kv_cache_dtype=None,
         draft_load_config=None,
-        draft_lm_head_quantization=None,
+        draft_lm_head_quantization=quantization,
+        target_lm_head_quantization=quantization,
         draft_enable_eplb=True,
         resolved_draft_num_redundant_experts=None,
     )
@@ -395,6 +406,7 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
 
     with (
         patch.object(dspark_utils, "replace", side_effect=fake_replace),
+        patch.object(eagle_utils, "quantized_lm_head_copy", return_value=nn.Identity()),
         patch(
             "vllm.compilation.backends.set_model_tag",
             return_value=nullcontext(),
@@ -415,6 +427,10 @@ def test_dspark_shares_target_embedding_with_smaller_draft_vocabulary():
         loaded_model = dspark_utils.load_dspark_model(target_model, vllm_config)
 
     assert loaded_model.model.embed_tokens is target_embedding
+    if quantization is None:
+        target_model.use_quantized_lm_head.assert_not_called()
+    else:
+        target_model.use_quantized_lm_head.assert_called_once_with(loaded_model.lm_head)
 
 
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="Requires a GPU")

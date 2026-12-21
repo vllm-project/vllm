@@ -54,6 +54,7 @@ def _file_mapper(
         dcp_size=1,
         rank=rank,
         dtype="float16",
+        kv_cache_layout="LBNHC",
     )
 
 
@@ -193,6 +194,27 @@ def test_reset_cache_drops_index_and_in_flight_stores(manager):
     output = manager.prepare_store([stored, in_flight], _CTX, trigger=_TRIGGER)
     assert output is not None
     assert output.keys_to_store == [stored, in_flight]
+
+
+@pytest.mark.parametrize("initially_present", [True, False], ids=["removed", "added"])
+def test_reset_cache_reprobes_disk_for_active_request(
+    manager, mapper, initially_present
+):
+    """A request spanning a reset must see changes to the shared directory."""
+    key = _key(1)
+    if initially_present:
+        _write_file(mapper, key)
+    before = LookupResult.HIT if initially_present else LookupResult.MISS
+    assert _resolve(manager, key) is before
+
+    if initially_present:
+        os.remove(mapper.get_file_name(key))
+    else:
+        _write_file(mapper, key)
+    manager.reset_cache()
+
+    after = LookupResult.MISS if initially_present else LookupResult.HIT
+    assert _resolve(manager, key) is after
 
 
 def test_on_step_end_completes_stores_and_ignores_successful_loads(manager):

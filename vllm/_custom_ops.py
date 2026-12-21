@@ -2108,6 +2108,32 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(torch.ops._rocm_C, "wvSplitK_int8")
         )
 
 
+def fused_moe_wvSplitK_int4_gemm(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    scales: torch.Tensor,
+    c: torch.Tensor,
+    expert_ids: torch.Tensor,
+    block_size_m: int,
+    cu_count: int,
+    group_size: int,
+    sorted_token_ids: torch.Tensor | None = None,
+    top_k: int = 1,
+) -> None:
+    torch.ops._rocm_C.fused_moe_wvSplitK_int4_gemm(
+        a,
+        w,
+        scales,
+        c,
+        expert_ids,
+        sorted_token_ids,
+        block_size_m,
+        top_k,
+        cu_count,
+        group_size,
+    )
+
+
 def wvSplitKrc(
     a: torch.Tensor, b: torch.Tensor, cu_count: int, bias: torch.Tensor = None
 ) -> torch.Tensor:
@@ -3300,8 +3326,10 @@ def cp_gather_and_upconvert_nvfp4_kv_cache(
     workspace_starts: torch.Tensor,
     batch_size: int,
     seq_starts: torch.Tensor | None = None,
+    kv_cache_dtype: str = "nvfp4_ds_mla",
+    scale: torch.Tensor | None = None,
 ) -> None:
-    """Gather and upconvert an nvfp4_ds_mla KV cache to a BF16 workspace.
+    """Gather and upconvert an NVFP4 MLA KV cache to a BF16 workspace.
 
     Args:
         src_cache: NVFP4 KV cache [num_blocks, block_size, 352] (uint8)
@@ -3311,6 +3339,12 @@ def cp_gather_and_upconvert_nvfp4_kv_cache(
         batch_size: Number of requests
         seq_starts: Per-request token offset into the context to start
             reading from [num_reqs]; None reads from the first token.
+        kv_cache_dtype: "nvfp4_ds_mla", or "nvfp4" for the dense-MLA cache
+            (same bytes per token, plain-order block scales).
+        scale: For "nvfp4", the per-tensor (global) KV scale [1], i.e. the
+            layer's k_scale: the cache stores x / scale, with a computed E4M3
+            scale per 16 values. It comes from the checkpoint, or is 1.0 when
+            the checkpoint has none. Unused for nvfp4_ds_mla.
 
     """
     torch.ops._C_cache_ops.cp_gather_and_upconvert_nvfp4_kv_cache(
@@ -3320,6 +3354,8 @@ def cp_gather_and_upconvert_nvfp4_kv_cache(
         workspace_starts,
         batch_size,
         seq_starts,
+        kv_cache_dtype,
+        scale,
     )
 
 
