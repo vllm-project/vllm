@@ -8,6 +8,8 @@ pure function of the load statistics and the topology.
 They are skipped unless the `evenmoe` package is importable.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -135,6 +137,29 @@ def test_slot_preservation_reduces_weight_movement():
     assert np.array_equal(np.sort(a, axis=2), np.sort(b, axis=2)), (
         "slot preservation changed which experts live on which rank"
     )
+
+
+def test_a_plan_with_a_routing_quota_keeps_its_slots(monkeypatch):
+    """`ultraep` publishes the table its router picks replicas from together
+    with the placement, and that table names the plan's slots. Permuting them
+    afterwards would send tokens to slots that hold other experts."""
+    import vllm.distributed.eplb.evenmoe_runtime as evenmoe_runtime
+
+    live = _plan(_skewed_load(seed=0))
+    planned = _plan(_skewed_load(seed=1))
+    metadata: dict[str, object] = {}
+    monkeypatch.setattr(
+        evenmoe_runtime,
+        "plan_placement",
+        lambda request: (planned, SimpleNamespace(metadata=metadata)),
+    )
+    weight = _skewed_load(seed=1)
+    committed = _plan(weight, old_global_expert_indices=live)
+    assert not torch.equal(committed, planned)
+
+    metadata["rank_quota_prefix"] = torch.zeros(NUM_LAYERS, NUM_LOGICAL, NUM_RANKS)
+    committed = _plan(weight, old_global_expert_indices=live)
+    assert torch.equal(committed, planned)
 
 
 @pytest.mark.parametrize(

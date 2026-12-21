@@ -175,7 +175,13 @@ class EvenMoeEplbPolicy(AbstractEplbPolicy):
         # within a rank, so the placement EvenMoE decided (which logical experts
         # live on which rank, and how many replicas each gets) is unchanged --
         # only their slot positions are, which is what avoids weight copies.
-        if old_global_expert_indices is not None:
+        #
+        # A plan with a routing quota (`ultraep`) keeps its own slots: the
+        # router already holds the plan's candidate table, which names them.
+        if (
+            old_global_expert_indices is not None
+            and "rank_quota_prefix" not in plan.metadata
+        ):
             phy2log = torch.from_numpy(
                 DefaultEplbPolicy.preserve_intragpu_slots(
                     phy2log.numpy(),
