@@ -48,6 +48,7 @@ class _EPLBConfig:
 
 @dataclass(slots=True)
 class _ParallelConfig:
+    all2all_backend: str = "allgather_reducescatter"
     eplb_config: _EPLBConfig = field(default_factory=_EPLBConfig)
 
 
