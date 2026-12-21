@@ -417,6 +417,10 @@ class PPHandler:
         self._post_recvs(len(self.queue) if immediate else 1)
         return bool(need_sampled_mask.all())
 
+    def flush_deferred_recvs(self) -> None:
+        """Post all outstanding receives without consuming their outputs."""
+        self._post_recvs(len(self.queue))
+
     def _post_recvs(self, num_slots: int) -> None:
         """Post the deferred receives in the first `num_slots` slots, in step
         order to match the last rank's broadcasts."""
