@@ -23,8 +23,8 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d, np_to_pinned_tensor
+from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
 from vllm.v1.kv_cache_interface import (
-    AttentionSpec,
     KVCacheLayerConfig,
     KVCacheLayout,
     KVCacheSpec,
@@ -388,8 +388,9 @@ def resolve_kv_cache_layout(
     support, most preferred first (`get_supported_kv_cache_layouts`). Pipeline
     stages hold different layers, so their lists may differ; the candidates are
     the layouts every worker supports, and the layout the most workers put first
-    wins. Workers whose backends declare nothing do not vote. Specs mixing HNC
-    shapes narrow the candidates to block-compact layouts. An explicit
+    wins. Workers whose backends declare nothing do not vote. The active
+    `KVCacheConfigBuilder.filter_kv_cache_layouts` then narrows candidates to
+    layouts compatible with its placement strategy. An explicit
     `VLLM_KV_CACHE_LAYOUT` must be one of the candidates or resolution fails,
     with the legacy `NHD`/`HND` names as aliases for `LBNHC`/`LBHNC`; the
     connector's preference is used when compatible and dropped with a warning
@@ -415,51 +416,15 @@ def resolve_kv_cache_layout(
         or reported
     )
 
-    # A block-compact layout means the block is densely packed in memory, so any mix of
-    # specs can re-interpret HNC with different sizes as long as the total number of
-    # bytes is the same. If not block-compact, each spec must agree on HNC to alias
-    # the same page (this aliasing is done by the Hybrid Memory Allocator, HMA).
-    # Specs without per-layer views lay out their own raw backing tensor.
-    layer_configs = tuple(lc for lc in layer_configs or () if lc.spec.has_layer_views)
-    kv_cache_specs = [lc.spec for lc in layer_configs]
-    hnc_shapes = {
-        (spec.num_heads, spec.num_states, spec.page_size_bytes)
-        for spec in kv_cache_specs
-    }
-    if len(hnc_shapes) > 1:
-        candidates = [m for m in candidates if m.is_block_compact]
-        if not candidates:
-            raise ValueError(
-                "Specs with mixed HNC shapes need a block-compact layout, but "
-                f"none is in every supported set: {supported_layouts}."
-            )
-
-    # Self-addressed per-request rings (e.g. the kpool tail) are replicated
-    # state like Mamba and don't need a separate draft group.
-    dcp_sharding = {
-        lc.spec.dcp_sharded
-        for lc in layer_configs
-        if isinstance(lc.spec, AttentionSpec)
-        and lc.manager_cls.uses_slot_mapping
-        and lc.spec.uses_slot_mapping
-    }
-    page_sizes = {spec.page_size_bytes for spec in kv_cache_specs}
-    is_hybrid = any(isinstance(spec, MambaSpec) for spec in kv_cache_specs)
-    if len(dcp_sharding) > 1 and len(page_sizes) > 1 and not is_hybrid:
-        # Sharded target and replicated draft caches need independent groups.
-        # Block-outer layouts can pack those groups without equalizing pages.
-        # Targets with linear-attention layers (MambaSpec: Mamba, KDA, GDN) are
-        # not narrowed to block-outer layouts: they keep a layer-compact layout,
-        # and page unification pads the draft's smaller pages up to the target's.
-        # Their state pages force large blocks (1536 tokens for Kimi-K3 at TP8)
-        # that packed attention caches cannot split into kernel blocks, and NIXL
-        # cannot transfer packed rows that hold the state.
-        candidates = [layout for layout in candidates if layout.is_block_outermost]
-        if not candidates:
-            raise ValueError(
-                "DCP with a replicated draft and mixed KV page sizes requires "
-                f"a block-outer KV cache layout; supported sets: {supported_layouts}."
-            )
+    builder = get_kv_cache_config_builder(vllm_config)
+    candidates = builder.filter_kv_cache_layouts(
+        vllm_config, tuple(candidates), tuple(layer_configs or ())
+    )
+    if not candidates:
+        raise ValueError(
+            "No KV cache layout satisfies the KV cache config builder's "
+            f"placement constraints; supported sets: {supported_layouts}."
+        )
 
     # An extensible KV cache commits one contiguous run per layer only under a
     # block-compact layout, which KV connectors need to register its memory.

@@ -66,6 +66,14 @@ def _activation_type() -> Any:
     return ActivationType
 
 
+# FlashInfer's CUTLASS fused MoE allocates its scratch on every call unless it
+# is given one, from whatever the allocator has left once the KV cache has grown.
+# The routed experts of every layer run one after another on the compute stream,
+# so one buffer per device and size serves them all, inside CUDA graphs too.
+# Never freed: captured graphs keep its address.
+_cutlass_workspaces: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
 @functools.cache
 def _cute_dsl_fused_moe() -> Any:
     if not has_flashinfer_cutedsl():
@@ -138,6 +146,13 @@ class NemotronShortcutFlashInferExperts(FlashInferExperts):
     ) -> None:
         super().__init__(moe_config, quant_config)
         self.clamp_limit = _clamp_limit(moe_config)
+        parallel = moe_config.moe_parallel_config
+        # The most tokens a call takes: a full batch from every DP (and PCP)
+        # rank, as the all-gather dispatch hands each EP rank all of them.
+        self.max_num_tokens: int = (
+            moe_config.max_num_tokens * parallel.dp_size * parallel.pcp_size
+        )
+        self._workspace_bytes: int | None = None
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -146,6 +161,47 @@ class NemotronShortcutFlashInferExperts(FlashInferExperts):
             and current_platform.is_device_capability_family(100)
             and has_cutlass_clamped_relu2()
         )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        super().process_weights_after_loading(layer)
+        # Before the memory profiling, so that the KV cache is sized around it
+        # instead of the profile counting it as transient activations.
+        self._workspace(layer.w2_weight, self.moe_config.in_dtype)
+
+    def _workspace(
+        self, w2: torch.Tensor, x_dtype: torch.dtype, num_tokens: int = 0
+    ) -> torch.Tensor | None:
+        """The shared workspace for a call on `num_tokens` tokens, or None to
+        let FlashInfer allocate one for the call, as it does by default."""
+        if self.clamp_limit is None or num_tokens > self.max_num_tokens:
+            return None
+        if self._workspace_bytes is None:
+            from flashinfer.fused_moe import cutlass_fused_moe_workspace_size
+
+            self._workspace_bytes = cutlass_fused_moe_workspace_size(
+                self.max_num_tokens,
+                w2.size(1),
+                w2.size(2),
+                w2.size(0) * self.ep_size,
+                self.moe_config.experts_per_token,
+                x_dtype=x_dtype,
+                weight_dtype=w2.dtype,
+                output_dtype=self.out_dtype,
+                activation_type=_activation_type().ClampedRelu2,
+                tp_size=self.tp_size,
+                tp_rank=self.tp_rank,
+                ep_size=self.ep_size,
+                ep_rank=self.ep_rank,
+                device=w2.device,
+            )
+        key = (w2.device, self._workspace_bytes)
+        workspace = _cutlass_workspaces.get(key)
+        if workspace is None:
+            workspace = torch.empty(
+                self._workspace_bytes, dtype=torch.uint8, device=w2.device
+            )
+            _cutlass_workspaces[key] = workspace
+        return workspace
 
     @staticmethod
     def _supports_quant_scheme(
@@ -209,6 +265,9 @@ class NemotronShortcutFlashInferExperts(FlashInferExperts):
             ep_rank=self.ep_rank,
             activation_type=_activation_type().ClampedRelu2,
             clamped_relu2_limit=self.clamp_limit,
+            workspace_buffer=self._workspace(
+                w2, hidden_states.dtype, hidden_states.size(0)
+            ),
         )
 
 
