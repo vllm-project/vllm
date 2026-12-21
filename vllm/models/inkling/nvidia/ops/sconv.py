@@ -52,6 +52,11 @@ def _fused_sconv_kernel(
     stride_w_d,
     stride_w_w,
     stride_bt_r,
+    stride_bt_c,
+    stride_pos_t,
+    stride_seq_idx_t,
+    stride_slot_t,
+    stride_qstart_t,
     MAX_BLOCKS,
     N,  # block_size
     W: tl.constexpr,
@@ -77,11 +82,11 @@ def _fused_sconv_kernel(
     head = tl.minimum(coff // WS, H - 1)  # clamp keeps masked lanes in-buffer
     cd = OFF_S + coff % WS  # cache D-index of the channel's stream slot
 
-    slot = tl.load(slot_ptr + toff, mask=t_mask, other=-1)  # [BT]
+    slot = tl.load(slot_ptr + toff * stride_slot_t, mask=t_mask, other=-1)  # [BT]
     valid = slot >= 0
-    pos = tl.load(pos_ptr + toff, mask=t_mask, other=0)
-    req = tl.load(seq_idx_ptr + toff, mask=t_mask, other=0)
-    qstart = tl.load(qstart_ptr + toff, mask=t_mask, other=0)
+    pos = tl.load(pos_ptr + toff * stride_pos_t, mask=t_mask, other=0)
+    req = tl.load(seq_idx_ptr + toff * stride_seq_idx_t, mask=t_mask, other=0)
+    qstart = tl.load(qstart_ptr + toff * stride_qstart_t, mask=t_mask, other=0)
 
     tc_mask = t_mask[:, None] & c_mask[None, :]
 
@@ -120,7 +125,9 @@ def _fused_sconv_kernel(
         safe_src = tl.maximum(src, 0)
         safe_lblk = tl.minimum(safe_src // N, MAX_BLOCKS - 1)
         blk = tl.load(
-            block_table_ptr + req * stride_bt_r + safe_lblk, mask=cached, other=0
+            block_table_ptr + req * stride_bt_r + safe_lblk * stride_bt_c,
+            mask=cached,
+            other=0,
         ).to(tl.int64)
         cbase = (
             cache_ptr
@@ -205,6 +212,11 @@ def fused_sconv(
         weight.stride(0),
         weight.stride(1),
         block_table.stride(0),
+        block_table.stride(1),
+        positions.stride(0),
+        seq_idx.stride(0),
+        slot_mapping.stride(0),
+        query_start.stride(0),
         block_table.shape[1],
         block_size,
         W=W,
