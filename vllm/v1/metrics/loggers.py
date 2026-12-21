@@ -41,6 +41,12 @@ from vllm.v1.spec_decode.metrics import SpecDecodingLogging, SpecDecodingProm
 logger = init_logger(__name__)
 
 # User-facing reason labels for waiting request breakdown
+# Priority is supplied by the caller, so the per-priority timeout counter
+# would grow a series for each distinct value that ever expires. Cap the
+# number tracked per engine: a deployment uses a handful of priorities,
+# and a client must not be able to grow the scrape without bound.
+MAX_TIMEOUT_PRIORITY_SERIES = 32
+
 WAITING_REASON_CAPACITY = "capacity"
 WAITING_REASON_DEFERRED = "deferred"
 
@@ -758,6 +764,23 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             counter_num_preempted_reqs, per_engine_labelvalues
         )
 
+        # Deadline aborts, by the priority the request was waiting at. The
+        # deadline is off by default, so this stays empty unless
+        # VLLM_WAITING_QUEUE_TIMEOUT_SECONDS is set and has fired. Children
+        # are created the first time a priority expires rather than up
+        # front, because the range of priorities is the caller's to choose.
+        self.counter_queue_timeouts = self._counter_cls(
+            name="vllm:waiting_queue_timeouts",
+            documentation=(
+                "Cumulative number of requests aborted by "
+                "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS, by the priority they "
+                "were waiting at. A lower priority value is higher priority."
+            ),
+            labelnames=labelnames + ["priority"],
+        )
+        self._queue_timeout_children: dict[int, dict[int, Counter]] = {}
+        self._timeout_series_capped: set[int] = set()
+
         counter_prompt_tokens = self._counter_cls(
             name="vllm:prompt_tokens",
             documentation="Number of prefill tokens processed.",
@@ -1125,6 +1148,35 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
                 ],
             )
 
+    def _count_queue_timeouts(self, engine_idx: int, counts: dict[int, int]) -> None:
+        """Count the deadline aborts of each priority.
+
+        Reached only when the deadline has fired, so an engine that leaves
+        VLLM_WAITING_QUEUE_TIMEOUT_SECONDS unset never gets here.
+        """
+        children = self._queue_timeout_children.setdefault(engine_idx, {})
+        labelvalues = self.per_engine_labelvalues[engine_idx]
+        for priority, count in counts.items():
+            counter = children.get(priority)
+            if counter is None:
+                if len(children) >= MAX_TIMEOUT_PRIORITY_SERIES:
+                    if engine_idx not in self._timeout_series_capped:
+                        self._timeout_series_capped.add(engine_idx)
+                        logger.warning(
+                            "Engine %d has timed out requests at more than %d "
+                            "distinct priorities; "
+                            "vllm:waiting_queue_timeouts will not report any "
+                            "further ones.",
+                            engine_idx,
+                            MAX_TIMEOUT_PRIORITY_SERIES,
+                        )
+                    continue
+                counter = self.counter_queue_timeouts.labels(
+                    *labelvalues, str(priority)
+                )
+                children[priority] = counter
+            counter.inc(count)
+
     def log_metrics_info(self, type: str, config_obj: SupportsMetricsInfo):
         metrics_info = config_obj.metrics_info()
         metrics_info["engine"] = ""
@@ -1161,6 +1213,10 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             self.counter_num_preempted_reqs[engine_idx].inc(
                 scheduler_stats.num_preempted_reqs
             )
+            if scheduler_stats.num_queue_timeouts_by_priority:
+                self._count_queue_timeouts(
+                    engine_idx, scheduler_stats.num_queue_timeouts_by_priority
+                )
             self.gauge_scheduler_running[engine_idx].set(
                 scheduler_stats.num_running_reqs
             )

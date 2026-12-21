@@ -10198,3 +10198,45 @@ def test_waiting_queue_timeout_error_renders_as_503():
         retryable=True,
     )
     assert error.to_exception().status_code == HTTPStatus.SERVICE_UNAVAILABLE
+
+
+def test_waiting_queue_timeout_counts_the_priority_it_aborted(monkeypatch):
+    """A deadline abort is counted against the priority it waited at.
+
+    The deadline otherwise leaves only a log line, so an operator cannot
+    see whether it falls on one priority disproportionately.
+    """
+    monkeypatch.setattr(envs, "VLLM_WAITING_QUEUE_TIMEOUT_SECONDS", 30)
+    scheduler = create_scheduler_with_priority(max_num_seqs=1)
+    requests = create_requests_with_priority(
+        num_requests=3,
+        priorities=[0, 5, 5],
+        arrival_times=[1.0, 2.0, 3.0],
+        num_tokens=8,
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {}
+
+    # Both priority-5 requests outlive the deadline; the running one does not.
+    for request in requests[1:]:
+        request.waiting_since = time.time() - 31
+
+    scheduler.schedule()
+
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {5: 2}
+    # Reported once: the counter is fed deltas, not a running total.
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {}
+
+
+def test_waiting_queue_timeout_counts_nothing_when_disabled():
+    """With the deadline off the scheduler never touches the counts."""
+    scheduler = create_scheduler_with_priority(max_num_seqs=1)
+    requests = create_requests_with_priority(
+        num_requests=2, priorities=[0, 5], arrival_times=[1.0, 2.0], num_tokens=8
+    )
+    for request in requests:
+        scheduler.add_request(request)
+    scheduler.schedule()
+    assert scheduler.make_stats().num_queue_timeouts_by_priority == {}

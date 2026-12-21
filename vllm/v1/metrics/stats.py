@@ -234,6 +234,10 @@ class SchedulerStats:
     num_skipped_waiting_reqs: int = 0
     # requests preempted since the previous stats, counted at preemption time
     num_preempted_reqs: int = 0
+    # Requests the waiting-queue deadline aborted since the previous stats,
+    # keyed by the priority they were waiting at. Empty unless
+    # VLLM_WAITING_QUEUE_TIMEOUT_SECONDS is set and has fired.
+    num_queue_timeouts_by_priority: dict[int, int] = field(default_factory=dict)
 
     num_kv_fetch_reqs_by_stage: dict[str, int] = field(default_factory=dict)
 

@@ -3,7 +3,7 @@
 import itertools
 import os
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import replace
 from math import lcm
@@ -267,6 +267,11 @@ class Scheduler(SchedulerInterface):
         # clients. The scheduler cannot reach the output queue, so the
         # engine drains this after each schedule() and sends the 503.
         self._expired_waiting_reqs: list[Request] = []
+
+        # Deadline aborts since the last stats, by the priority waited at.
+        # Written only when the deadline fires, so an engine that does not
+        # set the variable never touches it.
+        self._queue_timeouts_by_priority: Counter[int] = Counter()
 
         # Running summary of the waiting requests, read by make_stats().
         self.queued_workload_tally: QueuedWorkloadTally | None = None
@@ -3013,6 +3018,8 @@ class Scheduler(SchedulerInterface):
         # finish_requests frees the request but tells the caller nothing.
         # Without this the client waits for an answer that never comes.
         self._expired_waiting_reqs.extend(expired)
+        for request in expired:
+            self._queue_timeouts_by_priority[request.priority] += 1
         return expired
 
     def take_expired_waiting_requests(self) -> list[Request]:
@@ -3690,6 +3697,8 @@ class Scheduler(SchedulerInterface):
         num_running, num_waiting = self.get_request_counts()
         num_deferred = len(self.deferred_waiting)
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
+        queue_timeouts = dict(self._queue_timeouts_by_priority)
+        self._queue_timeouts_by_priority.clear()
         queued_workload = None
         if self.queued_workload_tally is not None:
             queued_workload = self.queued_workload_tally.summary()
@@ -3698,6 +3707,7 @@ class Scheduler(SchedulerInterface):
             num_waiting_reqs=num_waiting - num_deferred,
             num_skipped_waiting_reqs=num_deferred,
             num_preempted_reqs=num_preempted_reqs,
+            num_queue_timeouts_by_priority=queue_timeouts,
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
             kv_cache_usage=self.kv_cache_manager.usage,
             prefix_cache_stats=prefix_cache_stats,
