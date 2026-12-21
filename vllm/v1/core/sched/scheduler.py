@@ -4428,6 +4428,8 @@ class Scheduler(SchedulerInterface):
                 async_affected.add(request.request_id)
 
         self.kv_cache_manager.evict_blocks_by_group(blocks_to_evict)
+        if self.connector is not None:
+            self.connector.on_blocks_invalidated(blocks_to_evict)
         failed_async = self._handle_failed_recving(async_affected)
 
         if not self.recompute_kv_load_failures:
@@ -4525,6 +4527,8 @@ class Scheduler(SchedulerInterface):
         # before failing or preempting so no request can hit stale KV.
         if sync_blocks_to_evict:
             self.kv_cache_manager.evict_blocks(sync_blocks_to_evict)
+            if self.connector is not None:
+                self.connector.on_blocks_invalidated([sync_blocks_to_evict])
 
         if should_fail:
             all_failed_req_ids = async_failed_req_ids | sync_failed_req_ids

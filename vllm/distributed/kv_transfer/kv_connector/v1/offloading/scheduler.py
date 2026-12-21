@@ -14,6 +14,7 @@ from collections.abc import (
 from collections.abc import Set as AbstractSet
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any, NamedTuple
 
 from vllm.config import VllmConfig
@@ -2628,6 +2629,36 @@ class OffloadingConnectorScheduler(OffloadingParent):
             or bool(self._reset_fence)
             or self._manager_results.pending
         )
+
+    def on_blocks_invalidated(self, block_ids: Sequence[set[int]]) -> None:
+        """Drop the stores of invalid blocks, issued or still to be offered."""
+        invalid = set[int]().union(
+            *(block_ids[idx] for idx in self._groups_sharing_offload_pool)
+        )
+        if not invalid:
+            return
+        blocks_per_chunk = self.config.blocks_per_chunk
+        with self._manager_locked():
+            for job in self._job_statuses.values():
+                if job.is_store and not invalid.isdisjoint(
+                    chain(
+                        job.fenced_block_ids or (), job.deferred_fence_block_ids or ()
+                    )
+                ):
+                    job.failed = True
+            # A chunk is copied whole, so one invalid block drops the chunk.
+            for req_status in self._req_status.values():
+                for group_state in req_status.group_states:
+                    ids = group_state.block_ids
+                    for start in range(0, len(ids), blocks_per_chunk):
+                        chunk = ids[start : start + blocks_per_chunk]
+                        if not invalid.isdisjoint(chunk):
+                            ids[start : start + blocks_per_chunk] = [0] * len(chunk)
+                req_status.finished_boundary_state_offloads = [
+                    entry
+                    for entry in req_status.finished_boundary_state_offloads
+                    if entry[1] not in invalid
+                ]
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update KVConnector state from worker-side connectors output.
