@@ -11,8 +11,8 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
-from typing import Generic, NamedTuple, TypeVar
 from math import inf
+from typing import Generic, NamedTuple, TypeVar
 
 from vllm.logger import init_logger
 
