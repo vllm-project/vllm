@@ -105,6 +105,7 @@ steps:
   - tests/models/hy_v4/test_hy_v4_mrope.py
   - tests/models/hy_v4_flash/
   - tests/models/ergo/test_strict_thinking.py
+  - tests/models/ergo/test_compressed_tensors_naming.py
   - tests/models/ergo/nvidia/test_moe.py
   - tests/kernels/moe/test_moe_weight_loading_padded.py
   working_dir: "/vllm-workspace/"
@@ -137,6 +138,7 @@ steps:
       tests/models/hy_v4_flash/test_sm120_sink.py
       tests/models/hy_v4_flash/test_sm120_sink_gpu.py
       tests/models/ergo/test_strict_thinking.py
+      tests/models/ergo/test_compressed_tensors_naming.py
       tests/models/ergo/nvidia/test_moe.py
   mirror:
     amd:
