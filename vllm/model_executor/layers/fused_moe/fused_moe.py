@@ -1389,6 +1389,16 @@ def zero_experts_compute_triton(
         zero_expert_mask = expert_indices < num_experts
         zero_expert_scales = expert_scales.clone()
         zero_expert_scales[zero_expert_mask] = 0.0
+    elif zero_expert_type == "zero":
+        # Zero-compute experts contribute nothing, so every scale is zero.
+        zero_expert_scales = torch.zeros_like(expert_scales)
+    else:
+        # "half" (and any other documented type): keep the router scales on
+        # zero-expert slots, zero out normal-expert slots whose contribution
+        # already went through the regular MoE path.
+        zero_expert_mask = expert_indices < num_experts
+        zero_expert_scales = expert_scales.clone()
+        zero_expert_scales[zero_expert_mask] = 0.0
 
     normal_expert_mask = expert_indices >= num_experts
     expert_indices[normal_expert_mask] = 0

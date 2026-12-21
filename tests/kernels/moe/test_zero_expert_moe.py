@@ -12,6 +12,7 @@ Note: tests generated with Claude.
 
 import pytest
 import torch
+from unittest.mock import patch
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -297,3 +298,67 @@ def test_zero_expert_moe_zero_expert_is_identity(zero_expert_moe, num_tokens):
         msg="Zero expert identity output should equal "
         "hidden_states * sum(zero_expert_weights)",
     )
+
+
+
+@pytest.mark.parametrize("zero_expert_type", ["identity", "zero", "half"])
+def test_zero_experts_compute_triton_initializes_scales(zero_expert_type):
+    """Every documented zero-expert type must bind zero_expert_scales.
+
+    The identity kernel is stubbed out so the dispatch logic runs on CPU
+    without a GPU. Regression for the UnboundLocalError crash: the scales
+    were only bound inside the "identity" branch, so "zero"/"half" crashed at
+    dispatch. Fresh tensors per case because the function mutates its inputs
+    in place.
+    """
+    from vllm.model_executor.layers.fused_moe.fused_moe import (
+        zero_experts_compute_triton,
+    )
+
+    num_experts = 4
+    top_k = 2
+    captured = []
+
+    def _stub_kernel(grid, *args, **kwargs):
+        captured.append(args)
+        return None
+
+    def _run(idx, scales):
+        captured.clear()
+        with patch(
+            "vllm.model_executor.layers.fused_moe.fused_moe."
+            "compute_identity_kernel",
+            _stub_kernel,
+        ):
+            zero_experts_compute_triton(idx, scales, num_experts,
+                                       zero_expert_type, hs)
+        assert len(captured) == 1
+        return captured[0][2]
+
+    hs = torch.randn(8, 16)
+
+    # All slots routed to zero experts (id >= num_experts): the router
+    # scales must pass through unchanged for identity/half, all zero for
+    # zero-compute experts.
+    idx = torch.full((8, top_k), num_experts, dtype=torch.int64)
+    scales = torch.rand(8, top_k)
+    expected = scales.clone()  # snapshot: the call mutates scales in place
+    passed = _run(idx, scales)
+    if zero_expert_type == "zero":
+        assert torch.all(passed == 0)
+    else:
+        assert torch.equal(passed, expected)
+
+    # Mixed slots: the (0, 0) slot is a normal expert whose contribution
+    # already went through the regular MoE path, so its scale must be
+    # zeroed to avoid double-counting by the identity kernel.
+    idx2 = torch.full((8, top_k), num_experts, dtype=torch.int64)
+    idx2[0, 0] = 0
+    scales2 = torch.rand(8, top_k)
+    expected2 = scales2.clone()  # snapshot: the call mutates in place
+    passed = _run(idx2, scales2)
+    if zero_expert_type == "zero":
+        assert torch.all(passed == 0)
+    else:
+        assert passed[0, 0] == 0
+        assert torch.equal(passed[1:], expected2[1:])
