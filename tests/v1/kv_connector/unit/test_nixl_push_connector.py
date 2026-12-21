@@ -1041,6 +1041,26 @@ def test_stale_engine_evicted_on_push(inflight, monkeypatch: pytest.MonkeyPatch)
     assert w.nixl_wrapper.remove_remote_agent.call_count == (not inflight)
 
 
+def test_pending_push_receive_pins_engine_from_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A push receive waiting in `_recving_metadata` has no handle in
+    `_recving_transfers` yet, so eviction must keep its producer engine."""
+    w = _eviction_worker(engine_ttl=30.0, monkeypatch=monkeypatch)
+    w._remote_agents["prefill-engine"] = {(0, 0): "agent-P"}
+    w._engine_last_active["prefill-engine"] = time.perf_counter() - 10_000.0
+    w._recving_metadata["req"] = MagicMock(
+        remote=MagicMock(engine_id="prefill-engine")
+    )
+    assert not w._recving_transfers
+
+    w._evict_stale_engines()
+
+    assert "prefill-engine" in w._remote_agents
+    assert "prefill-engine" in w._engine_last_active
+    w.nixl_wrapper.remove_remote_agent.assert_not_called()
+
+
 def test_cleanup_remote_engine_pops_under_handshake_lock(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1141,7 +1161,7 @@ class TestPushWriterNotifs:
         # Pretend the writer thread already forwarded a completion notif
         # for a request whose KV is being received.
         request_id = "req-recv-1"
-        w._recving_metadata[request_id] = MagicMock()
+        w._recving_metadata[request_id] = MagicMock(pp_size=1)
         w._push_senders[_recv_engine_id(w, request_id)] = {0: 1}
         # Compose the standard completion notif: req_id:tp_size.
         notif_msg = f"{request_id}:1".encode()
@@ -1169,7 +1189,7 @@ class TestPushWriterNotifs:
         notif = producer.nixl_wrapper.make_prepped_xfer.call_args.kwargs["notif_msg"]
 
         consumer = _StubWriterWorker.fresh()
-        consumer._recving_metadata["d:req"] = MagicMock()
+        consumer._recving_metadata["d:req"] = MagicMock(pp_size=1)
         consumer._push_senders[_recv_engine_id(consumer, "d:req")] = {0: 1}
         consumer._pending_completion_notifs.put(notif)
         consumer._get_new_notifs()
@@ -1728,7 +1748,7 @@ class TestPushPipelineParallel:
         collect one notif per stage before reporting the recv done."""
         w = _StubWriterWorker.fresh()
         request_id = "req-pp-2"
-        w._recving_metadata[request_id] = MagicMock()
+        w._recving_metadata[request_id] = MagicMock(pp_size=2)
         w._push_senders[_recv_engine_id(w, request_id)] = {
             0: 1,
             1: 1,
@@ -1746,6 +1766,141 @@ class TestPushPipelineParallel:
         w._get_new_notifs()
         assert request_id in w._recving_transfers
         assert request_id not in w.consumer_notification_counts_by_req
+
+    @pytest.mark.parametrize("with_checksums", [False, True])
+    def test_completion_notif_deferred_until_all_pp_stages_registered(
+        self, with_checksums: bool
+    ):
+        """A completion notif that arrives before every PP stage's sender
+        count is published must stay queued instead of completing early."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+            KV_CHECKSUM_NOTIF_PREFIX,
+        )
+
+        w = _StubWriterWorker.fresh()
+        request_id = "req-pp-early"
+        w._recving_metadata[request_id] = MagicMock(pp_size=2)
+        engine_id = _recv_engine_id(w, request_id)
+        if with_checksums:
+            notif = KV_CHECKSUM_NOTIF_PREFIX + msgspec.msgpack.encode(
+                (request_id, 1, b"checksums")
+            )
+        else:
+            notif = f"{request_id}:1".encode()
+
+        w._pending_completion_notifs.put(notif)
+        w._get_new_notifs()
+        assert request_id not in w._recving_transfers
+        assert request_id not in w.consumer_notification_counts_by_req
+        assert w._pending_completion_notifs.qsize() == 1
+        assert w._received_kv_checksums == {}
+
+        w._push_senders[engine_id] = {0: 1}
+        w._get_new_notifs()
+        assert request_id not in w._recving_transfers
+        assert request_id not in w.consumer_notification_counts_by_req
+        assert w._pending_completion_notifs.qsize() == 1
+        assert w._received_kv_checksums == {}
+
+        w._push_senders[engine_id] = {0: 1, 1: 1}
+        w._pending_completion_notifs.put(notif)
+        w._get_new_notifs()
+        assert request_id in w._recving_transfers
+        assert request_id not in w.consumer_notification_counts_by_req
+        assert w._pending_completion_notifs.empty()
+        expected_checksums = {request_id: b"checksums"} if with_checksums else {}
+        assert w._received_kv_checksums == expected_checksums
+
+    def test_handshake_publishes_senders_once_all_pp_stages_registered(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The handshake thread must not expose partial `_push_senders`, and
+        it must compute sender counts with the remote's DCP size."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+            base_worker as bw,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
+            NixlHandshakePayload,
+        )
+
+        w = _StubWriterWorker.fresh()
+        w.enforce_compat_hash = False
+        w.compat_hash = "compat"
+        w.pcp_size = 1
+        w.dcp_size = 2
+        w.use_host_buffer = True
+        w.block_size = 16
+        w._physical_blocks_per_logical_kv_block = 1
+        w._region_by_layer = {"l0": 0, "l1": 1}
+        w.kv_cache_config = MagicMock(
+            transfer_group_index_by_layer={"l0": 0, "l1": 0}
+        )
+        w.transfer_topo = MagicMock()
+        w.transfer_topo.handshake_target_ranks.return_value = [0]
+        w.nixl_wrapper = MagicMock()
+        w.nixl_wrapper.add_remote_agent.side_effect = ["agent-0", "agent-1"]
+
+        metadata = _agent_metadata([["l0"], ["l1"]], [0x1000, 0x2000], [128, 128])
+        metadata.dcp_size = 2
+        encoded_meta = msgspec.msgpack.encode(metadata)
+        payload = msgspec.msgpack.encode(
+            NixlHandshakePayload(
+                compatibility_hash="compat", agent_metadata_bytes=encoded_meta
+            )
+        )
+        perf = msgspec.msgpack.encode(1.0)
+
+        class _Sock:
+            def setsockopt(self, *args, **kwargs):
+                pass
+
+            def send(self, msg):
+                pass
+
+            def recv_multipart(self):
+                return [payload, perf]
+
+        class _Ctx:
+            def __enter__(self):
+                return _Sock()
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(bw, "zmq_ctx", lambda *a, **k: _Ctx())
+
+        tp_range_calls = []
+
+        def fake_tp_byte_ranges(*args, **kwargs):
+            tp_range_calls.append(args)
+            return [{0: [(0, 0, 1)]}]
+
+        monkeypatch.setattr(w, "_tp_byte_ranges", fake_tp_byte_ranges)
+        original_add = NixlPushConnectorWorker._add_notif_only_remote_agent
+        snapshots = []
+
+        def spy_add(meta, remote_pp_rank, remote_tp_size, remote_dcp_size=1):
+            result = original_add(
+                w, meta, remote_pp_rank, remote_tp_size, remote_dcp_size
+            )
+            snapshots.append(dict(w._push_senders))
+            return result
+
+        monkeypatch.setattr(w, "_add_notif_only_remote_agent", spy_add)
+
+        w._nixl_handshake(
+            "10.0.0.1",
+            5601,
+            1,
+            "remote-engine",
+            remote_dcp_size=2,
+            remote_pp_size=2,
+            notif_agents_only=True,
+        )
+
+        assert snapshots == [{}, {}]
+        assert w._push_senders["remote-engine"] == {0: 1, 1: 1}
+        assert all(call[3] == 2 for call in tp_range_calls)
 
     def test_req_meta_reads_pp_size_from_kv_transfer_params(self):
         """D learns the producer's pp_size from kv_transfer_params (forwarded

@@ -1136,6 +1136,7 @@ class NixlBaseConnectorWorker:
             remote_tp_size, remote_dcp_size
         )
         remote_rank_to_agent_name: dict[tuple[int, int], str] = {}
+        staged_push_senders: dict[int, int] = {}
         path = make_zmq_path("tcp", host, port)
         # Clock offset to the peer, estimated from the handshake round-trip.
         # Keep the lowest-RTT sample: hop cost is ~uniform across ranks, so a
@@ -1242,9 +1243,15 @@ class NixlBaseConnectorWorker:
 
                 # Register Remote agent.
                 if notif_agents_only:
-                    remote_agent_name = self._add_notif_only_remote_agent(
-                        metadata, remote_pp_rank, remote_tp_size, metadata.dcp_size
+                    remote_agent_name, sender_count = (
+                        self._add_notif_only_remote_agent(
+                            metadata,
+                            remote_pp_rank,
+                            remote_tp_size,
+                            metadata.dcp_size,
+                        )
                     )
+                    staged_push_senders[remote_pp_rank] = sender_count
                 else:
                     remote_agent_name = self.add_remote_agent(
                         metadata,
@@ -1263,6 +1270,11 @@ class NixlBaseConnectorWorker:
                 remote_ranks = (remote_pp_rank, remote_rank)
                 remote_rank_to_agent_name[remote_ranks] = remote_agent_name
 
+        if notif_agents_only:
+            # Publish only after every PP stage is registered so a completion
+            # notif cannot observe a partial sender count.
+            self._push_senders[expected_engine_id] = staged_push_senders
+
         assert best_offset is not None
         return remote_rank_to_agent_name, best_offset
 
@@ -1272,11 +1284,12 @@ class NixlBaseConnectorWorker:
         remote_pp_rank: int,
         remote_tp_size: int,
         remote_dcp_size: int = 1,
-    ) -> str:
+    ) -> tuple[str, int]:
         """Load a remote agent for notifs only on the push-mode decode side.
 
         Skips descriptor setup but records engine info for block accounting,
-        and how many of the stage's ranks push to this one.
+        and returns the agent name with how many of the stage's ranks push
+        to this one.
         """
         assert self.transfer_topo is not None
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
@@ -1288,10 +1301,13 @@ class NixlBaseConnectorWorker:
         }
         senders = set[int]().union(
             *self._tp_byte_ranges(
-                metadata, list(regions), remote_tp_size, 1, receiving=True
+                metadata,
+                list(regions),
+                remote_tp_size,
+                remote_dcp_size,
+                receiving=True,
             )
         )
-        self._push_senders[metadata.engine_id][remote_pp_rank] = len(senders)
         self.transfer_topo.register_remote_engine(
             metadata.engine_id,
             EngineTransferInfo(
@@ -1304,7 +1320,8 @@ class NixlBaseConnectorWorker:
                 remote_dcp_size=remote_dcp_size,
             ),
         )
-        return self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+        agent_name = self.nixl_wrapper.add_remote_agent(metadata.agent_metadata)
+        return agent_name, len(senders)
 
     def initialize_host_xfer_buffer(self, kv_caches: dict[str, torch.Tensor]) -> None:
         """Initialize transfer buffer in CPU mem for accelerators

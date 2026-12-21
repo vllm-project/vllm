@@ -484,7 +484,15 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
     def _engines_with_inflight_transfers(self) -> set[EngineId]:
         # Called by the eviction above, under ``_sending_transfers_lock``.
         busy = super()._engines_with_inflight_transfers()
-        return busy | set(self._inflight_pushes.values())
+        busy.update(self._inflight_pushes.values())
+        # A pending push receive lives only in ``_recving_metadata`` until
+        # its first completion notif creates ``_recving_transfers``.
+        busy.update(
+            meta.remote.engine_id
+            for meta in list(self._recving_metadata.values())
+            if meta.remote is not None
+        )
+        return busy
 
     def _do_start_push_kv(
         self,
@@ -763,12 +771,14 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
         notifs are handled there. P learns of finished pushes from its WRITE
         handles, so this never reports finished sends.
         """
+        deferred: list[bytes] = []
         while True:
             try:
                 notif = self._pending_completion_notifs.get_nowait()
             except queue.Empty:
                 break
 
+            checksums: bytes | None = None
             if notif.startswith(KV_CHECKSUM_NOTIF_PREFIX):
                 try:
                     req_id, _tp_size, checksums = msgspec.msgpack.decode(
@@ -778,8 +788,6 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 except msgspec.DecodeError:
                     logger.exception("Failed to decode a KV checksum notif")
                     continue
-                if req_id in self._recving_metadata:
-                    self._received_kv_checksums[req_id] = checksums
             else:
                 msg = notif.decode("utf-8")
                 if msg.startswith(HB_NOTIF_PREFIX):
@@ -797,7 +805,13 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
                 continue
             # One notif per producer rank writing here, in every PP stage.
             assert meta.remote is not None
-            expected_notifs = sum(self._push_senders[meta.remote.engine_id].values())
+            stage_senders = self._push_senders.get(meta.remote.engine_id)
+            if not stage_senders or len(stage_senders) < meta.pp_size:
+                deferred.append(notif)
+                continue
+            if checksums is not None:
+                self._received_kv_checksums[req_id] = checksums
+            expected_notifs = sum(stage_senders.values())
             self.consumer_notification_counts_by_req[req_id] += 1
             if self.consumer_notification_counts_by_req[req_id] < expected_notifs:
                 continue
@@ -806,6 +820,8 @@ class NixlPushConnectorWorker(NixlBaseConnectorWorker):
             # materialise an empty ``_recving_transfers`` entry for
             # ``_pop_done_transfers`` to report done.
             self._recving_transfers.setdefault(req_id, [])
+        for notif in deferred:
+            self._pending_completion_notifs.put(notif)
         return set()
 
     def get_transfer_results(self) -> KVConnectorTransferResults:

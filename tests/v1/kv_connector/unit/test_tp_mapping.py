@@ -470,9 +470,10 @@ def test_push_decode_waits_for_the_ranks_writing_it(layers, p_tp, d_tp):
     for d_rank in range(d_tp):
         worker = _worker(d_rank, d_tp, layers)
         worker.nixl_wrapper = MagicMock()
-        worker._push_senders = defaultdict(dict)
-        worker._add_notif_only_remote_agent(_remote_meta(worker, p_tp), 0, p_tp)
-        assert worker._push_senders[_ENGINE] == {0: writes[d_rank]}
+        _agent, sender_count = worker._add_notif_only_remote_agent(
+            _remote_meta(worker, p_tp), 0, p_tp
+        )
+        assert sender_count == writes[d_rank]
 
 
 def test_shards_one_remote_rank_holds_together_move_as_one_range():
