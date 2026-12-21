@@ -218,6 +218,29 @@ def test_sampling_mask_preserves_top_k_boundary_ties():
     assert result.to_nested_list() == [expected_token_ids]
 
 
+def test_sampling_mask_tensors_reject_out_of_range_source_rows():
+    """An out-of-range or negative cu_num_logits entry must not read adjacent
+    memory: the affected request gets an empty mask, not another row's support."""
+    vocab_size = 32
+    buf = torch.full((8, vocab_size), float("-inf"), device=DEVICE_TYPE)
+    buf[0, :4] = 0
+    buf[1, [1, 3]] = 0
+    buf[2, [2, 5]] = 0
+    buf[3, [4, 6]] = 0
+    buf[6, :8] = 0
+    # Carve a 3-row view inside an 8-row allocation so unchecked index reads
+    # land on in-allocation padding rows with distinct supports.
+    logits = buf[1:4]
+    tensors = SamplingMaskTensors.from_logits(
+        logits,
+        torch.tensor([0, 5, -1], dtype=torch.int32, device=DEVICE_TYPE),
+        torch.ones(3, dtype=torch.int32, device=DEVICE_TYPE),
+        max_num_kept=8,
+    )
+
+    assert tensors.tolists().to_nested_list() == [[1, 3], [], []]
+
+
 class TestLogprobsLists(TestCase):
     def setUp(self):
         self.logprobsLists = LogprobsLists(

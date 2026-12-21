@@ -38,6 +38,7 @@ def _compact_sampling_mask_kernel(
     counts_ptr,
     vocab_size,
     max_num_kept,
+    num_logits_rows,
     ROWS_PER_REQUEST: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -49,6 +50,9 @@ def _compact_sampling_mask_kernel(
         tl.store(counts_ptr + output_row, 0)
         return
     source_row = tl.load(cu_num_logits_ptr + req_idx) + slot_idx
+    if (source_row < 0) | (source_row >= num_logits_rows):
+        tl.store(counts_ptr + output_row, 0)
+        return
 
     count = tl.zeros((), dtype=tl.int32)
 
@@ -119,6 +123,7 @@ def _compact_sampling_mask_triton(
         counts,
         vocab_size,
         max_num_kept,
+        logits.shape[0],
         ROWS_PER_REQUEST=rows_per_request,
         BLOCK_SIZE=8192,
     )
