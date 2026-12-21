@@ -124,7 +124,6 @@ class Siglip2VariableSequenceEmbeddings(nn.Module):
         antialias = True
         for spatial_shape in spatial_shapes:
             height, width = int(spatial_shape[0]), int(spatial_shape[1])
-            # Guard to ensure height and width are positive for torch.compile
             if height > 0 and width > 0:
                 resized_pos_embed = F.interpolate(
                     positional_embeddings,
@@ -203,10 +202,7 @@ def create_pixel_shuffle_index_map(
         raise ValueError("`scale_factor` must be ≥ 2")
 
     # Safety: all spatial dims must be divisible by r
-    # Cannot run under torch compile fullgraph mode hence
-    if not torch.compiler.is_compiling() and not (
-        (token_grids[:, 0] % r == 0).all() and (token_grids[:, 1] % r == 0).all()
-    ):
+    if not ((token_grids[:, 0] % r == 0).all() and (token_grids[:, 1] % r == 0).all()):
         raise AssertionError(
             "Every (H,W) in `token_grids` must be divisible by "
             f"scale_factor={r}, got {token_grids.tolist()}"
