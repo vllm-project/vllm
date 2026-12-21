@@ -8,6 +8,9 @@ import torch
 
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+    CompressedTensorsConfig,
+)
 from vllm.model_executor.layers.quantization.inc import INCConfig
 from vllm.model_executor.models.llama import LlamaModel
 from vllm.model_executor.models.utils import WeightsMapper
@@ -74,8 +77,11 @@ class MuseSparkModel(NvidiaMuseSparkModel):
 class MuseSparkForCausalLM(NvidiaMuseSparkForCausalLM):
     model_cls = MuseSparkModel
     decoder_layer_cls = MuseSparkDecoderLayer
-    supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (INCConfig,)
-    supported_quantization_description = "auto-round (inc)"
+    supported_quantization_configs: tuple[type[QuantizationConfig], ...] = (
+        INCConfig,
+        CompressedTensorsConfig,
+    )
+    supported_quantization_description = "auto-round (inc) or compressed-tensors"
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def pinned() -> Iterable[tuple[str, torch.Tensor]]:
