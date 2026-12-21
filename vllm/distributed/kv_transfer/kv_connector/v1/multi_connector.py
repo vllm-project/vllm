@@ -4,6 +4,7 @@ import copy
 from collections.abc import Callable, Iterable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
+from functools import cached_property
 from math import lcm
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -276,7 +277,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
         return list(self._connectors)
 
-    @property
+    @cached_property
     def supports_divergent_local_hybrid_hits(self) -> bool:
         if self._range_load and (
             sum(
@@ -754,6 +755,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
             windows -= owned
             if not windows:
+                # A grouped WRITE cannot omit groups assigned to another child.
+                if any(
+                    self._connectors[a.connector_index].requires_all_window_groups
+                    and (
+                        a.load_range.end_token != end
+                        or len(a.load_range.window_group_ids) != len(groups) - len(full)
+                    )
+                    for a in assignments.values()
+                ):
+                    return None
                 return replace(
                     plan,
                     assignments=tuple(assignments.values()),
@@ -909,16 +920,21 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         """Fall back to the connector with the longest complete prefix,
         preferring loads that restore every prefix-cacheable group."""
         hits = [i for i, (toks, _) in enumerate(matches) if toks > 0]
-        if not hits:
-            return 0, False
         required = set(self._kv_cache_config.prefix_cacheable_group_ids)
         complete = [
             i
             for i in hits
             if required.issubset(
-                self._connectors[i].get_loaded_kv_cache_group_ids(request)
+                self._connectors[i].get_loaded_kv_cache_group_ids_for_prefix(
+                    request, num_computed_tokens + matches[i][0]
+                )
             )
         ]
+        # A remote store may have looked up only the full-attention groups.
+        if not hits or (
+            not complete and (request.kv_transfer_params or {}).get("do_remote_prefill")
+        ):
+            return 0, False
         chosen = max(complete or hits, key=lambda i: matches[i][0])
         toks, load_async = matches[chosen]
         self._load_plans[request.request_id] = self._single_load_plan(

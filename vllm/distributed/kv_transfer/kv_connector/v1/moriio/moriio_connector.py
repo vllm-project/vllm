@@ -296,6 +296,7 @@ def resolve_moriio_transfer_ack(
 
 class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
     _cache_hit_source = CacheHitSource.P2P
+    requires_all_window_groups = True
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: KVTransferConfig) -> KVCacheAccess:
@@ -471,6 +472,7 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             )
         )
 
+    @functools.cached_property
     def _range_block_sizes(self) -> list[int | None]:
         """Each group's block size, None for groups P pushes whole."""
         dcp_size = self._vllm_config.parallel_config.decode_context_parallel_size
@@ -481,10 +483,10 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
             for g in self._kv_cache_config.kv_cache_groups
         ]
 
-    @property
+    @functools.cached_property
     def load_range_alignment(self) -> int | None:
         # A range start must end a block in every full-attention group.
-        return math.lcm(*(b for b in self._range_block_sizes() if b is not None))
+        return math.lcm(*(b for b in self._range_block_sizes if b is not None))
 
     def get_loadable_window_group_ids(
         self, request: "Request", end_token: int
@@ -495,13 +497,13 @@ class MoRIIOConnector(KVConnectorBase_V1, SupportsHMA):
         end, _ = self.get_num_new_matched_tokens(request, 0)
         if not end or end_token != end:
             return ()
-        return tuple(i for i, b in enumerate(self._range_block_sizes()) if b is None)
+        return tuple(i for i, b in enumerate(self._range_block_sizes) if b is None)
 
     def update_state_after_alloc_for_range(
         self, request: "Request", blocks: "KVCacheBlocks", load_range: KVLoadRange
     ) -> None:
         assert self.connector_scheduler is not None
-        sizes = self._range_block_sizes()
+        sizes = self._range_block_sizes
         # Nonempty ranges start on block boundaries. A window-only load
         # also skips the partial final block owned by the preceding source.
         skips = [0 if b is None else cdiv(load_range.start_token, b) for b in sizes]

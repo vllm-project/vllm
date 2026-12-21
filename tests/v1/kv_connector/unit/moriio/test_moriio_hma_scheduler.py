@@ -753,13 +753,9 @@ def test_hybrid_write_resolves_current_state_instead_of_cached_block_ids():
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
-@pytest.mark.parametrize(
-    "external_tokens,window_load",
-    # A range load can leave MoRIIO only the windows P writes.
-    [(0, False), (9, False), (0, True)],
-)
+@pytest.mark.parametrize("external_tokens", [0, 9])
 def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
-    external_tokens, window_load
+    external_tokens,
 ):
     config = _dspark_multi_layer_attention_config()
     config.select_transfer_block_ids = lambda blocks: tuple(blocks)
@@ -779,15 +775,9 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
     )
     req.request_id = "req"
     sched.update_state_after_alloc(
-        req,
-        _FakeBlocks(([10, 11, 12], [1, 2, 3])),
-        external_tokens,
-        window_load=window_load,
+        req, _FakeBlocks(([10, 11, 12], [1, 2, 3])), external_tokens
     )
-    assert ("req" in sched._write_recvs_in_flight) is bool(
-        external_tokens or window_load
-    )
-    if external_tokens or window_load:
+    if external_tokens:
         sched.send_notify_block.assert_called_once_with(
             req_id="req",
             transfer_id="tx",
@@ -2414,62 +2404,36 @@ def _range_connector(groups):
 
 
 @pytest.mark.usefixtures("restore_moriio_role")
-@pytest.mark.parametrize(
-    "lagging,start,end,full_skip",
-    [
-        (("swa",), 112, 127, 7),
-        # Windows only. The store owns the partial last block too.
-        (("swa",), 127, 127, 8),
-        (("swa", "ring"), 112, 127, 7),
-        (("mamba",), 112, 127, 7),
-        (("ring",), 112, 128, 7),
-    ],
-)
-def test_write_range_load_pushes_lagging_groups_whole(
-    lagging, start, end, full_skip, monkeypatch
-):
-    """Skip the store prefix in full attention and only local hits in the window."""
-    swa = KVCacheGroup.from_layers(
-        {"swa": SlidingWindowManager.layer_config(_tail_spec(16), sliding_window=48)}
+@pytest.mark.parametrize("start,skip", [(112, 7), (127, 8)])
+def test_write_range_restores_window_and_ring(start, skip, monkeypatch):
+    """Even when another source owns the partial last block, P must still write."""
+    swa = SlidingWindowManager.layer_config(_tail_spec(16), sliding_window=48)
+    ring = CircularBufferManager.layer_config(_tail_spec(8))
+    connector = _range_connector(
+        [
+            _attn_group(),
+            KVCacheGroup.from_layers({"swa": swa}),
+            KVCacheGroup.from_layers({"ring": ring}),
+        ]
     )
-    ring = KVCacheGroup.from_layers(
-        {"ring": CircularBufferManager.layer_config(_tail_spec(8))}
-    )
-    groups = {"swa": swa, "ring": ring, "mamba": _mamba_group()}
-    connector = _range_connector([_attn_group(), *(groups[k] for k in lagging)])
     sock = Mock()
     monkeypatch.setattr(moriio_connector, "make_zmq_socket", lambda **kw: sock)
-    request = _mk_request(
-        range(128),
-        params={
-            "do_remote_prefill": True,
-            "transfer_id": "tx",
-            "remote_host": "127.0.0.2",
-            "remote_notify_port": 7000,
-        },
-    )
-    window_ids = tuple(range(1, len(lagging) + 1))
-    assert connector.load_range_alignment == 16
-    assert connector.get_num_new_matched_tokens(request, 96) == (end - 96, True)
-    assert connector.get_loadable_window_group_ids(request, end) == window_ids
-    assert connector.get_loadable_window_group_ids(request, end - 1) == ()
-
-    # D holds 96 tokens. The window starts at
-    # block 5, so only its first notified block is already on D.
-    tables = {
-        "swa": _hit_blocks([0] * 5 + [25, 26, 27], 1),
-        "ring": _hit_blocks([30], 0),
-        "mamba": _hit_blocks([40], 0),
-    }
+    req = create_request(num_tokens=128, do_remote_prefill=True)
+    req.kv_transfer_params.update(remote_host="127.0.0.2", remote_notify_port=7000)
+    assert connector.get_num_new_matched_tokens(req, 96) == (31, True)
+    assert connector.get_loadable_window_group_ids(req, 126) == ()
+    assert connector.get_loadable_window_group_ids(req, 127) == (1, 2)
     blocks = KVCacheBlocks(
-        (_hit_blocks(range(10, 18), 6), *(tables[k] for k in lagging))
+        (
+            _hit_blocks(range(10, 18), 6),
+            _hit_blocks([0] * 5 + [25, 26, 27], 1),
+            _hit_blocks([30], 0),
+        )
     )
     connector.update_state_after_alloc_for_range(
-        request, blocks, KVLoadRange(start, end, window_ids, end)
+        req, blocks, KVLoadRange(start, 127, (1, 2), 127)
     )
     notify = msgpack.loads(sock.send.call_args.args[0])
-    assert notify["num_skip_blocks_per_group"] == [full_skip] + [
-        int(k == "swa") for k in lagging
-    ]
-    if "swa" in lagging:
-        assert notify["block_notify_list"][1] == [25, 26, 27]
+    assert notify["num_skip_blocks_per_group"] == [skip, 1, 0]
+    assert notify["block_notify_list"][1:] == [[25, 26, 27], [30]]
+    assert req.request_id in connector.connector_scheduler._write_recvs_in_flight

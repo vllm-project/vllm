@@ -217,6 +217,9 @@ class KVConnectorBase_V1(ABC):
     # HOST/DISK/P2P or override get_external_cache_hit_sources().
     _cache_hit_source = CacheHitSource.EXTERNAL_UNSPECIFIED
 
+    # A range load by this connector also writes every window and state.
+    requires_all_window_groups = False
+
     @property
     def supports_transfer_polling(self) -> bool:
         """Whether the worker may call `get_transfer_results()` and

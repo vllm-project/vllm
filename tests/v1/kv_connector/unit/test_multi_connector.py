@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.v1.kv_connector.umbp_test_utils import _hybrid_kv_cache_config
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
@@ -354,6 +355,7 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
     def __init__(self, config, role, kv_cache_config):
         super().__init__(config, role, kv_cache_config)
         self.options = config.kv_transfer_config.kv_connector_extra_config
+        self.requires_all_window_groups = self.options.get("grouped", False)
         self.loads = []
         self.lookups = []
         self.completions = KVConnectorTransferResults()
@@ -821,8 +823,9 @@ def test_recurrent_load_uses_single_source(multi_layer, range_capable):
 
 
 @pytest.mark.cpu_test
-def test_range_hybrid_block_alignment():
-    cache = _range_cache("swa")
+@pytest.mark.parametrize("kind", ["swa", "mamba"])
+def test_range_hybrid_block_alignment(kind):
+    cache = _hybrid_kv_cache_config() if kind == "mamba" else _range_cache("swa")
     cache.kv_cache_groups[0] = make_kv_cache_group(
         ["full"],
         AttentionSpec(
@@ -843,70 +846,48 @@ def test_range_hybrid_block_alignment():
     ]
 
 
-@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("block_size,allowed", [(16, True), (32, False)])
 @pytest.mark.cpu_test
-def test_range_load_restores_the_mamba_state_at_the_end(claimed):
-    """A source that restores the Mamba state at the end of the prefix lets
-    another source load the start of the full-attention range."""
-    cache = _range_cache()
-    spec = MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,))
-    cache.kv_cache_groups.append(make_kv_cache_group(["mamba"], spec))
-    pd = {"endpoint": 96, "groups": [0, 1] if claimed else [0]}
-    connector = MultiConnector(
-        _range_config([{"endpoint": 64}, pd]), KVConnectorRole.SCHEDULER, cache
-    )
-    request = create_request(num_tokens=160)
-    assert connector.get_num_new_matched_tokens(request, 0) == (96, True)
-    connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 96)
-    assert _range_loads(connector) == (
-        [
-            [KVLoadRange(0, 64)],
-            [KVLoadRange(64, 96, window_group_ids=(1,), window_end_token=96)],
-        ]
-        if claimed
-        else [[0], [96]]
-    )
-
-
-@pytest.mark.parametrize("block_size,divergent", [(16, True), (32, False)])
-@pytest.mark.cpu_test
-def test_range_divergent_hit_needs_one_full_attention_lookup(block_size, divergent):
-    """A range starts at D's one full-attention hit, so a second full-attention
-    group with its own lookup, and hit, cannot keep a divergent hit."""
-    cache = _range_cache()
+def test_range_divergent_hit_needs_one_full_attention_lookup(block_size, allowed):
+    cache = _hybrid_kv_cache_config()
     full = AttentionSpec(
-        block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+        block_size=block_size, num_kv_heads=2, head_size=8, dtype=torch.float16
     )
-    spec = MambaSpec(block_size=16, shapes=((1, 1),), dtypes=(torch.float32,))
-    cache.kv_cache_groups += [
-        make_kv_cache_group(["full2"], full),
-        make_kv_cache_group(["mamba"], spec),
-    ]
-    children = [{"divergent": True}, {"divergent": True}]
-    for policy, expected in (("range_aware", divergent), (None, True)):
-        connector = MultiConnector(
-            _range_config(children, policy), KVConnectorRole.SCHEDULER, cache
-        )
-        assert connector.supports_divergent_local_hybrid_hits is expected
-
-
-@pytest.mark.parametrize("store_groups", [[0], [0, 1]])
-@pytest.mark.cpu_test
-def test_single_source_fallback_restores_every_group(store_groups):
-    """With no window source, the fallback takes the longest hit that restores
-    every group: a store hit without the window loses a tie."""
-    store = {"endpoint": 32, "groups": store_groups, "windows": {}}
-    read = {"endpoint": 32, "groups": [0, 1], "range": False, "async": False}
+    cache.kv_cache_groups.append(make_kv_cache_group(["full2"], full))
     connector = MultiConnector(
-        _range_config([store, read]), KVConnectorRole.SCHEDULER, _range_cache("swa")
+        _range_config([{"divergent": True}]), KVConnectorRole.SCHEDULER, cache
     )
-    request = create_request(num_tokens=48)
-    assert connector.get_num_new_matched_tokens(request, 0)[0] == 32
-    connector.update_state_after_alloc(request, KVCacheBlocks(([], [])), 32)
-    assert _range_loads(connector) == (
-        [[0], [32]] if store_groups == [0] else [[32], [0]]
+    assert connector.supports_divergent_local_hybrid_hits is allowed
+
+
+@pytest.mark.parametrize("endpoint", [32, 0])
+@pytest.mark.cpu_test
+def test_single_source_fallback_restores_every_group(endpoint):
+    """A full-attention-only hit cannot restore a Mamba checkpoint by itself."""
+    store = {"endpoint": 32}
+    read = {"endpoint": endpoint, "groups": [0, 1], "range": False, "async": False}
+    connector = MultiConnector(
+        _range_config([store, read]),
+        KVConnectorRole.SCHEDULER,
+        _hybrid_kv_cache_config(),
     )
-    assert connector.get_loaded_kv_cache_group_ids(request) == (0, 1)
+    req = create_request(num_tokens=48, do_remote_prefill=True)
+    assert connector.get_num_new_matched_tokens(req, 0) == (endpoint, False)
+    connector.update_state_after_alloc(req, KVCacheBlocks(([], [])), endpoint)
+    assert _range_loads(connector) == [[0], [endpoint]]
+
+
+@pytest.mark.cpu_test
+def test_grouped_write_cannot_share_the_terminal_window():
+    store = {"endpoint": 32, "windows": {"64": [1]}}
+    write = {"endpoint": 64, "groups": [0, 1], "grouped": True}
+    connector = MultiConnector(
+        _range_config([store, write]), KVConnectorRole.SCHEDULER, _range_cache("swa")
+    )
+    req = create_request(num_tokens=65, do_remote_prefill=True)
+    assert connector.get_num_new_matched_tokens(req, 0) == (64, True)
+    connector.update_state_after_alloc(req, KVCacheBlocks(([], [])), 64)
+    assert _range_loads(connector) == [[0], [64]]
 
 
 @pytest.mark.parametrize("groups", [[0], [0, 1]])
@@ -2246,6 +2227,7 @@ def test_multi_connector_overrides_all_base_methods(mc):
         "update_state_after_alloc_for_range",
         # MultiConnector coordinates range loaders, but is not itself one.
         "get_loadable_window_group_ids",
+        "requires_all_window_groups",
     }
 
     assert not mc.supports_load_range

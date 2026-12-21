@@ -578,7 +578,7 @@ class UMBPStoreConnectorScheduler:
             block_hashes_by_group: tuple[tuple[bytes | None, ...], ...] = ()
         elif full_only:
             need_to_load, block_hashes_by_group = self._full_attention_hit(
-                context.hashes, num_computed_tokens, logical_hits_by_group
+                context, logical_hits_by_group
             )
         else:
             need_to_load, block_hashes_by_group = self._coordinate_external_hits(
@@ -761,8 +761,7 @@ class UMBPStoreConnectorScheduler:
 
     def _full_attention_hit(
         self,
-        request_hashes: Sequence[bytes],
-        local_tokens: int,
+        context: _LookupContext,
         logical_hits_by_group: dict[int, list[bool]],
     ) -> tuple[int, tuple[tuple[bytes | None, ...], ...]]:
         """Whole blocks that every full-attention group holds.
@@ -776,6 +775,7 @@ class UMBPStoreConnectorScheduler:
         if not full:
             return 0, ()
         alignment = math.lcm(*full.values())
+        local_tokens = context.local_tokens
         if local_tokens % alignment:
             return 0, ()
         matched = min(
@@ -783,13 +783,11 @@ class UMBPStoreConnectorScheduler:
             for group_id, hits in logical_hits_by_group.items()
         )
         matched -= matched % alignment
-        end = local_tokens + matched
+        # Preserve absolute block indices without rehashing the local prefix.
         return matched, tuple(
-            tuple(
-                self._object_hash_at_token_end(
-                    request_hashes, (index + 1) * self.group_block_sizes[group_id]
-                )
-                for index in range(end // self.group_block_sizes[group_id])
+            (None,) * (local_tokens // full[group_id])
+            + tuple(
+                h for h, _ in context.objects[group_id][: matched // full[group_id]]
             )
             if group_id in full
             else ()
