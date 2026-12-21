@@ -47,6 +47,11 @@ from vllm.v1.attention.ops.dcp import (
     dcp_a2a_lse_reduce,
 )
 from vllm.v1.attention.ops.merge_attn_states import merge_attn_states
+from vllm.v1.attention.ops.triton_tree_attention import (
+    DualPlaneTreeVerifyMixin,
+    allocate_tree_3d_softmax_scratch,
+    select_tree_3d_softmax_views,
+)
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if is_flash_attn_varlen_func_available():
@@ -464,6 +469,7 @@ class FA4DenseAttentionKernel(VllmJitKernel["FA4DenseAttentionKernel.CompileKey"
 
 class FlashAttentionBackend(AttentionBackend):
     supports_kv_cache_update_bypass: bool = True
+    supports_spec_tree_verify: ClassVar[bool] = True
 
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
@@ -733,6 +739,15 @@ class FlashAttentionMetadata:
     rswa_window: int | None = None
     rswa_window_tensor: torch.Tensor | None = None
 
+    # Hybrid Dual-Plane Triton tree-verification fields (only populated on
+    # TREE verification steps; non-tree steps stay 100% on native FlashAttn).
+    spec_tree_ancestor_masks: torch.Tensor | None = None
+    seq_threshold_3D: int = 0
+    num_par_softmax_segments: int = 0
+    softmax_segm_output: torch.Tensor | None = None
+    softmax_segm_max: torch.Tensor | None = None
+    softmax_segm_expsum: torch.Tensor | None = None
+
 
 def _get_sliding_window_configs(
     vllm_config: VllmConfig,
@@ -996,6 +1011,47 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                 (max_num_tokens, 2), dtype=torch.int32, device=self.device
             )
 
+        # Hybrid tree verification: allocate 3D split-KV softmax scratch ONLY
+        # when speculative tree verification is enabled on CUDA unquantized KV.
+        self._tree_seq_threshold_3D: int = 0
+        self._tree_num_par_softmax_segments: int = 0
+        self._tree_max_seqs_64_segments: int = 0
+        self._tree_softmax_segm_output: torch.Tensor | None = None
+        self._tree_softmax_segm_max: torch.Tensor | None = None
+        self._tree_softmax_segm_expsum: torch.Tensor | None = None
+        speculative_config = vllm_config.speculative_config
+        if (
+            current_platform.is_cuda()
+            and self.dcp_world_size == 1
+            and speculative_config is not None
+            and speculative_config.tree_num_drafts is not None
+            and kv_cache_spec.kv_quant_mode == KVQuantMode.NONE
+        ):
+            (
+                self._tree_seq_threshold_3D,
+                self._tree_num_par_softmax_segments,
+                self._tree_max_seqs_64_segments,
+                self._tree_softmax_segm_output,
+                self._tree_softmax_segm_max,
+                self._tree_softmax_segm_expsum,
+            ) = allocate_tree_3d_softmax_scratch(
+                vllm_config=vllm_config,
+                num_heads_q=self.num_heads_q,
+                num_heads_kv=self.num_heads_kv,
+                headdim=self.headdim,
+                device=self.device,
+                decode_cudagraph_enabled=self.use_full_cuda_graph,
+            )
+
+    def build_for_cudagraph_capture(
+        self, common_attn_metadata: CommonAttentionMetadata
+    ) -> FlashAttentionMetadata:
+        attn_metadata = self.build(0, common_attn_metadata)
+        if common_attn_metadata.spec_tree_ancestor_masks is not None:
+            # Dual-plane Triton tree capture scales with seq_lens; clamp to 1.
+            attn_metadata.seq_lens.fill_(1)
+        return attn_metadata
+
     def build(
         self,
         common_prefix_len: int,
@@ -1021,10 +1077,15 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         slot_mapping = common_attn_metadata.slot_mapping
         causal = common_attn_metadata.causal
 
-        # Disable AOT schedule for spec-decode proposer (not worth the overhead)
-        # and for batch invariance (schedule varies with max_seqlen_q/k).
+        # Disable AOT schedule for spec-decode proposer (not worth the overhead),
+        # for batch invariance (schedule varies with max_seqlen_q/k), and for
+        # hybrid Triton tree verification steps (which bypass FlashAttention).
+        is_tree_verify = common_attn_metadata.spec_tree_ancestor_masks is not None
         aot_schedule = (
-            self.aot_schedule and not fast_build and not envs.VLLM_BATCH_INVARIANT
+            self.aot_schedule
+            and not fast_build
+            and not envs.VLLM_BATCH_INVARIANT
+            and not is_tree_verify
         )
 
         if self.aot_sliding_window is None:
@@ -1128,6 +1189,8 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
                     causal=False,
                     max_num_splits=max_num_splits,
                 )
+        elif is_tree_verify:
+            scheduler_metadata = None
         else:
             scheduler_metadata = self._get_scheduler_metadata(
                 aot_schedule=aot_schedule,
@@ -1210,6 +1273,36 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             attn_metadata.rswa_window = self.rswa_window
             attn_metadata.rswa_window_tensor = self.persistent_rswa_window_tensor
 
+        if is_tree_verify:
+            attn_metadata.spec_tree_ancestor_masks = (
+                common_attn_metadata.spec_tree_ancestor_masks
+            )
+            if (
+                self._tree_softmax_segm_output is not None
+                and self._tree_softmax_segm_max is not None
+                and self._tree_softmax_segm_expsum is not None
+            ):
+                (
+                    num_segments,
+                    segm_out,
+                    segm_max,
+                    segm_expsum,
+                ) = select_tree_3d_softmax_views(
+                    num_heads_q=self.num_heads_q,
+                    num_actual_tokens=num_actual_tokens,
+                    num_seqs=seq_lens.shape[0],
+                    num_par_softmax_segments=self._tree_num_par_softmax_segments,
+                    max_seqs_64_segments=self._tree_max_seqs_64_segments,
+                    softmax_segm_output=self._tree_softmax_segm_output,
+                    softmax_segm_max=self._tree_softmax_segm_max,
+                    softmax_segm_expsum=self._tree_softmax_segm_expsum,
+                )
+                attn_metadata.seq_threshold_3D = self._tree_seq_threshold_3D
+                attn_metadata.num_par_softmax_segments = num_segments
+                attn_metadata.softmax_segm_output = segm_out
+                attn_metadata.softmax_segm_max = segm_max
+                attn_metadata.softmax_segm_expsum = segm_expsum
+
         return attn_metadata
 
     def update_block_table(
@@ -1245,9 +1338,21 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
         metadata.scheduler_metadata = self._store_scheduler_metadata(scheduler_metadata)
 
 
-class FlashAttentionImpl(AttentionImpl):
+class FlashAttentionImpl(DualPlaneTreeVerifyMixin, AttentionImpl):
     can_return_lse_for_decode: bool = True
     supports_dcp: bool = True
+
+    def _extra_tree_verify_unsupported_reasons(
+        self, layer: torch.nn.Module
+    ) -> tuple[tuple[bool, str], ...]:
+        return (
+            (not current_platform.is_cuda(), "non-CUDA FlashAttention platforms"),
+            (self.dcp_world_size > 1, f"DCP (dcp_world_size={self.dcp_world_size})"),
+            (
+                getattr(layer, "kv_cache_update_bypass", False),
+                "kv_cache_update_bypass",
+            ),
+        )
 
     def __init__(
         self,
@@ -1473,6 +1578,18 @@ class FlashAttentionImpl(AttentionImpl):
                 fixed_v.stride(),
             )
         key_cache, value_cache = fixed_k, fixed_v
+
+        if attn_metadata.spec_tree_ancestor_masks is not None:
+            return self._forward_spec_tree_verify(
+                query=query,
+                key=key,
+                value=value,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                output=output,
+                attn_metadata=attn_metadata,
+                output_scale=output_scale,
+            )
 
         if is_quantized_kv_cache(self.kv_cache_dtype):
             # queries are quantized in the attention layer
