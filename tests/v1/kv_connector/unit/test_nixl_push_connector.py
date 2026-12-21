@@ -1084,6 +1084,31 @@ def _recv_metadata(remote_engine_id: str, req_id: str = "req") -> NixlConnectorM
     return meta
 
 
+def test_start_load_kv_skips_empty_recv_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Full local hits and aborted cleanup recvs carry no blocks to receive;
+    they must not create a `_recving_metadata` entry that no completion
+    notification can ever pop."""
+    w = _StubWriterWorker.fresh()
+    monkeypatch.setattr(w, "_send_heartbeats", lambda metadata: None)
+    monkeypatch.setattr(w, "_logical_to_kernel_block_ids", lambda x, ratio: x)
+
+    params = {
+        "remote_block_ids": (),
+        "remote_engine_id": "prefill-engine",
+        "remote_request_id": "p-req",
+        "remote_host": "localhost",
+        "remote_port": 1234,
+        "tp_size": 1,
+    }
+    meta = NixlConnectorMetadata()
+    meta.add_new_req_to_recv("req-empty", [], params)
+    w.start_load_kv(meta)
+
+    assert w._recving_metadata == {}
+
+
 def test_start_load_kv_refreshes_engine_last_active_on_d_side(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -1470,17 +1495,67 @@ class TestPushSchedulerNegative:
         assert sched._reqs_need_recv == {}
 
     def test_update_state_after_alloc_zero_external_tokens_does_not_register(self):
-        """num_external_tokens=0 should not stage a D registration."""
+        """num_external_tokens=0 clears the remote-prefill handoff cleanly:
+        no registration, heartbeat, preemption re-request or empty receive."""
+        from vllm.v1.core.sched.output import SchedulerOutput
+        from vllm.v1.request import RequestStatus
+
         sched = make_nixl_push_scheduler()
         _stub_sw_clipping(sched)
+        sched._heartbeat_interval = 5
 
-        request = _make_request(request_id="req-zero-ext")
+        request = create_request(request_id=42, num_tokens=64, do_remote_prefill=True)
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params["transfer_id"] = "xfer-42"
+        sched.on_new_request(request)
+        assert request.request_id in sched._heartbeat_req_engine
+
         sched.update_state_after_alloc(
             request, _BlocksMock(([1, 2, 3],)), num_external_tokens=0
         )
 
         assert sched._push_pending_registrations == {}
         assert sched._push_registration_deadlines == {}
+        assert request.request_id not in sched._heartbeat_req_engine
+        # Preemption resets num_computed_tokens; the request must stay local.
+        assert sched.get_num_new_matched_tokens(request, 0) == (0, False)
+
+        meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert meta.push_registrations == {}
+        assert meta.reqs_to_recv == {}
+        assert meta.heartbeat_by_engine == {}
+
+        request.status = RequestStatus.FINISHED_STOPPED
+        delay, ret = sched.request_finished(request, ([1, 2, 3],))
+        assert delay is False
+        assert ret is None
+        assert request.request_id not in sched._bypassed_remote_prefill_reqs
+
+        meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert meta.reqs_to_recv == {}
+        assert meta.heartbeat_by_engine == {}
+
+    def test_request_finished_before_alloc_does_not_stage_empty_recv(self):
+        """A request aborted before update_state_after_alloc must not queue an
+        empty receive that leaks worker._recving_metadata."""
+        from vllm.v1.core.sched.output import SchedulerOutput
+
+        sched = make_nixl_push_scheduler()
+        _stub_sw_clipping(sched)
+        request = _make_request(request_id="req-abort")
+        assert request.kv_transfer_params["do_remote_prefill"] is True
+
+        delay, ret = sched.request_finished(request, ([1],))
+
+        assert delay is False
+        assert ret is None
+        assert request.kv_transfer_params["do_remote_prefill"] is False
+        assert sched._reqs_need_recv == {}
+        meta = sched.build_connector_meta(SchedulerOutput.make_empty())
+        assert isinstance(meta, NixlConnectorMetadata)
+        assert meta.reqs_to_recv == {}
 
     def test_request_finished_unfinished_status_does_not_stage(self):
         """If a request is still RUNNING, request_finished must not stash
