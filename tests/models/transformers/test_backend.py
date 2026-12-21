@@ -47,7 +47,7 @@ from vllm.model_executor.model_loader.reload import (
     start_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.transformers import causal
+from vllm.model_executor.models.transformers import base, causal
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
@@ -55,7 +55,8 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
-from vllm.model_executor.models.transformers.fusers import AttentionFuser
+from vllm.model_executor.models.transformers.fuser import get_fuser
+from vllm.model_executor.models.transformers.fusers import AttentionFuser, MLAFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
@@ -965,6 +966,38 @@ def test_attention_dispatch_is_required():
         match="Layer 0 does not dispatch through the Transformers attention interface",
     ):
         Base._create_attention_instances(model)
+
+
+def test_mla_attention_gets_the_sinks(monkeypatch):
+    """HY-V4 passes its sinks to the interface, so `MLAAttention` must hold them."""
+
+    class FakeMLAAttention(nn.Module):
+        def __init__(self, sinks=None, **kwargs):
+            super().__init__()
+            self.sinks = sinks
+
+    monkeypatch.setattr(base, "MLAAttention", FakeMLAAttention)
+    name = "layers.0.self_attn"
+    model = build_model("hy_v4")
+    attn = model.get_submodule(name)
+    stub = SimpleNamespace(
+        text_config=SimpleNamespace(num_hidden_layers=1),
+        model_config=SimpleNamespace(
+            hf_text_config=model.config,
+            model_arch_config=[SimpleNamespace(head_size=16)],
+            get_num_attention_heads=lambda parallel_config, arch_config: 4,
+        ),
+        parallel_config=None,
+        cache_config=None,
+        quant_config=None,
+        fusers={name: [get_fuser(attn, MLAFuser)]},
+        attention_fusers={0: (name, AttentionFuser.match(None, attn))},
+        get_submodule=model.get_submodule,
+        _get_attn_cls=lambda: FakeMLAAttention,
+        _pp_indices=lambda: (0, 1),
+    )
+    Base._create_attention_instances(stub)
+    assert getattr(attn, base.VLLM_ATTN_ATTR).sinks is attn.sinks
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)
