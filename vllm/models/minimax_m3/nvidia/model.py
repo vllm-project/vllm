@@ -526,10 +526,7 @@ class MiniMaxM3MoE(nn.Module):
         self.ep_size = ep_group.world_size
         self.ep_rank = ep_group.rank_in_group
         self.enable_eplb = parallel_config.enable_eplb
-        # One shared expert on MiniMax M3; the field is absent on variants
-        # without it, so the MegaMoE layout and the EPLB bookkeeping below
-        # treat None as zero. (Dropped by the 0.34 upstream merge.)
-        self.n_shared_experts = getattr(config, "n_shared_experts", None)
+        self.n_shared_experts = 1
         self.n_routed_experts = config.num_local_experts
         self.n_logical_experts = self.n_routed_experts
         self.n_redundant_experts = (
@@ -631,14 +628,9 @@ class MiniMaxM3MoE(nn.Module):
                 prefix=f"{prefix}.shared_experts",
             )
 
-        shared_experts = None
-        if self.n_shared_experts:
-            # Only describes the weights: a fused layer allocates its own.
-            with torch.device("meta"):
-                shared_experts = replicated_shared_experts()
-        # Upstream derives num_local_experts from the logical count here; the
-        # physical layout (logical + EPLB redundant slots, divisibility
-        # checked in __init__) is what the fused kernel is built with below.
+        # Only describes the weights: a fused layer allocates its own.
+        with torch.device("meta"):
+            shared_experts = replicated_shared_experts()
         self.experts = DeepGemmMegaMoEExperts(
             get_current_vllm_config(),
             num_experts=self.n_physical_experts,
@@ -1731,7 +1723,7 @@ class MiniMaxM3MixtureOfExperts(MixtureOfExperts):
         self.num_physical_experts = example_moe.n_physical_experts
         self.num_local_physical_experts = example_moe.n_local_physical_experts
         self.num_routed_experts = example_moe.n_routed_experts
-        self.num_shared_experts = example_moe.n_shared_experts or 0
+        self.num_shared_experts = example_moe.n_shared_experts
         self.num_redundant_experts = example_moe.n_redundant_experts
 
     def update_physical_experts_metadata(
