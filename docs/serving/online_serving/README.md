@@ -200,7 +200,7 @@ For further details on derenderer APIs, please refer to [this page](derenderer.m
 
 ## Process Checkpoint APIs
 
-For external checkpoint/restore orchestrators, available with `--enable-sleep-mode`. Preparing drains the engine and releases its KV cache and other external state, any number of times. Until `/checkpoint/restore`, new requests get a retryable error and `/health` still returns 200, as while asleep. `--checkpoint-prepare-on-startup` prepares each engine once it starts.
+For external checkpoint/restore orchestrators, available with `--enable-sleep-mode`. Preparing drains the engine and releases its KV cache and other external state, any number of times. Until `/checkpoint/restore`, new requests get a retryable error and `/health` still returns 200, as while asleep. `--checkpoint-prepare-on-startup` prepares each engine once it starts, so its state is `prepared`, never `running`, until `/checkpoint/restore`. Wait for `/checkpoint/status` to return 200 before capturing. With a KV connector, the engine prepares only if the connector supports it. `NixlConnector` needs `--checkpoint-prepare-on-startup` and does not support push mode. Each restore gives the startup KV engine id a new random suffix, so restored replicas get distinct `remote_engine_id` values and repeated restores do not lengthen it.
 
 - `/checkpoint/prepare` - Start preparing, draining with `?mode=wait` (default), `abort` or `keep`; 200 once started or already preparing, 400 if the engine cannot prepare now
 - `/checkpoint/status` - Return the state: 200 once prepared, 503 until then, 500 after a failure
@@ -272,6 +272,11 @@ With `--tokenizer-mode cohere`, configure custom templates with
 even when `--trust-request-chat-template` is enabled.
 
 vLLM community provides a set of chat templates for popular models. You can find them under the [examples](../../../examples) directory.
+
+In Hugging Face chat templates, the Rust frontend's `strftime_now` preserves
+unknown directives such as `%Q` and a trailing `%` literally. Python's handling
+of these formats depends on the platform. Use `%%` for a literal percent sign
+on both frontends.
 
 With the inclusion of multi-modal chat APIs, the OpenAI spec now accepts chat messages in a new format which specifies
 both a `type` and a `text` field. An example is provided below:

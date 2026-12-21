@@ -47,8 +47,27 @@ features:
       - "--speculative-config.num_speculative_tokens"
       - "3"
 
+  hisparse:
+    label: "HiSparse"
+    description: "Keep the sparse-attention KV cache in host memory, with a host pool per data-parallel replica sized to serve the full 202,752-token context on each GPU; under PD, on decode."
+    args:
+      - "--max-model-len"
+      - "202752"
+    kv_connector: { kv_connector: HiSparseConnector, kv_role: kv_both }
+    pd_roles: [decode]
+    hardware: { default: unsupported, h100: supported, h200: supported, b200: supported, gb200: supported, b300: supported, gb300: supported }
+    strategies: [single_node_tp, single_node_tep, multi_node_tp, multi_node_tep, pd_cluster]
+    hardware_overrides:
+      h100: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 68 } } }
+      h200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 204 } } }
+      b200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 662 } } }
+      gb200: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 815 } } }
+      b300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 764 } } }
+      gb300: { kv_connector: { kv_connector_extra_config: { host_pool_gib: 764 } } }
+
 opt_in_features:
   - spec_decoding
+  - hisparse
 
 variants:
   default:
@@ -89,8 +108,8 @@ hardware_overrides:
       # Without AITER, the ROCm sparse-attention indexer only runs on gfx950/gfx11.
       VLLM_ROCM_USE_AITER: "1"
       VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: "1"
-      # Loading the FP8 checkpoint on 8x MI325X can outlast the Rust
-      # frontend's 600 s default wait for the engine.
+      # Loading the FP8 checkpoint on 8x MI325X can take a long time; allow up
+      # to an hour.
       VLLM_ENGINE_READY_TIMEOUT_S: "3600"
 
 strategy_overrides: {}
@@ -158,10 +177,9 @@ guide: |
 
   Select **MI325X** or **MI350X** and the **FP8** variant in the command builder above. The
   generated command adds `VLLM_ROCM_USE_AITER=1`, `VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS=1`,
-  `--linear-backend aiter` and `--moe-backend aiter`, and raises `VLLM_ENGINE_READY_TIMEOUT_S`
-  because loading the weights can take longer than the Rust frontend's 600 s default. The
-  Docker command uses `vllm/vllm-openai-rocm:latest`; images before v0.32.0 fail to load the
-  shared experts.
+  `--linear-backend aiter` and `--moe-backend aiter`, and sets `VLLM_ENGINE_READY_TIMEOUT_S=3600`
+  so a slow weight load is not cut off. The Docker command uses `vllm/vllm-openai-rocm:latest`;
+  images before v0.32.0 fail to load the shared experts.
 
   On 8x MI325X that command, with MTP enabled, serves the full 202,752-token context with a
   1,292,544-token KV cache (6.38x maximum concurrency) and an MTP mean acceptance length of

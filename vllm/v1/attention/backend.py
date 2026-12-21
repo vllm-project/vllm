@@ -436,6 +436,14 @@ class CommonAttentionMetadata:
 
     causal: bool | torch.Tensor = True
 
+    pcp_partitioned: bool = False
+    """Whether this forward's query tokens are partitioned across PCP ranks.
+    If True, slot_mapping covers the PCP-gathered rows in rank-major order and
+    PCP forward paths gather their KV-cache inputs before writing. False for
+    rank-local forwards, including draft decodes on PCP workers. This
+    describes the runtime forward layout only; the physical PCP topology lives
+    in ParallelConfig."""
+
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
     num_logits_indices: int | None = None
@@ -488,6 +496,11 @@ class CommonAttentionMetadata:
     fixed sliding window. None disables R-SWA. The attention backend copies this
     into its own persistent buffer and reads `rswa_window` from model config."""
 
+    mamba_prefill_checkpoints: dict[int, tuple[int, int]] | None = None
+    """Sparse `row_idx -> (checkpoint_offset, checkpoint_block_id)` map for
+    this KV cache group, planned by the scheduler. `None` when no row exports
+    a checkpoint."""
+
     _num_computed_tokens_cache: torch.Tensor | None = None
     _token_to_req_indices_cache: torch.Tensor | None = None
 
@@ -526,39 +539,6 @@ class CommonAttentionMetadata:
             self.query_start_loc, buffer, num_mapped_tokens, num_output_tokens
         )
         return self._token_to_req_indices_cache[:num_tokens]
-
-    # TODO(lucas): remove once we have FULL-CG spec-decode support
-    def unpadded(
-        self, num_actual_tokens: int, num_actual_reqs: int
-    ) -> "CommonAttentionMetadata":
-        maybe_slice_reqs = lambda x: x[:num_actual_reqs] if x is not None else None
-        return CommonAttentionMetadata(
-            query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
-            query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
-            seq_lens=self.seq_lens[:num_actual_reqs],
-            num_reqs=num_actual_reqs,
-            num_actual_tokens=num_actual_tokens,
-            max_query_len=self.max_query_len,
-            max_seq_len=self.max_seq_len,
-            block_table_tensor=self.block_table_tensor[:num_actual_reqs],
-            slot_mapping=self.slot_mapping[:num_actual_tokens],
-            causal=self.causal[:num_actual_reqs]
-            if isinstance(self.causal, torch.Tensor)
-            else self.causal,
-            logits_indices_padded=self.logits_indices_padded,
-            num_logits_indices=self.num_logits_indices,
-            max_logits_per_req=self.max_logits_per_req,
-            encoder_seq_lens=maybe_slice_reqs(self.encoder_seq_lens),
-            encoder_seq_lens_cpu=maybe_slice_reqs(self.encoder_seq_lens_cpu),
-            dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
-            dcp_local_seq_lens_cpu_upper_bound=maybe_slice_reqs(
-                self.dcp_local_seq_lens_cpu_upper_bound
-            ),
-            seq_lens_cpu_upper_bound=maybe_slice_reqs(self.seq_lens_cpu_upper_bound),
-            is_prefilling=maybe_slice_reqs(self.is_prefilling),
-            req_idx=maybe_slice_reqs(self.req_idx),
-            rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
-        )
 
 
 M = TypeVar("M")
@@ -835,6 +815,8 @@ class AttentionImplBase(ABC, Generic[T]):
     # TODO add support to more backends:
     # https://github.com/vllm-project/vllm/issues/25584
     supports_quant_query_input: bool = False
+    # Also pass the original query when this backend needs both representations.
+    requires_unquantized_query: bool = False
 
     dcp_world_size: int
     dcp_rank: int
@@ -1048,6 +1030,7 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     """MLA attention implementation with forward_mqa and forward_mha methods."""
 
     supports_pcp: bool = True
+    use_shardq: bool = False
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
         return 656
@@ -1167,7 +1150,7 @@ def subclass_attention_backend_with_overrides(
     attention_backend_cls: type[AttentionBackend],
     overrides: dict[str, Any],
 ) -> type[AttentionBackend]:
-    name: str = name_prefix + attention_backend_cls.__name__  # type: ignore
+    name: str = name_prefix + attention_backend_cls.__name__
     # Keep the identity of the underlying class: attention groups are keyed by
     # `full_cls_name()`, so two backends of the same name from different
     # modules must not share one group.

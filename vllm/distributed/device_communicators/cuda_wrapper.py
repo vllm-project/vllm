@@ -85,6 +85,20 @@ class CudaRTLibrary:
         ),
         # cudaError_t cudaHostUnregister ( void* ptr )
         Function("cudaHostUnregister", cudaError_t, [ctypes.c_void_p]),
+        # cudaError_t cudaHostAlloc ( void** pHost, size_t size, unsigned int flags )
+        Function(
+            "cudaHostAlloc",
+            cudaError_t,
+            [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint],
+        ),
+        # cudaError_t cudaFreeHost ( void* ptr )
+        Function("cudaFreeHost", cudaError_t, [ctypes.c_void_p]),
+        # cudaError_t cudaDeviceGetAttribute ( int* value, cudaDeviceAttr, int device )
+        Function(
+            "cudaDeviceGetAttribute",
+            cudaError_t,
+            [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int],
+        ),
         # cudaError_t cudaGetLastError ( void )
         Function("cudaGetLastError", cudaError_t, []),
     ]
@@ -104,6 +118,9 @@ class CudaRTLibrary:
         "cudaIpcCloseMemHandle": "hipIpcCloseMemHandle",
         "cudaHostRegister": "hipHostRegister",
         "cudaHostUnregister": "hipHostUnregister",
+        "cudaHostAlloc": "hipHostMalloc",
+        "cudaFreeHost": "hipHostFree",
+        "cudaDeviceGetAttribute": "hipDeviceGetAttribute",
         "cudaGetLastError": "hipGetLastError",
     }
 
@@ -225,6 +242,22 @@ class CudaRTLibrary:
     def cudaHostUnregister(self, ptr: int) -> int:
         """Return the raw error code instead of raising."""
         return self.funcs["cudaHostUnregister"](ctypes.c_void_p(ptr))
+
+    def cudaHostAlloc(self, size: int, flags: int = 0) -> tuple[int, int]:
+        """Return (pointer, raw error code) instead of raising."""
+        ptr = ctypes.c_void_p()
+        error = self.funcs["cudaHostAlloc"](ctypes.byref(ptr), size, flags)
+        return ptr.value or 0, error
+
+    def cudaFreeHost(self, ptr: int) -> int:
+        """Return the raw error code instead of raising."""
+        return self.funcs["cudaFreeHost"](ctypes.c_void_p(ptr))
+
+    def cudaDeviceGetAttribute(self, attr: int, device: int) -> tuple[int, int]:
+        """Return (value, raw error code) instead of raising."""
+        value = ctypes.c_int()
+        error = self.funcs["cudaDeviceGetAttribute"](ctypes.byref(value), attr, device)
+        return value.value, error
 
     def cudaGetLastError(self) -> int:
         """Return and clear the error pending on this thread."""
