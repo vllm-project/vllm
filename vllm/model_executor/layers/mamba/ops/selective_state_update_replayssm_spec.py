@@ -79,7 +79,91 @@ def _replay_ring(
 
 
 @triton.jit
-def _verify_chunk(S, x, dt, A, B, C, has_next, USE_MMA: tl.constexpr):
+def _verify_recurrent(
+    S,
+    A,
+    dt_bias,
+    D,
+    bos,
+    seqlen,
+    ring_start,
+    num_replay,
+    offs_m,
+    offs_n,
+    mask_m,
+    mask_n,
+    pid_m,
+    writes_B,
+    x_input,
+    dt_input,
+    B_input,
+    C_input,
+    output,
+    x_ring,
+    dt_ring,
+    B_ring,
+    RING_BUFFER_LEN: tl.constexpr,
+    HAS_DT_BIAS: tl.constexpr,
+    HAS_D: tl.constexpr,
+    DT_SOFTPLUS: tl.constexpr,
+):
+    """Verify one token at a time against the running state."""
+    x_ptr, stride_x_token, stride_x_dim = x_input
+    dt_ptr, stride_dt_token = dt_input
+    B_ptr, stride_B_token, stride_B_dstate = B_input
+    C_ptr, stride_C_token, stride_C_dstate = C_input
+    out_ptr, stride_out_token, stride_out_dim = output
+    x_cache_ptr, stride_x_cache_pos, stride_x_cache_dim = x_ring
+    dt_cache_ptr, stride_dt_cache_pos = dt_ring
+    B_cache_ptr, stride_B_cache_pos, stride_B_cache_dstate = B_ring
+    for t in range(seqlen):
+        token = bos + t
+        row = (ring_start + num_replay + t) % RING_BUFFER_LEN
+        x = tl.load(x_ptr + token * stride_x_token + offs_m * stride_x_dim, mask=mask_m)
+        B = tl.load(
+            B_ptr + token * stride_B_token + offs_n * stride_B_dstate,
+            mask=mask_n,
+            other=0.0,
+        )
+        C = tl.load(
+            C_ptr + token * stride_C_token + offs_n * stride_C_dstate,
+            mask=mask_n,
+            other=0.0,
+        ).to(tl.float32)
+        dt = tl.load(dt_ptr + token * stride_dt_token).to(tl.float32)
+        if HAS_DT_BIAS:
+            dt += dt_bias
+        if DT_SOFTPLUS:
+            dt = tl.where(dt <= 20.0, softplus(dt), dt)
+        x_f = x.to(tl.float32)
+        S = S * tl.exp(A * dt) + (dt * x_f)[:, None] * B.to(tl.float32)[None, :]
+        out = tl.sum(S * C[None, :], axis=1)
+        if HAS_D:
+            out += x_f * D
+        tl.store(
+            out_ptr + token * stride_out_token + offs_m * stride_out_dim,
+            out,
+            mask=mask_m,
+        )
+
+        # Append every verified token; the trackers commit only accepted ones.
+        tl.store(
+            x_cache_ptr + row * stride_x_cache_pos + offs_m * stride_x_cache_dim,
+            x,
+            mask=mask_m,
+        )
+        if pid_m == 0:
+            tl.store(dt_cache_ptr + row * stride_dt_cache_pos, dt)
+        if writes_B:
+            tl.store(
+                B_cache_ptr + row * stride_B_cache_pos + offs_n * stride_B_cache_dstate,
+                B,
+                mask=mask_n,
+            )
+
+
+@triton.jit
+def _verify_mma(S, x, dt, A, B, C):
     """Project the incoming state and add causal updates within one chunk."""
     t = tl.arange(0, dt.shape[0])
     dt_x = dt[:, None] * x
@@ -88,29 +172,20 @@ def _verify_chunk(S, x, dt, A, B, C, has_next, USE_MMA: tl.constexpr):
     # Token j contributes (C_i . B_j) * exp(g_i - g_j) * dt_j * x_j to i >= j.
     causal = t[:, None] >= t[None, :]
     decay = tl.exp(tl.where(causal, g[:, None] - g[None, :], -float("inf")))
-    if USE_MMA:
-        # As in GDN ReplaySSM, retain the FP32 state's residual in a second
-        # BF16 product. B and C are already BF16.
-        hi = S.to(tl.bfloat16)
-        lo = (S - hi.to(tl.float32)).to(tl.bfloat16)
-        cb = tl.dot(C, tl.trans(B))
-        cs = tl.dot(C, tl.trans(hi), tl.dot(C, tl.trans(lo)))
-    else:
-        B = B.to(tl.float32)
-        C = C.to(tl.float32)
-        cb = tl.sum(C[:, None, :] * B[None, :, :], axis=2)
-        cs = tl.sum(C[:, None, :] * S[None, :, :], axis=2)
+    # As in GDN ReplaySSM, retain the FP32 state's residual in a second
+    # BF16 product. B and C are already BF16.
+    hi = S.to(tl.bfloat16)
+    lo = (S - hi.to(tl.float32)).to(tl.bfloat16)
+    cb = tl.dot(C, tl.trans(B))
+    cs = tl.dot(C, tl.trans(hi), tl.dot(C, tl.trans(lo)))
     out = tl.exp(g)[:, None] * cs
     out += tl.sum((cb * decay)[:, :, None] * dt_x[None, :, :], axis=1)
 
-    # The final chunk only needs outputs. Acceptance is committed via the ring.
-    if has_next:
-        last_g = tl.sum(A * dt, axis=0)
-        scaled_x = tl.exp(last_g - g)[:, None] * dt_x
-        S = tl.exp(last_g) * S + tl.sum(scaled_x[:, :, None] * B[:, None, :], axis=0)
-    return out, S
+    return out
 
 
+@triton.heuristics({"HAS_DT_BIAS": lambda args: args["dt_bias_ptr"] is not None})
+@triton.heuristics({"HAS_D": lambda args: args["D_ptr"] is not None})
 @triton.jit
 def _replayssm_spec_kernel(
     state_ptr,
@@ -168,6 +243,8 @@ def _replayssm_spec_kernel(
     stride_out_token,
     stride_out_head,
     stride_out_dim,
+    HAS_DT_BIAS: tl.constexpr,
+    HAS_D: tl.constexpr,
     DT_SOFTPLUS: tl.constexpr,
     MAX_WINDOW: tl.constexpr,
     MMA_WIDTH: tl.constexpr,
@@ -240,95 +317,108 @@ def _replayssm_spec_kernel(
     if num_replay + seqlen > MAX_WINDOW:
         tl.store(state_ptrs, S.to(state_ptr.dtype.element_ty), mask=state_mask)
 
-    if dt_bias_ptr is not None:
+    dt_bias = None
+    D = None
+    if HAS_DT_BIAS:
         dt_bias = tl.load(dt_bias_ptr + pid_h * stride_dt_bias_head).to(tl.float32)
-    if D_ptr is not None:
+    if HAS_D:
         D = tl.load(
             D_ptr + pid_h * stride_D_head + offs_m * stride_D_dim,
             mask=mask_m,
             other=0.0,
         ).to(tl.float32)
     writes_B = (pid_m == 0) & (pid_h % nheads_ngroups_ratio == 0)
-    # MMA covers the whole row. Vector handles the remainder first, e.g.
-    # T=7 splits as 1 + 2 + 4, so the last chunk needs no state update.
-    T: tl.constexpr = RING_BUFFER_LEN - MAX_WINDOW
-    WIDTHS: tl.constexpr = (MMA_WIDTH,) if MMA_WIDTH else (1, 2, 4)
-    BOUNDS: tl.constexpr = (0, T) if MMA_WIDTH else (0, T % 2, T % 4, T)
-    # Short packed rows can skip the remainder and use just the last chunk.
-    skip = 0
-    if not MMA_WIDTH and T > 4 and T % 4:
-        skip = tl.where((seqlen > T % 4) & (seqlen <= 4), T % 4, 0)
-    row_end = skip + seqlen
-    for i in tl.static_range(len(WIDTHS)):
-        offs_t = tl.arange(0, WIDTHS[i])
-        for offset in range(BOUNDS[i], BOUNDS[i + 1], WIDTHS[i]):
-            if (offset >= skip) & (offset < row_end):
-                t = offset - skip + offs_t
-                token = bos + t
-                row = (ring_start + num_replay + t) % RING_BUFFER_LEN
-                valid = t < seqlen
-                mask_x = valid[:, None] & mask_m[None, :]
-                mask_bc = valid[:, None] & mask_n[None, :]
-                x = tl.load(
-                    x_ptr
-                    + token[:, None] * stride_x_token
-                    + offs_m[None, :] * stride_x_dim,
-                    mask=mask_x,
-                    other=0.0,
-                )
-                B = tl.load(
-                    B_ptr
-                    + token[:, None] * stride_B_token
-                    + offs_n[None, :] * stride_B_dstate,
-                    mask=mask_bc,
-                    other=0.0,
-                )
-                C = tl.load(
-                    C_ptr
-                    + token[:, None] * stride_C_token
-                    + offs_n[None, :] * stride_C_dstate,
-                    mask=mask_bc,
-                    other=0.0,
-                )
-                dt = tl.load(
-                    dt_ptr + token * stride_dt_token, mask=valid, other=0.0
-                ).to(tl.float32)
-                if dt_bias_ptr is not None:
-                    dt += dt_bias
-                if DT_SOFTPLUS:
-                    dt = tl.where(dt <= 20.0, softplus(dt), dt)
+    if not MMA_WIDTH:
+        _verify_recurrent(
+            S,
+            A,
+            dt_bias,
+            D,
+            bos,
+            seqlen,
+            ring_start,
+            num_replay,
+            offs_m,
+            offs_n,
+            mask_m,
+            mask_n,
+            pid_m,
+            writes_B,
+            (x_ptr, stride_x_token, stride_x_dim),
+            (dt_ptr, stride_dt_token),
+            (B_ptr, stride_B_token, stride_B_dstate),
+            (C_ptr, stride_C_token, stride_C_dstate),
+            (out_ptr, stride_out_token, stride_out_dim),
+            (x_cache_ptr, stride_x_cache_pos, stride_x_cache_dim),
+            (dt_cache_ptr, stride_dt_cache_pos),
+            (B_cache_ptr, stride_B_cache_pos, stride_B_cache_dstate),
+            RING_BUFFER_LEN,
+            HAS_DT_BIAS,
+            HAS_D,
+            DT_SOFTPLUS,
+        )
+    else:
+        if seqlen == 0:
+            return
+        t = tl.arange(0, MMA_WIDTH)
+        token = bos + t
+        row = (ring_start + num_replay + t) % RING_BUFFER_LEN
+        valid = t < seqlen
+        mask_x = valid[:, None] & mask_m[None, :]
+        mask_bc = valid[:, None] & mask_n[None, :]
+        x = tl.load(
+            x_ptr + token[:, None] * stride_x_token + offs_m[None, :] * stride_x_dim,
+            mask=mask_x,
+            other=0.0,
+        )
+        B = tl.load(
+            B_ptr + token[:, None] * stride_B_token + offs_n[None, :] * stride_B_dstate,
+            mask=mask_bc,
+            other=0.0,
+        )
+        C = tl.load(
+            C_ptr + token[:, None] * stride_C_token + offs_n[None, :] * stride_C_dstate,
+            mask=mask_bc,
+            other=0.0,
+        )
+        dt = tl.load(dt_ptr + token * stride_dt_token, mask=valid, other=0.0).to(
+            tl.float32
+        )
+        if HAS_DT_BIAS:
+            dt += dt_bias
+        if DT_SOFTPLUS:
+            dt = tl.where(dt <= 20.0, softplus(dt), dt)
 
-                x_f = x.to(tl.float32)
-                has_next = not MMA_WIDTH and offset + WIDTHS[i] < row_end
-                out, S = _verify_chunk(S, x_f, dt, A, B, C, has_next, MMA_WIDTH > 0)
-                if D_ptr is not None:
-                    out += x_f * D[None, :]
-                tl.store(
-                    out_ptr
-                    + token[:, None] * stride_out_token
-                    + offs_m[None, :] * stride_out_dim,
-                    out,
-                    mask=mask_x,
-                )
+        x_f = x.to(tl.float32)
+        out = _verify_mma(S, x_f, dt, A, B, C)
+        if HAS_D:
+            out += x_f * D[None, :]
+        tl.store(
+            out_ptr
+            + token[:, None] * stride_out_token
+            + offs_m[None, :] * stride_out_dim,
+            out,
+            mask=mask_x,
+        )
 
-                # Append every verified token; the trackers commit only accepted ones.
-                tl.store(
-                    x_cache_ptr
-                    + row[:, None] * stride_x_cache_pos
-                    + offs_m[None, :] * stride_x_cache_dim,
-                    x,
-                    mask=mask_x,
-                )
-                if pid_m == 0:
-                    tl.store(dt_cache_ptr + row * stride_dt_cache_pos, dt, mask=valid)
-                if writes_B:
-                    tl.store(
-                        B_cache_ptr
-                        + row[:, None] * stride_B_cache_pos
-                        + offs_n[None, :] * stride_B_cache_dstate,
-                        B,
-                        mask=mask_bc,
-                    )
+        # Append every verified token; the trackers commit only accepted ones.
+        tl.store(
+            x_cache_ptr
+            + row[:, None] * stride_x_cache_pos
+            + offs_m[None, :] * stride_x_cache_dim,
+            x,
+            mask=mask_x,
+        )
+        if pid_m == 0:
+            tl.store(dt_cache_ptr + row * stride_dt_cache_pos, dt, mask=valid)
+        if writes_B:
+            tl.store(
+                B_cache_ptr
+                + row[:, None] * stride_B_cache_pos
+                + offs_n[None, :] * stride_B_cache_dstate,
+                B,
+                mask=mask_bc,
+            )
 
 
 def selective_state_update_replayssm_spec(
@@ -357,7 +447,7 @@ def selective_state_update_replayssm_spec(
     Each sequence first replays the `prev_num_accepted_tokens[slot]` ring
     entries starting at `ring_start[slot]` onto its checkpoint `state`,
     stores that state as the new checkpoint when `prev + seqlen` exceeds
-    `max_window = ring_len - max_seqlen`, then verifies its tokens in chunks and
+    `max_window = ring_len - max_seqlen`, then verifies its tokens and
     appends them to the ring after the replayed entries.
 
     Args:
