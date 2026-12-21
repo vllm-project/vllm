@@ -24,7 +24,6 @@ def layer_attn_metadata(attn_metadata: Any, layer_name: str | None) -> Any:
 class StepDecision:
     use_specialized: bool
     reason: str = ""
-    num_rows: int = 1
     block_table: torch.Tensor | None = None
     slot_mapping: torch.Tensor | None = None
     seq_lens: torch.Tensor | None = None
@@ -32,22 +31,14 @@ class StepDecision:
 
 def decide_step(
     *,
-    config,
     input_ids: torch.Tensor | None,
     positions: torch.Tensor | None,
     intermediate_tensors: object | None,
     inputs_embeds: torch.Tensor | None,
     metadata: object,
-    layer_name: str | None,
-    slot_mapping: torch.Tensor | None = None,
+    slot_mapping: torch.Tensor | None,
 ) -> StepDecision:
-    layer_metadata = layer_attn_metadata(metadata, layer_name)
-    num_decodes = getattr(layer_metadata, "num_decodes", None)
-    num_prefills = getattr(layer_metadata, "num_prefills", None)
-    if not isinstance(num_decodes, int) or num_decodes not in config.widths:
-        return StepDecision(False, f"num_decodes={num_decodes}")
-    if num_prefills not in (0,):
-        return StepDecision(False, f"num_prefills={num_prefills}")
+    layer_metadata = metadata
     if input_ids is None:
         return StepDecision(False, "input_ids_missing")
     if positions is None:
@@ -60,28 +51,27 @@ def decide_step(
         return StepDecision(False, f"input_ids_dtype={input_ids.dtype}")
     if positions.dtype != torch.int64:
         return StepDecision(False, f"positions_dtype={positions.dtype}")
-    if input_ids.numel() != num_decodes:
+    if input_ids.shape != (1,) or not input_ids.is_contiguous():
         return StepDecision(False, f"token_count={input_ids.numel()}")
-    if positions.numel() != num_decodes:
+    if positions.shape != (1,) or not positions.is_contiguous():
         return StepDecision(False, f"position_count={positions.numel()}")
     if getattr(layer_metadata, "max_query_len", None) != 1:
         return StepDecision(
             False, f"max_query_len={getattr(layer_metadata, 'max_query_len', None)}"
         )
-    if getattr(layer_metadata, "num_actual_tokens", None) != num_decodes:
+    if getattr(layer_metadata, "num_actual_tokens", None) != 1:
         return StepDecision(
             False,
             f"num_actual_tokens={getattr(layer_metadata, 'num_actual_tokens', None)}",
         )
     block_table = getattr(layer_metadata, "block_table", None)
-    if slot_mapping is None:
-        slot_mapping = getattr(layer_metadata, "slot_mapping", None)
     seq_lens = getattr(layer_metadata, "seq_lens", None)
     if (
         block_table is None
         or block_table.dtype != torch.int32
         or block_table.dim() != 2
-        or block_table.size(0) != num_decodes
+        or block_table.size(0) != 1
+        or block_table.size(1) == 0
         or not block_table.is_contiguous()
     ):
         return StepDecision(False, "block_table_invalid")
@@ -89,7 +79,8 @@ def decide_step(
         slot_mapping is None
         or slot_mapping.dtype != torch.int64
         or slot_mapping.dim() != 1
-        or slot_mapping.numel() != num_decodes
+        or slot_mapping.numel() != 1
+        or not slot_mapping.is_contiguous()
     ):
         return StepDecision(False, "slot_mapping_invalid")
     if slot_mapping.device.type == "cpu":
@@ -100,22 +91,17 @@ def decide_step(
         seq_lens is None
         or seq_lens.dtype != torch.int32
         or seq_lens.dim() != 1
-        or seq_lens.numel() != num_decodes
+        or seq_lens.numel() != 1
+        or not seq_lens.is_contiguous()
     ):
         return StepDecision(False, "seq_lens_invalid")
-    seq_lens_cpu = getattr(layer_metadata, "seq_lens_cpu", None)
-    if seq_lens_cpu is None and seq_lens.device.type == "cpu":
-        seq_lens_cpu = seq_lens
-    seq_len_gate: int | None
-    if seq_lens_cpu is not None:
-        seq_len_gate = int(seq_lens_cpu[:num_decodes].min().item())
-    else:
-        seq_len_gate = getattr(layer_metadata, "max_seq_len", None)
-    if isinstance(seq_len_gate, int) and seq_len_gate < config.min_seq_len:
-        return StepDecision(False, f"seq_len={seq_len_gate}")
+    if any(
+        tensor.device != input_ids.device
+        for tensor in (positions, block_table, slot_mapping, seq_lens)
+    ):
+        return StepDecision(False, "device_mismatch")
     return StepDecision(
         True,
-        num_rows=num_decodes,
         block_table=block_table,
         slot_mapping=slot_mapping,
         seq_lens=seq_lens,

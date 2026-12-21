@@ -1586,7 +1586,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens_after_padding = max(num_tokens, batch_desc.num_tokens)
         assert num_tokens > 0
         is_padding = self.input_buffers.is_padding[:num_tokens_after_padding]
-        if envs.VLLM_MOE_SKIP_PADDING or self.model_state.requires_padding_mask:
+        if envs.VLLM_MOE_SKIP_PADDING:
             is_padding[:num_tokens].fill_(False)
             is_padding[num_tokens:].fill_(True)
 
@@ -2008,7 +2008,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if batch_req_state is not None:
             num_toks = batch_req_state.num_tokens
-            if not self.model_state.allow_full_decode_cudagraph(batch_req_state):
+            if not self.model_state.allow_full_decode_cudagraph(
+                batch_req_state, self.req_states
+            ):
                 # Exclude decode graphs while retaining token-keyed stock graphs.
                 uniform_tok_count = None
                 max_query_len = None
@@ -2034,6 +2036,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
+
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -2498,10 +2501,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
             cudagraph_stats=cudagraph_stats,
         )
-        take_async_output_check = getattr(self.model, "take_async_output_check", None)
-        output_ready_callback = (
-            take_async_output_check() if callable(take_async_output_check) else None
-        )
         pending_aux_output = None
         if self.aux_output_connector is not None:
             pending_aux_output = self.aux_output_connector.prepare_output(
@@ -2522,7 +2521,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
-            output_ready_callback=output_ready_callback,
             take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
@@ -2624,7 +2622,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # The output copy was enqueued before the drafter's KV writes.
             async_output.wait_for_stream(self.main_stream)
 
-        return self.kv_connector.add_kv_checksums(async_output)
+        output = self.model_state.wrap_async_output(async_output)
+        return self.kv_connector.add_kv_checksums(output)
 
     def _get_num_drafted_and_verified(
         self, input_batch: InputBatch

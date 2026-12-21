@@ -106,7 +106,8 @@ __device__ __forceinline__ void grid_barrier(unsigned* count,
 // Copies the watchdog flag to host memory (one thread, after the step's last
 // barrier).
 __device__ __forceinline__ void mk_status(unsigned* status, unsigned* count) {
-  if (status && blockIdx.x == 0 && threadIdx.x == 0)
+  if (status && blockIdx.x == 0 && threadIdx.x == 0 &&
+      load_dev_scalar(count + 1))
     __hip_atomic_store(status, load_dev_scalar(count + 1), __ATOMIC_RELAXED,
                        __HIP_MEMORY_SCOPE_SYSTEM);
 }

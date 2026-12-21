@@ -5,11 +5,11 @@
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-import torch
-
 from .runtime import DecodeConfig
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.v1.worker.gpu.model_states.interface import ModelState
 
     from .runtime.decode import SpecializedDecode
@@ -41,28 +41,3 @@ class SpecializedDecodeMixin:
         from .model_state import Qwen3SpecializedDecodeModelState
 
         return Qwen3SpecializedDecodeModelState
-
-    def maybe_specialized_decode(
-        self,
-        input_ids: torch.Tensor | None,
-        positions: torch.Tensor,
-        intermediate_tensors=None,
-        inputs_embeds: torch.Tensor | None = None,
-        **kwargs,
-    ):
-        decode = self.specialized_decode
-        if decode is None:
-            return None
-        return decode.maybe_forward(
-            input_ids,
-            positions,
-            intermediate_tensors=intermediate_tensors,
-            inputs_embeds=inputs_embeds,
-            **kwargs,
-        )
-
-    def take_async_output_check(self) -> Callable[[], None] | None:
-        decode = self.specialized_decode
-        if decode is None:
-            return None
-        return decode.take_output_check()

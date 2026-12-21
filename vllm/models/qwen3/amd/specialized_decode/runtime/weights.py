@@ -135,6 +135,8 @@ def final_norm(owner, keep: list[torch.Tensor]) -> torch.Tensor:
 
 def rope_cache(owner, keep: list[torch.Tensor]) -> torch.Tensor:
     rope = owner.model.layers[0].self_attn.rotary_emb
+    if not rope.is_neox_style or rope.rotary_dim != _head_dim(owner.config):
+        raise ValueError("Qwen3 MonoKernel requires full NeoX rotary embeddings")
     cache = rope.cos_sin_cache
     if cache.dtype != torch.bfloat16 or not cache.is_contiguous():
         cache = cache.to(torch.bfloat16).contiguous()

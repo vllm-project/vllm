@@ -27,6 +27,7 @@ from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
 if TYPE_CHECKING:
+    from vllm.v1.outputs import AsyncModelRunnerOutput
     from vllm.v1.worker.gpu.model_runner import BatchReqState
 
 
@@ -52,9 +53,6 @@ class ModelState(ABC):
     """Whether the positions this state prepares depend on encoder outputs.
     Only the first PP stage runs the encoder, so later stages take the
     positions from it."""
-
-    requires_padding_mask: bool = False
-    """Whether the forward consumes the runner's per-token padding mask."""
 
     def __init__(
         self,
@@ -145,9 +143,16 @@ class ModelState(ABC):
     def apply_staged_writes(self) -> None:
         return None
 
-    def allow_full_decode_cudagraph(self, batch: "BatchReqState") -> bool:
-        """Whether the batch may use the uniform FULL decode graph."""
+    def allow_full_decode_cudagraph(
+        self, batch: "BatchReqState", req_states: RequestState
+    ) -> bool:
+        """Whether the batch may use the uniform full decode graph."""
         return True
+
+    def wrap_async_output(
+        self, output: "AsyncModelRunnerOutput"
+    ) -> "AsyncModelRunnerOutput":
+        return output
 
     def release_profiling_kv_cache(self) -> None:
         """Drop model-owned bindings after the throwaway graphs are released."""

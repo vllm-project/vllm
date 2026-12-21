@@ -7,14 +7,15 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <limits>
 #include <optional>
 #include <unordered_map>
 #include <vector>
 
-#include "rocm/ops_stable.h"
+#include "rocm/ops.h"
 #include "torch_utils.h"
 
-#include "vllm/models/qwen3/amd/specialized_decode/mono/dense_vllm.hip"
+#include "qwen3_dense/dense_vllm.hip"
 
 using torch::headeronly::ScalarType;
 
@@ -115,13 +116,13 @@ void check_vector_descriptor(const torch::stable::Tensor& tensor,
 
 }  // namespace
 
-int64_t qwen3_dense_create(const torch::stable::Tensor& matrix_ptrs,
-                           const torch::stable::Tensor& row_stride_vecs,
-                           const torch::stable::Tensor& norm_ptrs,
-                           const torch::stable::Tensor& embed,
-                           const torch::stable::Tensor& out_norm,
-                           const torch::stable::Tensor& rope_cache,
-                           int64_t max_pos) {
+int64_t qwen3_dense_create_v2(const torch::stable::Tensor& matrix_ptrs,
+                              const torch::stable::Tensor& row_stride_vecs,
+                              const torch::stable::Tensor& norm_ptrs,
+                              const torch::stable::Tensor& embed,
+                              const torch::stable::Tensor& out_norm,
+                              const torch::stable::Tensor& rope_cache,
+                              int64_t max_pos, bool int8_weights) {
   const int64_t n_layers = matrix_ptrs.size(0);
   STD_TORCH_CHECK(n_layers > 0, "Qwen3 dense decode needs at least one layer");
   check_descriptor_tensor(matrix_ptrs, "matrix_ptrs", n_layers, 7);
@@ -136,7 +137,10 @@ int64_t qwen3_dense_create(const torch::stable::Tensor& matrix_ptrs,
   check_bf16_contiguous(rope_cache, "rope_cache");
   check_same_device(rope_cache, device, "rope_cache");
   STD_TORCH_CHECK(rope_cache.dim() == 2, "rope_cache must be rank-2");
-  STD_TORCH_CHECK(max_pos > 0, "max_pos must be positive");
+  STD_TORCH_CHECK(max_pos > 0 && max_pos <= rope_cache.size(0) &&
+                      max_pos <= mk_vllm_dense_max_ctx() &&
+                      rope_cache.size(1) == mk_dense_impl::kDim,
+                  "invalid Qwen3 RoPE cache shape or context limit");
 
   const auto* matrix_ptrs_acc = matrix_ptrs.const_data_ptr<int64_t>();
   const auto* row_stride_acc = row_stride_vecs.const_data_ptr<int64_t>();
@@ -171,7 +175,7 @@ int64_t qwen3_dense_create(const torch::stable::Tensor& matrix_ptrs,
   mk_vllm_dense* raw = mk_vllm_dense_create(
       static_cast<int>(n_layers), layers.data(), embed.const_data_ptr(),
       out_norm.const_data_ptr<float>(), rope_cache.const_data_ptr(),
-      static_cast<int>(max_pos), err, sizeof(err), stream);
+      static_cast<int>(max_pos), err, sizeof(err), stream, int8_weights);
   STD_TORCH_CHECK(raw != nullptr,
                   "Qwen3 RDNA dense specialized decode create failed: ", err);
 
@@ -182,14 +186,19 @@ int64_t qwen3_dense_create(const torch::stable::Tensor& matrix_ptrs,
   return handle;
 }
 
-int64_t qwen3_dense_bind(int64_t handle, const torch::stable::Tensor& key_ptrs,
-                         const torch::stable::Tensor& value_ptrs,
-                         int64_t block_size, int64_t num_blocks) {
+int64_t qwen3_dense_bind_v2(int64_t handle,
+                            const torch::stable::Tensor& key_ptrs,
+                            const torch::stable::Tensor& value_ptrs,
+                            int64_t block_size, int64_t num_blocks,
+                            bool rdna_kv) {
   DenseState state = lookup_qwen3_dense(handle);
   check_vector_descriptor(key_ptrs, "key_ptrs", state->n_layers);
   check_vector_descriptor(value_ptrs, "value_ptrs", state->n_layers);
   STD_TORCH_CHECK(block_size > 0, "block_size must be positive");
-  STD_TORCH_CHECK(num_blocks > 0, "num_blocks must be positive");
+  STD_TORCH_CHECK(
+      num_blocks > 0 &&
+          num_blocks <= std::numeric_limits<int>::max() / block_size,
+      "KV slots exceed the supported index range");
 
   const auto* key_ptrs_acc = key_ptrs.const_data_ptr<int64_t>();
   const auto* value_ptrs_acc = value_ptrs.const_data_ptr<int64_t>();
@@ -201,7 +210,7 @@ int64_t qwen3_dense_bind(int64_t handle, const torch::stable::Tensor& key_ptrs,
   }
   return mk_vllm_dense_bind(
       state.get(), key_ptr_values.data(), value_ptr_values.data(),
-      static_cast<int>(block_size), static_cast<int>(num_blocks));
+      static_cast<int>(block_size), static_cast<int>(num_blocks), rdna_kv);
 }
 
 int64_t qwen3_dense_launch(

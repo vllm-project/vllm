@@ -13,7 +13,7 @@ from vllm.forward_context import get_forward_context
 from vllm.platforms import current_platform
 
 from . import backend
-from .cache import KVCacheBinding, gather_kv_bindings
+from .cache import KVCacheBinding, cache_backend, gather_kv_bindings
 from .guards import decide_step, layer_attn_metadata
 from .weights import _head_dim, build_layer_bindings, final_norm, rope_cache
 
@@ -34,8 +34,7 @@ class SpecializedDecode:
         self._kv_signature = None
         self._out = None
         self._steps = 0
-        self._pending_output_check = False
-        self._stock_decode_request = False
+        self._eager_step_eligible = False
         self._create()
 
     def _check_lib_shape(self) -> None:
@@ -73,7 +72,15 @@ class SpecializedDecode:
     def _create(self) -> None:
         model = self.owner.model
         model_config = self.owner.config
-        decode_config = self.config
+        backends = {cache_backend(layer.self_attn.attn) for layer in model.layers}
+        if (
+            len(model.layers) != self.config.num_hidden_layers
+            or len(backends) != 1
+            or None in backends
+        ):
+            raise ValueError(
+                "Qwen3 MonoKernel requires 28 layers with one compatible ROCm backend"
+            )
         layers = build_layer_bindings(self.owner, self.config.qk_norm, self._keep)
         norm = final_norm(self.owner, self._keep)
         rope = rope_cache(self.owner, self._keep)
@@ -83,15 +90,18 @@ class SpecializedDecode:
         if not embed.is_contiguous():
             embed = embed.contiguous()
             self._keep.append(embed)
+        if self.owner.vllm_config.model_config.max_model_len > rope.shape[0]:
+            raise ValueError("Qwen3 MonoKernel max_model_len exceeds the RoPE cache")
         self._handle = backend.create(
             layers=layers,
             embed=embed,
             out_norm=norm,
             rope_cache=rope,
-            max_pos=rope.shape[0],
+            max_pos=min(rope.shape[0], backend.max_ctx()),
+            int8_weights=self.config.int8_weights,
         )
         self._out = torch.empty(
-            (decode_config.max_rows, model_config.hidden_size),
+            (1, model_config.hidden_size),
             dtype=torch.bfloat16,
             device=embed.device,
         )
@@ -103,6 +113,7 @@ class SpecializedDecode:
             binding.value_ptrs,
             binding.block_size,
             binding.num_blocks,
+            binding.rdna_kv,
         )
 
     def _bind(self, bindings: KVCacheBinding) -> bool:
@@ -113,8 +124,10 @@ class SpecializedDecode:
             bindings.value_ptrs,
             bindings.block_size,
             bindings.num_blocks,
+            bindings.rdna_kv,
         )
         if rc:
+            self.close()
             return False
         self._kv_binding = bindings
         self._kv_signature = self._binding_signature(bindings)
@@ -125,6 +138,8 @@ class SpecializedDecode:
         self._kv_signature = None
 
     def bind_caches(self) -> None:
+        if self._handle is None or self._out is None:
+            raise RuntimeError("Qwen3 MonoKernel cannot bind KV to a closed handle")
         kv0 = self.owner.model.layers[0].self_attn.attn.kv_cache
         if not isinstance(kv0, torch.Tensor) or kv0.numel() == 0:
             raise RuntimeError(
@@ -135,6 +150,7 @@ class SpecializedDecode:
             self.owner.model,
             self.owner.config.num_key_value_heads,
             _head_dim(self.owner.config),
+            expected_device=self._out.device,
         )
         if bindings is None:
             raise RuntimeError(
@@ -159,6 +175,9 @@ class SpecializedDecode:
                 "Qwen3 RDNA dense specialized decode initialization failed: bind_failed"
             )
 
+    def prepare_eager_step(self, eligible: bool) -> None:
+        self._eager_step_eligible = eligible
+
     def maybe_forward(
         self,
         input_ids,
@@ -167,6 +186,11 @@ class SpecializedDecode:
         inputs_embeds=None,
         **kwargs,
     ):
+        if not self.config.full_decode_graph:
+            eligible = self._eager_step_eligible
+            self._eager_step_eligible = False
+            if not eligible:
+                return None
         context = get_forward_context()
         metadata = context.attn_metadata
         layer_name = self.owner.model.layers[0].self_attn.attn.layer_name
@@ -190,62 +214,42 @@ class SpecializedDecode:
             ):
                 raise RuntimeError("Qwen3 RDNA dense graph capture launch failed")
             return self._out
-        num_prefills = getattr(layer_metadata, "num_prefills", 0)
-        num_decodes = getattr(layer_metadata, "num_decodes", 0)
-        if num_prefills:
-            self._stock_decode_request = False
-        if self._stock_decode_request:
-            return None
         decision = decide_step(
-            config=self.config,
             input_ids=input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
-            metadata=metadata,
-            layer_name=layer_name,
+            metadata=layer_metadata,
             slot_mapping=slot_mapping,
         )
         if not decision.use_specialized:
-            if num_decodes == 1 and num_prefills == 0:
-                self._stock_decode_request = True
             return None
-        if self._kv_signature is None:
-            self.bind_caches()
-        assert input_ids.dtype == torch.int32 and positions.dtype == torch.int64
-        assert self._handle is not None and self._out is not None
+        assert input_ids is not None and positions is not None
+        if self._handle is None or self._kv_signature is None:
+            raise RuntimeError("Qwen3 MonoKernel eager decode before KV binding")
+        assert self._out is not None
         assert decision.block_table is not None
         assert decision.slot_mapping is not None
         assert decision.seq_lens is not None
-        out = self._out[: decision.num_rows]
-        for row in range(decision.num_rows):
-            rc = backend.launch(
-                self._handle,
-                input_ids[row : row + 1],
-                positions[row : row + 1],
-                decision.block_table[row : row + 1],
-                decision.slot_mapping[row : row + 1],
-                decision.seq_lens[row : row + 1],
-                out[row : row + 1],
-            )
-            if rc:
-                raise RuntimeError("Qwen3 RDNA dense specialized decode launch failed")
-        self._pending_output_check = True
+        if backend.launch(
+            self._handle,
+            input_ids,
+            positions,
+            decision.block_table,
+            decision.slot_mapping,
+            decision.seq_lens,
+            self._out,
+        ):
+            raise RuntimeError("Qwen3 RDNA dense specialized decode launch failed")
         self._steps += 1
-        return out
+        return self._out
 
-    def _check_status(self) -> None:
+    def check_status(self) -> None:
         if self._handle is not None and (status := backend.status(self._handle)):
             raise RuntimeError(
                 "Qwen3 RDNA dense specialized decode reported native failure "
                 f"(status={status})"
             )
-
-    def take_output_check(self):
-        if not self._pending_output_check:
-            return None
-        self._pending_output_check = False
-        return self._check_status
 
     def close(self) -> None:
         if self._handle is not None:

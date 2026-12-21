@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import dataclasses
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
 from vllm.models.qwen3.amd.specialized_decode.hooks import SpecializedDecodeMixin
+from vllm.models.qwen3.amd.specialized_decode.model_state import _Qwen3DecodeOutput
 from vllm.models.qwen3.amd.specialized_decode.runtime import (
     DecodeConfig,
     specialized_decode_config,
@@ -18,7 +22,6 @@ from vllm.models.qwen3.amd.specialized_decode.runtime.decode import (
     SpecializedDecode,
 )
 from vllm.models.qwen3.amd.specialized_decode.runtime.guards import (
-    StepDecision,
     decide_step,
 )
 from vllm.models.qwen3.amd.specialized_decode.runtime.weights import (
@@ -26,6 +29,10 @@ from vllm.models.qwen3.amd.specialized_decode.runtime.weights import (
     _row_major_bf16,
     build_layer_bindings,
 )
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.worker.gpu import async_utils
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
+from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 
 def test_stock_decode_does_not_advertise_specialized_model_state():
@@ -123,14 +130,6 @@ def _make_vllm_config(
     )
 
 
-def _row_config(max_rows: int) -> DecodeConfig:
-    return DecodeConfig(
-        max_rows=max_rows,
-        widths=tuple(range(1, max_rows + 1)),
-        max_num_seqs=max_rows,
-    )
-
-
 def test_specialized_decode_config_disabled_when_monokernel_off():
     cfg = _make_vllm_config(monokernel=False)
     assert specialized_decode_config(cfg) is None
@@ -138,33 +137,35 @@ def test_specialized_decode_config_disabled_when_monokernel_off():
 
 def test_specialized_decode_config_accepts_qualified_rdna(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config()
     decode = specialized_decode_config(cfg)
     assert decode == DecodeConfig()
-    assert decode.widths == (1,)
 
 
-def test_specialized_decode_config_truncates_row_envelope_to_max_num_seqs(monkeypatch):
+def test_int8_requires_an_explicit_monokernel_option(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
-    cfg = _make_vllm_config(max_num_seqs=4)
-    decode = specialized_decode_config(cfg)
-    assert decode == DecodeConfig(max_num_seqs=4)
-    assert decode.widths == (1,)
-
-
-def test_specialized_decode_config_allows_large_max_num_seqs(monkeypatch):
-    monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
-    cfg = _make_vllm_config(max_num_seqs=9)
-    decode = specialized_decode_config(cfg)
-    assert decode == DecodeConfig(max_num_seqs=9)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
+    cfg = _make_vllm_config()
+    cfg.additional_config = {"qwen3_monokernel_weight_dtype": "int8"}
+    assert specialized_decode_config(cfg).int8_weights
+    cfg.kernel_config.monokernel = False
+    with pytest.raises(ValueError, match="requires --monokernel"):
+        specialized_decode_config(cfg)
 
 
 def test_specialized_decode_config_rejects_non_rdna(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: False)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: False,
+    )
     cfg = _make_vllm_config()
     with pytest.raises(ValueError, match="requires gfx1151"):
         specialized_decode_config(cfg)
@@ -172,7 +173,10 @@ def test_specialized_decode_config_rejects_non_rdna(monkeypatch):
 
 def test_specialized_decode_config_rejects_quantized_weights(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config(quant_config=object())
     with pytest.raises(ValueError, match="does not support quantized weights"):
         specialized_decode_config(cfg)
@@ -180,7 +184,10 @@ def test_specialized_decode_config_rejects_quantized_weights(monkeypatch):
 
 def test_specialized_decode_config_rejects_unqualified_graph_mode(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config(enforce_eager=False)
     with pytest.raises(ValueError, match="requires eager execution, uncompiled"):
         specialized_decode_config(cfg)
@@ -200,7 +207,10 @@ def test_specialized_decode_config_requires_one_full_graph_row(
     from vllm.config.compilation import CompilationConfig
 
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config(enforce_eager=False, max_num_seqs=max_num_seqs)
     cfg.compilation_config = CompilationConfig(
         mode=mode,
@@ -218,7 +228,10 @@ def test_specialized_decode_config_requires_one_full_graph_row(
 
 def test_specialized_decode_config_rejects_attention_bias(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config(attention_bias=True)
     with pytest.raises(ValueError, match="requires bias-free attention projections"):
         specialized_decode_config(cfg)
@@ -226,7 +239,10 @@ def test_specialized_decode_config_rejects_attention_bias(monkeypatch):
 
 def test_specialized_decode_config_rejects_async_scheduling(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config(async_scheduling=True)
     with pytest.raises(ValueError, match="does not support async scheduling"):
         specialized_decode_config(cfg)
@@ -234,7 +250,10 @@ def test_specialized_decode_config_rejects_async_scheduling(monkeypatch):
 
 def test_specialized_decode_config_rejects_prefix_caching(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config(enable_prefix_caching=True)
     with pytest.raises(ValueError, match="does not support prefix caching"):
         specialized_decode_config(cfg)
@@ -242,7 +261,10 @@ def test_specialized_decode_config_rejects_prefix_caching(monkeypatch):
 
 def test_specialized_decode_config_rejects_kv_transfer(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config(kv_transfer_config=object())
     with pytest.raises(ValueError, match="does not support KV transfer or rebinding"):
         specialized_decode_config(cfg)
@@ -250,7 +272,10 @@ def test_specialized_decode_config_rejects_kv_transfer(monkeypatch):
 
 def test_specialized_decode_config_rejects_weight_offload(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config(cpu_offload_gb=1.0)
     with pytest.raises(ValueError, match="does not support weight offloading"):
         specialized_decode_config(cfg)
@@ -258,7 +283,10 @@ def test_specialized_decode_config_rejects_weight_offload(monkeypatch):
 
 def test_specialized_decode_config_rejects_wrong_model_shape(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config()
     cfg.model_config.hf_config.get_text_config = lambda: SimpleNamespace(
         qk_norm=True,
@@ -278,7 +306,10 @@ def test_specialized_decode_config_rejects_wrong_model_shape(monkeypatch):
 
 def test_specialized_decode_config_rejects_noncausal_attention(monkeypatch):
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
-    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1151", lambda: True)
+    monkeypatch.setattr(
+        "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
+        lambda: True,
+    )
     cfg = _make_vllm_config()
     cfg.model_config.hf_config.get_text_config = lambda: SimpleNamespace(
         qk_norm=True,
@@ -296,336 +327,103 @@ def test_specialized_decode_config_rejects_noncausal_attention(monkeypatch):
         specialized_decode_config(cfg)
 
 
-def test_decide_step_accepts_one_token_decode():
-    config = DecodeConfig()
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_prefills=0,
-        num_actual_tokens=1,
-        max_query_len=1,
-        block_table=torch.zeros((1, 8), dtype=torch.int32),
-        slot_mapping=torch.tensor([33], dtype=torch.int64),
-        seq_lens=torch.tensor([34], dtype=torch.int32),
+def _metadata(width=1, query_len=1, columns=8):
+    from vllm.v1.attention.backends.rocm_attn import RocmAttentionMetadata
+
+    return RocmAttentionMetadata(
+        num_actual_tokens=width,
+        max_query_len=query_len,
+        max_seq_len=34,
+        query_start_loc=torch.arange(width + 1, dtype=torch.int32),
+        seq_lens=torch.full((width,), 34, dtype=torch.int32),
+        block_table=torch.zeros((width, columns), dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("single", ""),
+        ("missing_slots", "slot_mapping_invalid"),
+        ("padding", "slot_mapping=-1"),
+        ("missing_positions", "positions_missing"),
+        ("empty_table", "block_table_invalid"),
+        ("wide_decode", "token_count=2"),
+        ("multi_token_query", "max_query_len=2"),
+        ("bad_dtype", "input_ids_dtype=torch.int64"),
+        ("bad_position_dtype", "positions_dtype=torch.int32"),
+        ("bad_stride", "block_table_invalid"),
+        ("missing_metadata", "max_query_len=None"),
+        ("embeddings", "inputs_embeds_present"),
+    ],
+)
+def test_eager_tensor_contract(case, reason):
+    width = 2 if case == "wide_decode" else 1
+    metadata = _metadata(
+        width,
+        2 if case == "multi_token_query" else 1,
+        0 if case == "empty_table" else 8,
+    )
+    if case == "bad_stride":
+        metadata.block_table = torch.zeros((1, 16), dtype=torch.int32)[:, ::2]
     decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.tensor([33], dtype=torch.int64),
+        input_ids=torch.zeros(
+            width, dtype=torch.int64 if case == "bad_dtype" else torch.int32
+        ),
+        positions=None
+        if case == "missing_positions"
+        else torch.zeros(
+            width, dtype=torch.int32 if case == "bad_position_dtype" else torch.int64
+        ),
         intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
+        inputs_embeds=torch.zeros((1, 2048)) if case == "embeddings" else None,
+        metadata=None if case == "missing_metadata" else metadata,
+        slot_mapping=None
+        if case == "missing_slots"
+        else torch.full((width,), -1 if case == "padding" else 33, dtype=torch.int64),
     )
-    assert decision.use_specialized
-    assert decision.num_rows == 1
-    assert decision.block_table is metadata.block_table
-    assert decision.slot_mapping is metadata.slot_mapping
-    assert decision.seq_lens is metadata.seq_lens
+    assert decision.reason == reason
+    assert decision.use_specialized == (not reason)
 
 
-def test_decide_step_rejects_bad_block_table():
-    config = DecodeConfig()
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_prefills=0,
-        num_actual_tokens=1,
-        max_query_len=1,
-        block_table=torch.zeros((1, 8), dtype=torch.int64),
-        slot_mapping=torch.zeros((1,), dtype=torch.int64),
-        seq_lens=torch.ones((1,), dtype=torch.int32),
-    )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert not decision.use_specialized
-    assert decision.reason == "block_table_invalid"
+def test_request_routing_uses_original_prompt_with_preemption_and_slot_reuse():
+    import numpy as np
 
-
-def test_decide_step_accepts_runtime_line_rocm_metadata():
-    config = DecodeConfig()
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_prefills=0,
-        num_actual_tokens=1,
-        max_query_len=1,
-        block_table=torch.zeros((1, 8), dtype=torch.int32),
-        query_start_loc=torch.tensor([0, 1], dtype=torch.int32),
-        seq_lens=torch.tensor([34], dtype=torch.int32),
-        slot_mapping=torch.tensor([33], dtype=torch.int64),
+    from vllm.models.qwen3.amd.specialized_decode.model_state import (
+        is_native_decode_batch,
     )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.tensor([33], dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert decision.use_specialized
-    assert decision.block_table is metadata.block_table
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
 
-
-def test_decide_step_rejects_runtime_line_prefill_metadata():
-    config = DecodeConfig()
-    metadata = SimpleNamespace(
-        num_decodes=0,
-        num_prefills=1,
-        num_actual_tokens=8,
-        max_query_len=8,
-        block_table=torch.zeros((1, 8), dtype=torch.int32),
-        query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
-        slot_mapping=torch.zeros((8,), dtype=torch.int64),
-        seq_lens=torch.ones((1,), dtype=torch.int32),
+    batch = BatchReqState(
+        req_ids=["a"],
+        num_scheduled_tokens=np.array([1]),
+        num_tokens=1,
+        num_draft_tokens_np=None,
+        idx_mapping_np=np.array([0]),
+        prefill_len_np=np.array([128]),
+        num_computed_prefill_tokens_np=np.array([128]),
+        is_prefilling_np=np.array([False]),
+        max_seq_len_np=None,
+        has_prefill=False,
+        prefill_runs_as_decode_np=None,
+        decode_graph_eligible=True,
     )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
+    # a resumed after previous generated tokens were added to its prefill.
+    requests = SimpleNamespace(
+        req_id_to_index={"a": 0, "b": 1}, prompt_len=SimpleNamespace(np=[32, 33])
     )
-    assert not decision.use_specialized
-    assert decision.reason == "num_decodes=0"
-
-
-def test_decide_step_rejects_pad_slot_mapping():
-    config = DecodeConfig()
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_prefills=0,
-        num_actual_tokens=1,
-        max_query_len=1,
-        block_table=torch.zeros((1, 8), dtype=torch.int32),
-        slot_mapping=torch.tensor([-1], dtype=torch.int64),
-        seq_lens=torch.ones((1,), dtype=torch.int32),
+    assert not is_native_decode_batch(batch, requests, 34)
+    single = batch._replace(req_ids=["b"], idx_mapping_np=np.array([1]))
+    assert is_native_decode_batch(single, requests, 34)
+    assert not is_native_decode_batch(single._replace(has_prefill=True), requests, 34)
+    assert not is_native_decode_batch(
+        batch._replace(req_ids=["a", "b"], num_tokens=2), requests, 34
     )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert not decision.use_specialized
-    assert decision.reason == "slot_mapping=-1"
-
-
-def test_decide_step_rejects_short_seq_len():
-    config = DecodeConfig()
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_prefills=0,
-        num_actual_tokens=1,
-        max_query_len=1,
-        block_table=torch.zeros((1, 8), dtype=torch.int32),
-        slot_mapping=torch.tensor([32], dtype=torch.int64),
-        seq_lens=torch.tensor([32], dtype=torch.int32),
-    )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.tensor([31], dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert not decision.use_specialized
-    assert decision.reason == "seq_len=32"
-
-
-def test_decide_step_rejects_missing_positions():
-    config = DecodeConfig()
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_prefills=0,
-        num_actual_tokens=1,
-        max_query_len=1,
-        block_table=torch.zeros((1, 8), dtype=torch.int32),
-        slot_mapping=torch.zeros((1,), dtype=torch.int64),
-        seq_lens=torch.ones((1,), dtype=torch.int32),
-    )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=None,
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert not decision.use_specialized
-    assert decision.reason == "positions_missing"
-
-
-def test_decide_step_accepts_batch2_decode():
-    config = _row_config(8)
-    metadata = SimpleNamespace(
-        num_decodes=2,
-        num_prefills=0,
-        num_actual_tokens=2,
-        max_query_len=1,
-        block_table=torch.zeros((2, 8), dtype=torch.int32),
-        slot_mapping=torch.tensor([33, 34], dtype=torch.int64),
-        seq_lens=torch.full((2,), 34, dtype=torch.int32),
-    )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((2,), dtype=torch.int32),
-        positions=torch.zeros((2,), dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert decision.use_specialized
-    assert decision.num_rows == 2
-
-
-def test_decide_step_accepts_batch4_decode():
-    config = _row_config(8)
-    metadata = SimpleNamespace(
-        num_decodes=4,
-        num_prefills=0,
-        num_actual_tokens=4,
-        max_query_len=1,
-        block_table=torch.zeros((4, 8), dtype=torch.int32),
-        slot_mapping=torch.tensor([33, 34, 35, 36], dtype=torch.int64),
-        seq_lens=torch.full((4,), 34, dtype=torch.int32),
-    )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((4,), dtype=torch.int32),
-        positions=torch.zeros((4,), dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert decision.use_specialized
-    assert decision.num_rows == 4
-
-
-def test_decide_step_rejects_batch9_decode():
-    config = _row_config(8)
-    metadata = SimpleNamespace(
-        num_decodes=9,
-        num_prefills=0,
-        num_actual_tokens=9,
-        max_query_len=1,
-        block_table=torch.zeros((9, 8), dtype=torch.int32),
-        slot_mapping=torch.arange(33, 42, dtype=torch.int64),
-        seq_lens=torch.full((9,), 34, dtype=torch.int32),
-    )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((9,), dtype=torch.int32),
-        positions=torch.zeros((9,), dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert not decision.use_specialized
-    assert decision.reason == "num_decodes=9"
-
-
-def test_decide_step_rejects_mixed_prefill_decode():
-    config = DecodeConfig()
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_prefills=1,
-        num_actual_tokens=2,
-        max_query_len=1,
-        block_table=torch.zeros((2, 8), dtype=torch.int32),
-        slot_mapping=torch.zeros((2,), dtype=torch.int64),
-        seq_lens=torch.ones((2,), dtype=torch.int32),
-    )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((2,), dtype=torch.int32),
-        positions=torch.zeros((2,), dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert not decision.use_specialized
-    assert decision.reason == "num_prefills=1"
-
-
-def test_decide_step_rejects_missing_metadata():
-    config = DecodeConfig()
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=None,
-        layer_name=None,
-    )
-    assert not decision.use_specialized
-    assert decision.reason == "num_decodes=None"
-
-
-def test_decide_step_rejects_wrong_input_id_dtype():
-    config = DecodeConfig()
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_prefills=0,
-        num_actual_tokens=1,
-        max_query_len=1,
-        block_table=torch.zeros((1, 8), dtype=torch.int32),
-        slot_mapping=torch.zeros((1,), dtype=torch.int64),
-        seq_lens=torch.ones((1,), dtype=torch.int32),
-    )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((1,), dtype=torch.int64),
-        positions=torch.zeros((1,), dtype=torch.int64),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert not decision.use_specialized
-    assert decision.reason == "input_ids_dtype=torch.int64"
-
-
-def test_decide_step_rejects_wrong_positions_dtype():
-    config = DecodeConfig()
-    metadata = SimpleNamespace(
-        num_decodes=1,
-        num_prefills=0,
-        num_actual_tokens=1,
-        max_query_len=1,
-        block_table=torch.zeros((1, 8), dtype=torch.int32),
-        slot_mapping=torch.zeros((1,), dtype=torch.int64),
-        seq_lens=torch.ones((1,), dtype=torch.int32),
-    )
-    decision = decide_step(
-        config=config,
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int32),
-        intermediate_tensors=None,
-        inputs_embeds=None,
-        metadata=metadata,
-        layer_name=None,
-    )
-    assert not decision.use_specialized
-    assert decision.reason == "positions_dtype=torch.int32"
+    assert is_native_decode_batch(single, requests, 34)
+    requests.req_id_to_index = {"c": 1}
+    assert not is_native_decode_batch(single, requests, 34)
+    requests.prompt_len.np[1] = 8
+    assert not is_native_decode_batch(single._replace(req_ids=["c"]), requests, 34)
 
 
 def test_row_major_bf16_accepts_padded_weight_without_copy():
@@ -827,179 +625,153 @@ def test_build_layer_bindings_rejects_projection_bias():
         build_layer_bindings(owner, True, [])
 
 
-def _executor_stub(off_reason: str):
-    executor = object.__new__(SpecializedDecode)
-    executor.owner = SimpleNamespace(
+def test_rdna_binding_addresses_interleaved_values_without_copy():
+    kv = torch.zeros((3, 8, 16, 256), dtype=torch.bfloat16)
+    binding = gather_kv_bindings(
+        _make_kv_model(kv, backend_name="ROCM_RDNA_ATTN"), 8, 128
+    )
+    assert binding is not None and binding.rdna_kv
+    assert binding.key_ptrs == (kv.data_ptr(),)
+    assert binding.value_ptrs == (kv.data_ptr() + 256,)
+    assert binding.num_blocks == 3 and binding.block_size == 16
+    wrong_page = torch.empty((3, 8, 32, 256), dtype=torch.bfloat16)
+    assert (
+        gather_kv_bindings(
+            _make_kv_model(wrong_page, backend_name="ROCM_RDNA_ATTN"), 8, 128
+        )
+        is None
+    )
+    bad_stride = torch.empty((3, 16, 8, 256), dtype=torch.bfloat16).transpose(1, 2)
+    assert (
+        gather_kv_bindings(
+            _make_kv_model(bad_stride, backend_name="ROCM_RDNA_ATTN"), 8, 128
+        )
+        is None
+    )
+
+
+def test_eager_decode_resolves_its_layer_and_consumes_eligibility(monkeypatch):
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.models.qwen3.amd.specialized_decode.runtime import backend
+
+    owner = SimpleNamespace(
         model=SimpleNamespace(
             layers=[
                 SimpleNamespace(
-                    self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name=None))
+                    self_attn=SimpleNamespace(attn=SimpleNamespace(layer_name="layer0"))
                 )
             ]
-        ),
-        config=SimpleNamespace(hidden_size=2048),
-    )
-    executor.config = DecodeConfig()
-    executor._steps = 0
-    executor._pending_output_check = False
-    executor._stock_decode_request = False
-    executor._kv_signature = None
-    executor.bind_caches = lambda: None  # type: ignore[method-assign]
-    return executor
-
-
-def test_maybe_forward_raises_before_kv_cache_bind(monkeypatch):
-    executor = _executor_stub("kv_cache_unallocated")
-    monkeypatch.setattr(
-        "vllm.models.qwen3.amd.specialized_decode.runtime.decode.get_forward_context",
-        lambda: SimpleNamespace(attn_metadata=object(), slot_mapping={}),
-    )
-    monkeypatch.setattr(
-        "vllm.models.qwen3.amd.specialized_decode.runtime.decode.decide_step",
-        lambda **_: StepDecision(True),
-    )
-    executor.bind_caches = lambda: (_ for _ in ()).throw(
-        RuntimeError("kv_cache_unallocated")
-    )  # type: ignore[method-assign]
-    executor._handle = 1
-    executor._out = torch.zeros((8, 2048), dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="kv_cache_unallocated"):
-        executor.maybe_forward(
-            input_ids=torch.zeros((1,), dtype=torch.int32),
-            positions=torch.zeros((1,), dtype=torch.int64),
-        )
-
-
-def test_maybe_forward_raises_on_native_setup_failure(monkeypatch):
-    executor = _executor_stub("bind_failed:7")
-    executor.bind_caches = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
-        RuntimeError(
-            "Qwen3 RDNA dense specialized decode initialization failed: bind_failed:7"
         )
     )
-    executor._handle = 1
-    executor._out = torch.zeros((8, 2048), dtype=torch.bfloat16)
-    monkeypatch.setattr(
-        "vllm.models.qwen3.amd.specialized_decode.runtime.decode.get_forward_context",
-        lambda: SimpleNamespace(attn_metadata=object(), slot_mapping={}),
-    )
-    monkeypatch.setattr(
-        "vllm.models.qwen3.amd.specialized_decode.runtime.decode.decide_step",
-        lambda **_: StepDecision(True),
-    )
-    with pytest.raises(
-        RuntimeError,
-        match=(
-            "Qwen3 RDNA dense specialized decode initialization failed: bind_failed:7"
-        ),
-    ):
-        executor.maybe_forward(
-            input_ids=torch.zeros((1,), dtype=torch.int32),
-            positions=torch.zeros((1,), dtype=torch.int64),
-        )
-
-
-def test_maybe_forward_keeps_stock_decode_request_on_stock(monkeypatch):
-    executor = _executor_stub("ok")
-    executor._handle = 1
-    executor._out = torch.zeros((8, 2048), dtype=torch.bfloat16)
-    executor._kv_signature = ("bound",)
-
-    metadata = SimpleNamespace(num_prefills=0, num_decodes=1)
-    monkeypatch.setattr(
-        "vllm.models.qwen3.amd.specialized_decode.runtime.decode.get_forward_context",
-        lambda: SimpleNamespace(attn_metadata=metadata, slot_mapping={}),
-    )
-    decisions = iter(
-        (
-            StepDecision(False, "seq_len=32"),
-            StepDecision(False, "num_prefills=1"),
-            StepDecision(
-                True,
-                block_table=torch.zeros((1, 8), dtype=torch.int32),
-                slot_mapping=torch.tensor([33], dtype=torch.int64),
-                seq_lens=torch.tensor([34], dtype=torch.int32),
-            ),
-        )
-    )
-    monkeypatch.setattr(
-        "vllm.models.qwen3.amd.specialized_decode.runtime.decode.decide_step",
-        lambda **_: next(decisions),
-    )
-    monkeypatch.setattr(
-        "vllm.models.qwen3.amd.specialized_decode.runtime.decode.backend.launch",
-        lambda *args, **kwargs: 0,
+    decode = object.__new__(SpecializedDecode)
+    decode.owner = owner
+    decode.config = DecodeConfig()
+    decode._handle = 1
+    decode._kv_signature = ("bound",)
+    decode._out = torch.empty((1, 2048), dtype=torch.bfloat16)
+    decode._steps = 0
+    metadata = _metadata()
+    slot = torch.tensor([33], dtype=torch.int64)
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={"decoy": _metadata(width=2), "layer0": metadata},
+        slot_mapping={"decoy": torch.tensor([-1]), "layer0": slot},
     )
 
-    first = executor.maybe_forward(
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int64),
-    )
-    assert first is None
-    assert executor._stock_decode_request is True
-
-    second = executor.maybe_forward(
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int64),
-    )
-    assert second is None
-    assert executor._stock_decode_request is True
-
-    metadata.num_decodes = 0
-    metadata.num_prefills = 1
-    third = executor.maybe_forward(
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int64),
-    )
-    assert third is None
-    assert executor._stock_decode_request is False
-
-    metadata.num_decodes = 1
-    metadata.num_prefills = 0
-    fourth = executor.maybe_forward(
-        input_ids=torch.zeros((1,), dtype=torch.int32),
-        positions=torch.zeros((1,), dtype=torch.int64),
-    )
-    assert fourth.shape == (1, 2048)
-
-
-def test_maybe_forward_launches_per_row(monkeypatch):
-    executor = _executor_stub("ok")
-    executor._handle = 1
-    executor._out = torch.zeros((8, 2048), dtype=torch.bfloat16)
-    executor._kv_signature = ("bound",)
-    launches: list[tuple[int, int]] = []
-
-    monkeypatch.setattr(
-        "vllm.models.qwen3.amd.specialized_decode.runtime.decode.get_forward_context",
-        lambda: SimpleNamespace(
-            attn_metadata=SimpleNamespace(num_prefills=0, num_decodes=2),
-            slot_mapping={},
-        ),
-    )
-    monkeypatch.setattr(
-        "vllm.models.qwen3.amd.specialized_decode.runtime.decode.decide_step",
-        lambda **_: StepDecision(
-            True,
-            num_rows=2,
-            block_table=torch.zeros((2, 8), dtype=torch.int32),
-            slot_mapping=torch.tensor([33, 34], dtype=torch.int64),
-            seq_lens=torch.full((2,), 34, dtype=torch.int32),
-        ),
-    )
-
-    def record_launch(_handle, input_ids, positions, *_args):
-        launches.append((int(input_ids[0].item()), int(positions[0].item())))
+    def launch(handle, ids, positions, table, slots, seq_lens, out):
+        assert slots is slot and table is metadata.block_table
+        out.fill_(7)
         return 0
 
-    monkeypatch.setattr(
-        "vllm.models.qwen3.amd.specialized_decode.runtime.decode.backend.launch",
-        record_launch,
+    monkeypatch.setattr(backend, "launch", launch)
+    ids = torch.tensor([1], dtype=torch.int32)
+    positions = torch.tensor([33], dtype=torch.int64)
+    try:
+        with override_forward_context(context):
+            decode.prepare_eager_step(True)
+            result = decode.maybe_forward(ids, positions)
+            torch.testing.assert_close(result, torch.full_like(decode._out, 7))
+            assert decode.maybe_forward(ids, positions) is None
+            decode.prepare_eager_step(True)
+            decode._kv_signature = None
+            with pytest.raises(RuntimeError, match="before KV binding"):
+                decode.maybe_forward(ids, positions)
+            assert decode.maybe_forward(ids, positions) is None
+    finally:
+        decode._handle = None
+
+
+def _sampler_output(sampled, num_sampled):
+    fields = {f.name for f in dataclasses.fields(SamplerOutput)}
+    kw = {name: None for name in fields}
+    kw["sampled_token_ids"] = sampled
+    if "num_sampled" in fields:
+        kw["num_sampled"] = num_sampled
+    if "num_rejected" in fields:
+        kw["num_rejected"] = torch.zeros_like(num_sampled)
+    return SamplerOutput(**kw)
+
+
+def _patch_cpu_async(monkeypatch):
+    event = Mock()
+    monkeypatch.setattr(torch, "Event", lambda **kwargs: event)
+    monkeypatch.setattr(async_utils, "stream", lambda *args: nullcontext())
+    monkeypatch.setattr(async_utils, "async_copy_to_np", lambda x: x.numpy())
+    return event
+
+
+def test_native_status_runs_after_copy_sync(monkeypatch):
+    calls: list[str] = []
+    event = _patch_cpu_async(monkeypatch)
+    event.synchronize.side_effect = lambda: calls.append("sync")
+    main_stream = Mock()
+    copy_stream = Mock()
+    sampled = torch.tensor([[7]], dtype=torch.int64)
+    num_sampled = torch.tensor([1], dtype=torch.int32)
+
+    out = AsyncOutput(
+        ModelRunnerOutput(req_ids=["req"]),
+        _sampler_output(sampled, num_sampled),
+        num_sampled,
+        main_stream=main_stream,
+        copy_stream=copy_stream,
+        check_ep_fault=False,
+        pending_aux_output=None,
     )
 
-    out = executor.maybe_forward(
-        input_ids=torch.tensor([11, 12], dtype=torch.int32),
-        positions=torch.tensor([33, 34], dtype=torch.int64),
+    decode = Mock()
+    decode.check_status.side_effect = lambda: calls.append("check")
+    result = _Qwen3DecodeOutput(out, decode).get_output()
+
+    assert calls == ["sync", "check"]
+    assert result.sampled_token_ids == [[7]]
+
+
+def test_native_status_failure_drops_kv_salvage(monkeypatch):
+    _patch_cpu_async(monkeypatch)
+    main_stream = Mock()
+    copy_stream = Mock()
+    sampled = torch.tensor([[7]], dtype=torch.int64)
+    num_sampled = torch.tensor([1], dtype=torch.int32)
+    kv_connector_output = Mock()
+    kv_connector_output.is_empty.return_value = False
+    model_runner_output = ModelRunnerOutput(req_ids=["req"])
+    model_runner_output.kv_connector_output = kv_connector_output
+
+    out = AsyncOutput(
+        model_runner_output,
+        _sampler_output(sampled, num_sampled),
+        num_sampled,
+        main_stream=main_stream,
+        copy_stream=copy_stream,
+        check_ep_fault=False,
+        pending_aux_output=None,
     )
-    assert launches == [(11, 33), (12, 34)]
-    assert out.shape == (2, 2048)
+
+    decode = Mock()
+    decode.check_status.side_effect = RuntimeError("boom")
+    wrapped = _Qwen3DecodeOutput(out, decode)
+    with pytest.raises(RuntimeError, match="boom"):
+        wrapped.get_output()
+
+    assert wrapped.get_kv_connector_output() is None

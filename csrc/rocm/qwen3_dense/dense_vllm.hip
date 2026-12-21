@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-// Cooperative BF16 Qwen3-1.7B decode kernel for vLLM's paged KV cache.
+// Cooperative Qwen3-1.7B decode kernel for vLLM's paged KV cache.
 // One launch fuses embedding, the transformer layers, and final RMSNorm.
 // vLLM consumes the resulting hidden state for its LM head and sampler.
 // Derived from llama.cpp's src/megakernel/llama-bf16.hip.
@@ -53,7 +53,7 @@ using PackedInt8 = signed char __attribute__((ext_vector_type(8)));
 
 struct Layer {
   struct MatrixView {
-    const PackedInt8* data;
+    const void* data;
     uint32_t row_stride_vec;
     const float* scale;
   };
@@ -97,6 +97,7 @@ struct Args {
   float* part_acc;  // [kHeads][kMaxSplits][kDim]
   float* part_m;
   float* part_l;
+  bool rdna_kv;
   uint16_t* const* kcache;  // [layer] -> BF16 [cell][kv][dim]: vLLM's kv_cache[0]
   uint16_t* const* vcache;  // [layer] -> vLLM's kv_cache[1]
   unsigned* bar_count;
@@ -208,7 +209,7 @@ __device__ __forceinline__ float projection_dot(const Layer::MatrixView& W, int 
 #pragma unroll
       for (int r = 0; r < RG; r++) {
         const auto row = (unsigned)(rb * 32 + RG * g + r);
-        const PackedInt8 w = load_projection_weight(W.data + row * W.row_stride_vec + c);
+        const PackedInt8 w = load_projection_weight(static_cast<const PackedInt8*>(W.data) + row * W.row_stride_vec + c);
         float s = float(w[0]) * xa.x;
         s = __builtin_fmaf(float(w[1]), xa.y, s);
         s = __builtin_fmaf(float(w[2]), xa.z, s);
@@ -236,6 +237,63 @@ __device__ __forceinline__ float projection_dot(const Layer::MatrixView& W, int 
     if (lane / RG == g) res = mine;
   }
   return res * W.scale[rb * 32 + lane];
+}
+
+// W is row-major [M][K] BF16 (GGUF / ggml layout, K / 8 16-byte chunks per row), x = fp32
+// activations in LDS. Returns row 32 * rb + lane over chunks [c0, c1), a multiple of 32 chunks.
+// Rows go 4 at a time: the wave reads 512 contiguous bytes of each (lane l: chunk c0 + l + 32 j),
+// then a transpose-reduce leaves row r's sum in lanes 8 (r % 4) .. + 7 and lane l picks row l.
+__device__ __forceinline__ float bf16_dot(const Layer::MatrixView& W, int rb, int c0, int c1,
+                                          const float* x) {
+  constexpr int RG = 4, LPR = 32 / RG;
+  const int lane = threadIdx.x & 31;
+  float res = 0.f;
+#pragma unroll 1
+  for (int g = 0; g < 32 / RG; g++) {
+    const u4v* p = static_cast<const u4v*>(W.data) + (unsigned)(rb * 32 + RG * g) * W.row_stride_vec;
+    float acc[RG];
+#pragma unroll
+    for (int r = 0; r < RG; r++) acc[r] = 0.f;
+#pragma unroll 4
+    for (int c = c0 + lane; c < c1; c += 32) {
+      const float4 xa = *(const float4*)(x + 8 * c), xb = *(const float4*)(x + 8 * c + 4);
+#pragma unroll
+      for (int r = 0; r < RG; r++) {
+        const u4v w = load_projection_weight(p + (unsigned)r * W.row_stride_vec + c);
+        float s = bf16_lo(w.x) * xa.x;
+        s = __builtin_fmaf(bf16_hi(w.x), xa.y, s);
+        s = __builtin_fmaf(bf16_lo(w.y), xa.z, s);
+        s = __builtin_fmaf(bf16_hi(w.y), xa.w, s);
+        s = __builtin_fmaf(bf16_lo(w.z), xb.x, s);
+        s = __builtin_fmaf(bf16_hi(w.z), xb.y, s);
+        s = __builtin_fmaf(bf16_lo(w.w), xb.z, s);
+        s = __builtin_fmaf(bf16_hi(w.w), xb.w, s);
+        acc[r] += s;
+      }
+    }
+#pragma unroll
+    for (int n = RG / 2, off = 16; n >= 1; n >>= 1, off >>= 1) {
+      const bool hi = lane & off;
+#pragma unroll
+      for (int i = 0; i < n; i++) {
+        const float send = hi ? acc[i] : acc[i + n];
+        const float keep = hi ? acc[i + n] : acc[i];
+        acc[i] = keep + __shfl_xor(send, off);
+      }
+    }
+#pragma unroll
+    for (int off = LPR / 2; off >= 1; off >>= 1) acc[0] += __shfl_xor(acc[0], off);
+    const float mine = __shfl(acc[0], LPR * (lane % RG));
+    if (lane / RG == g) res = mine;
+  }
+  return res;
+}
+
+template <bool Int8>
+__device__ __forceinline__ float project(const Layer::MatrixView& weights, int row,
+                                         int first, int last, const float* input) {
+  if constexpr (Int8) return projection_dot(weights, row, first, last, input);
+  return bf16_dot(weights, row, first, last, input);
 }
 
 // Row block r of a stage is blockIdx.x + kGrid * r. Partials from the 8 waves are
@@ -296,14 +354,25 @@ __device__ __forceinline__ bool reduce_stored_from(float (*part)[32], float (&to
 // --------------------------------------------------------------- attention
 // vLLM's ROCm paged layout (PagedAttention.split_kv_cache), per block of bs = 2^block_shift positions:
 // K [kv head][dim / 8][slot][8], V [kv head][dim][slot]. A cell is block * bs + slot.
-__device__ __forceinline__ unsigned k_off(const Args& a, int cell, int kv, int d) {
+// RDNA uses [block, KV head, token, K|V]. The V base is already displaced
+// by one head dimension, so K and V use the same offset within their base.
+__device__ __forceinline__ size_t rdna_off(int cell, int head, int dim) {
+  constexpr int page = 16;
+  return ((size_t(cell / page) * kKV + head) * page + cell % page) *
+             (2 * kDim) +
+         dim;
+}
+
+__device__ __forceinline__ size_t k_off(const Args& a, int cell, int kv, int d) {
+  if (a.rdna_kv) return rdna_off(cell, kv, d);
   const int sh = a.block_shift, slot = cell & ((1 << sh) - 1);
-  return ((unsigned)(cell >> sh) << (sh + 10)) + ((unsigned)kv << (sh + 7)) + ((unsigned)(d >> 3) << (sh + 3)) +
+  return (size_t(cell >> sh) << (sh + 10)) + ((unsigned)kv << (sh + 7)) + ((unsigned)(d >> 3) << (sh + 3)) +
          (slot << 3) + (d & 7);
 }
-__device__ __forceinline__ unsigned v_off(const Args& a, int cell, int kv, int d) {
+__device__ __forceinline__ size_t v_off(const Args& a, int cell, int kv, int d) {
+  if (a.rdna_kv) return rdna_off(cell, kv, d);
   const int sh = a.block_shift, slot = cell & ((1 << sh) - 1);
-  return ((unsigned)(cell >> sh) << (sh + 10)) + ((unsigned)kv << (sh + 7)) + ((unsigned)d << sh) + slot;
+  return (size_t(cell >> sh) << (sh + 10)) + ((unsigned)kv << (sh + 7)) + ((unsigned)d << sh) + slot;
 }
 
 // The cache cell vLLM gave position p of this request: its block table maps blocks of
@@ -314,7 +383,7 @@ __device__ __forceinline__ int kv_cell(const Args& a, int p) {
 }
 
 
-// NeoX RoPE on one element (vLLM's Llama, HF head order): elements i and i + 64 rotate by angle
+// NeoX RoPE on one element (Qwen3, HF head order): elements i and i + 64 rotate by angle
 // i % 64. row[] is the head this element belongs to, staged in LDS by the caller.
 __device__ __forceinline__ float rope_neox(const AttnSmem& s, const float* row, float v, int i) {
   const float other = row[i ^ kRot];
@@ -461,6 +530,20 @@ __device__ void attention(const Args& a, Smem& sm, int layer, int pos, int conte
       const int tok0 = base + 8 * (t >> 7);
       if (tok0 < t1) {
         const int cell = s.blk[(base - t0) >> 4] + 8 * (t >> 7);
+        if (a.rdna_kv) {
+          // Adjacent lanes read adjacent head dimensions. Check each token
+          // before reading a partial page.
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            if (tok0 + e >= t1) break;
+            const float v = bf16_to_f32(vc[rdna_off(cell + e, g, hd)]);
+#pragma unroll
+            for (int h = 0; h < kQPK; ++h) {
+              acc[h] = __builtin_fmaf(s.p[h][tok0 + e - t0], v, acc[h]);
+            }
+          }
+          continue;
+        }
         const u4v vv = *(const u4v*)(vc + v_off(a, cell, g, hd));
         const unsigned vw[4] = {vv.x, vv.y, vv.z, vv.w};
         float pr[kQPK][8];
@@ -526,6 +609,7 @@ __host__ __device__ inline void attn_chunks(int ntok, int& nchunk, int& chunk) {
 }
 
 // ------------------------------------------------------------------ kernel
+template <bool Int8>
 __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, int context_len, int current_slot,
                                             int token, unsigned& my_gen) {
   const int t = threadIdx.x, lane = t & 31, wv = t >> 5;
@@ -557,7 +641,7 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
         const int rb = b0 + kProjectionGrid * r;
         const Layer::MatrixView& W = rb < kRbQ ? L.q : rb < kRbQ + kRbK ? L.k : L.v;
         const int lr = rb < kRbQ ? rb : rb < kRbQ + kRbK ? rb - kRbQ : rb - kRbQ - kRbK;
-        p[r][0] = has_rb(rb, kRbQKV) ? projection_dot(W, lr, wv * KCH, wv * KCH + KCH, sm.u.h.x) : 0.f;
+        p[r][0] = has_rb(rb, kRbQKV) ? project<Int8>(W, lr, wv * KCH, wv * KCH + KCH, sm.u.h.x) : 0.f;
       }
       float tot[1];
       int r;
@@ -582,7 +666,7 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
 #pragma unroll
       for (int r = 0; r < kKO; r++)
         p[r][0] = has_rb(b0 + kProjectionGrid * r, kRbH)
-                      ? projection_dot(L.o, b0 + kProjectionGrid * r, wv * KCH, wv * KCH + KCH, sm.u.h.x) : 0.f;
+                      ? project<Int8>(L.o, b0 + kProjectionGrid * r, wv * KCH, wv * KCH + KCH, sm.u.h.x) : 0.f;
       float tot[1];
       int r;
       if (reduce_partials(sm.u.h.part, p, tot, r) && has_rb(b0 + kProjectionGrid * r, kRbH))
@@ -605,9 +689,9 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
           if (b0 + kProjectionGrid * r >= kRbF) break;
         // separate streams for gate and up stream faster than one interleaved loop
         sm.u.h.part[(wv * kKGU + r) * 2][lane] =
-            projection_dot(L.gate, b0 + kProjectionGrid * r, wv * KCH, wv * KCH + KCH, sm.u.h.x);
+            project<Int8>(L.gate, b0 + kProjectionGrid * r, wv * KCH, wv * KCH + KCH, sm.u.h.x);
         sm.u.h.part[(wv * kKGU + r) * 2 + 1][lane] =
-            projection_dot(L.up, b0 + kProjectionGrid * r, wv * KCH, wv * KCH + KCH, sm.u.h.x);
+            project<Int8>(L.up, b0 + kProjectionGrid * r, wv * KCH, wv * KCH + KCH, sm.u.h.x);
       }
       if constexpr (kKGU <= kWaves) {
         float tot[2];
@@ -639,7 +723,7 @@ __device__ __forceinline__ void decode_step(const Args& a, Smem& sm, int pos, in
 #pragma unroll
       for (int r = 0; r < kKD; r++)
         p[r][0] = has_rb(b0 + kProjectionGrid * r, kRbH)
-                      ? projection_dot(L.down, b0 + kProjectionGrid * r, wv * KCF, wv * KCF + KCF, sm.u.f.x) : 0.f;
+                      ? project<Int8>(L.down, b0 + kProjectionGrid * r, wv * KCF, wv * KCF + KCF, sm.u.f.x) : 0.f;
       float tot[1];
       int r;
       if (reduce_partials(sm.u.f.part, p, tot, r) && has_rb(b0 + kProjectionGrid * r, kRbH))
@@ -674,7 +758,8 @@ __device__ __forceinline__ bool load_step_metadata(const Args& a, int& pos, int&
     const int slot_i = (int)slot64;
     const int block_size = 1 << a.block_shift;
     const int block_count = (seq_len + block_size - 1) >> a.block_shift;
-    bool ok = seq_len > 0 && pos_i >= 0 && pos_i + 1 == seq_len && pos_i < a.max_pos &&
+    bool ok = seq_len > 0 && pos64 >= 0 && pos64 < a.max_pos &&
+              pos64 + 1 == seq_len && slot64 == slot_i &&
               seq_len <= kMaxChunk * kMaxSplits && a.block_table_cols >= block_count && slot_i >= 0 &&
               slot_i < a.num_blocks * block_size;
     int expected_slot = -1;
@@ -703,6 +788,7 @@ __device__ __forceinline__ bool load_step_metadata(const Args& a, int& pos, int&
   return s_ok != 0;
 }
 
+template <bool Int8>
 __global__ void __launch_bounds__(kBlock) decode(Args a) {
   if (a.is_padding && a.is_padding[0]) {
     if (blockIdx.x == 0)
@@ -715,7 +801,7 @@ __global__ void __launch_bounds__(kBlock) decode(Args a) {
   int current_slot = 0;
   if (!load_step_metadata(a, pos, context_len, current_slot)) return;
   unsigned my_gen = 0;
-  decode_step(a, sm, pos, context_len, current_slot, a.input_ids[0], my_gen);
+  decode_step<Int8>(a, sm, pos, context_len, current_slot, a.input_ids[0], my_gen);
   mk_status(a.status, a.bar_count);
 }
 
@@ -761,6 +847,8 @@ void mk_vllm_dense_shape(int* hidden, int* ffn, int* heads, int* kv_heads, int* 
 
 struct mk_vllm_dense {
   int grid = 0, n_layers = 0, device = -1;
+  bool int8_weights = false;
+  bool bound = false;
   Args a{};
   Layer* d_layers = nullptr;
   signed char* projection_bytes = nullptr;
@@ -814,7 +902,7 @@ __global__ void mk_vllm_layout_grid(int* out) { *out = kGrid; }
 // NULL, with the reason in err, when this GPU cannot run the kernel.
 mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* layers, const void* tok_embd,
                                     const float* out_norm, const void* cos_sin, int max_pos, char* err,
-                                    int err_len, hipStream_t weight_stream) {
+                                    int err_len, hipStream_t weight_stream, bool int8_weights) {
   mk_vllm_dense* mk = new mk_vllm_dense();
   int* d_grid = nullptr;
   MK_TRY(hipMalloc(&d_grid, 4), "alloc");
@@ -826,13 +914,14 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
     MK_TRY(e, "layout query (is the library built for this GPU?)");
   }
   // The cooperative launch needs every block resident at once.
-  int device = 0, per_mp = 0, mps = 0, cooperative = 0;
+  int device = 0, per_mp = 0, mps = 0, cooperative = 0, wave_size = 0;
   MK_TRY(hipGetDevice(&device), "current device");
-  MK_TRY(hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_mp, decode, kBlock, 0), "occupancy");
+  MK_TRY(hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_mp, int8_weights ? decode<true> : decode<false>, kBlock, 0), "occupancy");
   MK_TRY(hipDeviceGetAttribute(&mps, hipDeviceAttributeMultiprocessorCount, device), "multiprocessor count");
   MK_TRY(hipDeviceGetAttribute(&cooperative, hipDeviceAttributeCooperativeLaunch, device), "cooperative launch");
-  if (!cooperative) {
-    snprintf(err, err_len, "device %d does not support cooperative launch", device);
+  MK_TRY(hipDeviceGetAttribute(&wave_size, hipDeviceAttributeWarpSize, device), "wave size");
+  if (!cooperative || wave_size != 32) {
+    snprintf(err, err_len, "device %d requires cooperative launch with wave32", device);
     mk_vllm_dense_free(mk);
     return nullptr;
   }
@@ -844,12 +933,15 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
   }
   mk->device = device;
   mk->n_layers = n_layers;
+  mk->int8_weights = int8_weights;
   constexpr size_t kHiddenInputRows = 2 * kHidden + 2 * kKV * kDim + 2 * kFF;
   const size_t weight_count =
       (size_t)n_layers * (kHiddenInputRows * kHidden + (size_t)kHidden * kFF);
   const size_t scale_count = (size_t)n_layers * (kHiddenInputRows + kHidden);
-  MK_TRY(hipMalloc(&mk->projection_bytes, weight_count), "allocate INT8 weights");
-  MK_TRY(hipMalloc(&mk->projection_scales, scale_count * sizeof(float)), "allocate INT8 scales");
+  if (int8_weights) {
+    MK_TRY(hipMalloc(&mk->projection_bytes, weight_count), "allocate INT8 weights");
+    MK_TRY(hipMalloc(&mk->projection_scales, scale_count * sizeof(float)), "allocate INT8 scales");
+  }
   signed char* weights_out = mk->projection_bytes;
   float* scales_out = mk->projection_scales;
   std::vector<Layer> hl(n_layers);
@@ -860,8 +952,12 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
     layer.ffn_norm = s.ffn_norm;
     layer.q_norm = s.q_norm;
     layer.k_norm = s.k_norm;
-    auto quantize = [&](const mk_vllm_dense_matrix_view& source,
+    auto bind_projection = [&](const mk_vllm_dense_matrix_view& source,
                         Layer::MatrixView& packed, int rows, int width) {
+      if (!int8_weights) {
+        packed = {source.data, source.row_stride_vec, nullptr};
+        return hipSuccess;
+      }
       hipLaunchKernelGGL(mk_vllm_quantize_rows, rows, kBlock, 0, weight_stream,
                          static_cast<const uint16_t*>(source.data),
                          source.row_stride_vec * 8, weights_out, scales_out, width);
@@ -871,13 +967,13 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
       scales_out += rows;
       return hipGetLastError();
     };
-    MK_TRY(quantize(s.q, layer.q, kHidden, kHidden), "quantize q weights");
-    MK_TRY(quantize(s.k, layer.k, kKV * kDim, kHidden), "quantize k weights");
-    MK_TRY(quantize(s.v, layer.v, kKV * kDim, kHidden), "quantize v weights");
-    MK_TRY(quantize(s.o, layer.o, kHidden, kHidden), "quantize o weights");
-    MK_TRY(quantize(s.gate, layer.gate, kFF, kHidden), "quantize gate weights");
-    MK_TRY(quantize(s.up, layer.up, kFF, kHidden), "quantize up weights");
-    MK_TRY(quantize(s.down, layer.down, kHidden, kFF), "quantize down weights");
+    MK_TRY(bind_projection(s.q, layer.q, kHidden, kHidden), "bind q weights");
+    MK_TRY(bind_projection(s.k, layer.k, kKV * kDim, kHidden), "bind k weights");
+    MK_TRY(bind_projection(s.v, layer.v, kKV * kDim, kHidden), "bind v weights");
+    MK_TRY(bind_projection(s.o, layer.o, kHidden, kHidden), "bind o weights");
+    MK_TRY(bind_projection(s.gate, layer.gate, kFF, kHidden), "bind gate weights");
+    MK_TRY(bind_projection(s.up, layer.up, kFF, kHidden), "bind up weights");
+    MK_TRY(bind_projection(s.down, layer.down, kHidden, kFF), "bind down weights");
     hl[l] = layer;
     if (kQKNorm && (!s.q_norm || !s.k_norm)) {
       snprintf(err, err_len, "layer %d: this model needs the per-head Q/K norm weights", l);
@@ -885,7 +981,7 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
       return nullptr;
     }
   }
-  MK_TRY(hipStreamSynchronize(weight_stream), "prepare INT8 projections");
+  if (int8_weights) MK_TRY(hipStreamSynchronize(weight_stream), "prepare INT8 projections");
   MK_TRY(hipMalloc(&mk->d_layers, hl.size() * sizeof(Layer)), "alloc");
   MK_TRY(hipMemcpy(mk->d_layers, hl.data(), hl.size() * sizeof(Layer), hipMemcpyHostToDevice), "upload");
   MK_TRY(hipMalloc(&mk->x, kHidden * 4), "alloc");
@@ -900,8 +996,7 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
   MK_TRY(hipMalloc(&mk->vcache, n_layers * sizeof(uint16_t*)), "alloc");
   MK_TRY(hipMalloc(&mk->bar_count, 8), "alloc");
   MK_TRY(hipMemset(mk->bar_count, 0, 8), "memset");
-  if (!getenv("RDNA_MK_NO_KEEPALIVE"))
-    MK_TRY(hipHostMalloc((void**)&mk->keepalive, 64, hipHostMallocCoherent), "pinned alloc");
+  MK_TRY(hipHostMalloc((void**)&mk->keepalive, 64, hipHostMallocCoherent), "pinned alloc");
   MK_TRY(hipHostMalloc((void**)&mk->status, 64, hipHostMallocCoherent), "pinned alloc");
   *mk->status = 0;
 
@@ -928,17 +1023,21 @@ mk_vllm_dense* mk_vllm_dense_create(int n_layers, const mk_vllm_dense_layer* lay
   return mk;
 }
 
-// The per-layer halves of vLLM's kv_cache tensors ([2, blocks, block_size, kv heads, dim] BF16).
-// Returns 0, or nonzero if block_size is not a power of two of at least 16.
-int mk_vllm_dense_bind(mk_vllm_dense* mk, void* const* k_cache, void* const* v_cache, int block_size,
-                       int num_blocks) {
+// Bind validated per-layer K/V bases outside graph capture. A failed bind
+// leaves the native handle unusable until a complete bind succeeds.
+int mk_vllm_dense_bind(mk_vllm_dense* mk, void* const* k_cache, void* const* v_cache,
+                       int block_size, int num_blocks, bool rdna_kv) {
+  mk->bound = false;
+  if (block_size < 16 || (block_size & (block_size - 1)) || num_blocks <= 0 ||
+      (rdna_kv && block_size != 16)) return 1;
   int shift = 0;
-  while ((1 << shift) < block_size) shift++;
-  if ((1 << shift) != block_size || block_size < 16 || num_blocks <= 0) return 1;
-  mk->a.block_shift = shift;
-  mk->a.num_blocks = num_blocks;
+  while ((1u << shift) < unsigned(block_size)) shift++;
   if (hipMemcpy(mk->kcache, k_cache, mk->n_layers * sizeof(void*), hipMemcpyHostToDevice) != hipSuccess) return 2;
   if (hipMemcpy(mk->vcache, v_cache, mk->n_layers * sizeof(void*), hipMemcpyHostToDevice) != hipSuccess) return 2;
+  mk->a.block_shift = shift;
+  mk->a.num_blocks = num_blocks;
+  mk->a.rdna_kv = rdna_kv;
+  mk->bound = true;
   return 0;
 }
 
@@ -948,7 +1047,7 @@ int mk_vllm_dense_bind(mk_vllm_dense* mk, void* const* k_cache, void* const* v_c
 int mk_vllm_dense_launch(mk_vllm_dense* mk, const int* input_ids, const long long* positions, const int* block_table,
                          int block_table_cols, const long long* slot_mapping, const int* seq_lens, void* out_hidden,
                          hipStream_t stream, const bool* is_padding = nullptr) {
-  if (mk->status && *mk->status) return 1;
+  if (!mk->bound || (mk->status && *mk->status)) return 1;
   if (hipMemsetAsync(mk->bar_count, 0, sizeof(*mk->bar_count), stream) != hipSuccess) return 1;
   Args a = mk->a;
   a.input_ids = input_ids;
@@ -959,7 +1058,8 @@ int mk_vllm_dense_launch(mk_vllm_dense* mk, const int* input_ids, const long lon
   a.seq_lens = seq_lens;
   a.out_hidden = (uint16_t*)out_hidden;
   a.is_padding = is_padding;
-  if (mk_launch(decode, mk->grid, kBlock, stream, a) != hipSuccess) return 1;
+  const auto kernel = mk->int8_weights ? decode<true> : decode<false>;
+  if (mk_launch(kernel, mk->grid, kBlock, stream, a) != hipSuccess) return 1;
   if (is_padding) {
     hipLaunchKernelGGL(check_decode_health, 1, 1, 0, stream, mk->bar_count + 1);
     return hipGetLastError() == hipSuccess ? 0 : 1;

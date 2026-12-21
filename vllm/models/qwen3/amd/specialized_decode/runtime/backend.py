@@ -9,11 +9,11 @@ from collections.abc import Sequence
 
 import torch
 
-from vllm.platforms.rocm import _get_gcn_arch
-
 
 @functools.cache
 def arch() -> str:
+    from vllm.platforms.rocm import _get_gcn_arch
+
     return _get_gcn_arch().split(":")[0]
 
 
@@ -25,8 +25,8 @@ def available() -> bool:
     ops = _ops()
     return bool(
         ops is not None
-        and hasattr(ops, "qwen3_dense_create")
-        and hasattr(ops, "qwen3_dense_bind")
+        and hasattr(ops, "qwen3_dense_create_v2")
+        and hasattr(ops, "qwen3_dense_bind_v2")
         and hasattr(ops, "qwen3_dense_launch")
         and hasattr(ops, "qwen3_dense_status")
         and hasattr(ops, "qwen3_dense_max_ctx")
@@ -66,6 +66,7 @@ def create(
     out_norm: torch.Tensor,
     rope_cache: torch.Tensor,
     max_pos: int,
+    int8_weights: bool,
 ) -> int:
     ops = _require_ops()
     matrix_ptrs = torch.tensor(
@@ -111,7 +112,7 @@ def create(
         dtype=torch.int64,
     )
     return int(
-        ops.qwen3_dense_create(
+        ops.qwen3_dense_create_v2(
             matrix_ptrs,
             row_stride_vecs,
             norm_ptrs,
@@ -119,6 +120,7 @@ def create(
             out_norm,
             rope_cache,
             max_pos,
+            int8_weights,
         )
     )
 
@@ -129,17 +131,19 @@ def bind(
     value_ptrs: Sequence[int],
     block_size: int,
     num_blocks: int,
+    rdna_kv: bool,
 ) -> int:
     ops = _require_ops()
     key_ptrs_tensor = torch.tensor(list(key_ptrs), dtype=torch.int64)
     value_ptrs_tensor = torch.tensor(list(value_ptrs), dtype=torch.int64)
     return int(
-        ops.qwen3_dense_bind(
+        ops.qwen3_dense_bind_v2(
             handle,
             key_ptrs_tensor,
             value_ptrs_tensor,
             block_size,
             num_blocks,
+            rdna_kv,
         )
     )
 

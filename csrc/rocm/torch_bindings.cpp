@@ -147,12 +147,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
 
 #ifdef VLLM_ROCM_QWEN3_DENSE
   rocm_ops.def(
-      "qwen3_dense_create(Tensor matrix_ptrs, Tensor row_stride_vecs, "
+      "qwen3_dense_create_v2(Tensor matrix_ptrs, Tensor row_stride_vecs, "
       "Tensor norm_ptrs, Tensor embed, Tensor out_norm, Tensor rope_cache, "
-      "int max_pos) -> int");
+      "int max_pos, bool int8_weights) -> int");
   rocm_ops.def(
-      "qwen3_dense_bind(int handle, Tensor key_ptrs, Tensor value_ptrs, "
-      "int block_size, int num_blocks) -> int");
+      "qwen3_dense_bind_v2(int handle, Tensor key_ptrs, Tensor value_ptrs, "
+      "int block_size, int num_blocks, bool rdna_kv) -> int");
   rocm_ops.def(
       "qwen3_dense_launch(int handle, Tensor input_ids, Tensor positions, "
       "Tensor block_table, Tensor slot_mapping, Tensor seq_lens, "
@@ -195,14 +195,14 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
   rocm_ops.impl("rdna35_gdn_chunked", TORCH_BOX(&rdna35_gdn_chunked));
 #endif
 #ifdef VLLM_ROCM_QWEN3_DENSE
-  rocm_ops.impl("qwen3_dense_create", TORCH_BOX(&qwen3_dense_create));
+  rocm_ops.impl("qwen3_dense_create_v2", TORCH_BOX(&qwen3_dense_create_v2));
   rocm_ops.impl("qwen3_dense_launch", TORCH_BOX(&qwen3_dense_launch));
 #endif
 }
 
 #ifdef VLLM_ROCM_QWEN3_DENSE
 STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CPU, rocm_ops) {
-  rocm_ops.impl("qwen3_dense_bind", TORCH_BOX(&qwen3_dense_bind));
+  rocm_ops.impl("qwen3_dense_bind_v2", TORCH_BOX(&qwen3_dense_bind_v2));
 }
 #endif
 

@@ -176,28 +176,6 @@ Now the CLI is directly using the uppercase string of cudagraph_mode for compila
 vllm serve --model meta-llama/Llama-3.1-8B-Instruct --compilation-config '{"cudagraph_mode": "FULL_AND_PIECEWISE"}'
 ```
 
-### Qwen3-1.7B MonoKernel on AMD gfx1151
-
-Enable `--monokernel` with BF16 model weights and KV cache, `ROCM_ATTN`, and
-tensor, pipeline, and data parallel sizes of one. The optimized graph captures
-one decode token for one active request. Prompts below 33 tokens stay on the
-stock path for the request.
-
-The MonoKernel packs the decoder projection weights into symmetric INT8 with
-one scale per output row during initialization and accumulates in FP32. The
-original BF16 weights serve prefill and stock fallback. The packed copy adds
-about 1.31 GiB of GPU memory for Qwen3-1.7B, and quantization can change model
-outputs.
-
-* For decode-only capture, use `--max-num-seqs 1` and
-  `--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1]}'`.
-* For piecewise prompt processing and the same decode graph, use
-  `--compilation-config '{"mode":3,"cudagraph_mode":"FULL_AND_PIECEWISE","decode_cudagraph_capture_request_sizes":[1]}'`.
-  vLLM uses the stock path for mixed batches and decode batches with multiple
-  active requests.
-
-Disable prefix caching, extensible KV cache, and async scheduling for this path.
-
 ### Python examples
 
 ```python

@@ -1419,8 +1419,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
       ${VLLM_GPU_LANG}_ARCHITECTURES "gfx1151"
       POSITION_INDEPENDENT_CODE ON)
     target_include_directories(qwen3_dense_gfx1151 PRIVATE
-      ${CMAKE_CURRENT_BINARY_DIR}/csrc
-      ${CMAKE_CURRENT_SOURCE_DIR})
+      ${CMAKE_CURRENT_BINARY_DIR}/csrc)
     target_compile_options(qwen3_dense_gfx1151 PRIVATE
       $<$<COMPILE_LANGUAGE:${VLLM_GPU_LANG}>:${VLLM_GPU_FLAGS}>)
     target_compile_definitions(qwen3_dense_gfx1151 PRIVATE

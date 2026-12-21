@@ -40,6 +40,7 @@ from typing import Any
 import torch
 
 MODEL = "Qwen/Qwen3-1.7B"
+BACKEND = "ROCM_RDNA_ATTN"
 PROMPT_TOKEN_IDS = list(range(1000, 1033))
 MAX_OUTPUT_TOKENS = 5
 MAX_MODEL_LEN = 64
@@ -90,7 +91,6 @@ def _mkmod(name):
     m = types.ModuleType(name)
     m.__spec__ = ModuleSpec(name, loader=None)
     return m
-sys.path.insert(0, '/opt/rocm/core-7.14/share/amd_smi')
 sys.path[:] = [entry for entry in sys.path if entry != {repo!r}]
 sys.path.insert(0, {repo!r})
 rm = _mkmod('flash_attn.ops.triton.rotary')
@@ -134,9 +134,6 @@ def _prepare_runtime() -> None:
     sys.path[:] = [
         entry for entry in sys.path if entry not in (script_dir, tests_dir, "")
     ]
-    amd_smi_path = "/opt/rocm/core-7.14/share/amd_smi"
-    if amd_smi_path not in sys.path:
-        sys.path.insert(0, amd_smi_path)
     repo_str = str(repo)
     sys.path[:] = [entry for entry in sys.path if entry != repo_str]
     sys.path.insert(0, repo_str)
@@ -160,7 +157,7 @@ def _build_llm(*, monokernel: bool):
         model=MODEL,
         dtype="bfloat16",
         monokernel=monokernel,
-        attention_backend=None if monokernel else AttentionBackendEnum.ROCM_ATTN,
+        attention_backend=AttentionBackendEnum[BACKEND],
         async_scheduling=False,
         kv_cache_dtype="bfloat16",
         max_model_len=MAX_MODEL_LEN,
@@ -188,20 +185,25 @@ def _capture_model(worker):
     return worker.model_runner.get_model()
 
 
-def _decode_metadata():
+def _decode_metadata(layer_name):
     from vllm.forward_context import get_forward_context
     from vllm.models.qwen3.amd.specialized_decode.runtime.guards import (
         layer_attn_metadata,
     )
 
-    return layer_attn_metadata(get_forward_context().attn_metadata, None)
+    context = get_forward_context()
+    return (
+        layer_attn_metadata(context.attn_metadata, layer_name),
+        layer_attn_metadata(context.slot_mapping, layer_name),
+    )
 
 
-def _is_single_decode_step(metadata, input_ids, positions, output) -> bool:
+def _is_single_decode_step(metadata, slots, input_ids, positions, output) -> bool:
     return bool(
         metadata is not None
-        and getattr(metadata, "num_decodes", None) == 1
-        and getattr(metadata, "num_prefills", None) == 0
+        and metadata.max_query_len == 1
+        and metadata.num_actual_tokens == 1
+        and metadata.max_seq_len >= len(PROMPT_TOKEN_IDS) + 1
         and isinstance(input_ids, torch.Tensor)
         and isinstance(positions, torch.Tensor)
         and isinstance(output, torch.Tensor)
@@ -211,7 +213,8 @@ def _is_single_decode_step(metadata, input_ids, positions, output) -> bool:
         and positions.numel() == 1
         and output.ndim == 2
         and output.shape[0] == 1
-        and getattr(metadata, "slot_mapping", None) is not None
+        and slots is not None
+        and slots.numel() == 1
         and getattr(metadata, "seq_lens", None) is not None
         and getattr(metadata, "block_table", None) is not None
     )
@@ -235,8 +238,9 @@ def _capture_install(worker) -> None:
     def forward_hook(module, args, kwargs, output):
         input_ids = kwargs.get("input_ids", args[0] if len(args) > 0 else None)
         positions = kwargs.get("positions", args[1] if len(args) > 1 else None)
-        metadata = _decode_metadata()
-        if not _is_single_decode_step(metadata, input_ids, positions, output):
+        layer_name = module.model.layers[0].self_attn.attn.layer_name
+        metadata, slots = _decode_metadata(layer_name)
+        if not _is_single_decode_step(metadata, slots, input_ids, positions, output):
             return
         with gpu_sync_allowed():
             seq_len = int(metadata.seq_lens[0].item())
@@ -244,7 +248,7 @@ def _capture_install(worker) -> None:
             record = {
                 "position": int(positions[0].item()),
                 "input_id": int(input_ids[0].item()),
-                "slot_mapping": int(metadata.slot_mapping[0].item()),
+                "slot_mapping": int(slots[0].item()),
                 "seq_len": seq_len,
                 "block_table": block_table,
                 "hidden": output[0].detach().float().cpu().clone(),
@@ -255,6 +259,7 @@ def _capture_install(worker) -> None:
                             layer.self_attn.attn.kv_cache,
                             block_table,
                             seq_len,
+                            layer.self_attn.attn.attn_backend.get_name(),
                         )
                     )
                     for layer in module.model.layers
@@ -366,14 +371,18 @@ def _extract_logical_kv(
     kv_cache: torch.Tensor,
     block_table: torch.Tensor,
     seq_len: int,
+    backend: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     from vllm.v1.attention.ops.paged_attn import PagedAttention
 
     block_table = block_table.to(torch.int64)
+    if backend == "ROCM_RDNA_ATTN":
+        pos = torch.arange(seq_len, device=kv_cache.device)
+        blocks = block_table.to(kv_cache.device)[pos // BLOCK_SIZE]
+        kv = kv_cache[blocks, :, pos % BLOCK_SIZE, :]
+        return kv[..., :HEAD_DIM], kv[..., HEAD_DIM:]
     key_cache, value_cache = PagedAttention.split_kv_cache(
-        kv_cache.transpose(0, 1),
-        NUM_KV_HEADS,
-        HEAD_DIM,
+        kv_cache.transpose(0, 1), NUM_KV_HEADS, HEAD_DIM
     )
     key_tokens = []
     value_tokens = []
@@ -393,14 +402,14 @@ def _compare_records(stock_records, mono_records) -> dict[str, object]:
     assert len(stock_records) == len(mono_records)
     per_step: list[dict[str, Any]] = []
     for stock, mono in zip(stock_records, mono_records, strict=True):
-        meta = {
-            key: int(stock[key])
-            for key in ("position", "input_id", "slot_mapping", "seq_len")
-        }
+        meta = {key: int(stock[key]) for key in ("position", "input_id", "seq_len")}
         assert meta == {
-            key: int(mono[key])
-            for key in ("position", "input_id", "slot_mapping", "seq_len")
+            key: int(mono[key]) for key in ("position", "input_id", "seq_len")
         }
+        for record in (stock, mono):
+            pos = record["position"]
+            expected_slot = int(record["block_table"][pos // BLOCK_SIZE]) * BLOCK_SIZE
+            assert record["slot_mapping"] == expected_slot + pos % BLOCK_SIZE
         hidden = _tensor_metrics(stock["hidden"], mono["hidden"])
         logits = _tensor_metrics(stock["logits"], mono["logits"])
         logits["top1_agree"] = float(
@@ -469,7 +478,7 @@ def _run_probe() -> dict[str, object]:
         if out is not None:
             with gpu_sync_allowed():
                 torch.accelerator.current_stream().synchronize()
-            self._check_status()
+            self.check_status()
         return out
 
     SpecializedDecode.maybe_forward = (  # type: ignore[method-assign]
@@ -484,6 +493,14 @@ def _run_probe() -> dict[str, object]:
             monokernel=True, trace=trace
         )
 
+        expected = MAX_OUTPUT_TOKENS - 1
+        counts = (len(stock_capture["records"]), len(mono_capture["records"]))
+        if len(trace) != MAX_OUTPUT_TOKENS or counts != (expected, expected):
+            raise AssertionError(
+                f"Expected {expected} stock and native records, got {counts}"
+            )
+        if mono_capture["specialized_steps"] != expected:
+            raise AssertionError("Trace did not run every decode step natively")
         return {
             "trace": trace,
             "stock_output_token_ids": list(stock_output.outputs[0].token_ids),
@@ -558,13 +575,19 @@ def test_qwen3_teacher_forced_decode_probe():
 
 
 def main() -> None:
+    global MODEL, BACKEND
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-probe", action="store_true")
     parser.add_argument("--output-json")
+    parser.add_argument("--model", default=MODEL)
+    parser.add_argument(
+        "--backend", choices=["ROCM_RDNA_ATTN", "ROCM_ATTN"], default=BACKEND
+    )
     args = parser.parse_args()
     if not args.run_probe:
         raise SystemExit("expected --run-probe")
 
+    MODEL, BACKEND = args.model, args.backend
     payload = _run_probe()
     text = json.dumps(payload, indent=2)
     if args.output_json:

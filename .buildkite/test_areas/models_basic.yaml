@@ -98,6 +98,7 @@ steps:
   - tests/models/test_muse_spark_rocm_shared_rope.py
   - tests/models/test_muse_spark_rocm_fused_markov_sampling.py
   - tests/models/test_muse_spark_rocm_mono.py
+  - tests/models/test_qwen3_rdna_dense_specialized_decode.py
   - tests/models/test_muse_spark_fp32_rope.py
   - tests/kernels/models/amd/test_muse_spark_fused_markov.py
   - tests/models/test_muse_spark_rocm_drafter.py
@@ -130,6 +131,7 @@ steps:
       tests/models/test_muse_spark_rocm_shared_rope.py
       tests/models/test_muse_spark_rocm_fused_markov_sampling.py
       tests/models/test_muse_spark_rocm_mono.py
+      tests/models/test_qwen3_rdna_dense_specialized_decode.py
       tests/models/test_muse_spark_fp32_rope.py
       tests/kernels/models/amd/test_muse_spark_fused_markov.py
       tests/models/test_muse_spark_rocm_drafter.py
@@ -151,6 +153,9 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/models/deepseek_v4/
+      - vllm/models/qwen3/
+      - csrc/rocm/qwen3_dense/
+      - csrc/rocm/qwen3_dense_decode.cu
       - vllm/models/deepseek_v41/
       - tests/models/test_deepseek_v4_vl_rocm.py
       - tests/models/test_deepseek_v4_vl.py
@@ -208,6 +213,7 @@ steps:
       - tests/models/test_muse_spark_rocm_shared_rope.py
       - tests/models/test_muse_spark_rocm_fused_markov_sampling.py
       - tests/models/test_muse_spark_rocm_mono.py
+      - tests/models/test_qwen3_rdna_dense_specialized_decode.py
       - tests/models/test_muse_spark_fp32_rope.py
       - tests/kernels/models/amd/test_muse_spark_fused_markov.py
       - tests/models/test_muse_spark_rocm_drafter.py
@@ -245,6 +251,7 @@ steps:
         tests/models/test_muse_spark_rocm_shared_rope.py
         tests/models/test_muse_spark_rocm_fused_markov_sampling.py
         tests/models/test_muse_spark_rocm_mono.py
+        tests/models/test_qwen3_rdna_dense_specialized_decode.py
         tests/models/test_muse_spark_fp32_rope.py
         tests/kernels/models/amd/test_muse_spark_fused_markov.py
         tests/models/test_muse_spark_rocm_drafter.py

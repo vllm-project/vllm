@@ -23,21 +23,32 @@ class DecodeConfig:
     head_dim: int = 128
     rms_norm_eps: float = 1e-6
     qk_norm: bool = True
+    # Historical qualification: 33 original prompt tokens plus one decode.
     min_seq_len: int = 34
-    max_rows: int = 1
-    widths: tuple[int, ...] = (1,)
-    max_num_seqs: int = 8
+    int8_weights: bool = False
     full_decode_graph: bool = False
 
 
 DECODE_CONFIG = DecodeConfig()
 
 
-def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
-    if not vllm_config.kernel_config.monokernel:
-        return None
-
+def _on_gfx1151() -> bool:
     from vllm.platforms.rocm import on_gfx1151
+
+    return on_gfx1151()
+
+
+def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
+    extra = getattr(vllm_config, "additional_config", {})
+    precision = (
+        extra.get("qwen3_monokernel_weight_dtype") if isinstance(extra, dict) else None
+    )
+    if not vllm_config.kernel_config.monokernel:
+        if precision is not None:
+            raise ValueError("qwen3_monokernel_weight_dtype requires --monokernel")
+        return None
+    if precision not in (None, "bf16", "int8"):
+        raise ValueError("qwen3_monokernel_weight_dtype must be bf16 or int8")
 
     model = vllm_config.model_config
     parallel = vllm_config.parallel_config
@@ -50,8 +61,20 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
 
     if not current_platform.is_rocm():
         reasons.append("requires ROCm")
-    elif not on_gfx1151():
+    elif not _on_gfx1151():
         reasons.append("requires gfx1151")
+
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    attention = getattr(vllm_config, "attention_config", None)
+    if attention is not None:
+        backend = attention.backend_per_kind.get("full_attention", attention.backend)
+        if backend not in (
+            None,
+            AttentionBackendEnum.ROCM_ATTN,
+            AttentionBackendEnum.ROCM_RDNA_ATTN,
+        ):
+            reasons.append("requires ROCM_RDNA_ATTN or ROCM_ATTN")
 
     exact_model_requirements = {
         "hidden_size": decode_config.hidden_size,
@@ -131,6 +154,10 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
         reasons.append("does not support alternate KV execution paths")
     if getattr(vllm_config, "kv_transfer_config", None) is not None:
         reasons.append("does not support KV transfer or rebinding")
+    if getattr(getattr(vllm_config, "aux_output_config", None), "enabled", False):
+        reasons.append("does not support auxiliary outputs")
+    if getattr(vllm_config, "ec_transfer_config", None) is not None:
+        reasons.append("does not support EC transfer")
     if getattr(vllm_config, "weight_transfer_config", None) is not None:
         reasons.append("does not support external weight transfer")
     if offload is not None:
@@ -160,11 +187,8 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
         raise ValueError(
             "Qwen3 RDNA dense specialized decode unsupported: " + "; ".join(reasons)
         )
-    rows = min(decode_config.max_rows, scheduler.max_num_seqs)
     return replace(
         decode_config,
-        max_rows=rows,
-        widths=tuple(range(1, rows + 1)),
-        max_num_seqs=scheduler.max_num_seqs,
         full_decode_graph=full_decode_graph,
+        int8_weights=precision == "int8",
     )
