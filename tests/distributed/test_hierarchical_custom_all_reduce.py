@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -9,7 +10,10 @@ import torch
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.device_communicators.hierarchical_custom_all_reduce import (
     HierarchicalCustomAllReduce,
+    _gpu_socket_id,
+    _pcie_links_only,
 )
+from vllm.platforms import current_platform
 
 
 def _make_comm(
@@ -104,3 +108,67 @@ def test_cuda_communicator_dispatches_hier_ca_before_flat_ca() -> None:
     assert out is expected
     communicator.aiter_ar_comm.custom_all_reduce.assert_not_called()
     communicator.ca_comm.custom_all_reduce.assert_not_called()
+
+
+def test_gpu_socket_id_formats_numeric_bdf(monkeypatch: pytest.MonkeyPatch) -> None:
+    """torch returns numeric pci_bus_id (e.g. 229); verify BDF formatting."""
+    props = SimpleNamespace(pci_domain_id=1, pci_bus_id=229, pci_device_id=0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda _: props)
+
+    fake_sysfs = {
+        "/sys/bus/pci/devices/0001:e5:00.0/numa_node": "1\n",
+        "/sys/devices/system/node/node1/cpulist": "64-127\n",
+        "/sys/devices/system/cpu/cpu64/topology/physical_package_id": "1\n",
+    }
+
+    def fake_read_text(self) -> str:
+        path = str(self)
+        if path not in fake_sysfs:
+            raise FileNotFoundError(path)
+        return fake_sysfs[path]
+
+    monkeypatch.setattr("pathlib.Path.read_text", fake_read_text)
+    assert _gpu_socket_id(0) == 1
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_rocm() and torch.cuda.is_available()),
+    reason="requires a ROCm GPU",
+)
+def test_gpu_socket_id_on_real_rocm_gpu() -> None:
+    sock = _gpu_socket_id(0)
+    assert isinstance(sock, int) and sock >= 0
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="amdsmi topology")
+@pytest.mark.parametrize(
+    ("link", "expected"),
+    [
+        ({"hops": 2, "type": 1}, True),   # PCIe (MI350P)
+        ({"hops": 1, "type": 2}, False),  # xGMI (MI300X, MI355X)
+        (None, False),                    # query failure stays off
+    ],
+)
+def test_pcie_links_only(
+    monkeypatch: pytest.MonkeyPatch, link: dict | None, expected: bool
+) -> None:
+    from vllm.platforms import rocm
+
+    class QueryError(Exception):
+        pass
+
+    def link_type(a, b):
+        if link is None:
+            raise QueryError
+        return link
+
+    for name, value in {
+        "amdsmi_init": lambda: None,
+        "amdsmi_shut_down": lambda: None,
+        "amdsmi_get_processor_handles": lambda: list(range(4)),
+        "amdsmi_topo_get_link_type": link_type,
+        "AmdSmiException": QueryError,
+    }.items():
+        monkeypatch.setattr(rocm, name, value)
+
+    assert _pcie_links_only([0, 1, 2, 3]) is expected

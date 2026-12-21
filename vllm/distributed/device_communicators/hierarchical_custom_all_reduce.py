@@ -25,6 +25,7 @@ capture-time buffer registration.
 
 from __future__ import annotations
 
+import socket
 from pathlib import Path
 
 import torch
@@ -43,13 +44,11 @@ def _gpu_socket_id(device_index: int) -> int | None:
     """Return the physical CPU package (socket) id for a ROCm GPU via sysfs."""
     try:
         props = torch.cuda.get_device_properties(device_index)
-        pci_bus_id = getattr(props, "pci_bus_id", None)
-        if not pci_bus_id:
-            pci_bus_id = (
-                f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:"
-                f"{props.pci_device_id:02x}.0"
-            )
-        numa_path = Path(f"/sys/bus/pci/devices/{pci_bus_id.lower()}/numa_node")
+        bdf = (
+            f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:"
+            f"{props.pci_device_id:02x}.0"
+        )
+        numa_path = Path(f"/sys/bus/pci/devices/{bdf}/numa_node")
         numa_node = int(numa_path.read_text().strip())
         if numa_node < 0:
             return None
@@ -59,8 +58,41 @@ def _gpu_socket_id(device_index: int) -> int | None:
             f"/sys/devices/system/cpu/cpu{first_cpu}/topology/physical_package_id"
         )
         return int(pkg_path.read_text().strip())
-    except Exception:
+    except (AttributeError, OSError, ValueError):
+        logger.debug(
+            "HierarchicalCustomAllReduce: failed to resolve socket id for device %d",
+            device_index,
+            exc_info=True,
+        )
         return None
+
+
+def _pcie_links_only(physical_device_ids: list[int]) -> bool:
+    """Return True iff every pair of physical GPUs is linked over PCIe (no xGMI)."""
+    try:
+        from vllm.platforms import rocm
+    except ImportError:
+        return False
+
+    try:
+        rocm.amdsmi_init()
+        try:
+            handles = rocm.amdsmi_get_processor_handles()
+            for i, a in enumerate(physical_device_ids):
+                for b in physical_device_ids[i + 1 :]:
+                    # amdsmi link type 1 is PCIe (type 2 is xGMI)
+                    link = rocm.amdsmi_topo_get_link_type(handles[a], handles[b])
+                    if link["type"] != 1:
+                        return False
+        finally:
+            rocm.amdsmi_shut_down()
+        return True
+    except (rocm.AmdSmiException, AttributeError, IndexError, KeyError, OSError):
+        logger.debug(
+            "HierarchicalCustomAllReduce: PCIe link topology check failed",
+            exc_info=True,
+        )
+        return False
 
 
 def _is_two_socket_pcie_gfx950(group: ProcessGroup, device: torch.device) -> bool:
@@ -74,13 +106,21 @@ def _is_two_socket_pcie_gfx950(group: ProcessGroup, device: torch.device) -> boo
 
         if not on_gfx950():
             return False
-    except Exception:
+    except (ImportError, RuntimeError):
         return False
 
-    # Require two balanced 4-GPU sockets (0-3 and 4-7).
-    sock = _gpu_socket_id(device.index if device.index is not None else 0)
-    socks: list[int | None] = [None] * 8
-    dist.all_gather_object(socks, sock, group=group)
+    # Require a single host, PCIe-only links (no xGMI), and two balanced
+    # 4-GPU sockets (0-3 and 4-7).
+    dev_idx = device.index if device.index is not None else 0
+    physical_id = current_platform.device_id_to_physical_device_id(dev_idx)
+    info = (socket.gethostname(), physical_id, _gpu_socket_id(dev_idx))
+    infos: list[tuple[str, int, int | None] | None] = [None] * 8
+    dist.all_gather_object(infos, info, group=group)
+    if any(x is None for x in infos):
+        return False
+    hosts, physical_ids, socks = zip(*infos)  # type: ignore[arg-type]
+    if len(set(hosts)) != 1 or not _pcie_links_only(list(physical_ids)):
+        return False
     if any(s is None for s in socks):
         return False
     return (
