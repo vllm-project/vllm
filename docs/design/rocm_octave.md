@@ -2,7 +2,7 @@
 
 `ROCM_OCTAVE` is an attention backend for AMD GPUs that keeps the KV cache of
 full-attention layers at 3-4 bits per value, with native HIP kernels on RDNA3,
-CDNA3, and RDNA4. Select it with `--kv-cache-dtype octave_k3v3_compact`,
+CDNA3 (gfx942), CDNA4 (gfx950), and RDNA4. Select it with `--kv-cache-dtype octave_k3v3_compact`,
 `octave_k3v3` or
 `octave_k3v4` (the backend is picked from the cache dtype;
 `--attention-backend ROCM_OCTAVE` also works). The name comes from the 3-bit
@@ -20,7 +20,7 @@ is bounded by compute. The existing options on ROCm were:
   fused multi-step MTP draft.
 
 Octave KV targets the same bit budget as TurboQuant with HIP kernels written for
-the AMD matrix instructions (WMMA on RDNA3 and RDNA4, MFMA on CDNA3),
+the AMD matrix instructions (WMMA on RDNA3 and RDNA4, MFMA on CDNA3 and CDNA4),
 reading the packed cache directly in decode, and with
 multi-token verification (MTP / speculative decoding) as a first-class case.
 
@@ -131,19 +131,28 @@ naming what is missing. The kernels in this tree are HIP; a FlyDSL kernel
 (for example a CDNA prefill) must keep the same signature and semantics, pass
 the same tests, and report a clear error when `flydsl` is not installed.
 
-`ROCM_OCTAVE` selects the native implementation for RDNA3, CDNA3, or RDNA4.
-Runtime testing covers `gfx1100`, `gfx942` (MI300), `gfx1201` (ROCm 10), and
-`gfx1200`. CMake builds the RDNA3/CDNA3 sources and registers
-their ops when the target list includes `gfx1100` or `gfx942`. For other
+`ROCM_OCTAVE` selects the native implementation for RDNA3, CDNA3, CDNA4, or
+RDNA4. Runtime testing covers `gfx1100`, `gfx942` (MI300), `gfx950` (MI355X),
+`gfx1201` (ROCm 10), and `gfx1200`. CMake builds the RDNA3/CDNA sources and
+registers their ops when the target list includes `gfx1100`, `gfx942` or
+`gfx950`. gfx950 runs the gfx942 MFMA kernels. For other
 targets in the same build, those architecture-specific kernels compile as
 empty stubs. Kernel dispatch identifies other RDNA3 targets as unvalidated.
 
-| Piece | gfx1100 (RDNA3) | gfx942 (CDNA3 / MI300) | gfx1201/gfx1200 (RDNA4) |
+| Piece | gfx1100 (RDNA3) | gfx942 / gfx950 (CDNA3 / CDNA4) | gfx1201/gfx1200 (RDNA4) |
 | --- | --- | --- | --- |
 | int8 dot4 | `v_dot4_i32_iu8` | `v_dot4_i32_i8` | Signed `sudot4` |
-| Cache store, reduce, rotate | portable | portable (decode reduce: gfx942 kernel) | Native HIP |
+| Cache store, reduce, rotate | portable | portable (decode reduce: MFMA kernel) | Native HIP |
 | Decode | WMMA | MFMA (`v_mfma_i32_16x16x32_i8`) | WMMA and scalar kernels |
-| Prefill | WMMA | MFMA | Streamed WMMA, FP16-expanded WMMA, and packed HIP |
+| Sparse (top-k) decode | WMMA | portable | Native HIP |
+| Prefill | WMMA | MFMA (gfx950: double-depth `16x16x64` i8 and `16x16x32` f16) | Streamed WMMA, FP16-expanded WMMA, and packed HIP |
+
+On CDNA, the sparse decode runs the portable tier. With the exact window,
+the last splits of the decode buffer hold the window attention; on gfx950,
+up to 16 query rows run the packed decode and the window in one launch. The
+MFMA decode's split count is tunable with `VLLM_OCTAVE_MFMA_MAX_SPLITS`
+(default 256, at most 1024) and `VLLM_OCTAVE_MFMA_MIN_TPS` (minimum tokens
+per split, default 32).
 
 For RDNA4 targets, CMake compiles the kernels in `csrc/attention/octave_rdna4/`
 into the same `_C_stable_libtorch` extension. The kernels use the same Octave
