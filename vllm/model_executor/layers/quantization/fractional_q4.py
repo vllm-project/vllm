@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any, Optional
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -53,9 +53,7 @@ if HAS_TRITON:
         for g in range(NUM_GROUPS):
             vals = tl.load(row_x + g * GS + offs).to(tl.float32)
             amax = tl.maximum(amax, tl.max(tl.abs(vals), axis=0))
-        scale_f16 = tl.maximum(amax / 127.0, 5.960464477539063e-08).to(
-            tl.float16
-        )
+        scale_f16 = tl.maximum(amax / 127.0, 5.960464477539063e-08).to(tl.float16)
         tl.store(xs_ptr + row, scale_f16)
         tl.store(xz_ptr + row, 0)
         scale_f32 = scale_f16.to(tl.float32)
@@ -198,16 +196,14 @@ class FractionalQ4Config(QuantizationConfig):
         self,
         layer: torch.nn.Module,
         prefix: str,
-    ) -> Optional[QuantizeMethodBase]:
+    ) -> QuantizeMethodBase | None:
         if isinstance(layer, ParallelLMHead):
             return FractionalQ4W4A8LinearMethod(self)
         if isinstance(layer, VocabParallelEmbedding):
             return FractionalQ4EmbeddingMethod(self)
         if isinstance(layer, LinearBase):
             if "vision_encoder." in prefix:
-                if isinstance(layer, QKVParallelLinear) or prefix.endswith(
-                    ".qkv_proj"
-                ):
+                if isinstance(layer, QKVParallelLinear) or prefix.endswith(".qkv_proj"):
                     return FractionalQ4VisionQKVMethod(self)
                 if prefix.endswith(".c_proj"):
                     return FractionalQ4VisionInt8SymMethod(self)
@@ -355,8 +351,8 @@ class FractionalQ4W4A8LinearMethod(LinearMethodBase):
         # Use scalar zp=8 in oneDNN and fold (offset + 8) * scale into residual.
         offset_f = layer.weight_offset.data.float()
         scale_f = layer.weight_scale.data.float()
-        w_resid = ((offset_f + 8.0) * scale_f).t().contiguous().to(
-            layer.frac_q4_params_dtype
+        w_resid = (
+            ((offset_f + 8.0) * scale_f).t().contiguous().to(layer.frac_q4_params_dtype)
         )
 
         # Low-nibble-first uint8 [N, K//2] views directly as int32 [N, K//8].
@@ -457,9 +453,7 @@ class FractionalQ4VisionInt4AffineMethod(LinearMethodBase):
             requires_grad=False,
         )
         for p in (weight_packed, weight_scale, weight_min):
-            set_weight_attrs(
-                p, {"input_dim": 1, "output_dim": 0, **extra_weight_attrs}
-            )
+            set_weight_attrs(p, {"input_dim": 1, "output_dim": 0, **extra_weight_attrs})
         layer.register_parameter("weight_packed", weight_packed)
         layer.register_parameter("weight_scale", weight_scale)
         layer.register_parameter("weight_min", weight_min)
@@ -467,15 +461,13 @@ class FractionalQ4VisionInt4AffineMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         scale_f = layer.weight_scale.data.float()
         min_f = layer.weight_min.data.float()
-        w_resid = (min_f + 8.0 * scale_f).t().contiguous().to(
-            layer.vis_params_dtype
-        )
+        w_resid = (min_f + 8.0 * scale_f).t().contiguous().to(layer.vis_params_dtype)
 
         layer.use_xpu_w4a16 = _has_xpu_int4_w4a16()
         if layer.use_xpu_w4a16:
             b_packed = layer.weight_packed.data.contiguous().view(torch.int32)
-            b_scale = layer.weight_scale.data.t().contiguous().to(
-                layer.vis_params_dtype
+            b_scale = (
+                layer.weight_scale.data.t().contiguous().to(layer.vis_params_dtype)
             )
             b_zp = _make_sym_zp(layer.weight_packed.device)
             replace_parameter(layer, "weight_packed", b_packed)
@@ -518,9 +510,13 @@ class FractionalQ4VisionInt4AffineMethod(LinearMethodBase):
                 layer.vis_out_n, layer.vis_num_groups, self.group_size
             )
             w_dq = (
-                q * layer.weight_scale.float().unsqueeze(-1)
-                + layer.weight_min.float().unsqueeze(-1)
-            ).view(layer.vis_out_n, -1).to(x.dtype)
+                (
+                    q * layer.weight_scale.float().unsqueeze(-1)
+                    + layer.weight_min.float().unsqueeze(-1)
+                )
+                .view(layer.vis_out_n, -1)
+                .to(x.dtype)
+            )
             out = F.linear(x_2d, w_dq)
 
         if bias is not None:
@@ -560,9 +556,7 @@ class FractionalQ4VisionInt8SymMethod(LinearMethodBase):
             requires_grad=False,
         )
         for p in (weight, weight_scale):
-            set_weight_attrs(
-                p, {"input_dim": 1, "output_dim": 0, **extra_weight_attrs}
-            )
+            set_weight_attrs(p, {"input_dim": 1, "output_dim": 0, **extra_weight_attrs})
         layer.register_parameter("weight", weight)
         layer.register_parameter("weight_scale", weight_scale)
 
@@ -573,11 +567,15 @@ class FractionalQ4VisionInt8SymMethod(LinearMethodBase):
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         w = (
-            layer.weight.float().view(
-                layer.vis_out_n, layer.vis_num_groups, self.group_size
+            (
+                layer.weight.float().view(
+                    layer.vis_out_n, layer.vis_num_groups, self.group_size
+                )
+                * layer.weight_scale.float().unsqueeze(-1)
             )
-            * layer.weight_scale.float().unsqueeze(-1)
-        ).view(layer.vis_out_n, -1).to(x.dtype)
+            .view(layer.vis_out_n, -1)
+            .to(x.dtype)
+        )
         return F.linear(x, w, bias)
 
 
@@ -672,9 +670,7 @@ class FractionalQ4VisionQKVMethod(LinearMethodBase):
 
         scale_f = qk_scale.float()
         min_f = layer.weight_min.data.float()
-        w_resid = (min_f + 8.0 * scale_f).t().contiguous().to(
-            layer.vis_params_dtype
-        )
+        w_resid = (min_f + 8.0 * scale_f).t().contiguous().to(layer.vis_params_dtype)
 
         layer.use_xpu_w4a16 = _has_xpu_int4_w4a16()
         if layer.use_xpu_w4a16:
@@ -724,17 +720,25 @@ class FractionalQ4VisionQKVMethod(LinearMethodBase):
                 qk_size, layer.vis_num_groups, self.group_size
             )
             w_qk = (
-                q * layer.weight_scale.float().unsqueeze(-1)
-                + layer.weight_min.float().unsqueeze(-1)
-            ).view(qk_size, -1).to(x.dtype)
+                (
+                    q * layer.weight_scale.float().unsqueeze(-1)
+                    + layer.weight_min.float().unsqueeze(-1)
+                )
+                .view(qk_size, -1)
+                .to(x.dtype)
+            )
             qk = F.linear(x_2d, w_qk)
 
         w_v = (
-            layer.weight.float().view(
-                layer.vis_v_size, layer.vis_num_groups, self.group_size
+            (
+                layer.weight.float().view(
+                    layer.vis_v_size, layer.vis_num_groups, self.group_size
+                )
+                * layer.v_weight_scale.float().unsqueeze(-1)
             )
-            * layer.v_weight_scale.float().unsqueeze(-1)
-        ).view(layer.vis_v_size, -1).to(x.dtype)
+            .view(layer.vis_v_size, -1)
+            .to(x.dtype)
+        )
         v = F.linear(x_2d, w_v)
 
         out = torch.cat((qk, v), dim=-1)
