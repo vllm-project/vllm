@@ -44,11 +44,15 @@ The following scripts demonstrate the workflow with **ExampleConnector**:
 
 #### Size an E+PD deployment
 
-For a fixed GPU budget with one GPU per worker, the sizing example estimates
-how many GPUs to assign to the encoder and combined prefill/decode pools. The
-example can measure saturation rates from worker metrics during a replay or
-predict rates from a frozen model and a sample of completed requests. For
-example, use the measurement files from an encoder and PD calibration pass:
+The sizing example splits a fixed GPU budget between encoders (E) and combined
+prefill/decode workers (PD), with one GPU per worker. It does not size a
+three-way E/P/D deployment. It can measure saturation rates during a replay
+or predict them from a frozen model and a sample of completed requests.
+For prediction, include each PD worker's effective sequence limit
+(`pd.max_num_seqs`) in the calibration alongside the KV and token budgets.
+
+To size the deployment from measured rates, pass both calibration files to
+`size_epd.py`.
 
 ```bash
 python examples/disaggregated/disaggregated_encoder/size_epd.py \

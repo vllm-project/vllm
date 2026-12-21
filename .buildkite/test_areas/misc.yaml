@@ -381,6 +381,8 @@ steps:
     - vllm/v1/
     - tests/v1
     - tests/watermarking
+    - examples/disaggregated/disaggregated_encoder/epd_capacity/
+    - examples/disaggregated/disaggregated_encoder/size_epd.py
     - examples/disaggregated/mooncake_connector/mooncake_connector_proxy.py
     - rust/src/engine-core-client/src/tests/prompt_block_hash_vectors.json
   device: cpu-small

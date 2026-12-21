@@ -18,6 +18,10 @@ For a detailed explanation of the EPD features, please refer to the [Disaggregat
 
 ## Size an E+PD deployment
 
+The sizing commands split GPUs between encoders (E) and workers that handle
+both prefill and decode (PD). They do not recommend a three-way E/P/D split
+with separate prefill and decode workers.
+
 The sizing example assumes one GPU per worker, a fixed serving configuration,
 and replicas with comparable service rates. For each split it estimates
 saturation capacity as the smaller of the two pools' aggregate rates.
@@ -81,18 +85,24 @@ python size_epd.py --num-gpus 4 --frozen-model frozen.json --workload workload.j
 
 The predictor evaluates each encoder resource curve at the sampled merged-token
 counts and uses the largest mean normalized occupancy to estimate the encoder
-rate upper bound. The PD model uses paired lengths, the KV capacity, prefill chunk
-size, and a calibrated step time. It caps the KV estimates by the scheduler rate
-for an uncached prompt and ordinary decoding. The scheduled token demand is the
-prompt length plus the output length minus one, since prefill produces the first
-output token. The lower capped estimate drives the sizing calculation.
+rate upper bound. The PD model caps both KV capacity estimates using the
+scheduler's token and sequence limits. For an uncached prompt and ordinary
+decoding, each request consumes `input_len + output_len - 1` scheduled tokens
+and occupies one sequence slot for `ceil(input_len / chunk_size) + output_len - 1`
+steps. The last prefill step produces the first output token. Each limit is
+divided by the corresponding mean demand and the calibrated step time. The
+lower capped estimate drives the sizing calculation.
 
-Set `pd.max_num_scheduled_tokens` to the deployment's effective token budget per
-step. When this field is absent, the predictor uses `pd.chunk_tokens` as the
-budget, as in the archived calibration. The encoder fit and PD parameters are
-reused across request mixes within the calibrated encoder range on the same
-deployment. The estimates refer to saturation and depend on replica balance and
-shared resource contention.
+Set `pd.max_num_seqs` in the profiling input to the effective sequence limit
+of one PD worker. Set `pd.max_num_scheduled_tokens` to its token budget per
+step. This budget defaults to `pd.chunk_tokens` and caps the prefill chunk size.
+For older frozen models, add `max_num_seqs` to the `pd` object using the
+original deployment configuration. Without it, the predictor warns and
+applies only the KV and token limits.
+
+Reuse the encoder fit and PD parameters across request mixes within the
+calibrated encoder range on the same deployment. The saturation estimates
+depend on replica balance and shared resource contention.
 
 To fit the encoder from collected timing summaries, run
 `python -m epd_capacity.model --profiles profiles.json --output frozen.json`.
@@ -106,6 +116,8 @@ and nonnegative throughout the calibrated visual-token range.
 For a worked model and held-out workload, use `frozen_predictor/frozen.json`
 from the [reproducer archive][epd-reproducer] and
 `results-783695/shift-workload.json` from the [results archive][epd-results].
+In a copy of that archived model, set `pd.max_num_seqs` to `128`, the
+sequence limit used by its PD workers.
 
 You can also supply `--encoder-rps` and `--pd-rps` from an external estimator.
 For equal predicted capacities, the example favors fewer encoder workers.
