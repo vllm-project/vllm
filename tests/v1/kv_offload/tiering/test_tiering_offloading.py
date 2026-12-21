@@ -3692,6 +3692,81 @@ def test_tiering_manager_reports_the_primary_series_with_no_secondary_tier():
     assert manager.config_info() == [{"tier": "0:primary"}]
 
 
+def test_tiering_manager_reports_each_secondary_tier_ready(manager_lock):
+    """Every stats payload carries one series per secondary tier, labeled like
+    the info metric. The connector reports the primary tier."""
+    mock_region = _mock_mmap_region(5)
+    parent_ctx = _parent_ctx(mock_region.create_kv_memoryview(), manager_lock)
+    secondary_tiers = [
+        MetricsSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=parent_ctx,
+            tier_type="test_metrics",
+        )
+        for _ in range(2)
+    ]
+    manager = TieringOffloadingManager(
+        lock=manager_lock,
+        primary_tier=CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=mock_region
+        ),
+        secondary_tiers=secondary_tiers,
+    )
+
+    for _ in range(2):
+        stats = manager.get_stats()
+        assert stats is not None
+        assert stats.data["data"][TieringOffloadingMetrics.TIER_READY] == {
+            ("1:test_metrics",): 1,
+            ("2:test_metrics",): 1,
+        }
+
+
+def test_tiering_manager_reports_a_deferred_tier_ready_once_registered(
+    deferred_tiering_manager, manager_lock, monkeypatch
+):
+    """Under async_init an object tier reads not ready until its background
+    registration succeeds; a tier set up in its constructor reads ready throughout."""
+    create, primary, spec, _ = deferred_tiering_manager
+    started = threading.Event()
+    release = threading.Event()
+    register = MockNixlAgent._register_memory
+
+    def register_after_release(agent, *args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return register(agent, *args, **kwargs)
+
+    monkeypatch.setattr(MockNixlAgent, "_register_memory", register_after_release)
+    tier, _ = _make_tier(
+        offloading_spec=spec,
+        primary_kv_view=primary.get_kv_memoryview(),
+        lock=manager_lock,
+    )
+    ready = ExampleSecondaryTierManager(
+        spec,
+        _parent_ctx(primary.get_kv_memoryview(), manager_lock),
+        "ready",
+        access_mode="write",
+    )
+    manager = create(tier, ready)
+
+    def tier_ready() -> dict[tuple[str, ...], int | float]:
+        with manager.lock:
+            stats = manager.get_stats()
+        assert stats is not None
+        return stats.data["data"][TieringOffloadingMetrics.TIER_READY]
+
+    assert tier_ready() == {("1:obj",): 0, ("2:ready",): 1}
+    with manager.lock:
+        manager.on_workers_ready()
+    assert started.wait(5)
+    assert tier_ready() == {("1:obj",): 0, ("2:ready",): 1}
+    release.set()
+    tier._finish_background_init()
+    assert tier_ready() == {("1:obj",): 1, ("2:ready",): 1}
+
+
 def test_tiering_manager_rejects_a_primary_tier_with_two_info_mappings():
     """This manager holds one primary tier, so two mappings would give two
     series with one tier label. If the two mappings agree on every declared
