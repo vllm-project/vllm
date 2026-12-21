@@ -4,6 +4,7 @@
 from dataclasses import dataclass, replace
 
 from vllm.config import VllmConfig
+from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_transfer import hisparse_host_pool_gib
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -30,6 +31,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheLayerConfig,
     KVCacheSpec,
     KVCacheTensor,
+    MambaSpec,
     ManagerConfig,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -76,15 +78,34 @@ def get_hisparse_layers(
     }
 
 
+def plans_hisparse_layout(
+    vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
+) -> bool:
+    """Whether this engine lays out its KV cache as HiSparse does: it runs
+    HiSparse, or it runs a sparse MLA + Mamba hybrid, so that its KV cache
+    pairs block by block with that of an engine of the model running
+    HiSparse."""
+    attention_config = getattr(vllm_config, "attention_config", None)
+    if attention_config is not None and attention_config.hisparse_config is not None:
+        return True
+    specs = [lc.spec for lc in layer_configs.values()]
+    return any(isinstance(spec, MambaSpec) for spec in specs) and any(
+        isinstance(spec, MLAAttentionSpec) and spec.cache_role is SparseCacheRole.SPARSE
+        for spec in specs
+    )
+
+
 def get_hisparse_kv_cache_groups(
     vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
 ) -> list[KVCacheGroup] | None:
     """The groups HiSparse allocates: the host group, then the GPU
     groups sharing one device pool. Derived device/hot specs in
     `layer_configs` (see `resolve_hisparse_specs`) are laid out again
-    from the attention specs they belong to."""
-    attention_config = getattr(vllm_config, "attention_config", None)
-    if attention_config is None or attention_config.hisparse_config is None:
+    from the attention specs they belong to.
+
+    Without HiSparse, the groups it transfers, all on the GPU and managed
+    by their layers' own managers."""
+    if not plans_hisparse_layout(vllm_config, layer_configs):
         return None
 
     sparse_layers = get_hisparse_layers(layer_configs)
@@ -101,7 +122,16 @@ def get_hisparse_kv_cache_groups(
     regular_groups = (
         get_kv_cache_groups(vllm_config, other_specs) if other_specs else []
     )
-    return _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
+    groups = _lay_out_hisparse_groups(vllm_config, sparse_layers, regular_groups)
+    if vllm_config.attention_config.hisparse_config is not None:
+        return groups
+    host_group, *device_groups = groups
+    return [
+        KVCacheGroup.from_layers(
+            {name: sparse_layers[name] for name in host_group.layer_names}
+        ),
+        *(group for group in device_groups if group.enable_kv_transfer),
+    ]
 
 
 def _lay_out_hisparse_groups(
@@ -201,6 +231,7 @@ def get_hisparse_page_layer_configs(
             for spec in host_specs.values()
         ),
         gpu_block_size,
+        vllm_config.attention_config.hisparse_config or HiSparseConfig(),
     )
     assert config is not None
     device_manager = HiSparseDeviceManager.config()

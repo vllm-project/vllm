@@ -34,7 +34,7 @@ from vllm.config import (
     SchedulerConfig,
     VllmConfig,
 )
-from vllm.config.attention import HiSparseConfig
+from vllm.config.attention import AttentionConfig, HiSparseConfig
 from vllm.platforms import current_platform
 from vllm.utils.mem_constants import GiB_bytes
 from vllm.v1.core.kv_cache_planning import (
@@ -55,6 +55,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.hisparse.layout import (
     get_hisparse_kv_cache_groups,
+    plans_hisparse_layout,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -287,6 +288,136 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
         group.manager_config == HiSparseHotManager.config(blocks_per_request=5)
         for group in hot_groups
     )
+
+
+@pytest.mark.parametrize(
+    "kv_transfer_config",
+    [
+        None,
+        KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
+        KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer"),
+    ],
+    ids=["no-connector", "producer", "consumer"],
+)
+def test_sparse_mamba_hybrid_without_hisparse_plans_hisparse_transfer_groups(
+    monkeypatch, kv_transfer_config
+):
+    """An engine of a sparse MLA + Mamba hybrid without HiSparse plans the
+    groups a HiSparse engine of the model transfers, with the same block sizes
+    and specs, so their KV caches pair block by block: on the GPU, with its
+    layers' own managers and no HiSparse device or hot caches."""
+    from vllm.v1.hisparse.binding import resolve_hisparse_specs
+
+    monkeypatch.setattr(
+        current_platform,
+        "get_hisparse_backend_cls",
+        lambda: "vllm.v1.hisparse.backend.CUDAHiSparseBackend",
+    )
+    layer_configs: dict[str, KVCacheLayerConfig] = {
+        "dense": full_layer(
+            AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+            )
+        ),
+        "sparse": full_layer(
+            MLAAttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=576,
+                dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.SPARSE,
+                is_index_group_leader=True,
+            )
+        ),
+        "sparse.indexer": full_layer(
+            MLAAttentionSpec(
+                block_size=16,
+                num_kv_heads=1,
+                head_size=128,
+                dtype=torch.bfloat16,
+                cache_role=SparseCacheRole.INDEXER,
+            )
+        ),
+        "kda": mamba_layer(
+            MambaSpec(
+                shapes=((3, 64), (2, 16, 16)),
+                dtypes=(torch.bfloat16, torch.float32),
+                block_size=16,
+            ),
+            num_speculative_blocks=0,
+        ),
+    }
+    backend = SimpleNamespace(get_supported_kernel_block_sizes=lambda _: [16, 64])
+    layers = {
+        name: SimpleNamespace(get_attn_backend=lambda: backend)
+        for name in ("sparse", "sparse.indexer")
+    }
+
+    def make_config(hisparse_config, kv_transfer_config):
+        return SimpleNamespace(
+            attention_config=AttentionConfig(hisparse_config=hisparse_config),
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(index_topk=32),
+                max_model_len=128,
+                get_total_num_kv_heads=lambda: 1,
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=1,
+                world_size=1,
+                distributed_executor_backend="mp",
+            ),
+            cache_config=SimpleNamespace(
+                prefix_cache_retention_interval=None,
+                enable_prefix_caching=False,
+                kv_cache_layout=KVCacheLayout.BLHNC.name,
+                get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC,
+            ),
+            scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
+            speculative_config=None,
+            max_in_flight_tokens=128,
+            kv_transfer_config=kv_transfer_config,
+        )
+
+    def plan(config):
+        resolved = resolve_hisparse_specs(config, layer_configs, layers)
+        return resolved, kv_cache_planning.get_kv_cache_config_from_groups(
+            config, get_kv_cache_groups(config, resolved), num_blocks=7
+        )
+
+    _, hisparse = plan(
+        make_config(
+            HiSparseConfig(device_buffer_size=64),
+            KVTransferConfig(
+                kv_connector="HiSparseConnector",
+                kv_role="kv_both",
+                kv_connector_extra_config={"host_pool_gib": 1 / 1024},
+            ),
+        )
+    )
+    config = make_config(None, kv_transfer_config)
+    assert plans_hisparse_layout(config, layer_configs)
+    plain_layers, plain = plan(config)
+
+    def transferred(cache_config):
+        return [
+            (group.block_size, group.kv_cache_specs)
+            for group in cache_config.kv_cache_groups
+            if group.enable_kv_transfer
+        ]
+
+    assert transferred(plain) == transferred(hisparse)
+    assert len(plain.kv_cache_groups) == len(transferred(hisparse))
+    assert not any(group.host_resident for group in plain.kv_cache_groups)
+    assert plain.hisparse_host_num_blocks is None
+    assert not any(
+        isinstance(lc.spec, HiSparsePageSpec) for lc in plain_layers.values()
+    )
+    # Without Mamba layers, the model keeps its own plan.
+    no_mamba = {name: lc for name, lc in layer_configs.items() if name != "kda"}
+    assert not plans_hisparse_layout(config, no_mamba)
 
 
 @pytest.mark.parametrize(
