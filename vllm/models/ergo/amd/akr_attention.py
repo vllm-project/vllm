@@ -357,10 +357,17 @@ class ErgoAttentionKernels:
         max_seqlen_q: int,
         max_seqlen_k: int,
         output,
+        new_prompts: bool = False,
     ) -> bool:
         """Causal attention of new tokens over the paged FP8 cache (prefix)
-        and their own BF16 K/V; False: not served."""
-        if max_seqlen_q > self.prefill_max_query_len or key is None:
+        and their own BF16 K/V; False: not served. `new_prompts`: rows
+        without a cached prefix. With the OPUS prefill flag, these are served
+        up to at least PREFILL_MAX_QUERY_LEN (a lower limit routes extends
+        only)."""
+        limit = self.prefill_max_query_len
+        if new_prompts and impl.use_opus_prefill:
+            limit = max(limit, PREFILL_MAX_QUERY_LEN)
+        if max_seqlen_q > limit or key is None:
             return False
         from amd_kernels.attention import fp8kv_prefill, fp8kv_prefill_blocker
 
