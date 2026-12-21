@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 import torch.nn as nn
 import transformers
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
 
 from vllm import envs
@@ -1434,6 +1435,38 @@ class _ModelRegistry:
 
         return _try_inspect_model_cls(model_arch, self.models[model_arch])
 
+    def _requires_transformers(
+        self, architecture: str, model_config: ModelConfig
+    ) -> bool:
+        if model_config.model_impl != "auto":
+            return model_config.model_impl == "transformers"
+
+        # Transformers builds some model types with another model's class and saves
+        # that class's name, e.g. `Glm4MoeForCausalLM` for `sarvam_moe`. vLLM's native
+        # class of that name only implements the other model.
+        hf_config = model_config.hf_config
+        base_name = MODEL_MAPPING_NAMES.get(hf_config.model_type)
+        if (
+            # Already runs on the Transformers backend, keep the reported name
+            architecture in _TRANSFORMERS_SUPPORTED_MODELS
+            # The rest imports the modeling file, so only for shared classes
+            or list(MODEL_MAPPING_NAMES.values()).count(base_name) < 2
+        ):
+            return False
+        owner_config = getattr(transformers, base_name).config_class
+        # A type stays native if its config class is the owner's, in Transformers (a
+        # repo can bring its own, e.g. for `gpt2`) or as vLLM loads it (`kimi_k2`, once
+        # Transformers has that type)
+        config_names = (
+            type(hf_config).__name__,
+            CONFIG_MAPPING_NAMES[hf_config.model_type],
+        )
+        model_cls = getattr(transformers, architecture, None)
+        return (
+            owner_config.__name__ not in config_names
+            and getattr(model_cls, "config_class", None) is owner_config
+        )
+
     def _try_resolve_transformers(
         self,
         architecture: str,
@@ -1561,7 +1594,7 @@ class _ModelRegistry:
             raise ValueError("No model architectures are specified")
 
         # Require transformers impl
-        if model_config.model_impl == "transformers":
+        if self._requires_transformers(architectures[0], model_config):
             arch = self._try_resolve_transformers(architectures[0], model_config)
             if arch is not None:
                 model_info = self._try_inspect_model_cls(arch)
@@ -1614,7 +1647,7 @@ class _ModelRegistry:
             raise ValueError("No model architectures are specified")
 
         # Require transformers impl
-        if model_config.model_impl == "transformers":
+        if self._requires_transformers(architectures[0], model_config):
             arch = self._try_resolve_transformers(architectures[0], model_config)
             if arch is not None:
                 model_cls = self._try_load_model_cls(arch)
