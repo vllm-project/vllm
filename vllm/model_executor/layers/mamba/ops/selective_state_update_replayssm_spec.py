@@ -119,12 +119,7 @@ def _verify_chunk(S, x, dt, A, B, C, has_next, USE_MMA: tl.constexpr):
     return out, S
 
 
-@triton.heuristics({"HAS_DT_BIAS": lambda args: args["dt_bias_ptr"] is not None})
-@triton.heuristics({"HAS_D": lambda args: args["D_ptr"] is not None})
-@triton.heuristics(
-    {"BLOCK_SIZE_DSTATE": lambda args: triton.next_power_of_2(args["dstate"])}
-)
-@triton.jit(do_not_specialize=["batch"])
+@triton.jit
 def _replayssm_spec_kernel(
     state_ptr,
     x_cache_ptr,
@@ -143,7 +138,6 @@ def _replayssm_spec_kernel(
     cu_seqlens_ptr,
     state_batch_indices_ptr,
     pad_slot_id,
-    batch,
     dim: tl.constexpr,
     dstate: tl.constexpr,
     nheads_ngroups_ratio: tl.constexpr,
@@ -188,9 +182,6 @@ def _replayssm_spec_kernel(
     NARROW_LOADS: tl.constexpr,
     RING_BUFFER_LEN: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
-    BLOCK_SIZE_DSTATE: tl.constexpr,
-    HAS_DT_BIAS: tl.constexpr,
-    HAS_D: tl.constexpr,
 ):
     pid_m = tl.program_id(axis=0)
     pid_h = tl.program_id(axis=1)
@@ -208,7 +199,7 @@ def _replayssm_spec_kernel(
 
     group = pid_h // nheads_ngroups_ratio
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
-    offs_n = tl.arange(0, BLOCK_SIZE_DSTATE)
+    offs_n = tl.arange(0, triton.next_power_of_2(dstate))
     mask_m = offs_m < dim
     mask_n = offs_n < dstate
 
@@ -223,10 +214,9 @@ def _replayssm_spec_kernel(
     out_ptr += pid_h * stride_out_head
 
     # Fold history only when the ring window fits one full BF16 MMA K tile.
-    MMA_K: tl.constexpr = 16
     FOLD_HISTORY: tl.constexpr = (
         MMA_WIDTH > 0
-        and MAX_WINDOW == MMA_K
+        and MAX_WINDOW == 16
         and B_cache_ptr.dtype.element_ty == tl.bfloat16
     )
     # Narrow loads reduce register pressure for serial replay only.
@@ -261,38 +251,31 @@ def _replayssm_spec_kernel(
         stride_B_cache_pos,
         stride_B_cache_dstate,
         RING_BUFFER_LEN,
-        REPLAY_TILE=MMA_K if FOLD_HISTORY else 0,
+        REPLAY_TILE=MAX_WINDOW if FOLD_HISTORY else 0,
     )
     # Checkpoint when this step's tokens would overflow the replay window; the
     # trackers then restart the ring after the replayed tokens.
     if num_replay + seqlen > MAX_WINDOW:
         tl.store(state_ptrs, S.to(state_ptr.dtype.element_ty), mask=state_mask)
 
-    if HAS_DT_BIAS:
+    if dt_bias_ptr is not None:
         dt_bias = tl.load(dt_bias_ptr + pid_h * stride_dt_bias_head).to(tl.float32)
-    if HAS_D:
+    if D_ptr is not None:
         D = tl.load(
             D_ptr + pid_h * stride_D_head + offs_m * stride_D_dim,
             mask=mask_m,
             other=0.0,
         ).to(tl.float32)
     writes_B = (pid_m == 0) & (pid_h % nheads_ngroups_ratio == 0)
-    MAX_SEQLEN: tl.constexpr = RING_BUFFER_LEN - MAX_WINDOW
-    # Handle the remainder first, leaving a full final chunk with no carry.
-    # For example, T=6 splits as 2 + 4 and T=7 as 1 + 2 + 4.
-    USE_MMA: tl.constexpr = MMA_WIDTH > 0
-    WIDTHS: tl.constexpr = (MMA_WIDTH,) if USE_MMA else (1, 2, 4)
-    REM: tl.constexpr = MAX_SEQLEN % 4
-    BOUNDS: tl.constexpr = (
-        (0, MAX_SEQLEN) if USE_MMA else (0, MAX_SEQLEN % 2, REM, MAX_SEQLEN)
-    )
-    # Skip the leading chunks if the row fits in one four-wide chunk instead.
-    # For T=6, lengths 1-2 keep the two-wide chunk, 3-4 use only the four-wide
-    # chunk, and 5-6 still use both.
-    if not USE_MMA and MAX_SEQLEN > 4 and REM != 0:
-        skip = tl.where((seqlen > REM) & (seqlen <= 4), REM, 0)
-    else:
-        skip = 0
+    # MMA covers the whole row. Vector handles the remainder first, e.g.
+    # T=7 splits as 1 + 2 + 4, so the last chunk needs no state update.
+    T: tl.constexpr = RING_BUFFER_LEN - MAX_WINDOW
+    WIDTHS: tl.constexpr = (MMA_WIDTH,) if MMA_WIDTH else (1, 2, 4)
+    BOUNDS: tl.constexpr = (0, T) if MMA_WIDTH else (0, T % 2, T % 4, T)
+    # Short packed rows can skip the remainder and use just the last chunk.
+    skip = 0
+    if not MMA_WIDTH and T > 4 and T % 4:
+        skip = tl.where((seqlen > T % 4) & (seqlen <= 4), T % 4, 0)
     row_end = skip + seqlen
     for i in tl.static_range(len(WIDTHS)):
         offs_t = tl.arange(0, WIDTHS[i])
@@ -328,16 +311,15 @@ def _replayssm_spec_kernel(
                 dt = tl.load(
                     dt_ptr + token * stride_dt_token, mask=valid, other=0.0
                 ).to(tl.float32)
-                if HAS_DT_BIAS:
+                if dt_bias_ptr is not None:
                     dt += dt_bias
                 if DT_SOFTPLUS:
                     dt = tl.where(dt <= 20.0, softplus(dt), dt)
 
                 x_f = x.to(tl.float32)
-                end = offset + WIDTHS[i]
-                has_next = end < MAX_SEQLEN and end < row_end
-                out, S = _verify_chunk(S, x_f, dt, A, B, C, has_next, USE_MMA)
-                if HAS_D:
+                has_next = not MMA_WIDTH and offset + WIDTHS[i] < row_end
+                out, S = _verify_chunk(S, x_f, dt, A, B, C, has_next, MMA_WIDTH > 0)
+                if D_ptr is not None:
                     out += x_f * D[None, :]
                 tl.store(
                     out_ptr
@@ -478,7 +460,6 @@ def selective_state_update_replayssm_spec(
             cu_seqlens,
             state_batch_indices,
             pad_slot_id,
-            batch,
             dim,
             dstate,
             nheads // ngroups,

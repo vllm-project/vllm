@@ -35,7 +35,7 @@ def _mamba2_output_only(dstate, L, is_blackwell):
 
 # On H200, vector reductions are faster for two-token windows.
 MAMBA2_VERIFY_MMA_MIN_TOKENS = 3
-# Windows of 9–16 tokens use two eight-wide MMA chunks.
+# Verify the entire window in one power-of-two MMA tile.
 MAMBA2_VERIFY_MMA_MAX_TOKENS = 16
 
 # Short MMA chunks benefit from narrower 16-bit checkpoint loads on
@@ -58,10 +58,11 @@ def _mamba2_verify(num_state_heads, query_len, state_fp32, can_mma):
     tile_m, num_warps = _tier(MAMBA2_VERIFY_TIERS[use_mma], num_state_heads)
     if not use_mma:
         return 0, tile_m, num_warps, False
-    short = query_len <= _MAMBA2_SHORT_MMA_WIDTH
-    mma_width = _MAMBA2_SHORT_MMA_WIDTH if short else 8
+    mma_width = triton.next_power_of_2(query_len)
     narrow_loads = (
-        short and not state_fp32 and num_state_heads > _MAMBA2_WIDE_LOAD_MAX_HEADS
+        mma_width == _MAMBA2_SHORT_MMA_WIDTH
+        and not state_fp32
+        and num_state_heads > _MAMBA2_WIDE_LOAD_MAX_HEADS
     )
     return mma_width, tile_m, num_warps, narrow_loads
 
