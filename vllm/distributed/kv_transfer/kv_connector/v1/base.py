@@ -293,6 +293,12 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @classmethod
+    def supports_block_owned_cache(cls, kv_transfer_config: "KVTransferConfig") -> bool:
+        """Whether it can load KV, in this config's role, into layers whose
+        spec splits the blocks over TP ranks (`AttentionSpec.owned_block_world`)."""
+        return False
+
+    @classmethod
     def requests_sliding_window_replay(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:

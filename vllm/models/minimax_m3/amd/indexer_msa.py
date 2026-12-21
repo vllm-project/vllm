@@ -26,6 +26,10 @@ from vllm.distributed import (
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.amd.indexer_cp import IndexerCpPeers, get_indexer_cp_peers
+from vllm.models.minimax_m3.amd.indexer_owned import (
+    OwnedIndexPlan,
+    OwnedIndexPlanner,
+)
 from vllm.models.minimax_m3.amd.ops.sparse_pa import ASM_PAGE_SIZE
 from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerBackend,
@@ -147,6 +151,8 @@ class MiniMaxM3IndexerMSAMetadata(MiniMaxM3IndexerMetadata):
     prefill_row_req_id: torch.Tensor | None = None
     # [num_prefill_tokens] int32, causal token count (position + 1) per row.
     prefill_kv_lens: torch.Tensor | None = None
+    # Set when the index cache keeps only this rank's blocks.
+    owned: OwnedIndexPlan | None = None
 
 
 class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
@@ -170,6 +176,11 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
             max_tokens, dtype=torch.int32, device=device
         )
         self.kv_lens_buffer = torch.empty(max_tokens, dtype=torch.int32, device=device)
+        self.owned_planner = (
+            OwnedIndexPlanner(kv_cache_spec, vllm_config, device)
+            if kv_cache_spec.owned_block_world > 1
+            else None
+        )
 
     def build(
         self,
@@ -245,6 +256,7 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
             )
 
         decode_metadata: MiniMaxM3IndexerDecodeMetadata | None = None
+        decode_query_len = 0
         if num_decodes > 0:
             qsl_cpu = common_attn_metadata.query_start_loc_cpu
             query_lens_cpu = qsl_cpu[1 : num_decodes + 1] - qsl_cpu[:num_decodes]
@@ -276,6 +288,14 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
             prefill_num_valid_pages=prefill_num_valid_pages,
             prefill_row_req_id=prefill_row_req_id,
             prefill_kv_lens=prefill_kv_lens,
+            owned=None
+            if self.owned_planner is None
+            else self.owned_planner.build(
+                common_attn_metadata,
+                uniform_decode=num_prefills == 0
+                and decode_query_len == self.owned_planner.query_len,
+                num_decodes=num_decodes,
+            ),
         )
 
 

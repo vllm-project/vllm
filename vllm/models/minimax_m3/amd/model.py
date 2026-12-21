@@ -120,6 +120,7 @@ from vllm.models.minimax_m3.amd.indexer_msa import (
 from vllm.models.minimax_m3.amd.indexer_nvfp4 import (
     MiniMaxM3IndexerRocmNvfp4Impl,
     init_rocm_nvfp4_indexer_decode_cp,
+    rocm_nvfp4_indexer_owns_blocks,
 )
 from vllm.models.minimax_m3.amd.ops import (
     gemma_fused_add_rmsnorm,
@@ -1146,7 +1147,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 qkv,
                 positions,
                 main_slot_mapping,
-                fwd_slot_mapping[self.indexer.index_cache.prefix],
+                MiniMaxM3IndexerRocmNvfp4Impl.insert_slot_mapping(
+                    self.indexer.index_cache.prefix,
+                    fwd_slot_mapping[self.indexer.index_cache.prefix],
+                ),
             )
             index_arg = None if self.skip_index_topk else index_q
             attn_output: torch.Tensor | QuantizedActivation
@@ -1782,6 +1786,9 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
                 init_rocm_nvfp4_indexer_decode_cp(
                     vllm_config.model_config.max_model_len
                 )
+            else:
+                # Refuses indexer_cache_sharding="block", which needs NVFP4.
+                rocm_nvfp4_indexer_owns_blocks(vllm_config)
         else:
             self.topk_indices_buffer = None
         sparse_layers = _sparse_attention_layer_ids(config)

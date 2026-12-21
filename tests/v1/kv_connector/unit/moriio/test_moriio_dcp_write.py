@@ -11,7 +11,10 @@ from types import SimpleNamespace
 import msgspec
 import pytest
 import torch
+import zmq
+from msgspec.structs import replace
 
+from vllm.config import KVTransferConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio import moriio_engine
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     ROLE,
@@ -19,13 +22,17 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_common import (
     HandshakeRefusedError,
     MoRIIOAgentMetadata,
     MoRIIOConnectorMetadata,
+    MoRIIOConstants,
+    MoRIIOError,
     MoRIIOMode,
     RemoteAllocInfo,
     ReqMeta,
     WriteTask,
     get_port_offset,
+    zmq_ctx,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_connector import (
+    MoRIIOConnector,
     MoRIIOConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_engine import (
@@ -35,6 +42,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.moriio.moriio_tp_mapping impor
     validate_peer_dcp_layout,
 )
 from vllm.utils.math_utils import cdiv
+from vllm.utils.network_utils import get_open_port, make_zmq_path
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     MambaSpec,
@@ -167,6 +175,7 @@ def _worker(
 ) -> MoRIIOConnectorWorker:
     caches = {name: _cache(spec) for name, spec in specs.items()}
     worker = MoRIIOConnectorWorker.__new__(MoRIIOConnectorWorker)
+    worker.mode = MoRIIOMode.WRITE
     worker.tp_rank = tp_rank
     worker.world_size = tp_size
     worker.dcp_size = dcp_size
@@ -338,6 +347,7 @@ def _run_write(
     interleave: int,
     producer_dcp_size: int = 1,
     num_skip_blocks: int = 0,
+    owned_world: int = 1,
 ):
     """Run every prefill rank's writer for all layers into fake decode ranks;
     return their caches and write_done results, the prefill block contents and
@@ -376,6 +386,9 @@ def _run_write(
                 )
                 for name in worker.kv_caches
             ]
+            owned = dict.fromkeys(SPECS, [owned_world, tp_rank])
+            if owned_world > 1:
+                return sessions, replace(metadata, owned_block_layouts=owned)
             return sessions, metadata
 
         def write_remote_data(sizes, local_offsets, remote_offsets, session):
@@ -518,6 +531,77 @@ def test_write_between_equal_dcp_sizes_is_rank_to_rank(monkeypatch):
             expected = torch.zeros_like(caches[t][name])
             expected[decode_blocks] = content[name]
             assert torch.equal(caches[t][name], expected), (t, name)
+
+
+def test_write_into_rank_owned_blocks_sends_each_rank_its_pages(monkeypatch):
+    """A decode rank that keeps only its own blocks gets each at its dense
+    slot, and every block is written once instead of once per rank."""
+    monkeypatch.setattr(moriio_engine, "get_role", lambda: ROLE.CONSUMER)
+    decode_blocks = [5, 2, 7, 4, 9]
+    caches, done, content, bytes_written = _run_write(
+        4, 4, 1, 5, decode_blocks, interleave=BLOCK_SIZE, owned_world=4
+    )
+
+    assert done == [{"t"}] * 4
+    for t in range(4):
+        for name in SPECS:
+            expected = torch.zeros_like(caches[t][name])
+            for j, block in enumerate(decode_blocks):
+                if block % 4 == t:
+                    expected[block // 4] = content[name][j]
+            assert torch.equal(caches[t][name], expected), (t, name)
+    block_len = sum(_cache(spec)[0].numel() for spec in SPECS.values())
+    assert sum(bytes_written) == 5 * block_len
+
+
+def test_rank_owned_layer_is_advertised_only_to_write_consumers_without_dcp():
+    spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=72,
+        dtype=torch.uint8,
+        owned_block_world=4,
+    )
+    assert _worker(1, 4, {"index": spec}).owned_block_layouts == {"index": (4, 1)}
+    with pytest.raises(MoRIIOError, match="without DCP"):
+        _worker(1, 4, {"index": spec}, dcp_size=2)
+    config = KVTransferConfig(kv_connector="MoRIIOConnector", kv_role="kv_consumer")
+    assert MoRIIOConnector.supports_block_owned_cache(config)
+    config.kv_role = "kv_both"
+    assert not MoRIIOConnector.supports_block_owned_cache(config)
+    config.kv_role = "kv_consumer"
+    config.kv_connector_extra_config["read_mode"] = True
+    assert not MoRIIOConnector.supports_block_owned_cache(config)
+
+
+def test_owned_layers_reach_only_versioned_producers_at_their_tp():
+    port, ready = get_open_port(), threading.Event()
+    metadata = MoRIIOAgentMetadata(
+        engine_id="decode",
+        agent_metadata=b"",
+        kv_caches_base_addr=[],
+        num_blocks=NUM_BLOCKS,
+        block_len=1,
+        attn_backend_name="",
+        owned_block_layouts={"index": [4, 0]},
+    )
+    threading.Thread(
+        target=MoRIIOConnectorWorker._moriio_handshake_listener,
+        args=(metadata, ready, port, 0, 0, {}),
+        daemon=True,
+    ).start()
+    assert ready.wait(timeout=5)
+    path = make_zmq_path("tcp", "127.0.0.1", port)
+    for identity, served in [(None, False), (MoRIIOConstants.HANDSHAKE_VERSION, True)]:
+        with zmq_ctx(zmq.DEALER, path, identity) as sock:
+            sock.send(MoRIIOConstants.GET_META_MSG)
+            assert sock.poll(10_000)
+            assert (sock.recv_multipart()[1] != b"") == served
+    producer = _worker(0, 8, SPECS)
+    producer.is_producer, producer.cp_kv_cache_interleave_size = True, 1
+    producer.sliding_window_reaches = []
+    with pytest.raises(HandshakeRefusedError, match="needs TP 4, got 8"):
+        producer._moriio_handshake("127.0.0.1", port, 4, "decode")
 
 
 def _handshake_worker(is_producer: bool, handshake) -> MoRIIOConnectorWorker:

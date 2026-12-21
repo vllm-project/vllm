@@ -12,6 +12,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 IndexerKVDType = Literal["auto", "bf16", "fp8", "mxfp4", "nvfp4"]
 MiniMaxM3MSADecodeBackend = Literal["triton", "cutlass"]
+IndexerCacheSharding = Literal["off", "block"]
 
 
 @config
@@ -132,6 +133,13 @@ class AttentionConfig:
     needs `indexer_kv_dtype="nvfp4"` and TP 4 (one index head per rank); it is
     ignored with a warning where it does not apply. It pays off from about 4
     concurrent decodes at 128K context and grows with batch and context."""
+
+    indexer_cache_sharding: IndexerCacheSharding = "off"
+    """How the indexer's index-K cache is split over TP ranks. "off" (default)
+    keeps a replica on every rank; "block" keeps the page of KV block b only
+    on rank b % TP, so the freed memory holds more KV blocks. Implemented for
+    the MiniMax M3 NVFP4 indexer on ROCm; a KV consumer needs a connector that
+    supports block-owned caches, and a KV producer keeps the replica."""
 
     indexer_sparse_logits: bool | None = None
     """Score only candidate blocks in the DeepSeek V4.1 two-level indexer.

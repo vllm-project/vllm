@@ -11,7 +11,7 @@ context-parallel (`ops/index_cp`).
 
 import torch
 
-from vllm.config import get_current_vllm_config
+from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.models.minimax_m3.amd.indexer_msa import (
@@ -28,6 +28,8 @@ from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerImpl,
 )
 from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv, round_up
+from vllm.v1.kv_cache_interface import get_kv_quant_mode
 from vllm.v1.worker.ubatching import dbo_enabled
 
 logger = init_logger(__name__)
@@ -88,6 +90,72 @@ def rocm_nvfp4_indexer_unsupported_reason(
     return None
 
 
+def rocm_nvfp4_indexer_owns_blocks(vllm_config: VllmConfig) -> bool:
+    """Whether each TP rank keeps only its own blocks' NVFP4 index pages
+    (`indexer_cache_sharding="block"`); raises where that cannot run."""
+    from .ops.nvfp4_index_decode import kernel_cp_push as cp
+
+    attention = vllm_config.attention_config
+    if attention.indexer_cache_sharding != "block":
+        return False
+    transfer = vllm_config.kv_transfer_config
+    if transfer is not None and transfer.is_kv_producer and not transfer.is_kv_consumer:
+        logger.info_once(
+            "indexer_cache_sharding='block': a KV producer keeps its index cache "
+            "replicated, since it hands every page to its consumers."
+        )
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    parallel = vllm_config.parallel_config
+    spec = vllm_config.speculative_config
+    query_len = 1 + (spec.num_speculative_tokens if spec is not None else 0)
+    max_rows = vllm_config.scheduler_config.max_num_seqs * query_len
+    unmet = [
+        why
+        for ok, why in (
+            (current_platform.is_rocm() and on_gfx950(), "ROCm gfx950"),
+            (parallel.tensor_parallel_size == cp.WORLD, f"TP {cp.WORLD}"),
+            (
+                get_kv_quant_mode(vllm_config.cache_config.cache_dtype).is_nvfp4,
+                "an NVFP4 KV cache (NVFP4 index keys)",
+            ),
+            (attention.indexer_decode_cp, "indexer_decode_cp"),
+            (query_len in (CP_QUERY_LEN, 2 * CP_QUERY_LEN), "3 or 7 draft tokens"),
+            # Their index layers would score one-token draft steps through the
+            # owned plan's per-step allocations, which the drafter's CUDA
+            # graphs cannot replay.
+            (
+                spec is None or spec.method not in ("mtp", "draft_model"),
+                "a drafter without index layers (not mtp or draft_model)",
+            ),
+            (max_rows <= cp.MAX_ROWS, f"max_num_seqs x {query_len} <= {cp.MAX_ROWS}"),
+            (
+                parallel.decode_context_parallel_size == 1
+                and parallel.prefill_context_parallel_size == 1,
+                "no decode or prefill context parallelism",
+            ),
+            (not parallel.use_ubatching, "no dual-batch overlap"),
+            (not vllm_config.kernel_config.monokernel, "no --monokernel"),
+        )
+        if not ok
+    ]
+    if unmet:
+        raise ValueError(
+            "indexer_cache_sharding='block' needs " + ", ".join(unmet) + "."
+        )
+    return True
+
+
+def _owned_score_width(max_seq_len: int) -> int:
+    """Columns of a block-owned score row: its blocks in rank-major spans of
+    whole runs (`kernel_cp_push`); whole 64 B rows keep the runs' stores in
+    whole 32 B sectors."""
+    from .ops.nvfp4_index_decode.kernel_cp_push import BLK, OWNED_PAD
+
+    return round_up(cdiv(max_seq_len, BLK) + OWNED_PAD, 16)
+
+
 def init_rocm_nvfp4_indexer_decode_cp(max_model_len: int) -> bool:
     """Set up decode CP if configured (a TP collective); returns whether it is on."""
     from vllm.distributed import get_tensor_model_parallel_world_size
@@ -102,10 +170,11 @@ def init_rocm_nvfp4_indexer_decode_cp(max_model_len: int) -> bool:
             index_cp.WORLD,
         )
         return False
-    index_cp.init(
-        torch.device("cuda", torch.accelerator.current_device_index()),
-        _score_width(max_model_len, MSA_SPARSE_BLOCK_SIZE),
-    )
+    width = _score_width(max_model_len, MSA_SPARSE_BLOCK_SIZE)
+    if rocm_nvfp4_indexer_owns_blocks(get_current_vllm_config()):
+        # As OwnedIndexPlanner: draft rows can reach past max_model_len.
+        width = _owned_score_width(max_model_len + MSA_SPARSE_BLOCK_SIZE)
+    index_cp.init(torch.device("cuda", torch.accelerator.current_device_index()), width)
     if index_cp.get() is None:
         return False
     logger.info_once("MiniMax M3 NVFP4 indexer: decode context parallelism on (TP4)")
@@ -134,6 +203,26 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
         )
         if reason is not None:
             raise ValueError(f"MiniMax M3 NVFP4 indexer on ROCm {reason}")
+        if rocm_nvfp4_indexer_owns_blocks(get_current_vllm_config()):
+            if self.num_index_heads != 1:
+                raise ValueError(
+                    "indexer_cache_sharding='block' needs one index head per rank"
+                )
+            from .ops.index_cp import host as index_cp
+
+            self.index_cache.owned_block_world = index_cp.WORLD
+
+    @staticmethod
+    def insert_slot_mapping(prefix: str, slot_mapping: torch.Tensor) -> torch.Tensor:
+        """Where the fused insert writes index cache `prefix`'s keys."""
+        attn_metadata = get_forward_context().attn_metadata
+        if not isinstance(attn_metadata, dict):
+            return slot_mapping
+        md = attn_metadata[prefix]
+        assert isinstance(md, MiniMaxM3IndexerMSAMetadata)
+        if md.owned is None:
+            return slot_mapping
+        return md.owned.slot_mapping[: slot_mapping.shape[0]]
 
     def _new_score(self, rows: int, max_seq_len: int) -> torch.Tensor:
         """Uninitialized: the scorer writes every block the top-k reads."""
@@ -195,6 +284,9 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
                 dtype=torch.int32,
                 device=iq.device,
             )
+
+        if md.owned is not None:
+            return self._forward_owned(md, iq, buf)
 
         decode_topk: torch.Tensor | None = None
         prefill_topk: torch.Tensor | None = None
@@ -261,3 +353,88 @@ class MiniMaxM3IndexerRocmNvfp4Impl(MiniMaxM3IndexerImpl):
                 num_valid_pages=md.prefill_num_valid_pages,
             )
         return decode_topk, prefill_topk
+
+    def _forward_owned(
+        self, md: MiniMaxM3IndexerMSAMetadata, iq: torch.Tensor, buf: torch.Tensor
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Decode rows scored context-parallel over this rank's pages, in calls
+        of at most the receive buffers' rows, and prefill rows by the prefill
+        scorer over their requests' pages gathered from every rank (see
+        `OwnedIndexPlan`)."""
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        from .indexer_owned import owned_pages
+        from .ops.index_cp import host as index_cp
+        from .ops.index_topk_decode.host import (
+            minimax_m3_index_topk_decode_indices,
+            minimax_m3_index_topk_prefill_indices,
+        )
+        from .ops.nvfp4_index_prefill.host import (
+            minimax_m3_nvfp4_index_score_prefill,
+        )
+
+        cp = index_cp.get()
+        assert cp is not None
+        o = md.owned
+        assert o is not None
+        ql, num_tokens, nd = o.query_len, md.num_actual_tokens, md.num_decode_tokens
+        kv = self.index_cache.kv_cache
+        rows = iq[:, 0] if o.rows is None else iq[o.rows, 0]
+        out = buf if o.dst is None else buf.new_empty(1, rows.shape[0], buf.shape[2])
+        per_call, pieces = cp.max_rows // ql, o.seq_lens.shape[0]
+        for start in range(0, pieces, per_call):
+            if start:
+                # The push writes the peers' receive buffers: order it after
+                # their top-k of the previous call.
+                tensor_model_parallel_all_reduce(iq.new_zeros(1, dtype=torch.float32))
+            end = min(start + per_call, pieces)
+            cols, ncols, span = (t[start:end] for t in o.owned)
+            score = cp.score_push(
+                rows[start * ql : end * ql],
+                kv,
+                o.block_table[start:end],
+                o.seq_lens[start:end],
+                self.init_blocks,
+                self.local_blocks,
+                _owned_score_width(md.max_seq_len),
+                query_len=ql,
+                owned=(cols, span),
+            )
+            minimax_m3_index_topk_decode_indices(
+                score,
+                out[:, start * ql : end * ql],
+                o.seq_lens[start:end],
+                max_seq_len=md.max_seq_len,
+                query_len=ql,
+                mapped=(cols, ncols),
+            )
+        if o.dst is not None:
+            buf[:, :nd] = out[:, o.dst]
+        p = md.prefill
+        for g, (a, b, t0, t1) in enumerate(o.prefill_groups):
+            assert p is not None and md.prefill_num_valid_pages is not None
+            assert o.prefill_slots is not None and o.prefill_table is not None
+            assert o.prefill_cu is not None
+            score = self._new_score(t1 - t0, p.max_seq_len)
+            minimax_m3_nvfp4_index_score_prefill(
+                iq[nd + t0 : nd + t1],
+                owned_pages(kv, o.prefill_slots[g]),
+                score,
+                o.prefill_table[g, : b - a],
+                o.prefill_cu[g, : b - a + 1],
+                p.seq_lens[a:b],
+                init_blocks=self.init_blocks,
+                local_blocks=self.local_blocks,
+                max_query_len=p.max_query_len,
+                max_seq_len=p.max_seq_len,
+            )
+            minimax_m3_index_topk_prefill_indices(
+                score,
+                buf[:, nd + t0 : nd + t1],
+                max_seq_len=p.max_seq_len,
+                num_valid_pages=md.prefill_num_valid_pages[t0:t1],
+            )
+        return (
+            buf[:, :nd] if md.num_decodes else None,
+            buf[:, nd:num_tokens] if md.num_prefills else None,
+        )
