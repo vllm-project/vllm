@@ -20,6 +20,7 @@ from vllm.distributed.kv_events import KVCacheEvent
 from vllm.distributed.kv_transfer.kv_connector.utils import yield_req_data
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    CachedBlockIds,
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
     ReqId,
@@ -206,6 +207,10 @@ class _StoreJobSink:
     def transfers_completed(self) -> bool:
         return self._scheduler._retry_drains
 
+    @property
+    def may_free_room(self) -> bool:
+        return self._scheduler._has_pending_work()
+
     def record_allocation_failure(self) -> None:
         self._scheduler._connector_stats.increase_counter(
             _ConnectorMetricName.ALLOCATION_FAILURE
@@ -313,12 +318,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
+        # A preemption spill stores the recurrent states itself, so the eager
+        # hand-off and finished-decode stores are off in that mode.
+        store_handoffs = (
+            self.config.supports_handoff
+            and StoreTrigger.ON_PREEMPTION not in self.config.store_triggers
+        )
         # Core keeps the latest common-grid decode state only when retention
         # is 0. Snapshot that block in request_finished, before it is freed.
         self._store_finished_decode = (
             vllm_config.cache_config.enable_prefix_caching
             and self.config.retention_interval == 0
-            and self.config.supports_handoff
+            and store_handoffs
             and not self.config.offload_prompt_only
         )
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
@@ -349,6 +360,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # on_reset_flushed() once every one has.
         self._reset_fence: dict[int, int] = {}
         self._reset_fence_since = 0.0
+        self._reset_store_fatal = False
         self._job_statuses: dict[int, TransferJobStatus] = {}
         # Whether a transfer completed while a drain was pending, so one more
         # idle step may advance it.
@@ -375,7 +387,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         handler_classes: list[type[StoreTriggerHandler]] = []
-        if self.config.supports_handoff:
+        if store_handoffs:
             handler_classes.append(OnHandoffStoreHandler)
         for trigger in self.config.store_triggers:
             handler_cls = _STORE_HANDLER_CLASSES.get(trigger)
@@ -2011,10 +2023,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         A drain keeps it stepping when a transfer completed while it was
         pending, since a completion can free room for it.
         """
+        return self._retry_drains or self._has_pending_work()
+
+    def _has_pending_work(self) -> bool:
         return (
             bool(self._job_statuses)
             or bool(self._reset_fence)
-            or self._retry_drains
             or self._manager_results.pending
         )
 
@@ -2079,10 +2093,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
             assert count > 0
             if job_id < self._stale_job_threshold:
                 if job_id in self._reset_fence:
+                    self._reset_store_fatal |= job_id in meta.fatal_jobs
                     self._reset_fence[job_id] -= count
                     if self._reset_fence[job_id] <= 0:
                         del self._reset_fence[job_id]
-                        if not self._reset_fence:
+                        if not self._reset_fence and self._reset_store_fatal:
+                            logger.warning_once(
+                                "KV offloading: a store flushed by a cache reset "
+                                "failed fatally and may still write freed chunks; "
+                                "restart the engine to recover"
+                            )
+                        elif not self._reset_fence:
                             self.manager.on_reset_flushed()
                             logger.info(
                                 "KV offloading: workers reported every job "
@@ -2189,14 +2210,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
             else:
                 stats.aggregate(manager_stats)
 
+        if stats is None:
+            stats = OffloadingConnectorStats()
         if not self._info_sent:
-            if stats is None:
-                stats = OffloadingConnectorStats()
             # Sent even when the manager reports no facts, so that the metric
             # exists whenever offloading runs.
             stats.set_info(self.manager.config_info())
             self._info_sent = True
 
+        # Set on every payload: each payload reaches one API server, so a
+        # value sent only on change could be overwritten by an older one.
+        stats.set_gauge(_ConnectorMetricName.READY, int(self._offloading_enabled))
         return stats
 
     def request_finished(
@@ -2285,6 +2309,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         self._core_block_ids = core_block_ids
 
+    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
+        """Bind the scheduler's lookup of cached blocks for the store handlers.
+
+        Args:
+            cached_block_ids: returns the ids of the blocks cached under a hash.
+
+        """
+        for handler in self._store_handlers.values():
+            handler.bind_cached_block_ids(cached_block_ids)
+
     def reset_cache(self) -> None:
         """Reset the offloading manager cache, evicting all stored chunks."""
         # reset_cache cannot be called in the middle of a schedule step.
@@ -2345,13 +2379,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 (job_id, job.pending_count)
                 for job_id, job in self._job_statuses.items()
             )
+            self._reset_store_fatal |= any(
+                job.fatal for job in self._job_statuses.values()
+            )
             self._reset_fence_since = time.monotonic()
             logger.info(
                 "KV offloading: waiting for workers to report %d jobs "
                 "flushed by the cache reset",
                 len(self._reset_fence),
             )
-        elif not self._reset_fence:
+        elif not self._reset_fence and not self._reset_store_fatal:
             self.manager.on_reset_flushed()
         self._job_statuses.clear()
         self._block_id_to_pending_jobs.clear()

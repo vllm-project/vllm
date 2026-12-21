@@ -197,7 +197,9 @@ class NemotronShortcutSparseAttention(nn.Module):
         )
         self.attn = SdsaAttention(
             num_heads=self.num_heads,
-            sdsa_config=get_sdsa_config(config, self.indexer["k_proj"]),
+            sdsa_config=get_sdsa_config(
+                config, cache_config.cache_dtype, self.indexer["k_proj"]
+            ),
             buffers=sdsa_buffers,
             cache_config=cache_config,
             quant_config=quant_config,
@@ -246,11 +248,20 @@ class NemotronShortcutWideResidualRead(nn.Module):
         super().__init__()
         self.num_streams = config.wide_residual_num_streams
         self.logit = nn.Parameter(torch.empty(self.num_streams))
+        # sigmoid(logit), set once the weights are loaded.
+        self.register_buffer(
+            "factors",
+            torch.empty(self.num_streams, dtype=torch.float32),
+            persistent=False,
+        )
+
+    def process_weights_after_loading(self) -> None:
+        with torch.no_grad():
+            self.factors.copy_(torch.sigmoid(self.logit.float()))
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
         streams = streams.unflatten(-1, (self.num_streams, -1))
-        factors = torch.sigmoid(self.logit.float()).to(streams.dtype)
-        return torch.matmul(factors, streams)
+        return torch.matmul(self.factors.to(streams.dtype), streams)
 
 
 class NemotronShortcutWideResidualConnection(nn.Module):
@@ -266,23 +277,41 @@ class NemotronShortcutWideResidualConnection(nn.Module):
             self.retention_logit = nn.Parameter(torch.empty(self.num_streams))
         else:
             self.register_parameter("retention_logit", None)
+        # The ports' factors, set once the weights are loaded: sigmoid(r_k),
+        # 2 sigmoid(w_k) and gamma_k = 1 - max_forget * sigmoid(-g_k).
+        factors = torch.empty(self.num_streams, dtype=torch.float32)
+        self.register_buffer("read_factors", factors.clone(), persistent=False)
+        self.register_buffer("write_factors", factors.clone(), persistent=False)
+        self.register_buffer(
+            "retention_factors",
+            None if self.retention_logit is None else factors,
+            persistent=False,
+        )
+
+    def process_weights_after_loading(self) -> None:
+        with torch.no_grad():
+            self.read_factors.copy_(torch.sigmoid(self.read_logit.float()))
+            self.write_factors.copy_(2.0 * torch.sigmoid(self.write_logit.float()))
+            if self.retention_logit is not None:
+                self.retention_factors.copy_(
+                    1.0
+                    - self.retention_max_forget
+                    * torch.sigmoid(-self.retention_logit.float())
+                )
 
     def read(self, streams: torch.Tensor, norm: RMSNorm) -> torch.Tensor:
         streams = streams.unflatten(-1, (self.num_streams, -1))
-        factors = torch.sigmoid(self.read_logit.float()).to(streams.dtype)
+        factors = self.read_factors.to(streams.dtype)
         return norm(torch.matmul(factors, streams).to(norm.weight.dtype))
 
     def write(self, streams: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
         """`Y_k = gamma_k X_k + 2 sigmoid(w_k) U` for every stream `k`."""
         streams = streams.unflatten(-1, (self.num_streams, -1))
         update = update.to(streams.dtype).unsqueeze(-2)
-        write = 2.0 * torch.sigmoid(self.write_logit.float())
-        write = write.to(streams.dtype).unsqueeze(-1)
-        if self.retention_logit is not None:
-            retention = 1.0 - self.retention_max_forget * torch.sigmoid(
-                -self.retention_logit.float()
-            )
-            streams = streams * retention.to(streams.dtype).unsqueeze(-1)
+        write = self.write_factors.to(streams.dtype).unsqueeze(-1)
+        if self.retention_factors is not None:
+            retention = self.retention_factors.to(streams.dtype).unsqueeze(-1)
+            streams = streams * retention
         return torch.addcmul(streams, update, write).flatten(-2)
 
 
@@ -478,12 +507,16 @@ class ShortcutMoELayer(nn.Module):
         # The attention or GDP op ends a piecewise CUDA graph piece, which must
         # not end with the dispatch still in flight.
         dispatch = self.moe.receive_staged(dispatch, projections)
-        streams = self.mixer_residual_connection.write(streams, self.mix(*projections))
+        mixer_output = self.mix(*projections)
+        streams = self.mixer_residual_connection.write(streams, mixer_output)
 
         shared_input = self.moe_residual_connection.read(
             streams, self.pre_moe_layernorm
         )
-        combine = self.moe.run_staged_experts(dispatch, streams)
+        # The routed experts only need ordering after the mixer. The mixer output
+        # gives it, while the written streams (fp32, num_streams * hidden wide)
+        # would make inductor materialize a copy of them for the opaque op.
+        combine = self.moe.run_staged_experts(dispatch, mixer_output)
         moe_output = self.moe.finish_staged(combine, shared_input)
         if self.shortcut_post_norm is not None:
             moe_output = self.shortcut_post_norm(moe_output)
@@ -654,7 +687,7 @@ def load_nemotron_shortcut_weights(
 
 
 def check_supported(vllm_config: VllmConfig) -> None:
-    """Refuse deployments the GDP mixers cannot serve, with every reason."""
+    """Refuse unsupported Nemotron Shortcut deployments, with every reason."""
     reasons = []
     if vllm_config.cache_config.use_replayssm:
         reasons.append(
@@ -667,6 +700,11 @@ def check_supported(vllm_config: VllmConfig) -> None:
         # `packed_sdsa_block_size` sizes the block for the whole model's row;
         # a stage's row holds only its own layers.
         reasons.append("Pipeline parallelism is not supported yet")
+    if (
+        vllm_config.cache_config.kv_cache_dtype_skip_layers
+        and vllm_config.model_config.hf_text_config.index_topk is not None
+    ):
+        reasons.append("SDSA does not support --kv-cache-dtype-skip-layers")
     if reasons:
         raise ValueError(
             "Nemotron Shortcut cannot run this configuration: " + "; ".join(reasons)
