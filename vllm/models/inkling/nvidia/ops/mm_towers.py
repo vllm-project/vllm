@@ -26,6 +26,10 @@ def _dmel_embed_sum_norm_kernel(
     eps,
     D,
     stride_idx_t,
+    stride_idx_b,
+    stride_w_t,
+    stride_w_d,
+    stride_norm_w,
     NB: tl.constexpr,
     VOCAB: tl.constexpr,
     D_P2: tl.constexpr,
@@ -38,9 +42,11 @@ def _dmel_embed_sum_norm_kernel(
     # summed in fp32 (matches torch's fp32-accumulated bf16 .sum()).
     acc = tl.zeros([D_P2], dtype=tl.float32)
     for b in tl.static_range(NB):
-        v = tl.load(idx_ptr + t * stride_idx_t + b)
+        v = tl.load(idx_ptr + t * stride_idx_t + b * stride_idx_b)
         row = (b * VOCAB + v).to(tl.int64)
-        acc += tl.load(w_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        acc += tl.load(
+            w_ptr + row * stride_w_t + offs * stride_w_d, mask=mask, other=0.0
+        ).to(tl.float32)
     h = acc.to(tl.bfloat16)
     if HAS_NORM:
         # Match ir.ops.rms_norm: fp32 variance/normalize, then a single-rounded
@@ -48,7 +54,7 @@ def _dmel_embed_sum_norm_kernel(
         x32 = h.to(tl.float32)
         var = tl.sum(tl.where(mask, x32 * x32, 0.0), axis=0) / D
         xn = (x32 * tl.math.rsqrt(var + eps)).to(tl.bfloat16)
-        w = tl.load(norm_w_ptr + offs, mask=mask, other=0.0)
+        w = tl.load(norm_w_ptr + offs * stride_norm_w, mask=mask, other=0.0)
         h = xn * w
     tl.store(out_ptr + t * D + offs, h, mask=mask)
 
@@ -77,6 +83,10 @@ def dmel_embed_sum_norm(
         eps,
         D,
         dmel_idx.stride(0),
+        dmel_idx.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        norm_weight.stride(0) if norm_weight is not None else 1,
         NB=nb,
         VOCAB=vocab,
         D_P2=d_p2,
@@ -96,6 +106,7 @@ def _rmsnorm_gelu_kernel(
     eps,
     R,
     D,
+    stride_w,
     D_P2: tl.constexpr,
     BLOCK_M: tl.constexpr,  # rows per block (>1 for small D)
     HAS_GELU: tl.constexpr,
@@ -118,7 +129,7 @@ def _rmsnorm_gelu_kernel(
     )
     var = tl.sum(x32 * x32, axis=1) / D
     xn = (x32 * tl.math.rsqrt(var + eps)[:, None]).to(tl.bfloat16)
-    w = tl.load(w_ptr + offs, mask=offs < D, other=0.0)
+    w = tl.load(w_ptr + offs * stride_w, mask=offs < D, other=0.0)
     h = xn * w[None, :]  # bf16 multiply, matching ir.ops.rms_norm
     if HAS_GELU:
         # Exact (erf) GELU on the bf16-rounded norm output, fp32 math,
@@ -176,6 +187,7 @@ def rmsnorm_gelu(
         eps,
         R,
         D,
+        weight.stride(0),
         D_P2=d_p2,
         BLOCK_M=block_m,
         HAS_GELU=gelu,
