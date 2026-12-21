@@ -112,6 +112,9 @@ class OffloadingParallelConfig:
     # under any topology; for the canonical layout, the canonical page itself
     # is topology-free.
     is_parallelism_agnostic: bool
+    # True when each rank runs its own engine (torchrun-style launch) rather
+    # than one engine driving the workers over RPC.
+    per_rank_engine: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,5 +146,12 @@ class OffloadingConfig:
     kv_cache_layout: str | None = None
     # Identical GQA head copies per shard in a certified canonical TP layout.
     canonical_kv_replicas: int = 1
+    # Native state encodings (e.g. GDN conv/recurrent states) included in the
+    # canonical format identity.
+    canonical_state_formats: tuple[str, ...] = ()
+    # GDN canonical pages are rank-major at the writer's TP; cross-TP reads
+    # need the source TP and the legal TP candidates.
+    canonical_gdn_rank_major: bool = False
+    canonical_gdn_tp_candidates: tuple[int, ...] = ()
     # Capacity in offloaded blocks to use when cpu_bytes_to_use is unset.
     default_num_blocks: int | None = None
