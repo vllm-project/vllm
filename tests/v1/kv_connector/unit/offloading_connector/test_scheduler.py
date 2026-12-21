@@ -10289,7 +10289,7 @@ def test_sparse_mamba_decode_checkpoint_roundtrip_async_mtp(
 
 
 def test_sibling_loaded_prefix_starts_store_after_prefix(request_runner):
-    """A decode instance does not store a prompt loaded by its sibling."""
+    """A decode instance does not store a prefix its own tier can serve."""
     block_size = 4
     blocks_per_chunk = 2
     tokens_per_chunk = block_size * blocks_per_chunk
@@ -10308,15 +10308,18 @@ def test_sibling_loaded_prefix_starts_store_after_prefix(request_runner):
     req_status = runner.connector_scheduler._req_status["0"]
     (group_state,) = req_status.group_states
 
-    # The first two prompt chunks were computed on the prefill instance and
-    # loaded here by a sibling connector, not by this connector's lookup.
-    req.num_computed_tokens = 2 * tokens_per_chunk
-    assert req.prefill_stats is not None
-    req.prefill_stats.set(
-        num_prompt_tokens=prompt_chunks * tokens_per_chunk,
-        num_local_cached_tokens=0,
-        num_external_cached_tokens=2 * tokens_per_chunk,
+    # This connector's own lookup sees the first two prompt chunks in its
+    # tiers. A sibling connector (the prefill side of PD) loads them into the
+    # GPU cache, so this connector's load is never scheduled.
+    hit_keys = set(group_state.offload_keys[:2])
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in hit_keys else LookupResult.MISS
     )
+    hit_tokens, _ = runner.connector_scheduler.get_num_new_matched_tokens(req, 0)
+    assert hit_tokens == 2 * tokens_per_chunk
+    assert req_status.num_offload_hit_tokens == 2 * tokens_per_chunk
+
+    req.num_computed_tokens = 2 * tokens_per_chunk
     group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
 
     output = SchedulerOutput.make_empty()
@@ -10330,3 +10333,88 @@ def test_sibling_loaded_prefix_starts_store_after_prefix(request_runner):
     assert runner.connector_scheduler._job_statuses[job_id].keys == (
         group_state.offload_keys[2],
     )
+
+
+def test_prefix_absent_from_own_tier_still_stores_from_chunk_zero(request_runner):
+    """A sibling-loaded prefix is stored when this connector's lookup misses."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    # The prefix was stored only in a tier this connector cannot read (e.g. a
+    # per-instance CPU tier on decode), so its own lookup misses.
+    runner.manager.lookup.return_value = LookupResult.MISS
+    assert runner.connector_scheduler.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert req_status.num_offload_hit_tokens == 0
+
+    req.num_computed_tokens = 2 * tokens_per_chunk
+    group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["0"] = tokens_per_chunk
+    jobs = _store_jobs(runner.connector_scheduler, output)
+
+    assert len(jobs) == 1
+    [(_, job)] = jobs.items()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def test_re_admission_lookup_miss_restores_prompt_store(request_runner):
+    """A preempted request re-admitted without a hit stores its prefix again."""
+    block_size = 4
+    blocks_per_chunk = 2
+    tokens_per_chunk = block_size * blocks_per_chunk
+    prompt_chunks = 3
+    runner = request_runner(
+        block_size=block_size,
+        num_gpu_blocks=16,
+        async_scheduling=False,
+        blocks_per_chunk=blocks_per_chunk,
+    )
+    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
+        generate_store_output(keys)
+    )
+    runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
+    req = runner.scheduler.requests["0"]
+    req_status = runner.connector_scheduler._req_status["0"]
+    (group_state,) = req_status.group_states
+
+    hit_keys = set(group_state.offload_keys[:2])
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT if key in hit_keys else LookupResult.MISS
+    )
+    hit_tokens, _ = runner.connector_scheduler.get_num_new_matched_tokens(req, 0)
+    assert hit_tokens == 2 * tokens_per_chunk
+
+    # Preempted and re-admitted: the re-admission lookup confirms nothing.
+    runner.manager.lookup.side_effect = None
+    runner.manager.lookup.return_value = LookupResult.MISS
+    assert runner.connector_scheduler.get_num_new_matched_tokens(req, 0) == (0, False)
+    assert req_status.num_offload_hit_tokens == 0
+
+    req.num_computed_tokens = 2 * tokens_per_chunk
+    group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
+
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens["0"] = tokens_per_chunk
+    jobs = _store_jobs(runner.connector_scheduler, output)
+
+    assert len(jobs) == 1
+    [(_, job)] = jobs.items()
+    assert isinstance(job.src_spec, GPULoadStoreSpec)
+    assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
