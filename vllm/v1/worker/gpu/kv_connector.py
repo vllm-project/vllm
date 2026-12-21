@@ -148,9 +148,9 @@ class ActiveKVConnector(KVConnector):
         # Register kv caches with KV Connector if applicable.
         self.kv_connector.register_kv_caches(kv_caches_dict)
         self.kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
-        # Called at two points of the step instead of once, so that a step
-        # holding both in-step and later-step loads does not submit them all
-        # at the same point.
+        # Called at two points of the step instead of once. A mixed step
+        # still gets BEFORE_FORWARD from pre_forward and AFTER_FORWARD from
+        # post_forward; the connector chooses which jobs each call submits.
         self._phased_loads = self.kv_connector.supports_phased_load_submission
         self.kv_checksum_worker = create_kv_checksum_worker(
             vllm_config, kv_cache_config, kv_caches_dict
@@ -240,8 +240,8 @@ class ActiveKVConnector(KVConnector):
             # Sync loads need to run before this step's forward.
             self._start_load_kv(LoadPhase.BEFORE_FORWARD)
         # Otherwise start the async load after forward to keep submission
-        # off the critical path. A phased connector starts this step's
-        # in-step loads here and the rest from post_forward().
+        # off the critical path. A phased connector is called here when the
+        # step has sync loads, and again from post_forward().
 
     @staticmethod
     def _build_load_kwargs(

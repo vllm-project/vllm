@@ -258,9 +258,6 @@ class OffloadingConnectorWorker:
         for job_id, entry in metadata.load_jobs.items():
             if job_id in self._submitted_load_jobs:
                 continue
-            if phase is LoadPhase.BEFORE_FORWARD and not entry.sync:
-                # Its request runs a later step: submit it after this forward.
-                continue
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
             device_ptrs = resolve_device_pointers(entry.dst_spec, self._kv_caches)
             self._submitted_load_jobs.add(job_id)

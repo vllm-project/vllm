@@ -63,9 +63,9 @@ class ActiveKVConnector(KVConnector):
         self.kv_connector.set_host_xfer_buffer_ops(copy_kv_blocks)
 
         self._pending_load_kwargs: dict[str, Any] | None = None
-        # Called at two points of the step instead of once, so that a step
-        # holding both in-step and later-step loads does not submit them all
-        # at the same point.
+        # Called at two points of the step instead of once. A mixed step
+        # still gets BEFORE_FORWARD from pre_forward and AFTER_FORWARD from
+        # post_forward; the connector chooses which jobs each call submits.
         self._phased_loads = self.kv_connector.supports_phased_load_submission
         self._disabled = False
 

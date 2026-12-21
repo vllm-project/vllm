@@ -59,9 +59,8 @@ from vllm.v1.request import Request
 class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def supports_phased_load_submission(self) -> bool:
-        # The worker classifies each job by request (`TransferJob.sync`), so a
-        # step's in-step loads and its later-step loads can be submitted at
-        # different points of the step.
+        # A mixed step submits every load at BEFORE_FORWARD. A step with no
+        # sync load is still submitted from AFTER_FORWARD.
         return True
 
     @cached_property

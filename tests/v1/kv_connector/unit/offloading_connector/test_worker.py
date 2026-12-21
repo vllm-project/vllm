@@ -416,25 +416,24 @@ def test_failed_sync_load_raises():
         worker.get_finished(set())
 
 
-def test_phased_submission_splits_the_step():
-    """Loads the step reads start before its forward; the rest start after."""
+def test_phased_submission_starts_mixed_loads_before_forward():
+    """A mixed step submits both loads before the forward. The later phase
+    submits nothing new, and only the in-step load is waited on."""
     worker, _ = _make_worker(_kv_cache_config(1))
     metadata = _mixed_load_metadata()
 
     worker.start_kv_transfers(metadata, LoadPhase.BEFORE_FORWARD)
 
     assert worker.worker is not None
-    assert worker.worker.submit_load.call_count == 1
-    assert worker.worker.submit_load.call_args.args[0] == 11
-    assert worker.worker.submit_load.call_args.kwargs["expedited"]
+    submitted = worker.worker.submit_load.call_args_list
+    assert [c.args[0] for c in submitted] == [11, 12]
+    assert submitted[0].kwargs["expedited"]
+    assert not submitted[1].kwargs.get("expedited", False)
     worker.worker.wait.assert_called_once_with({11})
 
     worker.start_kv_transfers(metadata, LoadPhase.AFTER_FORWARD)
 
     assert worker.worker.submit_load.call_count == 2
-    assert worker.worker.submit_load.call_args.args[0] == 12
-    assert not worker.worker.submit_load.call_args.kwargs.get("expedited", False)
-    # Only the loads that run this step are waited on, twice is still once.
     worker.worker.wait.assert_called_once_with({11})
 
 
@@ -475,6 +474,19 @@ def test_default_submission_covers_the_whole_step():
     submitted = [c.args[0] for c in worker.worker.submit_load.call_args_list]
     assert submitted == [11, 12]
     worker.worker.wait.assert_called_once_with({11})
+
+
+def test_after_forward_submits_async_only_loads():
+    """A step with no sync load still submits its loads after the forward."""
+    worker, _ = _make_worker(_kv_cache_config(1))
+
+    worker.start_kv_transfers(_load_metadata(12), LoadPhase.AFTER_FORWARD)
+
+    assert worker.worker is not None
+    worker.worker.submit_load.assert_called_once()
+    assert worker.worker.submit_load.call_args.args[0] == 12
+    assert not worker.worker.submit_load.call_args.kwargs.get("expedited", False)
+    worker.worker.wait.assert_not_called()
 
 
 def test_store_submit_rejected_marks_it_failed():
