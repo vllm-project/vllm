@@ -78,8 +78,7 @@ KV_CHECKSUM_NOTIF_PREFIX = b"KV_CHECKSUM:"
 #      slice_for_tp_transfer views
 #  19: Require transfer_id in kv_transfer_params and PUSH_REG for push mode
 #  20: Push WRITE completion notifs can carry KV checksums
-#  21: Advertise dram_tp_rank, the TP rank whose agent registered a shared
-#      HiSparse host pool
+#  21: Only advertise transfer views for registered layers.
 #
 NIXL_CONNECTOR_VERSION: int = 21
 
@@ -111,10 +110,6 @@ class NixlAgentMetadata:
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = field(
         default_factory=dict
     )
-    # TP rank whose agent registered this rank's DRAM regions, when it is not
-    # this rank (a node's TP ranks sharing a HiSparse host pool leave it to the
-    # node's host leader).
-    dram_tp_rank: int | None = None
 
 
 @dataclass(slots=True)

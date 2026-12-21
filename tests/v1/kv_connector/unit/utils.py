@@ -1073,33 +1073,28 @@ def expand_strided_descs(strided_descs: np.ndarray) -> np.ndarray:
     return out
 
 
-def pair_remotes(pairs: Sequence[tuple[int, ...]]) -> list[int]:
-    """The remote region of each `(remote, local, group, remote_group)` pair."""
-    return [pair[0] for pair in pairs]
+def pair_remotes(pairs: Sequence[tuple[int, int, int]]) -> list[int]:
+    """The remote region of each `(remote, local, group)` pair."""
+    return [remote for remote, _, _ in pairs]
 
 
-def pair_locals(pairs: Sequence[tuple[int, ...]]) -> list[int]:
-    """The local region of each `(remote, local, group, remote_group)` pair."""
-    return [pair[1] for pair in pairs]
+def pair_locals(pairs: Sequence[tuple[int, int, int]]) -> list[int]:
+    """The local region of each `(remote, local, group)` pair."""
+    return [local for _, local, _ in pairs]
 
 
-def pair_groups(pairs: Sequence[tuple[int, ...]]) -> list[int]:
-    """The local cache group of each `(remote, local, group, remote_group)`
-    pair."""
-    return [pair[2] for pair in pairs]
+def pair_groups(pairs: Sequence[tuple[int, int, int]]) -> list[int]:
+    """The cache group of each `(remote, local, group)` pair."""
+    return [group for _, _, group in pairs]
 
 
 def region_pairs_by_index(
-    num_regions: int,
-    groups: Sequence[int] | None = None,
-    remote_groups: Sequence[int] | None = None,
-) -> list[tuple[int, int, int, int]]:
-    """NIXL region pairs `(remote, local, group, remote_group)` where peer
-    region `i` pairs with local region `i`; the peer's groups default to
-    ours."""
+    num_regions: int, groups: Sequence[int] | None = None
+) -> list[tuple[int, int, int]]:
+    """NIXL region pairs `(remote, local, group)` where peer region `i` pairs
+    with local region `i`."""
     groups = list(groups) if groups is not None else [0] * num_regions
-    remote_groups = list(remote_groups) if remote_groups is not None else groups
-    return [(i, i, groups[i], remote_groups[i]) for i in range(num_regions)]
+    return [(i, i, groups[i]) for i in range(num_regions)]
 
 
 def remote_stage(worker: Any, engine_id: str, pp_rank: int = 0) -> "_RemoteStage":
