@@ -61,6 +61,7 @@ from vllm.distributed import (
 from vllm.inputs import MultiModalDataDict
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention, MMEncoderAttention
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -78,6 +79,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.muse_glimmer_kernels import (
+    apply_packed_gate,
     fused_sandwich_norm,
     fused_weightless_qk_norm_rope,
     scale_and_soft_cap,
@@ -1454,9 +1456,53 @@ class MuseGlimmerMLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
         return x
+
+
+_QKVG_PROJS = ("q_proj", "k_proj", "v_proj", "output_gate_proj")
+_QKVG_MAPPER = WeightsMapper(
+    orig_to_new_stacked={
+        f".self_attn.{name}.": (".self_attn.qkv_proj.", idx)
+        for idx, name in enumerate(_QKVG_PROJS)
+    }
+)
+
+
+def _can_pack_output_gate(vllm_config: VllmConfig, prefix: str) -> bool:
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx950
+
+        if not on_gfx950():
+            return False
+    elif not current_platform.is_cuda():
+        return False
+
+    # MergedColumnParallelLinear doesn't replicate KV heads or implement
+    # QKVParallelLinear's LoRA sharding.
+    if (
+        vllm_config.parallel_config.tensor_parallel_size != 1
+        or vllm_config.lora_config is not None
+        or vllm_config.model_config.dtype != torch.bfloat16
+    ):
+        return False
+
+    quant = vllm_config.quant_config
+    if quant is None:
+        return True
+    if quant.get_name() != "modelopt_mixed":
+        return False
+
+    # Only fuse the weight-only recipe. Never change the gate's activation
+    # precision or silently quantize a projection that was excluded.
+    config = _text_config(vllm_config.model_config.hf_config)
+    return all(
+        quant.get_linear_format(f"{prefix}.layers.{i}.self_attn.{name}")
+        == (("group_size", "16"), ("quant_algo", "W4A16_NVFP4"))
+        for i in range(config.num_hidden_layers)
+        for name in _QKVG_PROJS
+    )
 
 
 class MuseGlimmerAttention(nn.Module):
@@ -1466,6 +1512,7 @@ class MuseGlimmerAttention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        pack_output_gate: bool = False,
     ) -> None:
         super().__init__()
         self.config = config
@@ -1497,30 +1544,40 @@ class MuseGlimmerAttention(nn.Module):
         self.qk_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps, has_weight=False)
         self.scale_query_by = config.qk_scale_factor
 
-        self.qkv_proj = QKVParallelLinear(
-            self.hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
+        if pack_output_gate:
+            self.qkv_proj = MergedColumnParallelLinear(
+                self.hidden_size,
+                [self.q_size, self.kv_size, self.kv_size, self.q_size],
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            self.qkv_proj.requires_shared_weight_global_scale = True
+            self.output_gate_proj = None
+        else:
+            self.qkv_proj = QKVParallelLinear(
+                self.hidden_size,
+                self.head_dim,
+                self.total_num_heads,
+                self.total_num_kv_heads,
+                bias=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.qkv_proj",
+            )
+            self.output_gate_proj = ColumnParallelLinear(
+                self.hidden_size,
+                self.total_num_heads * self.head_dim,
+                bias=False,
+                gather_output=False,
+                quant_config=quant_config,
+                prefix=f"{prefix}.output_gate_proj",
+            )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
             self.hidden_size,
             bias=False,
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
-        )
-
-        self.output_gate_proj = ColumnParallelLinear(
-            self.hidden_size,
-            self.total_num_heads * self.head_dim,
-            bias=False,
-            gather_output=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.output_gate_proj",
         )
 
         self.rotary_emb = (
@@ -1568,6 +1625,9 @@ class MuseGlimmerAttention(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
+        gate = None
+        if self.output_gate_proj is None:
+            qkv, gate = qkv.split([self.q_size + 2 * self.kv_size, self.q_size], dim=-1)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         if self.use_fused_qk and qkv.dtype == torch.bfloat16 and positions.ndim == 1:
@@ -1594,9 +1654,12 @@ class MuseGlimmerAttention(nn.Module):
 
         attn_output = self.attn(q, k, v)
 
-        # Gate reads the layer input hidden states (not the attn output).
-        gate, _ = self.output_gate_proj(hidden_states)
-        attn_output = torch.sigmoid(gate) * attn_output
+        if gate is None:
+            assert self.output_gate_proj is not None
+            gate, _ = self.output_gate_proj(hidden_states)
+            attn_output = torch.sigmoid(gate) * attn_output
+        else:
+            attn_output = apply_packed_gate(attn_output, gate)
 
         output, _ = self.o_proj(attn_output)
         return output
@@ -1609,12 +1672,14 @@ class MuseGlimmerDecoderLayer(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        pack_output_gate: bool = False,
     ) -> None:
         super().__init__()
         self.self_attn = MuseGlimmerAttention(
             config=config,
             cache_config=cache_config,
             quant_config=quant_config,
+            pack_output_gate=pack_output_gate,
             prefix=f"{prefix}.self_attn",
         )
         self.mlp = MuseGlimmerMLP(
@@ -1710,10 +1775,15 @@ class MuseGlimmerModel(nn.Module, EagleModelMixin):
             and vllm_config.model_config.dtype == torch.bfloat16
             and config.hidden_size <= 8192
         )
+        self.pack_output_gate = _can_pack_output_gate(vllm_config, prefix)
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: MuseGlimmerDecoderLayer(
-                config, cache_config, quant_config, prefix=prefix
+                config,
+                cache_config,
+                quant_config,
+                prefix=prefix,
+                pack_output_gate=self.pack_output_gate,
             ),
             prefix=f"{prefix}.layers",
         )
@@ -2041,7 +2111,11 @@ class MuseGlimmerForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        mapper = self.hf_to_vllm_mapper
+        if self.model.pack_output_gate:
+            # Route the text attention shards before generic QKV / MLP rules.
+            mapper = _QKVG_MAPPER | mapper
+        return loader.load_weights(weights, mapper=mapper)
 
     def get_mm_mapping(self) -> MultiModelKeys:
         """Get the module prefix in multimodal models"""

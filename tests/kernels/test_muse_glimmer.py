@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm.model_executor.models.muse_glimmer_kernels import (
+    apply_packed_gate,
     fused_weightless_qk_norm_rope,
     scale_and_soft_cap,
 )
@@ -31,7 +32,10 @@ def test_weightless_qk_norm_rope(
 ) -> None:
     set_random_seed(SEED)
     q_size, kv_size = 128 * num_q_heads, 128 * num_kv_heads
-    qkv = torch.randn(num_tokens, q_size + 2 * kv_size, dtype=DTYPE, device="cuda")
+    # A merged output gate leaves a gap of q_size columns between QKV rows.
+    width = q_size + 2 * kv_size
+    stride = width + q_size if num_q_heads == 32 else width
+    qkv = torch.randn(num_tokens, stride, dtype=DTYPE, device="cuda")[:, :width]
     qkv[0, :128] = 0
     positions = torch.arange(2 * num_tokens, device="cuda")[::2]
     cache = None
@@ -55,6 +59,19 @@ def test_weightless_qk_norm_rope(
             a, b = ref.float().chunk(2, dim=-1)
             ref = torch.cat((a * cos - b * sin, b * cos + a * sin), dim=-1).to(DTYPE)
         torch.testing.assert_close(dst, ref.flatten(1), atol=0.032, rtol=0.01)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="requires CUDA or ROCm"
+)
+@pytest.mark.parametrize("rows", [0, 1, 19, 512])
+def test_glimmer_packed_gate(rows: int) -> None:
+    set_random_seed(SEED)
+    x = torch.randn(rows, 4096, device="cuda", dtype=DTYPE)
+    qkvg = torch.randn(rows, 8704, device="cuda", dtype=DTYPE)
+    gate = qkvg[:, -4096:]
+    expected = torch.sigmoid(gate) * x
+    assert torch.equal(apply_packed_gate(x, gate), expected)
 
 
 @pytest.mark.parametrize("scale,cap", [(1 / math.sqrt(26), 20.0), (0.3, 25.0)])

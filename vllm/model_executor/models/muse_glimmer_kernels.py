@@ -10,6 +10,38 @@ from vllm.triton_utils import HAS_TRITON, tl, triton
 
 
 @triton.jit
+def _apply_gate_kernel(X, Gate, Out, stride, width: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < width
+    gate = tl.load(Gate + row * stride + col, mask, other=0)
+    idx = row * width + col
+    value = tl.load(X + idx, mask, other=0)
+    # Match the rounding of torch.sigmoid on the packed gate.
+    weight = tl.sigmoid(gate.to(tl.float32)).to(tl.bfloat16)
+    tl.store(Out + idx, value * weight, mask)
+
+
+def apply_packed_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """Read the strided gate directly from the packed QKVG projection."""
+    if (
+        not x.is_contiguous()
+        or gate.stride(-1) != 1
+        or x.dtype != torch.bfloat16
+        or gate.dtype != x.dtype
+    ):
+        return torch.sigmoid(gate) * x
+    n, width = x.shape
+    out = torch.empty_like(x)
+    if n:
+        block = 1024
+        _apply_gate_kernel[(n, triton.cdiv(width, block))](
+            x, gate, out, gate.stride(0), width, block
+        )
+    return out
+
+
+@triton.jit
 def _weightless_qk_norm_rope_kernel(
     qkv,
     positions,
