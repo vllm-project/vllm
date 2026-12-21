@@ -125,6 +125,7 @@ fn grammar_with(
         tool_strict_level: ToolStrictLevel::Auto,
         parallel_tool_calls: parallel,
         answer: None,
+        commentary: None,
     };
     grammar_in(position, &ctx, always_constrain, lenient)
 }
@@ -160,6 +161,7 @@ fn constrained_grammar(
         tool_strict_level: ToolStrictLevel::Auto,
         parallel_tool_calls: true,
         answer: Some(&answer),
+        commentary: None,
     };
     grammar_in(position, &ctx, always_constrain, false)
 }
@@ -872,6 +874,7 @@ fn reasoning_ends_at_every_closer_of_the_template() {
             tool_strict_level: ToolStrictLevel::Auto,
             parallel_tool_calls: false,
             answer: None,
+            commentary: None,
         })
         .unwrap()
         .unwrap();

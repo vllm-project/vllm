@@ -253,6 +253,7 @@ mod tests {
                     tool_strict_level: Default::default(),
                     parallel_tool_calls: true,
                     answer: None,
+                    commentary: None,
                 };
                 let tool = create_tool(ToolParserContext {
                     tools: &tools,
@@ -676,6 +677,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
             tokenizer: Arc::new(tokenizer()),
@@ -715,6 +717,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let visible = Format::const_string("answer");
 
@@ -758,6 +761,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let visible = Format::const_string("visible");
 
@@ -796,6 +800,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer: None,
+            commentary: None,
         };
         let tokenizer = Arc::new(tokenizer());
         let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {
@@ -874,6 +879,7 @@ mod tests {
             tool_strict_level: Default::default(),
             parallel_tool_calls: true,
             answer,
+            commentary: None,
         }
     }
 

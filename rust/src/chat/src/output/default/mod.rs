@@ -52,6 +52,8 @@ struct GrammarInputs {
     /// into the output grammar. The original stays on the request until an
     /// output grammar replaces it.
     answer: Option<Format>,
+    /// The format of commentary the route labels apart from the answer.
+    commentary: Option<Format>,
 }
 
 impl DefaultChatOutputProcessor {
@@ -86,6 +88,8 @@ impl DefaultChatOutputProcessor {
                 tool_strict_level,
                 parallel_tool_calls: request.parallel_tool_calls(),
                 answer: request.sampling_params.structured_outputs.as_ref().and_then(answer_format),
+                // A route that labels commentary leaves its text free.
+                commentary: request.label_commentary.then(Format::any_text),
             }),
         })
     }
@@ -126,6 +130,7 @@ impl ChatOutputProcessor for DefaultChatOutputProcessor {
                 tool_strict_level: inputs.tool_strict_level,
                 parallel_tool_calls: inputs.parallel_tool_calls,
                 answer: inputs.answer.as_ref(),
+                commentary: inputs.commentary.as_ref(),
             })
             .map_err(|error| Error::OutputGrammar {
                 error: Box::new(error),

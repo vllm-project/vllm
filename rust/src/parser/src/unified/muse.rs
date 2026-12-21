@@ -1805,6 +1805,7 @@ mod tests {
                 tool_strict_level: Default::default(),
                 parallel_tool_calls: true,
                 answer,
+                commentary: None,
             })
         };
         for tool_choice in [ToolChoice::auto(), ToolChoice::required()] {

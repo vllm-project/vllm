@@ -330,10 +330,13 @@ pub trait UnifiedParser: Send {
     ///
     /// - Visible text, which the parser returns as content, matches the answer
     ///   format or is absent.
-    /// - A format whose message headers name commentary, such as Harmony's
-    ///   `commentary` channel, admits at most one commentary message, in the
-    ///   answer format, before the calls, and a call must follow it. None
-    ///   comes before the final answer.
+    /// - Only commentary the route labels apart from the answer, such as
+    ///   Responses messages with a `phase`, is free: it takes the format of
+    ///   [`OutputGrammarContext::commentary`] instead.
+    /// - On routes that cannot label it, a format whose message headers name
+    ///   commentary, such as Harmony's `commentary` channel, admits at most one
+    ///   commentary message, in the answer format, before the calls, and a call
+    ///   must follow it. None comes before the final answer.
     /// - A tool choice that obliges a call obeys the answer constraint too.
     ///
     /// The default builds none, so the request's own constraint applies

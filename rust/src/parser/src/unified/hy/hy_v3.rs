@@ -170,6 +170,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
                 tool_choice: &ToolChoice::required(),
+                commentary: None,
             })
             .unwrap()
             .unwrap();
@@ -200,6 +201,7 @@ mod tests {
                     tool_strict_level: Default::default(),
                     parallel_tool_calls: true,
                     answer: None,
+                    commentary: None,
                 })
                 .unwrap()
                 .unwrap();

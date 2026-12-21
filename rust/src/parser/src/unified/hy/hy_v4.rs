@@ -184,6 +184,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
                 tool_choice: &ToolChoice::required(),
+                commentary: None,
             })
             .unwrap()
             .unwrap();
