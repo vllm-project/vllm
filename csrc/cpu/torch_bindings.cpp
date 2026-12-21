@@ -304,7 +304,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_weight_packed_scale_zp(
 
 at::Tensor int4_scaled_mm_cpu(at::Tensor& x, at::Tensor& w, at::Tensor& w_zeros,
                               at::Tensor& w_scales,
-                              std::optional<at::Tensor> bias);
+                              std::optional<at::Tensor> bias,
+                              std::optional<at::Tensor> w_residual);
 
 // Adapted from sglang: GDN
 std::tuple<at::Tensor, at::Tensor> chunk_gated_delta_rule_cpu(
@@ -1073,7 +1074,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 
   ops.def(
       "int4_scaled_mm_cpu(Tensor(a0!) x, Tensor(a1!) w, Tensor(a2!) w_zeros, "
-      "Tensor(a3!) w_scales, Tensor? bias) -> Tensor");
+      "Tensor(a3!) w_scales, Tensor? bias, Tensor? w_residual=None) -> Tensor");
   ops.impl("int4_scaled_mm_cpu", torch::kCPU, &int4_scaled_mm_cpu);
 #endif
 

@@ -516,6 +516,51 @@ inline void copy_bias(const float* bias_ptr, float* y_buf, int64_t m) {
   }
 }
 
+// y_buf[i][n] += sum_g act_group_sums[i][g] * residual[g][n]
+template <int64_t N>
+inline void add_group_residual(
+    float* __restrict__ y_buf,
+    const float* __restrict__ act_group_sums,
+    const float* __restrict__ residual,
+    int64_t m,
+    int64_t num_groups) {
+  using fVec = at::vec::Vectorized<float>;
+  static_assert(N % fVec::size() == 0);
+  for (int64_t i = 0; i < m; ++i) {
+    for (int64_t g = 0; g < num_groups; ++g) {
+      fVec s(act_group_sums[i * num_groups + g]);
+      for (int64_t j = 0; j < N; j += fVec::size()) {
+        fVec y = at::vec::fmadd(s, fVec::loadu(residual + g * N + j), fVec::loadu(y_buf + i * N + j));
+        y.store(y_buf + i * N + j);
+      }
+    }
+  }
+}
+
+template <typename scalar_t>
+inline void compute_row_group_sums(
+    float* __restrict__ sums, const scalar_t* __restrict__ row, int64_t K, int64_t group_size) {
+  using bVec = at::vec::Vectorized<scalar_t>;
+  using fVec = at::vec::Vectorized<float>;
+  for (int64_t g = 0; g < K / group_size; ++g) {
+    const scalar_t* src = row + g * group_size;
+    float total = 0.0f;
+    int64_t k = 0;
+    if constexpr (at::vec::is_reduced_floating_point_v<scalar_t>) {
+      fVec acc(0.0f);
+      for (; k + bVec::size() <= group_size; k += bVec::size()) {
+        auto [v0, v1] = at::vec::convert_to_float(bVec::loadu(src + k));
+        acc = acc + v0 + v1;
+      }
+      total = at::vec::vec_reduce_all([](fVec& x, fVec& y) { return x + y; }, acc);
+    }
+    for (; k < group_size; ++k) {
+      total += static_cast<float>(src[k]);
+    }
+    sums[g] = total;
+  }
+}
+
 template <typename out_dtype, int64_t N>
 inline void store_out(const float* y_buf, out_dtype* c_ptr, int64_t m, /* int64_t n, */ int64_t lda) {
   for (int i = 0; i < m; ++i) {
@@ -583,6 +628,8 @@ void _da8w4_linear_impl(
     const uint8_t* __restrict__ weight,
     const float* __restrict__ weight_scales,
     const int8_t* __restrict__ weight_qzeros,
+    const float* __restrict__ weight_residual,
+    const float* __restrict__ act_group_sums,
     const float* __restrict__ bias,
     out_dtype* __restrict__ output,
     float* __restrict__ output_temp,
@@ -628,6 +675,14 @@ void _da8w4_linear_impl(
         // copy bias to y_buf if bias is not None
         auto bias_data = bias ? bias + nc * BLOCK_N : nullptr;
         copy_bias<BLOCK_N>(bias_data, C_tmp, m_size);
+        if (weight_residual) {
+          add_group_residual<BLOCK_N>(
+              C_tmp,
+              act_group_sums + mci * block_m * num_groups,
+              weight_residual + nc * num_groups * BLOCK_N,
+              m_size,
+              num_groups);
+        }
         for (int kci = 0; kci < Kc; ++kci) {
           int32_t* compensation_ptr =
               sym_quant_act
@@ -904,6 +959,7 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
     const at::Tensor& weight_scales,
     const at::Tensor& weight_qzeros,
     const std::optional<at::Tensor>& bias,
+    const std::optional<at::Tensor>& weight_residual,
     at::ScalarType output_dtype) {
   int64_t M_a = input.size(0);
   int64_t K_a = input.size(1);
@@ -942,6 +998,20 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
   const float* b_scales_ptr = weight_scales.data_ptr<float>();
   const int8_t* b_qzeros_ptr = weight_qzeros.data_ptr<int8_t>();
   const float* bias_ptr = bias.has_value() ? bias.value().data_ptr<float>() : nullptr;
+  // weight_residual: optional fp32 [Nc, G, BLOCK_N], added as sum(x over group) * residual.
+  const float* b_residual_ptr = nullptr;
+  at::Tensor act_group_sums;
+  float* act_group_sums_ptr = nullptr;
+  if (weight_residual.has_value()) {
+    const auto& r = weight_residual.value();
+    TORCH_CHECK(
+        r.scalar_type() == at::kFloat && r.is_contiguous() && r.dim() == 3 && r.size(0) == Nc &&
+            r.size(1) == num_groups && r.size(2) == BLOCK_N,
+        "DA8W4: weight_residual must be a contiguous fp32 tensor of shape [Nc, num_groups, BLOCK_N]");
+    b_residual_ptr = r.data_ptr<float>();
+    act_group_sums = at::empty({M_a, num_groups}, input.options().dtype(at::kFloat));
+    act_group_sums_ptr = act_group_sums.data_ptr<float>();
+  }
   int num_threads = at::get_num_threads();
   int64_t temp_buffer_size = /* output temp */ num_threads * BLOCK_M * BLOCK_N * sizeof(float) +
                              /*  weight dequant temp */ num_threads * _block_k * BLOCK_N;
@@ -957,6 +1027,10 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
         at::parallel_for(0, M_a, 0, [&](int64_t begin, int64_t end) {                                      \
           for (int64_t m = begin; m < end; ++m) {                                                          \
             quantize_row_int8<scalar_t>(Aq_data + m * K_a, As_data[m], A_data + m * lda, K_a);             \
+            if (act_group_sums_ptr) {                                                                      \
+              compute_row_group_sums<scalar_t>(                                                            \
+                  act_group_sums_ptr + m * num_groups, A_data + m * lda, K_a, K_a / num_groups);           \
+            }                                                                                              \
           }                                                                                                \
         });                                                                                                \
         _da8w4_linear_impl<Tin, scalar_t, sym_quant_act>(                                                  \
@@ -966,6 +1040,8 @@ at::Tensor int4_scaled_mm_cpu_with_quant(
             b_ptr,                                                                                         \
             b_scales_ptr,                                                                                  \
             b_qzeros_ptr,                                                                                  \
+            b_residual_ptr,                                                                                \
+            act_group_sums_ptr,                                                                            \
             bias_ptr,                                                                                      \
             c_ptr,                                                                                         \
             c_temp_ptr,                                                                                    \
@@ -1049,6 +1125,11 @@ INSTANTIATE_TINYGEMM_TEMPLATE(at::Half);
 
 // int4 gemm dispatch api register
 at::Tensor int4_scaled_mm_cpu(
-    at::Tensor& x, at::Tensor& w, at::Tensor& w_zeros, at::Tensor& w_scales, std::optional<at::Tensor> bias) {
-  return int4_scaled_mm_cpu_with_quant(x, w, w_scales, w_zeros, bias, x.scalar_type());
+    at::Tensor& x,
+    at::Tensor& w,
+    at::Tensor& w_zeros,
+    at::Tensor& w_scales,
+    std::optional<at::Tensor> bias,
+    std::optional<at::Tensor> w_residual) {
+  return int4_scaled_mm_cpu_with_quant(x, w, w_scales, w_zeros, bias, w_residual, x.scalar_type());
 }

@@ -586,6 +586,7 @@ if hasattr(torch.ops._C, "int4_scaled_mm_cpu"):
         w_zeros: torch.Tensor,
         w_scales: torch.Tensor,
         bias: torch.Tensor | None,
+        w_residual: torch.Tensor | None = None,
     ) -> torch.Tensor:
         N = w_scales.size(0) * w_scales.size(-1)
         return torch.empty((x.size(0), N), dtype=x.dtype, device=x.device)
@@ -597,6 +598,7 @@ def int4_scaled_mm_cpu(
     w_zeros: torch.Tensor,
     w_scales: torch.Tensor,
     bias: torch.Tensor | None,
+    w_residual: torch.Tensor | None = None,
 ) -> torch.Tensor:
     x_shape = x.shape
     x_2d = x.reshape(-1, x_shape[-1]) if len(x_shape) > 2 else x
@@ -607,6 +609,7 @@ def int4_scaled_mm_cpu(
         w_zeros,
         w_scales,
         bias,
+        w_residual,
     )
     out = out.reshape(x_shape[:-1] + (out.size(-1),)) if len(x_shape) > 2 else out
     return out

@@ -34,6 +34,7 @@ steps:
   - vllm/model_executor/kernels/linear/fp8/cpu.py
   - vllm/model_executor/kernels/linear/int8/cpu.py
   - vllm/model_executor/kernels/linear/mxfp8/cpu.py
+  - vllm/model_executor/layers/quantization/fractional_q4.py
   - tests/kernels/quantization/test_zen_da8w4.py
   - tests/kernels/quantization/test_zen_mxfp4.py
   - vllm/model_executor/kernels/linear/mixed_precision/zentorch.py

@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
+from vllm import _cpu_ops as ops
 from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
@@ -146,6 +147,18 @@ def _has_xpu_int4_w4a8() -> bool:
 
 def _has_xpu_int4_w4a16() -> bool:
     return current_platform.is_xpu() and hasattr(torch.ops._xpu_C, "int4_gemm_w4a16")
+
+
+def _has_cpu_int4_w4a8() -> bool:
+    return current_platform.is_cpu() and torch.cpu._is_amx_tile_supported()
+
+
+def _pack_awq_int32(codes: torch.Tensor) -> torch.Tensor:
+    """[rows, cols] uint4 codes in uint8 -> AutoAWQ [rows, cols // 8] int32."""
+    rows, cols = codes.shape
+    codes = codes.view(rows, cols // 8, 8)[..., (0, 2, 4, 6, 1, 3, 5, 7)]
+    packed = codes[..., 0::2] | (codes[..., 1::2] << 4)
+    return packed.contiguous().view(torch.int32).view(rows, cols // 8)
 
 
 def _unpack_u4_nk(weight_packed: torch.Tensor) -> torch.Tensor:
@@ -348,6 +361,12 @@ class FractionalQ4W4A8LinearMethod(LinearMethodBase):
         layer.register_parameter("weight_offset", weight_offset)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # The CPU kernel tiles N in blocks of 32.
+        layer.use_cpu_w4a8 = _has_cpu_int4_w4a8() and layer.frac_q4_out_n % 32 == 0
+        if layer.use_cpu_w4a8:
+            self._process_weights_cpu(layer)
+            return
+
         # Use scalar zp=8 in oneDNN and fold (offset + 8) * scale into residual.
         offset_f = layer.weight_offset.data.float()
         scale_f = layer.weight_scale.data.float()
@@ -370,6 +389,29 @@ class FractionalQ4W4A8LinearMethod(LinearMethodBase):
         else:
             replace_parameter(layer, "weight_resid", w_resid)
 
+    def _process_weights_cpu(self, layer: torch.nn.Module) -> None:
+        # (q + offset) * s == (q - z) * s + (offset + z) * s with integer
+        # z = round(-offset): the first term runs on the AMX W4A8 int4 GEMM,
+        # whose epilogue adds the |residual| <= s / 2 term on group sums of x.
+        packed = layer.weight_packed.data
+        codes = torch.stack((packed & 0x0F, packed >> 4), dim=-1).flatten(1)
+        scale = layer.weight_scale.data.float()
+        offset = layer.weight_offset.data.float()
+        zero = torch.round(-offset).clamp_(0, 15)
+        weight, zp, scale_packed = ops.convert_weight_packed_scale_zp(
+            _pack_awq_int32(codes.t()),
+            _pack_awq_int32(zero.to(torch.uint8).t()),
+            scale.t().contiguous(),
+            ops.CPUQuantAlgo.AWQ,
+        )
+        n, groups = scale.shape
+        resid = ((offset + zero) * scale).view(n // 32, 32, groups)
+        replace_parameter(layer, "weight_packed", weight)
+        replace_parameter(layer, "weight_scale", scale_packed)
+        replace_parameter(layer, "weight_zp", zp)
+        replace_parameter(layer, "weight_resid", resid.transpose(1, 2).contiguous())
+        delattr(layer, "weight_offset")
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -382,7 +424,16 @@ class FractionalQ4W4A8LinearMethod(LinearMethodBase):
         if m == 0:
             return torch.empty(out_shape, dtype=x.dtype, device=x.device)
 
-        if layer.use_xpu_w4a8:
+        if layer.use_cpu_w4a8:
+            out = ops.int4_scaled_mm_cpu(
+                x_2d,
+                layer.weight_packed,
+                layer.weight_zp,
+                layer.weight_scale,
+                None,
+                layer.weight_resid,
+            )
+        elif layer.use_xpu_w4a8:
             x_q, x_scale, x_zp, sx = torch.ops.vllm.fractional_q4_act_quant_sum(
                 x_2d, self.group_size
             )
