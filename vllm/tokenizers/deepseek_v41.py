@@ -309,8 +309,6 @@ def get_deepseek_v41_tokenizer(tokenizer: HfTokenizer) -> HfTokenizer:
             ):
                 last_user_index = find_last_user_index(conversation)
                 for message in conversation[: max(last_user_index, 0)]:
-                    if message["role"] not in ("system", "developer"):
-                        break
                     if message["role"] == "developer" and message.get("content"):
                         message["role"] = "system"
 

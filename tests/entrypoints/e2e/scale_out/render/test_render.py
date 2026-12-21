@@ -87,20 +87,35 @@ async def client(server):
 
 
 @pytest.fixture(scope="module")
-def deepseek_v4_server():
-    args = ["--tokenizer-mode", "deepseek_v4"]
+def deepseek_policy_server(request):
+    args = ["--tokenizer-mode", request.param]
     with RemoteLaunchRenderServer(MODEL_NAME, args) as remote_server:
         yield remote_server
 
 
 @pytest.mark.asyncio
-async def test_responses_render_keeps_leading_developer_with_reasoning(
-    deepseek_v4_server,
+@pytest.mark.parametrize(
+    ("deepseek_policy_server", "history"),
+    [
+        ("deepseek_v4", []),
+        (
+            "deepseek_v41",
+            [
+                {"role": "user", "content": "Say hello."},
+                {"role": "assistant", "content": "Hello!"},
+            ],
+        ),
+    ],
+    indirect=["deepseek_policy_server"],
+    ids=["v4-leading", "v41-mid-conversation"],
+)
+async def test_responses_render_keeps_developer_with_reasoning(
+    deepseek_policy_server, history
 ):
-    """DeepSeek V4 thinking cleanup must not drop leading developer instructions."""
+    """Thinking cleanup must preserve developer instructions before a user turn."""
     token_ids = {}
     async with httpx.AsyncClient(
-        base_url=deepseek_v4_server.url_for(""), timeout=30.0
+        base_url=deepseek_policy_server.url_for(""), timeout=30.0
     ) as http_client:
         for role in ("developer", "system"):
             response = await http_client.post(
@@ -108,6 +123,7 @@ async def test_responses_render_keeps_leading_developer_with_reasoning(
                 json={
                     "model": MODEL_NAME,
                     "input": [
+                        *history,
                         {"role": role, "content": "Answer with the code cobalt."},
                         {"role": "user", "content": "OK."},
                     ],
