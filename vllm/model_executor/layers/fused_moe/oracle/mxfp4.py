@@ -127,8 +127,8 @@ class Mxfp4MoeBackend(Enum):
     AITER_TRITON_MXFP4_BF16 = "AITER_TRITON_MXFP4_BF16"
     # W4A16 interface: aiter FlyDSL SiTU MoE (gfx1250), fp8/fp4 acts internally
     AITER_FLYDSL_MXFP4_BF16 = "AITER_FLYDSL_MXFP4_BF16"
-    # W4A16: the same kernel on the checkpoint layout, activation unfused
-    # (gfx942)
+    # W4A16: the same kernel with the activation unfused (gfx942). A member of
+    # its own, as it reads the checkpoint layout, not the TRITON_BACKENDS one.
     AITER_TRITON_MXFP4_BF16_UNFUSED = "AITER_TRITON_MXFP4_BF16_UNFUSED"
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
     AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel (gfx950)

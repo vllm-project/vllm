@@ -15,7 +15,7 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
     RoutingMethodType,
 )
-from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceNoOP,
 )
@@ -810,46 +810,22 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
                 "AiterW4A16Experts does not apply router weights on the input."
             )
         from aiter.ops.triton.moe.moe_op_gemm_a16w4 import moe_gemm_a16w4
-        from aiter.ops.triton.moe.moe_routing.routing import (
-            ExptData,
-            RoutingData,
-            _compute_expt_data_internal,
-            ep_sort_routing,
+
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a4_moe import (
+            _aiter_ep_sort,
         )
 
         num_tokens, top_k = topk_ids.shape
-        num_local_experts = w1.shape[0]
         num_gates = num_tokens * top_k
-        # As aiter's routing(): global experts, so EP does not inflate block_m.
-        block_m = max(
-            16,
-            min(triton.next_power_of_2(max(1, num_gates // global_num_experts)), 128),
-        )
-        expt_data_bufs = _compute_expt_data_internal(
-            num_local_experts, num_gates, block_m, hidden_states.device
-        )
-        hist, gather_indx, scatter_indx, gate_scal, gate_valid, _ = ep_sort_routing(
+        routing_data, gather_indx, scatter_indx, gate_valid = _aiter_ep_sort(
             topk_weights,
             topk_ids,
             self._local_expert_map(
                 expert_map, global_num_experts, hidden_states.device
             ),
-            num_local_experts,
+            w1.shape[0],
+            global_num_experts,
             None,
-            num_tokens,
-            top_k,
-            num_gates,
-            expt_data_bufs,
-        )
-        hist = hist[:num_local_experts]
-        token_offs_raw, token_offs_pad, block_pid_map = expt_data_bufs[:3]
-        routing_data = RoutingData(
-            block_m,
-            gate_scal,
-            hist,
-            num_local_experts,
-            top_k,
-            ExptData(hist, token_offs_raw, token_offs_pad, block_pid_map),
         )
         assert self.w1_scale is not None and self.w2_scale is not None
         if self.emulate_mxfp8_activations:
@@ -871,9 +847,9 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
         self.activation(activation, act, gemm1)
         if self.emulate_mxfp8_activations:
             mxfp8_e4m3_quant_dequant(act, out=act)
-        # `ep_sort_routing` routes padding (`topk_ids == -1`) to expert 0.
-        local_route = gate_valid.bool() & (topk_ids.reshape(-1) >= 0)
         if not self._uses_post_gemm2_hook(num_tokens):
+            # `ep_sort_routing` routes padding (`topk_ids == -1`) to expert 0.
+            local_route = gate_valid.bool() & (topk_ids.reshape(-1) >= 0)
             # GEMM2 does the weighted top-k sum over the local routes.
             output.copy_(
                 moe_gemm_a16w4(
@@ -883,7 +859,7 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
                     self.w2_scale.transpose(1, 2),
                     routing_data=routing_data,
                     scatter_indx=scatter_indx,
-                    gammas=gate_scal,
+                    gammas=routing_data.gate_scal,
                     gate_valid=local_route.to(gate_valid.dtype),
                     backend="triton",
                 )
@@ -899,13 +875,8 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
             backend="triton",
         )
         self._run_post_gemm2_hook(
-            UnfinalizedMoEOutput(
-                gemm2_permuted=gemm2,
-                expert_weights=topk_weights,
-                expanded_idx_to_permuted_idx=torch.where(
-                    local_route, scatter_indx, -1
-                ).view(num_tokens, top_k),
-                topk_ids=topk_ids,
+            permuted_moe_output(
+                gemm2, topk_weights, topk_ids, expert_map, scatter_indx
             ),
             output,
         )
