@@ -82,18 +82,6 @@ In both modes, D starts decoding after all required KV transfers finish, and P k
 
 At the start of each step, P can send complete cached-prefix blocks, including blocks from earlier prefill chunks, once D provides its destination buffers. This behavior is enabled by default for layers whose cache regions all use `FullAttentionManager` with one token per state, including ordinary MLA and indexer caches. Incomplete blocks wait for layer computation. Windowed and recurrent/ring states wait until their final state is ready.
 
-### Different tensor parallel sizes
-
-P and D can use different tensor parallel sizes when one divides the other.
-Run matching vLLM versions on both sides. The worker planning the transfer
-needs the peer's per-layer byte views in the first layout message. A missing
-or incompatible view fails the transfer before any bytes are copied.
-
-In request mode, both connectors use the layer's KV cache spec to pair the
-shards of each component. For example, with Qwen3.5 at TP1 on P and TP2 on D,
-each D rank receives its own slice of Q, K, V and the recurrent state.
-Layerwise transfer still requires equal TP sizes for recurrent states.
-
 ### Prefill context parallelism (PCP)
 
 Both `request` (the default) and `layerwise` transfer support

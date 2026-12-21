@@ -224,6 +224,41 @@ async def test_layerwise_missing_layers_only_fail_the_affected_request(num_peers
 
 
 @pytest.mark.asyncio
+async def test_layerwise_tp_slice_preserves_page_stride():
+    """Adjacent blocks each need the second half of the producer's KV heads."""
+    name = "model.layers.0.self_attn"
+
+    def spec(heads):
+        return AttentionSpec(
+            block_size=16, num_kv_heads=heads, head_size=8, dtype=torch.float16
+        )
+
+    with _layerwise_copy_worker(kv_role="kv_consumer", spec=spec(2)) as decoder:
+        target = decoder.device_kv_caches[name]
+        target.zero_()
+        remote = msgspec.structs.replace(
+            _copy_destination_metadata(decoder, [target], {"a": (5, 6)}),
+            remote_tp_size=2,
+            remote_tp_rank=1,
+        )
+    with _layerwise_copy_worker(spec=spec(4)) as producer:
+        source = producer.device_kv_caches[name]
+        for block in (1, 2):
+            for head in range(4):
+                source[block, head].fill_(10 * block + head)
+        await producer.send_kv_to_decode(b"decode", AsyncMock(), remote)
+        producer.process_decode_ready_requests()
+        task = mooncake_connector.SendTask(
+            "a",
+            producer.requests_to_send["a"].destinations[remote.worker_key],
+            name,
+            mooncake_connector._BlockSlice((1, 2), (5, 6), 32),
+        )
+        producer._send_batch("decode:9000", (task,), torch.Event())
+        assert torch.equal(target[5:7], source[1:3, 2:])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("source_blocks", [(1, 2), (2, 1), (1, 3)])
 @pytest.mark.parametrize(
     "block_outer", [False, True], ids=["layer-outer", "block-outer"]
@@ -249,9 +284,9 @@ async def test_layerwise_batch_copies_each_request_and_layer(
                 req_id,
                 worker.requests_to_send[req_id].destinations[remote.worker_key],
                 name,
-                (blocks,),
-                (remote_blocks,),
-                2 * worker.logical_block_size,
+                mooncake_connector._BlockSlice(
+                    blocks, remote_blocks, 2 * worker.logical_block_size
+                ),
             )
             for req_id, blocks, remote_blocks in (
                 ("a", source_blocks, (5, 6)),
@@ -1132,7 +1167,8 @@ def test_layerwise_validates_kernel_split_on_remapped_remote_group():
         )
         local_regions, remote_regions = worker._prepare_layerwise_regions(remapped_ok)
         assert len(local_regions) == len(remote_regions) == 1
-        assert remote_regions[0].group_index == 0
+        assert local_regions[0].group_index == 0
+        assert remote_regions[0].group_index == 1
 
         remapped_mismatch = msgspec.structs.replace(
             remapped_ok, physical_blocks_per_group=[1, 2]

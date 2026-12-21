@@ -1754,7 +1754,15 @@ def test_register_kv_caches_resolves_kernel_split_per_group():
             spec.page_size_bytes // 2,
             spec.page_size_bytes,
         ]
-        assert worker._logical_to_kernel_block_ids([[2], [2]]) == [[4, 5], [2]]
+        src, dst, error = mooncake_connector._grouped_block_pairs(
+            [[2], [2]],
+            [[3], [3]],
+            kv_cache_config.transfer_groups,
+            worker._physical_blocks_per_logical_kv_block,
+        )
+        assert error is None
+        assert src == [[4, 5], [2]]
+        assert dst == [[6, 7], [3]]
 
 
 @pytest.mark.asyncio
@@ -3630,6 +3638,54 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     assert worker._prepared_transfer_regions == {}
     worker._prepare_transfer_regions(meta)
     assert calls == 6
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize(
+    "layout", [KVCacheLayout.LHBNC, KVCacheLayout.LBHNC], ids=["split-kv", "mla"]
+)
+@pytest.mark.parametrize(
+    "p_tp,p_rank,d_tp,d_rank,copy",
+    [(2, 0, 4, 1, True), (4, 2, 2, 1, True), (4, 3, 2, 1, False)],
+)
+def test_replicated_tp_regions(layout, p_tp, p_rank, d_tp, d_rank, copy):
+    """Replicated layers have one writer per D rank, including separate K and V."""
+    name = "model.layers.0.self_attn"
+    if layout == KVCacheLayout.LHBNC:
+        spec = AttentionSpec(
+            block_size=16,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.float16,
+            num_head_slots=2,
+            state_content_bytes=128,
+        )
+    else:
+        spec = MLAAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=512, dtype=torch.float16
+        )
+
+    def register(tp, rank):
+        config, caches = _allocate_kv_caches(
+            [make_kv_cache_group([name], spec)], layout=layout
+        )
+        with mooncake_register_worker(config, tp_size=tp, tp_rank=rank) as (worker, _):
+            worker.register_kv_caches(caches)
+        return worker
+
+    producer = register(p_tp, p_rank)
+    decoder = register(d_tp, d_rank)
+    for local, peer, pulling in ((producer, decoder, False), (decoder, producer, True)):
+        meta = peer._build_xfer_metadata({}, include_regions=True)
+        ours, theirs, error = local._prepare_transfer_regions(meta, is_pull=pulling)
+        assert error is None
+        for regions, worker in ((ours, local), (theirs, peer)):
+            assert [r.base_addr for r in regions] == (
+                worker.kv_caches_base_addr if copy else []
+            )
+            assert sum(r.kv_block_len for r in regions) == (
+                spec.page_size_bytes if copy else 0
+            )
 
 
 def test_tp_slicing_validates_peer_views_before_copy():

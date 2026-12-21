@@ -31,6 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeXferMetadata,
     SendBlockMeta,
     TransferRegion,
+    _grouped_block_pairs,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
     NixlPushConnectorScheduler,
@@ -765,15 +766,13 @@ def test_hybrid_gdn_transfer_params_preserve_group_identity(monkeypatch):
 
 
 def test_logical_to_kernel_block_ids_expands_fa_not_gdn():
-    worker = object.__new__(MooncakeConnectorWorker)
-    _stub_worker_shutdown(worker, noop_shutdown)
-    worker._physical_blocks_per_logical_kv_block = [17, 1]
-    worker.kv_cache_config = make_hybrid_gdn_kv_cache_config(block_size=544)
-
-    block_ids = [[2], [2]]
-    kernel_block_ids = worker._logical_to_kernel_block_ids(block_ids)
-
-    assert kernel_block_ids == [list(range(34, 51)), [2]]
+    config = make_hybrid_gdn_kv_cache_config(block_size=544)
+    src, dst, error = _grouped_block_pairs(
+        [[2], [2]], [[3], [3]], config.transfer_groups, [17, 1]
+    )
+    assert error is None
+    assert src == [list(range(34, 51)), [2]]
+    assert dst == [list(range(51, 68)), [3]]
 
 
 def test_hybrid_gdn_keeps_packed_fa_and_gdn_regions_whole(
