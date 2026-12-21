@@ -184,9 +184,9 @@ class HiSparseHostPrimary:
 
     def take_new_published(
         self, request: Request, blocks: Sequence[KVCacheBlock], first_new: int
-    ) -> tuple[list[OffloadKey], int]:
-        """Keys of the request's published `blocks` not handed to the tiers
-        yet, and how many of them were cached before this publication.
+    ) -> tuple[list[OffloadKey], list[int], int]:
+        """Keys and end tokens of the request's published `blocks` not handed
+        to the tiers yet, and how many were cached before this publication.
 
         Blocks before `first_new` were already cached.
         """
@@ -197,7 +197,11 @@ class HiSparseHostPrimary:
         for block in blocks[start:]:
             assert block.block_hash is not None
             keys.append(OffloadKey(block.block_hash))
-        return keys, max(first_new - start, 0)
+        positions = [
+            (block_idx + 1) * self.block_size
+            for block_idx in range(start, start + len(keys))
+        ]
+        return keys, positions, max(first_new - start, 0)
 
     def on_request_removed(self, req_id: str) -> None:
         self._num_stored.pop(req_id, None)

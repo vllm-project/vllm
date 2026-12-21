@@ -166,6 +166,11 @@ class Setup:
         self.positions[key] = (block_idx + 1) * BLOCK_SIZE
         return key
 
+    def commit(self, keys):
+        return self.manager.commit_hits(
+            keys, [self.positions[key] for key in keys], self.req_context()
+        )
+
     def end_step(self, live: Iterable[str] = ()) -> None:
         self.manager.on_schedule_end(
             ScheduleEndContext(
@@ -188,12 +193,12 @@ class Setup:
         return blocks
 
     def store_published(self, blocks, first_new: int) -> None:
-        keys, num_present = self.host.take_new_published(
+        keys, positions, num_present = self.host.take_new_published(
             self.request, blocks, first_new
         )
         if keys:
             self.manager.complete_host_store(
-                keys, self.req_context(), num_present=num_present
+                keys, positions, self.req_context(), num_present=num_present
             )
 
 
@@ -209,7 +214,7 @@ def test_commit_restores_host_keys_and_publishes_them_between_steps():
     assert [s.manager.lookup(key, s.req_context()) for key in keys] == [
         LookupResult.HIT_PENDING
     ] * 2
-    assert s.manager.commit_hits(keys, s.req_context()) is not None
+    assert s.commit(keys) is not None
     assert s.pool.get_num_free_blocks() == num_free
 
     s.end_step()
@@ -231,7 +236,7 @@ def test_commit_restores_host_keys_and_publishes_them_between_steps():
     assert stored.group_idx == SOURCE_GROUP
     assert stored.token_ids == s.request.all_token_ids[: 2 * BLOCK_SIZE]
 
-    s.manager.commit_hits((), s.req_context())
+    s.commit(())
     s.end_step()
     assert s.pool.get_num_free_blocks() == num_free - 2, "held until computed"
 
@@ -246,7 +251,7 @@ def test_restored_blocks_are_released_when_their_request_is_removed():
     key = s.source_key(0)
     s.tier.keys.add(key)
     num_free = s.pool.get_num_free_blocks()
-    s.manager.commit_hits([key], s.req_context())
+    s.commit([key])
     s.end_step()
     s.tier.finish(s.tier.loads[0])
     s.end_step()
@@ -263,7 +268,7 @@ def test_commit_is_refused_when_the_host_pool_cannot_hold_every_restore():
     keys = [s.source_key(0), s.source_key(1)]
     s.tier.keys.update(keys)
 
-    assert s.manager.commit_hits(keys, s.req_context()) is None
+    assert s.commit(keys) is None
     s.end_step()
     assert not s.tier.loads
     s.pool.free_blocks(pinned)
@@ -274,7 +279,7 @@ def test_restore_whose_blocks_are_taken_before_the_step_ends_is_dropped():
     key = s.source_key(0)
     s.tier.keys.add(key)
 
-    assert s.manager.commit_hits([key], s.req_context()) is not None
+    assert s.commit([key]) is not None
     pinned = s.pool.get_new_blocks(s.pool.get_num_free_blocks())
     s.end_step()
 
@@ -304,6 +309,7 @@ def test_published_host_blocks_cascade_pinned_until_stored():
     assert job.chunk_ids.tolist() == [
         NUM_PRIMARY_CHUNKS + b.block_id for b in blocks[1:]
     ]
+    assert [job.positions[key] for key in job.keys] == [2 * BLOCK_SIZE, 3 * BLOCK_SIZE]
     assert [b.ref_cnt for b in blocks] == [0, 1, 1]
 
     s.tier.finish(job)
@@ -335,8 +341,12 @@ def test_claim_mixing_host_and_primary_keys_keeps_key_order():
     s.tier.stores.clear()
     primary_key = make_offload_key(b"indexer", INDEXER_GROUP)
     ctx = s.req_context()
-    s.manager.prepare_store([primary_key], ctx, trigger=StoreTrigger.ON_COMPUTE)
-    s.manager.complete_store([primary_key], ctx, trigger=StoreTrigger.ON_COMPUTE)
+    s.manager.prepare_store(
+        [primary_key], [BLOCK_SIZE], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
+    s.manager.complete_store(
+        [primary_key], [BLOCK_SIZE], ctx, trigger=StoreTrigger.ON_COMPUTE
+    )
     s.tier.stores.clear()
 
     parent = s.manager._tier_parents[s.tier]
@@ -386,7 +396,7 @@ def test_host_row_bytes_are_counted_by_their_own_size(success):
     s = Setup()
     key = s.source_key(0)
     s.tier.keys.add(key)
-    s.manager.commit_hits([key], s.req_context())
+    s.commit([key])
     s.end_step()
     s.tier.finish(s.tier.loads[0], success=success)
     s.end_step()
@@ -400,7 +410,7 @@ def test_restored_blocks_with_a_gap_publish_separately_chained_events():
     s = Setup()
     keys = [s.source_key(0), s.source_key(2)]
     s.tier.keys.update(keys)
-    s.manager.commit_hits(keys, s.req_context())
+    s.commit(keys)
     s.end_step()
     s.tier.finish(s.tier.loads[0])
     s.end_step()
@@ -433,7 +443,7 @@ def test_restore_job_outcome(with_promotion, success, deferred):
     s.tier.keys.update(keys)
     num_free = s.pool.get_num_free_blocks()
 
-    assert s.manager.commit_hits(keys, s.req_context())
+    assert s.commit(keys)
     s.end_step()
 
     (job,) = s.tier.loads
@@ -459,7 +469,7 @@ def test_reset_frees_a_failed_restore_only_once_its_writes_stop(released):
     key = s.source_key(0)
     s.tier.keys.add(key)
     num_free = s.pool.get_num_free_blocks()
-    s.manager.commit_hits([key], s.req_context())
+    s.commit([key])
     s.end_step()
     release = threading.Event()
     s.tier.finish(s.tier.loads[0], success=False, deferred_release=release)
@@ -486,11 +496,11 @@ def test_prefix_cache_reset_drains_and_releases_host_blocks():
     (store,) = s.tier.stores
     key = s.source_key(2)
     s.tier.keys.add(key)
-    s.manager.commit_hits([key], s.req_context())
+    s.commit([key])
     s.end_step()
     s.tier.finish(s.tier.loads[0])
     s.end_step()
-    s.manager.commit_hits((), s.req_context())
+    s.commit(())
     s.end_step()
     assert s.cached(2).ref_cnt == 1
     in_flight = [store]
@@ -551,8 +561,71 @@ def test_cancel_before_submission_releases_host_reservation():
     s = Setup()
     key = s.source_key(0)
     s.tier.keys.add(key)
-    assert s.manager.commit_hits([key], s.req_context())
+    assert s.commit([key])
     s.manager.on_request_finished(s.req_context())
     s.end_step()
     assert not s.tier.loads
     assert s.host.lookup(key) is LookupResult.MISS
+
+
+def test_recommit_without_a_queued_restore_releases_its_reservation():
+    s = Setup()
+    keys = [s.source_key(0), s.source_key(1)]
+    s.tier.keys.update(keys)
+    assert s.commit(keys)
+    assert s.commit(keys[:1])
+    assert s.host.lookup(keys[1]) is LookupResult.MISS
+
+    s.end_step()
+    (job,) = s.tier.loads
+    assert list(job.keys) == keys[:1]
+
+
+def test_queued_restores_take_no_primary_room():
+    """Host blocks are not primary chunks, so queued restores must not make
+    the primary tier refuse a promotion it can hold."""
+    s = Setup()
+    host_keys = [s.source_key(i) for i in range(4)]
+    primary_keys = [
+        make_offload_key(block_hash, INDEXER_GROUP)
+        for block_hash in s.request.block_hashes[:NUM_PRIMARY_CHUNKS]
+    ]
+    s.positions.update(
+        (key, (i + 1) * BLOCK_SIZE) for i, key in enumerate(primary_keys)
+    )
+    s.tier.keys.update(host_keys + primary_keys)
+    assert s.commit(host_keys)
+    assert s.commit(host_keys + primary_keys)
+
+
+def test_failed_restore_submission_frees_its_host_blocks():
+    s = Setup()
+    key = s.source_key(0)
+    s.tier.keys.add(key)
+    num_free = s.pool.get_num_free_blocks()
+    s.tier.submit_load = MagicMock(side_effect=RuntimeError("submit"))
+    assert s.commit([key])
+    with pytest.raises(RuntimeError, match="submit"):
+        s.end_step()
+
+    s.end_step()
+    assert s.pool.get_num_free_blocks() == num_free
+    assert s.manager.lookup(key, s.req_context()) is LookupResult.MISS
+
+
+def test_deferred_lookups_refresh_only_on_the_scheduler_thread():
+    """A refresh can restore into the pool, so the tier-poll thread leaves it
+    to the step."""
+    s = Setup()
+    refreshed_on = []
+    s.manager._offloading_parent = SimpleNamespace(
+        refresh_request=lambda req_id: refreshed_on.append(threading.get_ident())
+    )
+    s.manager._tier_parents[s.tier].refresh_request("req")
+
+    thread = threading.Thread(target=s.manager.poll_tiers)
+    thread.start()
+    thread.join()
+    assert refreshed_on == []
+    s.end_step()
+    assert refreshed_on == [threading.get_ident()]

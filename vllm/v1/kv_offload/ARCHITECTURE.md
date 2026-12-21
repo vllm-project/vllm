@@ -44,7 +44,7 @@ Native offload core
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
 | `HostPool` | The primary tier of one group's keys held in a host pool that its owner allocates and evicts (the HiSparse host pool, implemented in the adapter); its blocks follow the CPU primary's rows. Only P2P moves its blocks. Changes its index only on the scheduler thread; off-thread calls are recorded and applied at step end, and the tier poll wakes the engine for that step. Its owner stores what it makes readable through the manager's `complete_host_store`, and releases its blocks ahead of a prefix-cache reset (`release_scheduler_blocks`). | Tiers; the owner's types reach core only through this interface. |
-| `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across an upward call, heavy scheduler-thread work. |
+| `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
 | Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
@@ -58,6 +58,10 @@ Native offload core
    thread; background drains and off-thread polling only where the tier opts in.
    Off-thread work that needs a step wakes an idle engine through the
    manager's `set_wakeup_callback`, rather than keeping it stepping.
+   The tier-poll thread may invoke the connector's in-process `refresh_request`
+   only when every readable secondary tier opts into off-thread polling and
+   there is no `HostPool`; that call holds the manager lock and must never
+   cross a process boundary.
 2. **Bytes.** Only `OffloadingWorker` touches device memory. Managers deal in
    keys, block ids, specs, and pointers; a secondary tier moves bytes only
    between the primary tier and its own medium, through async jobs.
@@ -73,7 +77,8 @@ Native offload core
 4. **Ownership.** `RequestOffloadState` is the adapter scheduler's per-request
    record. `ReqContext` is the frozen manager-facing context the adapter builds
    for each call: token counts (fixed once the request finishes), transfer
-   params, hints, the session id, the tier filter, and key positions.
+   params, hints, the session id, the tier filter, and key positions. Calls
+   that insert or rank chunks also take each key's position with the keys.
    `RequestOffloadingContext` is the manager's `on_new_request` return: the
    offload policy it applies to that request, not stored state. Managers and
    tiers key their own per-request state by `req_id`.
