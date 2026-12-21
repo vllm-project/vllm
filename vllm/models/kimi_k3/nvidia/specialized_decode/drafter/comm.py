@@ -35,6 +35,7 @@ sentinel pair (+0, -0) is sent as (+0, +0), the only change, and no consumer can
 tell a negative zero from a positive one (sums, products, comparisons, exp).
 """
 
+import os
 from functools import cache
 
 import cutlass
@@ -80,8 +81,8 @@ GATHER_THREADS = 256
 # Rows every drafter collective serves (R * (k + 1) context rows, R * k draft rows):
 # R <= 16 at k = 4 (64 / 80 rows), R <= 9 at k = 7. Wider batches keep the stock
 # collectives (their time is not latency).
-ROWS_CAP = 64
-CONTEXT_ROWS_CAP = 80
+ROWS_CAP = int(os.getenv("ERGO_DRAFTER_ROWS_CAP", "64"))
+CONTEXT_ROWS_CAP = int(os.getenv("ERGO_DRAFTER_CONTEXT_ROWS_CAP", "80"))
 
 
 @cute.jit

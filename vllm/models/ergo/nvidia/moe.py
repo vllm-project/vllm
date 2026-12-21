@@ -56,7 +56,17 @@ from vllm.utils.torch_utils import aux_stream
 
 from ..configs import ErgoConfig
 from .norm import ErgoNormScale
-from .ops.moe import pack_routes
+from .ops.sm90.tp8_fastpath import (
+    clear_direct_w2_out,
+    pack_routes_safe,
+    set_direct_w2_out,
+    tp8_direct_symm_buffers,
+    tp8_fused_ar_finalize_residual_norm,
+    tp8_fused_finalize_norm_enabled,
+    tp8_shared_overlap_enabled,
+    tp8_zerocopy_ar_enabled,
+    tp8_zerocopy_ar_kth,
+)
 
 
 def non_expert_linear_quant_config(
@@ -102,7 +112,23 @@ class ErgoSharedExpert(nn.Module):
 
     def forward(self, x: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         up, _ = self.up_proj(x)
-        output, _ = self.down_proj(self.act_fn(up))
+        act = self.act_fn(up)
+        if getattr(self, "_sm90_sd_publish", False):
+            sd_up = getattr(self, "_sm90_sd_unpooler", None)
+            sd_sc = getattr(self, "_sm90_sd_scratch", None)
+            if (
+                sd_up is not None
+                and sd_sc is not None
+                and getattr(sd_up, "min_m", 1) <= act.shape[0] <= sd_up.max_m
+                and act.dtype == torch.bfloat16
+            ):
+                out = sd_up.run(
+                    act if act.is_contiguous() else act.contiguous(),
+                    sd_sc[: act.shape[0]],
+                )
+                self._sm90_sd_was_published = True
+                return out
+        output, _ = self.down_proj(act)
         return output
 
 
@@ -237,6 +263,9 @@ class ErgoMoE(nn.Module):
         if self.partial_outputs:
             routed_experts.moe_config.skip_final_all_reduce = True
         self._tp_shared: torch.Tensor | None = None
+        self._tp_shared_pending: bool = False
+        self._tp_boundary_ctx: tuple | None = None
+        self._tp_boundary_out: tuple[torch.Tensor, torch.Tensor] | None = None
         self.n_local_physical_experts = routed_experts.local_num_experts
         # Logical expert of each local slot in the initial EPLB arrangement.
         physical_to_logical = EplbState.build_initial_global_physical_to_logical_map(
@@ -326,12 +355,53 @@ class ErgoMoE(nn.Module):
         routed = unfinalized.gemm2_permuted
         permuted_idx: torch.Tensor | None = unfinalized.expanded_idx_to_permuted_idx
         if self.tp_experts:
+            if self._tp_shared_pending:
+                torch.cuda.current_stream().wait_event(self._events[1])
+                self._tp_shared_pending = False
             assert self._tp_shared is not None
-            rows = tensor_model_parallel_all_reduce(
-                pack_routes(routed, permuted_idx, self._tp_shared)
+            if (
+                self._tp_boundary_ctx is not None
+                and tp8_fused_finalize_norm_enabled()
+                and unfinalized.topk_ids is not None
+            ):
+                res_out = tp8_fused_ar_finalize_residual_norm(
+                    routed,
+                    permuted_idx,
+                    self._tp_shared,
+                    routed_experts.expert_output_norm_scale,
+                    self.shared_expert_output_norm.scale,
+                    unfinalized.expert_weights,
+                    unfinalized.topk_ids,
+                    *self._tp_boundary_ctx,
+                )
+                if res_out is not None:
+                    self._tp_boundary_out = res_out
+                    return
+            zc_out = (
+                tp8_zerocopy_ar_kth(
+                    routed,
+                    permuted_idx,
+                    self._tp_shared,
+                    self.top_k,
+                    unfinalized.topk_ids,
+                )
+                if tp8_zerocopy_ar_enabled()
+                else None
             )
-            self._tp_shared = rows[-1]
-            routed, permuted_idx = rows[:-1].transpose(0, 1), None
+            if zc_out is not None:
+                routed, self._tp_shared = zc_out
+                permuted_idx = None
+            else:
+                packed = pack_routes_safe(
+                    routed,
+                    permuted_idx,
+                    self._tp_shared,
+                    self.top_k,
+                    unfinalized.topk_ids,
+                )
+                rows = tensor_model_parallel_all_reduce(packed)
+                self._tp_shared = rows[-1]
+                routed, permuted_idx = rows[:-1].transpose(0, 1), None
         fused_post_expert_finalize(
             routed,
             routed_experts.expert_output_norm_scale,
@@ -350,9 +420,60 @@ class ErgoMoE(nn.Module):
         """The routed output and the shared expert's output before its norm,
         which the block boundary applies; TP-partial with `partial_outputs`."""
         if self.tp_experts:
-            # The hook swaps the partial shared row for the reduced one.
-            self._tp_shared = self.shared_expert(x)
-            routed = self._routed(x)
+            # Overlap shared_expert on aux_stream, synced inside _finalize_routes.
+            aux = self._aux_stream
+            if (
+                aux is not None
+                and tp8_shared_overlap_enabled()
+                and x.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            ):
+                from vllm.compilation.breakable_cudagraph import (
+                    BreakableCUDAGraphCapture,
+                )
+
+                if BreakableCUDAGraphCapture.is_active():
+                    aux = None
+            else:
+                aux = None
+            symm_pair = (
+                tp8_direct_symm_buffers(x.shape[0], self.top_k, x.shape[-1], x.dtype)
+                if (
+                    self._tp_boundary_ctx is not None
+                    and tp8_fused_finalize_norm_enabled()
+                )
+                else None
+            )
+            symm_routed, symm_shared = (
+                symm_pair if symm_pair is not None else (None, None)
+            )
+            if symm_shared is not None:
+                self.shared_expert.down_proj._sm90_direct_out = symm_shared
+            try:
+                if aux is not None:
+                    cur = torch.cuda.current_stream()
+                    self._events[0].record(cur)
+                    with torch.cuda.stream(aux):
+                        self._events[0].wait(aux)
+                        self._tp_shared = self.shared_expert(x)
+                        self._tp_shared.record_stream(cur)
+                        self._events[1].record(aux)
+                    self._tp_shared_pending = True
+                else:
+                    self._tp_shared = self.shared_expert(x)
+                    self._tp_shared_pending = False
+            finally:
+                if symm_shared is not None:
+                    self.shared_expert.down_proj._sm90_direct_out = None
+            if symm_routed is not None:
+                set_direct_w2_out(symm_routed)
+            try:
+                routed = self._routed(x)
+            finally:
+                if symm_routed is not None:
+                    clear_direct_w2_out()
+            if self._tp_shared_pending:
+                torch.cuda.current_stream().wait_event(self._events[1])
+                self._tp_shared_pending = False
             shared, self._tp_shared = self._tp_shared, None
             return routed, shared
         overlap = x.shape[0] <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
@@ -369,6 +490,12 @@ class ErgoMoE(nn.Module):
     def _routed(self, x: torch.Tensor) -> torch.Tensor:
         num_tokens = x.shape[0]
         routed_input = sequence_parallel_chunk(x) if self.is_sequence_parallel else x
+        if not self.is_sequence_parallel:
+            from .ops.sm90.router import try_sm90_fused_routed
+
+            fused_routed = try_sm90_fused_routed(self, routed_input)
+            if fused_routed is not None:
+                return fused_routed
         router_logits, _ = self.gate(routed_input)
         routed = self.experts(hidden_states=routed_input, router_logits=router_logits)
         if self.is_sequence_parallel:

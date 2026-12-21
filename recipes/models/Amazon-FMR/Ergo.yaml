@@ -6,7 +6,7 @@ meta:
   provider: "Amazon FMR"
   description: "1.1T-parameter MoE (55B active): 256 non-gated ReLU² experts (top-8) + one shared expert with per-expert output RMSNorm, GQA attention with sliding window on 3 of every 4 layers, and a separately released DSpark draft."
   date_added: 2026-12-01
-  date_updated: 2026-12-17
+  date_updated: 2026-12-20
   tasks:
     - text
   performance_headline: "~200 output tok/s/GPU at 100 tok/s/user (1K in / 1K out) with DSpark on two 4-GPU GB300 trays (DP2 x TP4)"
@@ -151,6 +151,7 @@ variants:
       mi355x: *rocm_image
 
 compatible_strategies:
+  - single_node_tp
   - single_node_tep
   - single_node_dep
   - multi_node_tep
@@ -158,6 +159,9 @@ compatible_strategies:
   - pd_cluster
 
 strategy_hardware:
+  single_node_tp:
+    mi350x: unsupported
+    mi355x: unsupported
   single_node_dep:
     mi350x: supported
     mi355x: supported
@@ -805,6 +809,253 @@ presets:
       One aggregated engine on one 8 x H200 node: attention runs TP4 and DP2, and the routed experts run EP8 on Humming with the MXFP4 expert weights and block-FP8 activations, the Hopper stand-in for the MXFP8 activations the experts were trained against. Expert dispatch and combine are an all-gather and a reduce-scatter over the 8 GPUs. The KV cache is BF16; FlashInfer decodes on XQA.
 
       Load balance: `--data-parallel-multi-port-external-lb` starts one API server per DP rank, on :8100 and :8101, and vllm-router >= 0.1.17 `--policy sticky_least_loaded` on :8000 fronts both: a session's first request (keyed by `X-Session-ID`) goes to the DP rank with the fewest active sessions and its later turns stay there, so they reuse that rank's prefix cache. Send a session key on every request, as in `gb300_dep2_tp4`.
+
+  h200_agentx_tp8:
+    label: "AgentX Pure TP8, Humming + SM90 decode (c1-c2)"
+    hardware: h200
+    strategy: single_node_tp
+    variants: [default]
+    workload: "Agentic (InferenceX AgentX)"
+    description: "One Pure TP8 engine (no expert parallel, no static EPLB) on one 8 x H200 node with Humming MXFP4 MoE, 100% BF16 queries (FP8 global KV, BF16 sliding-window KV), DSpark 8-token speculative decoding, and SM90a Hopper specialized decode kernels for low-concurrency latency (c1-c2)."
+    select:
+      frontend: rust
+      features: { tool_calling: true, reasoning: true, spec_decoding: true }
+    args:
+      - "--tensor-parallel-size"
+      - "8"
+      - "--moe-backend"
+      - "humming"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--kv-cache-dtype-skip-layers"
+      - "sliding_window"
+      - "--block-size"
+      - "64"
+      - "--enable-batch-sharded-sampling"
+      - "--enable-prompt-tokens-details"
+      - "--max-num-seqs"
+      - "128"
+    json_args:
+      "--attention-config": &h200_bf16q_attention
+        backend: FLASHINFER
+        backend_per_kind: { sliding_window: FLASH_ATTN }
+        disable_flashinfer_q_quantization: true
+        use_prefill_query_quantization: false
+        use_trtllm_attention: true
+        flash_attn_max_num_splits_for_cuda_graph: 32
+      "--compilation-config":
+        max_cudagraph_capture_size: 128
+        cudagraph_decoder_replay: true
+    env: &h200_sm90_tp8_env
+      VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+      TORCH_CUDA_ARCH_LIST: "9.0a"
+      VLLM_ALLREDUCE_USE_SYMM_MEM: "1"
+      VLLM_HUMMING_MOE_GEMM_TYPE: "indexed"
+      VLLM_USE_SIMPLE_KV_OFFLOAD: "1"
+      ERGO_DISABLE_MNNVL_AR: "0"
+      ERGO_DRAFTER_ROWS_CAP: "512"
+      ERGO_DRAFTER_CONTEXT_ROWS_CAP: "640"
+      ERGO_DRAFTER_WARP_ROWS: "64"
+      ERGO_SM90_GLOBAL_ATTN: "1"
+      ERGO_SM90_MIXED_DECODE: "1"
+      ERGO_SM90_FA3_BF16_PREFILL: "1"
+      ERGO_SM90_FA3_BF16_SWA_PREFILL: "1"
+      ERGO_FA3_BF16_MIN_Q: "10"
+      ERGO_FA3_BF16_MAX_KV_TOKENS: "1048576"
+      ERGO_SM90_SWA_ATTN: "1"
+      ERGO_SM90_QKV_FRONT: "1"
+      ERGO_SM90_QKV_FRONT_MIN_M: "1"
+      ERGO_SM90_QKV_FRONT_MAX_M: "64"
+      ERGO_TP8_FASTPATH: "1"
+      ERGO_TP8_SHARED_OVERLAP: "0"
+      ERGO_TP8_ZEROCOPY_AR: "1"
+      ERGO_TP8_FUSED_FINALIZE_NORM: "1"
+      ERGO_TP8_PREFILL_RS_AG: "1"
+      ERGO_TP8_PREFILL_RS_MIN_T: "128"
+      ERGO_TP8_PREFILL_RS_CHUNK_T: "4096"
+      ERGO_TP8_MCAST_FINALIZE: "0"
+      ERGO_TP8_SYM_FUSED_TAIL: "1"
+      ERGO_TP8_SYM_FUSED_TAIL_PDL: "1"
+      ERGO_TP8_DIRECT_SYMM_OUT: "1"
+      ERGO_SM90_FUSED_ROUTER: "1"
+      ERGO_SM90_FUSED_ROUTER_MAX_M: "64"
+      ERGO_SM90_MOE_ALIGN_FAST: "1"
+      ERGO_DIRECT_ROUTE_MAJOR: "1"
+      ERGO_SM90_LAMPORT_BOUNDARY: "1"
+      ERGO_SM90_LAMPORT_WO_UNPOOLER: "1"
+      ERGO_SM90_LAMPORT_WARP_ZC: "1"
+      ERGO_SM90_LAMPORT_MAX_M: "64"
+      ERGO_SM90_TARGET_GEMM: "warp"
+      ERGO_SM90_TARGET_GEMM_MIN_M: "1"
+      ERGO_SM90_TARGET_GEMM_MAX_M: "64"
+      ERGO_SM90_TARGET_GEMM_WQKV: "1"
+      ERGO_HUMMING_W2_STREAM_K: "0"
+    points:
+      c1:
+        label: "1"
+        concurrency: 1
+        description: "Pure TP8 with direct-to-SymmMem zero-copy fused tail, Humming MXFP4, K=8 DSpark (16K batched tokens, 8K long-prefill chunk)."
+        args: ["--max-num-batched-tokens", "16384", "--long-prefill-token-threshold", "8192"]
+        env:
+          ERGO_V4_B1_SPLITS: "132"
+          ERGO_HUMMING_W2_STAGES: "3"
+          ERGO_HUMMING_W2_MAX_M: "16"
+      c2:
+        label: "2"
+        concurrency: 2
+        default: true
+        description: "Pure TP8 with direct-to-SymmMem fused tail, cluster8 fused FP8 quant boundary, 528-split global decode, and K=8 DSpark."
+        args: ["--max-num-batched-tokens", "8192", "--long-prefill-token-threshold", "4096"]
+        env:
+          ERGO_SM90_LAMPORT_CLUSTER8_FP8_QUANT: "1"
+          ERGO_V4_B1_SPLITS: "528"
+          ERGO_V4_TOTAL_SPLITS: "528"
+          ERGO_HUMMING_W2_STAGES: "4"
+          ERGO_HUMMING_W2_MAX_M: "36"
+    runbook: |
+      Low-concurrency (`c1`, `c2`) H200 AgentX preset on one exclusive 8 x H200 SXM node (Pure TP8, no expert parallel, no static EPLB). All attention layers keep queries 100% BF16 in both prefill and decode (`disable_flashinfer_q_quantization: true`, `use_prefill_query_quantization: false`), with FP8 KV cache on the 16 global layers and BF16 KV cache on the 48 sliding-window layers.
+
+      **Throughput measurement only (synthetic acceptance):** AgentX throughput runs replace lossless block verification with synthetic rejection at the golden DSpark acceptance length (`"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.28` for `K=8`). The emitted commands above preserve lossless `"rejection_sample_method":"block"` for serving and accuracy evaluation.
+
+      **SM90a Pure TP8 kernel stack:**
+      - `ERGO_TP8_FASTPATH=1` with `ERGO_TP8_SHARED_OVERLAP=0` avoids aux-stream HBM contention against Humming W1/W2 while enabling `ERGO_TP8_DIRECT_SYMM_OUT=1` (direct-to-SymmMem W2 and shared-expert outputs), `ERGO_TP8_SYM_FUSED_TAIL=1` (1024-thread zero-spill fused finalize + residual RMSNorm), and OOM-safe chunked prefill RS+AG (`ERGO_TP8_PREFILL_RS_CHUNK_T=4096`).
+      - `ERGO_SM90_LAMPORT_BOUNDARY=1` + `ERGO_SM90_LAMPORT_CLUSTER8_FP8_QUANT=1` (at `c2`) fuse Hopper Lamport all-reduce + residual RMSNorm with block-128 FP8 E4M3FN activation quantization across all 63 MoE layers.
+      - `ERGO_SM90_GLOBAL_ATTN=1` (up to 528 split-KV CTAs) + `ERGO_SM90_FA3_BF16_PREFILL=1` + `ERGO_SM90_SWA_ATTN=1` + `ERGO_SM90_QKV_FRONT=1` accelerate Hopper global decode, BF16-Q FA3 prefill, and SWA decode.
+      - `ERGO_SM90_FUSED_ROUTER=1` + `ERGO_SM90_MOE_ALIGN_FAST=1` + `ERGO_DIRECT_ROUTE_MAJOR=1` + `ERGO_SM90_TARGET_GEMM=warp` reduce per-layer launch and boundary overhead.
+
+      **Verified 3600s AgentX results (8 x H200, 100% BF16-Q, NO static EPLB, synthetic AL=4.28):**
+
+      | Concurrency | Mode / MoE | Total tokens/s/GPU | Output tok/s/GPU | Interactivity p50 / p90 (tok/s/u) | E2EL p90 | TTFT p50 / p90 |
+      | --- | --- | ---: | ---: | ---: | ---: | ---: |
+      | 1 | Pure TP8, Humming, K=8 | 2,964.9 | 19.8 | 412.7 / 334.5 | 13.66 s | 0.60 / 1.15 s |
+      | 2 | Pure TP8, Humming, K=8 | 2,945.6 | 22.8 | 410.8 / 303.5 | 12.83 s | 0.47 / 1.17 s |
+
+      **Accuracy verification (Pure TP8, 100% BF16-Q, lossless `block` rejection sampling):**
+      - GSM8K (100q, seed=42, `c2`): 92/100 (92.0%, 0 errors; parity with stock 92/100 baseline).
+      - GPQA Diamond (198q full): 172/198 (86.87%, 0 errors; parity with 172/198 baseline).
+      - MRCR 512K-800K (12 samples): 0.5235 (4-needle) / 0.3605 (8-needle), mean 0.4420 (beating both BF16 KV control 0.4283 and stock FP8 KV control 0.2942).
+
+  h200_agentx_ep8:
+    label: "AgentX TP8, EP8, SM90 Humming + MegaMoE (c4-c48)"
+    hardware: h200
+    strategy: single_node_tep
+    variants: [default]
+    workload: "Agentic (InferenceX AgentX)"
+    description: "One TP8 + EP8 engine (no static EPLB) on one 8 x H200 node covering concurrency 4 through 48: Humming MXFP4 MoE with K=8 DSpark at c4-c8, and SM90 MXFP4 DeepGEMM MegaMoE with K=6 DSpark and 1,050 GB native CPU KV offload at c16-c48, all with 100% BF16 queries."
+    select:
+      frontend: rust
+      features: { tool_calling: true, reasoning: true, spec_decoding: true }
+    args:
+      - "--tensor-parallel-size"
+      - "8"
+      - "--kv-cache-dtype"
+      - "fp8"
+      - "--kv-cache-dtype-skip-layers"
+      - "sliding_window"
+      - "--block-size"
+      - "64"
+      - "--enable-batch-sharded-sampling"
+      - "--enable-prompt-tokens-details"
+      - "--max-num-seqs"
+      - "128"
+      - "--max-num-batched-tokens"
+      - "8192"
+    json_args:
+      "--attention-config": *h200_bf16q_attention
+      "--compilation-config": &h200_cg_768
+        max_cudagraph_capture_size: 768
+    env:
+      VLLM_ENGINE_READY_TIMEOUT_S: "1800"
+      TORCH_CUDA_ARCH_LIST: "9.0a"
+      VLLM_HUMMING_MOE_GEMM_TYPE: "indexed"
+      VLLM_USE_SIMPLE_KV_OFFLOAD: "1"
+      ERGO_DISABLE_MNNVL_AR: "0"
+      ERGO_DRAFTER_ROWS_CAP: "512"
+      ERGO_DRAFTER_CONTEXT_ROWS_CAP: "256"
+      ERGO_SM90_GLOBAL_ATTN: "1"
+      ERGO_SM90_MIXED_DECODE: "1"
+      ERGO_SM90_FA3_BF16_PREFILL: "1"
+      ERGO_FA3_BF16_MAX_KV_TOKENS: "1048576"
+    points:
+      c4:
+        label: "4"
+        concurrency: 4
+        default: true
+        description: "EP8 Humming W4A16, K=8 DSpark, SM90 low-M fused router/Lamport/target-GEMM (M <= 16) and SWA decode."
+        args: ["--moe-backend", "humming", "--max-num-batched-tokens", "32768"]
+        json_args:
+          "--compilation-config": { max_cudagraph_capture_size: 128, cudagraph_decoder_replay: true }
+        env:
+          VLLM_ALLREDUCE_USE_SYMM_MEM: "1"
+          ERGO_DRAFTER_CONTEXT_ROWS_CAP: "640"
+          ERGO_DIRECT_ROUTE_MAJOR: "1"
+          ERGO_SM90_QKV_FRONT: "1"
+          ERGO_SM90_QKV_FRONT_MIN_M: "17"
+          ERGO_SM90_SWA_ATTN: "1"
+          ERGO_SM90_FUSED_ROUTER: "1"
+          ERGO_SM90_LAMPORT_BOUNDARY: "1"
+          ERGO_SM90_LAMPORT_WO_UNPOOLER: "1"
+          ERGO_SM90_LAMPORT_WARP_ZC: "0"
+          ERGO_SM90_LAMPORT_MAX_M: "16"
+          ERGO_SM90_TARGET_GEMM: "warp"
+          ERGO_SM90_TARGET_GEMM_MAX_M: "16"
+          ERGO_HUMMING_W2_STAGES: "3"
+          ERGO_HUMMING_W2_STREAM_K: "0"
+          ERGO_HUMMING_W2_MAX_M: "16"
+          ERGO_V4_B1_SPLITS: "132"
+          ERGO_ONESHOT_MAX_BYTES: "1572864"
+      c8:
+        label: "8"
+        concurrency: 8
+        description: "EP8 Humming W4A16, K=8 DSpark, prefill-schedule-interval 24."
+        args: ["--moe-backend", "humming", "--prefill-schedule-interval", "24"]
+      c16:
+        label: "16"
+        concurrency: 16
+        description: "EP8 DeepGEMM MegaMoE (MXFP4 on SM90), K=6 DSpark, prefill-schedule-interval 16, 1,050 GB native CPU KV offload."
+        args: ["--moe-backend", "deep_gemm_mega_moe", "--prefill-schedule-interval", "16", "--kv-offloading-backend", "native", "--kv-offloading-size", "1050"]
+        json_args: &h200_megamoe_k6
+          "--speculative-config": { num_speculative_tokens: 6 }
+          "--compilation-config": { max_cudagraph_capture_size: 512 }
+        env: &h200_megamoe_env
+          ERGO_MEGAMOE_BLOCK_M_MULT: "4.0"
+      c32:
+        label: "32"
+        concurrency: 32
+        description: "EP8 DeepGEMM MegaMoE (MXFP4 on SM90), K=6 DSpark, prefill-schedule-interval 16, 1,050 GB native CPU KV offload."
+        args: ["--moe-backend", "deep_gemm_mega_moe", "--prefill-schedule-interval", "16", "--kv-offloading-backend", "native", "--kv-offloading-size", "1050"]
+        json_args: *h200_megamoe_k6
+        env: *h200_megamoe_env
+      c48:
+        label: "48"
+        concurrency: 48
+        description: "EP8 DeepGEMM MegaMoE (MXFP4 on SM90), K=6 DSpark, prefill-schedule-interval 8, 1,050 GB native CPU KV offload."
+        args: ["--moe-backend", "deep_gemm_mega_moe", "--prefill-schedule-interval", "8", "--kv-offloading-backend", "native", "--kv-offloading-size", "1050"]
+        json_args: *h200_megamoe_k6
+        env: *h200_megamoe_env
+    runbook: |
+      Mid-to-high concurrency (`c4`-`c48`) H200 AgentX preset on one exclusive 8 x H200 SXM node (`TP8 + EP8`, `--enable-expert-parallel`, no static EPLB). All attention layers keep queries 100% BF16 in both prefill and decode (`disable_flashinfer_q_quantization: true`, `use_prefill_query_quantization: false`), with FP8 KV on the 16 global layers and BF16 KV on the 48 sliding-window layers.
+
+      **Throughput measurement only (synthetic acceptance):** AgentX throughput runs replace lossless block verification with synthetic rejection at the golden DSpark acceptance length (`"rejection_sample_method":"synthetic","synthetic_acceptance_length":4.28` for `K=8` at `c4`-`c8`; `"synthetic_acceptance_length":3.96` for `K=6` at `c16`-`c48`). The emitted commands above keep lossless `"rejection_sample_method":"block"` for production serving and accuracy gates.
+
+      **Per-point MoE backend and KV offload selection:**
+      - **`c4` and `c8`:** Humming MXFP4 MoE (`--moe-backend humming`), `K=8` DSpark, no CPU KV offload. At `c4`, cap SM90 Lamport and WarpSplitK target-GEMM thresholds at `MAX_M=16` (raising `MAX_M` above 16 on EP8 regresses throughput).
+      - **`c16`, `c32`, and `c48`:** SM90 MXFP4 DeepGEMM MegaMoE (`--moe-backend deep_gemm_mega_moe`, `ERGO_MEGAMOE_BLOCK_M_MULT=4.0`), `K=6` DSpark, `max_cudagraph_capture_size=512`, and `1,050 GB` native eager CPU KV offload (`--kv-offloading-backend native --kv-offloading-size 1050`) to absorb long-context multi-turn prefix working sets with zero preemptions.
+
+      **Verified 3600s AgentX results (8 x H200, 100% BF16-Q, NO static EPLB):**
+
+      | Concurrency | Mode / MoE | Total tokens/s/GPU | Output tok/s/GPU | Interactivity p50 / p90 (tok/s/u) | E2EL p90 | TTFT p50 / p90 |
+      | --- | --- | ---: | ---: | ---: | ---: | ---: |
+      | 4 | EP8, Humming, K=8 | 4,108.2 | 28.3 | 337.2 / 226.8 | 12.38 s | 0.33 / 0.86 s |
+      | 8 | EP8, Humming, K=8, `psi=24` | 6,434.9 | 48.0 | 220.5 / 154.7 | 14.00 s | 0.53 / 1.43 s |
+      | 16 | EP8, MegaMoE, K=6, `psi=16`, 1050G CPU | 11,627.9 | 79.6 | 149.1 / 101.8 | 17.90 s | 0.54 / 1.62 s |
+      | 32 | EP8, MegaMoE, K=6, `psi=16`, 1050G CPU | 20,322.8 | 129.6 | 91.6 / 52.9 | 32.71 s | 0.83 / 2.49 s |
+      | 48 | EP8, MegaMoE, K=6, `psi=8`, 1050G CPU | 23,223.6 | 159.8 | 56.3 / 36.7 | 50.70 s | 0.86 / 2.97 s |
+
+      **Accuracy verification (EP8 100% BF16-Q, lossless `block` rejection sampling):**
+      - GSM8K (100q, seed=42): 92/100 (92.0%, 0 errors).
+      - GPQA Diamond (198q, 1M context, K=6): 172/198 (86.87%, exact parity with baseline 172/198, 0 preemptions).
+      - MRCR 512K-800K (12 samples): 0.5235 (4-needle) / 0.3605 (8-needle), mean 0.4420 (beating stock FP8-KV control 0.2942).
 
   mi355x_agentx:
     label: "AgentX TP8, EP8, amd_kernels + mono + sharded prefill"

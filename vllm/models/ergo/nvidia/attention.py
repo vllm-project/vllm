@@ -3,6 +3,8 @@
 """Ergo attention: GQA with per-head QK RMSNorm; sliding-window layers use
 interleaved RoPE, global layers use no position encoding."""
 
+import os
+
 import torch
 from torch import nn
 
@@ -124,6 +126,20 @@ class ErgoAttention(nn.Module):
             and query_quant is not None
             and query_quant.group_shape.is_per_tensor()
         )
+        if not is_local and os.getenv("ERGO_SM90_GLOBAL_ATTN") == "1":
+            from .ops.sm90.attention_dispatch import attach as attach_sm90_global
+
+            attach_sm90_global(self)
+        if is_local and os.getenv("ERGO_SM90_FA3_BF16_SWA_PREFILL") == "1":
+            from .ops.sm90.attention_dispatch import (
+                attach_swa_prefill as attach_sm90_swa_prefill,
+            )
+
+            attach_sm90_swa_prefill(self)
+        if os.getenv("ERGO_SM90_QKV_FRONT") == "1":
+            from .ops.sm90.qkv_front import prepare_sm90_qkv_front
+
+            prepare_sm90_qkv_front()
 
     def forward(
         self, positions: torch.Tensor, x: torch.Tensor, sequence_parallel: bool
@@ -132,27 +148,51 @@ class ErgoAttention(nn.Module):
         otherwise the output is TP-partial."""
         if sequence_parallel:
             x = sp_all_gather(x)[: positions.shape[0]]
-        qkv, _ = self.wqkv(x)
-        if self.fuse_kv_insert:
-            q = self._qk_norm_rope_kv_insert(qkv, positions)
-            output = self.attn(q, None, None, output_dtype=x.dtype)
+        q_fused = None
+        if (
+            self.fuse_kv_insert
+            and not self.fp8_query
+            and os.getenv("ERGO_SM90_QKV_FRONT") == "1"
+        ):
+            from .ops.sm90.qkv_front import try_sm90_qkv_front
+
+            q_fused = try_sm90_qkv_front(self, x, positions)
+        if q_fused is not None:
+            output = None
+            if os.getenv("ERGO_SM90_SWA_ATTN") == "1":
+                from .ops.sm90.swa_attention import try_sm90_swa_attn
+
+                output = try_sm90_swa_attn(self, q_fused)
+            if output is None:
+                output = self.attn(q_fused, None, None, output_dtype=x.dtype)
         else:
-            rope = self.rotary_emb
-            ops.fused_qk_norm_rope(
-                qkv,
-                self.wqkv.num_heads,
-                self.wqkv.num_kv_heads,
-                self.wqkv.num_kv_heads,
-                self.head_dim,
-                self.eps,
-                self.q_norm.weight,
-                self.k_norm.weight,
-                None if rope is None else rope.cos_sin_cache,
-                False,
-                None if rope is None else positions,
-            )
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            output = self.attn(q, k, v)
+            qkv, _ = self.wqkv(x)
+            if self.fuse_kv_insert:
+                q = self._qk_norm_rope_kv_insert(qkv, positions)
+                output = None
+                if os.getenv("ERGO_SM90_SWA_ATTN") == "1":
+                    from .ops.sm90.swa_attention import try_sm90_swa_attn
+
+                    output = try_sm90_swa_attn(self, q)
+                if output is None:
+                    output = self.attn(q, None, None, output_dtype=x.dtype)
+            else:
+                rope = self.rotary_emb
+                ops.fused_qk_norm_rope(
+                    qkv,
+                    self.wqkv.num_heads,
+                    self.wqkv.num_kv_heads,
+                    self.wqkv.num_kv_heads,
+                    self.head_dim,
+                    self.eps,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    None if rope is None else rope.cos_sin_cache,
+                    False,
+                    None if rope is None else positions,
+                )
+                q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+                output = self.attn(q, k, v)
         if (
             sequence_parallel
             and self.gemm_rs is not None
@@ -160,6 +200,21 @@ class ErgoAttention(nn.Module):
             and self.gemm_rs.should_run(output)
         ):
             return self.gemm_rs.apply(output, self.wo)
+        if not sequence_parallel and getattr(self, "_sm90_wo_publish", False):
+            wo_up = getattr(self, "_sm90_wo_unpooler", None)
+            wo_sc = getattr(self, "_sm90_wo_scratch", None)
+            if (
+                wo_up is not None
+                and wo_sc is not None
+                and getattr(wo_up, "min_m", 1) <= output.shape[0] <= wo_up.max_m
+                and output.dtype == torch.bfloat16
+            ):
+                out = wo_up.run(
+                    output if output.is_contiguous() else output.contiguous(),
+                    wo_sc[: output.shape[0]],
+                )
+                self._sm90_wo_was_published = True
+                return out
         output, _ = self.wo(output)
         return sp_reduce_scatter(output) if sequence_parallel else output
 

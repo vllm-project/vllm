@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Fused MoE utilities for Humming."""
 
+import copy
 import json
 import math
+import os
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -31,6 +33,7 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
 )
 from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
 from vllm.model_executor.layers.fused_moe.moe_output import (
+    UnfinalizedMoEOutput,
     permuted_moe_output,
     route_major_moe_output,
 )
@@ -69,6 +72,12 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Dynamic,
     kNvfp4Static,
     kStaticTensorScale,
+)
+from vllm.models.ergo.nvidia.ops.sm90.moe_align import (
+    try_sm90_moe_align_block_size,
+)
+from vllm.models.ergo.nvidia.ops.sm90.tp8_fastpath import (
+    consume_direct_w2_out,
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
@@ -303,6 +312,81 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
             use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
             gemm_type=self.humming_gemm_type(),
         )
+        force_bm = int(os.environ.get("ERGO_TP8_HUMMING_BM", "0"))
+        if force_bm > 0 and self.num_experts == self.global_num_experts:
+            for cfg_list in (self.w13_tuning_config, self.w2_tuning_config):
+                for lo, _hi, cfg in cfg_list:
+                    if lo < 512 and "block_shape" in cfg:
+                        cfg["block_shape"] = [force_bm, *cfg["block_shape"][1:]]
+                        if "warp_shape" in cfg:
+                            cfg["warp_shape"] = [
+                                min(force_bm, cfg["warp_shape"][0]),
+                                *cfg["warp_shape"][1:],
+                            ]
+        for tag, attr in (("W13", "w13_tuning_config"), ("W2", "w2_tuning_config")):
+            cfg_list = getattr(self, attr)
+            bk = int(os.environ.get(f"ERGO_HUMMING_{tag}_BK", "0"))
+            bn = int(os.environ.get(f"ERGO_HUMMING_{tag}_BN", "0"))
+            st = int(os.environ.get(f"ERGO_HUMMING_{tag}_STAGES", "0"))
+            sk = os.environ.get(f"ERGO_HUMMING_{tag}_STREAM_K", "").strip()
+            max_tok = int(os.environ.get(f"ERGO_HUMMING_{tag}_MAX_M", "0"))
+            if bk > 0 or bn > 0 or st > 0 or sk in ("0", "1"):
+                cut = (
+                    math.ceil(
+                        max_tok * 8 * self.num_experts / max(1, self.global_num_experts)
+                    )
+                    if max_tok > 0
+                    else 512
+                )
+
+                def _patch_cfg(
+                    cfg: dict[str, Any],
+                    *,
+                    bk: int = bk,
+                    bn: int = bn,
+                    st: int = st,
+                    sk: str = sk,
+                ) -> dict[str, Any]:
+                    if bk > 0 and "block_shape" in cfg:
+                        cfg["block_shape"] = [
+                            cfg["block_shape"][0],
+                            cfg["block_shape"][1],
+                            bk,
+                        ]
+                        if "warp_shape" in cfg:
+                            cfg["warp_shape"] = [
+                                cfg["warp_shape"][0],
+                                cfg["warp_shape"][1],
+                                min(bk, cfg["warp_shape"][2]),
+                            ]
+                    if bn > 0 and "block_shape" in cfg:
+                        cfg["block_shape"] = [
+                            cfg["block_shape"][0],
+                            bn,
+                            cfg["block_shape"][2],
+                        ]
+                        if "warp_shape" in cfg:
+                            cfg["warp_shape"] = [
+                                cfg["warp_shape"][0],
+                                min(bn, cfg["warp_shape"][1]),
+                                cfg["warp_shape"][2],
+                            ]
+                    if st > 0:
+                        cfg["num_stages"] = st
+                    if sk in ("0", "1"):
+                        cfg["use_stream_k"] = sk == "1"
+                    return cfg
+
+                new_list = []
+                for lo, hi, cfg in cfg_list:
+                    if hi <= cut:
+                        new_list.append((lo, hi, _patch_cfg(copy.deepcopy(cfg))))
+                    elif lo < cut < hi:
+                        new_list.append((lo, cut, _patch_cfg(copy.deepcopy(cfg))))
+                        new_list.append((cut, hi, cfg))
+                    else:
+                        new_list.append((lo, hi, cfg))
+                setattr(self, attr, new_list)
         self.compute_config_str = json.dumps(self.compute_config)
         self.w13_tuning_config_str = json.dumps(self.w13_tuning_config)
         self.w2_tuning_config_str = json.dumps(self.w2_tuning_config)
@@ -900,7 +984,7 @@ class HummingIndexedExperts(HummingExpertsBase):
             _, sorted_ids, expert_ids, num_tokens_padded = alignment[:4]
             scatter_idx = alignment[4] if use_scatter else None
         else:
-            alignment = moe_align_block_size(
+            sm90_align = try_sm90_moe_align_block_size(
                 topk_ids=topk_ids,
                 block_size=moe_block_size,
                 num_experts=self.global_num_experts,
@@ -908,8 +992,20 @@ class HummingIndexedExperts(HummingExpertsBase):
                 ignore_invalid_experts=True,
                 return_scatter_idx=use_scatter,
             )
-            sorted_ids, expert_ids, num_tokens_padded = alignment[:3]
-            scatter_idx = alignment[3] if len(alignment) == 4 else None
+            if sm90_align is None:
+                std_align = moe_align_block_size(
+                    topk_ids=topk_ids,
+                    block_size=moe_block_size,
+                    num_experts=self.global_num_experts,
+                    expert_map=expert_map,
+                    ignore_invalid_experts=True,
+                    return_scatter_idx=use_scatter,
+                )
+                sorted_ids, expert_ids, num_tokens_padded = std_align[:3]
+                scatter_idx = std_align[3] if len(std_align) == 4 else None
+            else:
+                sorted_ids, expert_ids, num_tokens_padded = sm90_align[:3]
+                scatter_idx = sm90_align[3] if len(sm90_align) == 4 else None
 
         moe_common_kwargs = {
             "sorted_ids": sorted_ids,
@@ -931,13 +1027,22 @@ class HummingIndexedExperts(HummingExpertsBase):
                 w2_block_size = config["block_shape"][0]
                 break
         if w2_block_size != moe_block_size:
-            sorted_ids2, expert_ids2, num_tokens_padded2 = moe_align_block_size(
+            align2 = try_sm90_moe_align_block_size(
                 topk_ids=topk_ids,
                 block_size=w2_block_size,
                 num_experts=self.global_num_experts,
                 expert_map=expert_map,
                 ignore_invalid_experts=True,
             )
+            if align2 is None:
+                align2 = moe_align_block_size(
+                    topk_ids=topk_ids,
+                    block_size=w2_block_size,
+                    num_experts=self.global_num_experts,
+                    expert_map=expert_map,
+                    ignore_invalid_experts=True,
+                )
+            sorted_ids2, expert_ids2, num_tokens_padded2 = align2[:3]
             moe_kwargs2.update(
                 sorted_ids=sorted_ids2,
                 expert_ids=expert_ids2,
@@ -1015,13 +1120,29 @@ class HummingIndexedExperts(HummingExpertsBase):
             scatter_idx=scatter_idx,
         )
 
+        w2_direct_out = (
+            consume_direct_w2_out(
+                topk_ids.size(0) * topk_ids.size(1),
+                hidden_states.size(-1),
+                buffers["down_output"].dtype,
+                buffers["down_output"].device,
+            )
+            if expert_map is None
+            else None
+        )
+        w2_out_2d = (
+            w2_direct_out
+            if w2_direct_out is not None
+            else buffers["down_output"].view(-1, hidden_states.size(-1))
+        )
+
         self.humming_forward(
             "w2",
             inputs=inputs,
             weight=w2,
             input_scale=input_scale,
             input_scale_2=input_scale_2,
-            outputs=buffers["down_output"].view(-1, hidden_states.size(-1)),
+            outputs=w2_out_2d,
             **moe_kwargs2,
         )
 
@@ -1037,12 +1158,22 @@ class HummingIndexedExperts(HummingExpertsBase):
                 raise NotImplementedError(
                     "post_gemm2_hook does not support deferred-globalization dispatch."
                 )
-            self._run_post_gemm2_hook(
-                route_major_moe_output(
+            if (
+                expert_map is None
+                and os.environ.get("ERGO_DIRECT_ROUTE_MAJOR", "0") == "1"
+            ):
+                unfin = UnfinalizedMoEOutput(
+                    gemm2_permuted=w2_out_2d,
+                    expert_weights=topk_weights,
+                    expanded_idx_to_permuted_idx=None,
+                    route_major=True,
+                    topk_ids=topk_ids,
+                )
+            else:
+                unfin = route_major_moe_output(
                     buffers["down_output"], topk_weights, topk_ids, expert_map
-                ),
-                output,
-            )
+                )
+            self._run_post_gemm2_hook(unfin, output)
             return
 
         moe_fused_mul_sum(

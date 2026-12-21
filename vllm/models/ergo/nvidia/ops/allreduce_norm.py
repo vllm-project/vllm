@@ -9,6 +9,7 @@ larger ones two-shot; batches over the workspace all-reduce first and run
 `residual_norm`. The next projection's input can also be quantized to MXFP8.
 """
 
+import os
 from typing import NamedTuple
 
 import torch
@@ -51,6 +52,8 @@ class ErgoAllReduceWorkspace:
     def create(
         cls, group: dist.ProcessGroup, hidden_size: int, max_tokens: int
     ) -> "ErgoAllReduceWorkspace | None":
+        if os.environ.get("ERGO_DISABLE_MNNVL_AR", "0") == "1":
+            return None
         if (
             group.size() not in (2, 4, 8)
             or hidden_size % 256
@@ -81,10 +84,13 @@ class ErgoAllReduceWorkspace:
         self.rank = dist.get_rank(group)
         self.max_tokens = min(max_tokens, _MAX_TOKENS)
         self.rank_row_bytes = self.world_size * hidden_size * 2
+        self.oneshot_max_bytes = int(
+            os.environ.get("ERGO_ONESHOT_MAX_BYTES", str(_ONESHOT_MAX_BYTES))
+        )
         # One-shot stages every rank's rows; two-shot two stages (scatter,
         # broadcast) of every owned token's rows from every rank.
         buffer_bytes = max(
-            _ONESHOT_MAX_BYTES,
+            self.oneshot_max_bytes,
             2
             * round_up(self.max_tokens, self.world_size)
             * _MAX_ROWS
@@ -118,7 +124,7 @@ class ErgoAllReduceWorkspace:
         dist.barrier(group=group)
 
     def one_shot(self, num_tokens: int, rows: int) -> bool:
-        return num_tokens * rows * self.rank_row_bytes <= _ONESHOT_MAX_BYTES
+        return num_tokens * rows * self.rank_row_bytes <= self.oneshot_max_bytes
 
 
 def allreduce_residual_norm(
