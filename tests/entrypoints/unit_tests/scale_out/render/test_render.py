@@ -87,7 +87,13 @@ def _build_serving_render(monkeypatch: pytest.MonkeyPatch) -> ServingRender:
     serving.tool_server = MagicMock()
     config = ChatTemplateConfig(trust_request_chat_template=True)
     renderer = MagicMock(chat_template_config=config)
-    serving.online_renderer = MagicMock(renderer=renderer, chat_template_config=config)
+    serving.online_renderer = MagicMock(
+        renderer=renderer, chat_template_config=config, use_harmony=False
+    )
+    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
+    serving.online_renderer.effective_chat_template_kwargs = (
+        OnlineRenderer.effective_chat_template_kwargs.__get__(serving.online_renderer)
+    )
     serving.online_renderer.create_error_response = (
         OnlineRenderer.create_error_response.__get__(serving.online_renderer)
     )
@@ -434,32 +440,19 @@ async def test_render_responses_rejects_empty_token_ids(
 
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("use_harmony", [False, True])
 async def test_render_responses_carries_reasoning_parser_kwargs(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_harmony: bool
 ):
     """/v1/responses gives the engine's reasoning parser the effective template
     kwargs, so the rendered request must carry them to generate."""
     serving = _build_serving_render(monkeypatch)
     online = serving.online_renderer
+    online.use_harmony = use_harmony
     online.parser = MagicMock(reasoning_parser_cls=object)
     online.chat_template_config.chat_template = None
     online.chat_template_config.chat_template_content_format = "auto"
     online.chat_template_config.default_chat_template_kwargs = {"enable_thinking": True}
-    monkeypatch.setattr(
-        online.renderer,
-        "resolve_chat_params",
-        BaseRenderer.resolve_chat_params.__get__(online.renderer),
-    )
-    monkeypatch.setattr(
-        online.renderer,
-        "resolve_responses_chat_params",
-        BaseRenderer.resolve_responses_chat_params.__get__(online.renderer),
-    )
-    monkeypatch.setattr(
-        online,
-        "effective_chat_template_kwargs",
-        (OnlineRenderer.effective_chat_template_kwargs.__get__(online)),
-    )
     monkeypatch.setattr(
         online,
         "render_responses",
@@ -478,4 +471,7 @@ async def test_render_responses_carries_reasoning_parser_kwargs(
     assert not isinstance(response, ErrorResponse)
     assert response.reasoning_parser_kwargs is not None
     kwargs = response.reasoning_parser_kwargs.chat_template_kwargs
-    assert kwargs["enable_thinking"] is False
+    if use_harmony:
+        assert kwargs == {}
+    else:
+        assert kwargs["enable_thinking"] is False
