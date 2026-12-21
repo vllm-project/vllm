@@ -190,7 +190,7 @@ class MyConfig(PreTrainedConfig):
 
 </details>
 
-- `base_model_tp_plan` is a `dict` that maps fully qualified layer name patterns to tensor parallel styles. Currently `"colwise"`, `"rowwise"`, `"unit_colwise"`, `"unit_rowwise"`, `"colwise_gather_output"` and `"rowwise_split_input"` are supported. Linear layers with any other style are replicated. With fewer heads than ranks, `"unit_colwise"` only replicates heads if vLLM fuses q/k/v.
+- `base_model_tp_plan` is a `dict` that maps fully qualified layer name patterns to tensor parallel styles. Currently `"colwise"`, `"rowwise"`, `"unit_colwise"`, `"unit_rowwise"`, `"colwise_gather_output"` and `"rowwise_split_input"` are supported. Linear layers with any other style are replicated. With fewer key/value heads than ranks, `"unit_colwise"` only replicates them if vLLM fuses q/k/v.
     - vLLM infers the tensor parallel style of standard attention (`q`/`k`/`v`/`o_proj`) and gated-MLP/experts (`gate`/`up`/`down_proj`) projections if it can fuse them, so these may not need to be listed. `base_model_tp_plan` is only _required_ for layers that do not follow these patterns; any linear that is neither fused nor named in the plan is replicated.
     - If vLLM cannot find the output projection that consumes q/k/v or gate/up, or q/k/v are viewed with a fixed head count instead of `-1`, each of these projections follows `base_model_tp_plan`, and is replicated if it is not listed.
 - `base_model_pp_plan` is a `dict` that maps direct child layer names to `tuple`s of `list`s of `str`s:

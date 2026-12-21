@@ -91,7 +91,7 @@ def shard_merged(
 
     Only if its consumer expects a sharded input: the detected `closing_name`, which
     is made rowwise, or the one the plan pairs with `names` if it makes them all
-    colwise. Otherwise the linear is replicated."""
+    `colwise` or `unit_colwise`. Otherwise the linear is replicated."""
     return closing_name is not None or all(
         get_tp_style(tp_plan or {}, maybe_prefix(prefix, name))
         in ("colwise", "unit_colwise")
