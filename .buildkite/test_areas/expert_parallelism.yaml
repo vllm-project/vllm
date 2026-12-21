@@ -10,9 +10,14 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/distributed/eplb
+  - vllm/model_executor/layers/fused_moe/router/base_router.py
   - tests/distributed/test_eplb_algo.py
   - tests/distributed/test_eplb_migration_scheduler.py
   - tests/distributed/test_eplb_utils.py
+  - tests/distributed/test_eplb_evenmoe_policy.py
+  - tests/distributed/test_eplb_evenmoe_routing.py
+  - tests/distributed/test_eplb_replica_shares_kernel.py
+  - tests/distributed/test_eplb_placement_checkpoint.py
   - vllm/v1/worker/sentinel/eplb_redistribute.py
   - tests/distributed/test_eplb_extension_hooks.py
   - vllm/config/parallel.py
@@ -21,6 +26,12 @@ steps:
   - pytest -v -s tests/distributed/test_eplb_algo.py
   - pytest -v -s tests/distributed/test_eplb_migration_scheduler.py
   - pytest -v -s tests/distributed/test_eplb_utils.py
+  # The EvenMoE tests skip themselves when the optional evenmoe package is
+  # not installed.
+  - pytest -v -s tests/distributed/test_eplb_evenmoe_policy.py
+  - pytest -v -s tests/distributed/test_eplb_evenmoe_routing.py
+  - pytest -v -s tests/distributed/test_eplb_replica_shares_kernel.py
+  - pytest -v -s tests/distributed/test_eplb_placement_checkpoint.py
   - pytest -v -s tests/distributed/test_eplb_extension_hooks.py
   mirror:
     amd:
@@ -33,8 +44,13 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/distributed/eplb
+      - vllm/model_executor/layers/fused_moe/router/base_router.py
       - tests/distributed/test_eplb_algo.py
       - tests/distributed/test_eplb_utils.py
+      - tests/distributed/test_eplb_evenmoe_policy.py
+      - tests/distributed/test_eplb_evenmoe_routing.py
+      - tests/distributed/test_eplb_replica_shares_kernel.py
+      - tests/distributed/test_eplb_placement_checkpoint.py
       - vllm/v1/worker/sentinel/eplb_redistribute.py
       - tests/distributed/test_eplb_extension_hooks.py
       - vllm/config/parallel.py
