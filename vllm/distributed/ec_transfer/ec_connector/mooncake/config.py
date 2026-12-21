@@ -106,20 +106,9 @@ class MooncakeECConfig:
         shared_reuse = get("cross_encoder_cache", False)
         if not isinstance(shared_reuse, bool):
             raise ValueError("cross_encoder_cache must be a boolean")
-        legacy_pool = get("store_read_buffer_bytes", None)
-        shared_pool = get(
-            "store_cpu_buffer_bytes",
-            legacy_pool if legacy_pool is not None else 128 * 1024**2,
+        read_buffer_bytes = _positive_int(
+            "store_read_buffer_bytes", get("store_read_buffer_bytes", 128 * 1024**2)
         )
-        if (
-            legacy_pool is not None
-            and get("store_cpu_buffer_bytes", None) is not None
-            and legacy_pool != shared_pool
-        ):
-            raise ValueError(
-                "store_cpu_buffer_bytes conflicts with store_read_buffer_bytes alias"
-            )
-        read_buffer_bytes = _positive_int("store_cpu_buffer_bytes", shared_pool)
         for obsolete in (
             "store_lookup_prefetch",
             "store_lookup_prefetch_ttl_s",
