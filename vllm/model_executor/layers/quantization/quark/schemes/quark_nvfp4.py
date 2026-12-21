@@ -24,7 +24,11 @@ from vllm.model_executor.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
-from vllm.model_executor.utils import replace_parameter, retire_parameter
+from vllm.model_executor.utils import (
+    is_weights_pre_processed,
+    replace_parameter,
+    retire_parameter,
+)
 
 __all__ = ["QuarkNVFP4"]
 
@@ -51,6 +55,7 @@ class QuarkNVFP4(QuarkScheme):
         super().__init__(kNvfp4Static, activation_quant_key)
         self.kernel = init_nvfp4_linear_kernel()
         self.group_size = 16
+        self.supports_pre_processed_weights = self.kernel.supports_pre_processed_weights
 
         if not isinstance(
             self.kernel, (EmulationNvFp4LinearKernel, Rdna3FlydslNvFp4LinearKernel)
@@ -126,6 +131,10 @@ class QuarkNVFP4(QuarkScheme):
         layer.register_parameter("input_scale_2", input_scale_2)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if is_weights_pre_processed():
+            self.kernel.restore_runtime_metadata(layer)
+            return
+
         input_global_scale = layer.input_scale_2.max().to(torch.float32)
         replace_parameter(layer, "input_global_scale", input_global_scale)
         # Kernels read input_global_scale; the loaded param keeps its data.

@@ -3462,10 +3462,7 @@ class ModelOptLinearMethod(LinearMethodBase):
                     f"{type(self.kernel).__name__} cannot use pre-processed weights"
                 )
             if isinstance(self.kernel, Rdna3FlydslNvFp4LinearKernel):
-                # The packed weight is tiled and padded, so use the logical width.
-                self.kernel.init_runtime_metadata(
-                    layer, layer.output_size_per_partition
-                )
+                self.kernel.restore_runtime_metadata(layer)
             elif self.spec.weight in (kFp8StaticTensorSym, kFp8StaticChannelSym):
                 layer.processed_weight_dims = (0, 1)
             elif self.spec.weight == kFp8Static128BlockSym:

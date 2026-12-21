@@ -92,6 +92,12 @@ both selectors choose tiles and K partitions using the matrix dimensions and
 the device's reported multiprocessor count. RDNA 3 falls back to the RDNA 3.5
 rules for layouts without a dedicated schedule.
 
+Dense ModelOpt, compressed-tensors, and Quark NVFP4 layers can reuse the
+packed FlyDSL weights through the IPC weight cache. The receiving process
+uses the layer's logical output width and the local GPU's compute unit count.
+Use the same linear backend settings for the daemon and engine. Every other
+quantization method in the model must also support preprocessed weights.
+
 Small BF16 batches can use fused weight decode and BF16 pair dots. The switch
 to wave32 WMMA depends on the token count, projection width, and K alignment.
 Some narrow WMMA schedules reduce K slices within a workgroup or share the

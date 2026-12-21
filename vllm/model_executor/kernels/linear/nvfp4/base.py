@@ -44,6 +44,12 @@ class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
     match for the current hardware.
     """
 
+    supports_pre_processed_weights: bool = False
+
+    def restore_runtime_metadata(self, layer: torch.nn.Module) -> None:
+        """Restore process-local state when attaching packed weights."""
+        raise RuntimeError(f"{type(self).__name__} cannot use pre-processed weights")
+
     def prepare_input(
         self,
         layer: torch.nn.Module,

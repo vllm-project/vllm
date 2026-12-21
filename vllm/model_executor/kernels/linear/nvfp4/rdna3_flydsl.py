@@ -179,6 +179,8 @@ direct_register_custom_op(
 class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
     """Dense software NVFP4 with fused half-precision matmul."""
 
+    supports_pre_processed_weights = True
+
     def __init__(self, config: NvFp4LinearLayerConfig) -> None:
         super().__init__(config)
         requested = None if config.use_a16 else kNvfp4Dynamic
@@ -227,6 +229,10 @@ class Rdna3FlydslNvFp4LinearKernel(NvFp4LinearKernel):
         layer.nvfp4_num_cu = current_platform.num_compute_units(
             layer.weight.device.index
         )
+
+    def restore_runtime_metadata(self, layer: torch.nn.Module) -> None:
+        # The cached weight is tiled and padded, so use the logical width.
+        self.init_runtime_metadata(layer, layer.output_size_per_partition)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         self.init_runtime_metadata(layer, layer.weight.shape[0])

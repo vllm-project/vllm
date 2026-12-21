@@ -1195,6 +1195,83 @@ def test_rdna3_nvfp4_schedules():
         assert select(*shape, cu, is_rdna35, aligned, bf16).config == expected
 
 
+def _attach_processed_weights(source, engine):
+    from vllm.model_executor.model_loader.utils import _register_processed_tensors
+    from vllm.model_executor.utils import weights_already_processed
+    from vllm.preload.ipc_backends.base import storage_bytes
+    from vllm.preload.protocol import check_ipc_quant_support
+    from vllm.preload.utils import collect_tensors
+    from vllm.preload.weight_seed.utils import build_manifest, rebuild_tensors
+
+    check_ipc_quant_support(source)
+    check_ipc_quant_support(engine)
+    tensors, kinds, aliases = collect_tensors(source)
+    manifest, storages = build_manifest(tensors, kinds)
+    buffers = [storage_bytes(storage) for storage in storages]
+    rebuilt = rebuild_tensors(manifest, buffers)
+    _register_processed_tensors(engine, rebuilt, manifest, aliases)
+    with weights_already_processed():
+        engine.quant_method.process_weights_after_loading(engine)
+    assert engine.weight.data_ptr() == source.weight.data_ptr()
+
+
+@pytest.mark.skipif(
+    not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
+    reason="requires gfx110x or gfx115x and FlyDSL",
+)
+@pytest.mark.parametrize("fmt", ["quark", "ct_w4a4", "ct_w4a16"])
+def test_rdna_nvfp4_preprocessed_schemes(fmt, dist_init, monkeypatch):
+    from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
+        CompressedTensorsLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w4a4_nvfp4 import (  # noqa: E501
+        CompressedTensorsW4A4Fp4,
+    )
+    from vllm.model_executor.layers.quantization.quark.quark import QuarkLinearMethod
+    from vllm.model_executor.layers.quantization.quark.schemes.quark_nvfp4 import (
+        QuarkNVFP4,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import kNvfp4Dynamic
+    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+
+    monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", "1")
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="flydsl"))
+
+    def make_layer():
+        layer = torch.nn.Module()
+        if fmt == "quark":
+            layer.scheme = QuarkNVFP4(kNvfp4Dynamic)
+            layer.quant_method = QuarkLinearMethod(None)
+        else:
+            layer.scheme = CompressedTensorsW4A4Fp4(use_a16=fmt == "ct_w4a16")
+            layer.quant_method = CompressedTensorsLinearMethod(None)
+        layer.quant_method.create_weights(
+            layer,
+            128,
+            [96],
+            128,
+            96,
+            torch.bfloat16,
+            weight_loader=default_weight_loader,
+        )
+        return layer
+
+    with set_current_vllm_config(config), torch.device("cuda"):
+        source = make_layer()
+        for name, param in source.named_parameters():
+            param.fill_(0x22 if name in ("weight", "weight_packed") else 1)
+        source.quant_method.process_weights_after_loading(source)
+        with torch.device("meta"):
+            engine = make_layer()
+        _attach_processed_weights(source, engine)
+        x = torch.randn(2, 128, dtype=torch.bfloat16)
+        expected = source.quant_method.apply(source, x)
+        assert expected.shape == (2, 96)
+        torch.testing.assert_close(
+            engine.quant_method.apply(engine, x), expected, atol=0, rtol=0
+        )
+
+
 @pytest.mark.skipif(
     not Rdna3FlydslNvFp4LinearKernel.is_supported()[0],
     reason="requires gfx110x or gfx115x and FlyDSL",
@@ -1204,7 +1281,6 @@ def test_rdna3_nvfp4_schedules():
 def test_rdna_nvfp4_preprocessed_modelopt(quant_method, strict, monkeypatch, dist_init):
     """IPC transfers packed tensors but not the logical width or device metadata."""
     from vllm.model_executor.layers.linear import ReplicatedLinear
-    from vllm.model_executor.utils import weights_already_processed
 
     monkeypatch.setenv("VLLM_STRICT_QUANT_SCHEME", str(int(strict)))
     config = VllmConfig(kernel_config=KernelConfig(linear_backend="flydsl"))
@@ -1228,10 +1304,7 @@ def test_rdna_nvfp4_preprocessed_modelopt(quant_method, strict, monkeypatch, dis
 
         with torch.device("meta"):
             engine = make_layer()
-        for name, param in source.named_parameters():
-            engine.register_parameter(name, param)
-        with weights_already_processed():
-            engine.quant_method.process_weights_after_loading(engine)
+        _attach_processed_weights(source, engine)
 
         # With a block maximum of 6, FP4 rounds 0.125 to zero.
         x = torch.tensor([6.0, 0.125], dtype=torch.bfloat16).repeat(2, 64)

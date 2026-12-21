@@ -15,6 +15,7 @@ class QuarkScheme(ABC):
     of different quantization schemes supported by Quark.
     """
 
+    supports_pre_processed_weights: bool = False
     supported_activation_quant_keys: list[QuantKey | None] = []
     supported_weight_quant_keys: list[QuantKey] = []
 
