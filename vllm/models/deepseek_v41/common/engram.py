@@ -26,7 +26,7 @@ import tempfile
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import numpy as np
 import torch
@@ -1073,6 +1073,7 @@ class ParallelEngramEmbedding(nn.Module):
         # GPU tables split rows over the DP group and every rank reads its own
         # tokens' rows from the owning peer's HBM, so lookups need no collective.
         self._peer_group: GroupCoordinator | None = None
+        self._symm_handle: Any = None
         if (
             not cpu_offload
             and self.dp_size > 1
@@ -1246,16 +1247,9 @@ class ParallelEngramEmbedding(nn.Module):
     def process_weights_after_loading(self) -> None:
         """Peers read this table's rows directly, so serve only once every GPU
         of the group has finished loading its own."""
-        expected = (self.part_num_embeddings, self.row_bytes)
-        if self.weight.shape != expected:
-            raise RuntimeError(
-                f"Engram weight shape {tuple(self.weight.shape)} does not match "
-                f"local shard {expected}; exporter and consumer disagree on "
-                "Engram DP sharding"
-            )
         if not self.peer_rows:
             return
-        if getattr(self, "_symm_handle", None) is None:
+        if self._symm_handle is None:
             raise RuntimeError(
                 "Pre-processed weight loading cannot rebuild DeepSeek-V4.1 "
                 "symmetric-memory Engram peer tables; use disk loading"
@@ -1650,11 +1644,7 @@ class EngramBatch:
         if (
             not self.layers[0].embed_tokens.cpu_offload
             or self.peer_exchange is not None
-            or any(
-                layer.embed_tokens.weight.is_meta
-                or layer.embed_tokens.weight_scale_inv.is_meta
-                for layer in self.layers
-            )
+            or self.layers[0].embed_tokens.weight.is_meta
         ):
             return
         from vllm.models.deepseek_v41.nvidia.ops.engram_peer import (
@@ -1841,8 +1831,7 @@ class Engram(nn.Module):
             self._prefetch_stream = None
             return
         if self._prefetch_stream is None:
-            device = None if self.staged_rows.is_meta else self.staged_rows.device
-            self._prefetch_stream = torch.cuda.Stream(device=device)
+            self._prefetch_stream = torch.cuda.Stream(device=self.staged_rows.device)
         self._prefetch_done = torch.cuda.Event()
 
     def process_weights_after_loading(self) -> None:

@@ -49,12 +49,9 @@ def build_manifest(
         index = index_by_storage.setdefault(
             (tensor.device, storage.data_ptr()), len(storages)
         )
-        is_pinned = tensor.device.type == "cpu" and tensor.is_pinned()
         if index == len(storages):
             storages.append(storage)
-            pinned.append(is_pinned)
-        elif is_pinned:
-            pinned[index] = True
+            pinned.append(tensor.device.type == "cpu" and tensor.is_pinned())
         views[name] = {
             "storage": index,
             "offset": tensor.storage_offset(),
@@ -129,7 +126,7 @@ def allocate_storage(storage: Mapping[str, Any], device: torch.device) -> torch.
             storage["nbytes"],
             dtype=torch.uint8,
             device="cpu",
-            pin_memory=bool(storage.get("pinned", False)),
+            pin_memory=storage.get("pinned", False),
         )
     return torch.empty(storage["nbytes"], dtype=torch.uint8, device=device)
 

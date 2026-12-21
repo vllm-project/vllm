@@ -68,10 +68,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
-from vllm.model_executor.utils import (
-    get_runtime_scratch_device,
-    is_weights_pre_processed,
-)
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -614,9 +611,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             return
         from .ops.mhc_boundary import prepare_boundary_weight, warmup_mhc_boundary
 
-        if not is_weights_pre_processed():
-            self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
-            self.hc_ffn_boundary_weight.copy_(prepare_boundary_weight(self.hc_ffn_fn))
+        self.hc_attn_boundary_weight.copy_(prepare_boundary_weight(self.hc_attn_fn))
+        self.hc_ffn_boundary_weight.copy_(prepare_boundary_weight(self.hc_ffn_fn))
         vllm_config = get_current_vllm_config_or_none()
         if vllm_config is not None and vllm_config.kernel_config.enable_jit_warmup:
             warmup_mhc_boundary(
@@ -2069,7 +2065,7 @@ class DeepseekV41LLMForCausalLM(
                 for layer in islice(
                     self.model.layers, self.model.start_layer, self.model.end_layer
                 )
-                if getattr(layer, "engram", None) is not None
+                if layer.engram is not None
                 and layer.engram.embed_tokens._packed is not None
             ]
             if engrams:
