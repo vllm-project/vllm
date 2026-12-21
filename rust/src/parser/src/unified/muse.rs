@@ -214,11 +214,28 @@ pub struct MuseUnifiedParser {
     parameters: HashMap<String, Value>,
     /// Number of calls emitted in the current response.
     emitted_call_count: usize,
+    /// Route a bare `<|message|>` without a `to=` recipient to visible text
+    /// (Muse Glimmer) instead of reasoning (Muse Spark).
+    bare_message_is_content: bool,
 }
 
 impl MuseUnifiedParser {
     /// Create a Muse parser.
     pub fn new(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Self> {
+        Self::with_bare_message_mode(tools, tokenizer, false)
+    }
+
+    /// Create a Muse Glimmer parser, where recipient-less `<|message|>`
+    /// segments are visible content rather than reasoning.
+    pub fn new_glimmer(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Self> {
+        Self::with_bare_message_mode(tools, tokenizer, true)
+    }
+
+    fn with_bare_message_mode(
+        tools: &[Tool],
+        tokenizer: DynTokenizer,
+        bare_message_is_content: bool,
+    ) -> Result<Self> {
         token_id(tokenizer.as_ref(), START)?;
         token_id(tokenizer.as_ref(), MESSAGE)?;
         token_id(tokenizer.as_ref(), EOM)?;
@@ -233,6 +250,7 @@ impl MuseUnifiedParser {
                 .map(|tool| (tool.name.clone(), tool.parameters.clone()))
                 .collect(),
             emitted_call_count: 0,
+            bare_message_is_content,
         })
     }
 
@@ -248,6 +266,7 @@ impl MuseUnifiedParser {
             MuseEvent::Skip => {}
             MuseEvent::SegmentHeader { recipient } => {
                 self.mode = match recipient.as_deref() {
+                    None if self.bare_message_is_content => MuseMode::Text,
                     None | Some("self") => MuseMode::Reasoning,
                     Some("commentary" | "user") => MuseMode::Text,
                     Some(DEVELOPER_RECIPIENT) => MuseMode::Skip,
@@ -338,6 +357,10 @@ impl MuseUnifiedParser {
 
     pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
         Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
+    }
+
+    pub fn create_glimmer(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new_glimmer(ctx.tools, ctx.tokenizer)?))
     }
 }
 
@@ -1817,5 +1840,31 @@ mod tests {
         }
         // Without calls the request keeps its own constraint.
         assert!(build(&ToolChoice::none(), Some(&answer)).unwrap().is_none());
+    }
+
+    #[test]
+    fn muse_glimmer_routes_bare_message_to_content() {
+        let input = format!(
+            " to=self{MESSAGE}Plan.{EOM}{START}assistant to=commentary{MESSAGE}Note. {EOM}{START}assistant{MESSAGE}Bare answer.{EOT}"
+        );
+
+        let mut spark = MuseUnifiedParser::new(&[], Arc::new(tokenizer())).unwrap();
+        let spark_out = collect_stream(&mut spark, &[&input]);
+        assert_eq!(spark_out.reasoning_text(), "Plan.Bare answer.");
+        assert_eq!(spark_out.normal_text(), "Note. ");
+
+        let mut glimmer = MuseUnifiedParser::new_glimmer(&[], Arc::new(tokenizer())).unwrap();
+        let glimmer_out = collect_stream(&mut glimmer, &[&input]);
+        assert_eq!(glimmer_out.reasoning_text(), "Plan.");
+        assert_eq!(glimmer_out.normal_text(), "Note. Bare answer.");
+        assert!(glimmer_out.calls().is_empty());
+
+        // Also verify character-by-character streaming matches batch.
+        let mut streamed = MuseUnifiedParser::new_glimmer(&[], Arc::new(tokenizer())).unwrap();
+        let char_chunks: Vec<String> = input.chars().map(|c| c.to_string()).collect();
+        let refs: Vec<&str> = char_chunks.iter().map(String::as_str).collect();
+        let streamed_out = collect_stream(&mut streamed, &refs);
+        assert_eq!(streamed_out.reasoning_text(), "Plan.");
+        assert_eq!(streamed_out.normal_text(), "Note. Bare answer.");
     }
 }
