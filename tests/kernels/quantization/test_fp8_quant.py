@@ -7,6 +7,8 @@ import torch
 import vllm._custom_ops as ops
 from tests.kernels.quant_utils import (
     FP8_DTYPE,
+    as_float32_tensor,
+    get_fp8_min_max,
     ref_dynamic_per_tensor_fp8_quant,
     ref_dynamic_per_token_quant,
 )
@@ -184,16 +186,25 @@ def test_fp8_quant_large(seed: int) -> None:
     dtype = torch.bfloat16
 
     x = torch.rand(num_tokens, hidden_size, dtype=dtype, device="cuda")
-    ref_out, scale = ref_dynamic_per_tensor_fp8_quant(x)
-    ops_out, _ = ops.scaled_fp8_quant(x, scale)
 
-    # Minimize memory footprint in this test by freeing x and upconverting
-    # the outputs in place. (torch.allclose does not support fp8)
-    del x
-    ref_out = ref_out.to(dtype=dtype)
-    ops_out = ops_out.to(dtype=dtype)
+    # The math of ref_dynamic_per_tensor_fp8_quant, applied to row chunks so
+    # the float32 intermediates stay small enough for an 8 GB GPU.
+    fp8_min, fp8_max = get_fp8_min_max()
+    scale = as_float32_tensor(x.abs().max()) / as_float32_tensor(fp8_max)
+    iscale = as_float32_tensor(1.0) / scale
+    ops_out, _ = ops.scaled_fp8_quant(x, scale.view(1))
 
-    torch.testing.assert_close(ref_out, ops_out)
+    chunk = 65536
+    for i in range(0, num_tokens, chunk):
+        ref_out = (
+            (as_float32_tensor(x[i : i + chunk]) * iscale)
+            .clamp(fp8_min, fp8_max)
+            .to(FP8_DTYPE)
+        )
+        # torch.allclose does not support fp8
+        torch.testing.assert_close(
+            ref_out.to(dtype=dtype), ops_out[i : i + chunk].to(dtype=dtype)
+        )
 
 
 # Test static FP8 quantization with 2D group scales
