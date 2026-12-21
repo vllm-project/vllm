@@ -33,6 +33,9 @@ from vllm.model_executor.kernels.linear import (
 from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
     FlashInferCuteDslNvFp4W4A16LinearKernel,
 )
+from vllm.model_executor.kernels.linear.nvfp4.humming import (
+    HummingNvFp4LinearKernel,
+)
 from vllm.model_executor.kernels.linear.nvfp4.marlin import (
     MarlinNvFp4LinearKernel,
 )
@@ -886,13 +889,14 @@ def test_b12x_nvfp4_w4a16_can_implement_checks_alignment(shape, ok) -> None:
     assert (reason is None) is ok
 
 
-def _force_b12x_w4a16(monkeypatch) -> None:
+def _force_b12x_w4a16(monkeypatch, humming: bool = True) -> None:
     import vllm.model_executor.kernels.linear as linear_mod
     from vllm.platforms.interface import DeviceCapability
 
     monkeypatch.setattr(linear_mod.current_platform, "_enum", PlatformEnum.CUDA)
-    # SM120, where b12x runs and auto W4A16 selection prefers Marlin. On
-    # SM100/103 auto would pick CuTe-DSL before consulting the registry.
+    # SM120, where b12x runs and auto W4A16 selection prefers Humming, then
+    # Marlin. On SM100/103 auto would pick CuTe-DSL before consulting the
+    # registry.
     monkeypatch.setattr(
         linear_mod.current_platform,
         "get_device_capability",
@@ -913,6 +917,13 @@ def _force_b12x_w4a16(monkeypatch) -> None:
             "is_supported",
             classmethod(lambda cls, compute_capability=None: (True, None)),
         )
+    humming_result = (True, None) if humming else (False, "not available")
+    for name in ("is_supported", "can_implement"):
+        monkeypatch.setattr(
+            HummingNvFp4LinearKernel,
+            name,
+            classmethod(lambda cls, *args, **kwargs: humming_result),
+        )
 
 
 def test_forced_b12x_w4a16_falls_back_for_unaligned_layer(monkeypatch) -> None:
@@ -928,26 +939,28 @@ def test_forced_b12x_w4a16_falls_back_for_unaligned_layer(monkeypatch) -> None:
     )
 
     assert isinstance(aligned, B12xNvFp4W4A16LinearKernel)
-    assert isinstance(unaligned, MarlinNvFp4LinearKernel)
+    assert isinstance(unaligned, HummingNvFp4LinearKernel)
 
 
 @pytest.mark.parametrize(
-    ("capability", "expected"),
+    ("capability", "humming", "expected"),
     [
-        (120, MarlinNvFp4LinearKernel),
-        (100, FlashInferCuteDslNvFp4W4A16LinearKernel),
+        (120, True, HummingNvFp4LinearKernel),
+        (120, False, MarlinNvFp4LinearKernel),
+        (100, True, FlashInferCuteDslNvFp4W4A16LinearKernel),
     ],
 )
 def test_forced_b12x_w4a16_fallback_matches_auto_policy(
-    monkeypatch, capability, expected
+    monkeypatch, capability, humming, expected
 ) -> None:
     """The fallback selects as --linear-backend auto would, not the first
-    usable registry entry: on SM120 that is Marlin even though CuTe-DSL is
-    registered first and could run the layer."""
+    usable registry entry: on SM120 that is Humming, or Marlin without
+    Humming, even though CuTe-DSL is registered first and could run the
+    layer."""
     import vllm.model_executor.kernels.linear as linear_mod
     from vllm.platforms.interface import DeviceCapability
 
-    _force_b12x_w4a16(monkeypatch)
+    _force_b12x_w4a16(monkeypatch, humming=humming)
     monkeypatch.setitem(
         linear_mod._POSSIBLE_NVFP4_KERNELS,
         PlatformEnum.CUDA,
