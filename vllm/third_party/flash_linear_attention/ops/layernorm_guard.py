@@ -13,6 +13,7 @@
 # This backward pass is faster for dimensions up to 8k, but after that it's much slower due to register spilling.
 # The models we train have hidden dim up to 8k anyway (e.g. Llama 70B), so this is fine.
 
+import contextlib
 from dataclasses import dataclass
 
 import torch
@@ -27,6 +28,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
     TritonWarmupTensor,
     triton_scalar_specialization_rep,
 )
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.utils.platform_utils import num_compute_units
@@ -95,6 +97,7 @@ def layer_norm_fwd_kernel(
     NORM_BEFORE_GATE: tl.constexpr,
     IS_RMS_NORM: tl.constexpr,
     ACTIVATION: tl.constexpr,
+    LAUNCH_PDL: tl.constexpr = False,
 ):
     # Map the program id to the starting row of X and Y it should compute.
     row_start = tl.program_id(0).to(tl.int64) * ROWS_PER_BLOCK
@@ -116,6 +119,17 @@ def layer_norm_fwd_kernel(
     row_mask = rows[:, None] < M
     col_mask = cols[None, :] < N
     mask = row_mask & col_mask
+
+    # Static weights/biases do not depend on the preceding kernel: prefetch before gdc_wait.
+    w_offsets = cols + group * stride_w_group
+    w_mask = cols < N
+    w = tl.load(W + w_offsets, mask=w_mask, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        b = tl.load(B + w_offsets, mask=w_mask, other=0.0).to(tl.float32)
+
+    if LAUNCH_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
 
     # Load input data with 2D tile
     x = tl.load(X_base, mask=mask, other=0.0).to(tl.float32)
@@ -149,14 +163,6 @@ def layer_norm_fwd_kernel(
     rstd_offsets = group * M + rows
     rstd_mask = rows < M
     tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
-
-    # Load weights and biases (broadcast across rows)
-    w_offsets = cols + group * stride_w_group
-    w_mask = cols < N
-    w = tl.load(W + w_offsets, mask=w_mask, other=0.0).to(tl.float32)
-
-    if HAS_BIAS:
-        b = tl.load(B + w_offsets, mask=w_mask, other=0.0).to(tl.float32)
 
     # Normalize and apply linear transformation
     if not IS_RMS_NORM:
@@ -212,6 +218,7 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
         NORM_BEFORE_GATE: bool
         IS_RMS_NORM: bool
         ACTIVATION: str
+        launch_pdl: bool = False
 
     kernel = staticmethod(layer_norm_fwd_kernel)
 
@@ -243,6 +250,7 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
         norm_before_gate: bool,
         is_rms_norm: bool,
         activation: str,
+        launch_pdl: bool | None = None,
     ) -> CompileKey:
         input_variant = TritonPointerInputVariant.from_alignment(
             x=x_aligned,
@@ -252,6 +260,11 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
             z=z_aligned,
             mean=mean_aligned,
             rstd=rstd_aligned,
+        )
+        use_pdl = (
+            current_platform.is_arch_support_pdl()
+            if launch_pdl is None
+            else launch_pdl
         )
         return self.CompileKey(
             x_dtype=x_dtype,
@@ -273,6 +286,7 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
             NORM_BEFORE_GATE=norm_before_gate,
             IS_RMS_NORM=is_rms_norm,
             ACTIVATION=activation,
+            launch_pdl=use_pdl,
         )
 
     def get_warmup_keys(
@@ -308,6 +322,7 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
             )
             m_values.setdefault(signature, M)
 
+        launch_pdl = current_platform.is_arch_support_pdl()
         keys: dict[LayerNormFwdKernel.CompileKey, None] = {}
         for M in m_values.values():
             key = self.dispatch(
@@ -336,6 +351,7 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
                 norm_before_gate=norm_before_gate,
                 is_rms_norm=is_rms_norm,
                 activation=activation,
+                launch_pdl=launch_pdl,
             )
             keys[key] = None
         return list(keys)
@@ -348,6 +364,7 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
         def pointer(name: str, dtype: torch.dtype | None) -> TritonWarmupTensor | None:
             return None if dtype is None else variant.pointer(name, dtype)
 
+        pdl_kw = {"launch_pdl": True} if compile_key.launch_pdl else {}
         warmup(
             pointer("x", compile_key.x_dtype),
             pointer("y", compile_key.y_dtype),
@@ -370,8 +387,10 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
             NORM_BEFORE_GATE=compile_key.NORM_BEFORE_GATE,
             IS_RMS_NORM=compile_key.IS_RMS_NORM,
             ACTIVATION=compile_key.ACTIVATION,
+            LAUNCH_PDL=compile_key.launch_pdl,
             num_warps=min(max(compile_key.BLOCK_N // 256, 1), 8),
             grid=(1, 1),
+            **pdl_kw,
         )
 
     def __call__(
@@ -398,6 +417,8 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
         # Tile by (row, group) programs: a row of G groups tiles like G rows.
         rows_per_block = calc_rows_per_block(M * ngroups, x.device)
         grid = (cdiv(M, rows_per_block), ngroups)
+        launch_pdl = current_platform.is_arch_support_pdl()
+        pdl_kw = {"launch_pdl": True} if launch_pdl else {}
         self.kernel[grid](
             x,
             out,
@@ -420,7 +441,9 @@ class LayerNormFwdKernel(VllmJitKernel["LayerNormFwdKernel.CompileKey"]):
             NORM_BEFORE_GATE=norm_before_gate,
             IS_RMS_NORM=is_rms_norm,
             ACTIVATION=activation,
+            LAUNCH_PDL=launch_pdl,
             num_warps=min(max(block_n // 256, 1), 8),
+            **pdl_kw,
         )
 
 
@@ -484,7 +507,7 @@ def layer_norm_fwd(
     if out is not None:
         assert out.shape == x.shape
     else:
-        out = torch.empty_like(x)
+        out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     assert out.stride(-1) == 1
     mean = (
         torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
@@ -531,33 +554,38 @@ def _layer_norm_fn_impl(
     The autograd wrapper also prevented torch.compile/dynamo from tracing
     through the function due to its @staticmethod forward.
     """
-    x_shape_og = x.shape
-    x = x.reshape(-1, x.shape[-1])
-    if x.stride(-1) != 1:
-        x = x.contiguous()
-    if z is not None:
-        assert z.shape == x_shape_og
-        z = z.reshape(-1, z.shape[-1])
-        if z.stride(-1) != 1:
-            z = z.contiguous()
-    weight = weight.contiguous()
-    if bias is not None:
-        bias = bias.contiguous()
-    y, _, _ = layer_norm_fwd(
-        x,
-        weight,
-        bias,
-        eps,
-        z=z,
-        group_size=group_size,
-        norm_before_gate=norm_before_gate,
-        is_rms_norm=is_rms_norm,
-        activation=activation,
+    ctx = (
+        torch.accelerator.device_index(x.device.index)
+        if x.device.index is not None
+        else contextlib.nullcontext()
     )
-    return y.reshape(x_shape_og)
+    with ctx:
+        x_shape_og = x.shape
+        x = x.reshape(-1, x.shape[-1])
+        if x.stride(-1) != 1:
+            x = x.contiguous()
+        if z is not None:
+            assert z.shape == x_shape_og
+            z = z.reshape(-1, z.shape[-1])
+            if z.stride(-1) != 1:
+                z = z.contiguous()
+        weight = weight.contiguous()
+        if bias is not None:
+            bias = bias.contiguous()
+        y, _, _ = layer_norm_fwd(
+            x,
+            weight,
+            bias,
+            eps,
+            z=z,
+            group_size=group_size,
+            norm_before_gate=norm_before_gate,
+            is_rms_norm=is_rms_norm,
+            activation=activation,
+        )
+        return y.reshape(x_shape_og)
 
 
-@input_guard
 def layernorm_fn(
     x,
     weight,
@@ -574,7 +602,6 @@ def layernorm_fn(
     )
 
 
-@input_guard
 def rmsnorm_fn(
     x,
     weight,
