@@ -12,7 +12,7 @@ Each stage is compared on its own input, so a failure names the stage; the MoE
 is checked on the kernels' own FFN input, where routing cannot differ.
 
 On gfx942 at TP4 and TP8, `test_mono_decode_942_replays` runs the composed runner on
-the copies of the weights that the model makes at load, at steps of 6, 8 and 42
+the copies of the weights that the model makes at load, at steps of 6, 8, 12 and 42
 rows, and replays the steps in one CUDA graph. `test_largestep_hook_matches_moe`
 runs one MoE layer's large-step block (`largestep.moe.LargeStepHook.forward`)
 against `DeepseekV4MoE.forward` at 48, 144 and 256 rows. The real model's
@@ -58,14 +58,16 @@ HC = 4
 DRAFT_ROUTING = (128, 3)  # a DSpark draft layer's routed experts and picks
 # `test_mono_fast_build_matches_main_942`'s steps, as (requests, tokens a
 # request, compress ratio): one and two rows, the widest step of one token tile
-# in every ratio and the first step past it, full tiles and a row more, the
+# in every ratio and the first step past it, 9 and 11 rows (one and three
+# tokens in the attention back's second token group), full tiles and a row more, the
 # widest step of one FP4 group an ug task (`runner.UG_ONE_GROUP_ROWS_942`), both
 # sides of 24 rows, the widest step; and the widths of a DSpark draft layer's
 # FFN launch at one and two requests (5 rows a request). Each runs on this many
 # inputs.
 EXACT_STEPS = (
     (1, 1, 2), (2, 1, 2), (1, 5, 2), (1, 6, 0), (1, 6, 1), (1, 6, 2), (7, 1, 2),
-    (2, 5, 2), (2, 6, 2), (13, 1, 2), (3, 6, 2), (4, 6, 2), (5, 5, 2), (7, 6, 2),
+    (9, 1, 2), (2, 5, 2), (11, 1, 2), (2, 6, 2), (13, 1, 2), (3, 6, 2), (4, 6, 2),
+    (5, 5, 2), (7, 6, 2),
 )  # fmt: skip
 EXACT_INPUTS = int(os.environ.get("DSV41_MONO_EXACT_INPUTS", "4"))
 # More steps of that test, on key lists that the indexer's selection ops wrote
@@ -1028,16 +1030,17 @@ def _routed_experts(regions: dict, M: int) -> int:
 def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
     """The composed gfx942 runner at TP4 or TP8 on the copies of the weights
     that the model makes at load. The steps have 6 rows (one GEMV pass), 8 rows (two
-    passes, the second one padded) and 42 rows (seven passes, the most that
-    the gfx942 kernels take). The padded pass must leave the real rows alone,
-    and the steps alternating in one CUDA graph must give the first run's
-    outputs bit for bit at every replay.
+    passes, the second one padded), 12 rows (two requests) and 42 rows (seven
+    passes, the most that the gfx942 kernels take). The padded pass must leave
+    the real rows alone, and the steps alternating in one CUDA graph must give
+    the first run's outputs bit for bit at every replay.
 
     `digests`: a directory. The steps of `EXACT_STEPS` instead, each on
     `EXACT_INPUTS` inputs, and into the directory a digest of every output of
     every launch (a layer with compressed keys once more as an index source,
-    with what K1 hands the top-k selection), of the window cache after it and
-    of the scratch regions of `EXACT_REGIONS`."""
+    with what K1 hands the top-k selection; the ratio 2 steps of 6 and 12 rows
+    once more on a settled residual, K1 without its fold), of the window cache
+    after it and of the scratch regions of `EXACT_REGIONS`."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import get_tp_group
     from vllm.engine.arg_utils import EngineArgs
@@ -1152,14 +1155,12 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         pre = (torch.sigmoid(torch.randn(M, HC, generator=gi)) + 1e-6).to(device)
         return x, res, post, comb.to(device), pre
 
-    def launch(
-        ws, s, ins, part, bufs=(None, None, None), whole=True, ffn=True, select=None
-    ):
+    def launch(ws, s, ins, part, bufs=(None, None, None), whole=True, ffn=True, **kw):
         """One step's launches as the model orders them: (`whole`) the whole
-        layer (K1 + K2; `select`: as an index source), then (`ffn`) the FFN
-        launch of that layer and of a DSpark draft layer (`ws`: the three
-        layers' weights). The FFN launches take the step's inputs as their
-        attention seam's outputs."""
+        layer (K1 + K2; `kw`: `runner.forward`'s `select`, as an index source,
+        and `fold`), then (`ffn`) the FFN launch of that layer and of a DSpark
+        draft layer (`ws`: the three layers' weights). The FFN launches take
+        the step's inputs as their attention seam's outputs."""
         mw, fw, dw = ws
         x, res, post, comb, pre = ins
         outs = []
@@ -1168,7 +1169,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
                 mw, x, res, post, comb, pre, s["positions"], s["slot_mapping"],
                 s["swa_cache"], s["swa_indices"], s["swa_lens"], s["token_to_req"],
                 topk_indices=s["topk"], comp_cache=s["comp_cache"],
-                comp_block_table=s["comp_block_table"], outs=bufs[0], select=select,
+                comp_block_table=s["comp_block_table"], outs=bufs[0], **kw,
             )  # fmt: skip
         if ffn:
             outs += runner.ffn(fw, part, res, post, comb, pre, outs=bufs[1])
@@ -1293,6 +1294,12 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
                 if ctx is None:
                     outs = launch(ws, s, ins, part, whole=False)
                     vals = {f"FFN launches {j}": t for j, t in enumerate(outs)}
+                if (M, ratio) in ((6, 2), (12, 2)) and ctx is None:
+                    # once more on a settled residual, as the first layer
+                    # takes it: K1 without its fold
+                    settled = launch(ws, s, ins, part, ffn=False, fold=False)
+                    outs += settled
+                    vals |= {f"settled residual {j}": t for j, t in enumerate(settled)}
                 if ratio:
                     # once more as an index source: K1 also hands its normed
                     # input and qr to the top-k selection (the top-k stays),
@@ -1324,7 +1331,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         return
 
     steps = []  # each case's launches, on fixed buffers, for the replay stress
-    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 7, 6)):
+    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 2, 6), (2, 7, 6)):
         s, ws = layers(ratio, R, T)
         M = s["M"]
         ins = inputs(M)
@@ -1362,7 +1369,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
             )
         )
 
-    # the hand-off protocol: the three step widths alternating in one graph,
+    # the hand-off protocol: the four step widths alternating in one graph,
     # each a K2 and two FFN launches on one peer buffer (a fast build's K2
     # keeps its RS and AG regions past the halves, `layer.peer_alloc_bytes`)
     _replay_skewed(steps, rank, tp)
@@ -1392,7 +1399,9 @@ def test_mono_fast_build_matches_main_942(monkeypatch: pytest.MonkeyPatch, tmp_p
     step leaves in the scratch before its roundings (`EXACT_REGIONS`), at the
     step widths of `EXACT_STEPS` on every rank, against the same tree's
     256-CTA kernels (the ones it compiles under VLLM_BATCH_INVARIANT, which
-    are main's). One of the 6-row steps routes to at least 32 experts.
+    are main's). One of the 6-row steps routes to at least 32 experts. A 6-row
+    and a 12-row step also run the whole layer on a settled residual, without
+    K1's fold (the first layer's K1).
 
     The steps of `EXACT_STEPS` take random key lists of 512 keys a row. The
     steps of `EXACT_KEY_STEPS` take lists that the indexer's selection ops
