@@ -319,8 +319,15 @@ def _transfer_cycle(
             if state.async_worker_stop.is_set():
                 return
             if state.ft_reset_epoch == reset_epoch:
-                if layer_idx == 0 and logical_load is not None:
-                    model_state.last_expert_load = logical_load
+                if layer_idx == 0:
+                    if logical_load is not None:
+                        model_state.last_expert_load = logical_load
+                    if model_state.window_layers is not None:
+                        model_state.window_layers = state._window_layers(
+                            model_state.eplb_stats,
+                            physical_to_logical_map_cpu,
+                            new_physical_to_logical_map,
+                        )
                 # This event guarantees that expert_buffer will not be overwritten by
                 # subsequent iterations of this loop until the main thread has consumed
                 # it. Record is called by the main thread after move_from_buffer().

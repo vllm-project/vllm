@@ -342,6 +342,13 @@ require a single expert group and a shared NVLink domain verified by
 `symm_mem`. Other layouts and models with redundant replicas use the default
 policy. Target and draft models are evaluated independently.
 
+With `step_interval < window_size`, the covariance policy keeps a sliding
+history on a fixed EP topology with one replica per expert and fault
+tolerance disabled. Counts follow each expert when it moves, including
+steps recorded during asynchronous transfers. With
+`step_interval >= window_size`, the planner starts a fresh window after
+each rebalance. Restoring or resizing a placement clears its history.
+
 During asynchronous planning on a shared NVLink domain, Gloo assigns layers
 to ranks and gathers their placements and logical loads. Fault-tolerant and
 elastic deployments use replicated planning. The first solve can include
