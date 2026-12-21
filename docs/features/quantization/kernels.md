@@ -68,8 +68,8 @@ Its keys are:
 --8<-- "gen:linear-families"
 
 `w8a8`, `w8a16`, `w4a4`, and `w4a16` in a key give the weight and activation
-bits the layer requests. NVFP4 weight-only layers (`nvfp4_w4a16`) use only the
-kernels that run 16-bit activations, so a backend listed for NVFP4 can have no
+bits the layer requests. NVFP4 weight-only layers (`nvfp4_w4a16`) require
+kernels that accept 16-bit inputs, so a backend listed for NVFP4 can have no
 kernel for that key.
 
 With a backend set, a quantization type is restricted to that backend's
@@ -79,3 +79,27 @@ kernels:
   automatic selection and a warning is logged.
 - If the backend has a kernel but it cannot run on the device or implement the
   layer, startup fails.
+
+### RDNA 4 NVFP4 with FlyDSL
+
+On Radeon GPUs with `gfx1200` or `gfx1201`, install FlyDSL 0.4.1 or newer
+and select the experimental dense `flydsl` backend for the layer type in
+your checkpoint. For a W4A4 model, use
+
+```console
+vllm serve <model> \
+  --kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a4":"flydsl"}}'
+```
+
+For weight-only NVFP4, use `nvfp4_w4a16` as the key. Both paths accept
+BF16 or FP16 and return the input dtype.
+
+FlyDSL emulates W4A4 using a W4A8 kernel. It first quantizes and dequantizes
+activations according to the checkpoint's NVFP4 scheme. The weight-only path
+skips this step. Both paths then dynamically quantize each activation row
+to FP8 E4M3 for the matrix multiplication.
+
+FlyDSL repacks weights and group scales once at load time and decodes NVFP4
+weights inside the FP8 WMMA kernel. The additional FP8 rounding can change
+model outputs. Automatic selection stays unchanged.
+`VLLM_STRICT_QUANT_SCHEME=1` rejects the W4A4 to W4A8 fallback.

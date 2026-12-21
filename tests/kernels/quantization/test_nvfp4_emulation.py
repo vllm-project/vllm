@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import json
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
@@ -14,11 +15,16 @@ from nvfp4_utils import (
 from safetensors import safe_open
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm import _custom_ops as ops
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.kernel import KernelConfig
 from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
+from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
 from vllm.model_executor.kernels.linear.nvfp4.emulation import (
     EmulationNvFp4LinearKernel,
+)
+from vllm.model_executor.kernels.linear.nvfp4.rdna4_flydsl import (
+    Rdna4FlydslNvFp4LinearKernel,
 )
 from vllm.model_executor.layers.fused_moe import override_config
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -56,7 +62,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
-from vllm.platforms import current_platform
+from vllm.platforms import PlatformEnum, current_platform
 from vllm.transformers_utils.repo_utils import hf_api
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import set_random_seed
@@ -994,6 +1000,228 @@ def test_nvfp4_dense_emulation(
         torch.testing.assert_close(actual, saved, atol=0, rtol=0)
     assert torch.equal(layer.weight, original_weight)
     assert torch.equal(layer.weight_scale.view(torch.uint8), original_scale)
+
+
+@pytest.mark.cpu_test
+def test_nvfp4_flydsl_cdna_keeps_emulation(monkeypatch):
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="flydsl"))
+    with set_current_vllm_config(config):
+        monkeypatch.setattr(current_platform, "_enum", PlatformEnum.ROCM)
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda index: SimpleNamespace(gcnArchName="gfx942:xnack-"),
+        )
+        assert isinstance(init_nvfp4_linear_kernel(), EmulationNvFp4LinearKernel)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("use_a16", [False, True])
+def test_nvfp4_flydsl_preprocessed_weights(monkeypatch, use_a16):
+    # IPC attaches packed tensors without running the kernel's repack step.
+    cls = Rdna4FlydslNvFp4LinearKernel
+    monkeypatch.setattr(cls, "is_supported", staticmethod(lambda: (True, None)))
+
+    kernel = cls(NvFp4LinearLayerConfig(use_a16=use_a16))
+    layer = torch.nn.Module()
+    layer.input_size_per_partition = 80
+    layer.output_size_per_partition = 67
+    with torch.device("meta"):
+        layer.weight = torch.empty(2, 2, 64, 32, dtype=torch.uint8)
+        layer.weight_scale = torch.empty(2, 2, 64, 4, dtype=torch.uint8)
+        layer.weight_global_scale = torch.ones(())
+        if not use_a16:
+            layer.input_global_scale_inv = torch.ones(())
+        x = torch.empty(2, 3, 80, dtype=torch.bfloat16)
+        assert kernel.apply_weights(layer, x).shape == (2, 3, 67)
+
+
+@pytest.mark.skipif(
+    not Rdna4FlydslNvFp4LinearKernel.is_supported()[0],
+    reason="Requires RDNA 4 and FlyDSL >= 0.4.1",
+)
+@pytest.mark.parametrize(
+    "m,n,k,use_a16,dtype",
+    [
+        (1, 32, 64, False, torch.bfloat16),
+        (19, 71, 48, True, torch.bfloat16),
+        (17, 71, 272, True, torch.float16),
+        (64, 128, 256, False, torch.float16),
+        (129, 71, 272, True, torch.bfloat16),
+        (1, 96, 5120, True, torch.bfloat16),
+        (1, 5120, 2048, True, torch.bfloat16),
+        (4, 1040, 2048, True, torch.bfloat16),
+        (16, 5120, 2048, False, torch.bfloat16),
+        (2, 576, 7168, False, torch.bfloat16),
+        (2, 1040, 7168, True, torch.bfloat16),
+        (2, 4096, 14336, True, torch.bfloat16),
+        (2, 8192, 3840, True, torch.bfloat16),
+        (3, 6144, 4096, True, torch.bfloat16),
+        (3, 5120, 2048, True, torch.bfloat16),
+        (5, 5120, 2048, True, torch.bfloat16),
+        (12, 7168, 5120, True, torch.bfloat16),
+        (13, 5120, 2048, True, torch.bfloat16),
+        (4, 1040, 3072, True, torch.bfloat16),
+        (7, 8192, 3840, True, torch.bfloat16),
+        (8, 7168, 5120, False, torch.bfloat16),
+        (8, 5120, 6144, True, torch.bfloat16),
+        (9, 5120, 6144, True, torch.bfloat16),
+        (9, 6144, 4096, True, torch.bfloat16),
+        (13, 1056, 3072, True, torch.bfloat16),
+        (16, 8192, 3840, True, torch.bfloat16),
+        (128, 96, 32768, True, torch.bfloat16),
+        (513, 576, 7168, True, torch.bfloat16),
+        (1, 1024, 4096, True, torch.bfloat16),
+        (1, 96, 3840, True, torch.bfloat16),
+        (2, 8192, 3840, True, torch.bfloat16),
+        (4, 576, 7168, True, torch.bfloat16),
+        (8, 576, 7168, True, torch.bfloat16),
+        (5, 272, 5120, True, torch.bfloat16),
+        (7, 496, 6144, True, torch.bfloat16),
+        (3, 576, 2304, True, torch.bfloat16),
+        (253, 96, 8192, True, torch.bfloat16),
+        (3, 96, 5120, True, torch.bfloat16),
+        (9, 96, 5120, True, torch.bfloat16),
+        (11, 96, 5120, True, torch.bfloat16),
+        (16, 96, 5120, True, torch.bfloat16),
+        (17, 96, 3840, True, torch.bfloat16),
+        (17, 96, 8192, True, torch.bfloat16),
+        (17, 96, 32768, True, torch.bfloat16),
+        (7, 160, 2304, True, torch.float16),
+        (9, 576, 7168, True, torch.bfloat16),
+        (17, 576, 7168, True, torch.bfloat16),
+        (33, 96, 5120, True, torch.bfloat16),
+        (41, 96, 5120, True, torch.bfloat16),
+        (3, 576, 7168, True, torch.bfloat16),
+        (161, 96, 5120, True, torch.bfloat16),
+        (128, 96, 5120, True, torch.bfloat16),
+        (3073, 96, 5120, True, torch.bfloat16),
+        (456, 96, 5120, True, torch.bfloat16),
+        (2688, 96, 5120, True, torch.bfloat16),
+        (512, 96, 5120, True, torch.bfloat16),
+        (64, 576, 7168, True, torch.bfloat16),
+        (128, 576, 7168, True, torch.bfloat16),
+        (256, 576, 7168, True, torch.bfloat16),
+        (512, 576, 7168, True, torch.bfloat16),
+        (961, 576, 7168, True, torch.bfloat16),
+        (1281, 576, 7168, True, torch.bfloat16),
+        (1792, 576, 7168, True, torch.bfloat16),
+        (1793, 576, 7168, True, torch.bfloat16),
+        (2048, 576, 7168, True, torch.bfloat16),
+        (3840, 576, 7168, True, torch.bfloat16),
+        (8193, 576, 7168, True, torch.bfloat16),
+        (12289, 576, 7168, True, torch.bfloat16),
+        (3, 1040, 8192, True, torch.bfloat16),
+        (2, 2048, 8192, True, torch.bfloat16),
+        (8, 2048, 8192, False, torch.bfloat16),
+        (9, 2048, 8192, True, torch.bfloat16),
+        (31, 2048, 8192, True, torch.bfloat16),
+        (19, 3072, 32768, True, torch.bfloat16),
+        (32, 6144, 4096, True, torch.bfloat16),
+        (7, 6144, 4352, True, torch.bfloat16),
+        (64, 2048, 2048, False, torch.bfloat16),
+        (33, 5120, 2048, True, torch.bfloat16),
+        (48, 2048, 8192, True, torch.bfloat16),
+        (47, 6144, 4096, True, torch.bfloat16),
+        (48, 16384, 5120, True, torch.bfloat16),
+        (49, 9216, 3840, True, torch.bfloat16),
+        (33, 7168, 5120, True, torch.bfloat16),
+        (64, 6208, 2048, True, torch.bfloat16),
+        (63, 5120, 3840, True, torch.bfloat16),
+        (48, 7168, 5120, True, torch.float16),
+        (63, 3072, 5120, True, torch.bfloat16),
+        (61, 2016, 2304, True, torch.bfloat16),
+        (33, 3072, 6144, True, torch.bfloat16),
+        (48, 5120, 17408, True, torch.bfloat16),
+        (65, 2048, 8192, True, torch.bfloat16),
+        (80, 3072, 4096, True, torch.bfloat16),
+        (95, 8192, 3840, True, torch.bfloat16),
+        (96, 5120, 17408, True, torch.bfloat16),
+        (97, 2048, 8192, True, torch.bfloat16),
+        (64, 5120, 6144, True, torch.bfloat16),
+        (33, 5120, 8192, True, torch.bfloat16),
+        (64, 5120, 2048, True, torch.float16),
+        (64, 2048, 8192, True, torch.float16),
+        (64, 6144, 4096, True, torch.bfloat16),
+        (63, 16384, 3072, True, torch.bfloat16),
+        (64, 16384, 5120, True, torch.bfloat16),
+        (63, 8192, 3840, True, torch.bfloat16),
+        (33, 28672, 4096, True, torch.bfloat16),
+        (127, 4096, 5120, True, torch.bfloat16),
+        (128, 6144, 4096, True, torch.bfloat16),
+        (97, 5120, 2048, True, torch.bfloat16),
+        (128, 16384, 5120, True, torch.bfloat16),
+        (1024, 8192, 3840, True, torch.bfloat16),
+        (129, 5120, 2048, True, torch.bfloat16),
+        (129, 1024, 2048, True, torch.bfloat16),
+        (1024, 1088, 2048, True, torch.bfloat16),
+    ],
+)
+def test_rdna4_nvfp4_flydsl(
+    m: int, n: int, k: int, use_a16: bool, dtype: torch.dtype
+) -> None:
+    """Check fused dot and WMMA on uneven panels and replay with new row scales."""
+    set_random_seed(47)
+    key = "nvfp4_w4a16" if use_a16 else "nvfp4_w4a4"
+    config = KernelConfig(linear_backend_per_quant={key: "flydsl"})
+    with set_current_vllm_config(VllmConfig(kernel_config=config)):
+        kernel = init_nvfp4_linear_kernel(use_a16=use_a16, act_dtype=dtype)
+    assert isinstance(kernel, Rdna4FlydslNvFp4LinearKernel)
+
+    layer = torch.nn.Module()
+    layer.input_size_per_partition = k
+    layer.output_size_per_partition = n
+    layer.weight = torch.nn.Parameter(
+        torch.randint(256, (n, k // 2), device="cuda", dtype=torch.uint8),
+        requires_grad=False,
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.rand(n, k // 16, device="cuda").to(torch.float8_e4m3fn),
+        requires_grad=False,
+    )
+    layer.weight_global_scale = torch.tensor(0.125, device="cuda")
+    if not use_a16:
+        layer.input_global_scale_inv = torch.tensor(3.0, device="cuda")
+    weight = break_fp4_bytes(layer.weight, torch.float32)
+    group_scales = layer.weight_scale.float()
+    kernel.process_weights_after_loading(layer)
+    x = torch.randn(1, m, k, device="cuda", dtype=dtype)
+    bias = torch.randn(n, device="cuda", dtype=dtype)
+
+    def reference():
+        tokens = x.view(m, k)
+        if not use_a16:
+            tokens = ref_nvfp4_quant_dequant(tokens, layer.input_global_scale_inv, 16)
+        a, scales = ops.scaled_fp8_quant(tokens, use_per_token_if_dynamic=True)
+        # Apply each K16 scale to its dot product in FP32 before output rounding.
+        y = torch.zeros(m, n, device=x.device, dtype=torch.float32)
+        for group, (a16, w16) in enumerate(
+            zip(a.float().split(16, 1), weight.split(16, 1))
+        ):
+            y.addcmul_(a16 @ w16.T, group_scales[:, group])
+        y = y * layer.weight_global_scale * scales
+        return y.to(dtype).unsqueeze(0)
+
+    actual = kernel.apply_weights(layer, x)
+    torch.testing.assert_close(actual, reference())
+    assert kernel.apply_weights(layer, x[:, :0]).shape == (1, 0, n)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = kernel.apply_weights(layer, x, bias)
+    x.normal_()
+    if m > 1:
+        x[:, 0].zero_()
+        x[:, -1].mul_(4)
+    if m >= 3 and use_a16 and dtype == torch.bfloat16:
+        # A rounded reciprocal alone maps the 400 midpoint to 416 instead of 384.
+        x[:, 1].fill_(1.3671875)
+        x[:, 1, 0] = 1.53125
+    graph.replay()
+    eager = kernel.apply_weights(layer, x)
+    torch.testing.assert_close(eager, reference())
+    torch.testing.assert_close(captured, eager + bias, atol=0, rtol=0)
 
 
 @pytest.mark.skip_global_cleanup
