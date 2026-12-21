@@ -20,11 +20,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_reduce_scatter,
 )
-from vllm.distributed.eplb.initial_placement import (
-    EpWeightPlan,
-    ExpertLayout,
-    linear_rank_capacities,
-)
+from vllm.distributed.eplb import initial_placement as placement
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
@@ -375,7 +371,7 @@ class InklingModel(nn.Module):
 class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
     """Shared text-backbone causal-LM scaffolding for both entry classes."""
 
-    ep_weight_plan: EpWeightPlan | None = None
+    ep_weight_plan: placement.EpWeightPlan | None = None
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_substr={
@@ -478,15 +474,12 @@ class _TmlForCausalLMBase(nn.Module, SupportsPP, SupportsLoRA):
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
-    def get_expert_layout(self, ep_size: int) -> ExpertLayout:
-        return ExpertLayout(
+    def get_expert_layout(self, ep_size: int) -> placement.ExpertLayout:
+        layers = enumerate(self.config.mlp_layer_types)
+        return placement.ExpertLayout(
             owner=self,
-            layer_ids=[
-                i
-                for i, kind in enumerate(self.config.mlp_layer_types)
-                if kind != "dense"
-            ],
-            rank_capacities=linear_rank_capacities(
+            layer_ids=[i for i, kind in layers if kind != "dense"],
+            rank_capacities=placement.linear_rank_capacities(
                 self.config.n_routed_experts, ep_size, padded=True
             ),
             raw_prefixes=(
@@ -679,12 +672,8 @@ def _load_inkling_weights(
     tp_rank = get_tensor_model_parallel_rank()
     local_ids = set(config.local_layer_ids)
 
-    new_to_old = {}
-    if module.ep_weight_plan is not None:
-        new_to_old = {
-            f"model.layers.{i}.mlp": ids
-            for i, ids in module.ep_weight_plan.new_to_old.items()
-        }
+    plan = module.ep_weight_plan
+    new_to_old = plan.by_prefix() if plan is not None else {}
 
     def _iter_loadable_weights() -> Iterable[tuple[str, torch.Tensor]]:
         for name, weight in module.hf_to_vllm_mapper.apply(weights):

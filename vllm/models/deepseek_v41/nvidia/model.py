@@ -18,11 +18,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     get_tp_group,
 )
-from vllm.distributed.eplb.initial_placement import (
-    EpWeightPlan,
-    ExpertLayout,
-    linear_rank_capacities,
-)
+from vllm.distributed.eplb import initial_placement as placement
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import (
     get_forward_context,
@@ -849,7 +845,7 @@ class DeepseekV4DecoderLayer(nn.Module):
 
 
 class DeepseekV4Model(nn.Module, EagleModelMixin):
-    ep_weight_plan: EpWeightPlan | None = None
+    ep_weight_plan: placement.EpWeightPlan | None = None
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -2052,11 +2048,11 @@ class DeepseekV41LLMForCausalLM(
         forward(); valid after each target step."""
         return getattr(self.model, "_mtp_hidden_buffer", None)
 
-    def get_expert_layout(self, ep_size: int) -> ExpertLayout:
-        return ExpertLayout(
+    def get_expert_layout(self, ep_size: int) -> placement.ExpertLayout:
+        return placement.ExpertLayout(
             owner=self.model,
             layer_ids=list(range(self.config.num_hidden_layers)),
-            rank_capacities=linear_rank_capacities(
+            rank_capacities=placement.linear_rank_capacities(
                 self.config.n_routed_experts, ep_size
             ),
             raw_prefixes=("layers.{}.ffn",),

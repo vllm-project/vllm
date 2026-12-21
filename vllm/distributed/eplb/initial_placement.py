@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""File plans and load-time permutations for `EPLBConfig.initial_placement`.
+"""Expert placement plans for `EPLBConfig.initial_placement`.
 
-A file plan is an `.npz` (no pickled objects) with, per MoE layer, the logical
+A plan is an `.npz` (no pickled objects) with, per MoE layer, the logical
 expert of every physical slot; slot `p` lives on EP rank `p // S` with `S`
 slots per rank, the physical numbering EPLB uses. A logical expert may hold
 several slots (replicas). Keys:
@@ -70,24 +70,18 @@ def check_row(row: np.ndarray, num_logical: int, world: int, what: str) -> np.nd
     return row.astype(np.int64)
 
 
-@dataclass
 class InitialPlacement:
-    """Original checkpoint expert IDs in usable slot order for each MoE layer."""
+    """A plan file: `layers[layer_id] = phys2log`."""
 
-    layers: dict[int, np.ndarray]
-    world: int
-    path: str = ""
-    sha: str = ""
-
-    @classmethod
-    def from_file(cls, path: str) -> InitialPlacement:
+    def __init__(self, path: str) -> None:
+        self.path = path
         with open(path, "rb") as f:
-            sha = hashlib.sha256(f.read()).hexdigest()
+            self.sha = hashlib.sha256(f.read()).hexdigest()
         with np.load(path, allow_pickle=False) as z:
             for key in ("phys2log", "layer_ids", "world_size"):
                 if key not in z:
                     raise ValueError(f"expert plan {path}: no {key!r} array")
-            world = int(z["world_size"])
+            self.world = int(z["world_size"])
             p2l, ids = z["phys2log"], z["layer_ids"]
             if (
                 p2l.ndim != 2
@@ -98,15 +92,14 @@ class InitialPlacement:
                     f"expert plan {path}: bad phys2log {p2l.shape} / "
                     f"layer_ids {ids.shape}"
                 )
-            layers = {int(i): np.asarray(r) for i, r in zip(ids, p2l)}
+            self.layers = {int(i): np.asarray(r) for i, r in zip(ids, p2l)}
         logger.info(
             "EPLB initial placement %s sha256=%s: world %d, %d layers",
             path,
-            sha[:16],
-            world,
-            len(layers),
+            self.sha[:16],
+            self.world,
+            len(self.layers),
         )
-        return cls(layers, world, path, sha)
 
     def _check_world(self, world: int) -> None:
         if self.world != world:
@@ -150,7 +143,7 @@ class InitialPlacement:
 
 @functools.cache
 def load(path: str) -> InitialPlacement:
-    return InitialPlacement.from_file(path)
+    return InitialPlacement(path)
 
 
 def linear_rank_capacities(
@@ -158,12 +151,10 @@ def linear_rank_capacities(
 ) -> tuple[int, ...]:
     """Count usable slots in each rank's contiguous expert shard."""
     base, extra = divmod(num_experts, ep_size)
-    if padded and extra:
-        width = base + 1
-        return tuple(
-            min(width, max(num_experts - r * width, 0)) for r in range(ep_size)
-        )
-    return tuple(base + (r < extra) for r in range(ep_size))
+    if not padded or not extra:
+        return tuple(base + (r < extra) for r in range(ep_size))
+    width = base + 1
+    return tuple(min(width, max(num_experts - r * width, 0)) for r in range(ep_size))
 
 
 @dataclass
@@ -181,42 +172,32 @@ class ExpertLayout:
         return sum(self.rank_capacities)
 
 
-@dataclass
 class EpWeightPlan:
-    """Apply a bijective placement to gate rows and expert weights together."""
+    """A CPU permutation per layer, in sorted layer order."""
 
-    rank_capacities: tuple[int, ...]
-    raw_prefixes: tuple[str, ...]
-    new_to_old: dict[int, torch.Tensor]
-    old_to_new: dict[int, torch.Tensor]
-
-    @classmethod
-    def from_placement(
-        cls, placement: InitialPlacement, layout: ExpertLayout
-    ) -> EpWeightPlan:
+    def __init__(self, table: torch.Tensor, layout: ExpertLayout, world_size: int):
         import torch
 
-        placement._check_world(len(layout.rank_capacities))
-        expected = np.arange(layout.num_routed_experts)
-        new_to_old = {}
-        for lid in layout.layer_ids:
-            row = placement.layers.get(lid)
-            if row is None:
-                raise ValueError(f"Layer {lid} missing from initial placement")
-            if not np.issubdtype(row.dtype, np.integer) or not np.array_equal(
-                np.sort(row), expected
-            ):
-                raise ValueError(
-                    f"Layer {lid} requires a permutation of routed experts"
-                )
-            new_to_old[lid] = torch.as_tensor(row, dtype=torch.long)
-        old_to_new = {lid: row.argsort() for lid, row in new_to_old.items()}
-        return cls(
-            layout.rank_capacities,
-            layout.raw_prefixes,
-            new_to_old,
-            old_to_new,
-        )
+        ids = sorted(layout.layer_ids)
+        size = layout.num_routed_experts
+        if world_size != len(layout.rank_capacities):
+            raise ValueError("Expert layout does not match EP size")
+        if len(set(ids)) != len(ids) or table.shape != (len(ids), size):
+            raise ValueError("Expected one row per distinct MoE layer")
+        if table.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Expected integer expert IDs")
+        rows = table.to(device="cpu", dtype=torch.long)
+        values, inverse = rows.sort()
+        if not torch.equal(values, torch.arange(size, device="cpu").expand_as(rows)):
+            raise ValueError("Each layer requires a permutation of routed experts")
+        self.rank_capacities = layout.rank_capacities
+        self.raw_prefixes = layout.raw_prefixes
+        self.new_to_old = dict(zip(ids, rows))
+        self.old_to_new = dict(zip(ids, inverse))
+
+    def by_prefix(self, *, inverse: bool = False) -> dict[str, torch.Tensor]:
+        orders = self.old_to_new if inverse else self.new_to_old
+        return {self.raw_prefixes[0].format(i): row for i, row in orders.items()}
 
     def local_expert_ids(self, ep_rank: int) -> dict[str, set[int]]:
         caps = self.rank_capacities
@@ -232,26 +213,21 @@ class EpWeightPlan:
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterator[tuple[str, torch.Tensor]]:
         """Rename experts and gather the routed rows of each gate and bias."""
-        layers = {self.raw_prefixes[0].format(i): i for i in self.new_to_old}
+        gate_attrs = ("weight", "bias", "e_score_correction_bias", "bias_vl")
+        gates = self.by_prefix()
+        experts = self.by_prefix(inverse=True)
         for name, weight in weights:
             prefix, sep, tail = name.partition(".experts.")
-            if sep and prefix in layers:
+            if sep and prefix in experts:
                 expert, _, suffix = tail.partition(".")
                 if not expert.isdecimal() or not suffix:
-                    raise ValueError(
-                        f"Expected an individual expert tensor, got {name}"
-                    )
-                new_id = int(self.old_to_new[layers[prefix]][int(expert)])
+                    raise ValueError(f"Expected a numbered expert tensor, got {name}")
+                new_id = int(experts[prefix][int(expert)])
                 name = f"{prefix}.experts.{new_id}.{suffix}"
             elif ".gate." in name:
                 prefix, attr = name.rsplit(".gate.", 1)
-                if prefix in layers and attr in (
-                    "weight",
-                    "bias",
-                    "e_score_correction_bias",
-                    "bias_vl",
-                ):
-                    order = self.new_to_old[layers[prefix]].to(weight.device)
+                if prefix in gates and attr in gate_attrs:
+                    order = gates[prefix].to(weight.device)
                     routed = weight.index_select(0, order)
                     if len(weight) == len(order):
                         weight = routed
@@ -266,25 +242,18 @@ def get_expert_layout(model: nn.Module, vllm_config: VllmConfig) -> ExpertLayout
     pc = vllm_config.parallel_config
     if not pc.eplb_config.use_covariance_placement:
         return None
-    ep_size = (
-        pc.tensor_parallel_size
-        * pc.prefill_context_parallel_size
-        * pc.data_parallel_size
-    )
+    tp = pc.tensor_parallel_size
+    ep_size = tp * pc.prefill_context_parallel_size * pc.data_parallel_size
     if ep_size <= 1:
         return None
     get_layout = getattr(model, "get_expert_layout", None)
     if get_layout is None:
-        raise ValueError(
-            f"{type(model).__name__} does not support covariance initial placement"
-        )
+        raise ValueError(f"No covariance layout for {type(model).__name__}")
     layout = get_layout(ep_size)
     if layout is None or not layout.layer_ids:
         return None
     if vllm_config.lora_config is not None:
-        raise ValueError(
-            "Covariance placement renumbers experts but LoRA loads original IDs."
-        )
+        raise ValueError("LoRA requires the original expert IDs")
     if layout.num_expert_groups != 1:
         raise ValueError("Covariance initial placement requires a single expert group")
     return layout

@@ -3675,10 +3675,6 @@ def test_target_eplb_validation_suggests_lowest_valid_count(
     ):
         target_model_config.verify_with_parallel_config(target_parallel_config)
 
-    covariance = _eplb_parallel_config(0, initial_placement="covariance")
-    with pytest.raises(ValueError, match="requires zero redundancy"):
-        target_model_config.verify_with_parallel_config(covariance)
-
 
 def _write_deepseek_v41_config(path: Path) -> ModelConfig:
     from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config

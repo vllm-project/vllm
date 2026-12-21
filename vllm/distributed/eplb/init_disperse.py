@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from numba import njit
 
-from vllm.distributed.eplb.initial_placement import ExpertLayout, InitialPlacement
+from vllm.distributed.eplb.initial_placement import EpWeightPlan, ExpertLayout
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.logger import init_logger
 
@@ -119,40 +119,30 @@ def _solve_layer(
 ) -> np.ndarray:
     """Assign experts to linear EP slots by balanced greedy search and 2-opt."""
     g = _gram_to_correlation(gram)
-    num_experts = len(g)
     caps = np.asarray(rank_capacities, dtype=np.int32)
-    ep_size = len(caps)
 
     g_off = g.copy()
     np.fill_diagonal(g_off, 0.0)
     row_score = np.sqrt(np.sum(np.maximum(g_off, 0.0) ** 2, axis=1)) + 0.25 * np.diag(g)
-    std_rs = max(float(row_score.std()), 1e-9)
+    noise = 0.20 * max(float(row_score.std()), 1e-9)
 
     rng = np.random.default_rng(10007 + layer_id * 97)
-    idx_all = np.arange(num_experts)
-    best_home = np.zeros(num_experts, dtype=np.int32)
+    idx_all = np.arange(len(g))
+    ranks = (np.arange(len(caps)) + layer_id) % len(caps)
+    best_home = np.zeros(len(g), dtype=np.int32)
     best_obj = float("inf")
 
     for trial in range(_NUM_RESTARTS):
-        if trial == 0:
-            order = np.argsort(-row_score, kind="mergesort")
-            rank_perm = np.array(
-                [(layer_id + r) % ep_size for r in range(ep_size)],
-                dtype=np.int32,
-            )
-        elif trial == _NUM_RESTARTS - 1:
-            order = rng.permutation(num_experts)
-            rank_perm = rng.permutation(ep_size).astype(np.int32)
+        if trial == _NUM_RESTARTS - 1:
+            order = rng.permutation(len(g))
         else:
-            noise = rng.normal(0.0, 0.20 * std_rs, size=num_experts)
-            order = np.argsort(-(row_score + noise), kind="mergesort")
-            rank_perm = rng.permutation(ep_size).astype(np.int32)
-
-        home, r_cost = _solve_trial(g, order, rank_perm, caps)
+            score = row_score + rng.normal(0, noise, len(g)) if trial else row_score
+            order = np.argsort(-score, kind="stable")
+        rank_order = rng.permutation(len(caps)) if trial else ranks
+        home, r_cost = _solve_trial(g, order, rank_order.astype(np.int32), caps)
         obj = float(np.sum(r_cost[home, idx_all]))
         if obj < best_obj:
-            best_obj = obj
-            best_home = home
+            best_obj, best_home = obj, home
 
     # Linear placement groups by rank and preserves checkpoint order within it.
     return np.argsort(best_home, kind="stable")
@@ -160,25 +150,22 @@ def _solve_layer(
 
 def compute_initial_placement(
     router_weights: dict[int, torch.Tensor], layout: ExpertLayout
-) -> InitialPlacement:
+) -> EpWeightPlan:
     """Broadcast FP32 probe products, solve layers on their owners and gather."""
     t0 = time.perf_counter()
     ep_group = get_ep_group()
-    rank = ep_group.rank_in_group
-    ep_size = ep_group.world_size
-    bcast_dev = ep_group.device
-    sorted_lids = sorted(layout.layer_ids)
-    n_layers = len(sorted_lids)
-    num_routed_experts = layout.num_routed_experts
+    rank, ep_size = ep_group.rank_in_group, ep_group.world_size
+    device = ep_group.device
+    layer_ids = sorted(layout.layer_ids)
+    n_layers = len(layer_ids)
+    width = layout.num_routed_experts
     if rank == 0:
         grams_dev = _compute_probe_grams(
-            [router_weights[lid] for lid in sorted_lids], bcast_dev
+            [router_weights[lid] for lid in layer_ids], device
         )
     else:
         grams_dev = torch.empty(
-            (n_layers, num_routed_experts, num_routed_experts),
-            dtype=torch.float32,
-            device=bcast_dev,
+            (n_layers, width, width), dtype=torch.float32, device=device
         )
 
     # Broadcast the original FP32 products. Normalize in FP64 only on the owner.
@@ -187,29 +174,21 @@ def compute_initial_placement(
     del grams_dev
 
     rows_per_rank = math.ceil(n_layers / ep_size)
-    local_table = torch.zeros((rows_per_rank, num_routed_experts), dtype=torch.int32)
-    for k, row in enumerate(range(rank, n_layers, ep_size)):
-        order = _solve_layer(grams_cpu[k], layout.rank_capacities, sorted_lids[row])
-        local_table[k].copy_(torch.from_numpy(order))
+    local_table = torch.zeros((rows_per_rank, width), dtype=torch.int32)
+    for row, gram, lid in zip(local_table, grams_cpu, layer_ids[rank::ep_size]):
+        row.copy_(torch.from_numpy(_solve_layer(gram, layout.rank_capacities, lid)))
 
-    gathered = ep_group.all_gather(local_table.to(device=bcast_dev), dim=0).cpu()
+    gathered = ep_group.all_gather(local_table.to(device), dim=0).cpu()
     # Undo the strided ownership of layers and remove padding on the last shard.
-    table_cpu = (
-        gathered.view(ep_size, rows_per_rank, num_routed_experts)
-        .transpose(0, 1)
-        .flatten(0, 1)[:n_layers]
-    )
+    shards = gathered.view(ep_size, -1, width).transpose(0, 1)
+    table = shards.reshape(-1, width)[:n_layers]
     if rank == 0:
-        digest = hashlib.sha256(table_cpu.numpy().tobytes()).hexdigest()[:12]
         logger.info(
-            "EP covariance initial placement: layers=%d..%d "
-            "(%d) E=%d R=%d sha=%s (%.2f s)",
-            sorted_lids[0],
-            sorted_lids[-1],
+            "EP covariance placement: %d layers, E=%d R=%d sha=%s (%.2f s)",
             n_layers,
-            num_routed_experts,
+            width,
             ep_size,
-            digest,
+            hashlib.sha256(table.numpy().tobytes()).hexdigest()[:12],
             time.perf_counter() - t0,
         )
-    return InitialPlacement(dict(zip(sorted_lids, table_cpu.numpy())), ep_size)
+    return EpWeightPlan(table, layout, ep_size)
