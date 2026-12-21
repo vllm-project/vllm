@@ -77,7 +77,7 @@ def _make_experts(fmt: str, activation: MoEActivation, num_local_experts: int):
             format="int-quantized", type="int", num_bits=8, strategy="channel"
         )
         a_dtype = humming.dtypes.int8
-    reference: dict = {"w8a8": fmt == "int8"}
+    reference: dict = {}
     for sublayer, shape_n, shape_k, stacks in (("w13", 2 * N, K, 2), ("w2", K, N, 1)):
         attrs = weight_schema.get_tensors_attrs(
             shape_n=shape_n,
@@ -125,6 +125,10 @@ def _make_experts(fmt: str, activation: MoEActivation, num_local_experts: int):
         moe_config=moe_config,
         quant_config=humming_utils.get_humming_moe_quant_config(layer),
     )
+    # Humming runs INT8 activations unquantized on some devices (e.g. SM100).
+    input_modes = [c.input_quant_mode for c in experts.humming_configs.values()]
+    reference["quantized_input"] = input_modes[0].should_quantize
+    assert all(m.should_quantize == input_modes[0].should_quantize for m in input_modes)
     return experts, layer, reference
 
 
@@ -200,11 +204,11 @@ def _quantize_per_token(x: torch.Tensor) -> torch.Tensor:
 
 def _reference(reference, activation, x, ids, weights, expert_map, lora=None):
     """Float64 MoE; the tokens with LoRA id 1 in `LORA_IDS` use the adapter.
-    With W8A8 weights the GEMM inputs are quantized per token, the LoRA inputs
-    are not."""
+    If Humming quantizes the GEMM inputs, it does so per token; the LoRA inputs
+    are never quantized."""
     local, valid = _local_experts(ids, expert_map)
     on = torch.tensor(LORA_IDS, device=x.device, dtype=torch.float64)[:, None, None]
-    gemm_input = _quantize_per_token if reference["w8a8"] else lambda t: t
+    gemm_input = _quantize_per_token if reference["quantized_input"] else lambda t: t
     x = x.double()
     h = torch.einsum("tk,tjnk->tjn", gemm_input(x), reference["w13"][local])
     if "w13_bias" in reference:
@@ -279,9 +283,6 @@ def test_lora_matches_reference(
 ):
     set_random_seed(0)
     experts, layer, reference = _make_experts(fmt, activation, num_local_experts)
-    # Only the W8A8 experts quantize the w2 input.
-    w2_input_mode = experts.humming_configs["w2"].input_quant_mode
-    assert w2_input_mode.should_quantize == (fmt == "int8")
     x, ids, weights, expert_map = _make_inputs(num_local_experts)
     lora = _make_lora(num_local_experts)
     ref_out = _reference(reference, activation, x, ids, weights, expert_map, lora)
