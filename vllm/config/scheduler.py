@@ -300,7 +300,14 @@ class SchedulerConfig:
     the request. A low value can admit cold requests that evict resident
     prefixes when the queue is long. This only stops cached peers from passing
     a request; it does not admit a request that lacks KV cache space or a
-    running slot, and it is not a time-to-first-token guarantee."""
+    running slot, and it is not a time-to-first-token guarantee.
+
+    Choose the value relative to the wait times you actually see, not as a
+    fixed constant: it should scale with concurrency and queue depth. If it is
+    well below the typical wait, nearly every waiting request is already past
+    the threshold and admission falls back to arrival order without any
+    warning; if it is too high, the longest waits grow again. Re-tune it when
+    the load changes."""
 
     cache_aware_admission_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
     """KV cache usage below which `cache_aware_admission_window` is not applied.
