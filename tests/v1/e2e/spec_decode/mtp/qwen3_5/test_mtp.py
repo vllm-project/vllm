@@ -545,3 +545,49 @@ def test_mtp_draft_lm_head_quantization_survives_sleep_and_reload(
             context="after weight reload",
         )
         assert al == pytest.approx(ref_al, rel=0.03)
+
+
+def _draft_fc(worker) -> torch.Tensor:
+    """The MTP draft's fc weight, which tells the checkpoint it was loaded from."""
+    return worker.get_draft_model().model.fc.weight.detach().cpu().clone()
+
+
+def test_retry_after_failed_reload_updates_in_checkpoint_draft(vllm_runner, tmp_path):
+    """A disk reload that fails on the in-checkpoint MTP draft must leave the
+    draft described by the target's checkpoint, so the retry reloads both
+    instead of taking the draft for a separate one."""
+    from safetensors.torch import load_file
+
+    src = Path(
+        download_weights_from_hf("Qwen/Qwen3.5-0.8B-Base", None, allow_patterns=["*"])
+    )
+    # The same checkpoint with mtp.fc.weight negated: the target's weights are
+    # unchanged, so only the draft can tell the two apart.
+    negated = tmp_path / "negated-mtp-fc"
+    negated.mkdir()
+    for file in src.iterdir():
+        if file.suffix != ".safetensors":
+            (negated / file.name).symlink_to(file)
+    shard = next(src.glob("*.safetensors"))
+    weights = load_file(shard)
+    weights["mtp.fc.weight"] = -weights["mtp.fc.weight"]
+    save_file(weights, negated / shard.name)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    with vllm_runner(
+        str(src),
+        block_size=None,
+        enable_chunked_prefill=None,
+        max_model_len=2048,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+        speculative_config={"method": "mtp", "num_speculative_tokens": 1},
+        enforce_eager=True,
+    ) as runner:
+        llm = runner.llm
+        (before,) = llm.collective_rpc(_draft_fc)
+        with pytest.raises(Exception, match="Cannot find any model weights"):
+            llm.collective_rpc("reload_weights", kwargs={"weights_path": str(empty)})
+        llm.collective_rpc("reload_weights", kwargs={"weights_path": str(negated)})
+        (after,) = llm.collective_rpc(_draft_fc)
+        assert torch.equal(after, -before)

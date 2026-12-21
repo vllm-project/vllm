@@ -702,16 +702,32 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and draft_config.model == vllm_config.model_config.model
         ):
             draft_vllm_config = spec.apply_draft_overrides(vllm_config)
-            with self.draft_context(), set_current_vllm_config(draft_vllm_config):
-                reload_weights(
-                    draft_vllm_config,
-                    draft_model,
-                    None,
-                    weights_path,
-                    is_checkpoint_format,
-                    model_config=draft_config,
-                    load_config=get_draft_load_config(draft_vllm_config),
-                )
+            # reload_weights repoints draft_config at weights_path before loading.
+            # After a failure it must keep naming the checkpoint the target
+            # names, or the comparison above skips the draft on the next reload.
+            draft_source = (
+                draft_config.model,
+                draft_config.model_weights,
+                draft_config.revision,
+            )
+            try:
+                with self.draft_context(), set_current_vllm_config(draft_vllm_config):
+                    reload_weights(
+                        draft_vllm_config,
+                        draft_model,
+                        None,
+                        weights_path,
+                        is_checkpoint_format,
+                        model_config=draft_config,
+                        load_config=get_draft_load_config(draft_vllm_config),
+                    )
+            except BaseException:
+                (
+                    draft_config.model,
+                    draft_config.model_weights,
+                    draft_config.revision,
+                ) = draft_source
+                raise
         reload_weights(
             vllm_config, model, weights_iterator, weights_path, is_checkpoint_format
         )

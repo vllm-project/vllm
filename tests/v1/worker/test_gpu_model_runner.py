@@ -622,7 +622,9 @@ def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
     target_model = nn.Module()
     draft_model = nn.Module()
     draft_load_cfg = SimpleNamespace(tag="draft_load")
-    draft_model_cfg = SimpleNamespace(model="org/model")
+    draft_model_cfg = SimpleNamespace(
+        model="org/model", model_weights="", revision=None
+    )
     override_cfg = SimpleNamespace(overridden=True)
     target_cfg = SimpleNamespace(
         model_config=SimpleNamespace(model="org/model"),
@@ -701,6 +703,56 @@ def test_reload_weights_reloads_in_checkpoint_draft_first(monkeypatch):
         ("reload", target_model, target_cfg, None, None, "/new/ckpt", True),
         ("on_replaced",),
     ]
+
+
+def test_reload_weights_retries_in_checkpoint_draft_after_failed_reload(monkeypatch):
+    """A disk reload that fails on the draft leaves the draft described by the
+    target's checkpoint, so the retry reloads both."""
+    from contextlib import nullcontext
+
+    from vllm.v1.worker.gpu import model_runner as mrv2
+
+    source = dict(model="org/model", model_weights="s3://bucket/model", revision="rev")
+    target_model = nn.Module()
+    draft_model = nn.Module()
+    draft_model_cfg = SimpleNamespace(**source)
+    loaded: list[tuple[nn.Module, str]] = []
+
+    class Loader:
+        def reload_model(self, vllm_config, model_config, model, is_checkpoint_format):
+            if model_config.model == "org/missing":
+                raise OSError(f"no weights under {model_config.model}")
+            loaded.append((model, model_config.model))
+
+    monkeypatch.setattr(
+        reload_inplace_module, "_get_reload_loader", lambda *_: Loader()
+    )
+    monkeypatch.setattr(mrv2, "get_draft_load_config", lambda cfg: None)
+    monkeypatch.setattr(mrv2, "set_current_vllm_config", nullcontext)
+
+    runner = object.__new__(mrv2.GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(**source),
+        load_config=None,
+        speculative_config=SimpleNamespace(
+            draft_model_config=draft_model_cfg,
+            prefill_context_kv_only=False,
+            apply_draft_overrides=lambda cfg: cfg,
+        ),
+    )
+    runner.get_model = lambda: target_model
+    runner.get_draft_model = lambda: draft_model
+    runner.draft_context = nullcontext
+    runner.on_target_weights_replaced = lambda: None
+    runner.reset_encoder_cache = lambda: None
+    runner.reset_mm_cache = lambda: None
+
+    with pytest.raises(OSError, match="org/missing"):
+        mrv2.GPUModelRunner.reload_weights(runner, weights_path="org/missing")
+    assert vars(draft_model_cfg) == source
+
+    mrv2.GPUModelRunner.reload_weights(runner, weights_path="org/new")
+    assert loaded == [(draft_model, "org/new"), (target_model, "org/new")]
 
 
 def test_reload_weights_explicit_configs_do_not_touch_vllm_config(monkeypatch):
