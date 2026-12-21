@@ -129,6 +129,7 @@ class _RequestEventContext:
     resumable: bool
     kv_transfer_params: dict[str, Any] | None
     group_configs: dict[int, "GroupOffloadConfig"]
+    pending_stores: dict[OffloadKey, _OffloadEventMetadata] | None = None
 
 
 def describes_group(group_config: "GroupOffloadConfig") -> bool:
@@ -216,6 +217,7 @@ class OffloadingEventsTracker:
             resumable=request.resumable,
             kv_transfer_params=request.kv_transfer_params,
             group_configs={config.group_idx: config for config in group_configs},
+            pending_stores=None if self.config.primary_removal_expected else {},
         )
 
     def on_request_removed(self, req_id: str) -> None:
@@ -273,9 +275,19 @@ class OffloadingEventsTracker:
         if not describes_group(group_config):
             return
         meta = self._build_event_metadata(req, group_config, chunk_idx)
-        if existing := self._pending_event_metadata.get(offload_key):
+        self._record_store_metadata(req.request_id, offload_key, meta)
+
+    def _record_store_metadata(
+        self, req_id: str, key: OffloadKey, meta: _OffloadEventMetadata
+    ) -> None:
+        if not self.config.primary_removal_expected:
+            state = self._request_contexts[req_id]
+            assert state.pending_stores is not None
+            state.pending_stores[key] = meta
+            return
+        if existing := self._pending_event_metadata.get(key):
             meta.active_residencies |= existing.active_residencies
-        self._pending_event_metadata[offload_key] = meta
+        self._pending_event_metadata[key] = meta
 
     def record_lookup(
         self,
@@ -285,7 +297,7 @@ class OffloadingEventsTracker:
         offload_key: OffloadKey,
     ) -> None:
         """Snapshot metadata for a ready or write-pending primary-tier hit."""
-        if not self.self_describing_enabled:
+        if not self.self_describing_enabled or not self.config.primary_removal_expected:
             return
         if not describes_group(group_config):
             return
@@ -319,7 +331,7 @@ class OffloadingEventsTracker:
         offload_key: OffloadKey,
     ) -> None:
         """Snapshot metadata for a ready or write-pending partial-tail hit."""
-        if not self.self_describing_enabled:
+        if not self.self_describing_enabled or not self.config.primary_removal_expected:
             return
         if not describes_group(group_config):
             return
@@ -388,9 +400,7 @@ class OffloadingEventsTracker:
         )
         if _is_recurrent_group(group_config):
             meta = _as_state_checkpoint(meta)
-        if existing := self._pending_event_metadata.get(offload_key):
-            meta.active_residencies |= existing.active_residencies
-        self._pending_event_metadata[offload_key] = meta
+        self._record_store_metadata(req.request_id, offload_key, meta)
 
     def take_events(self, events: Iterable[OffloadingEvent]) -> Iterable[KVCacheEvent]:
         """Translate raw OffloadingEvents into self-describing KV events.
@@ -430,6 +440,9 @@ class OffloadingEventsTracker:
         """Drop pending key snapshots; keep request contexts for active
         requests and events drained during cache reset."""
         self._pending_event_metadata.clear()
+        for state in self._request_contexts.values():
+            if state.pending_stores is not None:
+                state.pending_stores.clear()
 
     def _lookahead_tokens(
         self, all_token_ids: Sequence[int], start: int, end: int, block_size: int
@@ -575,7 +588,10 @@ class OffloadingEventsTracker:
                 "OffloadingEvent.positions length must match keys length"
             )
         for idx, key in enumerate(event.keys):
-            meta = self._pending_event_metadata.get(key)
+            if req_state is not None and req_state.pending_stores is not None:
+                meta = req_state.pending_stores.pop(key, None)
+            else:
+                meta = self._pending_event_metadata.get(key)
             if meta is None and req_state is not None and positions is not None:
                 meta = self._metadata_for(req_state, key, positions[idx])
                 if meta is not None and event.removal_expected:

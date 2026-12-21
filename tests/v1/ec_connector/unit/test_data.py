@@ -169,9 +169,9 @@ def test_peer_preps_the_same_dlist_the_producer_registered(
     )
 
     _, producer_dlist = producer._local_xfer_handle
-    _, consumer_dlist = consumer._peer_handles[agent]
+    (_, consumer_dlist), descriptor_count = consumer._peer_handles[agent]
     assert consumer_dlist == producer_dlist
-    assert len(consumer_dlist) == num_blocks
+    assert len(consumer_dlist) == descriptor_count == num_blocks
 
 
 def test_nixl_mem_descriptor_size_does_not_grow_with_the_region():
@@ -208,7 +208,7 @@ def test_add_remote_peer_returns_agent_name_and_stores_handle_internally():
     agent_name = t.add_remote_peer(b"meta", mem_desc)
     assert agent_name == "remote-agent-1"
     # Dlist handle stored internally; accessible via _peer_handles.
-    assert t._peer_handles["remote-agent-1"] == 88
+    assert t._peer_handles["remote-agent-1"] == (88, 1)
 
 
 def test_add_remote_peer_registers_remote_agent():
@@ -370,7 +370,7 @@ def test_post_read_transfer_failure_parks_partial_handle_and_deregister_defers()
     )
 
     nixl = _make_nixl_mock(prep_side_effect=[77, 88])
-    nixl.make_prepped_xfer.side_effect = [201, 202]
+    nixl.make_prepped_xfer.side_effect = [202, 201]
     states: dict[int, str | Exception] = {
         201: RuntimeError("NIXL_ERR_BACKEND"),
         202: "PROC",
@@ -387,6 +387,9 @@ def test_post_read_transfer_failure_parks_partial_handle_and_deregister_defers()
     mem_desc = serialize_region_layout((0, 4, 64, 0))
     agent = t.add_remote_peer(b"meta", mem_desc)
 
+    h2 = t.post_read([1], agent, [1], notif_msg=b"s:2:b")
+    assert h2 == 202
+
     try:
         # Case 1: transfer() raises and check_xfer_state() keeps raising the
         # cached backend error (NIXL 1.5.2 behavior) -> fails closed, keeping
@@ -398,10 +401,6 @@ def test_post_read_transfer_failure_parks_partial_handle_and_deregister_defers()
         assert t.xfer_in_flight(201)
         assert t.region_in_use()
 
-        # Case 2: normal post_read succeeds (unparked active handle 202).
-        nixl.transfer.side_effect = None
-        h2 = t.post_read([1], agent, [1], notif_msg=b"s:2:b")
-        assert h2 == 202
         t.remove_remote_peer(agent)
         nixl.remove_remote_agent.assert_not_called()
 
@@ -445,13 +444,73 @@ def test_post_read_raises_on_index_count_mismatch():
 def test_post_read_calls_make_prepped_xfer_and_transfer():
     nixl = _make_nixl_mock(prep_side_effect=[77, 88])
     t = _make_transport(nixl)
-    mem_desc = serialize_region_layout((0, 1, 64, 0))
+    mem_desc = serialize_region_layout((0, 7, 64, 0))
     agent = t.add_remote_peer(b"meta", mem_desc)
     nixl.make_prepped_xfer.return_value = 999
     handle = t.post_read([0, 1], agent, [5, 6], notif_msg=b"sid")
     nixl.make_prepped_xfer.assert_called_once()
     nixl.transfer.assert_called_once_with(999)
     assert handle == 999
+
+
+@pytest.mark.parametrize("index", [-1, 2])
+def test_post_read_checks_each_remote_index_before_preparation(index):
+    nixl = _make_nixl_mock()
+    transport = _make_transport(nixl)
+    agent = transport.add_remote_peer(b"meta", serialize_region_layout((0, 2, 64, 0)))
+
+    with pytest.raises(ValueError, match="remote block index"):
+        transport.post_read([0, 1], agent, [0, index], notif_msg=b"sid")
+
+    nixl.make_prepped_xfer.assert_not_called()
+    nixl.transfer.assert_not_called()
+
+
+def test_add_remote_peer_rolls_back_failed_descriptor_preparation():
+    nixl = _make_nixl_mock(prep_side_effect=[77, RuntimeError("prepare"), 88])
+    transport = _make_transport(nixl)
+    descriptor = serialize_region_layout((0, 1, 64, 0))
+
+    with pytest.raises(RuntimeError, match="prepare"):
+        transport.add_remote_peer(b"meta", descriptor)
+
+    nixl.remove_remote_agent.assert_called_once_with("remote-agent-1")
+    assert transport.add_remote_peer(b"meta", descriptor) == "remote-agent-1"
+
+
+def test_failed_post_only_suspends_its_own_peer_until_released():
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import (
+        PartialTransferError,
+    )
+
+    nixl = _make_nixl_mock(prep_side_effect=[77, 88, 89])
+    nixl.add_remote_agent.side_effect = ["first", "second"]
+    nixl.make_prepped_xfer.side_effect = [1, 2]
+    nixl.transfer.side_effect = ["ERR", "PROC"]
+    nixl.check_xfer_state.return_value = "ERR"
+    transport = _make_transport(nixl)
+    descriptor = serialize_region_layout((0, 1, 64, 0))
+    first = transport.add_remote_peer(b"first", descriptor)
+    second = transport.add_remote_peer(b"second", descriptor)
+    first_addr = ("peer-a", 1234)
+    second_addr = ("peer-b", 1234)
+
+    with pytest.raises(PartialTransferError) as failure:
+        transport.post_read([0], first, [0], b"first", peer_addr=first_addr)
+    handle = failure.value.handle
+    assert transport.xfer_in_flight(handle)
+    assert not transport.can_submit_read(first_addr)
+    assert transport.can_submit_read(second_addr)
+    with pytest.raises(RuntimeError, match="READs suspended"):
+        transport.post_read([1], first, [0], b"retry", peer_addr=first_addr)
+    assert transport.post_read([1], second, [0], b"second", peer_addr=second_addr) == 2
+
+    nixl.check_xfer_state.return_value = "DONE"
+    nixl.release_xfer_handle.side_effect = [RuntimeError("release pending"), None]
+    assert transport.xfer_in_flight(handle)
+    assert not transport.can_submit_read(first_addr)
+    assert not transport.xfer_in_flight(handle)
+    assert transport.can_submit_read(first_addr)
 
 
 def test_post_read_skips_transfer_and_retries_if_lease_expires_during_prep(monkeypatch):
@@ -1319,6 +1378,9 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
     s = _moriio_scheduler(monkeypatch, region)
     try:
         # A consumer session with one READ in flight, as admission leaves it.
+        entry = s._cache.alloc("h1", 1)
+        assert entry is not None
+        (target_block,) = entry.block_ids
         session = ConsumerSession(
             addr=("127.0.0.1", 1),
             zmq_conn=MagicMock(),
@@ -1327,7 +1389,7 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
             compat_hash=s._compat_hash,
         )
         s._sessions[session.addr] = session
-        session.start_xfer("h1", [2], deadline=time.monotonic() + 60)
+        session.start_xfer("h1", [target_block], deadline=time.monotonic() + 60)
         session._dispatch_ack(
             XferAck(
                 mm_hash="h1",
@@ -1344,6 +1406,14 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
         transport = weakref.ref(s._data)
         status = weakref.ref(xfer.transfer_handle.status)
         path = region._mmap_path
+        s._on_peer_down(session.addr)
+        assert s.has_pending_push_work()
+        assert s._cache.alloc("save", 1) is not None
+        s.request_shutdown()
+        assert s.has_pending_push_work()
+        s._cache.mark_ready("save")
+        assert not s.has_pending_push_work()
+        assert s._cache.get("h1") is entry
         del session, xfer
 
         s.shutdown()
@@ -1355,7 +1425,7 @@ def test_scheduler_shutdown_keeps_unsettled_read_target_alive(fake_mori, monkeyp
         (kept,) = moriio_mod._UNSETTLED
         assert kept is transport()
         assert region._mmap_obj is not None and not region._mmap_obj.closed
-        assert region.blocks[2].eq(7).all()  # still readable, not unmapped
+        assert region.blocks[target_block].eq(7).all()
         # Only the file name is gone.
         assert not os.path.exists(path)
     finally:
