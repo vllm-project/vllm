@@ -14,7 +14,7 @@ source, 2 a ratio-2 consumer with an Engram, 3 ratio-1 KV, index and
 candidate source, 4 a ratio-1 index source over 3's candidates. Twelve
 requests decode together once the last prefill is done, finish one by one
 and leave the last on its own: FULL decode graphs of 12 down to 1 requests
-(6 rows each), above 48 rows (the pinned projections), padded,
+(6 rows each), above 48 rows (the pinned projections on GB300), padded,
 row-sharded (from two requests) and low-batch (one request). The draft samples
 probabilistically (the requests at temperature 0), so the specialized-decode
 run samples on the vocabulary-sharded Markov chain and, above its batch limit,
@@ -28,7 +28,7 @@ they arrive, and two stock runs already differ. Prefill
 positions are compared before the decoder's bounded replay only, which runs
 the later layers of a prefill step on each request's last tokens.
 
-Needs four GB300 (SM103) GPUs; about 10 minutes, mostly two engine starts.
+Needs four B200 or GB300 GPUs; about 10 minutes, mostly two engine starts.
 """
 
 import zlib
@@ -493,8 +493,11 @@ def _check_close(got: dict, want: dict, keys: list, layers, output: bool) -> Non
 
 @pytest.mark.distributed(num_gpus=4)
 @pytest.mark.skipif(
-    not current_platform.is_device_capability(103),
-    reason="decode_backend=latency_specialized runs on GB300 (SM103)",
+    not (
+        current_platform.is_device_capability(100)
+        or current_platform.is_device_capability(103)
+    ),
+    reason="decode_backend=latency_specialized runs on SM100 or SM103",
 )
 def test_specialized_decode_matches_the_model(vllm_runner, tmp_path):
     if torch.accelerator.device_count() < 4:
