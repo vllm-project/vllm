@@ -276,6 +276,48 @@ class XPUFlashAttnMLAMetadataBuilder(FlashAttnMLAMetadataBuilder):
     query_len_support: ClassVar[QueryLenSupport] = QueryLenSupport.UNIFORM
     reorder_batch_threshold: int = 1
 
+    def _build_decode(
+        self,
+        block_table_tensor: torch.Tensor,
+        seq_lens_device: torch.Tensor,
+        max_seq_len: int,
+        query_start_loc_cpu: torch.Tensor,
+        query_start_loc_device: torch.Tensor,
+        num_decode_tokens: int,
+        max_query_len: int,
+        dcp_tot_seq_lens_device: torch.Tensor | None,
+    ) -> FlashAttnMLADecodeMetadata:
+        metadata = super()._build_decode(
+            block_table_tensor,
+            seq_lens_device,
+            max_seq_len,
+            query_start_loc_cpu,
+            query_start_loc_device,
+            num_decode_tokens,
+            max_query_len,
+            dcp_tot_seq_lens_device,
+        )
+        query_len = metadata.max_query_len
+        if query_len > 1:
+            # Flatten uniform queries into single-token rows with causal KV lengths.
+            offsets = torch.arange(
+                1 - query_len,
+                1,
+                dtype=seq_lens_device.dtype,
+                device=seq_lens_device.device,
+            )
+            metadata.seq_lens = (seq_lens_device.unsqueeze(1) + offsets).flatten()
+            metadata.block_table = block_table_tensor.repeat_interleave(
+                query_len, dim=0
+            )
+            metadata.query_start_loc = torch.arange(
+                num_decode_tokens + 1,
+                dtype=query_start_loc_device.dtype,
+                device=query_start_loc_device.device,
+            )
+            metadata.max_query_len = 1
+        return metadata
+
     def _schedule_decode(
         self,
         num_reqs,
@@ -449,8 +491,7 @@ class XPUFlashAttnMLAImpl(FlashAttnMLAImpl):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         assert kv_c_and_k_pe_cache.numel() > 0
         assert attn_metadata.decode is not None
-        num_decodes = attn_metadata.num_decodes
-        decode_cu_seqlens_q = attn_metadata.query_start_loc[: num_decodes + 1]
+        decode_cu_seqlens_q = attn_metadata.decode.query_start_loc
 
         cache = kv_c_and_k_pe_cache
         if cache.dim() == 3:
@@ -467,23 +508,6 @@ class XPUFlashAttnMLAImpl(FlashAttnMLAImpl):
         if not q_in.is_contiguous():
             q_in = q_in.contiguous()
 
-        seq_lens = attn_metadata.decode.seq_lens
-        block_table = attn_metadata.decode.block_table
-        query_len = attn_metadata.decode.max_query_len
-        if query_len > 1:
-            # Chunk prefill cannot handle MLA's 576-wide heads. Encode causality
-            # in the KV length of each single-token paged decode row instead.
-            offsets = torch.arange(
-                1 - query_len, 1, dtype=seq_lens.dtype, device=seq_lens.device
-            )
-            seq_lens = (seq_lens.unsqueeze(1) + offsets).flatten()
-            block_table = block_table.repeat_interleave(query_len, dim=0)
-            decode_cu_seqlens_q = torch.arange(
-                q_in.shape[0] + 1,
-                dtype=decode_cu_seqlens_q.dtype,
-                device=q_in.device,
-            )
-
         attn_out = flash_attn_varlen_func(
             q_in,
             cache,
@@ -491,9 +515,11 @@ class XPUFlashAttnMLAImpl(FlashAttnMLAImpl):
             max_seqlen_q=1,
             cu_seqlens_q=decode_cu_seqlens_q,
             max_seqlen_k=attn_metadata.decode.max_seq_len,
-            seqused_k=seq_lens,
-            block_table=block_table,
+            seqused_k=attn_metadata.decode.seq_lens,
+            block_table=attn_metadata.decode.block_table,
             softmax_scale=self.scale,
+            # Single-token paged decode has no future KV to mask; seqused_k
+            # already restricts each request to its valid KV prefix.
             causal=False,
             fa_version=2,
             return_softmax_lse=self.need_to_return_lse_for_decode,
