@@ -249,16 +249,16 @@ async fn generate_outputs_from_proto(
     frames: impl Stream<Item = Result<pb::GenerateResponse>> + Send,
     mut y: TryYielder<GenerateOutput, Error>,
 ) -> Result<()> {
+    // Prefill progress is for a router pricing the worker; this client does
+    // not forward it, so drop the progress frames before reading the rest.
+    let frames = frames.try_filter(|frame| {
+        let progress_only = frame.prefill_progress.is_some()
+            && frame.prompt_info.is_none()
+            && frame.outputs.is_none();
+        std::future::ready(!progress_only)
+    });
     futures::pin_mut!(frames);
-    let is_progress_only = |frame: &pb::GenerateResponse| {
-        frame.prefill_progress.is_some() && frame.prompt_info.is_none() && frame.outputs.is_none()
-    };
-    let first = loop {
-        let frame = frames.try_next().await?.ok_or_else(|| remote_error("missing prompt frame"))?;
-        if !is_progress_only(&frame) {
-            break frame;
-        }
-    };
+    let first = frames.try_next().await?.ok_or_else(|| remote_error("missing prompt frame"))?;
     let prompt = first.prompt_info.ok_or_else(|| remote_error("missing prompt info"))?;
     if first.outputs.is_some() || prompt.token_ids.len() != prompt.num_prompt_tokens as usize {
         return Err(remote_error("invalid prompt frame"));
@@ -286,9 +286,6 @@ async fn generate_outputs_from_proto(
     }));
     let mut output_tokens = 0u64;
     while let Some(frame) = frames.try_next().await? {
-        if is_progress_only(&frame) {
-            continue;
-        }
         let out = frame.outputs.ok_or_else(|| remote_error("missing sequence output"))?;
         if frame.prompt_info.is_some()
             || out.index != 0
