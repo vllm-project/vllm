@@ -1765,3 +1765,330 @@ def test_aux_output_metrics_counters():
     mr_store.close()
     assert get_aux_output_metrics()["aux_mr_slab_bytes"] == 0
     writer.close()
+
+
+def test_read_aux_fields_single_pass_cp_out_and_validation():
+    import torch
+
+    from vllm.distributed.aux_output_connector.fields import (
+        HIDDEN_STATES,
+        TOPK_LOGPROBS,
+        TOPK_TOKEN_IDS,
+    )
+    from vllm.distributed.aux_output_connector.object_store import (
+        cp_token_ranges,
+        read_aux_fields,
+        read_aux_fields_batch,
+    )
+
+    class _CountingStore(DictObjectStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.get_keys: list[str] = []
+
+        def get(self, key: str) -> bytes | None:
+            self.get_keys.append(key)
+            return super().get(key)
+
+    store = _CountingStore()
+    writer = AuxObjectWriter(store, timeout_s=5.0)
+    n_tok, k, hidden_dim, block_size = 16, 8, 12, 4
+    tids = np.arange(300, 300 + n_tok, dtype=np.int32)
+    topk_ids = torch.arange(n_tok * k, dtype=torch.int32).reshape(n_tok, k)
+    topk_lps = -torch.rand((n_tok, k), dtype=torch.float32)
+    hidden = torch.randn((n_tok, hidden_dim), dtype=torch.bfloat16)
+    spans = [(f"run/g/b{i}", i * block_size, (i + 1) * block_size) for i in range(4)]
+
+    writer.put(
+        [
+            (
+                key,
+                {
+                    "token_ids": tids[s:e],
+                    TOPK_TOKEN_IDS: topk_ids[s:e].numpy(),
+                    TOPK_LOGPROBS: topk_lps[s:e].numpy(),
+                    HIDDEN_STATES: hidden[s:e].view(torch.int16).numpy(),
+                },
+                {"start": str(s), f"{HIDDEN_STATES}_dtype": "bfloat16"},
+            )
+            for key, s, e in spans
+        ]
+    )
+    wait_for_writer(writer)
+
+    # 1. Single-pass read of 3 fields fetches each of the 4 objects once.
+    store.get_keys.clear()
+    out_bufs = {
+        TOPK_TOKEN_IDS: torch.empty((n_tok, k), dtype=torch.int32),
+        TOPK_LOGPROBS: torch.empty((n_tok, k), dtype=torch.float32),
+        HIDDEN_STATES: torch.empty((n_tok, hidden_dim), dtype=torch.bfloat16),
+    }
+    got, got_tids, got_pos = read_aux_fields(
+        store,
+        spans,
+        (TOPK_TOKEN_IDS, TOPK_LOGPROBS, HIDDEN_STATES),
+        out=out_bufs,
+    )
+    assert len(store.get_keys) == 4
+    assert got[TOPK_TOKEN_IDS].data_ptr() == out_bufs[TOPK_TOKEN_IDS].data_ptr()
+    assert got[TOPK_LOGPROBS].data_ptr() == out_bufs[TOPK_LOGPROBS].data_ptr()
+    assert got[HIDDEN_STATES].data_ptr() == out_bufs[HIDDEN_STATES].data_ptr()
+    assert torch.equal(got[TOPK_TOKEN_IDS], topk_ids)
+    assert torch.equal(got[TOPK_LOGPROBS], topk_lps)
+    assert got[HIDDEN_STATES].dtype == torch.bfloat16
+    assert torch.equal(got[HIDDEN_STATES], hidden)
+    verify_aux_rows(tids, np.arange(n_tok), got_tids, got_pos)
+
+    # 2. Partial out dict + duplicate field names deduplicate cleanly.
+    store.get_keys.clear()
+    partial_out = {TOPK_LOGPROBS: torch.empty((n_tok + 2, k), dtype=torch.float32)}
+    got2, _, _ = read_aux_fields(
+        store,
+        spans,
+        (TOPK_TOKEN_IDS, TOPK_LOGPROBS, TOPK_TOKEN_IDS),
+        out=partial_out,
+    )
+    assert len(store.get_keys) == 4
+    assert got2[TOPK_LOGPROBS].data_ptr() == partial_out[TOPK_LOGPROBS].data_ptr()
+    assert got2[TOPK_LOGPROBS].shape == (n_tok, k)
+    assert torch.equal(got2[TOPK_TOKEN_IDS], topk_ids)
+    assert torch.equal(got2[TOPK_LOGPROBS], topk_lps)
+
+    # 3. Batch + CP=4 zigzag selective read + empty sequence in same batch.
+    store.get_keys.clear()
+    ranges = cp_token_ranges(n_tok, 0, 4, zigzag=True)
+    batch_res = read_aux_fields_batch(
+        store,
+        [spans, []],
+        (TOPK_TOKEN_IDS, TOPK_LOGPROBS),
+        out=[None, None],
+        token_ranges_list=[ranges, None],
+    )
+    assert set(store.get_keys) == {"run/g/b0", "run/g/b3"}
+    assert len(store.get_keys) == 2
+    cp_got, cp_tids, cp_pos = batch_res[0]
+    assert torch.equal(
+        cp_got[TOPK_TOKEN_IDS], torch.cat([topk_ids[0:2], topk_ids[14:16]], dim=0)
+    )
+    assert torch.equal(
+        cp_got[TOPK_LOGPROBS], torch.cat([topk_lps[0:2], topk_lps[14:16]], dim=0)
+    )
+    verify_aux_rows(
+        np.concatenate([tids[0:2], tids[14:16]]),
+        np.array([0, 1, 14, 15], dtype=np.int64),
+        cp_tids,
+        cp_pos,
+    )
+    empty_got, empty_tids, empty_pos = batch_res[1]
+    assert len(empty_got[TOPK_TOKEN_IDS]) == 0
+    assert len(empty_got[TOPK_LOGPROBS]) == 0
+    assert len(empty_tids) == 0 and len(empty_pos) == 0
+
+    # 4. Input & error validation (incl. Mapping-as-out, 1-field label, dtype/shape,
+    # bfloat16 vs int16 conflation, non-contiguous/read-only NumPy, inverted spans,
+    # empty spans_list checks, and Iterable fields like dict_keys / frozenset).
+    assert read_aux_fields_batch(store, [], frozenset({TOPK_LOGPROBS})) == []
+    got_keys, _, _ = read_aux_fields(store, spans, out_bufs.keys(), out=out_bufs)
+    assert set(got_keys) == set(out_bufs)
+
+    # Pruned/empty sequence with pre-allocated out preserves dtype & 0-row shape.
+    pruned_out = {
+        TOPK_LOGPROBS: torch.empty((4, k), dtype=torch.float32),
+        HIDDEN_STATES: torch.empty((4, hidden_dim), dtype=torch.bfloat16),
+    }
+    pruned_res, pruned_tids, pruned_pos = read_aux_fields(
+        store, spans, (TOPK_LOGPROBS, HIDDEN_STATES), out=pruned_out, token_ranges=[]
+    )
+    assert pruned_res[TOPK_LOGPROBS].shape == (0, k)
+    assert pruned_res[TOPK_LOGPROBS].dtype == torch.float32
+    assert (
+        pruned_res[TOPK_LOGPROBS].untyped_storage().data_ptr()
+        == pruned_out[TOPK_LOGPROBS].untyped_storage().data_ptr()
+    )
+    assert pruned_res[HIDDEN_STATES].shape == (0, hidden_dim)
+    assert pruned_res[HIDDEN_STATES].dtype == torch.bfloat16
+    assert (
+        pruned_res[HIDDEN_STATES].untyped_storage().data_ptr()
+        == pruned_out[HIDDEN_STATES].untyped_storage().data_ptr()
+    )
+    assert len(pruned_tids) == 0 and len(pruned_pos) == 0
+
+    # NumPy out (writable C-contiguous) works zero-copy; non-contiguous/read-only fail.
+    np_out_buf = np.empty((n_tok, k), dtype=np.float32)
+    got_np, _, _ = read_aux_fields(
+        store, spans, (TOPK_LOGPROBS,), out={TOPK_LOGPROBS: np_out_buf}
+    )
+    assert got_np[TOPK_LOGPROBS].data_ptr() == np_out_buf.ctypes.data
+    ro_buf = np.empty((n_tok, k), dtype=np.float32)
+    ro_buf.setflags(write=False)
+    with pytest.raises(ValueError, match="C-contiguous and writable"):
+        read_aux_fields(store, spans, (TOPK_LOGPROBS,), out={TOPK_LOGPROBS: ro_buf})
+    strided_buf = np.empty((n_tok, k * 2), dtype=np.float32)[:, ::2]
+    with pytest.raises(ValueError, match="C-contiguous and writable"):
+        read_aux_fields(
+            store, spans, (TOPK_LOGPROBS,), out={TOPK_LOGPROBS: strided_buf}
+        )
+
+    with pytest.raises(TypeError, match="not a str"):
+        read_aux_fields(store, spans, TOPK_LOGPROBS)
+    with pytest.raises(TypeError, match="not a str"):
+        read_aux_fields(store, spans, bytearray(b"topk"))
+    with pytest.raises(TypeError, match="non-empty str"):
+        read_aux_fields(store, spans, [123])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="fields must be non-empty"):
+        read_aux_fields(store, spans, ())
+    with pytest.raises(TypeError, match="not a mapping"):
+        read_aux_fields_batch(
+            store,
+            [spans],
+            (TOPK_LOGPROBS,),
+            out={TOPK_LOGPROBS: out_bufs[TOPK_LOGPROBS]},  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="token_ranges_list length"):
+        read_aux_fields_batch(store, [], (TOPK_LOGPROBS,), token_ranges_list=[None])
+    with pytest.raises(ValueError, match="out length"):
+        read_aux_fields_batch(store, [], (TOPK_LOGPROBS,), out=[None])
+    with pytest.raises(ValueError, match="unknown field"):
+        read_aux_fields(
+            store,
+            spans,
+            (TOPK_TOKEN_IDS, TOPK_LOGPROBS),
+            out={"typo_field": torch.empty((n_tok, k), dtype=torch.float32)},
+        )
+    with pytest.raises(ValueError, match="out\\[0\\]\\['topk_logprobs'\\] has shape"):
+        read_aux_fields(
+            store,
+            spans,
+            (TOPK_LOGPROBS,),
+            out={TOPK_LOGPROBS: torch.empty((2, k), dtype=torch.float32)},
+        )
+    with pytest.raises(ValueError, match="out\\[0\\]\\['topk_token_ids'\\] has shape"):
+        read_aux_fields(
+            store,
+            spans,
+            (TOPK_TOKEN_IDS,),
+            out={TOPK_TOKEN_IDS: torch.empty((n_tok, k), dtype=torch.int64)},
+        )
+    # bfloat16 vs int16 out conflation must be rejected before scattering.
+    with pytest.raises(ValueError, match="dtype int16, expected bfloat16"):
+        read_aux_fields(
+            store,
+            spans,
+            (HIDDEN_STATES,),
+            out={HIDDEN_STATES: torch.empty((n_tok, hidden_dim), dtype=torch.int16)},
+        )
+    with pytest.raises(ValueError, match="invalid range"):
+        read_aux_fields(store, [("run/g/b0", 4, 2)], (TOPK_LOGPROBS,))
+    with pytest.raises(AuxObjectCorrupted, match="has no field 'missing'"):
+        read_aux_fields(store, spans, (TOPK_TOKEN_IDS, "missing"))
+
+    # 5. Cross-object schema/metadata mismatch must raise AuxObjectCorrupted.
+    bad_store = DictObjectStore()
+    bad_writer = AuxObjectWriter(bad_store, timeout_s=5.0)
+    bad_writer.put(
+        [
+            (
+                "m/b0",
+                {
+                    "token_ids": tids[:4],
+                    "f": np.zeros((4, 4), dtype=np.float32),
+                },
+                {"start": "0"},
+            ),
+            (
+                "m/b1",
+                {
+                    "token_ids": tids[4:8],
+                    "f": np.zeros((4, 4), dtype=np.int16),
+                },
+                {"start": "4", "f_dtype": "bfloat16"},
+            ),
+        ]
+    )
+    wait_for_writer(bad_writer)
+    with pytest.raises(AuxObjectCorrupted, match="expected trailing shape"):
+        read_aux_fields(bad_store, [("m/b0", 0, 4), ("m/b1", 4, 8)], ("f",))
+    # Genuine int16 object must reject torch.bfloat16 out buffer.
+    bad_writer.put(
+        [
+            (
+                "m/i16",
+                {"token_ids": tids[:4], "raw_i16": np.zeros((4, 4), dtype=np.int16)},
+                {"start": "0"},
+            )
+        ]
+    )
+    wait_for_writer(bad_writer)
+    with pytest.raises(ValueError, match="dtype bfloat16"):
+        read_aux_fields(
+            bad_store,
+            [("m/i16", 0, 4)],
+            ("raw_i16",),
+            out={"raw_i16": torch.empty((4, 4), dtype=torch.bfloat16)},
+        )
+    bad_writer.close()
+
+    # 6. GRPO multi-sequence shared prefix + parallel RDMA MR pipeline path.
+    native, mr_store = _make_fake_mr_store(mr_put=True, mr_get=True)
+    mr_fetched_keys: list[str] = []
+    orig_get_into = native.batch_get_into
+
+    def _recording_get_into(keys: list[str], ptrs: list[int], sizes: list[int]):
+        mr_fetched_keys.extend(keys)
+        return orig_get_into(keys, ptrs, sizes)
+
+    native.batch_get_into = _recording_get_into  # type: ignore[method-assign]
+    mr_writer = AuxObjectWriter(mr_store, timeout_s=5.0)
+    fp16 = torch.randn((n_tok, 6), dtype=torch.float16)
+    mr_objs = [
+        (
+            f"grpo/b{i}",
+            {
+                "token_ids": tids[i * 4 : (i + 1) * 4],
+                TOPK_TOKEN_IDS: topk_ids[i * 4 : (i + 1) * 4].numpy(),
+                TOPK_LOGPROBS: topk_lps[i * 4 : (i + 1) * 4].numpy(),
+                "fp16_feat": fp16[i * 4 : (i + 1) * 4].numpy(),
+            },
+            {"start": str(i * 4), "fp16_feat_dtype": "float16"},
+        )
+        for i in range(3)
+    ]
+    mr_objs.append(
+        (
+            "grpo/s1_b2",
+            {
+                "token_ids": tids[12:16],
+                TOPK_TOKEN_IDS: topk_ids[12:16].numpy(),
+                TOPK_LOGPROBS: topk_lps[12:16].numpy(),
+                "fp16_feat": fp16[12:16].numpy(),
+            },
+            {"start": "8", "fp16_feat_dtype": "float16"},
+        )
+    )
+    mr_writer.put(mr_objs)
+    wait_for_writer(mr_writer)
+    # seq0 uses [b0, b1, b2], seq1 shares prefix [b0, b1] and diverges at [s1_b2]
+    seq0_spans = [("grpo/b0", 0, 4), ("grpo/b1", 4, 8), ("grpo/b2", 8, 12)]
+    seq1_spans = [("grpo/b0", 0, 4), ("grpo/b1", 4, 8), ("grpo/s1_b2", 8, 12)]
+    fp16_out = torch.empty((12, 6), dtype=torch.float16)
+    mr_res = read_aux_fields_batch(
+        mr_store,
+        [seq0_spans, seq1_spans],
+        (TOPK_TOKEN_IDS, TOPK_LOGPROBS, "fp16_feat"),
+        out=[{"fp16_feat": fp16_out}, None],
+    )
+    assert native.get_into_calls >= 1
+    # 4 unique keys across 2 sequences and 3 fields -> fetched once per key.
+    assert len(mr_fetched_keys) == 4
+    assert set(mr_fetched_keys) == {"grpo/b0", "grpo/b1", "grpo/b2", "grpo/s1_b2"}
+    assert mr_res[0][0]["fp16_feat"].data_ptr() == fp16_out.data_ptr()
+    assert torch.equal(mr_res[0][0]["fp16_feat"], fp16[:12])
+    assert torch.equal(mr_res[0][0][TOPK_TOKEN_IDS], topk_ids[:12])
+    assert torch.equal(
+        mr_res[1][0][TOPK_LOGPROBS], torch.cat([topk_lps[:8], topk_lps[12:16]], dim=0)
+    )
+    assert mr_store._read_mr_slots.qsize() == 2
+    mr_writer.close()
+    mr_store.close()
+
+    writer.close()

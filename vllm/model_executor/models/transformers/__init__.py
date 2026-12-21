@@ -140,10 +140,7 @@ def vllm_mm_encoder_attention_forward(
 ):
     """Variable-length attention for encoders that batch images by `cu_seqlens`."""
     query, key, value = (x.transpose(1, 2) for x in (query, key, value))
-    # Compile would bake in `max_length_q`, so use the dynamic batch length as a bound
-    compiling = torch.compiler.is_compiling()
-    max_seqlen = query.shape[1] if compiling else kwargs["max_length_q"]
-    max_seqlen = torch.full((), max_seqlen, dtype=torch.int32)
+    max_seqlen = torch.full((), kwargs["max_length_q"], dtype=torch.int32)
     attn_output = getattr(module, VLLM_ATTN_ATTR)(
         query,
         key,

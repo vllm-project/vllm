@@ -406,9 +406,7 @@ def can_enable_torch_compile(vllm_config: "VllmConfig") -> bool:
 
 
 def _is_tensor_type(annotation: object) -> bool:
-    """Match `torch.Tensor`, legacy types like `torch.BoolTensor` and tuples of them."""
-    if get_origin(annotation) is tuple:
-        return all(map(_is_tensor_type, get_args(annotation)))
+    """Match `torch.Tensor` and legacy types like `torch.BoolTensor`."""
     return (
         isinstance(annotation, type)
         and annotation.__module__ == "torch"
@@ -416,20 +414,15 @@ def _is_tensor_type(annotation: object) -> bool:
     )
 
 
-def infer_dynamic_arg_dims(
-    cls: type[nn.Module], dim: int = 0, var_keyword: bool = False
-) -> "DynamicArgDims":
+def infer_dynamic_arg_dims(cls: type[nn.Module], dim: int = 0) -> "DynamicArgDims":
     """Infer `dynamic_arg_dims` from the signature of `cls.forward`.
 
     `dim` is dynamic for every argument which is either unannotated or annotated
     with a tensor type, optionally in a union with other types, and which has no
-    default other than `None`. String annotations are not resolved. If
-    `var_keyword`, it is also dynamic for the tensors passed through `**kwargs`.
+    default other than `None`. String annotations are not resolved.
     """
     dims: DynamicArgDims = {}
     for name, param in inspect.signature(cls.forward).parameters.items():
-        if param.kind is param.VAR_KEYWORD and var_keyword:
-            dims[name] = dim
         if name == "self" or param.kind in {param.VAR_POSITIONAL, param.VAR_KEYWORD}:
             continue
         if param.default not in (None, param.empty):

@@ -163,16 +163,10 @@ class PPMissingScalar(PPMissingLayer):
         return self.zero
 
 
-class EncoderClasses(NamedTuple):
-    encoder: type["PreTrainedModel"]
-    block: type[nn.Module] | None
-    """The outermost class in the encoder which requires `cu_seqlens`, if any."""
-
-
 class PreTrainedModelClasses(NamedTuple):
     decoder: type["PreTrainedModel"]
-    encoders: dict[str, EncoderClasses]
-    """Modality -> encoder classes, for each modality that has an encoder."""
+    encoders: dict[str, type["PreTrainedModel"]]
+    """Modality -> encoder class, for each modality that has one."""
 
 
 class Base(
@@ -326,9 +320,13 @@ class Base(
         `_create_attention_instances` are used
         - Sets the dtype to the default torch dtype set by vLLM because Transformers
         uses the config dtype when creating the model
+        - Copies `tie_word_embeddings` to the text config if the top-level config has
+        it, as `VllmConfig.with_hf_config` does for native multimodal models
         """
         self.text_config._attn_implementation = VLLM_ATTN_IMPL
         self.config.dtype = torch.get_default_dtype()
+        if hasattr(self.config, "tie_word_embeddings"):
+            self.text_config.tie_word_embeddings = self.config.tie_word_embeddings
 
     @contextmanager
     def _mark_model_components(self, vllm_config: "VllmConfig"):
@@ -352,8 +350,8 @@ class Base(
 
     def _find_encoder_classes(
         self, model: "PreTrainedModel"
-    ) -> dict[str, EncoderClasses]:
-        """Find the encoder classes of each modality `model` has an encoder for.
+    ) -> dict[str, type["PreTrainedModel"]]:
+        """Find the encoder class of each modality `model` has one for.
 
         Text models have none. Multi-modal ones override this.
         """
@@ -361,7 +359,7 @@ class Base(
 
     @cached_property
     def _pre_trained_model_classes(self) -> PreTrainedModelClasses:
-        """The decoder class and the encoder classes of each modality that has them.
+        """The decoder class and the encoder class of each modality that has one.
 
         Both come from a single throwaway model, since building one is not cheap.
         """
@@ -378,7 +376,7 @@ class Base(
 
     def _decorate_cls_for_torch_compile(
         self,
-        cls: type[nn.Module],
+        cls: type["PreTrainedModel"],
         dynamic_arg_dims: DynamicArgDims | None,
         enable_if: Callable[["VllmConfig"], bool],
         is_encoder: bool,
@@ -386,7 +384,7 @@ class Base(
         """Decorate `cls` to indicate to vLLM that it supports torch compile.
 
         Args:
-            cls: The class to decorate.
+            cls: The PreTrainedModel class to decorate.
             dynamic_arg_dims: A mapping from argument name to the dynamic dimensions
                 of the argument. If None, default dynamic arg dims will be used. See
                 [`support_torch_compile`][vllm.compilation.decorators.support_torch_compile]
@@ -506,10 +504,7 @@ class Base(
 
     def _get_tie_word_embeddings(self):
         """Check if the model has tied word embeddings."""
-        # Models created with Transformers v4 and v5 will store this in different places
-        tie_word_embeddings_v4 = getattr(self.text_config, "tie_word_embeddings", False)
-        tie_word_embeddings_v5 = getattr(self.config, "tie_word_embeddings", False)
-        return tie_word_embeddings_v4 or tie_word_embeddings_v5
+        return getattr(self.text_config, "tie_word_embeddings", False)
 
     def pipeline_parallel(self):
         """Apply the model's pipeline parallelization plan."""

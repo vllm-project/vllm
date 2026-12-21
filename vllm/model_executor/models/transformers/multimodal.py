@@ -31,7 +31,6 @@ import transformers
 from torch.nn.utils.rnn import pad_sequence
 
 import vllm.envs as envs
-from vllm.compilation.decorators import should_torch_compile_mm_encoder
 from vllm.config.utils import getattr_iter
 from vllm.inputs import MultiModalDataBuiltins, MultiModalDataDict
 from vllm.logger import init_logger
@@ -70,9 +69,8 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-from .base import VLLM_ATTN_ATTR, Base, EncoderClasses
+from .base import VLLM_ATTN_ATTR, Base
 from .fusers.attention import VLLM_MM_ENCODER_ATTN_IMPL
-from .utils import infer_dynamic_arg_dims
 
 if TYPE_CHECKING:
     from transformers import BatchFeature, PreTrainedModel
@@ -1373,28 +1371,17 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
     def _find_encoder_classes(
         self, model: "PreTrainedModel"
-    ) -> dict[str, EncoderClasses]:
+    ) -> dict[str, type["PreTrainedModel"]]:
         """Modalities whose encoder cannot be told apart from the model itself are
         omitted, as are those `get_encoder` rejects or has no encoder for."""
-        encoder_classes: dict[str, EncoderClasses] = {}
+        encoder_classes: dict[str, type[PreTrainedModel]] = {}
         for modality in _MODALITY_TO_TOKEN_TYPE_ID:
             try:
                 encoder = model.get_encoder(modality=modality)
             except (TypeError, ValueError):
                 continue
             if encoder is not None and type(encoder) is not type(model):
-                # Modules are visited outermost first. If that is the attention, its
-                # layer is compiled instead, as `QKVFuser` replaces its projections
-                blocks = (
-                    type(encoder.get_submodule(n.rpartition(".")[0]))
-                    if is_packed_attention(m)
-                    else type(m)
-                    for n, m in encoder.named_modules()
-                    if requires_cu_seqlens(m)
-                )
-                encoder_classes[modality] = EncoderClasses(
-                    type(encoder), next(blocks, None)
-                )
+                encoder_classes[modality] = type(encoder)
         return encoder_classes
 
     @contextmanager
@@ -1430,7 +1417,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         # One encoder often serves several modalities, and may only be skipped when
         # all of them are disabled, so mark it once for the whole set
         modalities_by_encoder = defaultdict(set)
-        for modality, (encoder_cls, _) in encoder_classes.items():
+        for modality, encoder_cls in encoder_classes.items():
             if modality in supported_modalities:
                 modalities_by_encoder[encoder_cls].add(modality)
 
@@ -1447,66 +1434,6 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 )
                 stack.enter_context(tower)
             yield
-
-    def _decorate_for_torch_compile(self):
-        """Decorate the model's decoder and encoder classes to indicate to vLLM
-        that they support torch compile if `can_enable_torch_compile` and
-        `should_torch_compile_mm_encoder` are True respectively.
-        """
-        super()._decorate_for_torch_compile()
-        # Decorate the encoder model classes to support torch compile if needed
-        if self.compilation_config.compile_mm_encoder:
-            encoder_classes = self._pre_trained_model_classes.encoders
-            if not encoder_classes:
-                raise ValueError(
-                    "Unable to infer any encoder classes from the model. "
-                    "You must either: update the model so that "
-                    "https://huggingface.co/docs/transformers/en/main_classes/model#transformers.PreTrainedModel.get_encoder"
-                    " can detect the encoders correctly, or remove "
-                    "'compile_mm_encoder'."
-                )
-            logger.warning_once(
-                "Multimodal encoder compilation with the Transformers modeling backend "
-                "is an experimental feature. It relies on:\n"
-                "- The encoder being torch compilable, or its blocks for encoders "
-                "which batch images by `cu_seqlens`.\n"
-                "- The non-tensor inputs of the compiled modules being type hinted, "
-                "because unannotated inputs are assumed to be tensors.\n"
-                "- The 0-th dimension of all tensor inputs to the encoder (-2 for "
-                "blocks) being the dynamic dimension (e.g. sequence length).\n"
-                "Please report any issues you encounter to help us improve it."
-            )
-            # With FlashInfer, encoders batching images by `cu_seqlens` keep splitting
-            # them per image (see `_create_model`), which cannot be compiled
-            mm_config = self.model_config.get_multimodal_config()
-            flashinfer = (
-                mm_config.mm_encoder_attn_backend == AttentionBackendEnum.FLASHINFER
-            )
-            # One encoder can serve several modalities, and must only be decorated once
-            for encoder_cls, block_cls in dict.fromkeys(encoder_classes.values()):
-                if block_cls is not None and flashinfer:
-                    logger.warning_once(
-                        "%s is not compiled with the FlashInfer encoder attention "
-                        "backend, as it splits the images to attend to them.",
-                        encoder_cls.__name__,
-                    )
-                    continue
-                # Encoders batching images by `cu_seqlens` derive it with data-dependent
-                # ops, so only their blocks are compiled, like native vLLM
-                if block_cls is None:
-                    dynamic_arg_dims = infer_dynamic_arg_dims(encoder_cls)
-                else:
-                    # The sequence is dim -2 whether or not there is a batch dimension
-                    dynamic_arg_dims = infer_dynamic_arg_dims(
-                        block_cls, dim=-2, var_keyword=True
-                    )
-                    dynamic_arg_dims["cu_seqlens"] = 0
-                self._decorate_cls_for_torch_compile(
-                    cls=block_cls or encoder_cls,
-                    dynamic_arg_dims=dynamic_arg_dims,
-                    enable_if=should_torch_compile_mm_encoder,
-                    is_encoder=True,
-                )
 
     def _create_model(self) -> "PreTrainedModel":
         """Encoders batching images by `cu_seqlens` are switched to attend to them all
