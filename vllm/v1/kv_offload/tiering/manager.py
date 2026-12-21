@@ -113,7 +113,8 @@ class RequestState:
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
     # Committed plan's key -> source map, populated only by commit_hits().
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
-    # Commit pins held on readable chunks of the committed plan.
+    # Pins held on readable chunks of the committed plan: taken by the commit,
+    # or by its promotion as it claims primary slots, and as each key lands.
     commit_pins: set[OffloadKey] = field(default_factory=set)
 
     # Promotion jobs submitted on account of this request.
@@ -1029,13 +1030,14 @@ class TieringOffloadingManager(OffloadingManager):
         Promotes every key held only by a secondary tier, all or nothing: if
         a key is not present, or the primary tier cannot fit every promotion
         the set needs, the whole set is released, nothing is queued, and None
-        is returned. Readable keys are pinned now; a promoted key is pinned
-        when it lands.
+        is returned. Readable keys are pinned now if nothing is promoted;
+        otherwise the promotion pins them as it claims primary slots, so the
+        request holds both or neither. A promoted key is pinned when it lands.
 
         Runs while the request is considered for scheduling, before its device
         blocks are allocated; an unscheduled request's pins are released at
         the end of the step. A repeat call reconciles the plan, promotes a key
-        evicted since, and re-pins readable keys; an empty set releases it.
+        evicted since, or else re-pins readable keys; an empty set releases it.
 
         Args:
             keys: Every key the load will read.
@@ -1076,10 +1078,8 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        # Pinned keys cannot be evicted, so admission does not count them.
-        self._pin_readable(state, keys)
         if to_promote and not self._admit_promotions(
-            state, [key for _, key in to_promote]
+            state, [key for _, key in to_promote], residents=keys
         ):
             self._release_plan(req_id)
             return None
@@ -1089,6 +1089,8 @@ class TieringOffloadingManager(OffloadingManager):
 
         for key in keys:
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
+        if not to_promote:
+            self._pin_readable(state, keys)
         return CommittedHits(
             {key: state.plan_sources[key] for key in keys},
             readable=len(state.commit_pins) == len(keys),
@@ -1146,14 +1148,27 @@ class TieringOffloadingManager(OffloadingManager):
         offload_keys: Collection[OffloadKey],
         req_context: ReqContext,
     ) -> tuple[list[OffloadKey], np.ndarray] | None:
-        """Allocate primary tier slots for promotion"""
+        """Allocate primary tier slots for promotion, after pinning the
+        request's readable plan keys so the allocation cannot evict them.
+        If the allocation fails, the request keeps no pins."""
         self._unallocated_promotion_keys.difference_update(offload_keys)
+        state = self._req_state.get(req_context.req_id)
+        # A job submitted for a plan since replaced leaves the new plan's pins.
+        if state is not None and not any(
+            key in state.plan_sources and key not in state.commit_pins
+            for key in offload_keys
+        ):
+            state = None
+        if state is not None:
+            self._pin_readable(state, list(state.plan_sources))
         primary_write_result = self.primary_tier.prepare_write(
             offload_keys, req_context
         )
 
         if primary_write_result is None:
             # Primary tier is full
+            if state is not None:
+                self._unpin(state, list(state.commit_pins))
             self._metrics.on_promotion_allocation_failure()
             return None
 
@@ -1207,15 +1222,22 @@ class TieringOffloadingManager(OffloadingManager):
         return self.primary_tier.is_invalidated(key)
 
     def _admit_promotions(
-        self, state: RequestState, keys: Collection[OffloadKey]
+        self,
+        state: RequestState,
+        keys: Collection[OffloadKey],
+        residents: Collection[OffloadKey] = (),
     ) -> bool:
         """Whether the request may promote every one of `keys` and the primary
-        tier fits them besides the promotions yet to claim a slot."""
+        tier fits them besides the promotions yet to claim a slot. Evictable
+        `residents` count too: the claim pins them before it allocates."""
         if state.req_context.req_id in self._promotion_failed_requests:
             return False
         if any(self._promotion_cannot_hit(key) for key in keys):
             return False
-        num_needed = len(keys) + len(self._unallocated_promotion_keys)
+        num_evictable = sum(
+            bool(self.primary_tier.is_evictable(key)) for key in residents
+        )
+        num_needed = len(keys) + num_evictable + len(self._unallocated_promotion_keys)
         return num_needed <= self.primary_tier.get_num_available_chunks()
 
     def _queue_promotion(
@@ -1598,6 +1620,14 @@ class TieringOffloadingManager(OffloadingManager):
         # Cascading of these newly-stored chunks to participating tiers
         # happens later in complete_store(), after the GPU→Primary transfer
         # completes.
+        if drain:
+            skip_tiers = state.skip_cascade_tiers
+            drain = not any(
+                (skip_tiers is None or tier_idx not in skip_tiers)
+                and tier.access_mode.can_read
+                and tier.access_mode.can_write
+                for tier_idx, tier in enumerate(self.secondary_tiers)
+            )
         primary_result = self.primary_tier.prepare_store(
             keys, req_context, trigger=trigger, drain=drain
         )
@@ -2124,6 +2154,7 @@ class TieringOffloadingManager(OffloadingManager):
             stats = None
 
         self._metrics.record_backpressure(self.secondary_tiers)
+        self._metrics.record_tier_ready(self.secondary_tiers)
         metrics_stats = self._metrics.take_stats()
         if metrics_stats is not None:
             if stats is None:
