@@ -733,9 +733,6 @@ class CPUOffloadingManager(OffloadingManager):
     def reset_cache(self) -> None:
         """Clear all cached chunks. Keep `counts`: it is admission history
         keyed by content, which a reset does not invalidate."""
-        assert not self._quarantined_chunk_ids, (
-            "reset_cache with quarantined chunks: a failed write may still touch them"
-        )
         # Clear ALL chunks unconditionally. The scheduler's _stale_job_threshold
         # guarantees that complete_load / complete_store are never called for
         # pre-reset jobs, so no lazy cleanup is needed. The scheduler also
@@ -755,8 +752,12 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
 
-        self._free_list.clear()
-        self._num_allocated_chunks = 0
+        # Quarantined chunks stay allocated: a failed write may still touch them.
+        self._free_list = [
+            chunk_id
+            for chunk_id in reversed(range(self._num_allocated_chunks))
+            if chunk_id not in self._quarantined_chunk_ids
+        ]
 
     def quarantine_store(self, keys: Collection[OffloadKey]) -> None:
         """Fail pending writes without returning their chunks to the pool.
