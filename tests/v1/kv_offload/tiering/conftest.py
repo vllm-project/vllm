@@ -5,6 +5,7 @@
 import threading
 import time
 from collections.abc import Callable
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -18,7 +19,9 @@ from tests.v1.kv_connector.unit.utils import as_single_stage
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
-from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, MambaSpec
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -83,6 +86,52 @@ def make_gqa_offloading_spec(
     )
 
 
+_GDN_HF_CONFIG = SimpleNamespace(
+    linear_num_key_heads=8,
+    linear_num_value_heads=16,
+    linear_key_head_dim=4,
+    linear_value_head_dim=4,
+    linear_conv_kernel_dim=4,
+)
+
+
+def make_gdn_offloading_spec(tp_size: int) -> TieringOffloadingSpec:
+    """Build a TieringOffloadingSpec for one GDN layer at ``tp_size``.
+
+    GDN canonical pages are rank-major at the writer's TP: the page is
+    TP-independent in size but its byte layout depends on the TP that wrote
+    it, and any TP dividing the head layout can re-map it via cross_tp_runs.
+    """
+    config = _make_vllm_config(
+        tensor_parallel_size=tp_size,
+        extra_config={"canonical_layout": True, "cpu_bytes_to_use": 1 << 20},
+    )
+    config.model_config.hf_text_config = _GDN_HF_CONFIG
+    config.cache_config.kv_cache_layout = "LBNHC"
+    widths = (8 * 4 // tp_size, 8 * 4 // tp_size, 16 * 4 // tp_size)
+    cache_spec = MambaSpec(
+        block_size=16,
+        shapes=((sum(widths), 4), (16 // tp_size, 4, 4)),
+        dtypes=(torch.float16, torch.float16),
+        mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
+    )
+    kv_config = KVCacheConfig(
+        num_blocks=4,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["gdn"],
+                cache_spec,
+                MambaManager,
+                MambaManager.config(enable_prefix_caching=True),
+            )
+        ],
+    )
+    return TieringOffloadingSpec(
+        build_offloading_config(config, as_single_stage(kv_config))
+    )
+
+
 def _wait_tiering_idle(
     manager: TieringOffloadingManager,
     timeout: float = 5.0,
@@ -125,6 +174,79 @@ def _lookup_and_promote(
             manager.on_schedule_end(sched_ctx)
         time.sleep(0.01)
     raise AssertionError(f"Timed out promoting keys {keys}")
+
+
+def run_gdn_cross_tp_promotion(
+    *,
+    make_tier_fn: Callable[
+        [TieringOffloadingSpec, memoryview, threading.Lock], SecondaryTierManager
+    ],
+    alloc_tensor_fn: Callable[[int, int], torch.Tensor],
+    writer_tp: int,
+    reader_tp: int,
+    manager_lock: threading.Lock,
+    target_keys: list[OffloadKey],
+    expected: torch.Tensor,
+) -> None:
+    """Store GDN canonical pages at ``writer_tp`` and promote them at
+    ``reader_tp``.
+
+    GDN canonical pages are rank-major at the writer's TP, so the promoting
+    engine must learn that TP from the tier to load the page through the
+    matching cross-TP copy plan.
+    """
+    writer_spec = make_gdn_offloading_spec(writer_tp)
+    reader_spec = make_gdn_offloading_spec(reader_tp)
+    chunk_bytes = writer_spec.kv_bytes_per_chunk
+    assert reader_spec.kv_bytes_per_chunk == chunk_bytes
+
+    def make_engine(spec: TieringOffloadingSpec):
+        tensor = alloc_tensor_fn(2, chunk_bytes)
+        mock_region = MagicMock()
+        mock_region.create_kv_memoryview.return_value = memoryview(tensor.numpy())
+        primary = CPUPrimaryTierOffloadingManager(num_chunks=2, mmap_region=mock_region)
+        tier = make_tier_fn(spec, primary.get_kv_memoryview(), manager_lock)
+        manager = TieringOffloadingManager(
+            primary_tier=primary, secondary_tiers=[tier], lock=manager_lock
+        )
+        return tensor, manager
+
+    tensor1, manager1 = make_engine(writer_spec)
+    try:
+        store_ctx = ReqContext(req_id="gdn-store")
+        with manager1.lock:
+            manager1.on_new_request(store_ctx)
+            store_out = manager1.prepare_store(
+                target_keys, store_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            assert store_out is not None
+            assert isinstance(store_out.store_spec, CPULoadStoreSpec)
+            tensor1[store_out.store_spec.block_ids] = expected
+            manager1.complete_store(
+                target_keys, store_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+        _wait_tiering_idle(manager1)
+        with manager1.lock:
+            manager1.on_request_finished(store_ctx)
+    finally:
+        manager1.shutdown()
+
+    tensor2, manager2 = make_engine(reader_spec)
+    try:
+        ctx = ReqContext(req_id="gdn-promote")
+        with manager2.lock:
+            manager2.on_new_request(ctx)
+        _lookup_and_promote(manager2, target_keys, ctx)
+        with manager2.lock:
+            load_spec = manager2.prepare_load(target_keys, ctx)
+            assert isinstance(load_spec, CPULoadStoreSpec)
+            assert load_spec.source_tps is not None
+            assert load_spec.source_tps.tolist() == [writer_tp] * len(target_keys)
+            assert torch.equal(tensor2[load_spec.block_ids], expected)
+            manager2.complete_load(target_keys, ctx)
+            manager2.on_request_finished(ctx)
+    finally:
+        manager2.shutdown()
 
 
 def run_eviction_and_cross_tp_restart_promotion(
