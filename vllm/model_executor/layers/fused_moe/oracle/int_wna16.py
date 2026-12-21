@@ -1414,8 +1414,8 @@ def _convert_moe_wna16_humming_tensors(
     }
     if has_zero_point:
         qzeros = tensors["qzeros"]
-        # A single-group qzeros is contiguous on its size-1 axis, leaving
-        # `contiguous()` a no-op with a stride `view` rejects.
+        # With one scale group the transpose is already contiguous, so
+        # `contiguous()` keeps a stride-1 size-1 dim that `view` rejects.
         zero_point = canonicalize_singleton_dim_strides(
             qzeros.transpose(-1, -2).contiguous()
         )
