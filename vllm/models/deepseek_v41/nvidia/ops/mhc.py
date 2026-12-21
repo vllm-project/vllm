@@ -66,31 +66,16 @@ def supports_mhc_overlap(vllm_config: VllmConfig) -> bool:
 # The SM80 mHC kernels (specialized_decode/ampere/mhc.py) take boundaries of
 # up to this many rows; larger ones keep the TileLang kernels.
 AMPERE_MHC_MAX_TOKENS = 256
-# SM90 runs the same kernels up to this many rows, with the coefficients on
-# CUDA cores (see ``_uses_mma``): on H100 at TP8 with five draft tokens they
-# beat the stock boundary, whose projection runs on DeepGEMM's tensor-core
-# kernel, at 48 rows and lost from 96.
-SM90_MHC_MAX_TOKENS = 48
-# The fused all-reduce is one-shot, as FlashInfer's MNNVL one-shot kernel,
-# which vLLM's all-reduce leaves for its two-shot one above 1 MiB of all
-# ranks' rows (MNNVL_ONE_SHOT_THRESHOLD): 12 rows of DSV4.1 at TP8. On H100 at
-# TP8 with five draft tokens the fused boundary takes 2.5% off a decode step
-# at 6 rows, and is 1.2% and 3.0% slower than the two-shot one at 24 and 48.
-SM90_MHC_ALL_REDUCE_MAX_TOKENS = 12
 
 
 @cache
 def ampere_mhc_max_tokens() -> int:
     """The most rows an mHC boundary takes the SM80 CuTe DSL kernels for:
-    all of them on SM80, small decode batches on SM90, none elsewhere."""
+    all of them on SM80, none elsewhere."""
     # Imported here: the specialized_decode package imports this module.
     from ..specialized_decode.ampere import is_ampere
 
-    if is_ampere():
-        return AMPERE_MHC_MAX_TOKENS
-    if current_platform.is_cuda() and current_platform.is_device_capability(90):
-        return SM90_MHC_MAX_TOKENS
-    return 0
+    return AMPERE_MHC_MAX_TOKENS if is_ampere() else 0
 
 
 def use_ampere_mhc() -> bool:
@@ -99,7 +84,7 @@ def use_ampere_mhc() -> bool:
 
 
 def supports_ampere_mhc_overlap(vllm_config: VllmConfig) -> bool:
-    """Whether FULL graphs on SM80 and SM90 compute the mHC coefficients on
+    """Whether FULL graphs on SM80 compute the mHC coefficients on
     a side stream: only for a hidden size the SM80 kernels take (otherwise
     the TileLang kernels run in order), and not with micro-batching, which
     the single ticket workspace rules out."""
@@ -311,19 +296,14 @@ def mhc_pre_delayed_ampere(
 
 def supports_mhc_all_reduce(vllm_config: VllmConfig) -> bool:
     """Whether the mHC boundaries fuse the TP all-reduce (`AllReduceMHC`):
-    at TP4 on SM100, whose overlap path it serves, and at TP8 on SM90, where
-    the boundaries of the SM80 kernels' path take it; both need NVLink
+    at TP4 on SM100, whose overlap path it serves; it needs NVLink
     multicast."""
     parallel = vllm_config.parallel_config
     config = vllm_config.model_config.hf_config
-    if current_platform.is_device_capability(90):
-        tp_size = 8
-    elif current_platform.is_device_capability_family(100):
-        tp_size = 4
-    else:
+    if not current_platform.is_device_capability_family(100):
         return False
     if (
-        parallel.tensor_parallel_size != tp_size
+        parallel.tensor_parallel_size != 4
         or parallel.enable_expert_parallel
         or config.hidden_size != 5120
         or config.hc_mult != 4
@@ -337,14 +317,10 @@ def supports_mhc_all_reduce(vllm_config: VllmConfig) -> bool:
 
 def mhc_all_reduce_max_tokens() -> int:
     """The most rows the fused all-reduce takes, and so the most a MoE may
-    leave its top-k reduction to it for: `SM90_MHC_ALL_REDUCE_MAX_TOKENS`
-    on SM90 (its boundaries up to `SM90_MHC_MAX_TOKENS` rows all-reduce
-    first), the two-shot kernel's on SM80, `MHC_OVERLAP_MAX_TOKENS` on
-    SM100."""
+    leave its top-k reduction to it for: the two-shot kernel's on SM80,
+    `MHC_OVERLAP_MAX_TOKENS` on SM100."""
     if _ampere_all_reduce is not None:
         return min(ampere_mhc_max_tokens(), _ampere_all_reduce.capacity)
-    if use_ampere_mhc():
-        return min(ampere_mhc_max_tokens(), SM90_MHC_ALL_REDUCE_MAX_TOKENS)
     return MHC_OVERLAP_MAX_TOKENS
 
 
@@ -582,74 +558,6 @@ def mhc_shifted_post_pre(
     A MoE output left unfinalized is finalized inside the fused all-reduce.
     When stream is supplied, join it before consuming the returned coefficients.
     """
-    if (
-        _ampere_mhc(residual, norm_weight)
-        and _all_reduce_mhc is not None
-        and (
-            isinstance(x, MoEOutput)
-            or (
-                reduce_results
-                and stream is not None
-                and residual.shape[0] <= mhc_all_reduce_max_tokens()
-            )
-        )
-    ):
-        # SM90 in FULL graphs up to the fused kernel's rows (and wherever a
-        # MoE left its top-k reduction open, which it does only for those):
-        # the all-reduce, post-mix, collapse and RMSNorm in the fused kernel,
-        # then the next coefficients from its streams on the side stream, or
-        # inline without one.
-        from ..specialized_decode.ampere.mhc import mhc_coefficients
-
-        assert pre_mix is not None and norm_weight is not None
-        if isinstance(x, MoEOutput):
-            routed = x.routed
-            assert isinstance(routed, UnfinalizedMoEOutput)
-            assert x.shared_output is not None
-            residual, layer_input = _all_reduce_mhc.finalize(
-                routed.gemm2_permuted,
-                routed.expert_weights,
-                routed.expanded_idx_to_permuted_idx,
-                x.shared_output,
-                residual,
-                post_layer_mix,
-                comb_res_mix,
-                pre_mix,
-                norm_weight,
-                norm_eps,
-            )
-        else:
-            residual, layer_input = _all_reduce_mhc(
-                x.contiguous(),
-                residual,
-                post_layer_mix,
-                comb_res_mix,
-                pre_mix,
-                norm_weight,
-                norm_eps,
-            )
-        assert layer_input is not None
-        post, comb, pre = mhc_coefficients(
-            None,
-            residual,
-            None,
-            None,
-            fn,
-            hc_scale,
-            hc_base,
-            rms_eps,
-            hc_pre_eps,
-            hc_sinkhorn_eps,
-            hc_post_mult_value,
-            sinkhorn_repeat,
-            stream=stream,
-        )
-        aux = (
-            residual.mean(dim=1)
-            if capture_aux
-            else residual.new_empty(0, residual.shape[-1])
-        )
-        return residual, post.unsqueeze(-1), comb, layer_input, pre, aux
     if _ampere_mhc(residual, norm_weight) and (
         isinstance(x, torch.Tensor) or _ampere_all_reduce is not None
     ):
