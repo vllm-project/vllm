@@ -16,6 +16,7 @@ steps:
   - tests/models/test_beam_numerics.py
   - tests/models/test_beam_weight_mapping.py
   - tests/models/test_nemotron_decision.py
+  - tests/config_utils.py
   - tests/v1/spec_decode/test_dflash2.py
   working_dir: "/vllm-workspace/"
   commands:
