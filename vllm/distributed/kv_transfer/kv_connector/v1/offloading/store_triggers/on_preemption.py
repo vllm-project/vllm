@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from typing_extensions import override
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    CachedBlockIds,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -17,6 +18,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
     StoreJobSink,
     StoreTriggerHandler,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    build_aligned_boundary_store_jobs,
+    resolve_cached_decode_states,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
@@ -48,6 +53,12 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         super().__init__(config, events_tracker)
         # req_id -> last known total computed tokens before preemption resets it.
         self._last_computed_tokens: dict[ReqId, int] = {}
+        # Bound by the scheduler once its KV cache manager exists.
+        self._cached_block_ids: CachedBlockIds | None = None
+
+    @override
+    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
+        self._cached_block_ids = cached_block_ids
 
     @override
     def on_load_scheduled(
@@ -135,11 +146,31 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
     ) -> None:
         req_id = req_status.req.request_id
         num_offloadable = req_status.num_offloadable_tokens(computed_tokens)
+        if self._config.supports_handoff:
+            # Attention KV is reusable only up to a recurrent state, so spill
+            # up to the latest one that Core still caches.
+            assert self._cached_block_ids is not None, (
+                "bind_cached_block_ids was not called"
+            )
+            states = resolve_cached_decode_states(
+                self._config, req_status, self._cached_block_ids, num_offloadable
+            )
+            if not states:
+                return
+            num_offloadable = states[0][2]
+            build_aligned_boundary_store_jobs(
+                self._config,
+                self._events_tracker,
+                {req_id: states},
+                {req_id: req_status},
+                sink,
+            )
 
         boundaries = store_boundaries(
             self._config, req_status.req, resume_tokens=num_offloadable
         )
         candidate_keys: list[OffloadKey] = []
+        positions: list[int] = []
         key_chunks: list[KeyChunk] = []
         for group_idx, (group_config, group_state) in enumerate(
             zip(self._config.kv_group_configs, req_status.group_states)
@@ -165,12 +196,17 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 reachable_boundaries=boundaries,
             ):
                 candidate_keys.append(group_state.offload_keys[chunk_idx])
+                positions.append((chunk_idx + 1) * group_config.tokens_per_chunk)
                 key_chunks.append(KeyChunk(group_idx, chunk_idx))
 
         if not candidate_keys:
             return
 
-        store_output = sink.prepare_store(candidate_keys, req_status.make_req_context())
+        store_output = sink.prepare_store(
+            candidate_keys,
+            positions,
+            req_status.make_req_context(),
+        )
         if store_output is None:
             logger.debug("Request %s: preemption store declined", req_id)
             sink.record_allocation_failure()
@@ -186,6 +222,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             self._events_tracker,
             req_status,
             candidate_keys,
+            positions,
             key_chunks,
             store_output,
             sink,
