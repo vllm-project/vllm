@@ -163,6 +163,11 @@ You can find more information about vLLM's wheels in [Install the latest code](#
 
 #### Full build (with compilation) {#full-build}
 
+!!! warning "CUDA Toolkit requirement"
+    Building vLLM CUDA extensions from source requires CUDA Toolkit 12.8 or newer.
+    Support for CUDA 12.8 is deprecated and will be removed in a future release.
+    DeepGEMM, FlashMLA and DeepSelect require CUDA 12.9 or newer.
+
 !!! note "Compiler requirement"
     Building from source requires GCC/G++ ≥ 13 ([#58158](https://github.com/vllm-project/vllm/issues/58158)).
     Ubuntu 24.04, the base of the default vLLM image, ships GCC 13 by default.
