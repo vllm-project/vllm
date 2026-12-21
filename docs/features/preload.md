@@ -674,9 +674,11 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   Serialized `compressed-tensors` WNA16 linear layers can reuse Marlin-packed
   weights with FP16/BF16 activations. Humming, other WNA16 backends and MoE
   are not enabled by this support.
-  ModelOpt NVFP4 MoE supports the TRT-LLM and vLLM CUTLASS backends. With
-  CUTLASS, the daemon fuses activation scales once; engines reuse the fused
-  scales without modifying the daemon's shared tensors.
+  ModelOpt NVFP4 MoE supports the TRT-LLM, vLLM CUTLASS and Marlin backends.
+  With CUTLASS, the daemon fuses activation scales once; engines reuse the
+  fused scales without modifying the daemon's shared tensors. Marlin is the
+  backend on GPUs without a native NVFP4 MoE kernel, such as pre-Blackwell
+  GPUs and Jetson Thor; engines reuse its repacked weights and scales.
 - **Consistency**: the daemon and engine must run the same vLLM version and
   agree on model, dtype, quantization, and TP/DP layout, otherwise the
   fingerprint mismatch triggers the disk fallback. For multimodal models, also
