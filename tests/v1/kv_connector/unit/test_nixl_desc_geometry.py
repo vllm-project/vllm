@@ -17,7 +17,7 @@ import dataclasses
 import math
 from collections import defaultdict
 from dataclasses import dataclass, replace
-from threading import Event, Lock
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -37,6 +37,9 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
     serialize_layer_meta_tensors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl import base_worker as bw
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import (
+    NixlBaseConnectorScheduler,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import (
     NixlAgentMetadata,
     NixlConnectorMetadata,
@@ -50,6 +53,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.models.deepseek_v2 import DeepseekV32IndexerCache
 from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerBackend
+from vllm.utils.network_utils import get_open_port
 from vllm.v1.attention.backend import MultipleOf
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.attention.backends.mla.indexer import (
@@ -1939,12 +1943,14 @@ def _make_csa_linear_ple_worker(
     total_kv_heads: int = 1,
     tp_size: int = 1,
     tp_rank: int = 0,
+    engine_id: str = "local-engine",
 ):
     """`scratch_aliases` selects which pages the compressor ring overlays;
     `ple_page_size` widens the PLE page beyond the page it shares a region
     with (block-outer layout: both start at byte 0 of the block). The main
     KV has `total_kv_heads` heads, sharded across `tp_size` ranks as GQA
-    shards them; the worker is rank `tp_rank`."""
+    shards them, as is the Mamba state; the worker is rank `tp_rank` of
+    engine `engine_id`."""
     from unittest.mock import MagicMock
 
     from vllm.config import set_current_vllm_config
@@ -1991,7 +1997,7 @@ def _make_csa_linear_ple_worker(
     }
     sharded_mamba_spec = gdn_spec(
         block_size=1,
-        shapes=((8, 3), (2, 2, 4)),
+        shapes=((8 // tp_size, 3), (2 // tp_size, 2, 4)),
         dtypes=(torch.float16, torch.float32),
         page_size_padded=256,
         mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
@@ -2060,7 +2066,9 @@ def _make_csa_linear_ple_worker(
         ],
     )
 
-    vllm_config = create_vllm_config(block_size=4)
+    vllm_config = create_vllm_config(
+        block_size=4, hf_overrides={"num_key_value_heads": total_kv_heads}
+    )
     vllm_config.cache_config.enable_prefix_caching = False
     assert vllm_config.kv_transfer_config is not None
     vllm_config.kv_transfer_config.kv_buffer_device = "cuda"
@@ -2085,7 +2093,7 @@ def _make_csa_linear_ple_worker(
         set_current_vllm_config(vllm_config),
     ):
         worker = NixlConnectorWorker(
-            vllm_config, "local-engine", as_single_stage(kv_cache_config)
+            vllm_config, engine_id, as_single_stage(kv_cache_config)
         )
         worker.register_kv_caches(
             allocate_kv_cache(kv_cache_config, torch.device("cpu"), KVCacheLayout.LBNHC)
@@ -2162,35 +2170,50 @@ def test_csa_linear_ple_moves_whole_from_one_rank(ple_page_size):
     ("tp_size", "tp_rank", "remote_tp_size"),
     [(1, 0, 2), (2, 0, 1), (2, 1, 1)],
 )
-def test_csa_linear_pairs_across_the_kv_head_boundary(tp_size, tp_rank, remote_tp_size):
+def test_csa_linear_handshakes_across_the_kv_head_boundary(
+    tp_size, tp_rank, remote_tp_size
+):
     """With 2 KV heads, a TP 1 rank holds both heads in each main-KV page and
-    a TP 2 rank one. Pulling across that boundary, each page moves head by
-    head, token by token (its heads are innermost); the replicated pages
-    (compressed keys, compressor ring, PLE) move whole from one rank, and
-    the sharded Mamba state from the ranks that hold it."""
-    worker = _make_csa_linear_ple_worker(
-        total_kv_heads=2, tp_size=tp_size, tp_rank=tp_rank
-    )
-    assert worker._is_csa_linear
-    metadata = msgspec.msgpack.decode(
-        worker.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
-    )
-    # The worker's own metadata stands in for the remote's, whose views
-    # `fake_remote_layer_meta_tensors` supplies, its pages holding the heads
-    # of a rank at `remote_tp_size`.
-    metadata.layer_meta_tensors = {}
-    worker._fake_remote_kv_heads = {
-        metadata.engine_id: {f"main_kv.{i}": 2 // remote_tp_size for i in range(2)}
-    }
-    pairs, _ = worker._pair_regions(metadata)
-    regions = list(zip(pair_locals(pairs), pair_groups(pairs)))
-    ranges = dict(
-        zip(
-            pair_locals(pairs),
-            worker._tp_byte_ranges(metadata, regions, remote_tp_size, 1, True),
-        )
-    )
+    a TP 2 rank one. A consumer handshakes with a producer across that
+    boundary and pulls the main KV head by head, token by token (heads are
+    innermost), the replicated pages (compressed keys, compressor ring, PLE)
+    from one rank, and the sharded Mamba state from the ranks holding it."""
 
+    def make(engine_id, tp_size, tp_rank):
+        worker = _make_csa_linear_ple_worker(
+            total_kv_heads=2, tp_size=tp_size, tp_rank=tp_rank, engine_id=engine_id
+        )
+        assert worker._is_csa_linear
+        assert worker.transfer_topo.total_num_kv_heads == 2
+        return worker
+
+    consumer = make("consumer", tp_size, tp_rank)
+    encoded = {
+        (0, rank): msgspec.msgpack.encode(
+            make("producer", remote_tp_size, rank).xfer_handshake_metadata
+        )
+        for rank in range(remote_tp_size)
+    }
+    ready, stop, port = Event(), Event(), get_open_port()
+    listener = Thread(
+        target=NixlBaseConnectorScheduler._nixl_handshake_listener,
+        args=(encoded, ready, stop, "127.0.0.1", port),
+        daemon=True,
+    )
+    listener.start()
+    try:
+        assert ready.wait(timeout=5)
+        with patch.object(bw, "current_platform", MagicMock()):
+            agents, _ = consumer._nixl_handshake(
+                "127.0.0.1", port, remote_tp_size, "producer"
+            )
+    finally:
+        stop.set()
+        listener.join(timeout=5)
+    assert sorted(agents) == [(0, rank) for rank in range(remote_tp_size)]
+
+    stage = consumer._remote_stages["producer"][0]
+    ranges = dict(zip(pair_locals(stage.pairs), stage.byte_ranges))
     # A head of a token: K and V of 16 fp16 values each. A page: 4 tokens.
     head, tokens = 2 * 16 * 2, 4
     if tp_size == 1:
@@ -2205,18 +2228,15 @@ def test_csa_linear_pairs_across_the_kv_head_boundary(tp_size, tp_rank, remote_t
             0: [(t * head, t * 2 * head + tp_rank * head, head) for t in range(tokens)]
         }
     for index in range(2):
-        assert ranges[_region_of(worker, f"main_kv.{index}")] == main
-        for name in (f"compressed.{index}", f"compressor_state.{index}"):
-            region = _region_of(worker, name)
-            assert ranges[region] == {0: [(0, 0, worker.block_len_per_layer[region])]}
-    # The PLE state moves from rank 0, with or without the padding of its page
-    # (blocks of a TP 1 rank are wider here, so the two pages differ in it).
-    ((rank, ple),) = ranges[_region_of(worker, "mamba.ple")].items()
-    assert rank == 0 and len(ple) == 1 and ple[0][:2] == (0, 0)
-    assert ple[0][2] >= worker._layer_specs["mamba.ple"].real_page_size_bytes
-    sharded = ranges[_region_of(worker, "mamba.sharded")]
+        assert ranges[_region_of(consumer, f"main_kv.{index}")] == main
+    # Blocks differ in width across the boundary, so replicated pages move
+    # their content, without their padding.
+    for name in ("compressed.0", "compressed.1", "compressor_state.0", "mamba.ple"):
+        content = consumer._layer_specs[name].real_page_size_bytes
+        assert ranges[_region_of(consumer, name)] == {0: [(0, 0, content)]}
+    sharded = ranges[_region_of(consumer, "mamba.sharded")]
     assert sorted(sharded) == sorted(main)
-    state_bytes = worker._layer_specs["mamba.sharded"].state_content_size_bytes
+    state_bytes = consumer._layer_specs["mamba.sharded"].state_content_size_bytes
     assert sum(n for ranges in sharded.values() for *_, n in ranges) == state_bytes
 
 

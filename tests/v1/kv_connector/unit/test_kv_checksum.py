@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed.kv_transfer.kv_checksum import checksum
 from vllm.distributed.kv_transfer.kv_checksum.checksum import (
     MAX_KV_HEADS_PER_LAYER,
@@ -44,6 +44,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorTransferResults,
 )
+from vllm.models.qwen4_exp.common.qsa_indexer import QSARawKeyCache
 from vllm.platforms import current_platform
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
@@ -710,6 +711,41 @@ def test_replicated_indexer_cache_sums_across_tp(tp_size, declared):
     assert len(checks) == tp_size
     for check in checks:
         np.testing.assert_array_equal(check, expected)
+
+
+@_NEEDS_TRITON
+def test_qsa_raw_key_ring_sums_across_tp():
+    """Qwen3.8-Flash-Next's QSA raw-key ring is one head held whole by every
+    TP rank, while the model has 2 KV heads. A TP 2 producer's checksums of
+    it must equal a TP 1 producer's, or loads across the two fail."""
+    name = "model.layers.0.self_attn.indexer.raw_key_cache"
+    vllm_config = VllmConfig(cache_config=CacheConfig(block_size=BLOCK_SIZE))
+    ring = QSARawKeyCache(
+        head_size=CELL_BYTES // 2,
+        dtype=torch.bfloat16,
+        cache_config=vllm_config.cache_config,
+        prefix=name,
+        vllm_config=vllm_config,
+        compress_ratio=BLOCK_SIZE,
+    )
+    config = _config(
+        KVCacheGroup.from_layers({name: ring.get_kv_cache_config(vllm_config)})
+    )
+    caches = {name: _cache(_logical_kv(heads=1, seed=3))}
+
+    def sent(tp_size: int) -> np.ndarray:
+        with np.errstate(over="ignore"):
+            return sum(
+                group.values.sum(axis=1, dtype=np.uint64)
+                for rank in range(tp_size)
+                for group in _send_record(
+                    _worker(config, caches, tp_rank=rank, tp_size=tp_size)
+                )
+                .checksums.get("req", {})
+                .values()
+            )
+
+    np.testing.assert_array_equal(sent(2), sent(1))
 
 
 _LOGICAL = _logical_kv(heads=2)
