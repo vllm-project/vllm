@@ -243,7 +243,6 @@ def make_hisparse_kv_cache_config(
         new_kv_cache_group(
             ["indexer"],
             source_spec,
-            enable_kv_transfer=transfer_device_cache,
             role=KVCacheGroupRole.HISPARSE_INDEXER,
         ),
     ]
@@ -622,6 +621,58 @@ def test_hisparse_indexer_offload_is_capped_by_missing_host_prefix():
     connector.bind_kv_cache_manager(manager)
     assert num_local == 0
     assert connector._max_loadable_tokens(resumed, num_local) == 0
+
+
+def test_hisparse_offload_is_not_capped_by_evicted_mamba_state():
+    """Regression test for #72828: under HiSparse the Mamba state is offloaded,
+    so evicting its GPU blocks must not cap the CPU-tier prefix at zero."""
+    config = make_hisparse_kv_cache_config(64, 32)
+    config.kv_cache_groups.append(
+        new_kv_cache_group(
+            ["mamba"],
+            _mamba_layer(
+                block_size=HISPARSE_BLOCK_SIZE,
+                shapes=((1,),),
+                dtypes=(torch.float32,),
+                enable_prefix_caching=True,
+            ),
+        )
+    )
+    mamba_group_id = len(config.kv_cache_groups) - 1
+    manager = make_kv_cache_manager(
+        config,
+        max_model_len=128,
+        enable_caching=True,
+        hash_block_size=HISPARSE_BLOCK_SIZE,
+    )
+    tokens = list(range(4 * HISPARSE_BLOCK_SIZE + 1))
+    original = make_request("original", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    manager.new_step_starts()
+    assert _allocate_scheduled(manager, original, num_new_tokens=len(tokens) - 1)
+    _publish_hisparse_pages(manager)
+    original.num_computed_tokens = len(tokens) - 1
+
+    connector = object.__new__(OffloadingConnector)
+    connector._kv_cache_config = manager.kv_cache_config
+    connector.connector_scheduler = None
+    connector.bind_kv_cache_manager(manager)
+
+    mamba_block_ids = {
+        block.block_id
+        for block in manager.get_blocks(original.request_id).blocks[mamba_group_id]
+        if not block.is_null
+    }
+    assert mamba_block_ids
+    manager.free(original)
+    manager.block_pool.evict_blocks(mamba_block_ids)
+
+    resumed = make_request("resumed", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    per_group_hits = manager.get_num_cached_tokens_per_group(resumed)
+    assert per_group_hits[mamba_group_id] == 0
+    assert per_group_hits[0] > 0
+    # The host prefix still bounds the load; the evicted Mamba state does not.
+    assert connector._max_loadable_tokens(resumed, 0) == per_group_hits[0]
+    assert mamba_group_id not in connector._bounding_group_ids
 
 
 @pytest.mark.parametrize("nested", [False, True])

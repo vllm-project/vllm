@@ -361,11 +361,14 @@ def create_hisparse_layout(
             for spec in gqa_host_specs
         )
     gpu_block_size = host_group.block_size
-    # A vLLM-managed offload tier holds the same tokens as the host pool, so
-    # the budget is split in proportion to their per-token sizes, counting each
-    # copy the tier keeps per copy of the host pool. Each tier block holds a
-    # page of every offloaded group: the indexer and, on hybrid models, the
-    # other device-only prefix groups (e.g. Mamba state).
+    # The host pool and a vLLM-managed offload tier share the byte budget. The
+    # tier gets enough blocks to cover the host pool's tokens once, each sized
+    # as build_offloading_config sizes it: a page of every offloaded group (the
+    # indexer and, on hybrid models, other device-only prefix groups such as
+    # Mamba state), counting each copy the tier keeps per copy of the host pool.
+    # This keeps both inside the budget, but on hybrid models the two pools can
+    # hold different token counts: each stored recurrent checkpoint takes a
+    # separate tier slot per group.
     offload_chunk_bytes = offload_block_size = 0
     offload_copies = host_pool_copies = 1
     hisparse_config = vllm_config.attention_config.hisparse_config
@@ -376,14 +379,12 @@ def create_hisparse_layout(
         and vllm_config.kv_transfer_config.has_connector("OffloadingConnector")
     ):
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
-            is_hisparse_offloaded_group,
+            is_offloaded_group,
             use_replicated_offload_layout,
         )
         from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 
-        offloaded_groups = [
-            group for group in groups if is_hisparse_offloaded_group(group)
-        ]
+        offloaded_groups = [group for group in groups if is_offloaded_group(group)]
         # The tier sizes its blocks as build_offloading_config does: one page of
         # every offloaded group, covering the largest group block size.
         offload_block_size = max(group.block_size for group in offloaded_groups)

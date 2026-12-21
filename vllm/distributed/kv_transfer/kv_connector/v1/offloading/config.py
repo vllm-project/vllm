@@ -18,7 +18,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    KVCacheGroupRole,
     KVCacheSpec,
     MLAAttentionSpec,
 )
@@ -36,13 +35,14 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 
-def is_hisparse_offloaded_group(group: "KVCacheGroup") -> bool:
-    """Whether `OffloadingConnector` stores this group under HiSparse.
+def is_offloaded_group(group: "KVCacheGroup") -> bool:
+    """Whether `OffloadingConnector` stores this group.
 
-    HiSparse owns only the host-resident group. A prefix hit also needs the
+    Every transferable prefix-cacheable group is stored, except HiSparse's
+    host-resident group: HiSparse owns that one. Under HiSparse this keeps the
     indexer and every other device-only prefix group (e.g. Mamba state).
     """
-    return group.role is KVCacheGroupRole.HISPARSE_INDEXER or (
+    return (
         group.enable_kv_transfer and group.prefix_cacheable and not group.host_resident
     )
 
@@ -69,12 +69,10 @@ def validate_extra_config(config: OffloadingConfig) -> None:
 
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
-    if kv_cache_config.hisparse_host_num_blocks is None:
-        return kv_cache_config.prefix_cacheable_group_ids
     return tuple(
         group_id
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
-        if is_hisparse_offloaded_group(group)
+        if is_offloaded_group(group)
     )
 
 

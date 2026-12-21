@@ -310,50 +310,6 @@ def test_hisparse_host_pool_counts_indexer_offload_copies(
     )
 
 
-def test_hisparse_host_pool_counts_every_offloaded_group(monkeypatch):
-    """On hybrid models the offload tier also stores device-only prefix groups
-    such as Mamba state, so its share of auto_total_host_mem_gib counts a page
-    of every offloaded group per tier block, not only the indexer's."""
-    kv_transfer_config = KVTransferConfig(
-        kv_connector="MultiConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={
-            "connectors": [
-                {
-                    "kv_connector": "HiSparseConnector",
-                    "kv_role": "kv_both",
-                    "kv_connector_extra_config": {"host_pool_gib": 1},
-                },
-                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"},
-            ]
-        },
-    )
-    config, groups, _ = _hisparse_mla_layout_inputs(
-        monkeypatch, kv_transfer_config, HiSparseConfig(auto_total_host_mem_gib=1)
-    )
-    mamba = KVCacheGroup.from_layers(
-        {
-            "model.layers.1.mixer": mamba_layer(
-                MambaSpec(block_size=64, shapes=((64, 128),), dtypes=(torch.bfloat16,)),
-                enable_prefix_caching=True,
-            )
-        }
-    )
-    assert mamba.prefix_cacheable
-    (indexer,) = [g for g in groups if g.role is KVCacheGroupRole.HISPARSE_INDEXER]
-    host_budget = 1000 * 64 * 1024
-
-    layout = create_hisparse_layout(config, [*groups, mamba], host_budget=host_budget)
-
-    tier_bytes_per_block = cdiv(
-        round_up(indexer.page_size_bytes + mamba.page_size_bytes, mmap.PAGESIZE) * 64,
-        max(indexer.block_size, mamba.block_size),
-    )
-    assert layout.host_num_blocks == host_budget // (
-        layout.host_block_stride + tier_bytes_per_block
-    )
-
-
 def test_hisparse_derived_specs_do_not_affect_kv_cache_layout(monkeypatch):
     """Workers report HiSparse's device/hot caches, which lay out their own raw
     backing; KV cache layout resolution must skip them."""

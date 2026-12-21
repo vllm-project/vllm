@@ -277,13 +277,29 @@ example, a 16-token indexer page packs twice into a Mamba page, giving 32 and
 check. Omit it, or set `blocks_per_chunk` (for example
 `{"blocks_per_chunk": 1}`) so each group keeps its own block size.
 
+Offloading the linear-attention state also brings the offload restrictions for
+Mamba groups:
+
+- `store_trigger='on_preemption'` fails at startup, and
+  `sync_load_budget_bytes` is ignored with a warning (CPU hits load
+  asynchronously).
+- For a fixed `cpu_bytes_to_use`, the tier holds fewer blocks. Each tier slot
+  holds a page of every offloaded group, so on GLM-5.3-Flash it grows from
+  about 1.1 MB (indexer only) to about 41.2 MB. Mamba state is never replicated
+  across TP ranks, so the tier keeps one copy per rank instead of one per host.
+- The tier is useful only if it holds more tokens than the GPU cache. On
+  GLM-5.3-Flash with the default `--gpu-memory-utilization`, a 240 GiB tier
+  held about 2.3M prompt tokens while the GPU held about 12M, so CPU copies
+  were evicted before the GPU ones and nothing could be restored from the tier.
+
 Every prefix hit needs both its host pages and its indexer KV. Without an
 offload tier, a prefix is lost as soon as its indexer blocks are evicted from
 the GPU pool, long before the host pool fills. With
 `hisparse_config.auto_total_host_mem_gib`, vLLM adds an `OffloadingConnector` under prefix
 caching and splits the budget between the HiSparse host pool and the offload
-tier so that both hold the same tokens. The tier's share counts a page of every
-group it offloads, so on hybrid models it includes the linear-attention state.
+tier. The two pools share a byte budget. On hybrid models each stored recurrent
+checkpoint consumes a separate slot per group, so the pools can hold different
+token counts.
 
 An explicit `--kv-transfer-config` is used as written, and `host_pool_gib` on
 `HiSparseConnector` then sizes only the HiSparse host pool. vLLM warns when it
