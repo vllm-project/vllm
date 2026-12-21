@@ -4,7 +4,6 @@
 
 import logging
 import os
-import re
 import uuid
 from dataclasses import replace
 from types import SimpleNamespace
@@ -12,6 +11,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+import regex as re
 import torch
 
 from tests.v1.kv_offload.conftest import make_offloading_config
