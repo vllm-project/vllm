@@ -8,14 +8,16 @@ used for classification and routing.
 
 ### Text-only Models
 
-| Architecture              | ReadStrategy               | Task             | Head              | Example HF Models                          |
-|---------------------------|----------------------------|------------------|-------------------|--------------------------------------------|
-| `ClefFlashForJointSchema` | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                    |
-| `Gemma4ForCausalLM`       | `NextTokenStrategy`        | `generate`       | N/A               | `google/gemma-4-E2B-it`                    |
-| `Gemma4ForSlotDecision`   | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1` |
-| `NemotronForDecision`     | `NemotronDecisionStrategy` | `generate`       | LM head           |                                            |
-| `Qwen3ForCausalLM`        | `NextTokenStrategy`        | `generate`       | N/A               | `Qwen/Qwen3-0.6B`, etc.                    |
-| `Qwen3_5ForSlotDecision`  | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/mammoth-1`                       |
+| Architecture                                     | ReadStrategy               | Task             | Head                         | Example HF Models                                        |
+|--------------------------------------------------|----------------------------|------------------|------------------------------|----------------------------------------------------------|
+| `ClefFlashForJointSchema`                        | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead`            | `Cloudflare/clef-flash`                                  |
+| `Gemma4ForCausalLM`                              | `NextTokenStrategy`        | `generate`       | N/A                          | `google/gemma-4-E2B-it`                                  |
+| `Gemma4ForSlotDecision`                          | `SlotLMStrategy`           | `generate`       | LM head (fp32)               | `baselabs/bison-1`, `baselabs/groundhog-1`               |
+| `NemotronForDecision`                            | `NemotronDecisionStrategy` | `generate`       | LM head                      |                                                          |
+| `Qwen3ForCausalLM`                               | `NextTokenStrategy`        | `generate`       | N/A                          | `Qwen/Qwen3-0.6B`, etc.                                  |
+| `Qwen3_5ForSlotDecision`                         | `SlotLMStrategy`           | `generate`       | LM head (fp32)               | `baselabs/mammoth-1`                                     |
+| `StrandsDeciderForSequenceClassification`        | `StrandsDeciderStrategy`   | `classify`       | Soft-capped linear (`score`) | `StrandsAgents/strands-decider-E2B-gemma4-v2-2611`, etc. |
+| `StrandsDeciderUnifiedForSequenceClassification` | `StrandsDeciderStrategy`   | `classify`       | Soft-capped linear (`score`) | `StrandsAgents/strands-decider-12B-gemma4-v2-2611`       |
 
 ### Multimodal Models
 
@@ -291,9 +293,10 @@ authenticate callers.
 This MVP uses the same label-reading backend as
 [structured decisions](structured_decisions_models.md). It supports generation
 architectures with a registered read strategy, including Qwen, DiffusionGemma,
-and Liquid d1; unsupported models return 501. Each question reads a model's
-label tokens. Usage reports the actual prompt and output tokens across these
-reads, including prefix-cache counters.
+and Liquid d1, and the [Strands Decider](#strands-decider) classification
+models; unsupported models return 501. Each question reads a model's label
+tokens, or a Strands Decider's answer codes. Usage reports the actual prompt
+and output tokens across these reads, including prefix-cache counters.
 
 Probabilities are normalized over the supplied options. `confidence` is the
 winning label's probability over the full vocabulary; it is not calibrated
@@ -458,6 +461,36 @@ vllm serve kakaocorp/kanana-2-v-decide-3b-2611 --trust-remote-code
   token and the assistant turn, and silently give different embeddings.
 - `max_model_len` defaults to the checkpoint's `max_length` (20,480) rather
   than `max_position_embeddings`.
+
+### Strands Decider
+
+The [Strands Decider](https://huggingface.co/StrandsAgents) models are Gemma 4
+checkpoints with an answer-code readout, read under a PrefixLM mask. A state
+token attends to the whole state and to no question token, and a question token
+attends to the state and to the whole question. vLLM detects the checkpoint's
+`decision_config.json` and serves it as a classification model, for example:
+
+```bash
+vllm serve StrandsAgents/strands-decider-E2B-gemma4-v2-2611
+```
+
+- Each question is one read of the prompt the checkpoint's reference runtime
+  (`strands_decider.core.prompt`) writes: the state, then the question, its
+  instructions and one line per option under an answer code. The state and the
+  question are tokenized separately, as the runtime tokenizes them, and the
+  state's token count is the read's `prefix_lm_len`. A question's
+  probabilities are the softmax of its options' code scores.
+- A JSON state, instruction or option description is written as indented
+  JSON, and a string is stripped of surrounding whitespace.
+- A `choice` can have up to 255 options and a `score` up to 10 levels.
+  `instructions` and `chat_template_kwargs` return 400, since the prompt is
+  fixed. On `/v1/systemone` and `/v1/decisions`, media inputs return 400.
+- `/v1/decisions` gives the model the prompt `/v1/systemone` gives it for the
+  same question: its text input is the state, a `predicate` is a `noul`
+  question with the default option descriptions, and a score level is read as
+  `label: description`.
+- `/classify` and `/pooling` return the scores of all 255 codes; only the first
+  codes, one per option, belong to a question.
 
 ### Liquid d1
 

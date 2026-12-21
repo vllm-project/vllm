@@ -23,6 +23,7 @@ import numpy as np
 import regex as re
 import torch
 from PIL import Image
+from tokenizers import Tokenizer
 from transformers import TokenizersBackend
 from transformers.utils import cached_file
 
@@ -55,7 +56,7 @@ from vllm.multimodal.media import (
     VideoMediaIO,
 )
 from vllm.multimodal.processing import cached_encode
-from vllm.outputs import RequestOutput
+from vllm.outputs import PoolingRequestOutput, RequestOutput
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import RawChatParams, TokenizeParams, filter_unset_kwargs
 from vllm.renderers.inputs.preprocess import extract_prompt_components
@@ -67,7 +68,7 @@ from vllm.utils.async_utils import make_async
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
-from . import knowline, slot_prompt
+from . import knowline, slot_prompt, strands_prompt
 from .kanana_images import kanana_fit_image
 from .question_types import (
     LABELS,
@@ -176,6 +177,8 @@ class ReadStrategy(ABC):
     modalities: frozenset[str] = frozenset()
     #: Whether read_joint answers several questions from one canvas.
     joint_reads: bool = False
+    #: Whether /v1/decisions also serves a strategy whose task is not generate.
+    pooling_decisions: ClassVar[bool] = False
     question_types: Mapping[str, QuestionType] = QUESTION_TYPES
 
     def __init__(self, context: ReadContext):
@@ -3106,6 +3109,199 @@ class KnowLineStrategy(ReadStrategy):
         return read
 
 
+class StrandsDeciderStrategy(ReadStrategy):
+    """Strands Decider models. Each question is one classify read of the
+    checkpoint's strands-chat prompt (`strands_prompt`), with the state as the
+    PrefixLM prefix. The score head scores every answer code at the last token,
+    and a question's probabilities are the softmax of its own codes' scores."""
+
+    task = "classify"
+    pooling_decisions = True
+    MAX_SCORE_LEVELS = 10
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        model_config = context.engine_client.model_config
+        decision = model_config.hf_config.decision_config
+        if decision["prompt"] != "strands-chat":
+            raise ValueError(f"unknown decision prompt {decision['prompt']!r}")
+        self.codes: list[str] = decision["codes"]
+        self.max_model_len = model_config.max_model_len
+        renderer = context.online_renderer.renderer
+        if "image" in decision["inputs"] and model_config.supports_multimodal_inputs:
+            self.modalities = frozenset({"image"})
+            info = renderer.get_mm_processor().info
+            #: The checkpoint's soft tokens per image. Every image gets this
+            #: many at most, whatever the server's processor kwargs.
+            self.max_soft_tokens: int = info.get_default_image_soft_tokens()
+        tokenizer = renderer.get_tokenizer()
+        assert isinstance(tokenizer, TokenizersBackend)
+        # A copy, so that turning special-token matching off leaves the
+        # tokenization of other requests alone.
+        self.tokenizer = Tokenizer.from_str(tokenizer.backend_tokenizer.to_str())
+        self.tokenizer.encode_special_tokens = True
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(
+            max_questions=64, max_options=len(self.codes), labeled=False
+        )
+
+    def render_state(self, state: Any) -> str:
+        return strands_prompt.render_content(state)
+
+    def _question(self, q: Question) -> tuple[list[str], list[int]]:
+        """The question's part of the prompt, and the code index of each of
+        `q.options`."""
+        kind = q.type.name
+        if q.raw is None:
+            # A /v1/decisions choice or score, read as on /v1/systemone.
+            kind, criteria = NemotronDecisionPrompt.from_decisions(q)
+            instructions: Any = q.instructions
+        else:
+            instructions, criteria = q.raw
+        order = list(range(len(q.options)))
+        if kind == "noul":
+            # The codes are false, then true, and `q.options` are yes, then no.
+            given = criteria or {}
+            names = list(strands_prompt.NOUL_DEFAULTS)
+            descriptions = [
+                given.get(k, d) for k, d in strands_prompt.NOUL_DEFAULTS.items()
+            ]
+            order = [1, 0]
+        elif kind == "choice":
+            names, descriptions = list(criteria), list(criteria.values())
+        else:
+            if len(criteria) > self.MAX_SCORE_LEVELS:
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: a score has at most "
+                    f"{self.MAX_SCORE_LEVELS} levels for this model"
+                )
+            names, descriptions = [str(i) for i in range(len(criteria))], criteria
+        render = strands_prompt.render_content
+        lines = [
+            strands_prompt.option_line(code, name, render(description))
+            for code, name, description in zip(self.codes, names, descriptions)
+        ]
+        return strands_prompt.question_part(kind, render(instructions), lines), order
+
+    async def _render_media(
+        self, state_ids: list[int], urls: Sequence[str], cache_salt: str | None
+    ) -> MultiModalInput:
+        """The state with each image's placeholder expanded, the images read
+        once for every question of the request."""
+        try:
+            images = await asyncio.gather(*map(self._connector.fetch_image_async, urls))
+        except ValueError as e:
+            raise StructuredDecisionError(f"media: {e}") from e
+        prompt = TokensPrompt(
+            prompt_token_ids=state_ids,
+            multi_modal_data={"image": images},
+            mm_processor_kwargs={"max_soft_tokens": self.max_soft_tokens},
+        )
+        if cache_salt is not None:
+            prompt["cache_salt"] = cache_salt
+        renderer = self.context.online_renderer.renderer
+        try:
+            engine_input = await renderer.process_for_engine_async(prompt, time.time())
+        except ValueError as e:
+            raise StructuredDecisionError(f"media: {e}") from e
+        assert engine_input["type"] == "multimodal"
+        return engine_input
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: str,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
+    ) -> list[QuestionRead]:
+        if instructions or chat_template_kwargs:
+            raise StructuredDecisionError(
+                "this model reads a fixed prompt, so it takes no instructions "
+                "or chat_template_kwargs"
+            )
+        parts = [self._question(q) for q in questions]
+        urls = (media or {}).get("image", ())
+        # /v1/decisions sends its input text unrendered.
+        state_part = strands_prompt.state_part(
+            strands_prompt.render_content(state), len(urls)
+        )
+        # The state and each question are encoded on their own, as the
+        # runtime encodes them, so no token straddles the end of the state.
+        state_ids = strands_prompt.encode(self.tokenizer, state_part)
+        media_input = None
+        if urls:
+            media_input = await self._render_media(state_ids, urls, cache_salt)
+            state_ids = media_input["prompt_token_ids"]
+        prefix_len = len(state_ids)
+        cache_salt = prefix_lm_salt(state_ids, cache_salt)
+        engine_inputs: list[EngineInput] = []
+        prompt_ids: list[list[int]] = []
+        for q, (question_part, _) in zip(questions, parts):
+            ids = state_ids + strands_prompt.encode(self.tokenizer, question_part)
+            if len(ids) > self.max_model_len:
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: the prompt has {len(ids)} tokens, more "
+                    f"than max_model_len={self.max_model_len}; nothing is truncated"
+                )
+            prompt_ids.append(ids)
+            engine_inputs.append(
+                tokens_input(ids, cache_salt=cache_salt)
+                if media_input is None
+                else {**media_input, "prompt_token_ids": ids, "cache_salt": cache_salt}
+            )
+
+        async def classify(n: int, engine_input: EngineInput) -> PoolingRequestOutput:
+            result = None
+            async for result in self.context.engine_client.encode(  # noqa: B007
+                engine_input,
+                PoolingParams(
+                    task="classify",
+                    use_activation=False,
+                    extra_kwargs={PREFIX_LM_LEN: prefix_len},
+                ),
+                f"{request_id}-{n}",
+                lora_request=lora_request,
+                trace_headers=trace_headers,
+                priority=priority,
+            ):
+                pass
+            if result is None:
+                raise ValueError("Failed to score the question")
+            if result.error is not None:
+                raise ValueError(
+                    f"Failed to score the question: {result.error.message}"
+                )
+            return result
+
+        # Gemma 4 is attention-only, so the reads share the state's blocks
+        # without a warm-up read (see `_warm_shared_prefix`).
+        results = await asyncio.gather(
+            *(classify(n, inputs) for n, inputs in enumerate(engine_inputs))
+        )
+        reads = []
+        for (_, order), ids, result in zip(parts, prompt_ids, results):
+            probs = label_softmax(result.outputs.data[: len(order)].tolist())
+            reads.append(
+                QuestionRead(
+                    probs=[probs[i] for i in order],
+                    label_mass=1.0,
+                    argmax_is_label=True,
+                    input_tokens=len(ids),
+                    cached_tokens=result.num_cached_tokens,
+                )
+            )
+        return reads
+
+
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Clef2ForJointSchema": ClefFlashStrategy,
     "ClefFlashForJointSchema": ClefFlashStrategy,
@@ -3123,6 +3319,8 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
     "Qwen3_5MoeForConditionalGeneration": NextTokenStrategy,
     "DiffusionGemmaForBlockDiffusion": DiffusionGemmaCanvasStrategy,
     "NemotronForDecision": NemotronDecisionStrategy,
+    "StrandsDeciderForSequenceClassification": StrandsDeciderStrategy,
+    "StrandsDeciderUnifiedForSequenceClassification": StrandsDeciderStrategy,
 }
 
 
