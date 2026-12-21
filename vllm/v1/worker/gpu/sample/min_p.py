@@ -50,11 +50,14 @@ def apply_min_p(
 ) -> None:
     num_tokens, vocab_size = logits.shape
     BLOCK_SIZE = 1024
+    logits_contig = logits if logits.stride(1) == 1 else logits.contiguous()
     _min_p_kernel[(num_tokens,)](
-        logits,
-        logits.stride(0),
-        expanded_idx_mapping,
-        min_p,
+        logits_contig,
+        logits_contig.stride(0),
+        expanded_idx_mapping.contiguous(),
+        min_p.contiguous(),
         vocab_size,
         BLOCK_SIZE=BLOCK_SIZE,
     )
+    if logits_contig is not logits:
+        logits.copy_(logits_contig)
