@@ -148,7 +148,7 @@ def _norm_quant_spec(
     """
     layout = get_input_scale_layout(linear)
     key = get_input_quant_key(linear, layout)
-    if (key, layout) not in NORM_QUANT:
+    if key is None or (key, layout) not in NORM_QUANT:
         return None
     if key in (kFp8Dynamic128Sym, kMxfp8Dynamic):
         return (key, layout) if linear.input_size_per_partition % 128 == 0 else None

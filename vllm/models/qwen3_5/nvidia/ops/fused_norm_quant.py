@@ -41,7 +41,7 @@ FP8_GROUP_SIZE = 128
 
 # Consumer (input quant key, scale layout) -> (QUANT epilogue, SCALE_LAYOUT).
 # A None layout is the CUDA consumers' 128x4 swizzled convention.
-NORM_QUANT = {
+NORM_QUANT: dict[tuple[QuantKey, ScaleLayout | None], tuple[str, str]] = {
     (kFp8StaticTensorSym, None): ("fp8", "none"),
     (kFp8DynamicTokenSym, None): ("fp8_token", "none"),
     (kFp8Dynamic128Sym, None): ("fp8_group128", "none"),
