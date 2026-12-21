@@ -2295,7 +2295,6 @@ class TieringOffloadingManager(OffloadingManager):
             yield from tier.take_events()
 
     @override
-    @override
     def discard(
         self,
         keys: Collection[OffloadKey],

@@ -246,6 +246,23 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         self._range_load = load_policy == "range_aware"
+        if (
+            vllm_config.kv_transfer_config.enable_kv_checksum
+            and self._range_load
+        ):
+            checksum_children = [
+                type(c).__name__
+                for c in self._connectors
+                if getattr(getattr(c, "connector_scheduler", None), "kv_checksums",
+                           False)
+            ]
+            if len(checksum_children) > 1:
+                raise ValueError(
+                    "MultiConnector with load_policy='range_aware' and "
+                    "enable_kv_checksum=true supports at most one child that "
+                    f"verifies offloaded KV checksums, got: "
+                    f"{', '.join(checksum_children)}"
+                )
         self._scheduler_block_size = None
         if self._range_load:
             self._scheduler_block_size, _ = resolve_kv_cache_block_sizes(
@@ -950,8 +967,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for i in indices:
             on_mismatch = self._connectors[i].get_kv_checksum_mismatch_callback(request)
             if on_mismatch is not None:
-                if len(indices) > 1:
-                    raise ValueError("KV checksums require a single load source")
+                assert len(indices) == 1, (
+                    # Guaranteed by the range_load check in __init__.
+                    "KV checksums require a single load source with "
+                    "range_aware loading"
+                )
                 return on_mismatch
         return None
 
