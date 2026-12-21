@@ -159,6 +159,7 @@ _MAX_LOCAL_MAMBA_TAIL_BLOCKS = 1
 # A WRITE failure is broadcast to every decode DP rank, so ranks that never
 # see the request would otherwise keep its transfer id forever.
 _MAX_UNMATCHED_WRITE_FAILURES = 4096
+_MAX_FINISHED_TRANSFER_IDS = 4096
 
 
 try:
@@ -970,6 +971,9 @@ class MoRIIOConnectorScheduler:
             self.kv_transfer_config, self.mode
         )
         self._allocated_transfer_ids: set[TransferId] = set()
+        # Transfers whose request finished. The decode allocation or release
+        # can still arrive, and nothing would clear it once recorded.
+        self._finished_transfer_ids: OrderedDict[TransferId, None] = OrderedDict()
         # Held transfers: the time after which the prefill stops waiting for
         # the decode allocation (first hold + defer_timeout).
         self._admission_deadlines: dict[TransferId, float] = {}
@@ -2069,8 +2073,12 @@ class MoRIIOConnectorScheduler:
         request_id = request.request_id
         params = request.kv_transfer_params
         if self._wait_for_decode_alloc and params:
-            self._allocated_transfer_ids.discard(params.get("transfer_id"))
-            self._admission_deadlines.pop(params.get("transfer_id"), None)
+            transfer_id = cast(TransferId, params.get("transfer_id"))
+            self._allocated_transfer_ids.discard(transfer_id)
+            self._admission_deadlines.pop(transfer_id, None)
+            self._finished_transfer_ids[transfer_id] = None
+            if len(self._finished_transfer_ids) > _MAX_FINISHED_TRANSFER_IDS:
+                self._finished_transfer_ids.popitem(last=False)
         if (
             self.is_producer
             and request.status == RequestStatus.FINISHED_ABORTED
@@ -2307,7 +2315,10 @@ class MoRIIOConnectorScheduler:
         if self._wait_for_decode_alloc:
             worker_meta = connector_output.kv_connector_worker_meta
             if isinstance(worker_meta, MoRIIOConnectorWorkerMetadata):
-                self._allocated_transfer_ids |= worker_meta.allocated_transfer_ids
+                self._allocated_transfer_ids |= (
+                    worker_meta.allocated_transfer_ids
+                    - self._finished_transfer_ids.keys()
+                )
         incoming = set(connector_output.finished_sending or ())
         now = time.monotonic()
 

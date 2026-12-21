@@ -719,6 +719,7 @@ def test_write_producer_admits_request_after_decode_blocks(wait_for_decode_alloc
         mode=MoRIIOMode.WRITE,
         _wait_for_decode_alloc=wait_for_decode_alloc,
         _allocated_transfer_ids=set(),
+        _finished_transfer_ids=OrderedDict(),
         _admission_deadlines={},
         _defer_timeout=60.0,
         _deferred_send_deadlines={},
@@ -1217,6 +1218,7 @@ def _held_producer_scheduler():
         mode=MoRIIOMode.WRITE,
         _wait_for_decode_alloc=True,
         _allocated_transfer_ids=set(),
+        _finished_transfer_ids=OrderedDict(),
         _admission_deadlines={},
         _defer_timeout=60.0,
         _deferred_send_deadlines={},
@@ -1266,6 +1268,34 @@ def test_decode_release_admits_held_prefill():
     MoRIIOConnectorScheduler.update_connector_output(scheduler, output)
 
     assert get(scheduler, request, 0) == (0, False)
+
+
+def test_decode_release_after_an_aborted_held_prefill_is_not_recorded(write_producer):
+    producer = write_producer
+    connector, worker = producer.connector, producer.worker
+    connector._wait_for_decode_alloc = True
+    vars(worker).update(
+        _wait_for_decode_alloc=True, _failed_read_block_ids_to_zero=set()
+    )
+    worker.moriio_wrapper.new_allocated_transfer_ids = []
+    request = _add_write_request(producer, "tA", num_tokens=_TOKEN_BUDGET)
+    _step(producer)
+    assert "tA" in connector._admission_deadlines
+
+    # The client aborts the held prefill; the decode then aborts its request
+    # too and only now releases the transfer.
+    producer.scheduler.finish_requests(
+        request.request_id, RequestStatus.FINISHED_ABORTED
+    )
+    _decode_releases(producer, "tA")
+    meta = worker.build_connector_worker_meta()
+    assert meta.allocated_transfer_ids == {"tA"}
+    connector.update_connector_output(
+        SimpleNamespace(finished_sending=set(), kv_connector_worker_meta=meta)
+    )
+
+    assert connector._allocated_transfer_ids == set()
+    assert connector._admission_deadlines == {}
 
 
 @pytest.mark.parametrize(
