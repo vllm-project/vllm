@@ -367,7 +367,7 @@ VLLM_EVENMOE_L1_ALGORITHM=ultraep EVENMOE_ULTRAEP_REFRESH_INTERVAL=8 \
 vllm serve deepseek-ai/DeepSeek-V3 \
     --tensor-parallel-size 1 --data-parallel-size 8 --enable-expert-parallel \
     --enable-eplb \
-    --eplb-config '{"policy":"evenmoe","use_async":false,"num_redundant_experts":16,"l2_algorithm":"ultraep+waterfill","log_balancedness":true}'
+    --eplb-config '{"policy":"evenmoe","use_async":false,"num_redundant_experts":16,"l2_algorithm":"ultraep+waterfill","communicator":"pynccl","log_balancedness":true}'
 ```
 
 `use_async` must be `false` with this policy: the balancer plans synchronously on the caller's
@@ -384,7 +384,7 @@ Tuning knobs for the online UltraEP refresh (all read through `vllm.envs`):
 | -------- | ------- | ------- |
 | `EVENMOE_ULTRAEP_REFRESH_INTERVAL` | `64` | Re-solve every N representative batches; `8` is a good production value, `1` maximizes balance at the cost of one refresh per step |
 | `EVENMOE_ULTRAEP_REFRESH_MIN_TOKENS` | `512` | A batch counts as representative when it routes at least this many tokens |
-| `EVENMOE_ULTRAEP_MOVER` | `direct` | How re-solved replica weights move between ranks: `direct` (send/recv over the EPLB communicator), `symm` (torch symmetric memory; one host or a multi-node NVLink fabric), `auto` (symm when every rank agrees it can, otherwise direct) |
+| `EVENMOE_ULTRAEP_MOVER` | `direct` | How re-solved replica weights move between ranks: `direct` (send/recv over the EPLB communicator; set `"communicator":"pynccl"` for it, since `nixl`, the automatic choice where it is installed, and `symm_mem` move whole layers through the staging buffer, which is slower), `symm` (torch symmetric memory; one host or a multi-node NVLink fabric), `auto` (symm when every rank agrees it can, otherwise direct) |
 | `EVENMOE_ULTRAEP_LAGGED_APPLY` | `0` | `1` lands a plan on the layer's next forward, avoiding a per-layer device sync at the price of one step of staleness; worth about +3% at interval 1 on Blackwell-class step times, nothing at interval 8 |
 
 For speculative decoding with a MoE draft, configure both speculative decoding

@@ -538,6 +538,7 @@ class EvenMoeRoutingRuntime:
         self._ultraep_expert_weights: Any = None
         self._ultraep_expert_buffer: Any = None
         self._ultraep_communicator: Any = None
+        self._ultraep_layerwise_comm = False
         self._ultraep_num_local_physical: int | None = None
         # Layers whose EvenMoE-side placement tables have actually been written by
         # a refresh. Allocation of the quota tensor is not the same event: the
@@ -607,10 +608,28 @@ class EvenMoeRoutingRuntime:
 
         from evenmoe.policies.l1 import RefreshGate
 
+        from vllm.distributed.eplb.eplb_communicator import EplbCommunicator
+
         self._ultraep_expert_weights = expert_weights
         self._ultraep_expert_buffer = expert_buffer
         self._ultraep_communicator = communicator
         self._ultraep_num_local_physical = self.num_physical_experts // self.ep_size
+        # A backend that takes a transfer context (NIXL, symmetric memory) works
+        # on one whole layer: it finds rows through the layer's map, and all
+        # ranks meet in its `execute()`. The direct mover posts single rows, and
+        # only on the ranks that have any, so these get the generic mover.
+        self._ultraep_layerwise_comm = (
+            type(communicator).set_transfer_context
+            is not EplbCommunicator.set_transfer_context
+        )
+        if self._ultraep_layerwise_comm and self._ultraep_mover == "direct":
+            logger.warning_once(
+                "UltraEP refresh: %s moves whole layers, so every refreshed layer "
+                "goes through the staging buffer and a host barrier. Set "
+                '"communicator": "pynccl" in --eplb-config to send the changed '
+                "replicas straight into place.",
+                type(communicator).__name__,
+            )
 
         interval = envs.EVENMOE_ULTRAEP_REFRESH_INTERVAL
         self._ultraep_refresh_gate = RefreshGate(interval)
@@ -1338,8 +1357,10 @@ class EvenMoeRoutingRuntime:
             layer_id, old_np, new_np
         ):
             return
-        if self._ultraep_mover in ("auto", "direct") and self._commit_direct(
-            layer_id, old_np, new_np
+        if (
+            self._ultraep_mover in ("auto", "direct")
+            and not self._ultraep_layerwise_comm
+            and self._commit_direct(layer_id, old_np, new_np)
         ):
             return
 
@@ -1349,6 +1370,11 @@ class EvenMoeRoutingRuntime:
         )
 
         assert self._ultraep_num_local_physical is not None
+        if self._ultraep_layerwise_comm and self._ultraep_lagged:
+            # NIXL fills the staging buffer outside this stream, where the copies
+            # out of it for the previous layer may still be queued. Without
+            # lagged apply, reading the plan back has already drained them.
+            torch.accelerator.current_stream().synchronize()
         metadata = move_to_buffer(
             num_local_experts=self._ultraep_num_local_physical,
             old_indices=old_np,

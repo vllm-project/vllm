@@ -20,6 +20,7 @@ import torch
 
 pytest.importorskip("evenmoe")
 
+from vllm.distributed.eplb.eplb_communicator import EplbCommunicator  # noqa: E402
 from vllm.distributed.eplb.eplb_state import (  # noqa: E402
     EplbLayerState,
     compute_logical_maps,
@@ -168,6 +169,90 @@ def test_ultraep_fast_refresh_skips_decode_batches(monkeypatch):
 
     topk_ids = torch.randint(0, NUM_LOGICAL, (NUM_TOKENS, TOPK), dtype=torch.int64)
     rt._ultraep_fast_refresh(0, topk_ids, num_unpadded_tokens=None)
+
+
+class _RowCommunicator(EplbCommunicator):
+    """Posts single rows, as NCCL does: the receiver names the tensors to fill."""
+
+    def __init__(self, weights_by_rank: list[torch.Tensor]) -> None:
+        self._weights_by_rank = [w.clone() for w in weights_by_rank]
+        self._old = _fixed_master_map([0, 1, 2, 3])
+        self.num_executed = 0
+
+    def add_send(self, tensors, dst_rank, expert_id):
+        pass
+
+    def add_recv(self, tensors, src_rank, expert_id):
+        row = self._old.reshape(EP_SIZE, -1)[src_rank].tolist().index(expert_id)
+        for tensor in tensors:
+            tensor.copy_(self._weights_by_rank[src_rank][row])
+
+    def execute(self):
+        self.num_executed += 1
+
+
+class _LayerCommunicator(_RowCommunicator):
+    """Moves one layer at a time, as NIXL does: rows are looked up in the map it
+    was given for the layer, and every rank has to join `execute`."""
+
+    def __init__(self, weights_by_rank: list[torch.Tensor]) -> None:
+        super().__init__(weights_by_rank)
+        self._old = None
+
+    def set_transfer_context(self, old_indices, layer_idx, recv_rows=None):
+        self._old = old_indices
+
+    def execute(self):
+        super().execute()
+        self._old = None
+
+
+def _fixed_master_map(replicas: list[int]) -> np.ndarray:
+    """Every rank holds its own experts in order, then two replica slots; the
+    second one of each rank repeats an expert of the next rank."""
+    masters = np.arange(NUM_LOGICAL).reshape(EP_SIZE, -1)
+    spare = [
+        [expert, int(masters[(rank + 1) % EP_SIZE, 0])]
+        for rank, expert in enumerate(replicas)
+    ]
+    return np.concatenate([masters, np.array(spare)], axis=1).reshape(-1)
+
+
+@pytest.mark.parametrize("communicator_cls", [_RowCommunicator, _LayerCommunicator])
+def test_an_ultraep_refresh_moves_weights_over_any_communicator(communicator_cls):
+    """NIXL is the communicator vLLM picks by itself, and it needs what the
+    framework's own mover gives it: the layer's map before the first receive, and
+    every rank in `execute`, also one with nothing to move. A refresh that posted
+    single rows over it failed on the server's first forward."""
+    num_local = NUM_PHYSICAL // EP_SIZE
+    old = _fixed_master_map([0, 1, 2, 3])
+    # Rank 0 gets an expert of rank 1, and rank 1 one of rank 2. Rank 3 neither
+    # sends nor receives.
+    new = _fixed_master_map([9, 17, 2, 3])
+
+    def _rows(placement: np.ndarray, rank: int) -> torch.Tensor:
+        experts = torch.tensor(placement.reshape(EP_SIZE, -1)[rank])
+        return experts[:, None].expand(-1, 5).to(torch.float32).contiguous()
+
+    before = [_rows(old, rank) for rank in range(EP_SIZE)]
+    for rank in range(EP_SIZE):
+        weight = before[rank].clone()
+        communicator = communicator_cls(before)
+        rt = EvenMoeRoutingRuntime(
+            "ultraep",
+            ep_size=EP_SIZE,
+            ep_rank=rank,
+            num_logical_experts=NUM_LOGICAL,
+            num_physical_experts=NUM_PHYSICAL,
+            physical_to_logical_map=torch.tensor(old)[None],
+            expert_weights=[[weight]],
+            expert_buffer=[torch.full((num_local, 5), -1.0)],
+            communicator=communicator,
+        )
+        rt._commit_placement_weights(0, old, new)
+        assert torch.equal(weight, _rows(new, rank))
+        if communicator_cls is _LayerCommunicator:
+            assert communicator.num_executed == 1
 
 
 def test_current_stage_under_dp_ignores_this_ranks_own_decode_shape(monkeypatch):
