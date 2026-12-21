@@ -1243,8 +1243,18 @@ class Worker(WorkerBase):
             # sizing steps and capture run beside only the null block.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
             # Blocks committed for the steps' prompts would take the memory they
-            # measure, so their KV goes to the null block.
-            with preserve_serving_state(self.model_runner):
+            # measure, so their KV goes to the null block. Not on ROCm DeepEP high
+            # throughput, whose intranode combine can deadlock on the near-identical
+            # hidden states this gives (https://github.com/ROCm/DeepEP/pull/18).
+            kv_to_null_block = not (
+                current_platform.is_rocm()
+                and self.parallel_config.all2all_backend == "deepep_high_throughput"
+            )
+            with (
+                preserve_serving_state(self.model_runner)
+                if kv_to_null_block
+                else nullcontext()
+            ):
                 run_kv_cache_sizing_warmup(
                     self.model_runner, self.execute_model, self.sample_tokens
                 )
@@ -1252,6 +1262,10 @@ class Worker(WorkerBase):
             # hide part of the peak from a later peak - current.
             kv_cache.record_transient_peak()
             active_peak_tracker.reset(peak_tracker_token)
+            if not kv_to_null_block:
+                # The steps' blocks hold garbage: release them so capture runs
+                # beside only the null block.
+                kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
             # Sliding-window attention loads the null block under mask, where a
             # NaN would still propagate: remap it to drop the steps' KV.
             kv_cache.release_physical()
