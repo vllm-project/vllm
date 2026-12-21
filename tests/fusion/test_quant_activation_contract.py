@@ -72,6 +72,7 @@ from vllm.model_executor.layers.fusion.quant_activation import (
     expose_input_quant_key,
     get_input_quant_key,
 )
+from vllm.model_executor.layers.linear import apply_flattened
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
@@ -81,6 +82,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
+    kInt8DynamicTokenSym,
     kNvfp4Dynamic,
 )
 from vllm.platforms import current_platform
@@ -266,6 +268,32 @@ def test_bridge_marks_supporting_and_skips_others():
     layer = torch.nn.Module()
     expose_input_quant_key(layer, unsupported)
     assert get_input_quant_key(layer) is None
+
+
+@pytest.mark.parametrize("batch,seq", [(0, 3), (2, 0), (2, 3)])
+@pytest.mark.parametrize("prequantized", [False, True])
+def test_apply_flattened_preserves_leading_dims(
+    batch: int, seq: int, prequantized: bool
+):
+    """An empty batch or sequence still has a known projection width."""
+    data = torch.arange(batch * seq * 4, dtype=torch.int8).view(batch, seq, 4)
+    scale = torch.full((batch, seq, 1), 0.5)
+    x = data * scale
+    weight = torch.ones(4, 7)
+
+    def project(activation: torch.Tensor | QuantizedActivation) -> torch.Tensor:
+        if isinstance(activation, QuantizedActivation):
+            assert activation.scale.shape == (batch * seq, 1)
+            activation = activation.data * activation.scale
+        assert activation.shape == (batch * seq, 4)
+        return activation @ weight
+
+    if prequantized:
+        qa = QuantizedActivation(data, scale, x.dtype, x.shape, kInt8DynamicTokenSym)
+        actual = apply_flattened(project, qa)
+    else:
+        actual = apply_flattened(project, x)
+    assert torch.equal(actual, x @ weight)
 
 
 def test_as_quantized_activation_validates_key():

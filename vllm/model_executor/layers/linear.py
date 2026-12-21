@@ -247,10 +247,15 @@ def apply_flattened(
     if isinstance(x, QuantizedActivation):
         if len(x.orig_shape) <= 2:
             return fn(x)
-        return fn(x.flatten()).view(*x.orig_shape[:-1], -1)
-    if x.ndim <= 2 or not x.is_contiguous():
-        return fn(x)
-    return fn(x.view(-1, x.shape[-1])).view(*x.shape[:-1], -1)
+        leading_dims = x.orig_shape[:-1]
+        output = fn(x.flatten())
+    else:
+        if x.ndim <= 2 or not x.is_contiguous():
+            return fn(x)
+        leading_dims = x.shape[:-1]
+        output = fn(x.view(-1, x.shape[-1]))
+    # Inferring the output width with -1 is ambiguous for an empty batch.
+    return output.view(*leading_dims, output.size(-1))
 
 
 class LinearBase(PluggableLayer):
