@@ -7041,3 +7041,42 @@ def test_mamba_config_restricts_prefix_cache_retention_interval(
     else:
         with pytest.raises(ValueError, match="must be 0 or None"):
             VllmConfig(model_config=model_config, cache_config=cache_config)
+
+
+@pytest.mark.parametrize(
+    ("archs", "ssm_dtype", "backend", "is_cuda", "is_sm100", "error"),
+    [
+        # Kimi-Linear: a bfloat16 KDA state on any CUDA GPU, nothing else.
+        (["KimiLinearForCausalLM"], "bfloat16", "triton", True, False, None),
+        (["KimiLinearForCausalLM"], "float16", "triton", True, True, "bfloat16"),
+        (["KimiLinearForCausalLM"], "bfloat16", "triton", False, False, "CUDA"),
+        # Other models keep main's rules: float16/int8/fp8 cache, SM100 on Triton.
+        (["NemotronHForCausalLM"], "float16", "triton", True, True, None),
+        (["NemotronHForCausalLM"], "float16", "triton", True, False, "10.0"),
+        (["NemotronHForCausalLM"], "float16", "flashinfer", True, False, None),
+        (["NemotronHForCausalLM"], "float16", "triton", False, False, None),
+        (["NemotronHForCausalLM"], "bfloat16", "triton", True, True, "fp8"),
+    ],
+)
+def test_mamba_stochastic_rounding_validation(
+    archs, ssm_dtype, backend, is_cuda, is_sm100, error
+):
+    from vllm.config.mamba import (
+        MambaBackendEnum,
+        validate_mamba_stochastic_rounding,
+    )
+
+    def validate():
+        validate_mamba_stochastic_rounding(
+            ssm_dtype,
+            MambaBackendEnum[backend.upper()],
+            archs,
+            is_cuda=is_cuda,
+            is_sm100=is_sm100,
+        )
+
+    if error is None:
+        validate()
+    else:
+        with pytest.raises(ValueError, match=error):
+            validate()

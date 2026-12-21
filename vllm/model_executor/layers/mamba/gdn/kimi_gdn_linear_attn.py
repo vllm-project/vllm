@@ -282,6 +282,15 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 f"Got {self.gate_lower_bound}."
             )
         self.use_safe_gate = self.gate_lower_bound is not None
+        # --enable-mamba-cache-stochastic-rounding: decode stores the bf16
+        # recurrent state after every token, and nearest rounding then drops
+        # updates smaller than half an ulp, biasing long generations.
+        self._kda_decode_kwargs: dict[str, bool] = {}
+        if (
+            vllm_config.mamba_config.enable_stochastic_rounding
+            and self.get_state_dtype()[1] == torch.bfloat16
+        ):
+            self._kda_decode_kwargs = {"stochastic_rounding": True}
         additional_config = vllm_config.additional_config
         backend = (
             additional_config.get("kda_prefill_backend", "auto")
@@ -556,6 +565,7 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ssm_state_indices=spec_state_indices_tensor,
                 num_accepted_tokens=num_accepted_tokens,
                 out=spec_out,
+                **self._kda_decode_kwargs,
             )
 
         # ---------- non-spec path (prefill or plain decode) ----------
@@ -673,6 +683,7 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                     lower_bound=self.gate_lower_bound,
                     initial_state=recurrent_state,
                     state_indices=decode_conv_indices,
+                    **self._kda_decode_kwargs,
                 )
 
         # ---------- merge spec and non-spec outputs ----------

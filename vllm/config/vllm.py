@@ -56,6 +56,7 @@ from .mamba import (
     MambaConfig,
     decode_backend_ssm_dtypes,
     prefill_backend_ssm_dtypes,
+    validate_mamba_stochastic_rounding,
 )
 from .model import ModelConfig
 from .model_share import ModelShareConfig
@@ -1933,16 +1934,18 @@ class VllmConfig:
                     self.speculative_config, self.scheduler_config
                 )
 
-        if self.mamba_config.enable_stochastic_rounding and (
-            self.cache_config.mamba_ssm_cache_dtype
-            not in ("float16", *QUANTIZED_MAMBA_SSM_DTYPES)
-        ):
-            raise ValueError(
-                "Stochastic rounding for Mamba cache requires "
-                "the SSM cache to be float16, int8 or fp8. Please set it "
-                "explicitly, e.g. `--mamba-ssm-cache-dtype float16`, or disable "
-                "stochastic rounding by not specifying "
-                "`--enable-mamba-cache-stochastic-rounding`."
+        if self.mamba_config.enable_stochastic_rounding:
+            is_cuda = current_platform.is_cuda()
+            validate_mamba_stochastic_rounding(
+                self.cache_config.mamba_ssm_cache_dtype,
+                self.mamba_config.backend,
+                (
+                    self.model_config.architectures
+                    if self.model_config is not None
+                    else []
+                ),
+                is_cuda=is_cuda,
+                is_sm100=is_cuda and current_platform.is_device_capability_family(100),
             )
 
         if self.quant_config is None and self.model_config is not None:

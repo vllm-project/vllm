@@ -15,6 +15,21 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, next_power_of_2
 
 
+@triton.jit
+def _bf16_stochastic_round(x, seed, offsets):
+    """Round fp32 `x` to bf16 stochastically.
+
+    Adds 16 random bits below the bf16 mantissa and truncates, so `x` rounds
+    up with probability equal to its distance from the lower neighbour. Uses
+    integer ops only (no `cvt.rs`), so it runs on any GPU. NaN is preserved.
+    """
+    rnd = tl.randint(seed, offsets).to(tl.uint32, bitcast=True)
+    bits = x.to(tl.uint32, bitcast=True)
+    bits = (bits + (rnd & 0xFFFF)) & 0xFFFF0000
+    rounded = tl.where(x != x, x, bits.to(tl.float32, bitcast=True))
+    return rounded.to(tl.bfloat16)
+
+
 @triton.heuristics(
     {
         "HAS_DT_BIAS": lambda args: args["dt_bias"] is not None,
@@ -151,6 +166,7 @@ def fused_recurrent_kda_fwd_kernel(
     state_indices,
     num_accepted_tokens,
     lower_bound,
+    rand_seed,
     scale: tl.constexpr,
     N: tl.int64,
     T: tl.int64,
@@ -171,6 +187,7 @@ def fused_recurrent_kda_fwd_kernel(
     APPLY_BETA_SIGMOID: tl.constexpr,
     HAS_DT_BIAS: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    USE_STOCHASTIC_ROUNDING: tl.constexpr,
     num_stages: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
@@ -285,11 +302,19 @@ def fused_recurrent_kda_fwd_kernel(
                 + o_v[:, None] * K
                 + o_k[None, :]
             )
-            tl.store(
-                p_final_state,
-                b_state.to(p_final_state.dtype.element_ty),
-                mask=m_state,
-            )
+            if USE_STOCHASTIC_ROUNDING:
+                rand_offsets = (
+                    final_state_index * stride_state_token
+                    + i_h * V * K
+                    + o_v[:, None] * K
+                    + o_k[None, :]
+                )
+                b_state_store = _bf16_stochastic_round(
+                    b_state, tl.load(rand_seed), rand_offsets
+                )
+            else:
+                b_state_store = b_state.to(p_final_state.dtype.element_ty)
+            tl.store(p_final_state, b_state_store, mask=m_state)
 
         p_q += stride_qkv_token
         p_k += stride_qkv_token
@@ -334,8 +359,13 @@ def fused_recurrent_kda_fwd(
     use_gate_in_kernel: bool = False,
     use_beta_sigmoid_in_kernel: bool = False,
     out: torch.Tensor | None = None,
+    stochastic_rounding: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch recurrent KDA with dense inner dimensions and row strides."""
+    """Launch recurrent KDA with dense inner dimensions and row strides.
+
+    With `stochastic_rounding`, per-token states are written to the bf16
+    cache with stochastic instead of nearest rounding.
+    """
     B, T, H, K = q.shape
     V = v.shape[-1]
     assert B == 1 and k.shape == q.shape
@@ -386,6 +416,11 @@ def fused_recurrent_kda_fwd(
         num_warps = 1
     else:
         BV, num_warps, num_stages = 8, 1, 2
+    if stochastic_rounding and initial_state.dtype != torch.bfloat16:
+        raise ValueError("KDA stochastic rounding requires a bfloat16 state.")
+    rand_seed = (
+        torch.randint(0, 2**32, (1,), device=q.device) if stochastic_rounding else None
+    )
     grid = (cdiv(V, BV) * N * H,)
     fused_recurrent_kda_fwd_kernel[grid](
         q=q,
@@ -401,6 +436,7 @@ def fused_recurrent_kda_fwd(
         state_indices=ssm_state_indices,
         num_accepted_tokens=num_accepted_tokens,
         lower_bound=lower_bound,
+        rand_seed=rand_seed,
         scale=scale,
         N=N,
         T=T,
@@ -419,6 +455,7 @@ def fused_recurrent_kda_fwd(
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
         USE_GATE_IN_KERNEL=use_gate_in_kernel,
         APPLY_BETA_SIGMOID=use_beta_sigmoid_in_kernel,
+        USE_STOCHASTIC_ROUNDING=stochastic_rounding,
         num_warps=num_warps,
         num_stages=num_stages,
         launch_pdl=current_platform.is_arch_support_pdl(),
@@ -441,6 +478,7 @@ def fused_recurrent_kda(
     num_accepted_tokens: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     fuse_gate: bool | None = None,
+    stochastic_rounding: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run recurrent KDA from raw gate and beta inputs.
 
@@ -480,6 +518,7 @@ def fused_recurrent_kda(
         use_gate_in_kernel=fuse_gate,
         use_beta_sigmoid_in_kernel=fuse_gate,
         out=out,
+        stochastic_rounding=stochastic_rounding,
     )
 
 
@@ -494,6 +533,7 @@ def fused_recurrent_kda_packed_decode_kernel(
     state,
     state_indices,
     lower_bound,
+    rand_seed,
     scale: tl.constexpr,
     stride_mixed_token: tl.constexpr,
     stride_g_token: tl.constexpr,
@@ -507,6 +547,7 @@ def fused_recurrent_kda_packed_decode_kernel(
     BV: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_LOWER_BOUND: tl.constexpr,
+    USE_STOCHASTIC_ROUNDING: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
@@ -576,7 +617,21 @@ def fused_recurrent_kda_packed_decode_kernel(
     b_out = tl.sum(b_state * b_q[None, :], axis=1)
 
     tl.store(p_out, b_out.to(p_out.dtype.element_ty), mask=mask_v)
-    tl.store(p_state, b_state.to(p_state.dtype.element_ty), mask=mask_state)
+    if USE_STOCHASTIC_ROUNDING:
+        # Nearest rounding drops updates below half a bf16 ulp; with a decay
+        # close to 1 those losses accumulate over long decodes.
+        rand_offsets = (
+            state_idx * stride_state_token
+            + i_h * V * K
+            + o_v[:, None] * K
+            + o_k[None, :]
+        )
+        b_state_store = _bf16_stochastic_round(
+            b_state, tl.load(rand_seed), rand_offsets
+        )
+    else:
+        b_state_store = b_state.to(p_state.dtype.element_ty)
+    tl.store(p_state, b_state_store, mask=mask_state)
 
 
 def fused_recurrent_kda_packed_decode(
@@ -590,8 +645,13 @@ def fused_recurrent_kda_packed_decode(
     state_indices: torch.Tensor,
     scale: float | None = None,
     out: torch.Tensor | None = None,
+    stochastic_rounding: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run one-token KDA decode directly from packed post-conv QKV."""
+    """Run one-token KDA decode directly from packed post-conv QKV.
+
+    With `stochastic_rounding`, the updated state is written to the bf16
+    cache with stochastic instead of nearest rounding.
+    """
     if mixed_qkv.ndim != 2 or mixed_qkv.stride(-1) != 1:
         raise ValueError("`mixed_qkv` must be 2D and contiguous in its last dim.")
     if raw_g.ndim != 4 or raw_g.shape[0] != 1:
@@ -613,6 +673,8 @@ def fused_recurrent_kda_packed_decode(
         raise ValueError("`A_log` must be contiguous and one-dimensional.")
     if not dt_bias.is_contiguous():
         raise ValueError("`dt_bias` must be contiguous.")
+    if stochastic_rounding and initial_state.dtype != torch.bfloat16:
+        raise ValueError("KDA stochastic rounding requires a bfloat16 state.")
 
     device = mixed_qkv.device
     if any(
@@ -640,6 +702,9 @@ def fused_recurrent_kda_packed_decode(
 
     if out is None:
         out = torch.empty((1, B, H, V), dtype=mixed_qkv.dtype, device=device)
+    rand_seed = (
+        torch.randint(0, 2**32, (1,), device=device) if stochastic_rounding else None
+    )
     grid = (cdiv(V, BV), B * H)
     fused_recurrent_kda_packed_decode_kernel[grid](
         mixed_qkv=mixed_qkv,
@@ -651,6 +716,7 @@ def fused_recurrent_kda_packed_decode(
         state=initial_state,
         state_indices=state_indices,
         lower_bound=lower_bound or 0.0,
+        rand_seed=rand_seed,
         scale=scale,
         stride_mixed_token=mixed_qkv.stride(0),
         stride_g_token=raw_g.stride(1),
@@ -664,6 +730,7 @@ def fused_recurrent_kda_packed_decode(
         BV=BV,
         SOFTPLUS_THRESHOLD=20.0,
         USE_LOWER_BOUND=lower_bound is not None,
+        USE_STOCHASTIC_ROUNDING=stochastic_rounding,
         num_warps=4,
         num_stages=2,
         launch_pdl=current_platform.is_arch_support_pdl(),
