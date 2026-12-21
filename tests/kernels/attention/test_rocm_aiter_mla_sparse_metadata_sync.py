@@ -3,6 +3,7 @@
 
 import contextlib
 import sys
+from dataclasses import asdict
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -27,6 +28,7 @@ if not is_aiter_found_and_supported():
     )
 
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.mla import rocm_aiter_mla_sparse as sparse_mod
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
@@ -319,6 +321,7 @@ def _construct_builder(monkeypatch, impl: SimpleNamespace, cache_dtype: str):
         compilation_config=SimpleNamespace(
             static_forward_context={
                 "layers.0": SimpleNamespace(
+                    **asdict(get_mla_dims(model_config)),
                     impl=impl,
                     kv_cache_dtype=cache_dtype,
                     prefill_backend=None,

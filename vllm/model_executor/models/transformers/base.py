@@ -53,7 +53,6 @@ from vllm.model_executor.layers.attention import (
     EncoderOnlyAttention,
     MLAAttention,
 )
-from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_moe import MoERunner, UnquantizedFusedMoEMethod
 from vllm.model_executor.layers.linear import (
@@ -824,16 +823,14 @@ class Base(
         text_config = self.text_config
         attn_cls = self._get_attn_cls()
 
-        # kv_lora_rank indicates that this is an MLA model
-        if getattr(text_config, "kv_lora_rank", None) is not None:
-            if attn_cls is MLAAttention:
-                text_config._attn_implementation = VLLM_MLA_ATTN_IMPL
-            else:
-                # MLA model not using MLAAttention: recompute head_size for full attn
-                qk_nope_head_dim = getattr(text_config, "qk_nope_head_dim", 0)
-                qk_rope_head_dim = getattr(text_config, "qk_rope_head_dim", 0)
-                if qk_head_dim := qk_nope_head_dim + qk_rope_head_dim:
-                    self.model_config.model_arch_config.head_size = qk_head_dim
+        if attn_cls is MLAAttention:
+            text_config._attn_implementation = VLLM_MLA_ATTN_IMPL
+        elif getattr(text_config, "kv_lora_rank", None) is not None:
+            # MLA model not using MLAAttention: recompute head_size for full attn
+            qk_nope_head_dim = getattr(text_config, "qk_nope_head_dim", 0)
+            qk_rope_head_dim = getattr(text_config, "qk_rope_head_dim", 0)
+            if qk_head_dim := qk_nope_head_dim + qk_rope_head_dim:
+                self.model_config.model_arch_config.head_size = qk_head_dim
 
         logits_soft_cap = getattr(text_config, "attn_logit_softcapping", None)
         layer_types = getattr(text_config, "layer_types", None)
@@ -864,6 +861,9 @@ class Base(
             if (scale := attn_fuser.scale(attn_module)) is None:
                 # Default to Llama scale if AttentionFuser couldn't identify it
                 scale = head_size**-0.5
+            sliding_window = None
+            if layer_types and layer_types[i] == "sliding_attention":
+                sliding_window = text_config.sliding_window
 
             kwargs = dict(
                 num_heads=num_heads,
@@ -883,14 +883,14 @@ class Base(
                         f"Layer {i} ({attn_prefix}) did not fuse as MLA, but the rest "
                         "of the model did, so its latent KV cache cannot be allocated."
                     )
-                dims = get_mla_dims(self.model_config)
                 kwargs.update(
-                    qk_nope_head_dim=dims.qk_nope_head_dim,
-                    qk_rope_head_dim=dims.qk_rope_head_dim,
-                    v_head_dim=dims.v_head_dim,
-                    q_lora_rank=dims.q_lora_rank,
-                    kv_lora_rank=dims.kv_lora_rank,
+                    qk_nope_head_dim=attn_module.qk_nope_head_dim,
+                    qk_rope_head_dim=attn_module.qk_rope_head_dim,
+                    v_head_dim=attn_module.v_head_dim,
+                    q_lora_rank=getattr(attn_module, "q_lora_rank", None),
+                    kv_lora_rank=attn_module.kv_lora_rank,
                     kv_b_proj=attn_module.get_submodule(mla_fuser.kv_b_proj_name),
+                    sliding_window=sliding_window,
                 )
             else:
                 kwargs.update(
@@ -899,11 +899,9 @@ class Base(
                         self.parallel_config, arch_config
                     ),
                     logits_soft_cap=logits_soft_cap,
+                    per_layer_sliding_window=sliding_window,
                 )
 
-                # Handle interleaved sliding window attention
-                if layer_types and layer_types[i] == "sliding_attention":
-                    kwargs["per_layer_sliding_window"] = text_config.sliding_window
                 # Handle attention sinks
                 if (sinks := attn_fuser.sinks(attn_module)) is not None:
                     kwargs["sinks"] = sinks

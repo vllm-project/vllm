@@ -389,12 +389,6 @@ class ModelArchConfigConvertorBase:
         if (per_layer := self.get_per_layer_hf_configs()) is None:
             return self.convert_layer(supports_multimodal)
 
-        if self.is_deepseek_mla():
-            raise NotImplementedError(
-                "Heterogeneous MLA models are not supported: `get_head_size` "
-                "patches the config in place for them, which a per-layer "
-                "conversion would apply to a throwaway copy."
-            )
         # Convert each layer and let the result work out which fields differ.
         # Reading a varying attribute off the global config would raise, so the
         # whole-model config has to be built up from the layers.

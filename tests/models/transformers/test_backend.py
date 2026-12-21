@@ -47,7 +47,7 @@ from vllm.model_executor.model_loader.reload import (
     start_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.transformers import causal
+from vllm.model_executor.models.transformers import base, causal
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
@@ -55,8 +55,9 @@ from vllm.model_executor.models.transformers.causal import (
     stub_base_model,
     to_output_head,
 )
-from vllm.model_executor.models.transformers.fusers import AttentionFuser
+from vllm.model_executor.models.transformers.fusers import AttentionFuser, MLAFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
+from vllm.model_executor.models.transformers.fx_utils import trace
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -965,6 +966,57 @@ def test_attention_dispatch_is_required():
         match="Layer 0 does not dispatch through the Transformers attention interface",
     ):
         Base._create_attention_instances(model)
+
+
+@pytest.mark.parametrize("kv_lora_ranks", [(32, 32), (16, 32)])
+def test_mla_layers_use_their_own_dims(monkeypatch, kv_lora_ranks):
+    """The model-wide config only describes a layer if every layer is the same."""
+    modules, attention_fusers, fusers = {}, {}, {}
+    for i, rank in enumerate(kv_lora_ranks):
+        prefix = f"layers.{i}.self_attn"
+        model = build_model(
+            "deepseek_v3",
+            q_lora_rank=None,
+            kv_lora_rank=rank,
+            qk_nope_head_dim=rank // 2,
+            qk_rope_head_dim=8,
+            v_head_dim=rank // 2,
+        )
+        modules[prefix] = attention = model.get_submodule(prefix)
+        attention_fusers[i] = (prefix, AttentionFuser.match(None, attention))
+        fusers[prefix] = [MLAFuser.match(trace(attention), attention)]
+    text_config = model.config
+    text_config.layer_types = ["full_attention", "sliding_attention"]
+    text_config.sliding_window = 4
+    # Stands in for `MLAAttention`, recording what each layer is built with.
+    monkeypatch.setattr(base, "MLAAttention", SimpleNamespace)
+    stub = SimpleNamespace(
+        text_config=text_config,
+        model_config=SimpleNamespace(
+            hf_text_config=text_config,
+            model_arch_config=[
+                SimpleNamespace(head_size=rank) for rank in kv_lora_ranks
+            ],
+            get_num_attention_heads=lambda parallel_config, arch_config: 4,
+        ),
+        parallel_config=None,
+        cache_config=None,
+        quant_config=None,
+        attention_fusers=attention_fusers,
+        fusers=fusers,
+        get_submodule=modules.__getitem__,
+        _get_attn_cls=lambda: SimpleNamespace,
+        _pp_indices=lambda: (0, 2),
+    )
+
+    Base._create_attention_instances(stub)
+
+    layers = [module.attn for module in modules.values()]
+    assert [
+        (layer.kv_lora_rank, layer.qk_nope_head_dim, layer.v_head_dim)
+        for layer in layers
+    ] == [(rank, rank // 2, rank // 2) for rank in kv_lora_ranks]
+    assert [layer.sliding_window for layer in layers] == [None, 4]
 
 
 @pytest.mark.parametrize("model_type", ATTENTION_MODEL_TYPES)

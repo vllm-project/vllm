@@ -198,29 +198,16 @@ class FA4MLAPrefillKernel(VllmJitKernel["FA4MLAPrefillKernel.CompileKey"]):
     def get_warmup_keys(
         self,
         vllm_config: "VllmConfig",
-        layer_configs: "Sequence[FA4MLALayerConfig] | None" = None,
+        layer_configs: "Sequence[FA4MLALayerConfig]",
     ) -> list[CompileKey]:
         """Compile keys for the model's MLA prefill.
 
         Args:
             vllm_config: Config of the model being warmed.
             layer_configs: Distinct per-layer attention configs (e.g. sliding
-                window layers or a drafter with its own head count). Defaults
-                to the target model's full-attention config.
+                window layers or a drafter with its own head count).
 
         """
-        from vllm.model_executor.layers.attention.mla_attention import (
-            get_mla_dims,
-        )
-
-        mla_dims = get_mla_dims(vllm_config.model_config)
-        qk_head_dim = mla_dims.qk_nope_head_dim + mla_dims.qk_rope_head_dim
-        fa_version = get_flash_attn_version(
-            head_size=qk_head_dim, head_size_v=mla_dims.v_head_dim
-        )
-        if fa_version != 4:
-            return []
-
         dtype = vllm_config.model_config.dtype
         if dtype not in FA4_STANDARD_DTYPES:
             dtype = torch.bfloat16
@@ -234,14 +221,6 @@ class FA4MLAPrefillKernel(VllmJitKernel["FA4MLAPrefillKernel.CompileKey"]):
         num_splits = 1 if envs.VLLM_BATCH_INVARIANT else 0
         if is_sm120 and num_splits != 1:
             return []
-
-        if layer_configs is None:
-            num_heads = vllm_config.model_config.get_num_attention_heads(
-                vllm_config.parallel_config
-            )
-            if num_heads <= 0:
-                return []
-            layer_configs = [FA4MLALayerConfig(num_heads, mla_dims, None)]
 
         layer_rows = zip_inputs(
             *(
@@ -289,7 +268,7 @@ class FA4MLAPrefillKernel(VllmJitKernel["FA4MLAPrefillKernel.CompileKey"]):
             causal=FA4_MLA_PREFILL_CAUSAL_OPTIONS,
             return_lse=FA4_MLA_PREFILL_LSE_OPTIONS,
             num_splits=num_splits,
-            fa_version=fa_version,
+            fa_version=4,
             _when=self._is_valid_warmup_shape_probe,
         )
 

@@ -540,6 +540,25 @@ def test_transformers_heterogeneous_config_is_resolved_per_layer():
     assert [arch[i].total_num_kv_heads for i in range(3)] == [4, 4, 8]
 
 
+def test_heterogeneous_mla_config_is_resolved_per_layer():
+    """An MLA layer caches its own latent, so its rank sizes its KV rows."""
+    hf_config = _HeterogeneousConfig(
+        per_layer={"kv_lora_rank": [512, 512, 256]},
+        num_hidden_layers=3,
+        hidden_size=64,
+        num_attention_heads=8,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
+    )
+
+    arch = ModelArchConfigConvertorBase(hf_config, hf_config).convert()
+
+    assert arch.is_deepseek_mla
+    assert arch.head_size == 576
+    assert [arch[i].head_size for i in range(3)] == [576, 576, 320]
+
+
 def test_heterogeneous_config_varying_nothing_vllm_reads():
     """Transformers prunes nothing for us: the diff has to notice."""
     hf_config = _HeterogeneousConfig(

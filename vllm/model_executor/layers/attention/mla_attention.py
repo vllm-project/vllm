@@ -297,6 +297,7 @@ from vllm.v1.attention.backends.mla.prefill import (
     MLAPrefillBackend,
     get_mla_prefill_backend,
 )
+from vllm.v1.attention.backends.mla.prefill.base import MLADimensions
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
@@ -732,7 +733,12 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         else:
             try:
                 prefill_backend_cls = prefill_backend_cls or get_mla_prefill_backend(
-                    vllm_config
+                    vllm_config,
+                    MLADimensions(
+                        qk_nope_head_dim=self.qk_nope_head_dim,
+                        qk_rope_head_dim=self.qk_rope_head_dim,
+                        v_head_dim=self.v_head_dim,
+                    ),
                 )
             except ValueError:
                 if (
@@ -2298,6 +2304,17 @@ class MLADims:
     qk_rope_head_dim: int
     v_head_dim: int
 
+    @classmethod
+    def from_layer(cls, layer: "MLAAttention") -> "MLADims":
+        """Dims of one layer, which can differ from the whole-model config."""
+        return cls(
+            q_lora_rank=layer.q_lora_rank,
+            kv_lora_rank=layer.kv_lora_rank,
+            qk_nope_head_dim=layer.qk_nope_head_dim,
+            qk_rope_head_dim=layer.qk_rope_head_dim,
+            v_head_dim=layer.v_head_dim,
+        )
+
 
 def get_mla_dims(model_config: ModelConfig) -> MLADims:
     hf_text_config = model_config.hf_text_config
@@ -2861,13 +2878,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         ) or self.model_config.get_num_attention_heads(parallel_config)
         # Hybrid MLA models may use different latent dimensions per KV group.
         layer = ctx[layer_names[0]]
-        self.mla_dims = MLADims(
-            q_lora_rank=layer.q_lora_rank,
-            kv_lora_rank=layer.kv_lora_rank,
-            qk_nope_head_dim=layer.qk_nope_head_dim,
-            qk_rope_head_dim=layer.qk_rope_head_dim,
-            v_head_dim=layer.v_head_dim,
-        )
+        self.mla_dims = MLADims.from_layer(layer)
         self.aot_schedule = current_platform.is_cuda()
 
         prefill_backend_name = layer.prefill_backend.get_name()
