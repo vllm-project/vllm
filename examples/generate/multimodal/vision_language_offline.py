@@ -2216,6 +2216,7 @@ MODELS_SUPPORT_VIT_CUDA_GRAPH = [
     "minicpmv4_vl",
     "paddleocr_vl",
     "phi4_siglip",
+    "eagle2_5",
 ]
 
 

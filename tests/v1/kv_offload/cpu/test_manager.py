@@ -242,8 +242,26 @@ def test_on_step_end_quarantines_a_fatal_store():
     assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
     assert stored_chunk_id in manager._quarantined_chunk_ids
     assert stored_chunk_id not in manager._free_list
-    with pytest.raises(AssertionError, match="quarantined chunks"):
-        manager.reset_cache()
+
+
+def test_reset_cache_keeps_quarantined_chunks_out_of_the_pool():
+    manager = make_cpu_manager(num_chunks=4)
+    trigger = StoreTrigger.ON_COMPUTE
+    fatal, stored = to_keys([1]), to_keys([2])
+    manager.prepare_store(fatal + stored, _EMPTY_REQ_CTX, trigger=trigger)
+    quarantined_chunk_id = manager._policy.get(fatal[0]).chunk_id
+    manager.complete_store(stored, _EMPTY_REQ_CTX, trigger=trigger)
+    manager.quarantine_store(fatal)
+
+    manager.reset_cache()
+
+    assert manager.lookup(stored[0], _EMPTY_REQ_CTX) is LookupResult.MISS
+    new_keys = to_keys([3, 4, 5])
+    assert manager.prepare_store(new_keys, _EMPTY_REQ_CTX, trigger=trigger) is not None
+    chunk_ids = {manager._policy.get(key).chunk_id for key in new_keys}
+    assert len(chunk_ids) == 3
+    assert quarantined_chunk_id not in chunk_ids
+    assert manager._get_num_free_chunks() == 0
 
 
 def test_on_step_end_completes_loads_and_failed_stores():
