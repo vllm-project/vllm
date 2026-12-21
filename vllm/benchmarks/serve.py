@@ -1348,7 +1348,7 @@ async def benchmark(
         counts = Counter(
             str(output.status_code) if output.status_code is not None else "unknown"
             for output in outputs
-            if not output.success
+            if not output.success and not output.cancelled
         )
         failed_by_status = dict(sorted(counts.items()))
         summary = ", ".join(f"{code}={n}" for code, n in failed_by_status.items())

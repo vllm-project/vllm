@@ -110,6 +110,35 @@ def test_cancellation_starts_after_admission_and_leaves_warmups_alone(
         assert "cancelled" not in result and "cancellations" not in result
 
 
+def test_cancelled_requests_excluded_from_failed_by_status(monkeypatch):
+    async def request(request_func_input, session, pbar=None):
+        if request_func_input.prompt == "2":
+            return RequestFuncOutput(
+                success=False, error="HTTP 503", status_code=503, prompt_len=7
+            )
+        started = time.perf_counter()
+        await asyncio.sleep(0.06)
+        return RequestFuncOutput(
+            success=True,
+            start_time=started,
+            latency=time.perf_counter() - started,
+            prompt_len=7,
+            output_tokens=2,
+            ttft=0.01,
+            itl=[0.05],
+        )
+
+    monkeypatch.setitem(serve.ASYNC_REQUEST_FUNCS, "openai", request)
+    for name in ("fetch_spec_decode_metrics", "fetch_diffusion_metrics"):
+        monkeypatch.setattr(serve, name, AsyncMock(return_value=None))
+
+    result = asyncio.run(serve.benchmark(**_benchmark_kwargs()))
+    assert result["failed_by_status"] == {"503": 1}
+    assert result["failed"] == 1
+    assert result["cancelled"] == 2
+    assert result["completed"] == 1
+
+
 def test_cancelled_requests_are_not_failures_or_completed_tokens():
     outputs = [
         RequestFuncOutput(success=True, output_tokens=2, prompt_len=7, latency=1),

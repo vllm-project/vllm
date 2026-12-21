@@ -209,6 +209,7 @@ failures by HTTP status. `--save-result` includes the same counts in
 requiring `--save-detailed`. `unknown` means the client recorded no HTTP status,
 for example after a connection error or an invalid stream. Readiness checks,
 warmups, and probes are excluded. The field is omitted if all requests succeed.
+Requests cancelled by `--cancellation-rate` are not counted.
 
 #### Request Cancellation Workloads
 
