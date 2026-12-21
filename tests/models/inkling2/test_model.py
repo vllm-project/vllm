@@ -205,7 +205,6 @@ def test_tiny_looped_model_decode_matches_prefill(tmp_path, text_overrides):
         assert prefill[token].rank == 1
 
 
-@pytest.mark.skipif(_is_rocm, reason="Sparse conv history is NVIDIA-only")
 @pytest.mark.parametrize(
     ("ubatch_size", "enable_dbo", "enable_caching", "retention_interval", "sparse"),
     [
@@ -232,7 +231,6 @@ def test_short_conv_cache_policy(
         VllmConfig,
         set_current_vllm_config,
     )
-    from vllm.models.inkling.nvidia import sconv_swa_attn
     from vllm.v1.core.single_type_kv_cache_manager import (
         SlidingWindowManager,
         SparseSlidingWindowManager,
@@ -248,18 +246,36 @@ def test_short_conv_cache_policy(
     config.parallel_config.enable_dbo = enable_dbo
     config.cache_config.enable_prefix_caching = enable_caching
     config.cache_config.prefix_cache_retention_interval = retention_interval
-    monkeypatch.setattr(
-        sconv_swa_attn, "get_tensor_model_parallel_world_size", lambda: 1
-    )
     with set_current_vllm_config(config):
-        owner = sconv_swa_attn.InklingConvState(
-            num_kv_heads=2,
-            head_dim=64,
-            hidden_size=128,
-            kernel_size=4,
-            prefix="layer.0.conv_state",
-            sparse_history=True,
-        )
+        if _is_rocm:
+            from vllm.models.inkling.amd import sconv_swa_attn
+            from vllm.models.inkling2.amd import sconv as inkling2_sconv
+
+            for module in (sconv_swa_attn, inkling2_sconv):
+                monkeypatch.setattr(
+                    module, "get_tensor_model_parallel_world_size", lambda: 1
+                )
+            owner = inkling2_sconv.Inkling2ConvState(
+                num_kv_heads=2,
+                head_dim=64,
+                hidden_size=128,
+                kernel_size=4,
+                prefix="layer.0.conv_state",
+            )
+        else:
+            from vllm.models.inkling.nvidia import sconv_swa_attn
+
+            monkeypatch.setattr(
+                sconv_swa_attn, "get_tensor_model_parallel_world_size", lambda: 1
+            )
+            owner = sconv_swa_attn.InklingConvState(
+                num_kv_heads=2,
+                head_dim=64,
+                hidden_size=128,
+                kernel_size=4,
+                prefix="layer.0.conv_state",
+                sparse_history=True,
+            )
     expected = SparseSlidingWindowManager if sparse else SlidingWindowManager
     assert owner.get_kv_cache_config(config).manager_cls is expected
 
