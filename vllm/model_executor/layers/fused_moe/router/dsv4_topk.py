@@ -142,6 +142,8 @@ def dsv4_topk(
     image_sentinel_lo: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     num_tokens, num_experts = gating_output.shape
+    gating_output = gating_output.contiguous()
+    correction_bias = correction_bias.contiguous()
     if is_padding is not None:
         assert is_padding.dtype == torch.bool
         assert is_padding.shape == (num_tokens,)
@@ -155,7 +157,9 @@ def dsv4_topk(
         assert input_ids is not None, "bias_vl routing requires input_ids"
         assert bias_vl.dtype == torch.float32 and bias_vl.is_contiguous()
         assert bias_vl.shape == (num_experts,)
-        assert input_ids.is_contiguous()
+    if has_vl:
+        assert input_ids is not None
+        input_ids = input_ids.contiguous()
     shape = (num_tokens, _TOPK)
     topk_weights = gating_output.new_empty(shape, dtype=torch.float32)
     topk_ids = gating_output.new_empty(shape, dtype=indices_dtype)
