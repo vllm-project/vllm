@@ -6,6 +6,7 @@ import importlib.machinery
 import inspect
 import sys
 import types
+from contextlib import nullcontext
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -1664,24 +1665,27 @@ def _weight_digests(worker) -> dict[str, str]:
 
 
 @pytest.mark.skipif(_fp8_reload_unsupported(), reason="Requires FP8 support")
-def test_weight_update_restarted_after_a_failed_chunk(monkeypatch, vllm_runner):
-    """A trainer whose update fails partway starts a new full update; the model
-    must end up exactly as after a clean reload of the same checkpoint."""
+@pytest.mark.parametrize("chunk_fails", [False, True], ids=["active", "failed"])
+def test_weight_update_restarted_mid_layer(monkeypatch, vllm_runner, chunk_fails):
+    """Restarting after a partial layer must match a clean reload, whether the
+    first chunk succeeded (the update is still active) or failed."""
     monkeypatch.setenv("VLLM_RELOAD_MODE", "layerwise")
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     add_model = "inference-optimization/Qwen3-0.6B-debug-add"
-    path = Path(hf_api().snapshot_download(add_model))
+    path = Path(hf_api().snapshot_download(add_model, allow_patterns="*.safetensors"))
     files = sorted(str(f) for f in path.glob("*.safetensors"))
 
     def checkpoint():
         return safetensors_weights_iterator(files, use_tqdm_on_load=False)
 
-    def fails_after_first_q_proj():
+    def partial_checkpoint():
         # leaves the first qkv_proj with only its q shard buffered
         for name, tensor in checkpoint():
             yield name, tensor
             if name.endswith("q_proj.weight"):
-                raise RuntimeError("trainer lost")
+                if chunk_fails:
+                    raise RuntimeError("trainer lost")
+                return
 
     with vllm_runner(
         model_name="Qwen/Qwen3-0.6B",
@@ -1699,8 +1703,13 @@ def test_weight_update_restarted_after_a_failed_chunk(monkeypatch, vllm_runner):
         llm = runner.llm
         llm.init_weight_transfer_engine({"init_info": {}})
         llm.start_weight_update()
-        with pytest.raises(RuntimeError):
-            llm.update_weights({"update_info": {"weights": fails_after_first_q_proj()}})
+        expected = (
+            pytest.raises(RuntimeError, match="trainer lost")
+            if chunk_fails
+            else nullcontext()
+        )
+        with expected:
+            llm.update_weights({"update_info": {"weights": partial_checkpoint()}})
         llm.start_weight_update()
         llm.update_weights({"update_info": {"weights": checkpoint()}})
         llm.finish_weight_update()
