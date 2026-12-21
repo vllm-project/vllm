@@ -22,8 +22,10 @@ import pytest
 import torch
 
 from tests.v1.kv_offload.tiering.conftest import (
+    make_gdn_offloading_spec,
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
+    run_gdn_cross_tp_promotion,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
 from vllm.v1.kv_offload.base import (
@@ -1642,6 +1644,102 @@ def test_canonical_fs_eviction_and_cross_tp_restart_promotion(tmp_path, manager_
         evict_keys=[key(32), key(33)],
         expected=expected,
     )
+
+
+@pytest.mark.parametrize("writer_tp,reader_tp", [(2, 4), (4, 2)])
+def test_gdn_canonical_fs_cross_tp_promotion(
+    tmp_path, manager_lock, writer_tp, reader_tp
+):
+    """GDN canonical pages stored at one TP are promoted at another TP: the
+    promoted chunk records the writer TP so the GPU load picks that writer's
+    cross-TP copy plan."""
+    chunk_bytes = make_gdn_offloading_spec(writer_tp).kv_bytes_per_chunk
+    expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    expected = ((expected % 251) + 7).to(torch.uint8)
+
+    run_gdn_cross_tp_promotion(
+        make_tier_fn=lambda spec, view, lock: FileSystemTierManager(
+            offloading_spec=spec,
+            parent_ctx=_parent_ctx(view, lock),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            n_read_threads=2,
+            n_write_threads=2,
+        ),
+        alloc_tensor_fn=lambda n, size: _page_aligned_zero_tensor(
+            n, size, torch.uint8
+        ),
+        writer_tp=writer_tp,
+        reader_tp=reader_tp,
+        manager_lock=manager_lock,
+        target_keys=[key(50), key(51)],
+        expected=expected,
+    )
+
+
+def test_gdn_canonical_fs_reports_writer_tp(tmp_path):
+    """Rank-major GDN canonical pages are named by writer TP: a TP4 reader
+    hits the TP2 page and learns its writer TP, then prefers its own TP once
+    it has stored the block itself."""
+    writer_spec = make_gdn_offloading_spec(2)
+    reader_spec = make_gdn_offloading_spec(4)
+    chunk_bytes = writer_spec.kv_bytes_per_chunk
+    assert reader_spec.kv_bytes_per_chunk == chunk_bytes
+    payload = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)
+    payload = ((payload % 249) + 3).to(torch.uint8)
+    keys = [key(60), key(61)]
+
+    writer_tensor = _page_aligned_zero_tensor(2, chunk_bytes, torch.uint8)
+    writer_tensor[:] = payload
+    writer = FileSystemTierManager(
+        offloading_spec=writer_spec,
+        parent_ctx=_parent_ctx(memoryview(writer_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+    )
+    try:
+        writer.submit_store(make_job(1, keys, [0, 1]))
+        (result,) = drain(writer)
+        assert result.success
+        tp2_paths = [writer.file_mapper.get_file_name(k) for k in keys]
+        assert all("_tp2/" in path for path in tp2_paths)
+    finally:
+        writer.shutdown()
+
+    reader_tensor = _page_aligned_zero_tensor(2, chunk_bytes, torch.uint8)
+    reader = FileSystemTierManager(
+        offloading_spec=reader_spec,
+        parent_ctx=_parent_ctx(memoryview(reader_tensor.numpy())),
+        tier_type="fs",
+        root_dir=str(tmp_path),
+        n_read_threads=2,
+        n_write_threads=2,
+    )
+    try:
+        assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
+        reader.submit_load(make_job(2, keys, [1, 0], is_promotion=True))
+        (result,) = drain(reader)
+        assert result.success
+        assert result.source_tps == {k: 2 for k in keys}
+        assert torch.equal(reader_tensor[[1, 0]], payload)
+
+        # Storing at TP4 writes a second, TP4-layout page beside the TP2 one,
+        # and a TP4 load then resolves this engine's own page.
+        reader.submit_store(make_job(3, keys, [0, 1]))
+        (store_result,) = drain(reader)
+        assert store_result.success
+        tp4_paths = [reader.file_mapper.get_file_name(k) for k in keys]
+        assert all("_tp4/" in path for path in tp4_paths)
+        assert set(tp4_paths).isdisjoint(tp2_paths)
+
+        reader.submit_load(make_job(4, keys, [0, 1], is_promotion=True))
+        (result,) = drain(reader)
+        assert result.success
+        assert result.source_tps is None
+    finally:
+        reader.shutdown()
 
 
 @pytest.mark.parametrize(
