@@ -1841,6 +1841,33 @@ def test_thp_region_aligns_base_and_segment_starts(iid, monkeypatch):
 
 def test_thp_worker_and_scheduler_views_share_logical_byte_zero(iid, monkeypatch):
     """A nonzero mmap offset must not shift worker/canonical views into padding."""
+    alignment = 2 << 20
+    monkeypatch.setattr(region_module, "_thp_pmd_size", lambda: alignment)
+    monkeypatch.setattr(
+        region_module,
+        "_enable_thp",
+        lambda _mmap_obj, total_size, offset=0: (offset, total_size),
+    )
+
+    # Force a nonzero _mmap_offset while keeping a legal PMD alignment. If the
+    # OS returns an aligned mapping, shift the address used to compute the
+    # offset (mapping and _base slicing still use the actual mmap address).
+    real_ctypes = region_module.ctypes
+    real_addressof = real_ctypes.addressof
+    addressof_state = {"calls": 0}
+
+    class _CtypesProxy:
+        def __getattr__(self, name):
+            return getattr(real_ctypes, name)
+
+        def addressof(self, obj):
+            address = real_addressof(obj)
+            addressof_state["calls"] += 1
+            if addressof_state["calls"] == 1 and address % alignment == 0:
+                return address + PAGE_SIZE
+            return address
+
+    monkeypatch.setattr(region_module, "ctypes", _CtypesProxy())
     path = f"/dev/shm/vllm_offload_{iid}.mmap"
     kwargs = dict(
         engine_id=iid,
@@ -1853,30 +1880,15 @@ def test_thp_worker_and_scheduler_views_share_logical_byte_zero(iid, monkeypatch
         mmap_path=path,
         use_thp=True,
     )
-    monkeypatch.setattr(
-        region_module,
-        "_enable_thp",
-        lambda _mmap_obj, total_size, offset=0: (offset, total_size),
-    )
-
     scheduler = worker = None
-    for alignment in (6 << 20, 4 << 20, 3 * PAGE_SIZE, 5 * PAGE_SIZE):
-        monkeypatch.setattr(
-            region_module, "_thp_pmd_size", lambda a=alignment: a
-        )
-        scheduler = SharedOffloadRegion(rank=None, **kwargs)
-        worker = SharedOffloadRegion(rank=0, **kwargs)
-        if scheduler._mmap_offset and worker._mmap_offset:
-            break
-        worker.cleanup()
-        scheduler.cleanup()
-        _cleanup_file(path)
-        scheduler = worker = None
-    assert scheduler is not None and worker is not None
-    assert scheduler._mmap_offset != 0
-    assert worker._mmap_offset != 0
-
     try:
+        addressof_state["calls"] = 0
+        scheduler = SharedOffloadRegion(rank=None, **kwargs)
+        addressof_state["calls"] = 0
+        worker = SharedOffloadRegion(rank=0, **kwargs)
+        assert scheduler._mmap_offset != 0
+        assert worker._mmap_offset != 0
+
         worker_view = worker.create_next_worker_view(PAGE_SIZE)
         scheduler_view = scheduler.create_kv_memoryview()
         assert worker_view.data_ptr() == worker.base_tensor.data_ptr()
@@ -1887,8 +1899,10 @@ def test_thp_worker_and_scheduler_views_share_logical_byte_zero(iid, monkeypatch
         canonical_view[0, 0] = 43
         assert scheduler_view[0, 0] == 43
     finally:
-        worker.cleanup()
-        scheduler.cleanup()
+        if worker is not None:
+            worker.cleanup()
+        if scheduler is not None:
+            scheduler.cleanup()
         _cleanup_file(path)
 
 
