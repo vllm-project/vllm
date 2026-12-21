@@ -1,0 +1,536 @@
+# Kimi-K3.1-Pro AgentX C512 (12 nodes / 48 GPUs) on VR NVL72: 2P1D: 2 x DEP8 + DWDP prefill (4 nodes) -> 1 x DP8 x (TP4 = DCP4), EP32 decode (8 nodes).
+# InferenceX submission recipe. Image: <IMAGE built from branch k31-vr-agentx-submission> plus the extra components listed
+# in README.md (Dynamo frontend core, CPU-pinning hook, FlashInfer/cuDNN-FE/Mooncake builds under /opt/k3).
+# Public result (InferenceX AgentX, VR NVL72, 2026-12-07): 70,892 tok/s/GPU, P90 interactivity 269.7 tok/s/user, P90 TTFT 2.12 s, P90 E2EL 10.60 s.
+# Checkpoint: nvidia/Kimi-K3.1-Pro-NVFP4 (NVFP4) at <MODEL_ROOT>/kimi-k3.1-pro-nvfp4; drafter Inferact/Kimi-K3.1-Pro-DSpark at <MODEL_ROOT>/kimi-k3.1-pro-dspark.
+# AL: none here (rejection_sample_method block); the srt driver injects synthetic acceptance at the golden AL from
+# infx/golden_al_distribution/kimi-k3.1-pro__dspark__kimi-k3.1-pro-dspark__probabilistic-block.yaml (k7 3.957).
+# Transport as submitted: NIXL P->D over NVLink (UCX cuda_ipc + MNNVL) and a Mooncake 0.3.14 store whose global
+# segments are EGM-backed host memory reached over NVLink, no RDMA (per-socket egm-* providers):
+#   560 GiB/socket on prefill nodes (516 on the node that hosts the Mooncake master); 560+559 GiB/socket on decode nodes.
+# HBM store slices: 44 GiB per decode GPU (vseg-d) join the same store (see the README, 'HBM store slices').
+schema: 2
+base:
+  name: kimik3.1-fp4-vrnvl72-dynamo-vllm-agentx-mooncake-2xdep8dwdp-dcp4dp8-ep32-2p1d-k7-c512
+  identity:
+    model: {}
+    container: {}  # image: <IMAGE built from branch k31-vr-agentx-submission>
+    frameworks:
+      vllm: k31-vr-agentx-submission (vLLM branch)
+      dynamo: 1.5.0 (wzhao18/dynamo dab7d493a: release/1.5.0 + upstream cherry-picks) + Kimi K3.1 frontend core under /opt/k3 (see the README)
+  dynamo:
+    install: false
+  slurm:
+    time_limit: 04:30:00
+  health_check:
+    max_attempts: 720
+    interval_seconds: 10
+  resources:
+    gpu_type: vrnvl72
+    gpus_per_node: 4
+  services:
+  - name: etcd
+    type: etcd
+    placement:
+      node: infra
+  - name: nats
+    type: nats
+    placement:
+      node: infra
+    options:
+      max_payload_mb: 32
+  - name: mooncake-master
+    type: mooncake-master
+    args:
+    - --default_kv_lease_ttl=5000
+    - --eviction_high_watermark_ratio=0.98
+    - --eviction_ratio=0.02
+    options:
+      store_config:
+        metadata_server: P2PHANDSHAKE
+        global_segment_size: 0
+        local_buffer_size: 4GB
+        protocol: nvlink
+        device_name: ''
+        mode: standalone-store
+        enable_offload: false
+    command:
+    - bash
+    - /opt/k3/bin/mc_exec_0314.sh
+    - mooncake_master
+    - --port=8700
+    - --enable_http_metadata_server=true
+    - --http_metadata_server_port=8701
+    - --rpc_thread_num=16
+    - --enable_metric_reporting=true
+    - --metrics_port=8702
+    env:
+      MC_OVERLAY_DIR: /opt/k3/mooncake-0.3.14
+  - name: egm-p-s0
+    type: generic
+    start: before_workers
+    critical: true
+    placement:
+      node: prefill
+    preamble: &egm_preamble "mkdir -p /tmp/k31-egm && echo IyBPbmUgTW9vbmNha2UgMC4zLjE0IHN0b3JlIHBlciBzb2NrZXQgd2l0aCBhbiBFR00tYmFja2VkIGdsb2JhbCBzZWdtZW50IChwcm90b2NvbCBudmxpbmssIG5vIFJETUEpLgojIGN1TWVtQ3JlYXRlIGZvciB0aGUgRUdNIHBvb2wgZG9lcyBub3QgZXZpY3QgY2xlYW4gcGFnZSBjYWNoZSwgYW5kIHRoZSBtb2RlbCB3ZWlnaHRzIG9uIHRoZSBub2RlLWxvY2FsIG1vZGVsIGRpc2sgY2FuIGZpbGwgYQojIHNvY2tldCdzIG1lbW9yeSB3aXRoIHBhZ2UgY2FjaGUgKGUuZy4gRmlsZVBhZ2VzIDY4MCBHaUIsIE1lbUZyZWUgNiBHaUIpLCBzbyB0aGUgNTAwIEdpQiBwb29sIGZhaWxzIHBhcnQgd2F5CiMgKCJjdU1lbUNyZWF0ZSBmYWlsZWQgd2l0aCBDVURBIHJlc3VsdCAyIikuIEJlZm9yZSBzZXR1cCwgZHJvcCB0aGUgcGFnZSBjYWNoZSBvZiB0aGUgd2VpZ2h0IGZpbGVzIHdpdGgKIyBwb3NpeF9mYWR2aXNlKERPTlRORUVEKSAodXNlciBsZXZlbCwgfjEtMiBzIGZvciAxLjUgVEIpOyB0aGUgd29ya2Vycycgd2VpZ2h0IGxvYWQgaXMgdW5jaGFuZ2VkIChpdCByZWFkcyBOVk1lKS4KaW1wb3J0IGFyZ3BhcnNlLCBvcywgc3lzLCB0aW1lCmltcG9ydCB0b3JjaApmcm9tIG1vb25jYWtlLnN0b3JlIGltcG9ydCBNb29uY2FrZURpc3RyaWJ1dGVkU3RvcmUKCgpkZWYgZHJvcF9wYWdlX2NhY2hlKHJvb3RzKToKICAgIG4sIHQwID0gMCwgdGltZS50aW1lKCkKICAgIGZvciByb290IGluIHJvb3RzOgogICAgICAgIGZvciBkaXJwYXRoLCBfLCBmaWxlcyBpbiBvcy53YWxrKHJvb3QsIGZvbGxvd2xpbmtzPVRydWUpOgogICAgICAgICAgICBmb3IgZiBpbiBmaWxlczoKICAgICAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgICAgICBmZCA9IG9zLm9wZW4ob3MucGF0aC5qb2luKGRpcnBhdGgsIGYpLCBvcy5PX1JET05MWSkKICAgICAgICAgICAgICAgIGV4Y2VwdCBPU0Vycm9yOgogICAgICAgICAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICAgICAgb3MucG9zaXhfZmFkdmlzZShmZCwgMCwgMCwgb3MuUE9TSVhfRkFEVl9ET05UTkVFRCkKICAgICAgICAgICAgICAgICAgICBuICs9IDEKICAgICAgICAgICAgICAgIGZpbmFsbHk6CiAgICAgICAgICAgICAgICAgICAgb3MuY2xvc2UoZmQpCiAgICBwcmludChmImVnbSBwcm92aWRlcjogZHJvcHBlZCBwYWdlIGNhY2hlIG9mIHtufSBmaWxlcyB1bmRlciB7cm9vdHN9IGluIHt0aW1lLnRpbWUoKSAtIHQwOi4xZn1zIiwgZmx1c2g9VHJ1ZSkKCgpwID0gYXJncGFyc2UuQXJndW1lbnRQYXJzZXIoKQpwLmFkZF9hcmd1bWVudCgiLS1tYXN0ZXIiLCByZXF1aXJlZD1UcnVlKQpwLmFkZF9hcmd1bWVudCgiLS1ob3N0bmFtZSIsIHJlcXVpcmVkPVRydWUpCnAuYWRkX2FyZ3VtZW50KCItLXNpemUtZ2liIiwgdHlwZT1pbnQsIHJlcXVpcmVkPVRydWUpCnAuYWRkX2FyZ3VtZW50KCItLW51bWEtbm9kZSIsIHJlcXVpcmVkPVRydWUpCmEgPSBwLnBhcnNlX2FyZ3MoKQpkcm9wX3BhZ2VfY2FjaGUoW2QgZm9yIGQgaW4gKCI8TU9ERUxfUk9PVD4iLCkgaWYgb3MucGF0aC5pc2RpcihkKV0pCnRvcmNoLmN1ZGEuc2V0X2RldmljZSgwKQp0b3JjaC56ZXJvcygxLCBkZXZpY2U9ImN1ZGEiKQpjZmcgPSBkaWN0KGxvY2FsX2hvc3RuYW1lPWEuaG9zdG5hbWUsIG1ldGFkYXRhX3NlcnZlcj0iUDJQSEFORFNIQUtFIiwKICAgICAgICAgICBnbG9iYWxfc2VnbWVudF9zaXplPXN0cihhLnNpemVfZ2liIDw8IDMwKSwgbG9jYWxfYnVmZmVyX3NpemU9c3RyKDE2IDw8IDIwKSwKICAgICAgICAgICBwcm90b2NvbD0ibnZsaW5rIiwgcmRtYV9kZXZpY2VzPSIiLCBtYXN0ZXJfc2VydmVyX2FkZHI9YS5tYXN0ZXIsCiAgICAgICAgICAgZW5hYmxlX2VnbV9zdG9yZV9wb29sPSJ0cnVlIiwgZWdtX251bWFfbm9kZXM9c3RyKGEubnVtYV9ub2RlKSkKCgpkZWYgbm9kZV9tZW0oKToKICAgIG91dCA9IHt9CiAgICB0cnk6CiAgICAgICAgZm9yIGxpbmUgaW4gb3BlbihmIi9zeXMvZGV2aWNlcy9zeXN0ZW0vbm9kZS9ub2Rle2EubnVtYV9ub2RlfS9tZW1pbmZvIik6CiAgICAgICAgICAgIGsgPSBsaW5lLnNwbGl0KCkKICAgICAgICAgICAgaWYga1syXS5yc3RyaXAoIjoiKSBpbiAoIk1lbVRvdGFsIiwgIk1lbUZyZWUiLCAiRmlsZVBhZ2VzIiwgIlNobWVtIiwgIkFub25QYWdlcyIsICJLUmVjbGFpbWFibGUiLCAiU1VucmVjbGFpbSIpOgogICAgICAgICAgICAgICAgb3V0W2tbMl0ucnN0cmlwKCI6IildID0gaW50KGtbM10pID4+IDIwCiAgICBleGNlcHQgT1NFcnJvcjoKICAgICAgICBwYXNzCiAgICByZXR1cm4gIiAiLmpvaW4oZiJ7a309e3Z9R2lCIiBmb3IgaywgdiBpbiBvdXQuaXRlbXMoKSkKCgojIFRoZSBwcmV2aW91cyBqb2Igb24gdGhpcyBub2RlIChvZnRlbiB0aGUgaGVhZCBub2RlKSBjYW4gc3RpbGwgYmUgcmVsZWFzaW5nIGhvc3QgbWVtb3J5IHdoZW4gdGhpcyBqb2Igc3RhcnRzLAojIGxlYXZpbmcgdGhlIHNvY2tldCBhIGZldyBHaUIgc2hvcnQgb2YgdGhlIHBvb2wgKGN1TWVtQ3JlYXRlIENVREEgcmVzdWx0IDIpLiBSZXRyeSB3aXRoIGEgYm91bmRlZCB3YWl0LgphdHRlbXB0cywgd2FpdF9zID0gMjAsIDMwCmZvciBpIGluIHJhbmdlKDEsIGF0dGVtcHRzICsgMSk6CiAgICBwcmludChmImVnbSBwcm92aWRlciBudW1hIHthLm51bWFfbm9kZX0gYXR0ZW1wdCB7aX0ve2F0dGVtcHRzfToge25vZGVfbWVtKCl9IiwgZmx1c2g9VHJ1ZSkKICAgIHN0ID0gTW9vbmNha2VEaXN0cmlidXRlZFN0b3JlKCkKICAgIHQwID0gdGltZS50aW1lKCkKICAgIHJldCA9IHN0LnNldHVwKGNmZykKICAgIHByaW50KCJlZ20gcHJvdmlkZXIgbnVtYSIsIGEubnVtYV9ub2RlLCAic2l6ZSBHaUIiLCBhLnNpemVfZ2liLCAic2V0dXAgcmV0IiwgcmV0LCAiaW4gJS4xZnMiICUgKHRpbWUudGltZSgpIC0gdDApLCBmbHVzaD1UcnVlKQogICAgaWYgcmV0ID09IDA6CiAgICAgICAgYnJlYWsKICAgIGRlbCBzdAogICAgaWYgaSA9PSBhdHRlbXB0czoKICAgICAgICBzeXMuZXhpdCgyKQogICAgdGltZS5zbGVlcCh3YWl0X3MpCiAgICBkcm9wX3BhZ2VfY2FjaGUoW2QgZm9yIGQgaW4gKCI8TU9ERUxfUk9PVD4iLCkgaWYgb3MucGF0aC5pc2RpcihkKV0pCnByaW50KCJFR00gcHJvdmlkZXIgcmVhZHkiLCBmbHVzaD1UcnVlKQp3aGlsZSBUcnVlOgogICAgdGltZS5zbGVlcCg2MCkK | base64 -d > /tmp/k31-egm/egm_provider.py"
+    command:
+    - bash
+    - -c
+    - S=560; if [ "{node_ip}" = "{infra_ip}" ]; then S=516; fi; bash /opt/k3/bin/mc_exec_0314.sh numactl --cpunodebind=0 --membind=0 python3 -u /tmp/k31-egm/egm_provider.py --master '{infra_ip}:8700' --hostname
+      '{node_ip}' --size-gib "$S" --numa-node 0
+    env:
+      MC_OVERLAY_DIR: /opt/k3/mooncake-0.3.14
+      CUDA_VISIBLE_DEVICES: '0'
+      MC_MS_AUTO_DISC: '0'
+      MC_MAX_MR_SIZE: '4294967296'
+      WITH_NVIDIA_PEERMEM: '0'
+    cpus_per_task: 352
+    cpu_bind: none
+    readiness:
+      log:
+        pattern: EGM provider ready
+      timeout_seconds: 900
+  - name: egm-p-s1
+    type: generic
+    start: before_workers
+    critical: true
+    placement:
+      node: prefill
+    preamble: *egm_preamble
+    command:
+    - bash
+    - -c
+    - S=560; if [ "{node_ip}" = "{infra_ip}" ]; then S=516; fi; bash /opt/k3/bin/mc_exec_0314.sh numactl --cpunodebind=1 --membind=1 python3 -u /tmp/k31-egm/egm_provider.py --master '{infra_ip}:8700' --hostname
+      '{node_ip}' --size-gib "$S" --numa-node 1
+    env:
+      MC_OVERLAY_DIR: /opt/k3/mooncake-0.3.14
+      CUDA_VISIBLE_DEVICES: '2'
+      MC_MS_AUTO_DISC: '0'
+      MC_MAX_MR_SIZE: '4294967296'
+      WITH_NVIDIA_PEERMEM: '0'
+    cpus_per_task: 352
+    cpu_bind: none
+    readiness:
+      log:
+        pattern: EGM provider ready
+      timeout_seconds: 900
+  - name: egm-d-s0
+    type: generic
+    start: before_workers
+    critical: true
+    placement:
+      node: decode
+    preamble: *egm_preamble
+    command:
+    - bash
+    - /opt/k3/bin/mc_exec_0314.sh
+    - numactl
+    - --cpunodebind=0
+    - --membind=0
+    - python3
+    - -u
+    - /tmp/k31-egm/egm_provider.py
+    - --master
+    - '{infra_ip}:8700'
+    - --hostname
+    - '{node_ip}'
+    - --size-gib
+    - '560'
+    - --numa-node
+    - '0'
+    env:
+      MC_OVERLAY_DIR: /opt/k3/mooncake-0.3.14
+      CUDA_VISIBLE_DEVICES: '0'
+      MC_MS_AUTO_DISC: '0'
+      MC_MAX_MR_SIZE: '4294967296'
+      WITH_NVIDIA_PEERMEM: '0'
+    cpus_per_task: 352
+    cpu_bind: none
+    readiness:
+      log:
+        pattern: EGM provider ready
+      timeout_seconds: 900
+  - name: egm-d-s1
+    type: generic
+    start: before_workers
+    critical: true
+    placement:
+      node: decode
+    preamble: *egm_preamble
+    command:
+    - bash
+    - /opt/k3/bin/mc_exec_0314.sh
+    - numactl
+    - --cpunodebind=1
+    - --membind=1
+    - python3
+    - -u
+    - /tmp/k31-egm/egm_provider.py
+    - --master
+    - '{infra_ip}:8700'
+    - --hostname
+    - '{node_ip}'
+    - --size-gib
+    - '559'
+    - --numa-node
+    - '1'
+    env:
+      MC_OVERLAY_DIR: /opt/k3/mooncake-0.3.14
+      CUDA_VISIBLE_DEVICES: '2'
+      MC_MS_AUTO_DISC: '0'
+      MC_MAX_MR_SIZE: '4294967296'
+      WITH_NVIDIA_PEERMEM: '0'
+    cpus_per_task: 352
+    cpu_bind: none
+    readiness:
+      log:
+        pattern: EGM provider ready
+      timeout_seconds: 900
+  - name: vseg-d
+    type: generic
+    start: before_workers
+    placement:
+      node: decode
+    readiness:
+      log:
+        pattern: 'VSEG-READY decode '
+      timeout_seconds: 660
+      interval_seconds: 5
+    command:
+    - bash
+    - /opt/k3/bin/mc_exec_0314.sh
+    - bash
+    - /tmp/k31-vseg/vseg_nvl.sh
+    cpu_bind: none
+    env:
+      K31_VRAM_SEGMENT_GB_D: '44'
+      VSEG_GB: '44'
+      VSEG_ROLE: decode
+      VSEG_MASTER: '{infra_ip}:8700'
+      VSEG_ADMIN: '{infra_ip}:8702'
+      VSEG_HOST: '{node_ip}'
+      VSEG_INDEX: '{index}'
+      VSEG_GMU_BASE: '1.0'
+      VSEG_GMU: '1.0'
+      VSEG_TOTAL_GIB: '278.54'
+      VSEG_IDLE_GIB: '45.0'
+      VSEG_SHIM: /tmp/k31-vseg/vramshim_fab.so
+      VSEG_OUT: /logs/vseg
+      MC_MS_AUTO_DISC: '0'
+    preamble: mkdir -p /tmp/k31-vseg && echo IyEvdXNyL2Jpbi9lbnYgYmFzaAojIHZzZWdfbnZsLnNoOiB0aGUgSEJNLXNsaWNlIHN0b3JlIHNlcnZpY2UuIE9uZSBzdGFuZGFsb25lIE1vb25jYWtlIDAuMy4xNCBtb29uY2FrZV9jbGllbnQgcGVyIEdQVSB3aXRoCiMgTERfUFJFTE9BRD12cmFtc2hpbV9mYWIuc28sIHNvIGl0cyBnbG9iYWwgc2VnbWVudCAoVlNFR19HQiBHaUIpIGlzIHRoYXQgR1BVJ3MgSEJNOgojICAgLSBwcm90b2NvbCBudmxpbmsgKE1OTlZMIGZhYnJpYywgbGlrZSB0aGUgRUdNIHByb3ZpZGVycyksIHNvIG5vIE5JQyBhbGxvd2xpc3QgLyAtLWRldmljZV9uYW1lcyBhbmQKIyAgICAgTUNfTVNfQVVUT19ESVNDPTA7CiMgICAtIHRoZSBzaGltIGFsbG9jYXRlcyB3aXRoIGN1TWVtQ3JlYXRlKEZBQlJJQykgKHRoZSBOVkxpbmsgdHJhbnNwb3J0IHJlZ2lzdGVycyBvbmx5IHN1Y2ggbWVtb3J5KSwgYW5kIGlzIGJ1aWx0IGZyb20KIyAgICAgc291cmNlIGluIHRoZSBzZXJ2aWNlIHByZWFtYmxlIChnY2MgKyBDVURBIGhlYWRlcnMgaW4gdGhlIGltYWdlKSBpbnRvIC90bXAvazMxLXZzZWcuCiMgRmFpbHMgdGhlIHNlcnZpY2UgKGFuZCBzbyB0aGUgcnVuKSBpZiBhIHNoaW0gY2h1bmsgaXMgc2tpcHBlZCBieSB0aGUgTlZMaW5rIHRyYW5zcG9ydCwgb3IgdW5sZXNzIGV2ZXJ5IEdQVSBzaG93cyAnVlJBTVNISU0gZmFicmljIGFsbG9jIHNpemU9JyBzdW1taW5nIHRvIFZTRUdfR0IgR2lCLCBhCiMgJ01vdW50aW5nIHNlZ21lbnQnIGxpbmUgYW5kIG5vIEZBSUxFRCBsaW5lLCBhbmQgdGhlIG1hc3RlciAvbWV0cmljcyBzaG93cyB0aGlzIGhvc3QncwojIG4gc2xpY2Ugc2VnbWVudHMgYXQgVlNFR19HQiAobnZsaW5rIHNlZ21lbnRzIGFyZSBuYW1lZCA8aXA+Ojx0cmFuc2Zlci1lbmdpbmUgcG9ydD4pLiBQcmludHMKIyAnVlNFRy1SRUFEWSA8cm9sZT4gPGhvc3Q+IGdwdXM9PG4+IGdiPTxWU0VHX0dCPicgKHJlYWRpbmVzcyksIHRoZW4gbW9uaXRvcnMuIFBsYWluIGJhc2gsIG5vIHNpZ25hbCBoYW5kbGVycy4KIyBPbiBhbnkgZmFpbHVyZSB0aGUgY2xpZW50cyBhcmUgc3RvcHBlZCBieSByZWNvcmRlZCBQSUQgYmVmb3JlIHRoZSBzZXJ2aWNlIGV4aXRzICh0aGUgc2VydmljZSBpcyBjcml0aWNhbCkuCnNldCAtdW8gcGlwZWZhaWwKZ2I9JHtWU0VHX0dCOj99IHJvbGU9JHtWU0VHX1JPTEU6P30gbWFzdGVyPSR7VlNFR19NQVNURVI6P30gaG9zdD0ke1ZTRUdfSE9TVDo/fSBhZG1pbj0ke1ZTRUdfQURNSU46LX0KYmFzZT0ke1ZTRUdfR01VX0JBU0U6P30gZ211PSR7VlNFR19HTVU6P30gdG90PSR7VlNFR19UT1RBTF9HSUI6LTI3OC41NH0gaWRsZT0ke1ZTRUdfSURMRV9HSUI6LTB9CmdwdXM9JHtWU0VHX0dQVVM6LTAsMSwyLDN9IHBvcnQwPSR7VlNFR19QT1JUMDotNTAwNjB9CnNoaW09JHtWU0VHX1NISU06LS90bXAvazMxLXZzZWcvdnJhbXNoaW1fZmFiLnNvfSBvdXQ9JHtWU0VHX09VVDotL2xvZ3MvdnNlZ30KbWtkaXIgLXAgIiRvdXQiOyBobj0kKGhvc3RuYW1lIC1zKQpsb2coKSB7IGVjaG8gIlt2c2VnICRyb2xlICRobiAkKGRhdGUgJyslRiAlVCcpXSAkKiI7IH0KcGlkcz0oKSAgICMgY2xpZW50IFBJRHM7IGZhaWwoKSBzdG9wcyB0aGVtIHNvIGEgZmFpbGVkIHNlcnZpY2UgbGVhdmVzIG5vIG1vdW50ZWQtYnV0LXVucmVhZGFibGUgc2VnbWVudCBpbiB0aGUgbWFzdGVyCmZhaWwoKSB7CiAgICBsb2cgIkZBSUwgJCoiCiAgICBmb3IgcCBpbiAke3BpZHNbQF0rIiR7cGlkc1tAXX0ifTsgZG8ga2lsbCAiJHAiIDI+IC9kZXYvbnVsbCAmJiBsb2cgInN0b3BwZWQgY2xpZW50ICRwIjsgZG9uZQogICAgZm9yIHAgaW4gJHtwaWRzW0BdKyIke3BpZHNbQF19In07IGRvIHdhaXQgIiRwIiAyPiAvZGV2L251bGw7IGRvbmUKICAgIGZvciBmIGluICIkb3V0Ii9jbGllbnQtIiRobiItZyoubG9nOyBkbyBbIC1mICIkZiIgXSAmJiB7IGVjaG8gIj09ICRmIjsgdGFpbCAtMTUgIiRmIjsgfTsgZG9uZQogICAgZXhpdCAxCn0KW1sgJGdiID1+IF5bMC05XSskIF1dICYmICgoZ2IgPiAwKSkgfHwgZmFpbCAiVlNFR19HQj0kZ2IgbXVzdCBiZSBhIHBvc2l0aXZlIGludGVnZXIgKEdpQikiCndhbnQ9JChweXRob24zIC1jICJpbXBvcnQgbWF0aCxzeXM7YixnLHQsaD1mbG9hdChzeXMuYXJndlsxXSksaW50KHN5cy5hcmd2WzJdKSxmbG9hdChzeXMuYXJndlszXSksZmxvYXQoc3lzLmFyZ3ZbNF0pO3ByaW50KCclLjRmJyUobWF0aC5mbG9vcigoYi1tYXgoMC4wLGcrMS1oKS90KSoxZTQpLzFlNCkpIiAiJGJhc2UiICIkZ2IiICIkdG90IiAiJGlkbGUiKQpbWyAkd2FudCA9PSAiJChwcmludGYgJyUuNGYnICIkZ211IikiIF1dIHx8IGZhaWwgImdtdSBkcmlmdDogcmVuZGVyZWQgJGdtdSwga25vYiAkZ2IgR2lCIG9uIGJhc2UgJGJhc2UgKGlkbGUgY3JlZGl0ICRpZGxlKSBnaXZlcyAkd2FudCIKaGF2ZT0kKG52aWRpYS1zbWkgLS1xdWVyeS1ncHU9bWVtb3J5LnVzZWQsbWVtb3J5LmZyZWUgLS1mb3JtYXQ9Y3N2LG5vaGVhZGVyLG5vdW5pdHMgLWkgMCAyPiAvZGV2L251bGwgfCBoZWFkIC0xIHwgYXdrIC1GJywgKicgJ3twcmludCAkMSArICQyfScpCltbICRoYXZlID1+IF5bMC05XSskIF1dICYmIHB5dGhvbjMgLWMgImltcG9ydCBzeXM7IHN5cy5leGl0KDAgaWYgYWJzKGludChzeXMuYXJndlsxXSkvMTAyNC1mbG9hdChzeXMuYXJndlsyXSkpPDAuNSBlbHNlIDEpIiAiJGhhdmUiICIkdG90IiBcCiAgICB8fCBmYWlsICJHUFUgbWVtb3J5ICR7aGF2ZX0gTWlCICE9IFZTRUdfVE9UQUxfR0lCICR0b3QgKHNsaWNlL2dtdSBkZXJpdmF0aW9uIGFzc3VtZXMgdGhlIFZSMjAwIEdQVSBtZW1vcnkgc2l6ZSkiClsgLWYgIiRzaGltIiBdIHx8IGZhaWwgIm5vIHNoaW0gJHNoaW0iCmxvZyAia25vYiAke2difSBHaUIvR1BVLCBnbXUgJGdtdSAoYmFzZSAkYmFzZSksIHNoaW0gJChtZDVzdW0gIiRzaGltIiB8IGN1dCAtYzEtOCksIG1hc3RlciAkbWFzdGVyLCBwcm90b2NvbCBudmxpbmsiCmV4cG9ydCBNQ19TTElDRV9TSVpFPSR7TUNfU0xJQ0VfU0laRTotMTA0ODU3Nn0gTUNfTUFYX01SX1NJWkU9JHtNQ19NQVhfTVJfU0laRTotNDI5NDk2NzI5Nn0gV0lUSF9OVklESUFfUEVFUk1FTT0wIE1DX01TX0FVVE9fRElTQz0wCklGUz0sIHJlYWQgLXIgLWEgR0wgPDw8ICIkZ3B1cyIKZm9yIGkgaW4gIiR7R0xbQF19IjsgZG8KICAgIGJ1cz0kKG52aWRpYS1zbWkgLS1xdWVyeS1ncHU9cGNpLmJ1c19pZCAtLWZvcm1hdD1jc3Ysbm9oZWFkZXIgLWkgIiRpIiB8IHRyICdBLVonICdhLXonIHwgc2VkICdzL15bMC05YS1mXVx7NFx9XChbMC05YS1mXVx7NFx9OlwpL1wxLycpCiAgICBubj0kKGNhdCAiL3N5cy9idXMvcGNpL2RldmljZXMvJHtidXN9L251bWFfbm9kZSIgMj4gL2Rldi9udWxsKQogICAgW1sgJG5uID1+IF5bMC05XSskIF1dIHx8IG5uPTAKICAgIExEX1BSRUxPQUQ9JHNoaW0gQ1VEQV9WSVNJQkxFX0RFVklDRVM9JGkgbnVtYWN0bCAtLW1lbWJpbmQ9IiRubiIgbW9vbmNha2VfY2xpZW50IC0tbWFzdGVyX3NlcnZlcl9hZGRyZXNzPSIkbWFzdGVyIiBcCiAgICAgICAgLS1tZXRhZGF0YV9zZXJ2ZXI9UDJQSEFORFNIQUtFIC0tZ2xvYmFsX3NlZ21lbnRfc2l6ZT0iJHtnYn1HQiIgLS1sb2NhbF9idWZmZXJfc2l6ZT0yNTZNQiAtLXByb3RvY29sPW52bGluayBcCiAgICAgICAgLS1kZXZpY2VfbmFtZXM9IiIgLS1ob3N0PSIkaG9zdCIgLS1wb3J0PSQoKHBvcnQwICsgaSkpIC0tdGhyZWFkcz0yIC0tbG9ndG9zdGRlcnIgPiAiJG91dC9jbGllbnQtJGhuLWckaS5sb2ciIDI+JjEgJgogICAgcGlkcys9KCQhKQogICAgbG9nICJHUFUgJGkgbnVtYSAkbm4gcG9ydCAkKChwb3J0MCArIGkpKSBwaWQgJCEiCmRvbmUKbmVlZD0kKChnYiAqIDEwNzM3NDE4MjQpKTsgcmVhZHk9MApmb3IgKCh0ID0gMDsgdCA8IDYwMDsgdCArPSA1KSk7IGRvCiAgICBzbGVlcCA1CiAgICBmb3IgcCBpbiAiJHtwaWRzW0BdfSI7IGRvIGtpbGwgLTAgIiRwIiAyPiAvZGV2L251bGwgfHwgZmFpbCAiY2xpZW50ICRwIGV4aXRlZCBiZWZvcmUgbW91bnRpbmciOyBkb25lCiAgICBncmVwIC1xICJWUkFNU0hJTSBmYWJyaWMgYWxsb2MgRkFJTEVEXHxGYWlsZWQgdG8gbW91bnQgc2VnbWVudFx8TW91bnRTZWdtZW50QW5kR2V0SWQgZmFpbGVkXHxjdU1lbUV4cG9ydFRvU2hhcmVhYmxlSGFuZGxlIGZhaWxlZCIgIiRvdXQiL2NsaWVudC0iJGhuIi1nKi5sb2cgJiYgZmFpbCAiYWxsb2MvbW91bnQvcmVnaXN0ZXIgZmFpbGVkIgogICAgZm9yIGYgaW4gIiRvdXQiL2NsaWVudC0iJGhuIi1nKi5sb2c7IGRvICAgIyBhIHNoaW0gY2h1bmsgdGhlIE5WTGluayB0cmFuc3BvcnQgc2tpcHBlZCB3b3VsZCBtb3VudCBidXQgbmV2ZXIgYmUgcmVhZGFibGUKICAgICAgICBmb3IgYSBpbiAkKGdyZXAgLW8gIlZSQU1TSElNIGZhYnJpYyBhbGxvYyBzaXplPVswLTldKiBtYXBwZWQ9WzAtOV0qIGRldj1bMC05LV0qIHB0cj0weFswLTlhLWZdKiIgIiRmIiB8IHNlZCAncy8uKnB0cj0vLycpOyBkbwogICAgICAgICAgICBncmVwIC1xICJNZW1vcnkgcmVnaW9uICRhIGlzIG5vdCBhbGxvY2F0ZWQgYnkgY3VNZW1DcmVhdGUiICIkZiIgJiYgZmFpbCAic2VnbWVudCBjaHVuayAkYSBub3QgcmVnaXN0ZXJlZCB3aXRoIHRoZSBOVkxpbmsgdHJhbnNwb3J0ICgkZikiCiAgICAgICAgZG9uZQogICAgZG9uZQogICAgb2s9MAogICAgZm9yIGkgaW4gIiR7R0xbQF19IjsgZG8KICAgICAgICBmPSRvdXQvY2xpZW50LSRobi1nJGkubG9nCiAgICAgICAgcz0kKGdyZXAgLW8gIlZSQU1TSElNIGZhYnJpYyBhbGxvYyBzaXplPVswLTldKiIgIiRmIiB8IGF3ayAtRj0gJ3tzICs9ICQyfSBFTkQge3ByaW50IHMgKyAwfScpCiAgICAgICAgZ3JlcCAtcSAiTW91bnRpbmcgc2VnbWVudCIgIiRmIiAmJiAoKHMgPT0gbmVlZCkpICYmIG9rPSQoKG9rICsgMSkpCiAgICBkb25lCiAgICAoKG9rID09ICR7I0dMW0BdfSkpIHx8IGNvbnRpbnVlCiAgICBpZiBbWyAtbiAkYWRtaW4gXV07IHRoZW4KICAgICAgICBuPSQoY3VybCAtcyAtbSA1ICJodHRwOi8vJGFkbWluL21ldHJpY3MiIHwgZ3JlcCAtYyAiXnNlZ21lbnRfdG90YWxfY2FwYWNpdHlfYnl0ZXN7c2VnbWVudD1cIiRob3N0OlswLTldKlwifSAkbmVlZCQiKQogICAgICAgICgobiA+PSAkeyNHTFtAXX0pKSB8fCB7ICgodCA+PSAxMjApKSAmJiBsb2cgIm1hc3RlciBsaXN0cyAkbiBvZiAkeyNHTFtAXX0gKHdhaXRpbmcpIjsgY29udGludWU7IH0KICAgIGZpCiAgICByZWFkeT0xOyBicmVhawpkb25lCigocmVhZHkpKSB8fCBmYWlsICJub3QgbW91bnRlZCBhZnRlciA2MDAgcyAoRklSRVM6IG5lZWQgJ1ZSQU1TSElNIGZhYnJpYyBhbGxvYyBzaXplPScgc3VtICRuZWVkIEIgKyAnTW91bnRpbmcgc2VnbWVudCcgcGVyIEdQVSkiCmZvciBpIGluICIke0dMW0BdfSI7IGRvIGVjaG8gIkZJUkVTIHZzZWcgcm9sZT0kcm9sZSBob3N0PSRobiBncHU9JGkgc2hpbV9ieXRlcz0kbmVlZCBtb3VudD1vayI7IGRvbmUKZWNobyAiVlNFRy1SRUFEWSAkcm9sZSAkaG4gZ3B1cz0keyNHTFtAXX0gZ2I9JGdiIGdtdT0kZ211ICQoZGF0ZSArJXMpIgpjc3Y9JG91dC9tb24tJGhuLmNzdjsgZWNobyAidHMsZ3B1X3VzZWRfbWliLGNsaWVudF9yc3Nfa2IiID4gIiRjc3YiCndoaWxlIDo7IGRvCiAgICByc3M9MDsgZm9yIHAgaW4gIiR7cGlkc1tAXX0iOyBkbyByPSQoYXdrICckMSA9PSAiVm1SU1M6IiB7cHJpbnQgJDJ9JyAiL3Byb2MvJHAvc3RhdHVzIiAyPiAvZGV2L251bGwpOyByc3M9JCgocnNzICsgJHtyOi0wfSkpOyBkb25lCiAgICBlY2hvICIkKGRhdGUgKyVzKSwkKG52aWRpYS1zbWkgLS1xdWVyeS1ncHU9bWVtb3J5LnVzZWQgLS1mb3JtYXQ9Y3N2LG5vaGVhZGVyLG5vdW5pdHMgfCB0ciAnXG4nICc7JyksJHJzcyIgPj4gIiRjc3YiCiAgICBmb3IgcCBpbiAiJHtwaWRzW0BdfSI7IGRvIGtpbGwgLTAgIiRwIiAyPiAvZGV2L251bGwgfHwgbG9nICJXQVJOSU5HIGNsaWVudCAkcCBleGl0ZWQiOyBkb25lCiAgICBzbGVlcCAzMApkb25lCg==
+      | base64 -d > /tmp/k31-vseg/vseg_nvl.sh && echo Ly8gdnJhbXNoaW1fZmFiLmM6IGFuIExEX1BSRUxPQUQgc2hpbSB0aGF0IHNlcnZlcyB0aGUKLy8gTW9vbmNha2UgMC4zLjE0IGNsaWVudCdzIGdsb2JhbC1zZWdtZW50IGNodW5rcyAoYWxpZ25lZF9hbGxvYyAvIHBvc2l4X21lbWFsaWduID49IFZSQU1TSElNX01JTl9CWVRFUywgZGVmYXVsdCAxIEdpQikKLy8gZnJvbSB0aGUgSEJNIG9mIHRoZSBjdXJyZW50IEdQVSwgc28gYSBzdGF0aWMgc2xpY2Ugb2YgZWFjaCBHUFUncyBtZW1vcnkgYmVjb21lcyBhIHN0b3JlIHNlZ21lbnQuCi8vIFRoZSBzdG9yZSBydW5zIHByb3RvY29sIG52bGluayAoTU5OVkwgZmFicmljKSwgYW5kIHRoZSBOVkxpbmsgdHJhbnNwb3J0Ci8vIHJlZ2lzdGVycyBhIHNlZ21lbnQgb25seSBpZiBpdCB3YXMgbWFkZSBieSBjdU1lbUNyZWF0ZSB3aXRoIGEgRkFCUklDIGhhbmRsZSAoTnZsaW5rVHJhbnNwb3J0OjpyZWdpc3RlckxvY2FsTWVtb3J5OgovLyBjdU1lbVJldGFpbkFsbG9jYXRpb25IYW5kbGUgKyBjdU1lbUV4cG9ydFRvU2hhcmVhYmxlSGFuZGxlKEZBQlJJQyk7IGEgY3VkYU1hbGxvYyBwb2ludGVyIGlzIHNraXBwZWQgd2l0aCBhIHdhcm5pbmcgYW5kIGlzCi8vIG5ldmVyIHJlbW90ZWx5IHJlYWRhYmxlKS4gU28gZWFjaCBjaHVuayBpcyBjdU1lbUNyZWF0ZShERVZJQ0UsIEZBQlJJQykgKyByZXNlcnZlICsgbWFwICsgUlcgYWNjZXNzIG9uIHRoZSBjdXJyZW50IGRldmljZSwKLy8gYXMgTnZsaW5rVHJhbnNwb3J0OjphbGxvY2F0ZVBpbm5lZExvY2FsTWVtb3J5IGRvZXM7IGZyZWUoKSBvZiBzdWNoIGEgY2h1bmsgdW5tYXBzIGFuZCByZWxlYXNlcyBpdC4KLy8gQnVpbGQgKGluIHRoZSBzZXJ2aWNlIHByZWFtYmxlKTogZ2NjIC1PMiAtc2hhcmVkIC1mUElDIC1vIHZyYW1zaGltX2ZhYi5zbyB2cmFtc2hpbV9mYWIuYyAtSSRDVURBL2luY2x1ZGUgLUwkQ1VEQS9saWI2NC9zdHVicyAtbGN1ZGEgLWxjdWRhcnQgLWxkbAojZGVmaW5lIF9HTlVfU09VUkNFCiNpbmNsdWRlIDxjdWRhLmg+CiNpbmNsdWRlIDxjdWRhX3J1bnRpbWVfYXBpLmg+CiNpbmNsdWRlIDxkbGZjbi5oPgojaW5jbHVkZSA8cHRocmVhZC5oPgojaW5jbHVkZSA8c3RkaW50Lmg+CiNpbmNsdWRlIDxzdGRpby5oPgojaW5jbHVkZSA8c3RkbGliLmg+CiNpbmNsdWRlIDxzdHJpbmcuaD4KCiNkZWZpbmUgTUFYUCAxMDI0CnN0YXRpYyB2b2lkICpwdHJzW01BWFBdOwpzdGF0aWMgc2l6ZV90IHNpemVzW01BWFBdOwpzdGF0aWMgQ1VtZW1HZW5lcmljQWxsb2NhdGlvbkhhbmRsZSBoYW5kbGVzW01BWFBdOwpzdGF0aWMgcHRocmVhZF9tdXRleF90IG11ID0gUFRIUkVBRF9NVVRFWF9JTklUSUFMSVpFUjsKc3RhdGljIF9fdGhyZWFkIGludCBidXN5ID0gMDsKc3RhdGljIHNpemVfdCB0b3RhbCA9IDA7CgpzdGF0aWMgc2l6ZV90IG1pbl9ieXRlcyh2b2lkKSB7CiAgICBjb25zdCBjaGFyICplID0gZ2V0ZW52KCJWUkFNU0hJTV9NSU5fQllURVMiKTsKICAgIHJldHVybiBlID8gc3RydG91bGwoZSwgTlVMTCwgMTApIDogKChzaXplX3QpMSA8PCAzMCk7Cn0KCnN0YXRpYyB2b2lkICp2cmFtX2FsbG9jKHNpemVfdCBuKSB7CiAgICBidXN5ID0gMTsKICAgIGludCBkZXYgPSAtMTsKICAgIHZvaWQgKnAgPSBOVUxMOwogICAgQ1VyZXN1bHQgcjsKICAgIENVZGV2aWNlIGNkZXY7CiAgICBDVW1lbUdlbmVyaWNBbGxvY2F0aW9uSGFuZGxlIGg7CiAgICBDVW1lbUFsbG9jYXRpb25Qcm9wIHByb3A7CiAgICBzaXplX3QgZ3JhbiA9IDAsIHN6ID0gbjsKICAgIGNvbnN0IGNoYXIgKndoYXQgPSAiIjsKICAgIGN1ZGFHZXREZXZpY2UoJmRldik7CiAgICBjdWRhRnJlZSgwKTsgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgLy8gcHJpbWFyeSBjb250ZXh0IG9mIHRoZSBjdXJyZW50IGRldmljZQogICAgbWVtc2V0KCZwcm9wLCAwLCBzaXplb2YocHJvcCkpOwogICAgaWYgKChyID0gY3VEZXZpY2VHZXQoJmNkZXYsIGRldikpICE9IENVREFfU1VDQ0VTUykgeyB3aGF0ID0gImN1RGV2aWNlR2V0IjsgZ290byBmYWlsOyB9CiAgICBwcm9wLnR5cGUgPSBDVV9NRU1fQUxMT0NBVElPTl9UWVBFX1BJTk5FRDsKICAgIHByb3AubG9jYXRpb24udHlwZSA9IENVX01FTV9MT0NBVElPTl9UWVBFX0RFVklDRTsKICAgIHByb3AubG9jYXRpb24uaWQgPSBjZGV2OwogICAgcHJvcC5yZXF1ZXN0ZWRIYW5kbGVUeXBlcyA9IENVX01FTV9IQU5ETEVfVFlQRV9GQUJSSUM7CiAgICB7CiAgICAgICAgaW50IGZsYWcgPSAwOwogICAgICAgIGlmIChjdURldmljZUdldEF0dHJpYnV0ZSgmZmxhZywgQ1VfREVWSUNFX0FUVFJJQlVURV9HUFVfRElSRUNUX1JETUFfV0lUSF9DVURBX1ZNTV9TVVBQT1JURUQsIGNkZXYpID09IENVREFfU1VDQ0VTUyAmJiBmbGFnKQogICAgICAgICAgICBwcm9wLmFsbG9jRmxhZ3MuZ3B1RGlyZWN0UkRNQUNhcGFibGUgPSAxOwogICAgfQogICAgaWYgKChyID0gY3VNZW1HZXRBbGxvY2F0aW9uR3JhbnVsYXJpdHkoJmdyYW4sICZwcm9wLCBDVV9NRU1fQUxMT0NfR1JBTlVMQVJJVFlfTUlOSU1VTSkpICE9IENVREFfU1VDQ0VTUykgeyB3aGF0ID0gImdyYW51bGFyaXR5IjsgZ290byBmYWlsOyB9CiAgICBzeiA9IChuICsgZ3JhbiAtIDEpIC8gZ3JhbiAqIGdyYW47CiAgICBpZiAoKHIgPSBjdU1lbUNyZWF0ZSgmaCwgc3osICZwcm9wLCAwKSkgIT0gQ1VEQV9TVUNDRVNTKSB7IHdoYXQgPSAiY3VNZW1DcmVhdGUiOyBnb3RvIGZhaWw7IH0KICAgIGlmICgociA9IGN1TWVtQWRkcmVzc1Jlc2VydmUoKENVZGV2aWNlcHRyICopJnAsIHN6LCBncmFuLCAwLCAwKSkgIT0gQ1VEQV9TVUNDRVNTKSB7IHdoYXQgPSAicmVzZXJ2ZSI7IGN1TWVtUmVsZWFzZShoKTsgZ290byBmYWlsOyB9CiAgICBpZiAoKHIgPSBjdU1lbU1hcCgoQ1VkZXZpY2VwdHIpcCwgc3osIDAsIGgsIDApKSAhPSBDVURBX1NVQ0NFU1MpIHsKICAgICAgICB3aGF0ID0gIm1hcCI7IGN1TWVtQWRkcmVzc0ZyZWUoKENVZGV2aWNlcHRyKXAsIHN6KTsgY3VNZW1SZWxlYXNlKGgpOyBnb3RvIGZhaWw7CiAgICB9CiAgICB7CiAgICAgICAgQ1VtZW1BY2Nlc3NEZXNjIGFjYzsKICAgICAgICBtZW1zZXQoJmFjYywgMCwgc2l6ZW9mKGFjYykpOwogICAgICAgIGFjYy5sb2NhdGlvbi50eXBlID0gQ1VfTUVNX0xPQ0FUSU9OX1RZUEVfREVWSUNFOwogICAgICAgIGFjYy5sb2NhdGlvbi5pZCA9IGNkZXY7CiAgICAgICAgYWNjLmZsYWdzID0gQ1VfTUVNX0FDQ0VTU19GTEFHU19QUk9UX1JFQURXUklURTsKICAgICAgICBpZiAoKHIgPSBjdU1lbVNldEFjY2VzcygoQ1VkZXZpY2VwdHIpcCwgc3osICZhY2MsIDEpKSAhPSBDVURBX1NVQ0NFU1MpIHsKICAgICAgICAgICAgd2hhdCA9ICJhY2Nlc3MiOyBjdU1lbVVubWFwKChDVWRldmljZXB0cilwLCBzeik7IGN1TWVtQWRkcmVzc0ZyZWUoKENVZGV2aWNlcHRyKXAsIHN6KTsgY3VNZW1SZWxlYXNlKGgpOyBnb3RvIGZhaWw7CiAgICAgICAgfQogICAgfQogICAgYnVzeSA9IDA7CiAgICBwdGhyZWFkX211dGV4X2xvY2soJm11KTsKICAgIGZvciAoaW50IGkgPSAwOyBpIDwgTUFYUDsgaSsrKQogICAgICAgIGlmICghcHRyc1tpXSkgeyBwdHJzW2ldID0gcDsgc2l6ZXNbaV0gPSBzejsgaGFuZGxlc1tpXSA9IGg7IGJyZWFrOyB9CiAgICB0b3RhbCArPSBuOwogICAgcHRocmVhZF9tdXRleF91bmxvY2soJm11KTsKICAgIGZwcmludGYoc3RkZXJyLCAiVlJBTVNISU0gZmFicmljIGFsbG9jIHNpemU9JXp1IG1hcHBlZD0lenUgZGV2PSVkIHB0cj0lcCB0b3RhbD0lenVcbiIsIG4sIHN6LCBkZXYsIHAsIHRvdGFsKTsKICAgIHJldHVybiBwOwpmYWlsOgogICAgYnVzeSA9IDA7CiAgICBmcHJpbnRmKHN0ZGVyciwgIlZSQU1TSElNIGZhYnJpYyBhbGxvYyBGQUlMRUQgc2l6ZT0lenUgZGV2PSVkIGF0ICVzIGVycj0lZFxuIiwgbiwgZGV2LCB3aGF0LCAoaW50KXIpOwogICAgcmV0dXJuIE5VTEw7Cn0KCnZvaWQgKmFsaWduZWRfYWxsb2Moc2l6ZV90IGFsLCBzaXplX3QgbikgewogICAgc3RhdGljIHZvaWQgKigqcmVhbCkoc2l6ZV90LCBzaXplX3QpID0gTlVMTDsKICAgIGlmICghcmVhbCkgcmVhbCA9ICh2b2lkICooKikoc2l6ZV90LCBzaXplX3QpKWRsc3ltKFJUTERfTkVYVCwgImFsaWduZWRfYWxsb2MiKTsKICAgIGlmICghYnVzeSAmJiBuID49IG1pbl9ieXRlcygpKSByZXR1cm4gdnJhbV9hbGxvYyhuKTsKICAgIHJldHVybiByZWFsKGFsLCBuKTsKfQoKaW50IHBvc2l4X21lbWFsaWduKHZvaWQgKipvdXQsIHNpemVfdCBhbCwgc2l6ZV90IG4pIHsKICAgIHN0YXRpYyBpbnQgKCpyZWFsKSh2b2lkICoqLCBzaXplX3QsIHNpemVfdCkgPSBOVUxMOwogICAgaWYgKCFyZWFsKSByZWFsID0gKGludCAoKikodm9pZCAqKiwgc2l6ZV90LCBzaXplX3QpKWRsc3ltKFJUTERfTkVYVCwgInBvc2l4X21lbWFsaWduIik7CiAgICBpZiAoIWJ1c3kgJiYgbiA+PSBtaW5fYnl0ZXMoKSkgewogICAgICAgIHZvaWQgKnAgPSB2cmFtX2FsbG9jKG4pOwogICAgICAgIGlmICghcCkgcmV0dXJuIDEyOwogICAgICAgICpvdXQgPSBwOwogICAgICAgIHJldHVybiAwOwogICAgfQogICAgcmV0dXJuIHJlYWwob3V0LCBhbCwgbik7Cn0KCnZvaWQgZnJlZSh2b2lkICpwKSB7CiAgICBzdGF0aWMgdm9pZCAoKnJlYWwpKHZvaWQgKikgPSBOVUxMOwogICAgc3RhdGljIF9fdGhyZWFkIGludCByZXNvbHZpbmcgPSAwOwogICAgaWYgKCFyZWFsKSB7CiAgICAgICAgaWYgKHJlc29sdmluZykgcmV0dXJuOyAgIC8vIGZyZWUoKSBjYWxsZWQgZnJvbSBpbnNpZGUgZGxzeW06IGxlYWsgdGhhdCBibG9jayAoc3RhcnR1cCBvbmx5KQogICAgICAgIHJlc29sdmluZyA9IDE7CiAgICAgICAgcmVhbCA9ICh2b2lkICgqKSh2b2lkICopKWRsc3ltKFJUTERfTkVYVCwgImZyZWUiKTsKICAgICAgICByZXNvbHZpbmcgPSAwOwogICAgfQogICAgaWYgKHAgJiYgIWJ1c3kgJiYgdG90YWwpIHsKICAgICAgICBpbnQgaGl0ID0gLTE7CiAgICAgICAgc2l6ZV90IHN6ID0gMDsKICAgICAgICBDVW1lbUdlbmVyaWNBbGxvY2F0aW9uSGFuZGxlIGggPSAwOwogICAgICAgIHB0aHJlYWRfbXV0ZXhfbG9jaygmbXUpOwogICAgICAgIGZvciAoaW50IGkgPSAwOyBpIDwgTUFYUDsgaSsrKQogICAgICAgICAgICBpZiAocHRyc1tpXSA9PSBwKSB7IGhpdCA9IGk7IHN6ID0gc2l6ZXNbaV07IGggPSBoYW5kbGVzW2ldOyBwdHJzW2ldID0gTlVMTDsgdG90YWwgLT0gc2l6ZXNbaV07IGJyZWFrOyB9CiAgICAgICAgcHRocmVhZF9tdXRleF91bmxvY2soJm11KTsKICAgICAgICBpZiAoaGl0ID49IDApIHsKICAgICAgICAgICAgYnVzeSA9IDE7CiAgICAgICAgICAgIGN1TWVtVW5tYXAoKENVZGV2aWNlcHRyKXAsIHN6KTsKICAgICAgICAgICAgY3VNZW1BZGRyZXNzRnJlZSgoQ1VkZXZpY2VwdHIpcCwgc3opOwogICAgICAgICAgICBjdU1lbVJlbGVhc2UoaCk7CiAgICAgICAgICAgIGJ1c3kgPSAwOwogICAgICAgICAgICBmcHJpbnRmKHN0ZGVyciwgIlZSQU1TSElNIGZhYnJpYyBmcmVlIHB0cj0lcFxuIiwgcCk7CiAgICAgICAgICAgIHJldHVybjsKICAgICAgICB9CiAgICB9CiAgICByZWFsKHApOwp9Cg==
+      | base64 -d > /tmp/k31-vseg/vramshim_fab.c && gcc -O2 -shared -fPIC -o /tmp/k31-vseg/vramshim_fab.so /tmp/k31-vseg/vramshim_fab.c -I/usr/local/cuda-13.4/include -L/usr/local/cuda-13.4/lib64/stubs
+      -L/usr/local/cuda-13.4/lib64 -lcuda -lcudart -ldl
+    critical: true
+  frontend:
+    type: dynamo
+    enable_multiple_frontends: true
+    args:
+      router-mode: kv
+      trust-remote-code: true
+      router-replica-sync: true
+    env:
+      DYN_FORWARD_SESSION_ID: '1'
+      DYN_METADATA_HEADER: x-dynamo-
+      DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS: '3600'
+      DYN_TOKENIZER_CACHE_BYTES: '8589934592'
+      DYN_TCP_REQUEST_TIMEOUT: '120'
+      PYTHONPATH: /opt/k3/ov-dyn-dpbal-tokfix:/opt/k3/ov-fe:/opt/k3/fi-0.7.3.dev20261031:/opt/k3/pydeps:/opt/k3/dynamo
+      HF_HUB_OFFLINE: '1'
+      HF_HUB_CACHE: /hf_hub_cache
+    num_additional_frontends: 3
+    nginx_session_affinity: true
+    router_policy_config:
+      worker_selection:
+        prefill: prt-step-cost
+        decode: dpbal
+        instances:
+        - name: dpbal
+          type: least-active-decode
+          parameters:
+            session_affinity: false
+            tie_break: context
+        - name: prt-step-cost
+          type: prefill-step-cost
+          parameters:
+            store_retention_secs: 3600
+            kv_capacity_blocks: 134
+  engine:
+    type: vllm
+    connector: null
+  environment:
+    VLLM_K3_FAST_SPLIT: '1'
+    VLLM_K3_TOKCACHE_BYTES: 512M
+    VLLM_K3_SKIP_ID_VALIDATION: '1'
+    MC_OVERLAY_DIR: /opt/k3/mooncake-0.3.14
+    UCX_GPU_NIC_ASSIGNMENT_MODE: 'off'
+    DYN_TCP_REQUEST_TIMEOUT: '120'
+    DYN_REQUEST_PLANE: tcp
+    ETCD_LEASE_TTL: '600'
+    VLLM_USE_DIRECT_DCP_A2A: '1'
+    VLLM_USE_DIRECT_DCP_Q_GATHER: '1'
+    VLLM_USE_DIRECT_DCP_KV_GATHER: '1'
+    VLLM_ALLREDUCE_USE_FLASHINFER: '1'
+    VLLM_RPC_TIMEOUT: '600000'
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'
+    VLLM_USE_V2_MODEL_RUNNER: '1'
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_SERVER_DEV_MODE: '1'
+    VLLM_ENGINE_READY_TIMEOUT_S: '5400'
+    VLLM_MOONCAKE_LOAD_RECV_THREADS: '4'
+    MC_SLICE_SIZE: '1048576'
+    MC_MAX_MR_SIZE: '4294967296'
+    MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
+    WITH_NVIDIA_PEERMEM: '0'
+    NCCL_MNNVL_ENABLE: '1'
+    NCCL_CUMEM_ENABLE: '1'
+    NCCL_NVLS_ENABLE: '1'
+    NCCL_P2P_LEVEL: NVL
+    NCCL_NET_PLUGIN: none
+    NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE: '0'
+    VLLM_USE_NCCL_SYMM_MEM: '0'
+    UCX_TLS: cuda_copy,cuda_ipc,tcp
+    UCX_CUDA_IPC_ENABLE_MNNVL: y
+    UCX_MEMTYPE_CACHE: n
+    UCX_MEMTYPE_REG_WHOLE: n
+    UCX_RCACHE_MAX_UNRELEASED: '1024'
+    UCX_TCP_AF_PRIO: inet
+    VLLM_SSM_CONV_STATE_LAYOUT: DS
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+    VLLM_ENABLE_CUDA_COMPATIBILITY: '0'
+    VLLM_ALLOW_LONG_MAX_MODEL_LEN: '1'
+    TRITON_CACHE_DIR: /tmp/k31-jit/cache/jit/triton
+    CUDA_CACHE_PATH: /tmp/k31-jit/nvcache
+    CUDA_CACHE_MAXSIZE: '4294967296'
+    VLLM_CACHE_ROOT: /tmp/k31-jit/cache/jit/vllm
+    CUTE_DSL_CACHE_DIR: /tmp/k31-jit/cache/jit/cutedsl
+    TORCHINDUCTOR_CACHE_DIR: /tmp/k31-jit/cache/jit/inductor
+    FLASHINFER_WORKSPACE_BASE: /tmp/k31-jit/cache/fi
+    DG_JIT_CACHE_DIR: /tmp/k31-jit/cache/jit/deepgemm
+    FLASHINFER_CUBIN_DIR: /opt/k3/fi-cubins-0.7.3.dev20261031
+    TVM_FFI_CACHE_DIR: /tmp/k31-jit/cache/jit/tvmffi
+    TORCH_EXTENSIONS_DIR: /tmp/k31-jit/cache/build/torch_ext
+    K31_DCPX_BUILD_DIR: /tmp/k31-jit/cache/build/shared/dcpx
+    K31_DSAC_BUILD_DIR: /tmp/k31-jit/cache/build/shared/dsac
+  roles:
+    prefill:
+      nodes: 4
+      workers: 2
+      gpus: 8
+      env:
+        VLLM_ITERLOG_PROFILE_RANKS: '1'
+        VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: '0'
+        K31_SKIP_UNAPPLIED_CG_PROFILE: '1'
+        HF_HUB_OFFLINE: '1'
+        VLLM_ITERLOG_DIR: /logs/iterlog
+        PYTHONPATH: /opt/k3/mooncake-0.3.14:/opt/k3/cudnnfe133/site:/opt/k3/fi-0.7.3.dev20261031:/opt/k3/pydeps:/opt/k3/dynamo
+        VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: '1'
+        VLLM_PACKED_KV_STATE_GROUPS: '3'
+        VLLM_ITERLOG_GPU: '1'
+        VLLM_ITERLOG_ALL_RANKS: '1'
+        XDG_CACHE_HOME: /tmp/k31-jit/xdg_cache_home
+        VLLM_KIMI_K3_CUTE_CACHE_DIR: /tmp/k31-jit/vllm_kimi_k3_cute_cache_dir
+        VLLM_ITERLOG_KVACCT: '1'
+        K31_SMLA_FORM: g3sf
+        MC_MS_AUTO_DISC: '0'
+      args:
+        prefill-time-cap: true
+        prefill-context-cost-c0: 400000
+        prefill-cp-threshold: 16384
+        prefill-cp-mode: pool
+        prefix-cache-policy: v2
+        enable-mamba-shared-prefix-checkpoint: true
+        mamba-conversation-max-turns: 5
+        mamba-conversation-max-turns-mode: demote
+        mamba-low-priority-snapshot-prompt-len: 16384
+        mamba-internal-snapshot: true
+        kv-transfer-config: '{"kv_connector":"MultiConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"cache_prefix":"k31agx-dep16tp1-nvfp4-fp8kv-mx4idx-fp32ssm-rel","connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_both","kv_load_failure_policy":"fail","kv_buffer_device":"cuda","kv_connector_extra_config":{"enforce_handshake_compat":true,"enable_cross_layers_blocks":false,"kv_lease_duration":60}},{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both","kv_load_failure_policy":"recompute","kv_connector_extra_config":{"store_op_failover":true,"store_op_timeout_s":30,"load_async":true,"lookup_async":true,"lookup_from_local_hit":false,"prune_superseded_checkpoints":true,"prune_delay_s":6,"prune_policy":"lag1","store_junction_min_gap":0,"prune_lag_ttl_s":0,"enable_cross_layers_blocks":false,"cache_prefix":"k31agx-dep16tp1-nvfp4-fp8kv-mx4idx-fp32ssm-rel","store_state_tail_tokens":1152,"store_tail_rows":true}}]}}'
+        served-model-name: moonshotai/Kimi-K3.1-Pro
+        load-format: safetensors
+        kv-cache-dtype: fp8
+        mamba-ssm-cache-dtype: float32
+        mamba-cache-dtype: bfloat16
+        no-enable-extensible-kv-cache: true
+        gpu-memory-utilization: 0.92
+        tensor-parallel-size: 1
+        long-prefill-token-threshold: 8192
+        long-prefill-token-threshold-adaptive: true
+        prefill-hrrn: true
+        enable-cumem-allocator: true
+        trust-remote-code: true
+        language-model-only: true
+        enable-expert-parallel: true
+        moe-backend: kimi_k3_mega_moe
+        no-enable-flashinfer-autotune: true
+        attention-backend: FLASHINFER_MLA_SPARSE
+        sparse-indexer-topk-backend: trtllm_gvr2
+        enable-prefix-caching: true
+        prefix-match-unit: 128
+        max-model-len: 1048576
+        max-num-batched-tokens: 16384
+        max-num-seqs: 32
+        max-cudagraph-capture-size: 2048
+        compilation-config: '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[7,8,14,16,28,32,56,64,112,128,168,192,224,256,384,512,640,768,896,1024,1280,1536,1792,2048]}'
+        stream-interval: 20
+        numa-bind: true
+        numa-bind-nodes:
+        - 0
+        - 0
+        - 1
+        - 1
+        distributed-timeout-seconds: 1800
+        cpu-distributed-timeout-seconds: 1800
+        speculative-config: '{"method":"dspark","model":"<MODEL_ROOT>/kimi-k3.1-pro-dspark","num_speculative_tokens":7,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+        data-parallel-size: 8
+        dwdp: dense
+        data-parallel-rpc-port: 13345
+        enable-ep-weight-filter: true
+        attention-config: '{"indexer_kv_dtype":"mxfp4"}'
+        additional-config: '{"decode_backend":"auto"}'
+        use-replayssm: true
+        mamba-extra-tail-checkpoint-tokens: 1024
+      kv_events: true
+      srun_options:
+        mem: 1350000M
+    decode:
+      nodes: 8
+      workers: 1
+      gpus: 32
+      env:
+        VLLM_K31_KDAFLOW_WARM2_MAX: '120'
+        VLLM_ITERLOG_PROFILE_RANKS: 0,4
+        K31DSC_MLAT: ''
+        K31DSC_FSS_SCORE: '0'
+        VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS: '0'
+        K31_SKIP_UNAPPLIED_CG_PROFILE: '1'
+        PYTHONPATH: /opt/k3/cudnnfe133/site:/opt/k3/fi-0.7.3.dev20261031:/opt/k3/pydeps:/opt/k3/dynamo:/opt/k3/pinhook
+        HF_HUB_OFFLINE: '1'
+        VLLM_ITERLOG_DIR: /logs/iterlog
+        K31_SPIN_GUARD: '0'
+        K3_PIN_CPUS: '0'
+        VLLM_MM_EMBEDS_ON_CONSUMERS: '0'
+        VLLM_USE_NCCL_SYMM_MEM: '0'
+        K31_DCPX_BUILD_DIR: /tmp/k31-jit/cache/build/shared/dcpx
+        K31_DSAC_BUILD_DIR: /tmp/k31-jit/cache/build/shared/dsac
+        VLLM_PACKED_KV_STATE_GROUPS: '3'
+        VLLM_ITERLOG_GPU: '1'
+        VLLM_ITERLOG_ALL_RANKS: '1'
+        XDG_CACHE_HOME: /tmp/k31-jit/xdg_cache_home
+        VLLM_KIMI_K3_CUTE_CACHE_DIR: /tmp/k31-jit/vllm_kimi_k3_cute_cache_dir
+        K31_PAIR_PEER_COPY: '0'
+        K31_PAIR_SM_SWAP: '1'
+        K31_PAIR_SM_GATHER: '1'
+        VLLM_K31_KDAFLOW_ROLL: '7'
+        VLLM_K31_SV_SCAN_CTAS: '1024'
+        VLLM_K31_MOE_SORT_SCORE_PRELOAD: '1'
+        VLLM_K31_WSG_T112: '1'
+        VLLM_K31_WSG_EPI: '2'
+        K31_TOPK_LR: '1'
+        VLLM_K31_NVJET1_PINS: '1'
+        K31_FRONT_ROWS112: '1'
+        K31_ROWPIPE: '1'
+        VLLM_K31_MOE_REFINE_ONESTORE: '1'
+        VLLM_K31_MOE_WARP_SEEK: '1'
+        K31_ROWPIPE_TK: '2'
+        VLLM_EPLB_SYNC_PATH: gpu_ordered
+      args:
+        kv-transfer-config: '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"recompute","kv_buffer_device":"cuda","kv_connector_extra_config":{"enforce_handshake_compat":true,"enable_cross_layers_blocks":false,"kv_lease_duration":60,"kv_lease_check_timeout_s":10,"dcp_pair_exchange":true}}'
+        served-model-name: moonshotai/Kimi-K3.1-Pro
+        load-format: safetensors
+        kv-cache-dtype: fp8
+        mamba-ssm-cache-dtype: float32
+        mamba-cache-dtype: bfloat16
+        enable-eplb: true
+        eplb-config: '{"window_size": 1000, "step_interval": 10000, "first_step": 1500, "num_redundant_experts": 0, "move_budget": 0, "use_async": false, "load_metric": "blocks", "block_tokens": 128, "die_split":
+          "rank_then_die", "log_balancedness": false}'
+        enable-extensible-kv-cache: true
+        gpu-memory-utilization: 1.0
+        tensor-parallel-size: 4
+        decode-context-parallel-size: 4
+        cp-kv-cache-interleave-size: 1
+        enable-cumem-allocator: true
+        dcp-comm-backend: a2a
+        trust-remote-code: true
+        language-model-only: true
+        moe-backend: kimi_k3_mega_moe
+        no-enable-flashinfer-autotune: true
+        attention-backend: FLASHINFER_MLA_SPARSE
+        sparse-indexer-topk-backend: deep_select
+        enable-prefix-caching: true
+        prefix-match-unit: 128
+        max-model-len: 1048576
+        max-num-batched-tokens: 800
+        stream-interval: 20
+        additional-config: '{"decode_backend":"latency_specialized"}'
+        kernel-config: '{"flashinfer_sparse_mla_kernel":"trtllm"}'
+        speculative-config: '{"method":"dspark","model":"<MODEL_ROOT>/kimi-k3.1-pro-dspark","num_speculative_tokens":7,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+        distributed-timeout-seconds: 1800
+        cpu-distributed-timeout-seconds: 1800
+        data-parallel-size: 8
+        data-parallel-rpc-port: 13345
+        enable-expert-parallel: true
+        enable-ep-weight-filter: true
+        attention-config: '{"indexer_kv_dtype":"mxfp4"}'
+        use-replayssm: true
+        numa-bind: true
+        numa-bind-nodes:
+        - 0
+        - 0
+        - 1
+        - 1
+        max-num-seqs: 100
+        watermark: 0.05
+        max-cudagraph-capture-size: 800
+        compilation-config: '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,264,272,280,288,296,304,312,320,328,336,344,352,360,368,376,384,392,400,408,416,424,432,440,448,456,464,472,480,488,496,504,512,520,528,536,544,552,560,568,576,584,592,600,608,616,624,632,640,648,656,664,672,680,688,696,704,712,720,728,736,744,752,760,768,776,784,792,800]}'
+      srun_options:
+        mem: 1350000M
+  extra_mount:
+  - <MODEL_ROOT>:<MODEL_ROOT>:ro
+  sbatch_directives:
+    mem: '0'
+    cpus-per-task: '352'
+  srun_options:
+    mem: '0'
+    cpu-bind: none
+    container-workdir: /infmax-workspace
+  host_setup:
+    commands:
+    - python3 -c 'import subprocess,sys; r=subprocess.run(["nvidia-smi","--query-gpu=index,clocks.mem","--format=csv,noheader,nounits"],stdout=subprocess.PIPE,text=True); rows=[l.split(",") for l in r.stdout.splitlines()
+      if l.strip()]; sys.exit(0 if len(rows)==4 and all(x[1].strip()=="4752" for x in rows) else "memory clock != 4752 MHz")'
+    - python3 -c 'import os,sys; missing=[p for p in ("<MODEL_ROOT>/kimi-k3.1-pro-nvfp4/model.safetensors.index.json","<MODEL_ROOT>/kimi-k3.1-pro-dspark/model.safetensors") if not os.access(p,os.R_OK)];
+      sys.exit(os.uname().nodename+" lacks "+" ".join(missing) if missing else 0)'
+    nodes: all
+    ignore_failure: false
+    timeout_seconds: 300
+  observability:
+    tachometer:
+      enabled: false
+  benchmark:
+    placement:
+      node: head
+    env:
+      AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING: '0'
+      AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID: 'true'
+      AIPERF_DYNAMO_SESSION_TIMEOUT_SECONDS: '14400'
+      AIPERF_DATASET_CONFIGURATION_TIMEOUT: '5400'
+      AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT: '5400'
+      TOKENIZER: /model
+      INFERENCEX_WORKER_MEMORY_MIB: '16200000'
+      INFERENCEX_DECODE_MEMORY_MIB: '10800000'
+    type: custom
+    command: bash /infmax-workspace/benchmarks/srt_agentic.sh
+    stream_output: true
+override_eval:
+  roles:
+    prefill:
+      args:
+        reasoning-parser: kimi_k3
+        dyn-tool-call-parser: kimi_k3
+        dyn-reasoning-parser: kimi_k3
+        dyn-enable-structural-tag: true
+    decode:
+      args:
+        reasoning-parser: kimi_k3
+        dyn-tool-call-parser: kimi_k3
+        dyn-reasoning-parser: kimi_k3
+        dyn-enable-structural-tag: true

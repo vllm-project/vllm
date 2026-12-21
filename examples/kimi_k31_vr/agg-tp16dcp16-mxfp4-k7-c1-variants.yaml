@@ -1,0 +1,252 @@
+# Kimi-K3.1-Pro AgentX C1 (4 nodes / 16 GPUs) on VR NVL72: aggregated, 1 x TP16 = DCP16 (4 nodes).
+# InferenceX submission recipe. Image: <IMAGE built from branch k31-vr-agentx-submission> plus the extra components listed
+# in README.md (Dynamo frontend core, CPU-pinning hook, FlashInfer/cuDNN-FE/Mooncake builds under /opt/k3).
+# Public result (InferenceX AgentX, VR NVL72, 2026-12-07): 2,049 tok/s/GPU, P90 interactivity 882.9 tok/s/user, P90 TTFT 0.31 s, P90 E2EL 5.24 s.
+# Checkpoint: moonshotai/Kimi-K3.1-Pro (MXFP4) at <MODEL_ROOT>/kimi-k3.1-pro; drafter Inferact/Kimi-K3.1-Pro-DSpark at <MODEL_ROOT>/kimi-k3.1-pro-dspark.
+# AL: none here (rejection_sample_method block); the srt driver injects synthetic acceptance at the golden AL from
+# infx/golden_al_distribution/kimi-k3.1-pro__dspark__kimi-k3.1-pro-dspark__probabilistic-block.yaml (k7 3.957).
+schema: 2
+base:
+  name: kimik3.1-fp4-vrnvl72-dynamo-vllm-agentx-mxfp4-tp16dcp16-k7-c1
+  identity:
+    model: {}
+    container: {}  # image: <IMAGE built from branch k31-vr-agentx-submission>
+    frameworks:
+      vllm: k31-vr-agentx-submission (vLLM branch)
+      dynamo: 1.5.0 (wzhao18/dynamo dab7d493a: release/1.5.0 + upstream cherry-picks) + Kimi K3.1 frontend core under /opt/k3 (see the README)
+  dynamo:
+    install: false
+  slurm:
+    time_limit: 04:00:00
+  health_check:
+    max_attempts: 720
+    interval_seconds: 10
+  resources:
+    gpu_type: vrnvl72
+    gpus_per_node: 4
+  services:
+  - name: etcd
+    type: etcd
+    placement:
+      node: infra
+  - name: nats
+    type: nats
+    placement:
+      node: infra
+    options:
+      max_payload_mb: 32
+  frontend:
+    type: dynamo
+    enable_multiple_frontends: false
+    args:
+      router-mode: least-loaded
+      router-session-affinity-ttl-secs: 900
+      dyn-chat-processor: vllm
+      trust-remote-code: true
+    env:
+      DYN_FORWARD_SESSION_ID: '1'
+      DYN_METADATA_HEADER: x-dynamo-
+      DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS: '3600'
+      DYN_TOKENIZER_CACHE_BYTES: '8589934592'
+      DYN_TCP_REQUEST_TIMEOUT: '120'
+      VLLM_K3_FAST_SPLIT: '1'
+      VLLM_K3_TOKCACHE_BYTES: 512M
+      VLLM_K3_SKIP_ID_VALIDATION: '1'
+      VLLM_K3_BYTE_DETOK: '1'
+      PYTHONPATH: /opt/k3/ov-dyn-inctok-5a93813fe:/opt/k3/ov-fe:/opt/k3/fi-0.7.3.dev20261031:/opt/k3/pydeps:/opt/k3/dynamo
+      HF_HUB_OFFLINE: '1'
+  engine:
+    type: vllm
+    connector: null
+  environment:
+    MC_OVERLAY_DIR: /opt/k3/mooncake-0.3.14
+    UCX_GPU_NIC_ASSIGNMENT_MODE: 'off'
+    DYN_TCP_REQUEST_TIMEOUT: '120'
+    DYN_REQUEST_PLANE: tcp
+    ETCD_LEASE_TTL: '600'
+    VLLM_USE_DIRECT_DCP_A2A: '1'
+    VLLM_USE_DIRECT_DCP_Q_GATHER: '1'
+    VLLM_USE_DIRECT_DCP_KV_GATHER: '1'
+    VLLM_ALLREDUCE_USE_FLASHINFER: '1'
+    VLLM_RPC_TIMEOUT: '600000'
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: '1800'
+    VLLM_USE_V2_MODEL_RUNNER: '1'
+    VLLM_USE_RUST_FRONTEND: '1'
+    VLLM_SERVER_DEV_MODE: '1'
+    VLLM_ENGINE_READY_TIMEOUT_S: '5400'
+    VLLM_MOONCAKE_LOAD_RECV_THREADS: '4'
+    MC_SLICE_SIZE: '1048576'
+    MC_MAX_MR_SIZE: '4294967296'
+    MC_ENABLE_DEST_DEVICE_AFFINITY: '1'
+    WITH_NVIDIA_PEERMEM: '0'
+    NCCL_MNNVL_ENABLE: '1'
+    NCCL_CUMEM_ENABLE: '1'
+    NCCL_NVLS_ENABLE: '1'
+    NCCL_P2P_LEVEL: NVL
+    NCCL_NET_PLUGIN: none
+    NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE: '0'
+    VLLM_USE_NCCL_SYMM_MEM: '0'
+    UCX_TLS: rc,cuda_copy
+    UCX_NET_DEVICES: mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_5:1,mlx5_6:1,mlx5_7:1,mlx5_8:1,mlx5_11:1
+    UCX_MEMTYPE_CACHE: n
+    UCX_MEMTYPE_REG_WHOLE: n
+    UCX_RCACHE_MAX_UNRELEASED: '1024'
+    UCX_TCP_AF_PRIO: inet
+    VLLM_SSM_CONV_STATE_LAYOUT: DS
+    VLLM_WORKER_MULTIPROC_METHOD: spawn
+    TRITON_CACHE_DIR: /tmp/k31-jit/cache/jit/triton
+    CUDA_CACHE_PATH: /tmp/k31-jit/nvcache
+    CUDA_CACHE_MAXSIZE: '4294967296'
+    VLLM_CACHE_ROOT: /tmp/k31-jit/cache/jit/vllm
+    CUTE_DSL_CACHE_DIR: /tmp/k31-jit/cache/jit/cutedsl
+    TORCHINDUCTOR_CACHE_DIR: /tmp/k31-jit/cache/jit/inductor
+    FLASHINFER_WORKSPACE_BASE: /tmp/k31-jit/cache/fi
+    DG_JIT_CACHE_DIR: /tmp/k31-jit/cache/jit/deepgemm
+    FLASHINFER_CUBIN_DIR: /opt/k3/fi-cubins-0.7.3.dev20261031
+    FLASHINFER_JIT_DIR: /tmp/k31-jit/flashinfer_jit_dir
+    TVM_FFI_CACHE_DIR: /tmp/k31-jit/cache/jit/tvmffi
+    UCX_IB_ROCE_LOCAL_SUBNET: y
+    UCX_IB_ROCE_SUBNET_PREFIX_LEN: '16'
+    MC_GID_INDEX: '3'
+    VLLM_ENABLE_CUDA_COMPATIBILITY: '0'
+    TORCH_EXTENSIONS_DIR: /tmp/k31-jit/cache/build/torch_ext
+    NQ_BUILD: /tmp/k31-jit/nq_build
+    K31_DCPX_BUILD_DIR: /tmp/k31-jit/cache/build/shared/dcpx
+    K31_DSAC_BUILD_DIR: /tmp/k31-jit/cache/build/shared/dsac
+    VLLM_ALLOW_LONG_MAX_MODEL_LEN: '1'
+    VLLM_KIMI_K3_PACKED_BLOCK_SIZE: '1024'
+    VLLM_PACKED_KV_STATE_GROUPS: '5'
+  roles:
+    agg:
+      nodes: 4
+      workers: 1
+      gpus: 16
+      args:
+        served-model-name: moonshotai/Kimi-K3.1-Pro
+        load-format: fastsafetensors
+        kv-cache-dtype: fp8
+        mamba-ssm-cache-dtype: float32
+        gpu-memory-utilization: 0.9
+        tensor-parallel-size: 16
+        decode-context-parallel-size: 16
+        block-size: 1024
+        cp-kv-cache-interleave-size: 1
+        enable-cumem-allocator: true
+        dcp-comm-backend: a2a
+        trust-remote-code: true
+        language-model-only: true
+        moe-backend: auto
+        no-enable-flashinfer-autotune: true
+        attention-backend: FLASHINFER_MLA_SPARSE
+        sparse-indexer-topk-backend: deep_select
+        quantization-config: '{"moe":{"activation":"mxfp8"}}'
+        enable-prefix-caching: true
+        prefix-match-unit: 128
+        max-model-len: 1048576
+        max-num-batched-tokens: 32768
+        stream-interval: 10
+        additional-config: '{"decode_backend":"latency_specialized"}'
+        speculative-config: '{"method":"dspark","model":"<MODEL_ROOT>/kimi-k3.1-pro-dspark","num_speculative_tokens":7,"attention_backend":"FLASH_ATTN","draft_sample_method":"probabilistic","rejection_sample_method":"block"}'
+        distributed-timeout-seconds: 1800
+        cpu-distributed-timeout-seconds: 1800
+        max-num-seqs: 16
+        watermark: 0.05
+        max-cudagraph-capture-size: 2048
+        compilation-config: '{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":[7,8,14,16,21,24,28,32,64,128,256,512,768,1024,1536,2048]}'
+        attention-config: '{"indexer_kv_dtype":"mxfp4"}'
+        mamba-cache-dtype: bfloat16
+        no-enable-extensible-kv-cache: true
+        prefix-cache-policy: v2
+        enable-mamba-shared-prefix-checkpoint: true
+        mamba-conversation-max-turns: 5
+        mamba-conversation-max-turns-mode: demote
+        mamba-low-priority-snapshot-prompt-len: 16384
+        mamba-internal-snapshot: true
+        long-prefill-token-threshold: 8192
+        long-prefill-token-threshold-adaptive: true
+      env:
+        K31PL_DFINAL_LATE: '7'
+        K31B9_WQB: '1'
+        K31CH_FRONT_N32: 16-32:1
+        K31CH_FRONT_LIVE: 16-32:1
+        K31EXH_FC2: 33-64:3
+        K31DSC_SSC: 1-16:1
+        K31DSC_SHARDQ_OWN_STREAM: '1'
+        K31DSC_SHARDQ_CONTIG: '1'
+        K31DSC_SHARDQ_PREFETCH: '1'
+        HF_HUB_OFFLINE: '1'
+        VLLM_ITERLOG_DIR: ''
+        K31_P2_PF_BUCKETS: '[{{"main_variant":"inference","main_knobs":{{"mma_tiler_mnk":[256,256,256],"cluster_shape_mn":[2,1],"fallback_cluster_shape_mn":null,"schedule_policy":["phase_interleave",null],"work_id_mode":"atomic_counter","fc2_use_bulk":true,"fc2_tma_stages":2,"epi_flag_batches":[2,4],"token_in_flag_batch":1,"token_back_mode":"epi_warps","reduce_topk_in_kernel":false}}}},{{"cap":256,"variant":"inference","knobs":{{"mma_tiler_mnk":[256,256,256],"cluster_shape_mn":[4,1],"fallback_cluster_shape_mn":null,"schedule_policy":["phase_interleave",null],"work_id_mode":"atomic_counter","fc2_use_bulk":true,"fc2_tma_stages":2,"epi_flag_batches":[2,4],"token_in_flag_batch":1,"token_back_mode":"epi_warps","reduce_topk_in_kernel":false}}}},{{"cap":512,"variant":"inference","knobs":{{"mma_tiler_mnk":[256,256,256],"cluster_shape_mn":[4,1],"fallback_cluster_shape_mn":null,"schedule_policy":["phase_interleave",null],"work_id_mode":"atomic_counter","fc2_use_bulk":true,"fc2_tma_stages":2,"epi_flag_batches":[2,4],"token_in_flag_batch":1,"token_back_mode":"epi_warps","reduce_topk_in_kernel":false}}}}]'
+        K31_SPIN_GUARD: '0'
+        K31EX_W2_DENSE: '1'
+        K31CH_FRONT_TMEM: 33-63:1
+        K31PL_FOLD_ROWS: 24-56:1
+        K31DSC_CORE_SPREAD: 24:1,40:1,48:1
+        K31PL_LOOP4: 9-23:1
+        K31PL_SHARED_EARLY: 97-128:3
+        K31CH_QUERY_OVERLAP: dcp_rubin=1-48:front,49-320:fork
+        K31CH_WAVE_POLL: 9-32:1
+        K31CH_CONSUMER_CARVEOUT: 17-40:100
+        K31DSC_WIDE_SCORER: 65-128:1
+        PYTHONPATH: /opt/k3/cudnnfe133/site:/opt/k3/fi-0.7.3.dev20261031:/opt/k3/pydeps:/opt/k3/dynamo:/opt/k3/pinhook
+        K3_PIN_CPUS: '1'
+        VLLM_MM_EMBEDS_ON_CONSUMERS: '0'
+        VLLM_USE_NCCL_SYMM_MEM: '0'
+        NCCL_ALGO: allgather:nvls
+        VLLM_DSA_BPRIME_MAILBOX: '1'
+        K31_DCPX_BUILD_DIR: /tmp/k31-jit/cache/build/shared/dcpx
+        K31_DSAC_BUILD_DIR: /tmp/k31-jit/cache/build/shared/dsac
+        K31_SHARDQ_UV_LATENT: '1'
+        K31E2_POLL64: 9-63:1
+        K31E2_POLL64_REL: 9-16:2,17-32:1,33-63:2
+        K31E2_TAIL_REARM: 9-16:2
+        K31PL_MULTI_TILE: 8,15,21
+        K31PL_MULTI_OWN_CONV: '1'
+        K31PL_VERIFY_COLS: '8:7'
+        K31PL_FOLD_FA_PUBLISH: '1'
+        K31PL_FOLD_LIVE_PUSH: '1'
+        K31_DCPPATH_CUBIN_WARMUP: '0'
+      srun_options:
+        mem: 1350000M
+  extra_mount:
+  - <MODEL_ROOT>:<MODEL_ROOT>:ro
+  sbatch_directives:
+    mem: '0'
+    cpus-per-task: '352'
+  srun_options:
+    mem: '0'
+    cpu-bind: none
+    container-workdir: /infmax-workspace
+  host_setup:
+    commands:
+    - python3 -c 'import subprocess,sys; r=subprocess.run(["nvidia-smi","--query-gpu=index,clocks.mem","--format=csv,noheader,nounits"],stdout=subprocess.PIPE,text=True); rows=[l.split(",") for l in r.stdout.splitlines()
+      if l.strip()]; sys.exit(0 if len(rows)==4 and all(x[1].strip()=="4752" for x in rows) else "memory clock != 4752 MHz")'
+    - python3 -c 'import os,sys; missing=[p for p in ("<MODEL_ROOT>/kimi-k3.1-pro/model.safetensors.index.json","<MODEL_ROOT>/kimi-k3.1-pro-dspark/model.safetensors") if not os.access(p,os.R_OK)];
+      sys.exit(os.uname().nodename+" lacks "+" ".join(missing) if missing else 0)'
+    nodes: all
+    ignore_failure: false
+    timeout_seconds: 300
+  observability:
+    tachometer:
+      enabled: false
+  benchmark:
+    placement:
+      node: head
+    env:
+      AIPERF_USE_DYNAMO_CONV_AWARE_ROUTING: '0'
+      AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID: 'true'
+      AIPERF_DYNAMO_SESSION_TIMEOUT_SECONDS: '14400'
+      TOKENIZER: /model
+      AIPERF_DATASET_CONFIGURATION_TIMEOUT: '5400'
+      AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT: '5400'
+    type: custom
+    command: bash /infmax-workspace/benchmarks/srt_agentic.sh
+    stream_output: true
+override_eval:
+  roles:
+    agg:
+      args:
+        reasoning-parser: kimi_k3
+        dyn-tool-call-parser: kimi_k3
+        dyn-reasoning-parser: kimi_k3
+        dyn-enable-structural-tag: true
