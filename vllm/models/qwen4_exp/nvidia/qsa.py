@@ -198,11 +198,24 @@ class Qwen4ExpQSABackend(AttentionBackend):
     def supports_kv_connector(cls) -> bool:
         return False
 
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        if not current_platform.is_device_capability_family(100):
+            return True
+        vllm_config = get_current_vllm_config_or_none()
+        if vllm_config is None:
+            return True
+        return vllm_config.cache_config.cache_dtype != "nvfp4"
+
 
 class Qwen4ExpQSAHiSparseBackend(Qwen4ExpQSABackend):
     @staticmethod
     def get_builder_cls() -> type[Qwen4ExpQSAHiSparseMetadataBuilder]:
         return Qwen4ExpQSAHiSparseMetadataBuilder
+
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        return False
 
 
 class Qwen4ExpQSAImpl(

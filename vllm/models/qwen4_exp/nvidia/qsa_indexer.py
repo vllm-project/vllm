@@ -265,6 +265,7 @@ class QSAIndexer(nn.Module):
         from .ops.qsa_indexer import (
             qsa_select_paged_decode,
             qsa_select_paged_prefill,
+            qsa_select_paged_varlen_decode,
         )
 
         raw_metadata, compressed_metadata = metadata
@@ -405,23 +406,39 @@ class QSAIndexer(nn.Module):
         decode_query_len = compressed_metadata.decode_query_len
         visible_blocks = compressed_metadata.visible_blocks[:num_tokens]
         block_indices = out
-        # Decode requests occupy the leading rows and share one query length.
+        # Decode requests occupy the leading rows in the reordered batch.
         if num_decode_tokens:
             num_decodes = compressed_metadata.num_decodes
-            if num_decodes * decode_query_len != num_decode_tokens:
-                raise ValueError("QSA decode rows must form a uniform request batch")
             decode_slice = slice(0, num_decode_tokens)
-            qsa_select_paged_decode(
-                q[decode_slice],
-                compressed_key_cache,
-                compressed_metadata.block_table[:num_decodes],
-                visible_blocks[decode_slice],
-                self.token_topk,
-                self.compress_ratio,
-                decode_query_len,
-                block_indices[decode_slice],
-                self.topk_backend,
-            )
+            if compressed_metadata.is_uniform_decode:
+                if num_decodes * decode_query_len != num_decode_tokens:
+                    raise ValueError(
+                        "QSA decode rows must form a uniform request batch"
+                    )
+                qsa_select_paged_decode(
+                    q[decode_slice],
+                    compressed_key_cache,
+                    compressed_metadata.block_table[:num_decodes],
+                    visible_blocks[decode_slice],
+                    self.token_topk,
+                    self.compress_ratio,
+                    decode_query_len,
+                    block_indices[decode_slice],
+                    self.topk_backend,
+                )
+            else:
+                qsa_select_paged_varlen_decode(
+                    q[decode_slice],
+                    compressed_key_cache,
+                    compressed_metadata.block_table[:num_decodes],
+                    compressed_metadata.query_start_loc[: num_decodes + 1],
+                    visible_blocks[decode_slice],
+                    self.token_topk,
+                    self.compress_ratio,
+                    max(decode_query_len, 1),
+                    block_indices[decode_slice],
+                    self.topk_backend,
+                )
 
         # Prefill requests follow the leading decode rows in the reordered batch.
         if num_decode_tokens < num_tokens:
