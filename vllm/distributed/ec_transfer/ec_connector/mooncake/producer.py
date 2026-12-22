@@ -67,6 +67,9 @@ class ProducerPushRecord:
     source_event: torch.Event | None = None
     batch_future: Future[None] | None = None
     error: str | None = None
+    retry_deadline: float = 0.0
+    retry_at: float = 0.0
+    retry_delay: float = 0.0
 
 
 _ALLOWED_TRANSITIONS = {
@@ -113,6 +116,7 @@ class ProducerPushManager:
         self._reapable_terminal_ids: OrderedDict[str, None] = OrderedDict()
         self._unreported_ids: OrderedDict[str, None] = OrderedDict()
         self._batch_ids: OrderedDict[str, None] = OrderedDict()
+        self._retry_ids: dict[str, None] = {}
         self._source_waiters: dict[str, OrderedDict[str, None]] = {}
         self._lock = threading.RLock()
         self._wake = wake
@@ -212,10 +216,78 @@ class ProducerPushManager:
     ) -> None:
         with self._lock:
             for record, result in outcomes:
+                if record.reservation_future.done():
+                    continue
                 if isinstance(result, Exception):
                     record.reservation_future.set_exception(result)
                 else:
                     record.reservation_future.set_result(result)
+
+    def schedule_retry(
+        self,
+        record: ProducerPushRecord,
+        now: float,
+        timeout_s: float,
+        *,
+        initial_delay_s: float = 0.025,
+        max_delay_s: float = 0.2,
+    ) -> bool:
+        """Park a transiently rejected push for non-blocking re-reservation."""
+        with self._lock:
+            if (
+                timeout_s <= 0
+                or record.state is not ProducerPushState.WAITING_INPUTS
+                or record.reservation_future.done()
+            ):
+                return False
+            if record.retry_deadline == 0.0:
+                record.retry_deadline = now + timeout_s
+            if now >= record.retry_deadline:
+                return False
+            delay = (
+                initial_delay_s
+                if record.retry_delay == 0.0
+                else min(record.retry_delay * 2.0, max_delay_s)
+            )
+            record.retry_delay = delay
+            record.retry_at = min(now + delay, record.retry_deadline)
+            self._retry_ids[record.spec.transfer_id] = None
+        self._wake()
+        return True
+
+    def next_retry_delay(self, now: float) -> float | None:
+        with self._lock:
+            if not self._retry_ids:
+                return None
+            soonest = min(self._records[tid].retry_at for tid in self._retry_ids)
+            return max(0.0, soonest - now)
+
+    def take_due_retries(self, now: float) -> dict[str, list[ProducerPushRecord]]:
+        due: dict[str, list[ProducerPushRecord]] = {}
+        with self._lock:
+            for transfer_id in list(self._retry_ids):
+                record = self._records[transfer_id]
+                if (
+                    record.state is not ProducerPushState.WAITING_INPUTS
+                    or record.reservation_future.done()
+                ):
+                    self._retry_ids.pop(transfer_id, None)
+                    continue
+                if record.retry_at <= now:
+                    self._retry_ids.pop(transfer_id, None)
+                    due.setdefault(record.spec.consumer_zmq, []).append(record)
+        return due
+
+    def abort_retries(self, error: Exception) -> list[ProducerPushRecord]:
+        aborted: list[ProducerPushRecord] = []
+        with self._lock:
+            for transfer_id in list(self._retry_ids):
+                self._retry_ids.pop(transfer_id, None)
+                record = self._records[transfer_id]
+                if not record.reservation_future.done():
+                    record.reservation_future.set_exception(error)
+                aborted.append(record)
+        return aborted
 
     def _reservation_done(
         self,
@@ -303,6 +375,10 @@ class ProducerPushManager:
                     continue
                 if record.state is not ProducerPushState.WAITING_INPUTS:
                     continue
+                if transfer_id in self._retry_ids:
+                    self._retry_ids.pop(transfer_id, None)
+                    if not record.reservation_future.done():
+                        record.reservation_future.set_result([])
                 self._transition(record, ProducerPushState.CANCEL_PENDING)
                 cancelled.append(record)
         return cancelled
@@ -411,6 +487,7 @@ class ProducerPushManager:
             )
         record.state = state
         if state is not ProducerPushState.WAITING_INPUTS:
+            self._retry_ids.pop(record.spec.transfer_id, None)
             self._drop_source_waiter(record)
         if state in _TERMINAL_STATES:
             transfer_id = record.spec.transfer_id
