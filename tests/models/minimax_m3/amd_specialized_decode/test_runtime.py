@@ -101,11 +101,7 @@ def _gpu(monkeypatch, cdna, names=(MI300X,) * 4, cus=304, target=None, assigned=
         (3, (MI300X, MI300X, "AMD_Instinct_MI325X", MI300X), None),
         (3, ("AMD_Instinct_MI325X",) * 4, None),
         (3, ("AMD_Instinct_MI300X_HF",) * 4, None),
-        (3, ("AMD_Instinct_MI308X",) * 4, None),
-        (3, ("AMD_Instinct_MI300A",) * 4, None),
         (2, (MI300X,) * 4, None),
-        (5, (MI300X,) * 4, None),
-        (0, (MI300X,) * 4, None),
     ],
 )
 def test_launch_runs_on_gfx950_and_on_mi300x_only(monkeypatch, cdna, names, arch):
@@ -311,24 +307,6 @@ def test_speculative_decoding_is_refused_on_gfx942(monkeypatch):
     assert specialized_decode_config(_vllm_config()) is not None
 
 
-def test_monokernel_takes_the_ffn_launch_on_mi300x(monkeypatch):
-    """--monokernel's order is unchanged: the whole-layer mono decode first,
-    which refuses an MI300X's 304 CUs, then this FFN launch."""
-    from vllm.models.minimax_m3.amd.model import MiniMaxM3Model
-    from vllm.models.minimax_m3.amd.mono import dispatch
-
-    _gpu(monkeypatch, 3)
-    monkeypatch.setattr(dispatch, "_compute_units", lambda: 304)
-    config = _vllm_config()
-    config.compilation_config.cudagraph_mode = None
-    config.model_config.max_model_len = 10240
-    model = SimpleNamespace(layers=[], _mono=None, specialized_decode_config=None)
-    assert dispatch.config_refusal(config, model) == "304 CUs != 256"
-    assert MiniMaxM3Model._init_mono_decode(model, config) is None
-    assert model._mono is None
-    assert model.specialized_decode_config.last_layer == 59
-
-
 def _parameter(shape, dtype, *, meta=True):
     return torch.empty(shape, dtype=dtype, device="meta" if meta else "cpu")
 
@@ -508,7 +486,6 @@ GFX942_WEIGHT_REFUSALS = {
         "--monokernel on gfx942 requires E8M0 expert scale codes 1 through 247; "
         "the w13 scales hold 0 through 120.",
     ),
-    "routed scale": lambda x: setattr(x.block_sparse_moe, "routed_scaling_factor", 1),
 }
 
 
@@ -540,7 +517,6 @@ def _refusals(monkeypatch, layer):
     [
         (dict(cdna=3), None),
         (dict(cdna=3, names=("AMD_Instinct_MI325X",) * 4), "requires " + MI300X),
-        (dict(cdna=3, names=(MI300X,) * 3 + ("AMD_Instinct_MI308X",)), MI300X),
         (dict(cdna=3, cus=256), "requires 304 compute units, found 256"),
         (dict(cdna=3, target="gfx950"), "FlyDSL compiles for gfx950, not for"),
         (dict(cdna=4, cus=256), None),

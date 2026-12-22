@@ -664,14 +664,14 @@ def _launch_dequant_probe(
     )
 
 
-@gfx942_only
-def test_gfx942_dequant_matches_reference():
-    """gfx942's `a16w4.dequant` (no FP4 conversion instruction there): for
-    every e2m1 code in every nibble and every E8M0 code of
-    `GFX942_SCALE_CODES` in every scale byte, bit for bit the bf16 of the
-    reference's FP32 value (`_reference.dequant_mxfp4`), on weights without
-    -0 as the runtime's copy holds them; against the raw weights (with -0)
-    every value is equal."""
+def test_dequant_matches_reference():
+    """`a16w4.dequant` on the GPU's architecture (gfx950's FP4 conversion
+    instruction, gfx942's FNUZ bytes): for every e2m1 code in every nibble
+    and every E8M0 code of `GFX942_SCALE_CODES` in every scale byte, bit for
+    bit the bf16 of the reference's FP32 value (`_reference.dequant_mxfp4`),
+    on weights without -0 as gfx942's copy holds them; against the raw
+    weights (with -0) every value is equal. So the two architectures give
+    the same values for these codes."""
     from vllm.models.deepseek_v41.amd.mono.weights942 import (
         fp4_drop_negative_zero_,
     )

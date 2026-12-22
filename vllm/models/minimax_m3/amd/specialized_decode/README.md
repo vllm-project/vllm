@@ -43,8 +43,9 @@ The same launch runs on four MI300X. What differs from MI355X:
 
 - gfx942 has no FP4 conversion instruction. `mono/a16w4.py` converts through
   FNUZ FP8 bytes instead; the products are the same bf16 values for E8M0
-  scale codes 1 through 247 (checked for every code by `test_ops.py`). Experts
-  with a scale code outside that range are refused at startup.
+  scale codes 1 through 247 (`test_ops.py` checks every code against the
+  same reference on the architecture it runs on). Experts with a scale code
+  outside that range are refused at startup.
 - vLLM's gfx942 MoE kernel keeps the experts in another layout and does not
   run a fused shared expert. The launch therefore reads its own copy of each
   fused layer's experts, in the layout gfx950 serves from, made when the
