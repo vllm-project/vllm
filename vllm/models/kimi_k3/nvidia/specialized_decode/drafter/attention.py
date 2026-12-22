@@ -1064,7 +1064,7 @@ class DraftDcp:
                 return_lse=True,
                 dcp_world_size=self.size,
                 dcp_rank=self.rank,
-                dcp_tot_seq_lens=ctx_tot,
+                dcp_tot_seq_lens=ctx_tot.clamp_min(0),
                 table_cache=None,
             )
             o, lse = dcp_causal_block_merge(
@@ -1196,7 +1196,7 @@ def causal_folded_decode(
         q,
         kv_cache,
         block_table,
-        ctx,
+        ctx.clamp_min(0),
         max_seq_len,
         k,
         kv_lora_rank=kv_lora_rank,
@@ -1271,13 +1271,16 @@ def _causal_block_merge(
     j = row % K
     ctx = tl.load(ctx_ptr + r)
     dl = tl.arange(0, LORA)
+    ob = (row * H + h[:, None]) * LORA + dl[None, :]
+    if ctx < 0:
+        tl.store(out_ptr + ob, 0.0, mask=hm[:, None])
+        return
     dr = tl.arange(0, ROPE)
     D: tl.constexpr = LORA + ROPE
     qb = q_ptr + (row * H + h[:, None]) * D
     q_l = tl.load(qb + dl[None, :], mask=hm[:, None], other=0.0).to(tl.float32)
     q_r = tl.load(qb + LORA + dr[None, :], mask=hm[:, None], other=0.0).to(tl.float32)
     lse = tl.load(lse_ptr + row * H + h, mask=hm, other=float("-inf")).to(tl.float32)
-    ob = (row * H + h[:, None]) * LORA + dl[None, :]
     acc = tl.load(o_ptr + ob, mask=hm[:, None], other=0.0).to(tl.float32)
     empty = lse == float("-inf")
     acc = tl.where(empty[:, None], 0.0, acc)
@@ -1376,13 +1379,17 @@ def _dcp_causal_block_merge(
     j = row % K
     ctx = tl.load(ctx_ptr + r)
     dl = tl.arange(0, LORA)
+    ob = (row * H + h[:, None]) * LORA + dl[None, :]
+    if ctx < 0:
+        tl.store(out_ptr + ob, 0.0, mask=hm[:, None])
+        tl.store(lse_out_ptr + row * H + h, float("-inf"), mask=hm)
+        return
     dr = tl.arange(0, ROPE)
     D: tl.constexpr = LORA + ROPE
     qb = q_ptr + (row * H + h[:, None]) * D
     q_l = tl.load(qb + dl[None, :], mask=hm[:, None], other=0.0).to(tl.float32)
     q_r = tl.load(qb + LORA + dr[None, :], mask=hm[:, None], other=0.0).to(tl.float32)
     lse = tl.load(lse_ptr + row * H + h, mask=hm, other=float("-inf")).to(tl.float32)
-    ob = (row * H + h[:, None]) * LORA + dl[None, :]
     acc = tl.load(o_ptr + ob, mask=hm[:, None], other=0.0).to(tl.float32)
     empty = lse == float("-inf")
     acc = tl.where(empty[:, None], 0.0, acc)
