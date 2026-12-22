@@ -134,11 +134,6 @@ def _rocm_sink_check(layer, rank, world, device):
 
 
 def _check_sinks(rank, world, num_heads, offload, port, model_path):
-    attention_cls = HYV4MLAAttention
-    if current_platform.is_rocm():
-        from vllm.models.hy_v4.amd.attention import HYV4MLAAttention as AMDAttention
-
-        attention_cls = AMDAttention
     torch.accelerator.set_device_index(rank)
     device = torch.device("cuda", rank)
     config = VllmConfig(
@@ -170,7 +165,7 @@ def _check_sinks(rank, world, num_heads, offload, port, model_path):
         init_workspace_manager(device)
         heads = num_heads // world
         with set_default_torch_dtype(torch.bfloat16), torch.device(device):
-            layer = attention_cls(
+            layer = HYV4MLAAttention(
                 vllm_config=config,
                 config=config.model_config.hf_text_config,
                 hidden_size=256,

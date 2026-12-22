@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MLA attention and lightning indexer for HY V4 (NVIDIA).
+"""MLA attention and lightning indexer for HY V4.
 
 NOTE: The reference implementation also offers a fused MLA preprocessing
 wrapper, which is not available here, so this port keeps the eager MLA path
@@ -532,12 +532,8 @@ class HYV4MLAAttention(nn.Module):
     def topk_indices_buffer(self, buffer: torch.Tensor) -> None:
         self.mla_attn.impl.topk_indices_buffer = buffer  # type: ignore[attr-defined]
 
-    def _resolve_sink_backend(
-        self, kv_cache_dtype: str
-    ) -> type[AttentionBackend] | None:
+    def _resolve_sink_backend(self, kv_cache_dtype: str) -> type[AttentionBackend]:
         """The selected backend, with `FLASHMLA_SPARSE` as its HY V4 subclass."""
-        from .flashmla_sparse import HYV4FlashMLASparseBackend
-
         selected_cls = get_attn_backend(
             head_size=self.kv_lora_rank + self.qk_rope_head_dim,
             dtype=torch.get_default_dtype(),
@@ -548,6 +544,8 @@ class HYV4MLAAttention(nn.Module):
             num_heads=self.num_local_heads,
         )
         if selected_cls.get_name() == "FLASHMLA_SPARSE":
+            from .flashmla_sparse import HYV4FlashMLASparseBackend
+
             return HYV4FlashMLASparseBackend
         return selected_cls
 

@@ -4,7 +4,7 @@ from vllm.models.hy_v4.common.dfly_speculator import (
     HYV4DFlySpeculator as _HYV4DFlySpeculator,
 )
 
-from .attention import HYV4MLAAttention
+from ..nvidia.attention import HYV4MLAAttention
 from .dfly import HYV4DFlyForCausalLM
 
 

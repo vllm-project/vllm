@@ -42,9 +42,9 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/models/hy_v4/amd/aiter_mla_sparse.py
-      - vllm/models/hy_v4/amd/attention.py
       - vllm/models/hy_v4/amd/dfly.py
       - vllm/models/hy_v4/amd/dfly_speculator.py
+      - vllm/models/hy_v4/nvidia/attention.py
       commands:
       - export VLLM_WORKER_MULTIPROC_METHOD=spawn
       - pytest -v -s -m 'not slow_test' tests/v1/spec_decode
