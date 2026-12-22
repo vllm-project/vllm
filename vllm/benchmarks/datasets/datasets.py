@@ -2132,6 +2132,9 @@ def _parse_range_ratio(value: str) -> RangeRatio:
 CHAT_TEMPLATE_BACKENDS = (
     "openai-chat",
     "openai-responses",
+    "openai-embeddings-chat",
+    "openai-embeddings-clip",
+    "openai-embeddings-vlm2vec",
     "vllm-chat",
     "vllm-systemone",
     "openai-decisions",

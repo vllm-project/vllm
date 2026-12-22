@@ -9,6 +9,12 @@ import pytest
 from vllm.benchmarks.datasets import get_samples
 from vllm.benchmarks.serve import _add_chat_template_kwargs
 
+_CHAT_EMBEDDING_BACKENDS = [
+    "openai-embeddings-chat",
+    "openai-embeddings-clip",
+    "openai-embeddings-vlm2vec",
+]
+
 
 class _RecordingTokenizer:
     """Minimal tokenizer stub that records the kwargs forwarded to
@@ -84,7 +90,10 @@ def _backend_args(dataset_path: str, backend: str | None) -> argparse.Namespace:
 
 
 @pytest.mark.benchmark
-@pytest.mark.parametrize("backend", ["openai-chat", "openai-responses", "vllm-chat"])
+@pytest.mark.parametrize(
+    "backend",
+    ["openai-chat", "openai-responses", "vllm-chat", *_CHAT_EMBEDDING_BACKENDS],
+)
 def test_chat_backends_skip_client_side_template(tmp_path: Path, backend: str) -> None:
     """Chat backends apply the template themselves; rendering it client-side
     too would send the model a doubly templated prompt."""
@@ -113,7 +122,8 @@ def test_completion_backends_keep_client_side_template(
 
 @pytest.mark.benchmark
 @pytest.mark.parametrize(
-    "backend", ["openai-chat", "openai-responses", "vllm-systemone"]
+    "backend",
+    ["openai-chat", "openai-responses", "vllm-systemone", *_CHAT_EMBEDDING_BACKENDS],
 )
 def test_server_chat_backends_send_chat_template_kwargs(backend: str) -> None:
     """Chat backends skip the client-side render, so --chat-template-kwargs must
