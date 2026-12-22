@@ -302,7 +302,7 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
                     with listener.accept()[0] as connection:
                         assert connection.recv(1) == b"r"
                         assert entered_collective.wait(20)
-                        # As in EplbState.stop_async_loop(), stop first.
+                        # Stop first, as EplbState.stop_async_loop() does.
                         if reason in ("reset", "shutdown"):
                             stop.set()
                         if reason == "shutdown":
@@ -316,7 +316,7 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
                 torch.testing.assert_close(weight, original_weight)
                 if reason != "planner_error":
                     assert not errors, errors
-                    # A stop on one rank stops the transfer on every rank.
+                    # A stop on one rank stops the transfer on both.
                     assert (results[0] is None) == (reason != "slow"), results
                 elif rank == 1:
                     assert len(errors) == 1, errors
@@ -333,8 +333,8 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
 def test_async_policy_cancellation_is_coordinated_across_ranks(
     tmp_path, monkeypatch, reason
 ):
-    """A slow, failed or reset planner still joins a peer already waiting in
-    the all-reduce."""
+    """A slow, failed or reset planner still joins a peer that waits in the
+    all-reduce."""
     monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
     context = multiprocessing.get_context("spawn")
     entered_collective = context.Event()

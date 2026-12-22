@@ -479,7 +479,7 @@ def _overrun_warning_worker(rank: int, world_size: int, port: int):
             run.gated.add((0, 1))
         start_async_rearrangement(state)
         step_until(state, lambda: run.applied)
-        # Wait until rank 0 has finished layer 1 and only rank 1 is still in it.
+        # Wait until only rank 1 is still in layer 1.
         deadline = time.monotonic() + ASYNC_JOB_TIMEOUT_S
         while state.async_runner.busy_ranks()[2] != [1]:
             assert time.monotonic() < deadline
@@ -894,7 +894,7 @@ def async_eplb(eplb_group, monkeypatch):
 def test_async_rearrange_handles_heterogeneous_model_topologies(
     eplb_group, monkeypatch
 ):
-    """An async cycle plans each model with its own expert and group counts."""
+    """Each model is planned with its own expert and group counts."""
     device = torch.device(current_platform.device_type)
     topologies = [(6, 4), (8, 6)]
     models = [
@@ -941,11 +941,11 @@ def test_async_rearrangement_interval_starts_after_last_layer_commit(async_eplb)
 def test_reset_drops_the_running_and_the_queued_job(
     async_eplb, monkeypatch, running_job_fails
 ):
-    """Fault recovery does not wait for a job blocked on a failed peer, nor
-    cancels one queued behind it, which a peer may wait for in a collective.
-    The running job is never applied, and its late error faults nothing; the
-    queued one neither plans nor transfers. Neither joins a collective of the
-    rebuilt group.
+    """A reset does not wait for a job that is blocked on a failed peer.
+
+    It does not cancel the queued job either, because a peer may wait for it. The
+    running job is never applied, and its late error is ignored. The queued job
+    does not plan or transfer. Neither joins a collective of the new group.
     """
     run = async_eplb
     if running_job_fails:
@@ -969,7 +969,7 @@ def test_reset_drops_the_running_and_the_queued_job(
     assert run.applied == cycle
     assert run.transfers == [(0, 0)] + cycle
     assert run.num_plans == 3
-    # Before each transfer and after each apply.
+    # One vote before each transfer, and one after each apply.
     assert all_reduce.call_count == 2 * len(cycle)
     assert_placements_match_applied(run)
 
@@ -981,7 +981,7 @@ def test_reset_drops_the_running_and_the_queued_job(
         ("apply", 0),
         ("apply", 2),
         ("apply", 3),
-        # The event after an apply, which also surfaces queued device errors.
+        # The event after an apply. Queued device errors surface here too.
         ("event", 2),
         # The event of the first job, before any apply.
         ("event", -1),
@@ -990,8 +990,8 @@ def test_reset_drops_the_running_and_the_queued_job(
 def test_failure_stops_the_cycle_until_a_reset(
     async_eplb, monkeypatch, fails, num_applied
 ):
-    """A rank whose apply failed still submits the next job, because its peers
-    do. The workers' vote before it fails, so no rank transfers that layer.
+    """A rank whose apply failed still submits the next job, because its peers do.
+    The vote before that job fails, so no rank transfers its layer.
     """
     run = async_eplb
     runner = run.state.async_runner
@@ -1013,9 +1013,8 @@ def test_failure_stops_the_cycle_until_a_reset(
     apply_failed = fails != "transfer" and num_applied >= 0
     assert runner.apply_error is (error if apply_failed else None)
     assert run.transfers == cycle[: num_applied + 1]
-    # The step after a failed forward runs on some ranks only, so it raises
-    # before any collective. Elastic EP must not drain a cycle on a failed
-    # runner either.
+    # Only some ranks run the step after a failed forward, so it must raise
+    # before any collective. A drain on a failed runner must raise too.
     all_reduce = MagicMock(wraps=eplb_state_module.all_reduce)
     monkeypatch.setattr(eplb_state_module, "all_reduce", all_reduce)
     for resume in (lambda: run.state.step(log_stats=True), run.state.drain_async):
@@ -1032,8 +1031,8 @@ def test_failure_stops_the_cycle_until_a_reset(
 
 
 def test_reset_keeps_a_failed_policy_process_failing(async_eplb):
-    """Nothing restarts a failed policy process. After a reset, the next
-    rearrangement raises instead of reporting a healthy EPLB that cannot plan.
+    """Nothing restarts a failed policy process, so EPLB cannot plan. The next
+    rearrangement after a reset must raise, not look healthy.
     """
     state = async_eplb.state
     state.policy_process._process.kill()
@@ -1046,9 +1045,8 @@ def test_reset_keeps_a_failed_policy_process_failing(async_eplb):
 
 
 def test_fault_tolerance_retry_fails_after_a_failed_apply(async_eplb):
-    """A layer that failed to apply can leave the ranks with different
-    placements. Nothing restores them, so every retry fails instead of serving
-    wrong outputs.
+    """After a failed apply, the ranks' placements may differ, and nothing restores
+    them. Every retry must fail, or the outputs would be wrong.
     """
     run = async_eplb
     config = VllmConfig(
@@ -1083,9 +1081,9 @@ def test_fault_tolerance_retry_fails_after_a_failed_apply(async_eplb):
 
 
 def test_probe_fails_when_its_eplb_step_fails_to_apply(async_eplb, monkeypatch):
-    """The `/health_generate` probe runs a dummy batch, whose EPLB step can apply
-    a layer. The probe in which that apply fails must fail itself. Its forward
-    needs a loaded model, so the dummy batch runs only its EPLB step.
+    """The `/health_generate` probe runs a dummy batch, which can apply a layer. If
+    that apply fails, the probe must fail. The forward needs a loaded model, so
+    this dummy batch runs only its EPLB step.
     """
     run = async_eplb
     config = VllmConfig(model_config=moe_model_config(0))
@@ -1109,7 +1107,7 @@ def test_probe_fails_when_its_eplb_step_fails_to_apply(async_eplb, monkeypatch):
 
 @pytest.mark.parametrize("in_flight", [False, True])
 def test_shutdown_stops_the_worker_and_reaps_the_policy_process(async_eplb, in_flight):
-    """Stopping async EPLB drops the cycle, ends the thread and reaps the child."""
+    """Stopping async EPLB drops the cycle and ends the thread and the process."""
     state = async_eplb.state
     runner, process = state.async_runner, state.policy_process
     # A job stuck on a dead peer must not block interpreter exit.
@@ -1127,8 +1125,9 @@ def test_shutdown_stops_the_worker_and_reaps_the_policy_process(async_eplb, in_f
 
 
 def test_drain_waits_for_the_submitted_job_and_applies_nothing(async_eplb):
-    """Elastic EP follows a drain with a full rearrange, so a drain only waits
-    for the submitted job; no other layer is transferred or applied."""
+    """A drain waits for the submitted job. It transfers no other layer and applies
+    nothing, because a full rearrangement follows.
+    """
     run = async_eplb
     run.gated.add((0, 0))
     start_async_rearrangement(run.state)

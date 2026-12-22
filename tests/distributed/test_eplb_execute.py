@@ -114,7 +114,7 @@ def test_async_eplb_worker_stops_before_model_teardown(
             hasattr(worker.model_runner, "model"),
             async_runner is not None and async_runner._executor.thread.is_alive(),
             None if process is None else process._process.pid,
-            # A cycle started: it is running or committed a layer.
+            # A cycle started: a layer is pending or committed.
             async_runner is not None and (async_runner.layers_pending or committed),
         )
 
@@ -570,7 +570,7 @@ def create_eplb_communicator_or_raise(
 
 @contextmanager
 def _hold_back_copies_out_of_the_buffer(monkeypatch: pytest.MonkeyPatch):
-    """Keep each layer's copy out of the expert buffer queued on the GPU until the
+    """Hold each copy out of the expert buffer on the GPU. Release it when the
     next layer's job waits for it, or has wrongly overwritten the buffer.
     """
     release = threading.Event()
@@ -650,8 +650,8 @@ def _test_async_transfer_layer_without_mtp_worker(
                 num_logical_experts, num_physical_experts - num_logical_experts
             )
         ).repeat(num_layers, 1)
-        # Swap the ranks' experts, so that every layer overwrites the buffer rows
-        # that the previous layer received.
+        # Swap the ranks' experts, so that each layer overwrites the buffer rows of
+        # the previous one.
         new_indices = old_indices.roll(num_local_experts, dims=1)
 
         expert_weights = create_expert_weights(
@@ -998,8 +998,9 @@ def test_async_transfer_layer_without_mtp(
     num_logical_experts: int,
     eplb_communicator: str,
 ):
-    """Async EPLB moves real weights of several layers through one buffer; a
-    layer's transfer must wait until the previous layer left the buffer."""
+    """Several layers share one buffer. The transfer of a layer must wait until the
+    previous layer is copied out.
+    """
     if eplb_communicator == "nixl" and not has_nixl():
         pytest.skip("NIXL is not available")
     if eplb_communicator == "nixl" and current_platform.is_xpu():
@@ -1195,7 +1196,7 @@ def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
         run = make_async_eplb_state(monkeypatch, device)
         state = run.state
 
-        # A failure on rank 1 while preparing a job raises on every rank.
+        # Rank 1 fails while it prepares a job.
         with monkeypatch.context() as m:
             if rank == 1:
                 (model_state,) = state.model_states.values()
@@ -1208,7 +1209,7 @@ def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
         assert run.transfers == []
         reset_eplb_async_state(state)
 
-        # A failure on rank 1 raises on every rank in the same step.
+        # Rank 1 fails in a transfer. Both ranks raise in the same step.
         if rank == 1:
             run.fail_transfer.add((0, 1))
         start_async_rearrangement(state)
@@ -1219,15 +1220,15 @@ def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
         reset_eplb_async_state(state)
         run.fail_transfer.clear()
 
-        # After the reset, EPLB resumes on every rank.
+        # EPLB works again after the reset.
         start_async_rearrangement(state)
         finish_async_cycle(state)
         assert run.applied == [(0, 0), (0, 0), (0, 1)]
         assert_placements_match_applied(run)
         state.stop_async_loop()
 
-        # An apply that fails on rank 1, of the first or the last layer, raises
-        # on every rank before the next forward.
+        # Rank 1 fails to apply the first or the last layer. Both ranks raise
+        # before the next forward.
         for failed_layer in range(2):
             run = make_async_eplb_state(monkeypatch, device)
             state = run.state
@@ -1249,8 +1250,7 @@ def _test_async_eplb_rank_failure_worker(env, world_size: int) -> None:
 
 @pytest.mark.parametrize("world_size", [2])
 def test_async_eplb_failure_on_one_rank_raises_on_every_rank(world_size):
-    """A job or an apply that fails on one rank stops async EPLB on every rank,
-    and EPLB resumes after a reset."""
+    """A failure on one rank stops async EPLB on every rank. A reset resumes it."""
     if torch.accelerator.device_count() < world_size:
         pytest.skip(f"Need at least {world_size} GPUs to run the test")
     distributed_run(_test_async_eplb_rank_failure_worker, world_size)

@@ -42,13 +42,13 @@ NUM_REDUNDANT_EXPERTS = 64
 SCALE_DOWN_DEADLINE_S = 20
 
 
-# Patches ``gpu.dp_utils.sync_cudagraph_and_dp_padding`` (or, with
-# ``target=async_eplb``, the async EPLB worker between two layer transfers, or
-# with ``target=async_eplb_apply``, the apply of a layer on the main thread) to
-# raise on ``rank`` once armed (via /collective_rpc). With ``hold=<path>``, the
-# engine core of ``rank`` creates that file when its dummy batch fails, and
-# reports the fault only once a request is queued. Gated on
-# VLLM_FT_TEST_INJECT_FAULT.
+# Fault injection, gated on VLLM_FT_TEST_INJECT_FAULT. Once armed via
+# /collective_rpc, ``rank`` raises at ``target``:
+#   dp_sync (default): ``gpu.dp_utils.sync_cudagraph_and_dp_padding``
+#   async_eplb: the next layer job of the async EPLB worker
+#   async_eplb_apply: the next apply of a layer on the main thread
+# With ``hold=<path>``, the engine core of ``rank`` creates that file when its
+# dummy batch fails. It reports the fault only once a request is queued.
 _FAULT_INJECT_SITECUSTOMIZE = """\
 import builtins
 import os
@@ -657,8 +657,8 @@ def test_injected_fault_retry_recovers_all_ranks(monkeypatch, tmp_path, target):
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
 @multi_gpu_test(num_gpus=2)
 def test_retry_reenables_kv_connector_after_dummy_batch_fault(monkeypatch, tmp_path):
-    """A dummy batch disables the KV connector until it ends, so a fault in it
-    leaves the connector disabled. After retry, the rank must save KV again.
+    """A dummy batch disables the KV connector while it runs. A fault in it leaves
+    the connector disabled. After a retry, the rank must save KV again.
     """
     held = tmp_path / "held"
     _install_fault_injection(monkeypatch, tmp_path, rank=1, hold=held)
@@ -678,14 +678,14 @@ def test_retry_reenables_kv_connector_after_dummy_batch_fault(monkeypatch, tmp_p
         saved = set(kv_dir.iterdir())
         _arm_ft_injection(engines)
         with ThreadPoolExecutor(max_workers=1) as ex:
-            # Only rank 0 serves, so the fault hits rank 1 in a dummy batch.
+            # Only rank 0 serves, so rank 1 faults in a dummy batch.
             with _driving(servers_by_rank[0]):
                 deadline = time.time() + FAULT_DETECTION_DEADLINE_S
                 while not held.exists():
                     assert time.time() < deadline, "rank 1 did not fault"
                     time.sleep(0.1)
                 # Rank 1 reports the fault once this request is queued, so the
-                # request runs first after retry: a dummy batch first would
+                # request runs first after the retry. A dummy batch would
                 # re-enable the connector itself.
                 served = ex.submit(
                     servers_by_rank[1].get_client().completions.create,
@@ -706,9 +706,8 @@ def test_retry_reenables_kv_connector_after_dummy_batch_fault(monkeypatch, tmp_p
 @pytest.mark.skipif(not has_nixl_ep(), reason="Requires nixl_ep all2all backend")
 @multi_gpu_test(num_gpus=2)
 def test_async_eplb_apply_failure_fails_retry_on_every_engine(monkeypatch, tmp_path):
-    """A layer that fails to apply on one rank can leave the ranks with
-    different placements, and nothing restores them. Every engine stops, and
-    the recovery vote fails retry on every engine, so none serves again.
+    """A layer that fails to apply on one rank stops every engine. Nothing restores
+    the placements, so a retry must fail on every engine.
     """
     faulted_rank = 1
     _install_fault_injection(
@@ -737,7 +736,7 @@ def test_async_eplb_apply_failure_fails_retry_on_every_engine(monkeypatch, tmp_p
             engines, match_key="ft_state", match_values={"failed"}
         )
         assert all(failed), failed
-        # The healthy rank's own recovery passed; the vote failed it.
+        # The healthy rank recovered. The recovery vote failed it.
         status = failed[1 - faulted_rank]
         assert status and "Recovery vote failed" in status["ft_error"], failed
         assert [_get_ft_status(s)["engines"][0]["status"] for s in engines] == [

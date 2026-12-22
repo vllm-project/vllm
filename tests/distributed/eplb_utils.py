@@ -112,12 +112,12 @@ def _destroy_process_group_if_initialized() -> None:
         torch.distributed.destroy_process_group()
 
 
-# Only turns a deadlock into a failure; a healthy job finishes in milliseconds.
+# Long enough to catch only a deadlock. A healthy job takes milliseconds.
 ASYNC_JOB_TIMEOUT_S = 60
 
 
 class ExpertModel(MixtureOfExperts):
-    """An MoE model that only holds expert weights; EPLB never runs its layers."""
+    """An MoE model with expert weights only. EPLB never runs its layers."""
 
     moe_layers = ()
     num_shared_experts = 0
@@ -150,8 +150,8 @@ class ExpertModel(MixtureOfExperts):
 
 @functools.cache
 def moe_model_config(index: int) -> ModelConfig:
-    """The config under which the model with this index is registered."""
-    # EPLB keys models by config hash, so each index needs different content.
+    """The config of the model with this index."""
+    # EPLB keys models by config hash, so each index needs its own config.
     return create_test_model_config(
         Qwen3MoeConfig(
             architectures=["Qwen3MoeForCausalLM"], num_hidden_layers=index + 1
@@ -165,11 +165,11 @@ def make_eplb_state(
     communicator: str = "torch_gloo",
     shift: int = 1,
 ) -> EplbState:
-    """Register the models for async EPLB with a policy that moves every
-    physical expert `shift` slots to the right.
+    """Set up async EPLB with a policy that moves every expert `shift` slots to
+    the right.
     """
 
-    # Local, so that the policy process does not import this module.
+    # Defined here, so that the policy process does not import this module.
     class RollPolicy(AbstractEplbPolicy):
         def rebalance_experts(self, stats, old_global_expert_indices=None):
             return torch.roll(old_global_expert_indices, shift, dims=1)
@@ -178,8 +178,8 @@ def make_eplb_state(
         def create_policy(self) -> AbstractEplbPolicy:
             return RollPolicy()
 
-    # The interval is large enough that finishing a cycle never triggers another
-    # one; tests start each rearrangement with start_async_rearrangement().
+    # Too long to start a cycle by itself. Tests call
+    # start_async_rearrangement() instead.
     eplb_config = EPLBConfig(
         window_size=2, step_interval=1000, use_async=True, communicator=communicator
     )
@@ -195,13 +195,15 @@ def make_eplb_state(
 def make_async_eplb_state(
     monkeypatch: pytest.MonkeyPatch, device: torch.device, num_models: int = 1
 ) -> SimpleNamespace:
-    """Build async EPLB over the current EP group for models of two layers and
-    four experts. The weight row of an expert is `(model, layer, expert)`.
+    """Build async EPLB for models of two layers and four experts. The weight row
+    of an expert is `(model, layer, expert)`.
 
-    Counts the plans and records the `(model, layer)` of every transfer and
-    apply. One in `run.fail_apply` raises instead, and one in `run.fail_transfer`
-    raises once, after the transfer. One in `run.gated` ends only after
-    `run.gate` is set; it sets `run.at_gate` first.
+    The returned `run` identifies a layer as `(model, layer)`:
+        num_plans, transfers, applied: What ran so far.
+        fail_apply: The apply of these layers raises.
+        fail_transfer: The transfer of these layers raises once, at its end.
+        gated: The transfer of these layers sets `at_gate` at its end, and then
+            waits for `gate`.
     """
     run = SimpleNamespace(
         transfers=[],
@@ -223,7 +225,7 @@ def make_async_eplb_state(
         layer = tuple(expert_weights[0][0, :2].tolist())
         metadata = transfer_layer(expert_weights=expert_weights, **kwargs)
         run.transfers.append(layer)
-        # Only now, because a peer would wait for this rank in the transfer.
+        # Block after the transfer, because the peer needs this rank in it.
         if layer in run.gated:
             run.at_gate.set()
             assert run.gate.wait(ASYNC_JOB_TIMEOUT_S)
@@ -261,7 +263,7 @@ def make_async_eplb_state(
 
 
 def assert_placements_match_applied(run) -> None:
-    """Every apply moved each expert, its weights and map entries, one slot on."""
+    """Each apply moved the weights and the map entries of a layer by one slot."""
     group = async_worker.get_eplb_group()
     for m, model_state in enumerate(run.state.model_states.values()):
         for layer, (weight,) in enumerate(model_state.model.expert_weights):
@@ -283,7 +285,7 @@ def run_forward(state) -> None:
 
 
 def start_async_rearrangement(state) -> None:
-    """Run the step that reaches the rearrangement interval."""
+    """Run the step that starts a rearrangement."""
     state.expert_rearrangement_step = state.expert_rearrangement_step_interval - 1
     state.step()
 
@@ -303,6 +305,6 @@ def step_until(state, condition) -> None:
 
 
 def finish_async_cycle(state) -> None:
-    """Step until the running async cycle has applied every layer."""
+    """Step until the running cycle has applied every layer."""
     step_until(state, lambda: not async_layers_pending(state))
     run_forward(state)
