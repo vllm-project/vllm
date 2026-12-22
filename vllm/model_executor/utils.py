@@ -35,6 +35,25 @@ def is_weights_pre_processed() -> bool:
     return _weights_pre_processed.get()
 
 
+_runtime_scratch_device: ContextVar[torch.device | None] = ContextVar(
+    "runtime_scratch_device", default=None
+)
+
+
+@contextmanager
+def runtime_scratch_device(device: torch.device):
+    """Target device for non-weight runtime scratch during meta-device init."""
+    token = _runtime_scratch_device.set(device)
+    try:
+        yield
+    finally:
+        _runtime_scratch_device.reset(token)
+
+
+def get_runtime_scratch_device() -> torch.device | None:
+    return _runtime_scratch_device.get()
+
+
 def set_weight_attrs(
     weight: torch.Tensor,
     weight_attrs: dict[str, Any] | None,

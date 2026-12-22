@@ -27,9 +27,9 @@ from vllm.model_executor.warmup.deep_gemm_warmup import deep_gemm_warmup
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     flashinfer_autotune_skip_ops,
     get_flashinfer_mm_encoder_autotune_config,
+    joins_flashinfer_autotune,
     resolve_flashinfer_autotune_v2_root,
     resolve_rank_flashinfer_autotune_file,
-    runs_flashinfer_autotune,
     use_flashinfer_autotune_v2,
 )
 from vllm.model_executor.warmup.flashinfer_sparse_mla_warmup import (
@@ -53,6 +53,7 @@ from vllm.model_executor.warmup.rocm_mxfp4_indexer_warmup import (
     rocm_mxfp4_indexer_warmup,
 )
 from vllm.model_executor.warmup.triton_autotune import triton_autotune
+from vllm.model_executor.warmup.triton_moe_warmup import triton_moe_warmup
 from vllm.model_executor.warmup.watermark_sample_warmup import (
     watermark_sample_warmup,
 )
@@ -345,6 +346,7 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
         kimi_k3_triton_warmup(worker)
         watermark_sample_warmup(worker)
         qwen4_exp_qsa_triton_warmup(worker)
+        triton_moe_warmup(worker)
         if current_platform.is_rocm():
             rocm_mxfp4_indexer_warmup(worker)
 
@@ -421,7 +423,10 @@ def kernel_warmup(worker: "Worker", *, process_local_only: bool = False):
     # resolve every CUDA Graph bucket before capture begins.
     # Lazy import: flashinfer_pcie_ipc_all_reduce imports flashinfer.comm,
     # which initializes CUDA at import time and must not run at module scope.
-    if envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:
+    if (
+        envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
+        and worker.vllm_config.parallel_config.tensor_parallel_size > 1
+    ):
         from vllm.distributed.device_communicators import (
             flashinfer_pcie_ipc_all_reduce,
         )
@@ -608,21 +613,6 @@ def _load_shared_autotune_cache(cache_path: Path, tuner, tune_group) -> bool:
     if not loaded:
         tuner.clear_cache()
     return loaded
-
-
-def joins_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
-    """Below SM90 only PP stages with FlashInfer MoE experts or NVFP4 GEMMs need
-    the autotune, but every rank joins it once one does: it ends in a world
-    barrier."""
-    from vllm.distributed.parallel_state import get_pp_group, get_world_group
-
-    runs = runs_flashinfer_autotune(runner)
-    if current_platform.has_device_capability(90) or get_pp_group().world_size == 1:
-        return runs
-    world = get_world_group()
-    gathered: list[bool | None] = [None] * world.world_size
-    torch.distributed.all_gather_object(gathered, runs, group=world.cpu_group)
-    return any(gathered)
 
 
 @instrument(span_name="FlashInfer autotune")

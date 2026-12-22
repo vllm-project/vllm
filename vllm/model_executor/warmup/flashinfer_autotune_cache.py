@@ -20,6 +20,8 @@ from vllm.config.utils import hash_config, hash_factors, normalize_value
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
+    import torch
+
     from vllm.distributed.parallel_state import GroupCoordinator
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
@@ -63,7 +65,9 @@ def _flashinfer_identity() -> object:
     return _collect_metadata()
 
 
-def flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
+def _flashinfer_autotune_skip_ops(
+    vllm_config: VllmConfig, model: "torch.nn.Module"
+) -> set[str] | None:
     if envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS is not None:
         return set(envs.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS) or None
 
@@ -71,16 +75,16 @@ def flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
     from vllm.platforms import current_platform
 
     skip_ops: set[str] = set()
-    model_config = runner.vllm_config.model_config
+    model_config = vllm_config.model_config
     if (
-        runner.vllm_config.cache_config.enable_extensible_kv_cache
+        vllm_config.cache_config.enable_extensible_kv_cache
         and model_config is not None
         and model_config.use_mla
     ):
         # The trtllm-gen MLA decode sweep reads arbitrary block ids, which
         # an extensible KV cache has not committed yet.
         skip_ops.add("trtllm_batch_decode_mla")
-    for module in runner.get_model().modules():
+    for module in model.modules():
         for holder_name in ("quant_method", "scheme"):
             kernel = getattr(getattr(module, holder_name, None), "kernel", None)
             # CuTe-DSL mm_fp4 tuning JIT-compiles every tactic and its
@@ -92,6 +96,10 @@ def flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
             ) and current_platform.has_device_capability(100):
                 skip_ops.add("fp4_gemm")
     return skip_ops or None
+
+
+def flashinfer_autotune_skip_ops(runner: "GPUModelRunner") -> set[str] | None:
+    return _flashinfer_autotune_skip_ops(runner.vllm_config, runner.get_model())
 
 
 def _flashinfer_mm_encoder_autotune_hash(
@@ -144,10 +152,11 @@ def _normalize_config_factors_for_hash(
             model_factors.pop(name, None)
 
 
-def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
+def flashinfer_autotune_config_hash(
+    vllm_config: VllmConfig, model: "torch.nn.Module"
+) -> str:
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
-    vllm_config: VllmConfig = runner.vllm_config
     parallel_config = _normalize_parallel_config_for_hash(vllm_config.parallel_config)
     if parallel_config is not vllm_config.parallel_config:
         vllm_config = replace(vllm_config, parallel_config=parallel_config)
@@ -170,19 +179,23 @@ def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
         and not envs.VLLM_MOE_ROUTING_SIMULATION_STRATEGY
         and any(
             isinstance(m, RoutedExperts) and m.supports_precomputed_routing
-            for m in runner.get_model().modules()
+            for m in model.modules()
         )
     ):
         factors = {**factors, "moe_routed": True}
     factors = {
         **factors,
         "flashinfer": _flashinfer_identity(),
-        "skip_ops": sorted(flashinfer_autotune_skip_ops(runner) or ()),
+        "skip_ops": sorted(_flashinfer_autotune_skip_ops(vllm_config, model) or ()),
     }
     return hash_factors(factors)
 
 
-def runs_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
+def flashinfer_autotune_cache_hash(runner: "GPUModelRunner") -> str:
+    return flashinfer_autotune_config_hash(runner.vllm_config, runner.get_model())
+
+
+def _models_run_flashinfer_autotune(*models: "torch.nn.Module | None") -> bool:
     """FlashInfer tunes its kernels from SM90, and below only its MoE experts
     and NVFP4 GEMMs, which pick among their tactics per token count."""
     from vllm.platforms import current_platform
@@ -228,8 +241,7 @@ def runs_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
         FlashInferCutlassNvFp4LinearKernel,
         FlashInferTrtllmNvFp4LinearKernel,
     )
-    # The drafter is outside the target's module tree.
-    for model in (runner.get_model(), runner.get_draft_model()):
+    for model in models:
         for module in model.modules() if model is not None else ():
             for holder_name in ("quant_method", "scheme"):
                 holder = getattr(module, holder_name, None)
@@ -242,6 +254,32 @@ def runs_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
                 ):
                     return True
     return False
+
+
+def runs_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
+    # The drafter is outside the target's module tree.
+    return _models_run_flashinfer_autotune(runner.get_model(), runner.get_draft_model())
+
+
+def _sync_flashinfer_autotune_across_pp(runs: bool) -> bool:
+    """Below SM90 only PP stages with FlashInfer MoE experts or NVFP4 GEMMs
+    need the autotune, but every rank joins it once one does: it ends in a
+    world barrier."""
+    import torch
+
+    from vllm.distributed.parallel_state import get_pp_group, get_world_group
+    from vllm.platforms import current_platform
+
+    if current_platform.has_device_capability(90) or get_pp_group().world_size == 1:
+        return runs
+    world = get_world_group()
+    gathered: list[bool | None] = [None] * world.world_size
+    torch.distributed.all_gather_object(gathered, runs, group=world.cpu_group)
+    return any(gathered)
+
+
+def joins_flashinfer_autotune(runner: "GPUModelRunner") -> bool:
+    return _sync_flashinfer_autotune_across_pp(runs_flashinfer_autotune(runner))
 
 
 def flashinfer_autotune_root() -> Path:
@@ -282,17 +320,33 @@ def resolve_rank_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
     )
 
 
-def use_flashinfer_autotune_v2(runner: "GPUModelRunner") -> bool:
+def is_flashinfer_autotune_enabled(
+    vllm_config: VllmConfig,
+    *models: "torch.nn.Module | None",
+    sync_pp: bool = False,
+) -> bool:
+    from vllm.platforms import current_platform
+    from vllm.utils.flashinfer import has_flashinfer
+
+    if not vllm_config.kernel_config.enable_flashinfer_autotune or not has_flashinfer():
+        return False
+    if not models:
+        return current_platform.has_device_capability(90)
+    runs = _models_run_flashinfer_autotune(*models)
+    return _sync_flashinfer_autotune_across_pp(runs) if sync_pp else runs
+
+
+def is_flashinfer_autotune_v2_enabled(vllm_config: VllmConfig) -> bool:
     from vllm.distributed.parallel_state import get_node_count, get_world_group
     from vllm.utils.flashinfer import has_flashinfer_autotune_v2
 
     # Elastic EP transfers tuning state to joining workers with v1
     # save_configs/load_configs, which do not export managed-store winners.
-    if runner.vllm_config.parallel_config.enable_elastic_ep:
+    if vllm_config.parallel_config.enable_elastic_ep:
         return False
     # PP stages profile independently. Keep their group-scoped v1 files until
     # managed-cache reads and publishes can be isolated across tuning groups.
-    if runner.vllm_config.parallel_config.pipeline_parallel_size > 1:
+    if vllm_config.parallel_config.pipeline_parallel_size > 1:
         return False
     if not has_flashinfer_autotune_v2():
         return False
@@ -315,6 +369,10 @@ def use_flashinfer_autotune_v2(runner: "GPUModelRunner") -> bool:
         )
         return False
     return True
+
+
+def use_flashinfer_autotune_v2(runner: "GPUModelRunner") -> bool:
+    return is_flashinfer_autotune_v2_enabled(runner.vllm_config)
 
 
 def resolve_flashinfer_autotune_v2_root() -> Path | None:
