@@ -153,13 +153,12 @@ def fused_allreduce_gemma_rms_norm_quant(
         pattern = patterns.kARResidualRMSNormOutMXFP8Quant
         quant_out = torch.empty_like(hidden_states, dtype=current_platform.fp8_dtype())
         num_groups = hidden_size // 32
-        # The kernel leaves swizzled padding rows unwritten, and 0xFF is NaN.
-        scale_out = (
-            hidden_states.new_zeros(
-                round_up(num_tokens, 128) * num_groups, dtype=torch.uint8
-            )
+        # Swizzled padding rows stay unwritten: they only reach unstored outputs.
+        scale_out = hidden_states.new_empty(
+            round_up(num_tokens, 128) * num_groups
             if swizzled
-            else hidden_states.new_empty((num_tokens, num_groups), dtype=torch.uint8)
+            else (num_tokens, num_groups),
+            dtype=torch.uint8,
         )
     else:
         # Quantized after the AR+norm below.
