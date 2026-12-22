@@ -148,7 +148,8 @@ void launch_cooperative_topk_impl(const torch::stable::Tensor& logits,
           static_cast<int64_t>(num_rows * kTieWsPerRow * sizeof(hist4096::Tie)),
       "workspace too small");
 
-  const bool supports_cluster16 = get_device_prop()->major >= 10;
+  // sm_110 (Thor) caps non-portable clusters below 16 CTAs; CS16 is SM100-only.
+  const bool supports_cluster16 = get_device_prop()->major == 10;
   if (num_rows <= 4 && supports_cluster16) {
     launch_cooperative_cluster<TopK, 16>(params, ct::kSmemSize8<InT>, stream);
   } else if (num_rows <= 8 ||
