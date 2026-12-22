@@ -23,6 +23,7 @@ import torch
 from torch.distributed import ProcessGroup
 
 from vllm.distributed.parallel_state import get_ep_group, get_eplb_group
+from vllm.distributed.utils import cpu_all_reduce_
 from vllm.logger import init_logger
 
 from .eplb_communicator import EplbCommunicator
@@ -237,9 +238,9 @@ class AsyncEplbRunner:
 
     def poll(self) -> None:
         """Apply the layer if every rank finished its job. Called by every EP
-        rank once per step; raises on every rank if a job failed on any rank.
+        rank once per step, after `raise_if_failed()`; raises on every rank if a
+        job failed on any rank.
         """
-        self.raise_if_failed()
         if (active := self._active) is not None and self._all_ranks_done(active):
             self._finish_layer(active)
 
@@ -372,28 +373,25 @@ class AsyncEplbRunner:
         """All-reduce over the EP ranks; raises on every rank if a job failed on
         any rank.
         """
-        done = active.job.done()
-        error = active.job.exception() if done else None
-        ep_group = get_ep_group()
-        counts = torch.tensor(
-            [error is not None, not done], dtype=torch.int32, device="cpu"
-        )
-        ep_group.cpu_all_reduce_(counts)
-        num_failed, num_busy = counts.tolist()
-        if num_failed:
-            # One row per rank names the failed ranks; cpu_all_reduce_ only sums.
-            failed = torch.zeros(ep_group.world_size, dtype=torch.int32, device="cpu")
-            if isinstance(error, AsyncEplbError):
-                # The ranks whose error made this job fail.
-                failed[error.ranks] = 1
-            elif error is not None:
-                failed[ep_group.rank_in_group] = 1
-            ep_group.cpu_all_reduce_(failed)
+        job, ep_group = active.job, get_ep_group()
+        # One entry per rank, because cpu_all_reduce_ only sums.
+        flags = torch.zeros(2, ep_group.world_size, dtype=torch.int32, device="cpu")
+        failed, busy = flags
+        error = None
+        if not job.done():
+            busy[ep_group.rank_in_group] = 1
+        elif isinstance(error := job.exception(), AsyncEplbError):
+            # The ranks whose error made this job fail.
+            failed[error.ranks] = 1
+        elif error is not None:
+            failed[ep_group.rank_in_group] = 1
+        ep_group.cpu_all_reduce_(flags)
+        if failed.any():
             if not isinstance(error, AsyncEplbError):
                 cause, error = error, AsyncEplbError(failed)
                 error.__cause__ = cause
             self._fail(error)
-        return not num_busy
+        return not busy.any()
 
     def _fail(self, cause: BaseException) -> NoReturn:
         self._state = FailedRebalanceState(cause)
@@ -458,7 +456,7 @@ def _any_rank_stopped(
     flags = torch.zeros(ep_cpu_group.size(), 2, dtype=torch.int32, device="cpu")
     flags[ep_cpu_group.rank(), 0] = int(stop.is_set())
     flags[ep_cpu_group.rank(), 1] = int(error is not None)
-    torch.distributed.all_reduce(flags, group=ep_cpu_group)
+    cpu_all_reduce_(flags, ep_cpu_group, get_eplb_group().cpu_timeout)
     stopped, failed = flags.T
     if stopped.any():
         return True

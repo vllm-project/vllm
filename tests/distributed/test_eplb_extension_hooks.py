@@ -290,7 +290,7 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
                     while not entered_collective.is_set():
                         frame = sys._current_frames().get(worker.ident)
                         while frame is not None:
-                            if frame.f_code.co_name == "all_reduce":
+                            if frame.f_code.co_name == "cpu_all_reduce_":
                                 entered_collective.set()
                                 break
                             frame = frame.f_back
@@ -334,7 +334,7 @@ def test_async_policy_cancellation_is_coordinated_across_ranks(
     tmp_path, monkeypatch, reason
 ):
     """A slow, failed or reset planner still joins a peer already waiting in
-    Gloo."""
+    the all-reduce."""
     monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
     context = multiprocessing.get_context("spawn")
     entered_collective = context.Event()

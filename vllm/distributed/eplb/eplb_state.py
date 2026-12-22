@@ -777,7 +777,7 @@ class EplbState:
             expert_load_pass_list = self._sync_load_pass()
             ep_group = get_ep_group().device_group
             if ep_group.rank() == 0:
-                in_progress = self._async_rearrangement_in_progress()
+                in_progress = self._async_layers_pending()
                 steps_left = (
                     self.expert_rearrangement_step_interval
                     - self.expert_rearrangement_step
@@ -867,7 +867,7 @@ class EplbState:
             and self.expert_rearrangement_step
             >= self.expert_rearrangement_step_interval
         ):
-            if self._async_rearrangement_in_progress():
+            if self._async_layers_pending():
                 if (
                     self.expert_rearrangement_step
                     % self.expert_rearrangement_step_interval
@@ -884,7 +884,7 @@ class EplbState:
 
         self._update_layer_should_record(log_stats=log_stats)
 
-    def _async_rearrangement_in_progress(self) -> bool:
+    def _async_layers_pending(self) -> bool:
         return self.async_runner is not None and self.async_runner.layers_pending
 
     def _warn_async_rearrangement_in_progress(self) -> None:
@@ -1108,7 +1108,7 @@ class EplbState:
             )
 
         # Get new expert mappings
-        async_cycle: list[tuple[EplbModelState, EplbStats]] = []
+        async_models: list[tuple[EplbModelState, EplbStats]] = []
         for i, (eplb_model_state, global_expert_load_window) in enumerate(
             zip(self.model_states.values(), global_expert_load_windows)
         ):
@@ -1212,10 +1212,10 @@ class EplbState:
                     topology,
                     prefill_expert_load_windows[i].clone() if phased else None,
                 )
-                async_cycle.append((eplb_model_state, stats))
+                async_models.append((eplb_model_state, stats))
                 eplb_model_state.num_committed_layers = 0
         if self.is_async and (not is_profile):
-            self._ensure_async_runner().start(async_cycle)
+            self._ensure_async_runner().start(async_models)
         return None
 
     def start_async_loop(

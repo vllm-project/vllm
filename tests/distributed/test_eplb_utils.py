@@ -959,8 +959,8 @@ def test_reset_drops_the_running_and_the_queued_job(
     assert not async_layers_pending(run.state)
     rebuilt = dist.new_group([0], backend="gloo")
     monkeypatch.setattr(async_worker.get_eplb_group(), "cpu_group", rebuilt)
-    all_reduce = MagicMock(wraps=dist.all_reduce)
-    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    all_reduce = MagicMock(wraps=async_worker.cpu_all_reduce_)
+    monkeypatch.setattr(async_worker, "cpu_all_reduce_", all_reduce)
 
     start_async_rearrangement(run.state)
     run.gate.set()
