@@ -595,6 +595,36 @@ def test_d_node_request_finished_delays_block_free():
     assert req_id in conn._reqs_need_send
 
 
+@patch(
+    "vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker.NixlWrapper",
+    FakeNixlWrapper,
+)
+def test_d_node_releases_blocks_without_transfer_flags(dist_init):
+    """D-node releases held blocks after the TTL even if kv_transfer_params
+    has neither do_remote_prefill nor do_remote_decode."""
+    vllm_config = create_vllm_config(
+        kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG | {"decoder_kv_blocks_ttl": 0},
+    )
+    scheduler = create_scheduler(vllm_config)
+    connector, _ = _make_connector_with_fake_worker(do_handshake=False)
+    BS = vllm_config.cache_config.block_size
+    req = create_request(request_id=4, block_size=BS, num_tokens=int(BS * 2.5))
+    req.kv_transfer_params = {"max_offload_tokens": 1024}
+    scheduler.add_request(req)
+    so = scheduler.schedule()
+    _do_load_kv(connector, so.kv_connector_metadata)
+    scheduler.update_from_output(
+        so, create_model_runner_output(reqs=[req], use_eos=True)
+    )
+    so = scheduler.schedule()
+    _do_load_kv(connector, so.kv_connector_metadata)
+    done_sending, _ = connector.get_finished(finished_req_ids=set())
+    scheduler.update_from_output(
+        so, create_model_runner_output(reqs=[], finished_sending=done_sending)
+    )
+    assert_scheduler_empty(scheduler)
+
+
 def test_d_node_request_finished_remote_num_tokens():
     """D-node kv_transfer_params includes correct remote_num_tokens."""
     vllm_config = create_vllm_config(

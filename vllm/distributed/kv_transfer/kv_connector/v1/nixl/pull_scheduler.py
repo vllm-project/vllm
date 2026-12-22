@@ -121,9 +121,8 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
         if not params:
             return
 
-        if params.get("do_remote_decode") or (
-            params.get("do_remote_prefill") and self.is_bidirectional_kv_xfer_enabled
-        ):
+        # Must cover every request whose blocks request_finished may hold.
+        if params.get("do_remote_decode") or self.is_bidirectional_kv_xfer_enabled:
             self._reqs_in_batch.add(request.request_id)
         if self.use_host_buffer and params.get("do_remote_decode"):
             # NOTE: when accelerator is not directly supported by Nixl,
