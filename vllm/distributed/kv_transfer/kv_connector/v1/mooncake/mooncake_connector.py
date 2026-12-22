@@ -730,6 +730,13 @@ class MooncakeLayerwiseRequestHandler:
     ) -> None:
         """Register D-ready and release the listener worker immediately."""
         worker = self._worker
+        if worker._kv_unregistered:
+            response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.ERROR,
+                err_msg=worker._KV_SLEEP_ERR,
+            )
+            await sock.send_multipart((identity, worker._encoder.encode(response)))
+            return
         if meta.logical_block_size != worker.logical_block_size:
             raise ValueError("Layerwise peers require equal logical block sizes")
         if meta.remote_tp_rank not in worker.transfer_topo.handshake_target_ranks(
@@ -1745,7 +1752,7 @@ class MooncakeConnectorWorker:
         self.tp_size = get_tensor_model_parallel_world_size()
         self.seen_base_addresses: list[int] = []
         self._kv_data_lens: list[int] = []
-        self._kv_unregistered = False
+        self._init_kv_sleep_state()
         self._layout_by_peer: OrderedDict[tuple, TransferPlan] = OrderedDict()
         self._kv_layout_id = 0
         # Decode side: worker addresses that echoed the current layout_id.
@@ -1912,7 +1919,7 @@ class MooncakeConnectorWorker:
         """Stop the worker pools once the loops that feed them are gone."""
         sender_executor = getattr(self, "_sender_executor", None)
         if sender_executor is not None:
-            sender_executor.shutdown(wait=False)
+            sender_executor.shutdown(wait=True)
 
     @staticmethod
     def _stop_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> bool:
@@ -2170,6 +2177,13 @@ class MooncakeConnectorWorker:
     async def send_kv_to_decode(
         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
     ):
+        if self._kv_unregistered:
+            response = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.ERROR,
+                err_msg=self._KV_SLEEP_ERR,
+            )
+            await sock.send_multipart((identity, self._encoder.encode(response)))
+            return
         if meta.protocol_version != int(self._layerwise):
             raise ValueError("Mooncake peers must use the same transfer_mode")
         if self._layerwise:
@@ -2521,9 +2535,14 @@ class MooncakeConnectorWorker:
         dst_ptrs: NDArray[np.uint64],
         lengths: NDArray[np.uint64],
     ) -> str | None:
-        return self._transfer_blocks(
-            TransferOp.WRITE, remote_session, src_ptrs, dst_ptrs, lengths
-        )
+        if not self._try_begin_kv_xfer():
+            return self._KV_SLEEP_ERR
+        try:
+            return self._transfer_blocks(
+                TransferOp.WRITE, remote_session, src_ptrs, dst_ptrs, lengths
+            )
+        finally:
+            self._end_kv_xfer()
 
     @staticmethod
     def _memory_regions(
@@ -2683,13 +2702,53 @@ class MooncakeConnectorWorker:
                     f"{ready_timeout:.0f}s."
                 )
 
+    _KV_SLEEP_ERR: ClassVar[str] = "Mooncake KV cache is unregistered."
+
+    def _init_kv_sleep_state(self) -> None:
+        self._kv_unregistered = False
+        self._kv_sleep_cv = threading.Condition()
+        self._active_kv_xfers = 0
+
+    def _try_begin_kv_xfer(self) -> bool:
+        with self._kv_sleep_cv:
+            if self._kv_unregistered:
+                return False
+            self._active_kv_xfers += 1
+            return True
+
+    def _end_kv_xfer(self) -> None:
+        with self._kv_sleep_cv:
+            self._active_kv_xfers -= 1
+            if self._active_kv_xfers == 0:
+                self._kv_sleep_cv.notify_all()
+
+    def _kv_xfer_drain_timeout_s(self) -> float:
+        timeout = float(self.worker_config.abort_request_timeout) + 60.0
+        transfer_timeout = self.worker_config.transfer_timeout_s
+        if transfer_timeout is not None:
+            timeout = max(timeout, transfer_timeout)
+        return timeout
+
     def unregister_kv_caches(self) -> None:
-        if self._kv_unregistered or not self.seen_base_addresses:
+        if not self.seen_base_addresses:
             return
+        deadline = time.monotonic() + self._kv_xfer_drain_timeout_s()
+        with self._kv_sleep_cv:
+            if self._kv_unregistered:
+                return
+            self._kv_unregistered = True
+            while self._active_kv_xfers:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self._kv_unregistered = False
+                    raise TimeoutError(
+                        "Timed out waiting for Mooncake KV transfers to finish "
+                        "before unregistering the KV cache."
+                    )
+                self._kv_sleep_cv.wait(timeout=remaining)
         self.transfer_backend.unregister_regions(
             self._memory_regions(self.seen_base_addresses, self._kv_data_lens)
         )
-        self._kv_unregistered = True
 
     def restore_kv_caches(self) -> None:
         if not self._kv_unregistered:
@@ -2697,7 +2756,8 @@ class MooncakeConnectorWorker:
         self.transfer_backend.register_regions(
             self._memory_regions(self.seen_base_addresses, self._kv_data_lens)
         )
-        self._kv_unregistered = False
+        with self._kv_sleep_cv:
+            self._kv_unregistered = False
 
     def _drop_transfer(
         self, transfer_id: TransferId, *, abort: bool = False
@@ -2841,6 +2901,20 @@ class MooncakeConnectorWorker:
         # Each peer settles its own requests, sharing the per-request counters.
         pull_metas = pull_metas.copy()
         req_ids = set(pull_metas)
+        if not self._try_begin_kv_xfer():
+            self._handle_failed_recv(pull_metas, req_ids, self._KV_SLEEP_ERR)
+            return
+        try:
+            await self._receive_kv_from_single_worker(worker_addr, pull_metas, req_ids)
+        finally:
+            self._end_kv_xfer()
+
+    async def _receive_kv_from_single_worker(
+        self,
+        worker_addr: str,
+        pull_metas: dict[ReqId, PullReqMeta],
+        req_ids: set[ReqId],
+    ):
         include_layout = (
             not self._kv_layout_id or worker_addr not in self._acked_layout_peers
         )

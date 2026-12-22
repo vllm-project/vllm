@@ -648,6 +648,10 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         The engine call cannot be cancelled, so a cancelled caller defers
         settling to the read itself and never frees blocks still being written.
         """
+        if not self._try_begin_kv_xfer():
+            self._fail_requests(pull_metas, set(pull_metas), self._KV_SLEEP_ERR)
+            self._settle_batch(pull_metas)
+            return
         work = asyncio.create_task(self._read_from_peer(worker_addr, pull_metas))
         deferred = False
         try:
@@ -657,11 +661,15 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
             # itself: the blocks of this batch stay leased until then.
             self._fail_requests(pull_metas, set(pull_metas), "read cancelled")
             work.add_done_callback(partial(self._settle_deferred, pull_metas))
+            work.add_done_callback(lambda _task: self._end_kv_xfer())
             deferred = True
             raise
         finally:
             if not deferred:
-                self._settle_batch(pull_metas)
+                try:
+                    self._settle_batch(pull_metas)
+                finally:
+                    self._end_kv_xfer()
 
     def _settle_deferred(
         self, pull_metas: dict[ReqId, PullReqMeta], task: asyncio.Task

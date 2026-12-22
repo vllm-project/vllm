@@ -1225,6 +1225,61 @@ async def test_pull_delivers_kv_checksums_across_waves(pair):
 
 
 @pytest.mark.asyncio
+async def test_decoder_sleep_rejects_new_pull(pair):
+    """A decoder that already slept must fail the pull without reading KV."""
+    decoder = pair.decoder
+    pair.fill()
+    pair.ready("xfer-sleep", "p-req-sleep", [[2]])
+    decoder.unregister_kv_caches()
+    before = pair.decoder_kv[10].clone()
+    pair.read({"d-req-sleep": ("xfer-sleep", [[10]])})
+
+    assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-sleep"}
+    assert decoder.get_block_ids_with_load_errors() == {10}
+    assert pair.engine.reads == []
+    assert torch.equal(pair.decoder_kv[10], before)
+
+
+@pytest.mark.asyncio
+async def test_decoder_unregister_waits_for_inflight_read(pair):
+    """Sleep must not unregister decoder KV while a pull read is still copying."""
+    decoder = pair.decoder
+    gate = threading.Event()
+    pair.engine.read_gates = [gate]
+    pair.fill()
+    pair.ready("xfer-drain", "p-req-drain", [[2]])
+    pair.read({"d-req-drain": ("xfer-drain", [[10]])})
+    await wait_read_start(pair.engine, 0)
+
+    unregistered = threading.Event()
+    original_unregister = decoder.transfer_backend.unregister_regions
+
+    def unregister_regions(regions):
+        unregistered.set()
+        original_unregister(regions)
+
+    decoder.transfer_backend.unregister_regions = (  # type: ignore[method-assign]
+        unregister_regions
+    )
+    sleep = threading.Thread(target=decoder.unregister_kv_caches)
+    sleep.start()
+    try:
+        assert not await asyncio.to_thread(unregistered.wait, 0.5)
+        assert sleep.is_alive()
+        gate.set()
+        await asyncio.to_thread(sleep.join, 10)
+        assert unregistered.is_set()
+        assert not sleep.is_alive()
+        assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-drain"}
+        assert decoder.get_block_ids_with_load_errors() == set()
+    finally:
+        gate.set()
+        decoder.transfer_backend.unregister_regions = (  # type: ignore[method-assign]
+            original_unregister
+        )
+
+
+@pytest.mark.asyncio
 async def test_pull_reports_kv_checksums_even_if_read_fails(pair):
     """Receiving checksums does not mask a read failure or affect its sibling."""
     producer = pair.producer
