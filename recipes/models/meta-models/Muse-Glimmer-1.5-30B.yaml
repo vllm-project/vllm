@@ -6,7 +6,7 @@ meta:
   provider: "Muse (Meta)"
   description: "Dense 29.6B vision-language model (including a ~1.8B ViT-G/14 perception encoder) with a 1M-token context, built on Muse Glimmer 1.0 for agentic and coding work on local hardware. It ships BF16 and NVFP4 checkpoints, each with a DFlash2 drafter, and emits channel-scoped reasoning and ATEM tool calls, so it needs the `muse_glimmer` parsers."
   date_added: 2026-12-18
-  date_updated: 2026-12-23
+  date_updated: 2026-12-24
   tasks:
     - text
     - multimodal
@@ -24,6 +24,8 @@ meta:
     rtx_5090: verified
     mi355x: verified
     mi350x: verified
+    mi325x: verified
+    mi300x: supported
     # Restricted profile: the NVFP4 checkpoint, weight-only, with the limits below.
     rtx_4090: verified
 
@@ -110,6 +112,8 @@ hardware_opt_in_features:
   h200: [spec_decoding]
   mi355x: [spec_decoding]
   mi350x: [spec_decoding]
+  mi325x: [spec_decoding]
+  mi300x: [spec_decoding]
   # The RTX 4090 is local too, but on 24 GB the drafter roughly halves the context.
   rtx_4090: [spec_decoding]
 
@@ -119,8 +123,28 @@ variants:
     # 59.55 GB of safetensors x 1.2
     vram_minimum_gb: 72
     description: "BF16 weights, the reference precision. Runs on every listed GPU, including AMD."
-    supported_hardware: [gb300, gb200, b300, b200, h200, dgx_spark_gb10, rtx_pro_6000, mi355x, mi350x]
+    supported_hardware: [gb300, gb200, b300, b200, h200, dgx_spark_gb10, rtx_pro_6000, mi355x, mi350x, mi325x, mi300x]
     supported_features: [tool_calling, reasoning, spec_decoding]
+  fp8_online:
+    model_id: "meta-models/Muse-Glimmer-1.5-30B"
+    label: "FP8 (online)"
+    precision: fp8
+    precision_hardware: { brand: AMD }
+    # 32.09 GiB loaded weights x 1.2
+    vram_minimum_gb: 40
+    description: "BF16 checkpoint quantized online to per-channel FP8 (text and vision encoder; embeddings and lm_head stay BF16). Verified on MI325X with no accuracy regression vs BF16."
+    supported_hardware: [mi325x, mi300x]
+    supported_features: [tool_calling, reasoning]
+    extra_env:
+      VLLM_ROCM_USE_AITER: "1"
+    extra_args:
+      - "--attention-backend"
+      - "ROCM_AITER_FA"
+      - "--quantization"
+      - "fp8_per_channel"
+      # Workaround for AITER RMSNorm+quant fusion reading GemmaRMSNorm FP32 weights as BF16 (#67186).
+      - "--compilation-config"
+      - '{"pass_config":{"fuse_norm_quant":false}}'
   nvfp4:
     model_id: "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
     precision: nvfp4
@@ -206,7 +230,7 @@ notes:
     when:
       hardware: [amd]
     body: |
-      Serve the BF16 checkpoint. The NVFP4 checkpoint's attention, embedding and LM-head layers are W4A16 NVFP4, which only has a CUDA kernel, so it does not start on ROCm.
+      Serve the BF16 checkpoint (or `fp8_online` on MI325X/MI300X, which quantizes both text and vision encoder to per-channel FP8 at load time with `fuse_norm_quant: false` as a workaround for [#67186](https://github.com/vllm-project/vllm/pull/67186)). The NVFP4 checkpoint's attention, embedding and LM-head layers are W4A16 NVFP4, which only has a CUDA kernel, so it does not start on ROCm.
   - title: "RTX 4090"
     when:
       hardware: [rtx_4090]
@@ -216,7 +240,7 @@ notes:
 troubleshooting:
   - title: "Long or high-resolution videos are rejected"
     when:
-      variants: [default, nvfp4]
+      variants: [default, fp8_online, nvfp4]
     body: |
       vLLM caps the bytes it decodes per media request. Set `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES=0` (with `-e` in `docker run`) to lift the cap for long, high-resolution videos.
   - title: "The INT4 checkpoint does not load"
@@ -242,7 +266,7 @@ guide: |
 
   ## Prerequisites
 
-  - **Image**: `vllm/vllm-openai:muse-glimmer-15` (NVIDIA, amd64 and arm64, built with CUDA 13.0 so it also runs on DGX Spark and driver-580 systems) or `vllm/vllm-openai-rocm:muse-glimmer-15` (AMD MI350X and MI355X).
+  - **Image**: `vllm/vllm-openai:muse-glimmer-15` (NVIDIA, amd64 and arm64, built with CUDA 13.0 so it also runs on DGX Spark and driver-580 systems) or `vllm/vllm-openai-rocm:muse-glimmer-15` (AMD MI300X, MI325X, MI350X and MI355X).
   - **Hardware**: one GPU with room for the weights: NVFP4 on any Blackwell GPU (including RTX 5090, RTX Pro 6000, and DGX Spark) or an RTX 4090, BF16 on Blackwell (96 GB+ VRAM), Hopper, DGX Spark or AMD.
 
   ## Client Usage
