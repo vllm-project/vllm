@@ -321,6 +321,19 @@ def _get_linear_backend(*, quantization: str) -> str:
     return config.kernel_config.linear_backend
 
 
+def _batch_invariant_fp8_block_kernel(config):
+    """AITER's CK kernel where it has a batch-invariant mode and takes the
+    layer, the Triton kernel with its default tile otherwise."""
+    if current_platform.is_rocm():
+        from vllm._aiter_ops import rocm_aiter_ops
+
+        if rocm_aiter_ops.gemm_a8w8_blockscale_is_batch_invariant():
+            kernel_cls, _ = _first_usable_kernel([AiterFp8BlockLinearKernel], config)
+            if kernel_cls is not None:
+                return AiterFp8BlockLinearKernel
+    return TritonFp8BlockLinearKernel
+
+
 def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     kernel_cls, failure_reasons = _first_usable_kernel([kernel], config)
     if kernel_cls is None:
@@ -725,7 +738,7 @@ def init_fp8_linear_kernel(
             current_platform.is_rocm() or current_platform.is_xpu()
         ):
             force_kernel = _batch_invariant_fp8_kernel(
-                TritonFp8BlockLinearKernel,
+                _batch_invariant_fp8_block_kernel(scaled_mm_linear_kernel_config),
                 scaled_mm_linear_kernel_config,
                 "fp8_block_w8a8",
             )

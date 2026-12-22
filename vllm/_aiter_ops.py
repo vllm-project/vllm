@@ -1334,6 +1334,15 @@ def _rocm_aiter_gemm_a8w8_blockscale_impl(
 ) -> torch.Tensor:
     from aiter import gemm_a8w8_blockscale
 
+    if (
+        envs.VLLM_BATCH_INVARIANT
+        and rocm_aiter_ops.gemm_a8w8_blockscale_is_batch_invariant()
+    ):
+        # Unsplit CK GEMM with one K order at every M, so a row's output bits
+        # do not depend on the other rows.
+        return gemm_a8w8_blockscale(
+            A, B, As, Bs, dtype=output_dtype, deterministic=True
+        )
     return gemm_a8w8_blockscale(A, B, As, Bs, dtype=output_dtype)
 
 
@@ -2644,6 +2653,26 @@ class rocm_aiter_ops:
     @if_aiter_supported
     def is_linear_fp8_enabled(cls) -> bool:
         return cls.is_linear_enabled()
+
+    @classmethod
+    @if_aiter_supported
+    @functools.cache
+    def gemm_a8w8_blockscale_is_batch_invariant(cls) -> bool:
+        """Whether AITER's CK `gemm_a8w8_blockscale` has a batch-invariant mode
+        on this GPU: gfx942, with the `deterministic` argument of
+        https://github.com/ROCm/aiter/pull/10062. Older AITER lacks it.
+        """
+        from vllm.platforms.rocm import on_gfx942
+
+        if not (cls.is_linear_enabled() and on_gfx942()):
+            return False
+        import inspect
+
+        try:
+            from aiter import gemm_a8w8_blockscale
+        except ImportError:
+            return False
+        return "deterministic" in inspect.signature(gemm_a8w8_blockscale).parameters
 
     @classmethod
     def _is_cdna_fused_moe_enabled(cls) -> bool:
