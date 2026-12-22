@@ -40,6 +40,7 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
     """Layer `i`'s launch at `s` rows against the stock layer and the routed
     reference -> its outputs and the cache it wrote into."""
     from vllm.config import get_current_vllm_config
+    from vllm.distributed import tensor_model_parallel_all_reduce
     from vllm.forward_context import set_forward_context
     from vllm.models.ergo.amd.ops.norm import residual_norm
 
@@ -55,6 +56,10 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
         # step: a few bf16 ulps of the attention output apart, which the
         # norms carry into res1 / x at about 2^-9 of their scale.
         attn, _ = layer.attention.wo(inp["core"])
+        # Layers whose boundaries reduce (sequence parallelism, the
+        # `ergo_boundary_*` routes) leave the projections' partials unreduced.
+        if not layer.attention.wo.reduce_results:
+            attn = tensor_model_parallel_all_reduce(attn)
         res1, x = residual_norm(
             attn, inp["residual"], layer.post_attention_norm.weight,
             layer.post_attention_residual.branch_coefficient,
@@ -74,6 +79,8 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
         # stay well under 2^-8 of the routed output.
         routed = M.routed_reference(view, moe, experts[i], tp, rank, eps)
         shared = moe._shared_expert(view["x"])
+        if not moe.shared_down_proj.reduce_results:
+            shared = tensor_model_parallel_all_reduce(shared)
         res_ref, out_ref = residual_norm(
             routed, view["res1"].contiguous(), layer.post_ffn_norm.weight,
             layer.post_ffn_residual.branch_coefficient,

@@ -462,8 +462,8 @@ impl RoundtripCase {
         Self {
             model_id: "meta-models/Muse-Glimmer-30B",
             assistant_stop_suffix: "<|eot|>",
-            tool_call_parser: ParserSelection::Explicit("muse".to_owned()),
-            reasoning_parser: ParserSelection::Explicit("muse".to_owned()),
+            tool_call_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
+            reasoning_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
             // The template has no thinking switch; `reasoning_strength` only
             // tunes the hint.
             thinking_behavior: ThinkingBehavior::Always { value: true },
@@ -490,6 +490,25 @@ impl RoundtripCase {
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
             with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+        }
+    }
+
+    /// HY4's compact tool-call markers, with the suffix discovered from the
+    /// tokenizer as for HY3.
+    fn hy_v4() -> Self {
+        Self {
+            model_id: "tencent/Hy4",
+            assistant_stop_suffix: "<｜hy_end:opensource｜>",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::ReasoningEffort {
+                default: true,
+                enabled: "high",
+                disabled: "no_think",
+            },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            with_schema: ToolCallMixVariant::WITH_SCHEMA,
         }
     }
 
@@ -659,6 +678,7 @@ roundtrip_tests! {
     // HY3's final plain-assistant history omits EOS; tool-call history keeps it
     // and exercises both stages of the tokenizer-derived unified parser.
     hy_v3 => [tool_call_mix],
+    hy_v4 => [reasoning_and_content, tool_call_mix],
     muse_spark => [reasoning_and_content, tool_call_mix],
     muse_glimmer => [reasoning_and_content], // Glimmer drops content on tool-call turns in history
     gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
