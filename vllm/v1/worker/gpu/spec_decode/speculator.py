@@ -264,6 +264,7 @@ class DraftModelSpeculator(BaseSpeculator):
         self.draft_logits: DraftLogitsCache | None = None
         self.use_draft_logits = (
             self.speculative_config.draft_sample_method == "probabilistic"
+            and self.vllm_config.num_scheduled_spec_tokens > 0
         )
 
         self.draft_watermarker: DraftWatermarker | None = None

@@ -81,8 +81,9 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        skip_sample: bool = False,
     ) -> None:
-        """Run the draft prefill and sample draft token zero."""
+        """Run the draft prefill and optionally sample draft token zero."""
 
     @abstractmethod
     def _decode(
@@ -149,8 +150,13 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
 
         input_buffers, attn_groups = self._prefill_capture_inputs()
         self.on_prefill_begin(self.max_num_reqs)
+        prefill_fn = (
+            functools.partial(self._prefill, skip_sample=True)
+            if self.vllm_config.num_spec_tokens_for_verification == 0
+            else self._prefill
+        )
         self.prefill_cudagraph_manager.capture(
-            self._prefill,
+            prefill_fn,
             self.model_state,
             input_buffers,
             self.block_tables,

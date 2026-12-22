@@ -553,3 +553,35 @@ def test_dspark_pcp_only_disables_unused_draft_eplb(
     assert target_parallel.prefill_context_parallel_size == 4
     assert target_parallel.enable_eplb
     assert target_parallel.eplb_config.num_redundant_experts == 4
+
+
+def test_dflash_skips_full_cudagraphs_when_no_spec_tokens_scheduled(monkeypatch):
+    """Query CUDA graphs are unused when num_scheduled_spec_tokens == 0."""
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.attention.backend import AttentionCGSupport
+    from vllm.v1.worker.gpu.spec_decode.dflash import speculator as dflash_module
+
+    captured_modes: list[CUDAGraphMode] = []
+
+    def fake_cg_manager(vllm_config, device, cudagraph_mode, decode_query_lens):
+        captured_modes.append(cudagraph_mode)
+        return SimpleNamespace(cudagraph_mode=cudagraph_mode)
+
+    monkeypatch.setattr(dflash_module, "DFlashCudaGraphManager", fake_cg_manager)
+
+    for num_scheduled in (0, 3):
+        speculator = object.__new__(DFlashSpeculator)
+        speculator.vllm_config = SimpleNamespace(
+            num_scheduled_spec_tokens=num_scheduled
+        )
+        speculator.device = torch.device("cpu")
+        speculator._replicated_pcp_draft = False
+        speculator.num_query_per_req = 4
+        speculator.max_num_reqs = 8
+        speculator.attn_cg_support = SimpleNamespace(
+            min_cg_support=AttentionCGSupport.ALWAYS,
+            min_cg_attn_backend="TEST",
+        )
+        speculator.init_cudagraph_manager(CUDAGraphMode.FULL_AND_PIECEWISE)
+
+    assert captured_modes == [CUDAGraphMode.NONE, CUDAGraphMode.FULL_DECODE_ONLY]

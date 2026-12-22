@@ -83,8 +83,6 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         # See SpeculativeConfig.prefill_context_kv_only.
         self.context_kv_only = speculative_config.prefill_context_kv_only
-        if self.context_kv_only:
-            self.use_draft_logits = False
 
         self.hidden_states = torch.zeros(
             self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
@@ -122,7 +120,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         if (
             aux_layers
             and cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-            and not self.context_kv_only
+            and self.vllm_config.num_scheduled_spec_tokens > 0
             and not self._replicated_pcp_draft
         ):
             self._aux_staging = torch.zeros(
@@ -171,7 +169,7 @@ class DFlashSpeculator(DraftModelSpeculator):
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         wants_full = (
             cudagraph_mode.decode_mode() == CUDAGraphMode.FULL
-            and not self.context_kv_only
+            and self.vllm_config.num_scheduled_spec_tokens > 0
             and not self._replicated_pcp_draft
         )
         supports_full = (
