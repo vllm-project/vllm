@@ -8,6 +8,8 @@ use axum::middleware::Next;
 use axum::response::Response;
 use uuid::Uuid;
 
+use crate::utils::header_value;
+
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
 /// Echo the request's `X-Request-Id` on the response, or generate a fresh
@@ -21,15 +23,13 @@ pub async fn set_request_id_header(mut req: Request, next: Next) -> Response {
         req.uri().path(),
         "/v1/messages" | "/v1/messages/count_tokens"
     );
-    let incoming = req.headers().get(&X_REQUEST_ID);
-    let incoming = if anthropic {
-        // Match the Messages handler's treatment of blank and padded IDs.
-        incoming
-            .map(|id| id.as_bytes().trim_ascii())
-            .filter(|id| !id.is_empty())
-            .map(|id| HeaderValue::from_bytes(id).expect("trimmed header value is valid"))
+    let incoming = if anthropic
+        && let Ok(id) = header_value::<HeaderValue>(req.headers(), X_REQUEST_ID.as_str())
+    {
+        id
     } else {
-        incoming.cloned()
+        // Echo malformed Anthropic IDs and let the handler report the error.
+        req.headers().get(&X_REQUEST_ID).cloned()
     };
     let value = incoming.unwrap_or_else(|| {
         HeaderValue::from_str(&Uuid::new_v4().simple().to_string())
