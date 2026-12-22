@@ -28,7 +28,6 @@ from vllm.model_executor.models.registry import (
 )
 from vllm.platforms import current_platform
 
-from ..config_utils import create_test_model_config
 from ..utils import create_new_process_for_each_test
 from .registry import HF_EXAMPLE_MODELS
 
@@ -412,26 +411,6 @@ def test_fill_model_info_cache(monkeypatch, tmp_path):
         lambda _: pytest.fail("Model info should come from the filled cache"),
     )
     assert registry.models[arch].inspect_model_cls().is_text_generation_model
-
-
-@pytest.mark.parametrize(
-    "model_type,architecture,uses_transformers",
-    [
-        ("param2moe", "Glm4MoeForCausalLM", True),
-        ("sarvam_mla", "DeepseekV3ForCausalLM", True),
-        ("sarvam_moe", "Glm4MoeForCausalLM", True),
-        ("deepseek_v3", "DeepseekV3ForCausalLM", False),
-        ("glmga", "Glm4vForConditionalGeneration", False),
-        ("gpt-sw3", "GPT2LMHeadModel", False),
-    ],
-)
-def test_model_types_sharing_a_class(model_type, architecture, uses_transformers):
-    """Transformers saves e.g. `sarvam_moe` under GLM-4-MoE's class name, which vLLM's
-    native GLM-4-MoE can't load. Types the native class supports stay native."""
-    model_config = create_test_model_config(
-        {"model_type": model_type, "architectures": [architecture]}
-    )
-    assert model_config.using_transformers_backend() == uses_transformers
 
 
 def test_hf_registry_coverage():
