@@ -5,6 +5,7 @@
 import math
 from collections.abc import Mapping
 from functools import partial
+from typing import Any
 
 import numpy as np
 import torch
@@ -154,8 +155,8 @@ class Glm5NextVisionAttention(nn.Module):
         self.head_dim = embed_dim // num_heads
 
         # q/k norm eps hard-coded 1e-5 — distinct from block/post norm eps.
-        self.q_norm = RMSNorm(self.head_dim, eps=1e-5)
-        self.k_norm = RMSNorm(self.head_dim, eps=1e-5)
+        self.q_norm = RMSNorm(self.head_dim, eps=1e-5, enforce_enable=True)
+        self.k_norm = RMSNorm(self.head_dim, eps=1e-5, enforce_enable=True)
 
         self.qkv = QKVParallelLinear(
             hidden_size=embed_dim,
@@ -411,7 +412,7 @@ class Glm5NextVisionTransformer(nn.Module):
         )
         self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
 
-        norm_layer = partial(RMSNorm, eps=norm_eps)
+        norm_layer = partial(RMSNorm, eps=norm_eps, enforce_enable=True)
         head_dim = self.hidden_size // self.num_heads
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
@@ -450,7 +451,9 @@ class Glm5NextVisionTransformer(nn.Module):
             stride=vision_config.spatial_merge_size,
         )
         self.post_layernorm = RMSNorm(
-            vision_config.hidden_size, eps=vision_config.rms_norm_eps
+            vision_config.hidden_size,
+            eps=vision_config.rms_norm_eps,
+            enforce_enable=True,
         )
 
         self.attn_backend = get_vit_attn_backend(
@@ -645,30 +648,51 @@ class Glm5NextProcessingInfo(Glm4vProcessingInfo):
         `temporal_factor * factor ** 2`."""
         return proc.temporal_patch_size * cls._alignment_factor(proc) ** 2
 
-    def _processor_pixel_budget(self, proc) -> tuple[int, int]:
+    def _processor_pixel_budget(
+        self, proc, mm_kwargs: Mapping[str, Any]
+    ) -> tuple[int, int]:
         """(min_pixels, max_pixels) from the processor's token bounds."""
-        if proc.min_image_tokens is None or proc.max_image_tokens is None:
+        min_tokens = mm_kwargs.get("min_image_tokens", proc.min_image_tokens)
+        max_tokens = mm_kwargs.get("max_image_tokens", proc.max_image_tokens)
+        if min_tokens is None or max_tokens is None:
             raise ValueError(
                 "min_image_tokens and max_image_tokens must be provided by "
                 "processor_config.json (or per-call kwargs)."
             )
         pixels_per_token = self._pixels_per_token(proc)
-        return (
-            proc.min_image_tokens * pixels_per_token,
-            proc.max_image_tokens * pixels_per_token,
-        )
+        return int(min_tokens) * pixels_per_token, int(max_tokens) * pixels_per_token
 
     def _get_image_max_pixels(self) -> int:
-        mm_kwargs = self.ctx.get_merged_mm_kwargs({})
+        processor = self.get_hf_processor()
+        mm_kwargs: dict[str, Any] = (
+            self.ctx.model_config.get_multimodal_config().mm_processor_kwargs or {}
+        )
+        mm_kwargs = mm_kwargs | mm_kwargs.get("images_kwargs", {})
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
-        return self._processor_pixel_budget(self.get_hf_processor().image_processor)[1]
+        return self._processor_pixel_budget(processor.image_processor, mm_kwargs)[1]
 
     def _get_video_max_pixels(self) -> int:
-        mm_kwargs = self.ctx.get_merged_mm_kwargs({})
+        processor = self.get_hf_processor()
+        mm_kwargs: dict[str, Any] = (
+            self.ctx.model_config.get_multimodal_config().mm_processor_kwargs or {}
+        )
+        mm_kwargs = mm_kwargs | mm_kwargs.get("videos_kwargs", {})
         if (override := mm_kwargs.get("max_pixels")) is not None:
             return int(override)
-        return self._processor_pixel_budget(self.get_hf_processor().video_processor)[1]
+        return self._processor_pixel_budget(processor.video_processor, mm_kwargs)[1]
+
+    def _get_max_video_vision_tokens(self, max_pixels: int, max_frames: int) -> int:
+        processor = self.get_hf_processor().image_processor
+        max_tokens = max_pixels // self._pixels_per_token(processor)
+        temporal_factor = processor.temporal_patch_size
+        expand_factor = processor.patch_expand_factor**2
+        # Resize rounds temporal groups to nearest even; patchify rounds up.
+        return expand_factor * max(
+            ((num_frames + temporal_factor - 1) // temporal_factor)
+            * (max_tokens // max(round(num_frames / temporal_factor), 1))
+            for num_frames in range(1, max_frames + 1)
+        )
 
     def _get_max_video_frames(self, max_tokens: int) -> int:
         image_processor = self.get_hf_processor().image_processor
