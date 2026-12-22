@@ -63,10 +63,14 @@ pub async fn run_frontend(args: FrontendArgs) -> Result<()> {
 pub async fn run_serve(args: ServeArgs) -> Result<()> {
     args.check_mm_shm_cache_support().map_err(anyhow::Error::msg)?;
     let registry = model_registry();
-    let server_config = args.to_server_config();
     if let Some(url) = &args.remote_generation_url {
         // Generation runs on a remote gRPC endpoint: no Python engine to
         // launch and no engine-core handshake, so serve over a `GrpcLlm`.
+        args.check_remote_generation_support()?;
+        let server_config = args.runtime.server.server_config(
+            args.listeners.http_listener_mode(),
+            args.listeners.grpc_listener_mode(),
+        );
         let llm = GrpcLlm::from_url(url.clone(), args.remote_max_model_len()?)
             .context("invalid `--remote-generation-url`")?;
         return Server::new(server_config, LlmSource::Provided(Box::new(llm)), registry)
@@ -74,6 +78,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
             .await;
     }
 
+    let server_config = args.to_server_config();
     let topology = args.data_parallel_lb.resolve(&args.managed_engine, args.headless)?;
     let handshake_port = args.managed_engine.resolve_handshake_port()?;
 
@@ -98,13 +103,13 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         .await;
     }
 
-    let shutdown_timeout = args.runtime.shutdown_timeout();
+    let shutdown_timeout = args.runtime.server.shutdown_timeout();
     // The frontend owning rank 0 hosts the deployment's handshake. In hybrid or
     // external DP LB, another node's frontend serves only its engines' second
     // handshake, on a local IPC endpoint.
     let client_handshake_address = (!args.headless && topology.frontend_engine_start_index() != 0)
         .then(frontend_ipc_handshake_address);
-    let mm_cache_config = args.runtime.mm_shm_cache_config(&topology);
+    let mm_cache_config = args.runtime.mm_processor_cache.config(&topology);
     let engine_config = args.to_managed_engine_config(
         handshake_port,
         &topology,

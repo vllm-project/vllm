@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! The `vllm-rs` command line.
+//! The `vllm-rs` command line, and the parts of it that another Rust
+//! application can embed.
+//!
+//! An application that serves its own [`Llm`](vllm_server::LlmSource::Provided)
+//! flattens [`ServerArgs`] and [`ListenerArgs`] into its own parser to take the
+//! server flags of `vllm-rs serve`, and converts them with
+//! [`ServerArgs::server_config`]. See `examples/provided_llm.rs`.
 
 mod cli;
 mod dry_run;
@@ -18,7 +24,8 @@ use tracing::error;
 use vllm_tracing::LogLevel;
 
 use crate::cli::{BenchCommand, Cli, Command};
-use crate::process::{build_runtime, raise_nofile_limit};
+pub use crate::cli::{ListenerArgs, ServerArgs, StructuredOutputsConfig};
+pub use crate::process::{build_runtime, raise_nofile_limit, shutdown_signal};
 
 /// Run the `vllm-rs` command line of this process.
 pub fn run() -> ExitCode {
