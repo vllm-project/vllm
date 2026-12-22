@@ -15,6 +15,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
+from vllm.renderers.ergo import ErgoRenderer
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.mistral import MistralRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
@@ -493,6 +494,8 @@ class TestResolveChatParamsContentFormat:
         (HfRenderer, False, "assistant"),
         (DeepseekV4Renderer, True, "bot"),
         (DeepseekV41Renderer, False, "assistant"),
+        (ErgoRenderer, False, "bot"),
+        (ErgoRenderer, True, "assistant"),
         (MistralRenderer, False, "bot"),
         (MistralRenderer, True, "assistant"),
     ],

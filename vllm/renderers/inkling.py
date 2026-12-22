@@ -141,10 +141,9 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> bool:
-        if not self._is_inkling2:
-            return super().continues_chat_message(messages, params)
         return (
-            params.continue_final_message
+            self._is_inkling2
+            and params.continue_final_message
             and continuation_prefix(messages[-1]) is not None
         )
 
