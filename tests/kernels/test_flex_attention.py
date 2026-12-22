@@ -649,6 +649,34 @@ def test_page_ownership_tables():
     assert page_owner_bits[2].eq(0).all()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_rswa_batch_invariant_uses_physical_to_logical(monkeypatch):
+    """R-SWA keeps freed gap blocks in the block table, so the page tables must
+    not be used: here request 0 still lists page 7 at logical 6 after it was
+    reused by request 1 at logical 0."""
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    device = torch.device("cuda")
+    config = create_vllm_config(max_model_len=512, num_gpu_blocks=16)
+    config.model_config.model_arch_config.rswa_window = 16
+    with registered_attention_layers(config, ["layer"]):
+        builder = FlexAttentionMetadataBuilder(
+            create_standard_kv_cache_spec(config), ["layer"], config, device
+        )
+    common = create_common_attn_metadata(
+        BatchSpec(seq_lens=[112, 16], query_lens=[1, 16]), 16, device
+    )
+    common.block_table_tensor[:, :7] = torch.tensor(
+        [[1, 2, 3, 4, 5, 6, 7], [7, 0, 0, 0, 0, 0, 0]]
+    )
+    common.rswa_prefix_lens = torch.tensor([32, 16], dtype=torch.int32, device=device)
+
+    metadata = builder.build(0, common)
+
+    assert metadata.page_owner_bits is None
+    assert metadata.physical_to_logical is not None
+    assert metadata.physical_to_logical[1, 7] == 0
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="CUDA not available",
