@@ -264,7 +264,6 @@ vllm/platforms/cpu.py:unused-method:CpuPlatform.supports_structured_output
 vllm/platforms/interface.py:unused-attribute:Platform.additional_env_vars
 vllm/platforms/interface.py:unused-method:Platform.get_infinity_values
 vllm/platforms/rocm.py:unused-attribute:RocmPlatform.additional_env_vars
-vllm/platforms/tpu.py:unused-variable:USE_TPU_INFERENCE
 vllm/plugins/io_processors/interface.py:unused-method:IOProcessor.merge_sampling_params
 vllm/plugins/io_processors/interface.py:unused-method:IOProcessor.post_process_async
 vllm/plugins/io_processors/interface.py:unused-method:IOProcessor.pre_process_async
