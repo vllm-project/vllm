@@ -620,6 +620,7 @@ def test_in_flight_store_keeps_engine_active_without_empty_steps(tmp_path):
     pool = scheduler.kv_cache_manager.coordinator.single_type_managers[0].block_pool
 
     core = EngineCore.__new__(EngineCore)
+    core.kv_channel = channel
     core.scheduler = scheduler
     core.model_executor = Mock()
     core.batch_queue = deque()

@@ -142,6 +142,8 @@ _R = TypeVar("_R")  # Return type for collective_rpc
 class EngineCore:
     """Inner loop of vLLM's Engine."""
 
+    kv_channel: EngineChannel | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -584,7 +586,7 @@ class EngineCore:
         if (
             request.kv_transfer_params is not None
             and self.scheduler.get_kv_connector() is None
-            and self.scheduler.kv_v2 is None
+            and self.kv_channel is None
         ):
             logger.warning(
                 "Got kv_transfer_params, but no KVConnector found. "
@@ -719,7 +721,7 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
-        if self.scheduler.waits_only_for_kv_transfers():
+        if self.kv_channel is not None and self.scheduler.waits_only_for_kv_transfers():
             return self.scheduler.apply_kv_transfer_reports(), False
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
@@ -845,7 +847,10 @@ class EngineCore:
                     return None, model_executed
 
         elif not batch_queue:
-            if self.scheduler.waits_only_for_kv_transfers():
+            if (
+                self.kv_channel is not None
+                and self.scheduler.waits_only_for_kv_transfers()
+            ):
                 return self.scheduler.apply_kv_transfer_reports(), False
             # Queue is empty. We should not reach here since this method should
             # only be called when the scheduler contains requests or the queue
@@ -971,7 +976,7 @@ class EngineCore:
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False
     ) -> bool:
-        if not self.scheduler.has_unfinished_requests():
+        if self.kv_channel is not None and not self.scheduler.has_unfinished_requests():
             # Safe to drain idle store completions: with no unfinished
             # requests, apply_kv_transfer_reports() cannot emit request outputs.
             self.scheduler.apply_kv_transfer_reports()
@@ -2750,7 +2755,7 @@ class EngineCoreProc(EngineCore):
             return "Preparing for a checkpoint requires --enable-sleep-mode"
         if self.model_executor.is_sleeping:
             return "Preparing for a checkpoint requires an awake engine"
-        if self.scheduler.kv_v2 is not None:
+        if self.kv_channel is not None:
             return "KV connector API V2 does not support process checkpoints yet"
         kv_connector = self.scheduler.get_kv_connector()
         if kv_connector is not None and not kv_connector.supports_checkpoint(
