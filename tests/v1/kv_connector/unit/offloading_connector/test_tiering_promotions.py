@@ -12,6 +12,8 @@ its num_computed_tokens then measures how much offloaded KV actually loaded.
 Expected hits: How many tokens we expect to load for different attention patterns;
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -30,6 +32,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
@@ -41,6 +46,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 BS = 4  # tokens per block, and per offloaded chunk
 MAX_STEPS = 40
@@ -195,3 +201,27 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
 )
 def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
     _run(layout, prompt_chunks, expected_hit_tokens)
+
+
+def test_promoted_hit_reports_its_secondary_tier():
+    """Chunks promoted while the request waits count as secondary-tier hits."""
+    get_hit_sources = OffloadingConnectorScheduler.get_external_cache_hit_sources
+    reported = []
+
+    def record_hit_sources(self, *args, **kwargs):
+        reported.append(get_hit_sources(self, *args, **kwargs))
+        return reported[-1]
+
+    with (
+        # The example tier is CPU-backed; give it a source the primary lacks.
+        patch.object(
+            ExampleSecondaryTierManager, "cache_hit_source", CacheHitSource.DISK
+        ),
+        patch.object(
+            OffloadingConnectorScheduler,
+            "get_external_cache_hit_sources",
+            record_hit_sources,
+        ),
+    ):
+        _run("full", 8, 32)
+    assert reported[-1] == {CacheHitSource.DISK: 32}
