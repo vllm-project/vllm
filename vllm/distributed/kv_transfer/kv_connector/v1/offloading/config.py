@@ -152,11 +152,6 @@ def build_offloading_config(
     engine_id = kv_transfer_config.engine_id
 
     parallel_config = vllm_config.parallel_config
-    engine_workers = count_engine_workers(
-        parallel_config.tensor_parallel_size,
-        parallel_config.pipeline_parallel_size,
-        parallel_config.prefill_context_parallel_size,
-    )
     from vllm.v1.executor.abstract import Executor
     from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
 
@@ -312,12 +307,9 @@ def build_offloading_config(
         is_parallelism_agnostic = (
             len(layer_specs) > 0
             and all(spec_certifiable(group, spec) for group, spec in layer_specs)
+            and parallel_config.pipeline_parallel_size == 1
             and parallel_config.decode_context_parallel_size == 1
             and parallel_config.prefill_context_parallel_size == 1
-            and (
-                parallel_config.world_size == tp_size
-                or (per_rank_engine and engine_workers == tp_size)
-            )
         )
 
     canonical_kv_replicas = 1
