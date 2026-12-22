@@ -3,11 +3,12 @@
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
 from collections import OrderedDict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Sequence
 
 from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     LoadStoreSpec,
     Locality,
     LookupResult,
@@ -99,13 +100,16 @@ class FSOffloadingManager(OffloadingManager):
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
         req_context: ReqContext,
-    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+    ) -> CommittedHits | None:
         # Nothing to pin, and the bounded index may already have dropped a key
         # the lookup just found: trust the lookup, as a missing file fails the
         # load like any other read error.
         if not keys:
             return None
-        return dict.fromkeys(keys, CacheHitSource.DISK)
+        return CommittedHits(
+            dict.fromkeys(keys, CacheHitSource.DISK),
+            readable=not any(key in self._storing for key in keys),
+        )
 
     @override
     def prepare_load(
