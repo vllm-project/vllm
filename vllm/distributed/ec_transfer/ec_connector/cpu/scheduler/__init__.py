@@ -297,14 +297,21 @@ class ECCPUScheduler:
         return self.lookup_cache_item(identifier) is True
 
     def lookup_cache_item(self, identifier: str) -> bool | None:
+        """Check whether to reload, recompute, or wait for a local CPU save."""
         if not self._is_consumer:
             return False
         entry = self._cache.get(identifier)
+        # A reset invalidates the entry even if a transfer still holds its blocks.
         if entry is None or entry.stale:
             return False
-        # Only local offload can rely on our own save completion report.
+
+        # In local ec_both mode the GPU can evict an embedding before the
+        # worker confirms the CPU copy is ready. Returning False would allow
+        # a second encode. Defer until update_connector_output marks it ready.
         if not entry.ready and self._is_producer and not self._nixl_enabled:
             return None
+
+        # P2P transfers have their own retry logic in _nixl_consumer_admit.
         return entry.ready
 
     def get_cache_publication_rows(

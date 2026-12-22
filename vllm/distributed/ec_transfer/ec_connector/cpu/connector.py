@@ -130,6 +130,7 @@ class ECCPUConnector(ECConnectorBase):
         return self.connector_scheduler.has_cache_item(identifier)
 
     def lookup_cache_item(self, identifier: str) -> bool | None:
+        """Return `None` for pending saves where `has_cache_item` returns `False`."""
         assert self.connector_scheduler is not None
         return self.connector_scheduler.lookup_cache_item(identifier)
 

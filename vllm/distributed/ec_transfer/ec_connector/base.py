@@ -301,7 +301,16 @@ class ECConnectorBase(ABC):
         pass
 
     def lookup_cache_item(self, identifier: str) -> bool | None:
-        """Return True for a hit, False for a miss, or None to retry next step."""
+        """Tell the scheduler how to handle a GPU encoder cache miss.
+
+        - `True` means the connector can load the embedding.
+        - `False` allows local encoding if the input data is available.
+        - `None` asks the scheduler to stop before this input and retry on
+          a later step. Tokens before the input can still be scheduled.
+
+        Connectors that do not need to defer inputs can use the default
+        boolean lookup.
+        """
         return self.has_cache_item(identifier)
 
     def get_cache_publication_rows(
