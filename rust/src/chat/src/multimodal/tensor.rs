@@ -292,6 +292,8 @@ fn raw_tensor_bytes(tensor: &WireTensor) -> Result<&[u8]> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use ndarray::{Array2, s};
 
@@ -443,8 +445,9 @@ mod tests {
             WireTensor::from_raw(TensorDtype::F32, vec![2, 2], vec![0; 3 * size_of::<f32>()]);
         let error = slice_first_axis_range(&tensor, 0, 1, true).unwrap_err();
 
-        assert!(
-            matches!(error, Error::Multimodal(message) if message.contains("does not match expected 16"))
+        assert_matches!(
+            error,
+            Error::Multimodal(message) if message.contains("does not match expected 16")
         );
     }
 

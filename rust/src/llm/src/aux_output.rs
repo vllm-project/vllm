@@ -68,6 +68,8 @@ impl From<WireNdArray> for AuxOutputRows {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use vllm_engine_core_client::protocol::dtype::TensorDtype;
     use vllm_engine_core_client::protocol::tensor::ArrayRowsError;
 
@@ -116,9 +118,9 @@ mod tests {
             vec![1, 2, 1],
             vec![0, 0],
         )));
-        assert!(matches!(
+        assert_matches!(
             all.concat(),
             Err(Error::AuxOutputRows(ArrayRowsError::Mismatch { .. }))
-        ));
+        );
     }
 }

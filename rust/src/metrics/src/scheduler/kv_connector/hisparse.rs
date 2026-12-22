@@ -164,6 +164,8 @@ impl HiSparseMetrics {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
     use itertools::Itertools as _;
 
@@ -199,7 +201,7 @@ mod tests {
             "host_block_lifetime_seconds": [], "host_block_idle_before_evict_seconds": [],
             "host_block_reuse_gap_seconds": []
         }));
-        assert!(matches!(stats, KvConnectorStats::HiSparse(_)));
+        assert_matches!(stats, KvConnectorStats::HiSparse(_));
         handles.kv_connector.record(&stats);
 
         expect![[r#"

@@ -213,6 +213,7 @@ impl KvConnectorMetrics {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::BTreeMap;
 
     use expect_test::expect;
@@ -254,11 +255,11 @@ mod tests {
             ["future_operation", "load_get"]
         );
         assert_eq!(stats.0["future_operation"][0].status, "future_status");
-        assert!(matches!(
+        assert_matches!(
             decode(serde_json::json!({"NixlConnector": nixl, "MooncakeStoreConnector": store})),
             KvConnectorStats::Multi(stats) if stats.nixl.is_some()
                 && stats.mooncake.as_ref().is_some_and(|m| m.0.len() == 2)
-        ));
+        );
     }
 
     #[test]
@@ -277,27 +278,27 @@ mod tests {
             "num_future_counter": [1]
         });
 
-        assert!(matches!(
+        assert_matches!(
             decode(nixl.clone()),
             KvConnectorStats::Nixl(stats) if stats.bytes_transferred == [4096]
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             decode(mooncake_transfer.clone()),
             KvConnectorStats::MooncakeTransfer(stats) if stats.num_failed_transfers == [1]
-        ));
+        );
         let umbp = serde_json::json!({
             "load": {"submitted": 2, "completed": 1, "failed": 1, "num_bytes": 4096,
                      "future_counter": 1},
             "future_operation": {"submitted": 1, "completed": 1, "failed": 0, "num_bytes": 0}
         });
-        assert!(matches!(
+        assert_matches!(
             decode(umbp.clone()),
             KvConnectorStats::Umbp(stats)
                 if stats.0["load"].num_bytes == 4096
                     && stats.0.contains_key("future_operation")
-        ));
+        );
         // A newer child payload must not drop its siblings.
-        assert!(matches!(
+        assert_matches!(
             decode(serde_json::json!({
                 "NixlConnector": nixl,
                 "MooncakeConnector": mooncake_transfer,
@@ -306,7 +307,7 @@ mod tests {
             KvConnectorStats::Multi(stats)
                 if stats.nixl.is_some() && stats.mooncake_transfer.is_some()
                     && stats.umbp.is_some()
-        ));
+        );
     }
 
     fn nixl_stats() -> NixlStats {

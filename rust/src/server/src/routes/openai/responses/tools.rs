@@ -408,6 +408,8 @@ fn tool_search_function(tool: &ToolSearchTool) -> ChatTool {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
     use serde_json::json;
     use thiserror_ext::AsReport as _;
@@ -662,13 +664,13 @@ mod tests {
                 &declared_shown,
             )
             .expect_err("tool search tool in a search result");
-        assert!(matches!(
+        assert_matches!(
             error,
             ApiError::InvalidRequest {
                 param: Some("input"),
                 ..
             }
-        ));
+        );
     }
 
     fn additional_tools(tools: serde_json::Value) -> serde_json::Value {
@@ -737,15 +739,13 @@ mod tests {
         let ResponsesInput::Items(items) = input else {
             panic!("item list");
         };
-        assert!(
-            matches!(
-                &items[..],
-                [
-                    ResponseInputItem::Message(_),
-                    ResponseInputItem::Message(_),
-                    ResponseInputItem::AdditionalTools(_)
-                ]
-            ),
+        assert_matches!(
+            &items[..],
+            [
+                ResponseInputItem::Message(_),
+                ResponseInputItem::Message(_),
+                ResponseInputItem::AdditionalTools(_)
+            ],
             "{items:?}"
         );
         expect![[r#"

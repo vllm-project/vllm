@@ -385,6 +385,8 @@ fn default_kv_sep() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use serde_json::json;
 
     use super::*;
@@ -550,10 +552,10 @@ mod tests {
             error("xml-inline", json!({"tag_pattern": r"<(?P<k>\w+)>"})),
             error("kv-lines", json!({"value_parser": {"name": "yaml"}})),
         ]);
-        assert!(matches!(
+        assert_matches!(
             // Python's `regex` accepts unbounded lookbehinds; PCRE2 does not.
             error("xml-inline", json!({"tag_pattern": r"(?<=a+)(?P<key>b)"})),
             super::super::HfTemplateError::Unsupported { .. }
-        ));
+        );
     }
 }

@@ -4,6 +4,7 @@
 //! A frontend over `GrpcLlm` (`--remote-generation-url`) generating on this
 //! gRPC server, with the mock engine behind the worker.
 
+use std::assert_matches;
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
@@ -836,9 +837,10 @@ async fn remote_llm_pins_the_data_parallel_rank_on_the_worker() {
         Ok(_) => panic!("rank 0 is not on the worker"),
         Err(error) => error,
     };
-    assert!(
-        matches!(&error, vllm_llm::Error::RemoteInvalidRequest { message }
-            if message.contains("connected ranks: [3]")),
+    assert_matches!(
+        &error,
+        vllm_llm::Error::RemoteInvalidRequest { message }
+            if message.contains("connected ranks: [3]"),
         "{error}"
     );
 

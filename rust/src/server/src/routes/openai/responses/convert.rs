@@ -1006,6 +1006,7 @@ fn should_continue_final_message(items: &[ResponseInputItem]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use expect_test::expect;
@@ -1081,11 +1082,9 @@ mod tests {
         let ChatMessage::Assistant { content } = &prepared.chat_request.messages[1] else {
             panic!("assistant turn: {:?}", prepared.chat_request.messages);
         };
-        assert!(
-            matches!(
-                content.as_slice(),
-                [AssistantContentBlock::ToolCall(call)] if call.name == "crm__get_contact"
-            ),
+        assert_matches!(
+            content.as_slice(),
+            [AssistantContentBlock::ToolCall(call)] if call.name == "crm__get_contact",
             "{content:?}"
         );
     }
@@ -1204,8 +1203,9 @@ mod tests {
         // Tool choice is resolved against the hoisted tools, or it would
         // become `none` for a request without top-level `tools`.
         assert_eq!(tool_context.tool_choice, ChatToolChoice::Auto);
-        assert!(
-            matches!(&prepared.meta.tools[..], [ResponsesTool::Namespace(namespace)] if namespace.name == "clock"),
+        assert_matches!(
+            &prepared.meta.tools[..],
+            [ResponsesTool::Namespace(namespace)] if namespace.name == "clock",
             "{:?}",
             prepared.meta.tools
         );

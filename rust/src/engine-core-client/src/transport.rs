@@ -876,6 +876,7 @@ pub async fn run_input_watch_loop(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::os::fd::IntoRawFd;
     use std::time::Duration;
 
@@ -920,7 +921,7 @@ mod tests {
 
         engine.send(ZmqMessage::from(ENGINE_CORE_DEAD_SENTINEL.to_vec())).await.unwrap();
         let error = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap().unwrap_err();
-        assert!(matches!(error, Error::EngineCoreDead), "{error:?}");
+        assert_matches!(error, Error::EngineCoreDead, "{error:?}");
         output_task.await.unwrap();
     }
 

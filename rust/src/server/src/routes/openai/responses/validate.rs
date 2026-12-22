@@ -119,6 +119,8 @@ fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError>
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use serde_json::json;
 
     use super::*;
@@ -135,7 +137,7 @@ mod tests {
         let mut request = base_request();
         request.background = Some(true);
         let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, ApiError::InvalidRequest { .. }));
+        assert_matches!(error, ApiError::InvalidRequest { .. });
     }
 
     #[test]
@@ -143,7 +145,7 @@ mod tests {
         let mut request = base_request();
         request.previous_response_id = Some("resp_missing".to_string());
         let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, ApiError::NotFound { .. }));
+        assert_matches!(error, ApiError::NotFound { .. });
         assert_eq!(error.status_code(), axum::http::StatusCode::NOT_FOUND);
     }
 
@@ -158,17 +160,17 @@ mod tests {
         let mut request = base_request();
         request.prompt = Some(json!({"id": "ptmpl"}));
         let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, ApiError::InvalidRequest { .. }));
+        assert_matches!(error, ApiError::InvalidRequest { .. });
     }
 
     #[test]
     fn harmony_history_is_rejected() {
         let mut request = base_request();
         request.previous_input_messages = Some(vec![json!({"role": "user", "content": "hi"})]);
-        assert!(matches!(
+        assert_matches!(
             validate_request(&request),
             Err(ApiError::InvalidRequest { .. })
-        ));
+        );
     }
 
     #[test]

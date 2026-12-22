@@ -667,6 +667,7 @@ impl ModelProcessorSpec for Hy4VLSpec {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::Arc;
 
     use image::{DynamicImage, Rgb, RgbImage};
@@ -794,13 +795,13 @@ mod tests {
             spec.placeholder_token_id_for(&metadata, Modality::Video).unwrap(),
             120124
         );
-        assert!(matches!(
+        assert_matches!(
             spec.placeholder_token_for(&metadata, Modality::Audio),
             Err(ModelRegistryError::UnsupportedModality {
                 spec: "hy_v4_vl",
                 ..
             })
-        ));
+        );
 
         // Without the structural tokens in the vocabulary, the markers fall
         // back to the plain-text reference markers.
@@ -1197,10 +1198,10 @@ mod tests {
 
         // Missing grid.
         let result = Hy4VLSpec.prompt_replacements_for(&metadata, &base(), Modality::Video);
-        assert!(matches!(
+        assert_matches!(
             result,
             Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_grid_thw"
-        ));
+        );
 
         // Missing timestamps.
         let preprocessed = base().with_extra(
@@ -1208,18 +1209,18 @@ mod tests {
             ModelSpecificValue::int_2d(vec![1, 4, 4], 1, 3),
         );
         let result = Hy4VLSpec.prompt_replacements_for(&metadata, &preprocessed, Modality::Video);
-        assert!(matches!(
+        assert_matches!(
             result,
             Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_timestamps"
-        ));
+        );
 
         // Fewer timestamps than merged frames.
         let preprocessed = preprocessed.with_extra("video_timestamps", timestamps_1d(&[]));
         let result = Hy4VLSpec.prompt_replacements_for(&metadata, &preprocessed, Modality::Video);
-        assert!(matches!(
+        assert_matches!(
             result,
             Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_timestamps"
-        ));
+        );
 
         // A feature count that does not divide into whole frames.
         let preprocessed = test_preprocessed_with_tokens(&[ImageSize::new(64, 64)], &[5])
@@ -1229,10 +1230,10 @@ mod tests {
             )
             .with_extra("video_timestamps", timestamps_1d(&[0.0, 1.0]));
         let result = Hy4VLSpec.prompt_replacements_for(&metadata, &preprocessed, Modality::Video);
-        assert!(matches!(
+        assert_matches!(
             result,
             Err(ModelRegistryError::InvalidPreprocessedField { field }) if field == "video_grid_thw"
-        ));
+        );
     }
 
     #[test]
@@ -1465,14 +1466,14 @@ mod tests {
             assert_eq!(tensor.shape, vec![rows, 768]);
 
             let grid = &item.data["image_grid_thw"];
-            assert!(matches!(&grid.field, MmField::Batched(_)));
+            assert_matches!(&grid.field, MmField::Batched(_));
             let Some(MmKwargValue::Tensor(tensor)) = &grid.data else {
                 panic!("image_grid_thw must be a tensor");
             };
             assert_eq!(tensor.shape, vec![3]);
 
             let counts = &item.data["image_patch_counts"];
-            assert!(matches!(&counts.field, MmField::Batched(_)));
+            assert_matches!(&counts.field, MmField::Batched(_));
         }
         let Some(MmKwargValue::Tensor(tensor)) = &items[1].data["image_grid_thw"].data else {
             panic!("image_grid_thw must be a tensor");
@@ -1557,9 +1558,9 @@ mod tests {
             );
 
             let timestamp_counts = &item.data["video_timestamp_counts"];
-            assert!(matches!(&timestamp_counts.field, MmField::Batched(_)));
+            assert_matches!(&timestamp_counts.field, MmField::Batched(_));
             let patch_counts = &item.data["video_patch_counts"];
-            assert!(matches!(&patch_counts.field, MmField::Batched(_)));
+            assert_matches!(&patch_counts.field, MmField::Batched(_));
         }
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::error::Error as _;
 use std::sync::Arc;
@@ -170,13 +171,13 @@ async fn encode_returns_engine_validation_error() {
         error.source().map(ToString::to_string).as_deref(),
         Some("Unsupported task: 'embed'")
     );
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::EngineRequestFailed { request_id, error: Some(error) }
             if request_id == "embed-1"
                 && error.is_validation_error()
                 && error.message == "Unsupported task: 'embed'"
-    ));
+    );
     // Like Python, a request rejected before it ran leaves no request metrics.
     expect_test::expect![[r#"
         vllm:e2e_request_latency_seconds_count{model_name="<model>",engine="0"} 0
@@ -229,14 +230,11 @@ async fn encode_holds_an_admission_slot_until_the_request_finishes() {
 
     // Like Python, a pooling request takes a request slot until it finishes.
     let error = llm.encode(sample_request()).await.unwrap_err();
-    assert!(matches!(error, Error::QueueFull), "{error:?}");
+    assert_matches!(error, Error::QueueFull, "{error:?}");
 
     finish_tx.send(()).unwrap();
     let error = first.await.unwrap().unwrap_err();
-    assert!(
-        matches!(error, Error::EngineRequestFailed { .. }),
-        "{error:?}"
-    );
+    assert_matches!(error, Error::EngineRequestFailed { .. }, "{error:?}");
     // A new ID: the client handles the first batch's `finished_requests` after
     // delivering its output, which would close a new request reusing the ID.
     let request = EncodeRequest {
@@ -244,10 +242,7 @@ async fn encode_holds_an_admission_slot_until_the_request_finishes() {
         ..sample_request()
     };
     let error = llm.encode(request).await.unwrap_err();
-    assert!(
-        matches!(error, Error::EngineRequestFailed { .. }),
-        "{error:?}"
-    );
+    assert_matches!(error, Error::EngineRequestFailed { .. }, "{error:?}");
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -368,12 +363,12 @@ async fn encode_reports_terminal_output_without_pooling_tensor() {
 
     let llm = connect_llm(handshake_address, "test-model", &ipc).await;
     let error = llm.encode(sample_request()).await.unwrap_err();
-    assert!(matches!(
+    assert_matches!(
         error,
         Error::InvalidPoolingOutput { request_id, message }
             if request_id == "embed-1"
                 && message == "request finished without a pooling output"
-    ));
+    );
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();

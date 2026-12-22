@@ -1069,6 +1069,8 @@ fn uses_server_default_temperature(
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use clap::Parser;
 
     use super::*;
@@ -1321,10 +1323,10 @@ mod tests {
             "--speed-bench-dataset-subset",
             "throughput_8k",
         ]);
-        assert!(matches!(
+        assert_matches!(
             args.speed_bench_config,
             crate::cli::SpeedBenchConfig::Throughput8k
-        ));
+        );
         assert_eq!(args.speed_bench_output_len, 4096);
     }
 
