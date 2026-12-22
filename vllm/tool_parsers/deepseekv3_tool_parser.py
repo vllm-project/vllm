@@ -46,12 +46,13 @@ class DeepSeekV3ToolParser(ToolParser):
         self.tool_call_start_token: str = "<｜tool▁call▁begin｜>"
         self.tool_call_end_token: str = "<｜tool▁call▁end｜>"
 
+        # The arguments may be pretty-printed over several lines.
         self.tool_call_regex = re.compile(
-            r"<｜tool▁call▁begin｜>(?P<type>.*)<｜tool▁sep｜>(?P<function_name>.*)\n```json\n(?P<function_arguments>.*)\n```<｜tool▁call▁end｜>"
+            r"<｜tool▁call▁begin｜>(?P<type>.*)<｜tool▁sep｜>(?P<function_name>.*)\n```json\n(?P<function_arguments>[\s\S]*?)\n```<｜tool▁call▁end｜>"
         )
 
         self.stream_tool_call_portion_regex = re.compile(
-            r"(?P<type>.*)<｜tool▁sep｜>(?P<function_name>.*)\n```json\n(?P<function_arguments>.*[^\n`])"
+            r"(?P<type>.*)<｜tool▁sep｜>(?P<function_name>.*)\n```json\n(?P<function_arguments>[\s\S]*[^\n`])"
         )
 
         self.stream_tool_call_name_regex = re.compile(
@@ -96,6 +97,12 @@ class DeepSeekV3ToolParser(ToolParser):
                 # findall is an array of tuples where one is a function call and
                 # the other is None
                 function_call_tuples = self.tool_call_regex.findall(model_output)
+                if not function_call_tuples:
+                    return ExtractedToolCallInformation(
+                        tools_called=False,
+                        tool_calls=[],
+                        content=model_output,
+                    )
 
                 tool_calls = []
                 for match in function_call_tuples:
@@ -109,7 +116,13 @@ class DeepSeekV3ToolParser(ToolParser):
                         )
                     )
 
-                content = model_output[: model_output.find(self.tool_calls_start_token)]
+                tool_calls_start = model_output.find(self.tool_calls_start_token)
+                tool_calls_end = model_output.rfind(self.tool_calls_end_token)
+                content = model_output[:tool_calls_start]
+                if tool_calls_end != -1:
+                    content += model_output[
+                        tool_calls_end + len(self.tool_calls_end_token) :
+                    ]
                 return ExtractedToolCallInformation(
                     tools_called=True,
                     tool_calls=tool_calls,

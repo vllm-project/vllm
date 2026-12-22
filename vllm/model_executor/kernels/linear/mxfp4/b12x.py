@@ -49,6 +49,8 @@ def _apply_b12x_mxfp4_linear(
 class B12xMxFp4LinearKernel(MxFp4LinearKernel):
     """MXFP4 linear through the native B12X SM120 dense GEMM."""
 
+    backend = "b12x"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -60,7 +62,7 @@ class B12xMxFp4LinearKernel(MxFp4LinearKernel):
             return False, "B12X MXFP4 kernels require a Blackwell 12x device"
         blockscaled = _import_b12x_blockscaled()
         if blockscaled is None or _import_b12x_intrinsics() is None:
-            return False, "Install the B12X backend with `pip install vllm[b12x]`"
+            return False, "The b12x backend requires flashinfer-python>=0.7.2"
         if not blockscaled.is_supported():
             return False, "b12x native MXFP4 GEMM is not supported"
         return True, None

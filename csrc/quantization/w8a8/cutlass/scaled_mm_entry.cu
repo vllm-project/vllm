@@ -1,3 +1,5 @@
+#include <cstdint>
+
 #include <cuda.h>
 #include <cudaTypedefs.h>
 
@@ -95,7 +97,8 @@ void get_cutlass_moe_mm_data_caller(
     torch::stable::Tensor& output_permutation, const int64_t num_experts,
     const int64_t n, const int64_t k,
     const std::optional<torch::stable::Tensor>& blockscale_offsets,
-    const bool is_gated);
+    const bool is_gated,
+    const std::optional<torch::stable::Tensor>& sorted_expert_ids);
 
 void get_cutlass_moe_mm_problem_sizes_from_expert_offsets_caller(
     const torch::stable::Tensor& expert_first_token_offset,
@@ -142,35 +145,48 @@ void cutlass_scaled_mm_azp_sm90(
     std::optional<torch::stable::Tensor> const& bias);
 #endif
 
-bool cutlass_scaled_mm_supports_fp8(int64_t cuda_device_capability) {
-  // CUTLASS FP8 kernels need at least
-  //   CUDA 12.0 on SM90 systems (Hopper)
-  //   CUDA 12.4 on SM89 systems (Lovelace)
+namespace {
 
-#if defined CUDA_VERSION
-  if (cuda_device_capability >= 90) {
-    return CUDA_VERSION >= 12000;
-  } else if (cuda_device_capability >= 89) {
+// Whether this build has the CUTLASS 3.x kernels (which also serve block FP8)
+// that cutlass_scaled_mm() dispatches to for this capability. Kernel selectors
+// trust the support helpers, so they must only report compiled archs.
+bool cutlass_scaled_mm_c3x_compiled_for(int64_t cuda_device_capability) {
+#if defined ENABLE_SCALED_MM_SM120 && ENABLE_SCALED_MM_SM120
+  if (cuda_device_capability >= 120 && cuda_device_capability < 130) {
+    return true;
+  }
+#endif
+#if defined ENABLE_SCALED_MM_SM100 && ENABLE_SCALED_MM_SM100
+  if (cuda_device_capability >= 100 && cuda_device_capability < 120) {
+    return true;
+  }
+#endif
+#if defined ENABLE_SCALED_MM_SM90 && ENABLE_SCALED_MM_SM90
+  if (cuda_device_capability >= 90 && cuda_device_capability < 100) {
+    return true;
+  }
+#endif
+  return false;
+}
+
+}  // namespace
+
+bool cutlass_scaled_mm_supports_fp8(int64_t cuda_device_capability) {
+  if (cutlass_scaled_mm_c3x_compiled_for(cuda_device_capability)) {
+    return true;
+  }
+#if defined ENABLE_SCALED_MM_SM89 && ENABLE_SCALED_MM_SM89 && \
+    defined CUDA_VERSION
+  // CUTLASS FP8 on SM89 (Lovelace) needs at least CUDA 12.4.
+  if (cuda_device_capability == 89) {
     return CUDA_VERSION >= 12040;
   }
 #endif
-
   return false;
 }
 
 bool cutlass_scaled_mm_supports_block_fp8(int64_t cuda_device_capability) {
-  // CUTLASS block-quantized FP8 kernels need at least CUDA 12.0
-  // and at least SM90 (Hopper)
-
-#if defined CUDA_VERSION
-  if (cuda_device_capability >= 100) {
-    return CUDA_VERSION >= 12080;
-  } else if (cuda_device_capability >= 90) {
-    return CUDA_VERSION >= 12000;
-  }
-#endif
-
-  return false;
+  return cutlass_scaled_mm_c3x_compiled_for(cuda_device_capability);
 }
 
 bool cutlass_group_gemm_supported(int64_t cuda_device_capability) {
@@ -193,6 +209,26 @@ bool cutlass_group_gemm_supported(int64_t cuda_device_capability) {
 
   return false;
 }
+
+namespace {
+
+void check_c3x_scaled_mm_operands(const torch::stable::Tensor& c,
+                                  const torch::stable::Tensor& a,
+                                  const torch::stable::Tensor& b) {
+  auto check = [](const torch::stable::Tensor& t, const char* name, int dim) {
+    STD_TORCH_CHECK(t.size(dim) <= 1 || t.stride(dim) == t.size(1 - dim),
+                    "CUTLASS 3.x scaled_mm requires packed operands; ", name,
+                    " is not packed");
+    STD_TORCH_CHECK(reinterpret_cast<std::uintptr_t>(t.data_ptr()) % 16 == 0,
+                    "CUTLASS 3.x scaled_mm requires 16-byte-aligned pointers; ",
+                    name, " is misaligned");
+  };
+  check(a, "A", 0);
+  check(b, "B", 1);
+  check(c, "output", 0);
+}
+
+}  // namespace
 
 void cutlass_scaled_mm(torch::stable::Tensor& c, torch::stable::Tensor const& a,
                        torch::stable::Tensor const& b,
@@ -221,6 +257,7 @@ void cutlass_scaled_mm(torch::stable::Tensor& c, torch::stable::Tensor const& a,
 
 #if defined ENABLE_SCALED_MM_SM120 && ENABLE_SCALED_MM_SM120
   if (version_num >= 120) {
+    check_c3x_scaled_mm_operands(c, a, b);
     cutlass_scaled_mm_sm120(c, a, b, a_scales, b_scales, bias);
     return;
   }
@@ -228,6 +265,7 @@ void cutlass_scaled_mm(torch::stable::Tensor& c, torch::stable::Tensor const& a,
 
 #if defined ENABLE_SCALED_MM_SM100 && ENABLE_SCALED_MM_SM100
   if (version_num >= 100 && version_num < 120) {
+    check_c3x_scaled_mm_operands(c, a, b);
     cutlass_scaled_mm_sm100(c, a, b, a_scales, b_scales, bias);
     return;
   }
@@ -237,20 +275,23 @@ void cutlass_scaled_mm(torch::stable::Tensor& c, torch::stable::Tensor const& a,
 #if defined ENABLE_SCALED_MM_SM90 && ENABLE_SCALED_MM_SM90
   if (version_num >= 90 && version_num < 100) {
     // Hopper
+    check_c3x_scaled_mm_operands(c, a, b);
     cutlass_scaled_mm_sm90(c, a, b, a_scales, b_scales, bias);
     return;
   }
 #endif
 
 #if defined ENABLE_SCALED_MM_C2X && ENABLE_SCALED_MM_C2X
+  #if defined ENABLE_SCALED_MM_SM89 && ENABLE_SCALED_MM_SM89
   if (version_num == 89) {
     // Ada Lovelace
     cutlass_scaled_mm_sm89(c, a, b, a_scales, b_scales, bias);
     return;
   }
+  #endif
 
   if (version_num >= 80) {
-    // Ampere
+    // Ampere, and Ada Lovelace in builds without the SM89 kernels
     cutlass_scaled_mm_sm80(c, a, b, a_scales, b_scales, bias);
     return;
   }
@@ -312,17 +353,18 @@ void get_cutlass_moe_mm_data(
     torch::stable::Tensor& output_permutation, const int64_t num_experts,
     const int64_t n, const int64_t k,
     const std::optional<torch::stable::Tensor>& blockscale_offsets,
-    const bool is_gated) {
+    const bool is_gated,
+    const std::optional<torch::stable::Tensor>& sorted_expert_ids) {
   // This function currently gets compiled only if we have a valid cutlass moe
   // mm to run it for.
   int32_t version_num = get_sm_version_num();
 #if (defined ENABLE_CUTLASS_MOE_SM90 && ENABLE_CUTLASS_MOE_SM90) ||   \
     (defined ENABLE_CUTLASS_MOE_SM100 && ENABLE_CUTLASS_MOE_SM100) || \
     (defined ENABLE_CUTLASS_MOE_SM120 && ENABLE_CUTLASS_MOE_SM120)
-  get_cutlass_moe_mm_data_caller(topk_ids, expert_offsets, problem_sizes1,
-                                 problem_sizes2, input_permutation,
-                                 output_permutation, num_experts, n, k,
-                                 blockscale_offsets, is_gated);
+  get_cutlass_moe_mm_data_caller(
+      topk_ids, expert_offsets, problem_sizes1, problem_sizes2,
+      input_permutation, output_permutation, num_experts, n, k,
+      blockscale_offsets, is_gated, sorted_expert_ids);
   return;
 #endif
   STD_TORCH_CHECK_NOT_IMPLEMENTED(
@@ -425,20 +467,23 @@ void cutlass_scaled_mm_azp(torch::stable::Tensor& c,
 
 #if defined ENABLE_SCALED_MM_SM90 && ENABLE_SCALED_MM_SM90
   if (version_num >= 90) {
+    check_c3x_scaled_mm_operands(c, a, b);
     cutlass_scaled_mm_azp_sm90(c, a, b, a_scales, b_scales, azp_adj, azp, bias);
     return;
   }
 #endif
 
 #if defined ENABLE_SCALED_MM_C2X && ENABLE_SCALED_MM_C2X
+  #if defined ENABLE_SCALED_MM_SM89 && ENABLE_SCALED_MM_SM89
   if (version_num == 89) {
     // Ada Lovelace
     cutlass_scaled_mm_azp_sm89(c, a, b, a_scales, b_scales, azp_adj, azp, bias);
     return;
   }
+  #endif
 
   if (version_num >= 80) {
-    // Ampere
+    // Ampere, and Ada Lovelace in builds without the SM89 kernels
     cutlass_scaled_mm_azp_sm80(c, a, b, a_scales, b_scales, azp_adj, azp, bias);
     return;
   }
