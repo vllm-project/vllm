@@ -94,6 +94,17 @@ _HUMMING_ACTIVATIONS: dict[MoEActivation, dict[str, str]] = {
         "activation_type": "unary",
         "activation_impl": _RELU2_IMPL,
     },
+    # Tanh soft-clamped ReLU^2 of Mistral 5 routed experts.
+    MoEActivation.CLAMPED_RELU2_NO_MUL: {
+        "activation_type": "unary",
+        "activation_impl": (
+            "[](float a) {{ "
+            "const float clamped = __bfloat162float("
+            "__float2bfloat16_rn({limit} * tanhf(a / {limit}))); "
+            "return fmaxf(clamped, 0.f) * fmaxf(clamped, 0.f); "
+            "}}(a)"
+        ),
+    },
 }
 
 
@@ -128,6 +139,15 @@ def get_humming_activation(
             situ_beta=situ_beta, situ_up=situ_up, exp=_EXP_FTZ
         )
         definition["activation_impl"] = activation_impl
+    elif activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+        if config.activation_clamped_relu2_limit is None:
+            raise ValueError(
+                "CLAMPED_RELU2_NO_MUL requires activation_clamped_relu2_limit"
+            )
+        limit = f"({float(config.activation_clamped_relu2_limit)}f)"
+        definition["activation_impl"] = definition["activation_impl"].format(
+            limit=limit
+        )
     elif use_clamped_silu:
         assert config.clamp_limit is not None
         limit = f"({float(config.clamp_limit)}f)"

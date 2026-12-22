@@ -200,6 +200,22 @@ class _HfExamplesInfo:
                 pytest.skip(msg)
 
 
+# One block of each kind: GDP with a dense, no, or MoE FFN, and sparse MQA.
+_MISTRAL5_OVERRIDES = {
+    "text_config": {
+        "num_hidden_layers": 4,
+        "hybrid_layer_pattern": "M-M*EME",
+        "layer_types": [
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+            "linear_attention",
+        ],
+        "ffn_layer_types": ["dense", "none", "moe", "moe"],
+        "index_topk_pattern": ["D", "D", "F", "D"],
+    },
+}
+
 _TEXT_GENERATION_EXAMPLE_MODELS = {
     # [Decoder-only]
     "AfmoeForCausalLM": _HfExamplesInfo("arcee-ai/Trinity-Nano-Preview"),
@@ -468,6 +484,11 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "MistralLarge4ForCausalLM": _HfExamplesInfo(
         "mistralai/Mistral-Large-4-1T-A52B", is_available_online=False
     ),
+    "Mistral5ForCausalLM": _HfExamplesInfo(
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        # Published checkpoints resolve to Mistral5ForConditionalGeneration.
+        is_available_online=False,
+    ),
     "MixtralForCausalLM": _HfExamplesInfo(
         "mistralai/Mixtral-8x7B-Instruct-v0.1",
         {
@@ -655,6 +676,9 @@ _EMBEDDING_EXAMPLE_MODELS = {
         "nomic-ai/nomic-embed-text-v2-moe", trust_remote_code=True
     ),
     "Qwen2Model": _HfExamplesInfo("vllm/Qwen2-7B-Instruct-embed-base"),
+    "Qwen3_5TextModel": _HfExamplesInfo(
+        "buddhist-nlp/mitra-qwen35-2b-embedder-sentence-alignment"
+    ),
     "RobertaModel": _HfExamplesInfo("sentence-transformers/stsb-roberta-base-v2"),
     "RobertaForMaskedLM": _HfExamplesInfo("sentence-transformers/all-roberta-large-v1"),
     "VoyageQwen3BidirectionalEmbedModel": _HfExamplesInfo("voyageai/voyage-4-nano"),
@@ -670,6 +694,9 @@ _EMBEDDING_EXAMPLE_MODELS = {
         "nvidia/llama-nemotron-embed-vl-1b-v2", trust_remote_code=True
     ),
     "LlavaNextForConditionalGeneration": _HfExamplesInfo("vllm/e5-v"),
+    "MistralContrastiveModel": _HfExamplesInfo(
+        "mistralai/Mistral-Multimodal-Embed-1B", dtype="bfloat16"
+    ),
     "Phi3VForCausalLM": _HfExamplesInfo(
         "TIGER-Lab/VLM2Vec-Full", trust_remote_code=True
     ),
@@ -824,6 +851,10 @@ _AUTOMATIC_CONVERTED_MODELS = {
             "classifier_from_token": ["no", "yes"],
             "is_original_qwen3_reranker": True,
         },
+    ),
+    "Qwen3_5TextForSequenceClassification": _HfExamplesInfo(
+        "vllm/Qwen3.5-0.8B-text-only",
+        hf_overrides={"architectures": ["Qwen3_5TextForSequenceClassification"]},
     ),
 }
 
@@ -1195,6 +1226,13 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
         extras={"fp8": "nm-testing/Mistral-Small-3.1-24B-Instruct-2503-FP8-dynamic"},
     ),
+    "Mistral5ForConditionalGeneration": _HfExamplesInfo(
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        tokenizer_mode="mistral",
+        max_model_len=4096,
+        use_original_num_layers=True,
+        hf_overrides=_MISTRAL5_OVERRIDES,
+    ),
     "MolmoForCausalLM": _HfExamplesInfo(
         "allenai/Molmo-7B-D-0924",
         max_transformers_version="4.48",
@@ -1419,6 +1457,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "ClefOmniForJointSchema": _HfExamplesInfo(
         "Cloudflare/clef-omni",
+        max_model_len=4096,
+    ),
+    "Clef2ForJointSchema": _HfExamplesInfo(
+        "Cloudflare/clef-2",
+        trust_remote_code=True,
         max_model_len=4096,
     ),
     "Qwen3ASRForConditionalGeneration": _HfExamplesInfo(
@@ -1676,6 +1719,14 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         speculative_model="mistralai/Mistral-Large-4-1T-A52B",  # mtp_dspark.*
         is_available_online=False,
         use_original_num_layers=True,  # DSpark has >1 draft block
+    ),
+    "Mistral5MTP": _HfExamplesInfo(
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        speculative_model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        tokenizer_mode="mistral",
+        max_model_len=4096,
+        use_original_num_layers=True,
+        hf_overrides=_MISTRAL5_OVERRIDES,
     ),
     "Qwen3DSparkModel": _HfExamplesInfo(
         "Qwen/Qwen3-8B",

@@ -19,6 +19,7 @@ use llm_multimodal::{
 use ndarray::ArrayD;
 use serde_json::Value;
 
+use crate::multimodal::registry::ModelMetadataExt;
 use crate::renderer::{INKLING2_LOOP_MODEL_TYPE, INKLING2_MODEL_TYPE};
 
 const MODEL_TYPE: &str = INKLING2_MODEL_TYPE;
