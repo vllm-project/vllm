@@ -266,7 +266,9 @@ def _fwd_kernel_ep_scatter_2(
         mask_s = offset_in_s < SCALE_HIDDEN_SIZE
 
     for token_id in range(start_token_id, total_token_num, grid_num):
-        to_copy = tl.load(recv_x + token_id * recv_x_stride0 + offset_in, mask=mask)
+        to_copy = tl.load(
+            recv_x + token_id * recv_x_stride0 + offset_in * recv_x_stride1, mask=mask
+        )
 
         if PACK_UE8M0:
             # Pack 4 UE8M0 bytes into one int32 (byte j = group 4*pk+j).
@@ -298,7 +300,11 @@ def _fwd_kernel_ep_scatter_2(
             )
 
         for topk_index in tl.range(0, topk_num, 1, num_stages=4):
-            expert_id = tl.load(recv_topk + token_id * recv_topk_stride0 + topk_index)
+            expert_id = tl.load(
+                recv_topk
+                + token_id * recv_topk_stride0
+                + topk_index * recv_topk_stride1
+            )
 
             if HAS_EXPERT_MAP:
                 expert_id = apply_expert_map(expert_id, expert_map)
@@ -307,13 +313,19 @@ def _fwd_kernel_ep_scatter_2(
                 dest_token_index = tl.atomic_add(expert_start_loc + expert_id, 1)
                 dest_token_index_i64 = dest_token_index.to(tl.int64)
                 tl.store(
-                    output_index + token_id * output_index_stride0 + topk_index,
+                    output_index
+                    + token_id * output_index_stride0
+                    + topk_index * output_index_stride1,
                     dest_token_index,
                 )
                 output_tensor_ptr = (
                     output_tensor + dest_token_index_i64 * output_tensor_stride0
                 )
-                tl.store(output_tensor_ptr + offset_in, to_copy, mask=mask)
+                tl.store(
+                    output_tensor_ptr + offset_in * output_tensor_stride1,
+                    to_copy,
+                    mask=mask,
+                )
 
                 output_tensor_scale_ptr = (
                     output_tensor_scale + dest_token_index * output_tensor_scale_stride0

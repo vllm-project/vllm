@@ -223,8 +223,9 @@ def count_expert_num_tokens(
     BLOCK_SIZE = min(topk_ids.numel(), 1024)
     BLOCK_SIZE = triton.next_power_of_2(BLOCK_SIZE)
 
+    # The count kernel walks a flat array, unlike the strided scatter kernel.
     _count_expert_num_tokens[(grid,)](
-        topk_ids,
+        topk_ids.contiguous(),
         expert_num_tokens,
         num_local_experts,
         topk_ids.numel(),
