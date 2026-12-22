@@ -195,6 +195,11 @@ class NixlBaseConnectorScheduler:
             raise ValueError(
                 "kv_cache_host_pinned is not supported with bidirectional_kv_xfer yet."
             )
+        if self.is_bidirectional_kv_xfer_enabled and self.use_host_buffer:
+            raise ValueError(
+                "Bidirectional KV transfer is not supported with "
+                "kv_buffer_device='cpu' (use_host_buffer=True)."
+            )
         self.decoder_kv_blocks_ttl = (
             vllm_config.kv_transfer_config.get_from_extra_config(
                 "decoder_kv_blocks_ttl", 480
