@@ -3011,6 +3011,7 @@ class Scheduler(SchedulerInterface):
                 # Invariant: EngineCore returns no partial prefill outputs.
                 assert not prompt_logprobs_tensors
                 assert prompt_token_id_logprobs is None
+                # Report the remaining work of a partial prefill, e.g. to a router.
                 if (
                     self.scheduler_config.enable_prefill_progress
                     and not output_is_stale
