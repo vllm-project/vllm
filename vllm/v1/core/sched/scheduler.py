@@ -3015,7 +3015,7 @@ class Scheduler(SchedulerInterface):
                     self.scheduler_config.enable_prefill_progress
                     and not output_is_stale
                     and request.num_output_tokens == 0
-                    and (remaining := request.num_uncomputed_tokens) > 0
+                    and (remaining := request.take_prefill_progress()) is not None
                 ):
                     outputs[request.client_index].append(
                         EngineCoreOutput(req_id, [], remaining_prefill_tokens=remaining)

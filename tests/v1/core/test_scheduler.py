@@ -2377,6 +2377,28 @@ def test_prefill_progress_reports_each_partial_chunk(enabled: bool):
     assert step([7]) == [([7], None)]
 
 
+def test_prefill_progress_is_throttled():
+    """Reports are 1/32 of the prompt apart, except when the work left grows."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=16, max_model_len=1024, enable_prefill_progress=True
+    )
+    request = create_requests(num_requests=1, num_tokens=640, max_tokens=2)[0]
+    scheduler.add_request(request)
+
+    def step() -> list[int | None]:
+        outputs = scheduler.update_from_output(
+            scheduler.schedule(),
+            ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+        )
+        return [o.remaining_prefill_tokens for b in outputs.values() for o in b.outputs]
+
+    assert [step() for _ in range(5)] == [[624], [], [592], [], [560]]
+
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+    assert [step() for _ in range(3)] == [[624], [], [592]]
+
+
 def test_stale_first_token_carries_no_prefill_progress():
     """A first token delivered after a preemption must not report requeued work."""
     scheduler = create_scheduler(async_scheduling=True, enable_prefill_progress=True)
