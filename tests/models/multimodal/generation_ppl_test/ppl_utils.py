@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 from typing import cast
 
 import torch
 from datasets import load_dataset
-from transformers import AutoModelForImageTextToText, AutoProcessor, AutoTokenizer
+from transformers import (
+    AutoModelForImageTextToText,
+    AutoProcessor,
+    AutoTokenizer,
+    PreTrainedConfig,
+)
 
 import tests.ci_envs as ci_envs
 from tests.models.utils import (
@@ -29,6 +35,7 @@ def vqa_ppl_test(
     chat_template: str | None = None,
     processor=None,
     vllm_image_prefix_len: int | None = None,
+    hf_model_config: PreTrainedConfig | None = None,
 ):
     dataset = load_dataset("lmms-lab-encoder/llava-bench-in-the-wild", split="train")
 
@@ -107,6 +114,7 @@ def vqa_ppl_test(
         mm_device_do_normalize = model_config.multimodal_config.mm_device_do_normalize
         requested = vllm_extra_kwargs.get("mm_device_do_normalize")
         assert requested is None or mm_device_do_normalize == requested
+        print("mm_device_do_normalize:", mm_device_do_normalize)
 
         # Confirm whether vllm is using the correct architecture
         if model_info.architecture:
@@ -152,6 +160,7 @@ def vqa_ppl_test(
         vllm_ppl = float(torch.exp(nll_sum / n_tokens))
         vllm_dtype = model_config.dtype
         head_dtype = model_config.head_dtype
+        print("VLLM:", f"dtype:{vllm_dtype}", f"head_dtype:{head_dtype}", vllm_ppl)
 
     # Accelerate the PPL test by setting the Transformers PPL score to a
     # constant, if provided in model_info.
@@ -164,6 +173,9 @@ def vqa_ppl_test(
             auto_cls=AutoModelForImageTextToText,
             processor=processor,
             skip_tokenizer_init=True,
+            model_kwargs=(
+                {"config": hf_model_config} if hf_model_config is not None else None
+            ),
         ) as hf_model:
             nll_sum = torch.tensor(0.0, dtype=torch.float32, device="cpu")
             n_tokens = 0
@@ -181,6 +193,29 @@ def vqa_ppl_test(
                 inputs = inputs.to("cuda")
                 input_ids = inputs["input_ids"]
 
+                if n_tokens == 0:
+                    config_image_token_id = hf_model.model.config.image_token_id
+                    print(
+                        "HF input contract:",
+                        json.dumps(
+                            {
+                                "config_image_token_count": int(
+                                    (input_ids == config_image_token_id).sum()
+                                ),
+                                "config_image_token_id": config_image_token_id,
+                                "ppl_image_token_count": int(
+                                    (input_ids == image_token_id).sum()
+                                ),
+                                "ppl_image_token_id": image_token_id,
+                                "pixel_values_shape": list(
+                                    inputs["pixel_values"].shape
+                                ),
+                                "pixel_values_dtype": str(inputs["pixel_values"].dtype),
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+
                 ignore_mask = torch.isin(
                     input_ids,
                     torch.tensor(
@@ -196,6 +231,7 @@ def vqa_ppl_test(
                 nll_sum += neg_log_likelihood * num_loss_tokens
                 n_tokens += num_loss_tokens
 
+            print("Transformers scored tokens:", n_tokens)
             hf_ppl = float(torch.exp(nll_sum / n_tokens))
             hf_dtype = next(hf_model.model.parameters()).dtype
     else:
@@ -204,8 +240,6 @@ def vqa_ppl_test(
 
     differ = (vllm_ppl - hf_ppl) / hf_ppl
     print("Model:", model_info.name)
-    print("mm_device_do_normalize:", mm_device_do_normalize)
-    print("VLLM:", f"dtype:{vllm_dtype}", f"head_dtype:{head_dtype}", vllm_ppl)
     print("Transformers:", hf_dtype, hf_ppl)
     print("Difference (%):", differ * 100)
 

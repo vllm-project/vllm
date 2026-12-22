@@ -24,11 +24,14 @@ def test_ppl(hf_runner, vllm_runner, mm_device_do_normalize: bool):
     processor.patch_size = config.vision_config.image_size // (
         config.vision_config.patch_size * config.downsample_factor
     )
+    config.image_token_id = processor.image_token_id
+    config.text_config.max_position_embeddings = MODEL.max_model_len
 
     vqa_ppl_test(
         hf_runner,
         vllm_runner,
         MODEL,
         processor=processor,
+        hf_model_config=config,
         vllm_extra_kwargs={"mm_device_do_normalize": mm_device_do_normalize},
     )
