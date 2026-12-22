@@ -32,6 +32,14 @@ actually collect and run, and an inherited `package` does not count: the class
 that runs is the one that must say what it covers. `package = None` opts a
 shared base class out, including one this module defines for itself.
 
+Collectability is read down the module-local base chain, not off the one
+class, because pytest reads it that way: `__test__`, `__init__`, `__new__` and
+a class-body `pytestmark` all reach a subclass from a base, and a shape that
+only looks collected when you stop at the subclass is the shape worth hiding
+one behind. Resolving the contract reads module scope the same way, counting
+names rather than imports, so a module that imports the contract and then
+binds that name to something else is not credited for the import.
+
 What static reading still cannot see, and what the contract would have to
 check at runtime: whether the declared string names the package the test
 actually exercises, and whether a `skipif` the gate cannot evaluate leaves the
@@ -51,6 +59,7 @@ import argparse
 import ast
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -219,28 +228,101 @@ def _dotted_name(node: ast.expr) -> str | None:
     return ".".join(reversed(parts))
 
 
-def _contract_bindings(tree: ast.Module) -> tuple[set[str], set[str]]:
-    """How this module refers to the contract, as `(class_names, modules)`.
+def _module_scope(tree: ast.Module) -> list[ast.stmt]:
+    """Statements that run at module scope, flattened out of their nesting.
 
-    `class_names` are names bound to `DecodeNumerics` itself, `modules` are
-    names bound to the module that defines it. A module that does neither
-    cannot be declaring an adapter, however its base class is spelled.
+    One under an `if`, `try`, `with` or `match` is module scope. One in a
+    function or class body is not: a name bound there is local to it, so an
+    import tucked inside a helper never makes the module's own
+    `DecodeNumerics` the contract.
+    """
+    found: list[ast.stmt] = []
+    stack = list(tree.body)
+    while stack:
+        stmt = stack.pop()
+        found.append(stmt)
+        if isinstance(stmt, (*_NESTING_STATEMENTS, ast.Match)):
+            for field in ("body", "orelse", "finalbody", "handlers", "cases"):
+                stack.extend(getattr(stmt, field, None) or [])
+    return found
+
+
+def _binds(stmt: ast.stmt) -> set[str]:
+    """Every name `stmt` binds, for the statement forms that bind one.
+
+    `del` counts as a binding: it is a name the module does something to after
+    the class statement ran, which is exactly what makes the class pytest
+    collects stop being the one read here.
+    """
+    if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        return {stmt.name}
+    if isinstance(stmt, ast.ImportFrom):
+        return {alias.asname or alias.name for alias in stmt.names}
+    if isinstance(stmt, ast.Import):
+        return {alias.asname or alias.name.split(".", 1)[0] for alias in stmt.names}
+    targets: list[ast.expr] = []
+    if isinstance(stmt, ast.Assign):
+        targets = list(stmt.targets)
+    elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+        targets = [stmt.target]
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        targets = [item.optional_vars for item in stmt.items if item.optional_vars]
+    elif isinstance(stmt, ast.Delete):
+        targets = list(stmt.targets)
+    return {
+        node.id
+        for target in targets
+        for node in ast.walk(target)
+        if isinstance(node, ast.Name)
+    }
+
+
+def _module_bindings(tree: ast.Module) -> Counter[str]:
+    """How many times each name is bound at module scope."""
+    counts: Counter[str] = Counter()
+    for stmt in _module_scope(tree):
+        counts.update(_binds(stmt))
+    return counts
+
+
+def _contract_bindings(
+    tree: ast.Module, bindings: Counter[str]
+) -> tuple[set[str], set[str], set[str]]:
+    """How this module refers to the contract.
+
+    Returns `(class_names, modules, shadowed)`. `class_names` are names bound
+    to `DecodeNumerics` itself, `modules` are names bound to the module that
+    defines it, and `shadowed` are names an import bound to one of those and
+    something at module scope then bound again.
+
+    A name counts only when module scope binds it once, and that once is the
+    import. Python has one binding per name, not one per import statement, so
+    an import the gate can see is not yet a name the base resolves to: a module
+    that imports the contract and then defines its own `class DecodeNumerics`,
+    or imports it under an alias and then assigns over that alias, ends up with
+    a base that is not the contract while still containing the import. Reading
+    the imports alone credited every one of those.
+
+    `shadowed` is carried out so the author is told that, rather than having
+    the class quietly drop out of the walk because its base no longer resolves.
     """
     class_names: set[str] = set()
     modules: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            for alias in node.names:
+    for stmt in _module_scope(tree):
+        if isinstance(stmt, ast.ImportFrom):
+            module = stmt.module or ""
+            for alias in stmt.names:
                 if module == CONTRACT_MODULE and alias.name == BASE_CLASS:
                     class_names.add(alias.asname or alias.name)
                 elif f"{module}.{alias.name}" == CONTRACT_MODULE:
                     modules.add(alias.asname or alias.name)
-        elif isinstance(node, ast.Import):
-            for alias in node.names:
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
                 if alias.name == CONTRACT_MODULE and alias.asname:
                     modules.add(alias.asname)
-    return class_names, modules
+    imported = class_names | modules
+    shadowed = {name for name in imported if bindings[name] > 1}
+    return class_names - shadowed, modules - shadowed, shadowed
 
 
 def _names_contract(
@@ -258,16 +340,19 @@ def _names_contract(
     return False
 
 
-def _mentions_contract(node: ast.ClassDef) -> bool:
+def _mentions_contract(node: ast.ClassDef, shadowed: set[str]) -> bool:
     """True if `node` lists *something* called `DecodeNumerics` as a base.
 
     Deliberately looser than `_names_contract`: a class that subclasses a
-    same-named local stub is reported rather than skipped, because skipping it
-    would leave the author reading "has no DecodeNumerics subclass" about a
-    file that plainly has one.
+    same-named local stub, or a name the contract was imported under and
+    something else then took over, is reported rather than skipped, because
+    skipping it would leave the author reading "has no DecodeNumerics
+    subclass" about a file that plainly has one.
     """
     for base in node.bases:
-        if isinstance(base, ast.Name) and base.id == BASE_CLASS:
+        if isinstance(base, ast.Name) and (
+            base.id == BASE_CLASS or base.id in shadowed
+        ):
             return True
         if isinstance(base, ast.Attribute) and base.attr == BASE_CLASS:
             return True
@@ -296,8 +381,8 @@ def _contract_subclasses(
     return reaching - class_names
 
 
-def _declared_value(node: ast.ClassDef) -> ast.expr | None:
-    """The right-hand side of the *last* `package = ...` in this class body.
+def _assigned_value(node: ast.ClassDef, attr: str) -> ast.expr | None:
+    """The right-hand side of the *last* `attr = ...` in this class body.
 
     Last, not first: Python rebinds, so a body that assigns twice ends up with
     the second value, and reporting the first would register coverage for a
@@ -307,16 +392,42 @@ def _declared_value(node: ast.ClassDef) -> ast.expr | None:
     for stmt in node.body:
         if isinstance(stmt, ast.Assign):
             for target in stmt.targets:
-                if isinstance(target, ast.Name) and target.id == DECLARATION_ATTR:
+                if isinstance(target, ast.Name) and target.id == attr:
                     found = stmt.value
         elif (
             isinstance(stmt, ast.AnnAssign)
             and isinstance(stmt.target, ast.Name)
-            and stmt.target.id == DECLARATION_ATTR
+            and stmt.target.id == attr
             and stmt.value is not None
         ):
             found = stmt.value
     return found
+
+
+def _ancestry(
+    node: ast.ClassDef, by_name: dict[str, ast.ClassDef]
+) -> list[ast.ClassDef]:
+    """`node` and the module-local classes it derives from, nearest first.
+
+    Only the ones this module defines: the contract itself is read from its own
+    source elsewhere, and a base from a third module is out of reach of a gate
+    that does not import. Breadth first, which is the order Python resolves a
+    single-inheritance chain in, and the shape every adapter here has.
+    """
+    order = [node]
+    seen = {node.name}
+    index = 0
+    while index < len(order):
+        for base in order[index].bases:
+            if (
+                isinstance(base, ast.Name)
+                and base.id in by_name
+                and base.id not in seen
+            ):
+                seen.add(base.id)
+                order.append(by_name[base.id])
+        index += 1
+    return order
 
 
 def _defines(node: ast.ClassDef, names: tuple[str, ...]) -> str | None:
@@ -326,6 +437,40 @@ def _defines(node: ast.ClassDef, names: tuple[str, ...]) -> str | None:
             stmt.name in names
         ):
             return stmt.name
+    return None
+
+
+def _inherits_constructor(chain: list[ast.ClassDef]) -> tuple[str, str] | None:
+    """The nearest `(class name, method)` in `chain` defining a constructor.
+
+    Inherited counts: pytest checks whether the class *has* an `__init__` or
+    `__new__`, not whether it wrote one, so a base that defines one takes every
+    subclass out of collection with it.
+    """
+    for ancestor in chain:
+        found = _defines(ancestor, ("__init__", "__new__"))
+        if found is not None:
+            return ancestor.name, found
+    return None
+
+
+def _collection_disabled_by(chain: list[ast.ClassDef]) -> str | None:
+    """The class in `chain` whose `__test__` takes it out of collection.
+
+    Nearest wins, the way attribute lookup does, so a subclass setting
+    `__test__ = True` over a base's `False` is collected and is not reported.
+    Anything other than a literal `True` is reported, including a value this
+    gate cannot evaluate: pytest reads the attribute for truth, so a name or a
+    call here decides collection at import time and nothing static can say
+    which way.
+    """
+    for ancestor in chain:
+        value = _assigned_value(ancestor, "__test__")
+        if value is None:
+            continue
+        if isinstance(value, ast.Constant) and value.value is True:
+            return None
+        return ancestor.name
     return None
 
 
@@ -346,6 +491,17 @@ def _is_skip_marker(node: ast.expr) -> bool:
     )
 
 
+def _skips(value: ast.expr | None) -> bool:
+    """True if a `pytestmark` value carries an unconditional skip.
+
+    Both spellings, since both are used: one marker, or a list of them.
+    """
+    if value is None:
+        return False
+    marks = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+    return any(_is_skip_marker(mark) for mark in marks)
+
+
 def _module_skip_markers(tree: ast.Module) -> bool:
     """True if a module-level `pytestmark` skips the whole file."""
     for stmt in tree.body:
@@ -359,10 +515,22 @@ def _module_skip_markers(tree: ast.Module) -> bool:
             continue
         if value is None or not any(t.id == "pytestmark" for t in targets):
             continue
-        marks = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
-        if any(_is_skip_marker(mark) for mark in marks):
+        if _skips(value):
             return True
     return False
+
+
+def _skipped_by(chain: list[ast.ClassDef]) -> str | None:
+    """The class in `chain` whose body `pytestmark` skips it, if any.
+
+    Every class in the chain, not just the one that runs, and no nearest-wins:
+    pytest gathers marks along the whole MRO and unions them, so a subclass
+    cannot take back a base's skip by assigning its own `pytestmark`.
+    """
+    for ancestor in chain:
+        if _skips(_assigned_value(ancestor, "pytestmark")):
+            return ancestor.name
+    return None
 
 
 def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
@@ -379,18 +547,19 @@ def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
         return [], [f"{path}:{exc.lineno}: cannot parse: {exc.msg}"]
 
     classes = _module_level_classes(tree)
-    class_names, modules = _contract_bindings(tree)
+    bindings = _module_bindings(tree)
+    class_names, modules, shadowed = _contract_bindings(tree, bindings)
     local_bases = _contract_subclasses(classes, class_names, modules)
     reaching = class_names | local_bases
     module_skipped = _module_skip_markers(tree)
 
-    defined_twice = {
-        node.name for node in classes if sum(c.name == node.name for c in classes) > 1
-    }
+    # Last definition wins, the way import does, so a chain walked from here
+    # reaches the base that will actually be in place at collection.
+    by_name = {node.name: node for node in classes}
 
     for node in classes:
         binds = _names_contract(node, reaching, modules)
-        if not binds and not _mentions_contract(node):
+        if not binds and not _mentions_contract(node, shadowed):
             continue
         where = f"{path}:{node.lineno}"
         if not binds:
@@ -400,14 +569,25 @@ def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
                 "same-named class cannot register a package it never checks"
             )
             continue
-        value = _declared_value(node)
+        value = _assigned_value(node, DECLARATION_ATTR)
         if isinstance(value, ast.Constant) and value.value is None:
             continue
+        chain = _ancestry(node, by_name)
         if not node.name.startswith("Test"):
             errors.append(
                 f"{where}: {node.name} subclasses {BASE_CLASS} but pytest will "
                 f"not collect it - rename it so it starts with Test, or set "
                 f"`{DECLARATION_ATTR} = None` if it is a shared base"
+            )
+            continue
+        disabled = _collection_disabled_by(chain)
+        if disabled is not None:
+            inherited = "" if disabled == node.name else f" inherited from {disabled}"
+            errors.append(
+                f"{where}: {node.name} has `__test__` set to something other "
+                f"than True{inherited}, so pytest skips the class without "
+                f"failing - delete it, or set `{DECLARATION_ATTR} = None` if "
+                "this one is not meant to run"
             )
             continue
         if value is None:
@@ -424,22 +604,29 @@ def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
                 "literal, so it can be read without importing the test"
             )
             continue
-        if node.name in defined_twice:
+        if bindings[node.name] > 1:
             errors.append(
-                f"{where}: {node.name} is defined more than once in this "
-                "module, so only the last one exists at import - give each "
-                "adapter its own name"
+                f"{where}: module scope binds {node.name} more than once, so "
+                "the class pytest collects need not be this one - give each "
+                "adapter its own name, and do not assign over it or delete it"
             )
             continue
-        constructor = _defines(node, ("__init__", "__new__"))
+        constructor = _inherits_constructor(chain)
         if constructor is not None:
+            owner, method = constructor
+            inherited = "" if owner == node.name else f", inherited from {owner}"
             errors.append(
-                f"{where}: {node.name} defines {constructor}, so pytest refuses "
-                "to collect it and warns instead of failing - move the setup "
-                "into the `spec` fixture"
+                f"{where}: {node.name} has {method}{inherited}, so pytest "
+                "refuses to collect it and warns instead of failing - move the "
+                "setup into the `spec` fixture"
             )
             continue
-        if module_skipped or any(_is_skip_marker(d) for d in node.decorator_list):
+        skipped_by = _skipped_by(chain)
+        if (
+            module_skipped
+            or skipped_by is not None
+            or any(_is_skip_marker(d) for d in node.decorator_list)
+        ):
             errors.append(
                 f"{where}: {node.name} is marked skip, so it registers "
                 f"{value.value} while running nothing - delete the marker, or "

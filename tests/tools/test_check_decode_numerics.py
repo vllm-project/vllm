@@ -300,6 +300,120 @@ def test_a_locally_defined_base_of_the_same_name_is_an_error():
     assert "is not tests.models.common.specialized_decode.numerics" in errors[0]
 
 
+def test_a_stub_defined_after_the_import_is_an_error():
+    # The import is right there, so reading imports alone credited this. Python
+    # binds one object per name: by the time the class statement runs,
+    # `DecodeNumerics` is the stub, and pytest collects nothing from it.
+    source = _source("""
+        class DecodeNumerics:  # noqa: F811
+            pass
+
+
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is not tests.models.common.specialized_decode.numerics" in errors[0]
+
+
+def test_an_import_below_the_class_is_an_error():
+    # Same hole read the other way round: the import happens, but after the
+    # class statement already bound its base to the stub above it.
+    source = textwrap.dedent(f"""
+        class DecodeNumerics:
+            pass
+
+
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+
+
+        {IMPORT}
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is not tests.models.common.specialized_decode.numerics" in errors[0]
+
+
+def test_an_import_inside_a_function_does_not_bind_the_module():
+    # A name bound in a function body is local to it, so this module's
+    # `DecodeNumerics` is the stub and the class below subclasses that.
+    source = textwrap.dedent(f"""
+        class DecodeNumerics:
+            pass
+
+
+        def _loader():
+            {IMPORT}
+            return DecodeNumerics
+
+
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is not tests.models.common.specialized_decode.numerics" in errors[0]
+
+
+def test_a_local_variable_of_the_contract_name_does_not_shadow_it():
+    # The false positive the module-scope restriction is there to stop. A name
+    # bound inside a method is local to it and leaves the module's binding
+    # alone, so counting bindings across the whole file would reject a working
+    # adapter for a line that cannot affect its base.
+    source = _source("""
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+
+            def test_a_helper_may_use_the_name(self):
+                DecodeNumerics = object()
+                assert DecodeNumerics is not None
+    """)
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
+
+
+def test_an_alias_assigned_over_is_an_error():
+    source = textwrap.dedent("""
+        from tests.models.common.specialized_decode.numerics import (
+            DecodeNumerics as DN,
+        )
+
+        DN = object
+
+
+        class TestErgo(DN):
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is not tests.models.common.specialized_decode.numerics" in errors[0]
+
+
+def test_deleting_the_class_after_defining_it_is_an_error():
+    source = _source("""
+        class TestErgo(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+
+
+        del TestErgo
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "binds TestErgo more than once" in errors[0]
+
+
 def test_a_base_imported_from_somewhere_else_is_an_error():
     source = _source(
         """
@@ -443,7 +557,7 @@ def test_two_classes_of_the_same_name_is_an_error():
     packages, errors = declarations_in(source, "t.py")
 
     assert packages == []
-    assert all("defined more than once" in error for error in errors)
+    assert all("binds TestErgo more than once" in error for error in errors)
 
 
 @pytest.mark.parametrize("method", ["__init__", "__new__"])
@@ -461,7 +575,80 @@ def test_a_subclass_with_a_constructor_is_an_error(method):
     packages, errors = declarations_in(source, "t.py")
 
     assert packages == []
-    assert f"defines {method}" in errors[0]
+    assert f"TestErgo has {method}" in errors[0]
+
+
+@pytest.mark.parametrize("method", ["__init__", "__new__"])
+def test_a_constructor_on_a_local_base_is_an_error(method):
+    # pytest asks whether the class *has* a constructor, not whether it wrote
+    # one, so a base takes every subclass out of collection with it. Reading
+    # only the subclass body saw a clean class and credited the package.
+    source = _source(f"""
+        class ErgoBase(DecodeNumerics):
+            package = None
+
+            def {method}(self):
+                pass
+
+
+        class TestErgo(ErgoBase):
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert f"TestErgo has {method}, inherited from ErgoBase" in errors[0]
+
+
+@pytest.mark.parametrize("value", ["False", "0", "None"])
+def test_a_subclass_that_turns_off_collection_is_an_error(value):
+    # pytest reads `__test__` for truth and skips the class silently, so the
+    # package is registered by a class that never runs.
+    source = _source(f"""
+        class TestErgo(DecodeNumerics):
+            __test__ = {value}
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "`__test__` set to something other than True" in errors[0]
+
+
+def test_an_inherited_test_flag_is_an_error():
+    source = _source("""
+        class ErgoBase(DecodeNumerics):
+            __test__ = False
+            package = None
+
+
+        class TestErgo(ErgoBase):
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "inherited from ErgoBase" in errors[0]
+
+
+def test_a_subclass_turning_collection_back_on_is_counted():
+    # Nearest wins, the way attribute lookup does. pytest collects and runs
+    # this one, so rejecting it would be a false alarm on a working adapter.
+    source = _source("""
+        class ErgoBase(DecodeNumerics):
+            __test__ = False
+            package = None
+
+
+        class TestErgo(ErgoBase):
+            __test__ = True
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
 
 
 def test_a_skipped_subclass_is_an_error():
@@ -475,6 +662,63 @@ def test_a_skipped_subclass_is_an_error():
 
     assert packages == []
     assert "is marked skip" in errors[0]
+
+
+@pytest.mark.parametrize(
+    "mark",
+    [
+        'pytest.mark.skip(reason="flaky")',
+        '[pytest.mark.skip(reason="flaky")]',
+        '(pytest.mark.skip(reason="flaky"),)',
+    ],
+)
+def test_a_class_body_pytestmark_skip_is_an_error(mark):
+    # The decorator form was rejected and this one was not, though pytest
+    # treats them the same: the class is collected and every test in it skips,
+    # which is the vacuous pass the gate exists to stop.
+    source = _source(f"""
+        class TestErgo(DecodeNumerics):
+            pytestmark = {mark}
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is marked skip" in errors[0]
+
+
+def test_an_inherited_class_body_pytestmark_skip_is_an_error():
+    # No nearest-wins here: pytest gathers marks along the whole MRO and unions
+    # them, so the subclass's own empty `pytestmark` takes nothing back.
+    source = _source("""
+        class ErgoBase(DecodeNumerics):
+            pytestmark = pytest.mark.skip(reason="flaky")
+            package = None
+
+
+        class TestErgo(ErgoBase):
+            pytestmark = []
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is marked skip" in errors[0]
+
+
+def test_a_conditional_class_body_pytestmark_is_left_alone():
+    # Same rule as the module-level marker: the gate cannot evaluate the
+    # condition, and an adapter legitimately skipped off ROCm must not be an
+    # error. Named in the module docstring as a blind spot rather than guessed.
+    source = _source("""
+        class TestErgo(DecodeNumerics):
+            pytestmark = pytest.mark.skipif(not_rocm, reason="ROCm only")
+            package = "vllm/models/ergo/amd/mono"
+    """)
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
 
 
 def test_a_module_level_pytestmark_skip_is_an_error():
@@ -895,12 +1139,28 @@ def test_the_contract_self_test_is_not_counted_as_a_model():
     # `DecodeNumerics` subclass that runs against a synthetic decode. It lives
     # under `tests/models/common/`, which may never register a package, and it
     # sets `package = None` besides, so neither belt depends on the other.
-    assert (REPO_ROOT / "tests/models/common/specialized_decode/numerics.py").is_file()
+    #
+    # Each belt is asserted on its own. An earlier `covered == set()` stood in
+    # for both, but it only held while the tree had no adapters at all, so the
+    # first real one would have failed it: that is the event this gate exists
+    # to produce, and no test may treat it as a regression.
+    self_test = "tests/models/common/test_specialized_decode_numerics.py"
+    source = (REPO_ROOT / self_test).read_text(encoding="utf-8")
+    assert re.search(rf"^class Test\w+\([\w.]*{checker.BASE_CLASS}\):", source, re.M), (
+        "the self-test no longer subclasses the contract, so this proves nothing"
+    )
 
-    covered, errors = checker.covered_packages(set(discover_packages()))
+    # Belt one: the path is excluded, however the class is written.
+    assert is_test_module(self_test)
+    assert self_test.startswith(checker.CONTRACT_PREFIX)
+
+    # Belt two: read on its own merits, it declares nothing.
+    assert declarations_in(source, self_test) == ([], [])
+
+    # And the tree as a whole still reads cleanly, whatever is covered by now.
+    _, errors = checker.covered_packages(set(discover_packages()))
 
     assert errors == []
-    assert covered == set()
 
 
 @needs_the_repo_config
