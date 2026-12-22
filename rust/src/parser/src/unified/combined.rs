@@ -426,6 +426,64 @@ mod tests {
     }
 
     #[test]
+    fn qwen3_initial_reasoning_after_prompt_closed() {
+        let text = "\n\n<think>\nwork\n</think>\n\nanswer";
+        for split in 0..=text.len() {
+            let mut parser = qwen3_parser(&[], false);
+            parser.initialize(&[256, 257]).unwrap();
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            for event in collect(&mut parser, &[&text[..split], &text[split..]]).events {
+                match event {
+                    UnifiedParserEvent::Text(piece) => content.push_str(&piece.text),
+                    UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
+                    UnifiedParserEvent::ToolCall(_) => panic!("unexpected tool call"),
+                }
+            }
+            assert_eq!(reasoning, "work", "split {split}");
+            assert_eq!(content, "answer", "split {split}");
+        }
+    }
+
+    #[test]
+    fn qwen3_initial_reasoning_after_leading_whitespace() {
+        let text = " \t\n<think>\nwork\n</think>\n\nanswer";
+        for split in 0..=text.len() {
+            let mut parser = qwen3_parser(&[], false);
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            for event in collect(&mut parser, &[&text[..split], &text[split..]]).events {
+                match event {
+                    UnifiedParserEvent::Text(piece) => content.push_str(&piece.text),
+                    UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
+                    UnifiedParserEvent::ToolCall(_) => panic!("unexpected tool call"),
+                }
+            }
+            assert_eq!(reasoning, "work", "split {split}");
+            assert_eq!(content, " \t\nanswer", "split {split}");
+        }
+    }
+
+    #[test]
+    fn qwen3_literal_second_start_after_generated_reasoning_ends() {
+        let text = "<think>\nwork\n</think>\n\n<think> is literal";
+        for split in 0..=text.len() {
+            let mut parser = qwen3_parser(&[], false);
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            for event in collect(&mut parser, &[&text[..split], &text[split..]]).events {
+                match event {
+                    UnifiedParserEvent::Text(piece) => content.push_str(&piece.text),
+                    UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
+                    UnifiedParserEvent::ToolCall(_) => panic!("unexpected tool call"),
+                }
+            }
+            assert_eq!(reasoning, "work", "split {split}");
+            assert_eq!(content, "<think> is literal", "split {split}");
+        }
+    }
+
+    #[test]
     fn qwen3_literal_think_after_visible_text() {
         for (prompt, prefix, expected_reasoning) in [
             (&[][..], "", ""),

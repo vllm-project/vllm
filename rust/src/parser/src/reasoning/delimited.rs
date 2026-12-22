@@ -80,7 +80,7 @@ impl DelimitedReasoningParserBuilder {
         self
     }
 
-    /// Allow the start marker only before visible content or an ended reasoning block.
+    /// Allow an initial start marker before non-whitespace content, never after generated reasoning ends.
     pub(crate) fn with_initial_reasoning_only(mut self) -> Self {
         self.initial_reasoning_only = true;
         self
@@ -200,7 +200,6 @@ impl DelimitedReasoningParser {
         ) {
             self.current_in_reasoning = in_reasoning;
             self.prompt_closed_reasoning = !in_reasoning;
-            self.start_allowed = !self.initial_reasoning_only || in_reasoning;
             self.pending_after = if in_reasoning {
                 self.after_start
             } else {
@@ -306,7 +305,7 @@ impl DelimitedReasoningParser {
                 self.pending_after = "";
             }
 
-            // Once visible output starts, preserve even dedicated start tokens as content.
+            // After non-whitespace content or generated reasoning, keep start tokens as content.
             if !self.current_in_reasoning && !self.start_allowed {
                 delta.push_content(std::mem::take(&mut self.buffer));
                 break;
@@ -382,7 +381,7 @@ impl DelimitedReasoningParser {
         if self.current_in_reasoning {
             delta.push_reasoning(body);
         } else {
-            if self.initial_reasoning_only && !body.text.is_empty() {
+            if self.initial_reasoning_only && body.text.chars().any(|c| !c.is_whitespace()) {
                 self.start_allowed = false;
             }
             delta.push_content(body);
