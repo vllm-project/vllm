@@ -21,7 +21,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from functools import cached_property
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -29,7 +29,6 @@ import transformers
 from torch.nn.utils.rnn import pad_sequence
 
 import vllm.envs as envs
-from vllm.compilation.decorators import should_torch_compile_mm_encoder
 from vllm.config.utils import getattr_iter
 from vllm.inputs import MultiModalDataBuiltins, MultiModalDataDict
 from vllm.logger import init_logger
@@ -60,12 +59,12 @@ from vllm.multimodal.processing.processor import (
     PlaceholderFeaturesInfo,
 )
 from vllm.multimodal.utils import get_load_audio_from_video
+from vllm.renderers.hf import resolve_chat_template
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
 
 from .base import Base
 from .encoder_cudagraph import EncoderCudaGraphMixin
-from .utils import infer_dynamic_arg_dims
 
 if TYPE_CHECKING:
     from transformers import BatchFeature, PreTrainedModel
@@ -111,6 +110,13 @@ def _count_embed_tokens(
     return torch.tensor(counts)
 
 
+class _TemplatePlaceholder(NamedTuple):
+    text: str
+    """What the chat template writes for one item."""
+    target: str
+    """The part of `text` the HF processor replaces."""
+
+
 class MultiModalProcessingInfo(BaseProcessingInfo):
     def _get_audio_processor(self) -> Any:
         # TODO: drop feature_extractor branch once huggingface/transformers#44394 lands.
@@ -129,11 +135,6 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     @cached_property
     def _is_video_model(self) -> bool:
         if not hasattr(self.get_hf_processor(), "video_processor"):
-            return False
-        try:
-            Base.check_version("5.18.0", "video inputs")
-        except ImportError as e:
-            logger.info_once("%s, so video inputs are disabled.", e)
             return False
         num_frames = self._get_min_video_frames()
         side = _MIN_DUMMY_SIDE
@@ -215,6 +216,77 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         """The placeholder token id, if the placeholder is a single token."""
         ids = self._get_placeholder_ids(modality)
         return ids[0] if len(ids) == 1 else None
+
+    @cached_property
+    def _template_placeholders(self) -> dict[str, _TemplatePlaceholder]:
+        """For each modality, the text the chat template writes for one item and the
+        part of it the HF processor replaces. Both can be more than
+        `<modality>_token`: HunYuanVL requires its image start/end markers, and
+        Qwen3-VL replaces the whole `<|vision_start|><|video_pad|><|vision_end|>`."""
+        return {
+            modality: placeholder
+            for modality in self._get_supported_modalities()
+            if (placeholder := self._render_placeholder(modality))
+        }
+
+    def _render_placeholder(self, modality: str) -> _TemplatePlaceholder | None:
+        processor = self.get_hf_processor()
+        model_config = self.ctx.model_config
+        chat_template = resolve_chat_template(
+            self.get_tokenizer(), None, None, model_config=model_config
+        )
+        if chat_template is None:
+            return None
+        before, after = "<vllm-before>", "<vllm-after>"
+        content = [
+            {"type": "text", "text": before},
+            {"type": modality},
+            {"type": "text", "text": after},
+        ]
+        message = {"role": "user", "content": content}
+        replacements_key = "audio" if modality == "audio" else f"{modality}s"
+        try:
+            text = processor.apply_chat_template(
+                [message], chat_template=chat_template, tokenize=False
+            )
+            _, offsets = processor.get_text_with_replacements(
+                [text], **{f"{replacements_key}_replacements": [""]}
+            )
+        # e.g. templates that only take string content (Granite Speech)
+        except Exception:
+            logger.debug("Failed to render a %s placeholder", modality, exc_info=True)
+            return None
+        matches = (o["text"] for o in offsets[0] if o["type"] == modality)
+        if (matched := next(matches, None)) is None:
+            return None
+        item, found, _ = text.partition(before)[2].partition(after)
+        # Templates that move media ahead of the text (e.g. LLaVA-OneVision)
+        if not found or matched not in item:
+            item = matched
+        item = self._trim_to_wrapper(item, matched)
+        return _TemplatePlaceholder(text=item, target=matched)
+
+    def _trim_to_wrapper(self, item: str, matched: str) -> str:
+        """`matched` with the added token, if any, directly on either side of it
+        in `item`, dropping other template text such as roles or item numbers."""
+        prefix, _, suffix = item.partition(matched)
+        added_tokens = self.get_tokenizer().get_added_vocab()
+        starts = [t for t in added_tokens if prefix.endswith(t)]
+        ends = [t for t in added_tokens if suffix.startswith(t)]
+        start = max(starts, key=len, default="")
+        end = max(ends, key=len, default="")
+        return f"{start}{matched}{end}"
+
+    def _get_placeholder_text(self, modality: str) -> str:
+        if placeholder := self._template_placeholders.get(modality):
+            return placeholder.text
+        return getattr(self.get_hf_processor(), f"{modality}_token", "")
+
+    def _get_prompt_target(self, modality: str) -> list[int]:
+        if placeholder := self._template_placeholders.get(modality):
+            tokenizer, target = self.get_tokenizer(), placeholder.target
+            return cached_encode(tokenizer, target, add_special_tokens=False)
+        return self._get_placeholder_ids(modality)
 
     def _get_audio_sampling_rate(self) -> float:
         sub = self._get_audio_processor()
@@ -445,22 +517,15 @@ class MultiModalDummyInputsBuilder(BaseDummyInputsBuilder[MultiModalProcessingIn
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
         text = ""
         if self.info._is_audio_model and (num_audios := mm_counts.get("audio", 0)):
-            processor = self.info.get_hf_processor()
-            audio_token = getattr(processor, "audio_token", "")
+            audio_placeholder = self.info._get_placeholder_text("audio")
             # Separated so that adjacent placeholders stay distinguishable
-            text += " ".join([audio_token] * num_audios)
+            text += " ".join([audio_placeholder] * num_audios)
         if self.info._is_image_model and (num_images := mm_counts.get("image", 0)):
-            processor = self.info.get_hf_processor()
-            image_token = getattr(processor, "image_token", "")
-            # Some processors (e.g. HunYuanVL) reject a bare image token and
-            # require each one to be wrapped in its start/end markers.
-            start_token = getattr(processor, "image_start_token", "")
-            end_token = getattr(processor, "image_end_token", "")
-            text += f"{start_token}{image_token}{end_token}" * num_images
+            image_placeholder = self.info._get_placeholder_text("image")
+            text += image_placeholder * num_images
         if self.info._is_video_model and (num_videos := mm_counts.get("video", 0)):
-            processor = self.info.get_hf_processor()
-            video_token = getattr(processor, "video_token", "")
-            text += video_token * num_videos
+            video_placeholder = self.info._get_placeholder_text("video")
+            text += video_placeholder * num_videos
         return text
 
     def get_dummy_mm_data(
@@ -548,12 +613,22 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         hf_inputs = super()._get_hf_mm_inputs(mm_items, hf_kwargs)
         hf_data = hf_inputs.hf_data
 
-        if "videos" not in hf_data or not self.info._video_needs_metadata:
+        if "videos" not in hf_data:
             return hf_inputs
 
         videos = hf_data["videos"]
         assert isinstance(videos, Sequence)
-        videos, metadata = zip(*videos)
+        if self.info._video_needs_metadata:
+            videos, metadata = zip(*videos)
+        else:
+            # The parser keeps the metadata on the side when the processor
+            # does not sample frames; the fps it carries is still needed.
+            metadata = getattr(mm_items.get("video"), "metadata", None)
+            if not isinstance(metadata, list) or any(item is None for item in metadata):
+                return hf_inputs
+            # Do not resample frames the loader already chose.
+            metadata = [{**item, "do_sample_frames": False} for item in metadata]
+
         hf_data["videos"] = list(videos)
         hf_data["video_metadata"] = [
             {k: v for k, v in item.items() if k != "do_sample_frames"}
@@ -652,7 +727,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         modalities = [m for m, size in sizes.items() if size is not None]
 
         # Keys we wrote ourselves, rather than ones a sub-processor produced
-        own_keys = {*_MODALITY_SIZE_KEYS.values(), "num_video_tokens"} | {
+        own_keys = {
+            *_MODALITY_SIZE_KEYS.values(),
+            "num_image_tokens",
+            "num_video_tokens",
+        } | {
             f"{modality}_replacement_{suffix}"
             for modality in modalities
             for suffix in ("ids", "sizes")
@@ -703,8 +782,14 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             mm_fields["image_grid_thw"] = MultiModalFieldConfig.batched(
                 "image", keep_on_cpu=True
             )
+            mm_fields["num_image_tokens"] = MultiModalFieldConfig.batched(
+                "image", keep_on_cpu=True
+            )
         if "video" in modalities:
             mm_fields["video_grid_thw"] = MultiModalFieldConfig.batched(
+                "video", keep_on_cpu=True
+            )
+            mm_fields["num_video_tokens"] = MultiModalFieldConfig.batched(
                 "video", keep_on_cpu=True
             )
             mm_fields["use_audio_in_video"] = MultiModalFieldConfig.shared(
@@ -782,9 +867,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         itself is to process it by itself.
         """
         audios = mm_data.get("audio")
-        if not isinstance(audios, Iterable) or not audios:
+        if not isinstance(audios, Iterable):
             return
         audios = list(audios)
+        if not audios:
+            return
         tensors = {
             key: value
             for key in self._get_modality_field_names("audio")
@@ -850,9 +937,12 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
     ) -> Sequence[PromptUpdate]:
         """Replace each modality's placeholder token with the token ids that item's
         replacement text encodes to, marking which of them hold embeddings."""
-        updates = []
+        updates = list[PromptUpdate]()
         for modality, items in out_mm_kwargs.items():
-            target = self.info._get_placeholder_ids(modality)
+            targets = [self.info._get_prompt_target(modality)]
+            # Tried after the template's, for prompts without its wrapper
+            if (bare := self.info._get_placeholder_ids(modality)) != targets[0]:
+                targets.append(bare)
             placeholder_id = self.info._get_placeholder_id(modality)
             # Popped so they are neither cached nor sent to the model; the updates
             # they produce are cached alongside the item instead
@@ -865,12 +955,13 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
                         ids.tolist(), _get_embed_token_id(ids, placeholder_id)
                     )
                 )
-            updates.append(
+            updates.extend(
                 PromptReplacement(
                     modality=modality,
                     target=target,
                     replacement=replacements.__getitem__,
                 )
+                for target in targets
             )
         return updates
 
@@ -928,6 +1019,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         self,
         hf_inputs: "BatchFeature",
         mm_data: Mapping[str, object],
+        mm_kwargs: Mapping[str, object],
         num_images: int,
     ) -> torch.Tensor:
         """How many rows of the image fields belong to each image.
@@ -937,7 +1029,9 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         """
         if (grid := hf_inputs.get("image_grid_thw")) is not None:
             num_patches = grid.prod(-1)
-        elif (counts := self._get_num_patches_per_image(mm_data)) is not None:
+        elif (
+            counts := self._get_num_patches_per_image(mm_data, mm_kwargs)
+        ) is not None:
             num_patches = torch.tensor(counts)
         else:
             num_patches = torch.ones(num_images, dtype=torch.long)
@@ -958,16 +1052,20 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         return num_patches
 
     def _get_num_patches_per_image(
-        self, mm_data: Mapping[str, object]
+        self, mm_data: Mapping[str, object], mm_kwargs: Mapping[str, object]
     ) -> list[int] | None:
         """Ask the HF processor how many rows of image data each image produces."""
-        images = mm_data.get("images")
-        if not isinstance(images, Iterable) or not images:
+        if not isinstance(images := mm_data.get("images"), Iterable):
             return None
+        images = list(images)
+        if not images:
+            return None
+        if mm_kwargs:
+            Base.check_version("5.23.0", "per-request image processor kwargs")
         try:
             sizes = [(image.height, image.width) for image in images]
             mm_tokens = self.info.get_hf_processor()._get_num_multimodal_tokens(
-                image_sizes=sizes, **self.info.ctx.get_merged_mm_kwargs({})
+                image_sizes=sizes, **self.info.ctx.get_merged_mm_kwargs(mm_kwargs)
             )
             return list(mm_tokens["num_image_patches"])
         except (AttributeError, KeyError, TypeError):
@@ -978,6 +1076,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         mm_items: MultiModalDataItems,
         hf_kwargs: Mapping[str, object],
     ) -> "BatchFeature":
+        request_kwargs = hf_kwargs
         hf_data, hf_kwargs, passthrough_data = self._get_hf_mm_inputs(
             mm_items, hf_kwargs
         )
@@ -1102,7 +1201,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             )
             if modality == "image":
                 hf_inputs["num_image_patches"] = self._get_num_image_patches(
-                    hf_inputs, hf_data, len(seqs)
+                    hf_inputs, hf_data, request_kwargs, len(seqs)
+                )
+                hf_inputs["num_image_tokens"] = _count_embed_tokens(
+                    seqs, self.info._get_placeholder_id("image")
                 )
             elif modality == "audio":
                 hf_inputs["num_audio_tokens"] = _count_embed_tokens(
@@ -1316,42 +1418,6 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
                 stack.enter_context(tower)
             yield
 
-    def _decorate_for_torch_compile(self):
-        """Decorate the model's decoder and encoder classes to indicate to vLLM
-        that they support torch compile if `can_enable_torch_compile` and
-        `should_torch_compile_mm_encoder` are True respectively.
-        """
-        super()._decorate_for_torch_compile()
-        # Decorate the encoder model classes to support torch compile if needed
-        if self.compilation_config.compile_mm_encoder:
-            encoder_classes = self._pre_trained_model_classes.encoders
-            if not encoder_classes:
-                raise ValueError(
-                    "Unable to infer any encoder classes from the model. "
-                    "You must either: update the model so that "
-                    "https://huggingface.co/docs/transformers/en/main_classes/model#transformers.PreTrainedModel.get_encoder"
-                    " can detect the encoders correctly, or remove "
-                    "'compile_mm_encoder'."
-                )
-            logger.warning_once(
-                "Multimodal encoder compilation with the Transformers modeling backend "
-                "is an experimental feature. It relies on:\n"
-                "- The encoder being torch compilable.\n"
-                "- The encoder's non-tensor inputs being type hinted, because "
-                "unannotated inputs are assumed to be tensors.\n"
-                "- The 0-th dimension of all tensor inputs to the encoder being the "
-                "dynamic dimension (e.g. sequence length, number of patches).\n"
-                "Please report any issues you encounter to help us improve it."
-            )
-            # One encoder can serve several modalities, and must only be decorated once
-            for encoder_cls in dict.fromkeys(encoder_classes.values()):
-                self._decorate_cls_for_torch_compile(
-                    cls=encoder_cls,
-                    dynamic_arg_dims=infer_dynamic_arg_dims(encoder_cls),
-                    enable_if=should_torch_compile_mm_encoder,
-                    is_encoder=True,
-                )
-
     def get_language_model(self) -> torch.nn.Module:
         """Transformers modeling backend multimodal classes do not contain a separate
         vLLM language model class. Therefore, in order to return a language model vLLM
@@ -1364,7 +1430,7 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
         bases = [b for b in bases if b is not MultiModalMixin]
 
         class LanguageModel(*bases):  # type: ignore[misc]
-            # `reserve_aux_intermediate_tensor_slots` needs `config.hidden_size`
+            # `PPHandler.allocate_intermediate_tensors` needs `config.hidden_size`
             supports_aux_hidden_states_over_pp = False
 
             def __init__(self, multimodal_model):
@@ -1385,8 +1451,11 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
         )
 
     def _split_embeddings(
-        self, embeddings: torch.Tensor, split_sizes: list[int]
+        self, embeddings: torch.Tensor | list[torch.Tensor], split_sizes: list[int]
     ) -> list[torch.Tensor]:
+        # `get_*_features` return one entry per item in Transformers >= 5.26
+        if not isinstance(embeddings, torch.Tensor):
+            embeddings = torch.cat(list(embeddings))
         total_expected = sum(split_sizes)
 
         # Flatten to 2D: [total_tokens, hidden_dim]
@@ -1431,6 +1500,12 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
 
         return list(torch.split(embeddings, token_split_sizes, dim=0))
 
+    def _get_modality_embeddings(self, modality: str) -> Callable[..., Any]:
+        # The flat `get_*_embeddings` return all items' rows in one tensor. Models
+        # without them (Transformers < 5.28) only have the `get_*_features`
+        names = (f"get_{modality}_embeddings", f"get_{modality}_features")
+        return getattr_iter(self.model, names)
+
     def _process_audio_input(self, **kwargs) -> list[torch.Tensor] | None:
         input_features: torch.Tensor | None = kwargs.pop("input_features", None)
         if input_features is None:
@@ -1456,7 +1531,7 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
                     else value
                     for key, value in kwargs.items()
                 }
-                audio_output = self.model.get_audio_features(
+                audio_output = self._get_modality_embeddings("audio")(
                     input_features, return_dict=True, **kwargs
                 )
             return self._split_embeddings(audio_output.pooler_output, split_sizes)
@@ -1466,7 +1541,7 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
         # padded to match another.
         embeddings: list[torch.Tensor] = []
         for index, features in enumerate(input_features):
-            audio_output = self.model.get_audio_features(
+            audio_output = self._get_modality_embeddings("audio")(
                 features.unsqueeze(0),
                 return_dict=True,
                 **self._select_item_kwargs(kwargs, index, len(input_features)),
@@ -1489,8 +1564,9 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
         if pixel_values is None:
             return None
 
+        kwargs.pop("num_image_patches")
         return self._process_vision_input(
-            "image", pixel_values, kwargs.pop("num_image_patches"), **kwargs
+            "image", pixel_values, kwargs.pop("num_image_tokens"), **kwargs
         )
 
     def _process_video_input(self, **kwargs) -> list[torch.Tensor] | None:
@@ -1502,18 +1578,19 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
 
         kwargs.pop("second_per_grid_ts", None)
         kwargs.pop("use_audio_in_video", None)
+        kwargs.pop("num_video_patches")
         return self._process_vision_input(
-            "video", pixel_values_videos, kwargs.pop("num_video_patches"), **kwargs
+            "video", pixel_values_videos, kwargs.pop("num_video_tokens"), **kwargs
         )
 
     def _process_vision_input(
         self,
         modality: str,
         pixel_values: torch.Tensor,
-        num_patches: torch.Tensor,
+        num_tokens: torch.Tensor,
         **kwargs,
     ) -> list[torch.Tensor]:
-        split_sizes = num_patches.flatten().tolist()
+        split_sizes = num_tokens.flatten().tolist()
         if isinstance(pixel_values, torch.Tensor):
             vision_embeddings = self._get_features(modality, pixel_values, **kwargs)
             if isinstance(vision_embeddings, torch.Tensor):
@@ -1521,9 +1598,7 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
             if len(vision_embeddings) == len(split_sizes):
                 return list(vision_embeddings)
             # Encoders which return one entry per batch row (Transformers >= 5.20.1)
-            return self._split_embeddings(
-                torch.cat(list(vision_embeddings)), split_sizes
-            )
+            return self._split_embeddings(vision_embeddings, split_sizes)
 
         # Items the processor left un-padded arrive as a list once their
         # shapes differ. Encode them one at a time so that none of them is
@@ -1535,9 +1610,6 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
                 item.unsqueeze(0),
                 **self._select_item_kwargs(kwargs, index, len(pixel_values)),
             )
-            # Encoders which return one entry per item return a single entry
-            if not isinstance(features, torch.Tensor):
-                features = torch.cat(list(features))
             embeddings.extend(self._split_embeddings(features, [split_sizes[index]]))
         return embeddings
 
@@ -1574,7 +1646,7 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
         # padding images via boolean-mask indexing, LlavaOnevision
         # branches on per-sample batch counts).
         with gpu_sync_allowed():
-            get_modality_features = getattr(self.model, f"get_{modality}_features")
+            get_modality_features = self._get_modality_embeddings(modality)
             features = get_modality_features(pixel_values, return_dict=True, **kwargs)
         embeddings = features.pooler_output
         if not self.deepstack_num_levels:
@@ -1582,7 +1654,7 @@ class MultiModalMixin(EncoderCudaGraphMixin, SupportsMultiModal, SupportsMRoPE, 
         # Carried alongside the embeddings so the encoder cache keeps them together
         if not (deepstack := getattr(features, "deepstack_features", None)):
             logger.warning_once(
-                "`get_%s_features` returned no `deepstack_features`, so DeepStack "
+                "The %s encoder returned no `deepstack_features`, so DeepStack "
                 "features will be ignored and outputs may be degraded.",
                 modality,
             )
