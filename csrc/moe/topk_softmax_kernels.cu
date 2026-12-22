@@ -751,7 +751,7 @@ void topkGatingLauncherHelper(const InputType* input, const bool* finished, floa
     const int num_cols, const int64_t row_stride)
 {
     if (num_rows == 0) {
-    return;
+        return;
     }
     static constexpr int BYTES_PER_LDG = MIN(MAX_BYTES_PER_LDG, sizeof(InputType) * EXPERTS);
     using Constants = detail::TopkConstants<EXPERTS, BYTES_PER_LDG, WARP_SIZE_PARAM, InputType>;
