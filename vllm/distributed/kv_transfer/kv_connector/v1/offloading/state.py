@@ -18,6 +18,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     RSWAManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
@@ -74,6 +75,13 @@ class GroupOffloadConfig(NamedTuple):
         return self.sliding_window_size_in_chunks is not None or issubclass(
             self.manager_cls, RSWAManager
         )
+
+    def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
+        """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
+        if not issubclass(self.manager_cls, DFlashSlidingWindowManager):
+            return None
+        reach = self.manager_cls.sliding_window_reach(self.manager_config)
+        return max(num_tokens - reach, 0) // self.tokens_per_chunk
 
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks

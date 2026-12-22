@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import ClassVar, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
@@ -63,6 +64,11 @@ class StoreJobSink(Protocol):
     def may_free_room(self) -> bool:
         """Whether a transfer or manager work is pending, so the tier may gain
         room for a declined drain."""
+        ...
+
+    @property
+    def write_candidate_block_ids(self) -> AbstractSet[int]:
+        """GPU block IDs that this step may overwrite."""
         ...
 
     def record_allocation_failure(self) -> None:
