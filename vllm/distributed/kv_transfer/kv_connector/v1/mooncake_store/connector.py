@@ -53,7 +53,7 @@ from .data import MooncakeStoreConnectorMetadata
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
 from .store_service import resolve_io_config
-from .worker import MooncakeStoreWorker, _is_mla_group
+from .worker import KVCacheMapping, MooncakeStoreWorker, _is_mla_group
 
 
 class MooncakeStoreKVEvents(KVConnectorKVEvents):
@@ -394,7 +394,7 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
             return None
         return self.connector_worker.get_mem_pool_context()
 
-    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+    def register_kv_caches(self, kv_caches: KVCacheMapping):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
 
