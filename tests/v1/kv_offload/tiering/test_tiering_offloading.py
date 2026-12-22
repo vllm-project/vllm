@@ -81,6 +81,7 @@ from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    JobKind,
     TieringOffloadingManager,
     TieringTransferJob,
 )
@@ -300,7 +301,7 @@ def test_deferred_tier_promotion_waits_for_reset_flush(
                 0,
                 seed,
                 keys,
-                is_promotion=False,
+                kind=JobKind.STORE,
                 chunk_ids=np.array([0], dtype=np.int32),
             )
         )
@@ -588,7 +589,7 @@ def _make_deferred_promotion_job(alloc_fn, keys=None):
     if keys is None:
         keys = to_keys([1, 2])
     return TieringTransferJob(
-        is_promotion=True,
+        kind=JobKind.PROMOTION,
         job_id=1,
         req_context=_CTX,
         keys=keys,
@@ -658,7 +659,7 @@ class TestTieringTransferJobCascade:
         keys = to_keys([1])
         chunk_ids = np.array([0], dtype=np.int32)
         job = TieringTransferJob(
-            is_promotion=False,
+            kind=JobKind.STORE,
             job_id=1,
             req_context=_CTX,
             keys=keys,
@@ -829,7 +830,7 @@ class TestTieringOffloadingManager:
             return keys, np.array([0, 1], dtype=np.int32)
 
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=job_id,
             req_context=_CTX,
             keys=to_keys([1, 2]),
@@ -858,7 +859,7 @@ class TestTieringOffloadingManager:
             req_context=_CTX,
             keys=to_keys([1, 2]),
             alloc_fn=lambda keys, _positions, ctx: None,
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
         )
         self.manager._register_job(job, 0)
         failed = JobResult(job_id=job.job_id, success=False)
@@ -878,7 +879,7 @@ class TestTieringOffloadingManager:
             req_context=_CTX,
             keys=to_keys([1, 2]),
             alloc_fn=lambda keys, _positions, ctx: None,
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
         )
         self.manager._register_job(job, 0)
 
@@ -912,7 +913,7 @@ class TestTieringOffloadingManager:
 
         positions = {to_keys([1])[0]: 16}
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=job_id,
             req_context=_CTX,
             keys=to_keys([1]),
@@ -2721,7 +2722,9 @@ class TestTieringOffloadingManager:
         self.secondary_tier1.chunks[secondary] = True
         self.manager._promotions_held = True
 
-        claim = self.manager._claim([resident, secondary], {}, _CTX, 0)
+        claim = self.manager._claim(
+            [resident, secondary], {}, _CTX, 0, kind=JobKind.SERVE
+        )
 
         assert claim.job is not None
         assert list(claim.job.keys) == [resident]
@@ -2742,8 +2745,8 @@ class TestTieringOffloadingManager:
         prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
         monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
 
-        first = self.manager._claim([chunk], {}, _CTX, 0)
-        second = self.manager._claim([chunk], {}, _CTX, 0)
+        first = self.manager._claim([chunk], {}, _CTX, 0, kind=JobKind.SERVE)
+        second = self.manager._claim([chunk], {}, _CTX, 0, kind=JobKind.SERVE)
 
         assert first.pending_keys == [chunk]
         assert second.pending_keys == [chunk]
@@ -2762,7 +2765,7 @@ class TestTieringOffloadingManager:
         for key in to_keys(range(70, 74)):
             assert self.primary_tier.prepare_write([key], {}, _CTX) is not None
 
-        claim = self.manager._claim([first, second], {}, _CTX, 0)
+        claim = self.manager._claim([first, second], {}, _CTX, 0, kind=JobKind.SERVE)
 
         assert claim.pending_keys == [first]
         assert claim.rejected_keys == [second]
@@ -2773,7 +2776,9 @@ class TestTieringOffloadingManager:
         prepare_write = MagicMock(wraps=self.primary_tier.prepare_write)
         monkeypatch.setattr(self.primary_tier, "prepare_write", prepare_write)
 
-        claim = self.manager._claim([chunk], {}, _CTX, 0, promote=False)
+        claim = self.manager._claim(
+            [chunk], {}, _CTX, 0, kind=JobKind.SERVE, promote=False
+        )
 
         assert claim.job is None
         assert claim.missing_keys == [chunk]
@@ -2802,7 +2807,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self.primary_tier.lookup(chunk, _CTX) is LookupResult.MISS
 
-        claim = self.manager._claim([chunk], {}, _CTX, 0)
+        claim = self.manager._claim([chunk], {}, _CTX, 0, kind=JobKind.SERVE)
 
         assert claim.rejected_keys == [chunk]
 
