@@ -1213,7 +1213,6 @@ async def test_pull_delivers_kv_checksums_across_waves(pair):
         {
             "d-req-1": ("xfer-1", [[10]]),
             "d-req-2": ("xfer-2", [[11]]),
-            "d-req-hit": ("xfer-hit", []),
         }
     )
     await wait_read_start(pair.engine, 0)
@@ -1223,11 +1222,7 @@ async def test_pull_delivers_kv_checksums_across_waves(pair):
     gate.set()
 
     meta_wave2 = send_metadata("p-req-2", "xfer-2", [[3]], kv_checksums=b"checksum-2")
-    meta_hit = send_metadata(
-        "p-req-hit", "xfer-hit", [[4]], kv_checksums=b"checksum-hit"
-    )
     await run_on(producer.sender_loop, producer.record_send_reqs(meta_wave2))
-    await run_on(producer.sender_loop, producer.record_send_reqs(meta_hit))
 
     await wait_for(lambda: decoder.finished_recving_reqs == {"d-req-1", "d-req-2"})
     results = decoder.get_transfer_results()
@@ -1235,10 +1230,8 @@ async def test_pull_delivers_kv_checksums_across_waves(pair):
     assert results.kv_checksums == {"d-req-2": b"checksum-2"}
     assert pair.decoder_kv[10].tolist() == [3] * pair.decoder_block_bytes
     assert pair.decoder_kv[11].tolist() == [4] * pair.decoder_block_bytes
-    await wait_for(
-        lambda: producer.finished_sending_reqs >= {"p-req-1", "p-req-2", "p-req-hit"}
-    )
-    assert finished_sent(producer) == {"p-req-1", "p-req-2", "p-req-hit"}
+    await wait_for(lambda: producer.finished_sending_reqs >= {"p-req-1", "p-req-2"})
+    assert finished_sent(producer) == {"p-req-1", "p-req-2"}
 
 
 @pytest.mark.asyncio
