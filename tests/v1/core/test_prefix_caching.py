@@ -82,6 +82,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpecKind,
     MambaSpec,
     MLAAttentionSpec,
+    get_kv_quant_mode,
 )
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -230,8 +231,9 @@ def make_hisparse_kv_cache_config(
     num_device_groups: int = 1,
     mla_spec: MLAAttentionSpec | None = None,
 ) -> KVCacheConfig:
+    block_size = mla_spec.block_size if mla_spec else HISPARSE_BLOCK_SIZE
     source_spec = AttentionSpec(
-        block_size=HISPARSE_BLOCK_SIZE,
+        block_size=block_size,
         num_kv_heads=1,
         head_size=1,
         dtype=torch.float32,
@@ -250,11 +252,11 @@ def make_hisparse_kv_cache_config(
             role=KVCacheGroupRole.HISPARSE_INDEXER,
         ),
     ]
-    page_size = mla_spec.page_size_bytes if mla_spec else HISPARSE_BLOCK_SIZE * 4
-    device_spec = HiSparsePageSpec(block_size=HISPARSE_BLOCK_SIZE, page_size=page_size)
+    page_size = mla_spec.page_size_bytes if mla_spec else block_size * 4
+    device_spec = HiSparsePageSpec(block_size=block_size, page_size=page_size)
     hot_spec = (
         HiSparseHotPageSpec(
-            block_size=HISPARSE_BLOCK_SIZE,
+            block_size=block_size,
             page_size=page_size,
             block_stride_alignment=mla_spec.block_stride_alignment,
         )
@@ -315,7 +317,7 @@ def make_hisparse_kv_cache_manager(
         max_model_len=max_model_len,
         max_in_flight_tokens=max_in_flight_tokens,
         enable_caching=enable_caching,
-        hash_block_size=HISPARSE_BLOCK_SIZE,
+        hash_block_size=config.kv_cache_groups[0].block_size,
         num_reprefillable_tokens=num_reprefillable_tokens,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
     )
@@ -2371,40 +2373,42 @@ def test_hisparse_deferred_free_drops_gpu_copy_index():
 @pytest.mark.parametrize(
     "cache_dtype,row_bytes",
     [
-        ("bf16", 1152),
+        pytest.param("auto", 1152, id="bf16"),
         ("fp8_ds_mla", 656),
-        # Exercise SM100 layout metadata only, without running a CUDA kernel.
-        ("nvfp4_ds_mla", 352),
+        # NVFP4 FlashMLA requires SM100. Only layout metadata is exercised here.
+        pytest.param("nvfp4_ds_mla", 352, id="nvfp4_ds_mla-layout-only"),
     ],
 )
 def test_hisparse_deferred_free_preserves_shared_gpu_copies(cache_dtype, row_bytes):
     """Dropping the lookup must not evict a live request's resident pages."""
+    block_size = 64
     spec = MLAAttentionSpec(
-        block_size=HISPARSE_BLOCK_SIZE,
+        block_size=block_size,
         num_kv_heads=1,
         head_size=576,
-        dtype=torch.bfloat16 if cache_dtype == "bf16" else torch.uint8,
-        cache_dtype_str="auto" if cache_dtype == "bf16" else cache_dtype,
+        dtype=torch.bfloat16 if cache_dtype == "auto" else torch.uint8,
+        cache_dtype_str=cache_dtype,
+        kv_quant_mode=get_kv_quant_mode(cache_dtype),
         state_content_bytes=DS_MLA_STATE_CONTENT_BYTES.get(cache_dtype),
         block_stride_alignment=row_bytes,
     )
     manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True, mla_spec=spec)
     groups = manager.kv_cache_config.kv_cache_groups
-    assert groups[2].page_size_bytes == HISPARSE_BLOCK_SIZE * row_bytes
+    assert groups[2].page_size_bytes == block_size * row_bytes
     assert groups[3].kv_cache_specs["hot"].get_block_stride_alignment() == row_bytes
     host_pool = get_hisparse_coordinator(manager).get_host_block_pool()
     assert host_pool is not None
     initial_host_free = host_pool.get_num_free_blocks()
     initial_gpu_free = manager.block_pool.get_num_free_blocks()
     # Keep the shared page in the active tail so both requests pin it.
-    tokens = list(range(2 * HISPARSE_BLOCK_SIZE))
-    original = make_request("original", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    tokens = list(range(2 * block_size))
+    original = make_request("original", tokens, block_size, sha256)
     assert _allocate_scheduled(manager, original, num_new_tokens=len(tokens))
     _publish_hisparse_pages(manager)
 
-    shared = make_request("shared", tokens, HISPARSE_BLOCK_SIZE, sha256)
+    shared = make_request("shared", tokens, block_size, sha256)
     computed, num_computed, _ = manager.get_computed_blocks(shared)
-    assert num_computed == HISPARSE_BLOCK_SIZE
+    assert num_computed == block_size
     assert _allocate_scheduled(
         manager,
         shared,
@@ -2429,6 +2433,50 @@ def test_hisparse_deferred_free_preserves_shared_gpu_copies(cache_dtype, row_byt
     manager.free(shared)
     assert block.ref_cnt == 0
     assert manager.block_pool.get_num_free_blocks() == initial_gpu_free
+    assert host_pool.get_num_free_blocks() == initial_host_free
+
+
+def test_hisparse_deferred_free_with_released_and_pinned_pages():
+    """Drain only the pinned tail while a second reader keeps the first page."""
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    coordinator = get_hisparse_coordinator(manager)
+    host_pool = coordinator.get_host_block_pool()
+    assert host_pool is not None
+    initial_host_free = host_pool.get_num_free_blocks()
+    initial_free = manager.block_pool.get_num_free_blocks()
+    size = HISPARSE_BLOCK_SIZE
+    tokens = list(range(4 * size))
+    original = make_request("original", tokens, size, sha256)
+    assert _allocate_scheduled(manager, original, len(tokens))
+    _publish_hisparse_pages(manager)
+    pages = list(manager.get_blocks("original").blocks[2])
+
+    reader = make_request("reader", tokens[: 2 * size], size, sha256)
+    computed, hit, _ = manager.get_computed_blocks(reader)
+    assert hit == size
+    assert _allocate_scheduled(
+        manager, reader, size, num_new_computed_tokens=hit, new_computed_blocks=computed
+    )
+    assert _device_block_ids(manager, "reader")[0] == pages[0].block_id
+    for hot in coordinator.hot_managers:
+        hot.request_hot_buffer("original")
+        hot.allocate_new_blocks("original", len(tokens), len(tokens))
+    coordinator.update_residency("original")
+    state = coordinator.request_states["original"]
+    assert state.released_pages == {0, 1}
+    assert state.pinned_host_synced_pages == {2, 3}
+    assert [page.ref_cnt for page in pages] == [1, 0, 1, 1]
+
+    deferred = manager.pop_blocks_for_free(original)
+    assert [page.ref_cnt for page in pages] == [1, 0, 1, 1]
+    assert [sum(block is page for block in deferred) for page in pages] == [0, 0, 1, 1]
+    manager.free_blocks(deferred)
+    assert [page.ref_cnt for page in pages] == [1, 0, 0, 0]
+    assert _device_block_ids(manager, "reader")[0] == pages[0].block_id
+    _publish_hisparse_pages(manager)
+    manager.free(reader)
+    assert pages[0].ref_cnt == 0
+    assert manager.block_pool.get_num_free_blocks() == initial_free
     assert host_pool.get_num_free_blocks() == initial_host_free
 
 

@@ -233,18 +233,22 @@ def test_abort_defers_hybrid_prefill_checkpoint():
     position, block_id = output.mamba_prefill_checkpoints[1][request.request_id]
     assert position == 1088
     checkpoint = pool.blocks[block_id]
+    mamba = manager.get_blocks(request.request_id).blocks[1][-1]
+    assert not mamba.is_null and mamba is not checkpoint
+    assert mamba.ref_cnt == 1
     checkpoint_refs = checkpoint.ref_cnt
     assert checkpoint_refs > 0
     assert request.last_sched_seq > scheduler.processed_step_seq
     running_free = pool.get_num_free_blocks()
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
-    assert scheduler.deferred_frees
+    assert mamba.ref_cnt == 1
     assert pool.get_num_free_blocks() == running_free
     assert checkpoint.ref_cnt == checkpoint_refs
 
     scheduler.update_from_output(output, _make_model_runner_output(output))
     assert not scheduler.deferred_frees
     assert checkpoint.ref_cnt == 0
+    assert mamba.ref_cnt == 0
     assert pool.get_num_free_blocks() == initial_free
 
 
