@@ -270,6 +270,9 @@ class SchedulerStats:
 
     perf_stats: PerfStats | None = None
 
+    # Order snapshots of the same engine across frontend processes.
+    snapshot_time: float = field(default_factory=time.monotonic, compare=False)
+
 
 @dataclass(slots=True)
 class RequestStateStats:
