@@ -876,6 +876,13 @@ class Base(
                         f"Layer {i} uses `{layer_type}`, which the Transformers "
                         f"modeling backend does not support.{hint}"
                     )
+                logger.warning_once(
+                    "The Transformers modeling backend runs `%s` layers as full "
+                    "attention, which is the same up to %d tokens. `--max-model-len` "
+                    "can't be higher than that for this model.",
+                    layer_type,
+                    max_len,
+                )
 
             # `[i]` is the whole-model config unless the checkpoint is
             # heterogeneous, in which case it is this layer's own geometry.
