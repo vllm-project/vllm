@@ -279,6 +279,11 @@ class KVCacheSpec:
         return True
 
     @property
+    def requires_compact_kernel_pages(self) -> bool:
+        """Whether the kernel addresses cache pages with a fixed page stride."""
+        return False
+
+    @property
     def has_layer_views(self) -> bool:
         """Whether generic allocation creates per-layer cache views.
 

@@ -10,7 +10,7 @@ and three Inductor kernels copied verbatim from a compile cache of the model's
 blocks (the gated RMSNorm with its autotuned XBLOCK 8 / 2 warps, the clamped
 relu2, the static FP8 quant).
 
-CPU checks always; GPU checks (bitwise, CUDA graph == eager) on a GPU.
+CPU checks always; GPU checks need native NVFP4.
 """
 
 import pytest
@@ -18,6 +18,7 @@ import torch
 
 from vllm.models.nemotron_shortcut.nvidia import resid_fast as rf
 from vllm.models.nemotron_shortcut.nvidia import resid_quant as rq
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 H = 4096
@@ -434,26 +435,29 @@ def check_graph(ts=(6, 128, 1024, 3840)):
 
 
 # ----------------------------------------------------------------------------- timing
-cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+requires_nvfp4 = pytest.mark.skipif(
+    not current_platform.is_cuda() or not current_platform.has_device_capability(100),
+    reason="needs native NVFP4",
+)
 
 
 def _all_ok(d):
     return all(v == "ok" for v in d.values())
 
 
-@cuda
+@requires_nvfp4
 def test_resid_bitwise():
     d = check_resid((1, 6, 128, 129, 1024))
     assert _all_ok(d), {k: v for k, v in d.items() if v != "ok"}
 
 
-@cuda
+@requires_nvfp4
 def test_glue_bitwise():
     d = {**check_relu2((1, 6, 129, 1024)), **check_gnorm((1, 6, 129, 1024))}
     assert _all_ok(d), {k: v for k, v in d.items() if v != "ok"}
 
 
-@cuda
+@requires_nvfp4
 def test_graph_equals_eager():
     d = check_graph((6, 1024))
     assert _all_ok(d), {k: v for k, v in d.items() if v != "ok"}

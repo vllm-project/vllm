@@ -72,7 +72,6 @@ from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
     gdp_spec_first_split,
     metadata_cached,
 )
-from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -651,10 +650,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # the chunk that reaches it by running the recurrence in two calls cut
         # there (GdpCheckpointSplit), so the scheduler need not stop the
         # prefill at the block boundary.
-        # Hopper CAKE uses the scheduler's block-boundary checkpoints.
+        # The split prefill uses cuDNN. CAKE needs scheduler block boundaries.
         self._single_pass = (
             vllm_config.cache_config.enable_prefix_caching
-            and not current_platform.is_device_capability(90)
+            and not gdp_prefill_fast.uses_cake()
         )
         if self._single_pass:
             # Checkpoint offsets on the prefix-cache grid: whole blocks.

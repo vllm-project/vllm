@@ -34,7 +34,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.warmup.jit_warmup import VllmJitKernel
 from vllm.models.nemotron_shortcut.nvidia.mixed_fast import inplace_gatherv
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -110,10 +109,6 @@ class SdsaConfig:
     def decode(
         self, *, heads: int, drafts: int, kv_cache_dtype: str = "auto"
     ) -> DecodeCore:
-        if current_platform.is_device_capability(90):
-            if self.decode_core not in ("auto", "fa4"):
-                raise ValueError("Hopper SDSA requires FA4 for decode")
-            return "fa4"
         if kv_cache_dtype == "nvfp4":
             if self.decode_core not in ("auto", "token"):
                 raise ValueError("NVFP4 SDSA requires the token decode core")
@@ -141,10 +136,6 @@ class SdsaConfig:
         >>> config.prefill(heads=32, context=UNION_KEY_LIMIT + 1, rows=UNION_KEY_LIMIT)
         'token'
         """
-        if current_platform.is_device_capability(90):
-            if self.prefill_core not in ("auto", "fa4"):
-                raise ValueError("Hopper SDSA requires FA4 for prefill")
-            return "fa4"
         if kv_cache_dtype == "nvfp4":
             if self.prefill_core not in ("auto", "token"):
                 raise ValueError("NVFP4 SDSA requires the token prefill core")
@@ -159,9 +150,7 @@ class SdsaConfig:
 
     def fused(self, phase: Literal["decode", "prefill"]) -> bool | tuple[int, int]:
         rule = self.decode_fused if phase == "decode" else self.prefill_fused
-        if rule == "auto":
-            return phase == "prefill" and not current_platform.is_device_capability(90)
-        return rule
+        return phase == "prefill" if rule == "auto" else rule
 
 
 def get_indexer_cache_dtype(
@@ -185,7 +174,11 @@ def get_mtp_indexer_cache_dtype(
 
 
 def get_sdsa_config(
-    text_config: Any, kv_cache_dtype: str, k_proj: LinearBase
+    text_config: Any,
+    kv_cache_dtype: str,
+    k_proj: LinearBase,
+    *,
+    is_hopper: bool = False,
 ) -> SdsaConfig:
     """The one place that builds an SDSA layer's config, from the model's text
     config: K is `index_topk`, and the `sdsa_*` fields set the others, each
@@ -220,6 +213,25 @@ def get_sdsa_config(
             SdsaConfig.mtp_include_draft_tokens,
         ),
     )
+    if is_hopper:
+        if kv_cache_dtype not in ("auto", "bfloat16") or indexer_dtype != "bf16":
+            raise ValueError("Hopper SDSA requires BF16 K/V and BF16 indexer keys")
+        if sdsa_config.decode_core not in ("auto", "fa4"):
+            raise ValueError("Hopper SDSA requires FA4 for decode")
+        if sdsa_config.prefill_core not in ("auto", "fa4"):
+            raise ValueError("Hopper SDSA requires FA4 for prefill")
+        if sdsa_config.decode_fused not in (
+            "auto",
+            False,
+        ) or sdsa_config.prefill_fused not in ("auto", False):
+            raise ValueError("Hopper SDSA requires dense selection")
+        sdsa_config = dataclasses.replace(
+            sdsa_config,
+            decode_core="fa4",
+            prefill_core="fa4",
+            decode_fused=False,
+            prefill_fused=False,
+        )
     logger.info_once("SDSA: %s", sdsa_config, scope="global")
     return sdsa_config
 
@@ -476,6 +488,17 @@ def write_index_qk(
             FP8=keys.dtype == torch.float8_e4m3fn,
             FP8_MAX=E4M3_MAX,
             FP8_EPS=E4M3_SCALE_EPS,
+        )
+
+
+def validate_dense_prefill_budget(max_model_len: int) -> None:
+    """Require room for one dense prefill tile at the configured context limit."""
+    required_mb = cdiv(128 * 4 * round_up(max_model_len, 4), 1 << 20)
+    budget_mb = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+    if required_mb > budget_mb:
+        raise ValueError(
+            f"Hopper SDSA with max_model_len={max_model_len} needs "
+            f"VLLM_SPARSE_INDEXER_MAX_LOGITS_MB >= {required_mb} (got {budget_mb})"
         )
 
 

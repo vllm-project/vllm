@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm import envs
 from vllm.config import CompilationConfig, CompilationMode
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.models.nemotron_shortcut.nvidia.sdsa import (
@@ -17,6 +18,9 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa import (
 from vllm.models.nemotron_shortcut.nvidia.sdsa.attention import (
     SDSA_INDEXER_OP,
     _split_at_indexer,
+)
+from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
+    validate_dense_prefill_budget,
 )
 
 from ..configuration_nemotron4 import Nemotron4TextConfig as TextConfig
@@ -42,6 +46,48 @@ def test_sdsa_config_comes_from_the_model_config() -> None:
     assert get_sdsa_config(config, "auto", BF16_PROJ).indexer_dtype == "fp8"
     config = TextConfig(index_topk=2048, sdsa_indexer_dtype="bf16")
     assert get_sdsa_config(config, "nvfp4", BF16_PROJ).indexer_dtype == "bf16"
+
+
+def test_sdsa_hopper_resolves_auto_to_dense_fa4() -> None:
+    config = get_sdsa_config(
+        TextConfig(index_topk=512), "auto", BF16_PROJ, is_hopper=True
+    )
+    assert config == SdsaConfig(
+        top_k=512,
+        indexer_dtype="bf16",
+        decode_core="fa4",
+        prefill_core="fa4",
+        decode_fused=False,
+        prefill_fused=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("settings", "kv_dtype", "error"),
+    [
+        (dict(sdsa_indexer_dtype="nvfp4"), "auto", "BF16 K/V and BF16 indexer keys"),
+        ({}, "fp8", "BF16 K/V and BF16 indexer keys"),
+        (dict(sdsa_decode_core="token"), "auto", "FA4 for decode"),
+        (dict(sdsa_prefill_core="union"), "auto", "FA4 for prefill"),
+        (dict(sdsa_decode_fused=True), "auto", "dense selection"),
+        (dict(sdsa_prefill_fused=True), "auto", "dense selection"),
+    ],
+)
+def test_sdsa_hopper_rejects_unsupported_config(settings, kv_dtype, error) -> None:
+    with pytest.raises(ValueError, match=error):
+        get_sdsa_config(
+            TextConfig(index_topk=512, **settings), kv_dtype, BF16_PROJ, is_hopper=True
+        )
+
+
+def test_sdsa_hopper_requires_room_for_a_dense_prefill_tile(monkeypatch) -> None:
+    env_var = "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB"
+    monkeypatch.setattr(envs, env_var, 512)
+    validate_dense_prefill_budget(1048576)
+    with pytest.raises(ValueError, match=env_var + " >= 513"):
+        validate_dense_prefill_budget(1048577)
+    monkeypatch.setattr(envs, env_var, 513)
+    validate_dense_prefill_budget(1048577)
 
 
 @pytest.mark.parametrize("include_drafts", [None, False, True])

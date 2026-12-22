@@ -60,6 +60,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from . import resid_fast as _resid_fast
@@ -198,7 +199,10 @@ class NemotronShortcutSparseAttention(nn.Module):
         self.attn = SdsaAttention(
             num_heads=self.num_heads,
             sdsa_config=get_sdsa_config(
-                config, cache_config.cache_dtype, self.indexer["k_proj"]
+                config,
+                cache_config.cache_dtype,
+                self.indexer["k_proj"],
+                is_hopper=current_platform.is_device_capability(90),
             ),
             buffers=sdsa_buffers,
             cache_config=cache_config,

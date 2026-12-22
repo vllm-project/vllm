@@ -39,6 +39,7 @@ from vllm.models.nemotron_shortcut.nvidia.sdsa.prefill import (
     _sample_offsets,
     union_columns,
     union_group,
+    validate_dense_prefill_budget,
 )
 from vllm.models.nemotron_shortcut.nvidia.sdsa.sdsa_cache import (
     SdsaCoreSpec,
@@ -668,15 +669,15 @@ class SdsaAttentionBackend(AttentionBackend):
             spec = replace(
                 spec, state_content_bytes=2 * nvfp4_kv_cache_full_dim(spec.head_size)
             )
-        if cls.requires_compact_kernel_pages():
+        if current_platform.is_device_capability(90):
+            # FA4 on Hopper uses the per-token view of the packed cache.
             page_bytes = spec.copy_with_new_block_size(PAGE).page_size_bytes
-            spec = replace(spec, block_stride_alignment=page_bytes)
+            spec = replace(
+                spec,
+                block_stride_alignment=page_bytes,
+                compact_kernel_pages=True,
+            )
         return spec
-
-    @classmethod
-    def requires_compact_kernel_pages(cls) -> bool:
-        # FA4 on Hopper uses the per-token view of the packed cache.
-        return current_platform.is_device_capability(90)
 
     # Attention caches the K/V first, with SdsaAttentionImpl.do_kv_cache_update,
     # at SdsaPagesMetadata.slot_mapping.
@@ -923,22 +924,10 @@ class SdsaAttentionImpl(AttentionImpl):
         self.fp8_kv = is_quantized_kv_cache(kv_cache_dtype)
         self.nvfp4_kv = kv_cache_dtype == "nvfp4"
         self.sm90 = current_platform.is_device_capability(90)
-        if self.sm90:
-            if self.dcp_world_size > 1:
-                raise NotImplementedError(
-                    "Hopper SDSA does not support decode context parallelism"
-                )
-            if self.fp8_kv or sdsa_config.indexer_dtype != "bf16":
-                raise NotImplementedError(
-                    "Hopper SDSA requires BF16 K/V and BF16 indexer keys"
-                )
-            if (
-                sdsa_config.fused("decode") is not False
-                or sdsa_config.fused("prefill") is not False
-            ):
-                raise NotImplementedError("Hopper SDSA requires dense selection")
-            if sdsa_config.prefill_core not in ("auto", "fa4"):
-                raise ValueError("Hopper SDSA requires FA4 for prefill")
+        if self.sm90 and self.dcp_world_size > 1:
+            raise NotImplementedError(
+                "Hopper SDSA does not support decode context parallelism"
+            )
         if self.nvfp4_kv and not has_nvfp4_kv_conversion():
             raise NotImplementedError(
                 "SDSA with NVFP4 K/V needs FlashInfer's conversion by key position "
@@ -950,6 +939,8 @@ class SdsaAttentionImpl(AttentionImpl):
         self.indexer_name = indexer_name
         self.counter_bytes: int | None = None  # needs the device, known in forward
         vllm_config = get_current_vllm_config()
+        if self.sm90:
+            validate_dense_prefill_budget(vllm_config.model_config.max_model_len)
         drafts = vllm_config.num_speculative_tokens
         self.decode_core = sdsa_config.decode(
             heads=num_heads, drafts=drafts, kv_cache_dtype=kv_cache_dtype

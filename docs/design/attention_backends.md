@@ -105,13 +105,6 @@ vllm serve google/gemma-4-31B-it \
     --attention-backend TRITON_FLASHINFER
 ```
 
-### Nemotron Shortcut on Hopper
-
-Nemotron Shortcut supports BF16 weights, BF16 KV, and BF16 indexer keys on
-Hopper. Set `--kv-cache-dtype bfloat16` and use the default SDSA selectors
-and cores. The default indexer follows the KV cache dtype. Hopper SDSA
-supports tensor parallelism and requires decode context parallelism size 1.
-
 ### Manual Selection
 
 When you explicitly set a backend via `--attention-backend` or `AttentionConfig`:

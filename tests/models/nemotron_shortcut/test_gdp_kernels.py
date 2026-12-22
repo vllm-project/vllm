@@ -37,6 +37,9 @@ pytestmark = pytest.mark.skipif(
     or bool(missing_gdp_kernels()),
     reason="needs FlashInfer's GDP kernels on SM90 or SM10x",
 )
+requires_cudnn_gdp = pytest.mark.skipif(
+    gdp_prefill_fast.uses_cake(), reason="requires the cuDNN GDP prefill path"
+)
 KEY, VALUE = 128, 64  # the head widths the decode kernel serves
 
 
@@ -253,6 +256,7 @@ def test_prefill_kernel_matches_recurrence(lengths, heads):
 
 
 @multi_gpu_only(num_gpus=2)
+@requires_cudnn_gdp
 def test_prefill_replay_keeps_devices_apart():
     """Two GPUs in one process run a prefill of the same layout, each on its
     default stream, whose handle is 0 on every device. Each device records
@@ -306,6 +310,7 @@ def test_prefill_replay_keeps_devices_apart():
             assert gdp_prefill_fast.STATS["fast"] > before["fast"]
 
 
+@requires_cudnn_gdp
 def test_prefill_recording_leaves_other_threads_and_cudnn_alone(monkeypatch):
     """The prefill replay records a layout by wrapping cuDNN's shared plan
     functions for one FlashInfer call. Another thread's call of the same layout
@@ -395,6 +400,7 @@ def test_prefill_recording_leaves_other_threads_and_cudnn_alone(monkeypatch):
         assert "_record" not in getattr(function, "__qualname__", "")
 
 
+@requires_cudnn_gdp
 def test_prefill_replay_raises_on_a_call_it_cannot_map(monkeypatch):
     """A recorded call whose cuDNN launch reads an operand the replay does not
     pass raises; the layout does not stay on FlashInfer's call. Here the
@@ -566,6 +572,7 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
         ((2100, 2304, 2048), (1024, 0, 1984), False),
     ],
 )
+@requires_cudnn_gdp
 def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
     """Match both scheduler passes, including final states and checkpoints.
     The two calls must match exactly. The whole-row path uses a different
