@@ -849,6 +849,7 @@ def _fused_kv_compress_norm_rope_insert_indexer_attn(
     SCALE_DIM: tl.constexpr,  # 4 for indexer (1 float32)
     KV_BLOCK_STRIDE: tl.constexpr,
     MX_SCALE: tl.constexpr,  # store the scale as 4 packed UE8M0 bytes
+    DROP_NEG_ZERO: tl.constexpr = False,  # store -0 (0x80) as +0
 ):
     """Fused compress → RMSNorm → RoPE → FP8 quant → store.
 
@@ -980,6 +981,8 @@ def _fused_kv_compress_norm_rope_insert_indexer_attn(
     x_clamped = tl.clamp(x_scaled, -FP8_MAX, FP8_MAX)
     x_fp8 = x_clamped.to(tl.float8e4nv)
     x_uint8 = x_fp8.to(tl.uint8, bitcast=True)
+    if DROP_NEG_ZERO:
+        x_uint8 = tl.where(x_uint8 == 0x80, tl.zeros_like(x_uint8), x_uint8)
 
     tl.store(fp8_ptr + block, x_uint8, mask=mask)
 
@@ -1038,6 +1041,7 @@ def _fused_kv_compress_norm_rope_insert_indexer_mxfp4_attn(
     SCALE_DIM: tl.constexpr,  # HEAD_SIZE // QUANT_BLOCK = 4 ue8m0 bytes/token
     KV_BLOCK_STRIDE: tl.constexpr,
     MX_SCALE: tl.constexpr,  # unused for MXFP4 (kept for signature parity)
+    DROP_NEG_ZERO: tl.constexpr = False,  # unused for MXFP4 (signature parity)
 ):
     """Fused compress → RMSNorm → RoPE → MXFP4 quant → store.
 
@@ -1419,6 +1423,8 @@ class FusedKVCompressNormRopeInsertIndexerTritonKernel(
             SCALE_DIM=scale_dim,
             KV_BLOCK_STRIDE=kv_cache.stride(0),
             MX_SCALE=not use_fp4_cache and mqa_logits_use_mx_scales(),
+            # FNUZ readers (gfx942) decode OCP -0 (0x80) as NaN; store +0.
+            DROP_NEG_ZERO=current_platform.is_fp8_fnuz(),
             num_warps=1,
             **pdl_kwargs,
         )
