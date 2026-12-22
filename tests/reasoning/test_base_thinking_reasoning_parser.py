@@ -485,3 +485,17 @@ class TestBaseThinkingReasoningParserEdgeCases:
         assert delta_no_start is not None
         assert delta_no_start.content == f"Use {parser.start_token} tag"
         assert delta_no_start.reasoning is None
+
+        # Separate post-reasoning deltas: literal <think> followed by lone </think>
+        prev_after_literal_start = [s, 10, e, 11, s]
+        delta_after_literal_start = parser.extract_reasoning_streaming(
+            previous_text=f"{parser.start_token}plan{parser.end_token}Use {parser.start_token}",
+            current_text=f"{parser.start_token}plan{parser.end_token}Use {parser.start_token}{parser.end_token}",
+            delta_text=parser.end_token,
+            previous_token_ids=prev_after_literal_start,
+            current_token_ids=[*prev_after_literal_start, e],
+            delta_token_ids=[e],
+        )
+        assert delta_after_literal_start is not None
+        assert delta_after_literal_start.content == parser.end_token
+        assert delta_after_literal_start.reasoning is None
