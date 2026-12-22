@@ -260,8 +260,6 @@ class HYV4MLAAttention(nn.Module):
     Main reference: the DeepSeek-V2 paper and the FlashInfer implementation
     (https://arxiv.org/abs/2405.04434). HY V4 additionally supports an output
     gate (`gated_mla`) and a per-head learnable attention sink.
-
-    The sink is applied by the backend that `_resolve_sink_backend` selects.
     """
 
     def __init__(

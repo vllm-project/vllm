@@ -179,8 +179,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
 
 
 class HYV4FlashMLASparseBackend(FlashMLASparseBackend):
-    """Keeps the parent's name, metadata and builder; only the impl class differs.
-    See the module docstring for why the name is reused."""
+    """Keeps the parent's name on purpose, see the module docstring."""
 
     @staticmethod
     def get_impl_cls() -> type[HYV4FlashMLASparseImpl]:
