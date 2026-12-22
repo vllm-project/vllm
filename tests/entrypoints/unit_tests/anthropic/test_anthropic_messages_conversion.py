@@ -1546,7 +1546,7 @@ class TestDetectMergeInlineSystem:
             ("deepseek-ai/DeepSeek-V4.1-Flash", False),
             # Appends inline system text to the preceding user turn (#46710).
             ("deepseek-ai/DeepSeek-V4-Flash", True),
-            # Puts a trailing system message after the generation prompt.
+            # Appends inline system text to the preceding user turn.
             ("deepseek-ai/DeepSeek-V3.2-Exp", True),
         ],
     )

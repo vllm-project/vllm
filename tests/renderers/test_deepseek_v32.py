@@ -113,3 +113,51 @@ def test_continue_final_message_through_chat_request():
 
     assert prompt.endswith("<｜Assistant｜><think>Let me consider ")
     assert "<｜end▁of▁sentence｜>" not in prompt
+
+
+USER = {"role": "user", "content": "Hi"}
+NOTE = {"role": "system", "content": "NOTE"}
+TOOL_ROUND = [
+    USER,
+    {
+        "role": "assistant",
+        "reasoning": "Look it up.",
+        "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}] * 2,
+    },
+    {"role": "tool", "content": "RESULT"},
+    {"role": "tool", "content": "RESULT"},
+]
+
+
+@pytest.mark.parametrize(
+    ("messages", "expected_end"),
+    [
+        ([USER, NOTE], "<｜User｜>HiNOTE<｜Assistant｜><think>"),
+        ([USER, NOTE, NOTE], "<｜User｜>HiNOTENOTE<｜Assistant｜><think>"),
+        (
+            [USER, NOTE, {"role": "assistant", "content": "Hello!"}, USER],
+            (
+                "<｜User｜>HiNOTE<｜Assistant｜></think>Hello!<｜end▁of▁sentence｜>"
+                "<｜User｜>Hi<｜Assistant｜><think>"
+            ),
+        ),
+        ([*TOOL_ROUND, NOTE], "\n</function_results>NOTE\n\n<think>"),
+        (
+            [*TOOL_ROUND, NOTE, USER],
+            "\n</function_results>NOTE\n\n</think><｜User｜>Hi<｜Assistant｜><think>",
+        ),
+        (
+            [USER, NOTE, USER],
+            "HiNOTE<｜Assistant｜></think><｜User｜>Hi<｜Assistant｜><think>",
+        ),
+        ([NOTE], "<｜begin▁of▁sentence｜>NOTE<｜Assistant｜><think>"),
+    ],
+)
+def test_system_turn_renders_before_the_assistant_transition(messages, expected_end):
+    assert render(messages, thinking=True).endswith(expected_end)
+
+
+def test_trailing_system_turn_honors_add_generation_prompt_false():
+    prompt = render([USER, NOTE], thinking=True, add_generation_prompt=False)
+
+    assert prompt == "<｜begin▁of▁sentence｜><｜User｜>HiNOTE"

@@ -399,6 +399,73 @@ fn user_then_assistant_still_writes_suffix_without_generation_prompt() {
 }
 
 #[test]
+fn system_turn_renders_before_the_assistant_transition() {
+    let user = || ChatMessage::user("Hi");
+    let note = || ChatMessage::system("NOTE");
+    let tool_call = |id: &str| {
+        AssistantContentBlock::ToolCall(AssistantToolCall {
+            id: id.to_string(),
+            name: "f".to_string(),
+            arguments: "{}".to_string(),
+        })
+    };
+    let tool_round = || {
+        vec![
+            user(),
+            ChatMessage::assistant_blocks(vec![tool_call("call_1"), tool_call("call_2")]),
+            ChatMessage::tool_response("RESULT", "call_1"),
+            ChatMessage::tool_response("RESULT", "call_2"),
+        ]
+    };
+    for (messages, expected_end) in [
+        (
+            vec![user(), note()],
+            "<｜User｜>HiNOTE<｜Assistant｜><think>",
+        ),
+        (
+            vec![user(), note(), note()],
+            "<｜User｜>HiNOTENOTE<｜Assistant｜><think>",
+        ),
+        (
+            vec![
+                user(),
+                note(),
+                ChatMessage::assistant_text("Hello!"),
+                user(),
+            ],
+            "<｜User｜>HiNOTE<｜Assistant｜></think>Hello!<｜end▁of▁sentence｜><｜User｜>Hi<｜Assistant｜><think>",
+        ),
+        (
+            [tool_round(), vec![note()]].concat(),
+            "\n</function_results>NOTE\n\n<think>",
+        ),
+        (
+            [tool_round(), vec![note(), user()]].concat(),
+            "\n</function_results>NOTE\n\n</think><｜User｜>Hi<｜Assistant｜><think>",
+        ),
+        (
+            vec![user(), note(), user()],
+            "HiNOTE<｜Assistant｜></think><｜User｜>Hi<｜Assistant｜><think>",
+        ),
+        (
+            vec![note()],
+            "<｜begin▁of▁sentence｜>NOTE<｜Assistant｜><think>",
+        ),
+    ] {
+        let rendered = render_request(&thinking_request(messages));
+        assert!(rendered.ends_with(expected_end), "{rendered}");
+    }
+}
+
+#[test]
+fn trailing_system_turn_omits_generation_prompt_when_disabled() {
+    let mut request = thinking_request(vec![ChatMessage::user("Hi"), ChatMessage::system("NOTE")]);
+    request.chat_options.generation_prompt_mode = GenerationPromptMode::NoGenerationPrompt;
+
+    expect!["<｜begin▁of▁sentence｜><｜User｜>HiNOTE"].assert_eq(&render_request(&request));
+}
+
+#[test]
 fn continue_final_assistant_omits_final_eos() {
     let mut request = ChatRequest {
         messages: vec![
@@ -575,10 +642,10 @@ fn tool_declaration_text_follows_its_role() {
         format!("{before}{{tools}}{after}")
     };
     expect![[r#"
-        <｜Assistant｜></think>policy
+        policy
 
         {tools}
-    "#]]
+        <｜Assistant｜></think>"#]]
     .assert_eq(&after_user(Some(OperatorRole::System)));
     expect![[r#"
         <｜Assistant｜></think><｜User｜>

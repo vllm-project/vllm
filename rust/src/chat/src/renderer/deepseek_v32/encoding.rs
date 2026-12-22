@@ -24,7 +24,6 @@ use crate::{AssistantContentBlock, AssistantMessageExt, AssistantToolCall};
 
 const BOS_TOKEN: &str = "<｜begin▁of▁sentence｜>";
 const EOS_TOKEN: &str = "<｜end▁of▁sentence｜>";
-const THINKING_START_TOKEN: &str = "<think>";
 const THINKING_END_TOKEN: &str = "</think>";
 const DSML_TOKEN: &str = "｜DSML｜";
 
@@ -72,8 +71,16 @@ pub(super) fn render_request(
         render_system_message(&mut prompt, None, initial_tools)?;
     }
 
+    let last_turn_index =
+        request.messages.iter().rposition(|message| message.role() != ChatRole::System);
+    let mut transition = "";
     for (message_index, message) in request.messages.iter().enumerate() {
-        render_message(
+        // A system turn stays on the input side of the pending transition.
+        let is_system = message.role() == ChatRole::System;
+        if !is_system {
+            prompt.push_str(transition);
+        }
+        let message_transition = render_message(
             &mut prompt,
             request.messages.as_slice(),
             &request.tool_context,
@@ -85,9 +92,13 @@ pub(super) fn render_request(
             thinking_mode,
             drop_thinking,
             continue_final_message,
-            add_generation_prompt,
+            add_generation_prompt || Some(message_index) < last_turn_index,
         )?;
+        if !is_system || transition.is_empty() {
+            transition = message_transition;
+        }
     }
+    prompt.push_str(transition);
 
     Ok(prompt)
 }
@@ -106,6 +117,7 @@ fn find_last_user_render_index(messages: &[ChatMessage], render_offset: isize) -
 
 /// Render one real request message, using `render_offset` to account for any
 /// synthetic tool-only system turn that was already emitted before the loop.
+/// Returns the transition to the turn that follows it.
 fn render_message(
     out: &mut String,
     messages: &[ChatMessage],
@@ -119,12 +131,21 @@ fn render_message(
     drop_thinking: bool,
     continue_final_message: bool,
     add_generation_prompt: bool,
-) -> Result<()> {
+) -> Result<&'static str> {
     let render_index = message_index as isize + render_offset;
     let opens_thinking = render_index == last_user_render_index;
     let after_last_user_turn = render_index > last_user_render_index;
     let after_or_at_last_user_turn = render_index >= last_user_render_index;
-    let add_generation_prompt = message_index + 1 != messages.len() || add_generation_prompt;
+    let user_transition = if add_generation_prompt {
+        assistant_transition(thinking_mode == ThinkingMode::Thinking && opens_thinking)
+    } else {
+        ""
+    };
+    let system_transition = if add_generation_prompt && message_index + 1 == messages.len() {
+        assistant_transition(thinking_mode == ThinkingMode::Thinking)
+    } else {
+        ""
+    };
 
     // V3.2 has no form of a tool reference: it is written as the tool's
     // schema line.
@@ -133,14 +154,14 @@ fn render_message(
             out,
             Some(&content.tool_references_as_schema_lines(tool_context)),
             &[],
-        ),
+        )
+        .map(|()| system_transition),
         ChatMessage::Developer { content } => render_developer_message(
             out,
             &content.tool_references_as_schema_lines(tool_context),
             &[],
-            thinking_mode == ThinkingMode::Thinking && opens_thinking,
-            add_generation_prompt,
-        ),
+        )
+        .map(|()| user_transition),
         // A system turn and a developer turn each carry tools. Without text,
         // a declaration is a developer turn.
         ChatMessage::ToolDeclaration {
@@ -154,7 +175,8 @@ fn render_message(
             out,
             Some(&content.tool_references_as_schema_lines(tool_context)),
             tools,
-        ),
+        )
+        .map(|()| system_transition),
         ChatMessage::ToolDeclaration { tools, text } => {
             let empty = ChatContent::Text(String::new());
             let content = text.as_ref().map_or(&empty, |text| &text.content);
@@ -162,16 +184,14 @@ fn render_message(
                 out,
                 &content.tool_references_as_schema_lines(tool_context),
                 tools,
-                thinking_mode == ThinkingMode::Thinking && opens_thinking,
-                add_generation_prompt,
             )
+            .map(|()| user_transition)
         }
-        ChatMessage::User { content } => render_user_message(
-            out,
-            &content.tool_references_as_schema_lines(tool_context),
-            thinking_mode == ThinkingMode::Thinking && opens_thinking,
-            add_generation_prompt,
-        ),
+        ChatMessage::User { content } => {
+            out.push_str("<｜User｜>");
+            write_chat_content(out, &content.tool_references_as_schema_lines(tool_context))
+                .map(|()| user_transition)
+        }
         ChatMessage::Assistant { content } => render_assistant_message(
             out,
             thinking_mode == ThinkingMode::Thinking && after_last_user_turn,
@@ -183,7 +203,8 @@ fn render_message(
                 drop_thinking,
             ),
             continue_final_message && message_index + 1 == messages.len(),
-        ),
+        )
+        .map(|()| ""),
         ChatMessage::ToolResponse { content, .. } => render_tool_message(
             out,
             messages,
@@ -239,8 +260,6 @@ fn render_developer_message(
     out: &mut String,
     content: &ChatContent,
     tools: &[ChatTool],
-    opens_thinking: bool,
-    add_generation_prompt: bool,
 ) -> Result<()> {
     if content.is_empty() && tools.is_empty() {
         bail_invalid_messages!("invalid DeepSeek V3.2 developer message: empty content");
@@ -252,36 +271,15 @@ fn render_developer_message(
         render_tools(out, tools)?;
     }
     out.push_str("\n\n# The user's message is: ");
-    write_chat_content(out, content)?;
-    write_user_like_suffix(out, opens_thinking, add_generation_prompt);
-    Ok(())
+    write_chat_content(out, content)
 }
 
-/// Plain user turns share the same wrapper shape as developer turns without the
-/// developer-specific preamble.
-fn render_user_message(
-    out: &mut String,
-    content: &ChatContent,
-    opens_thinking: bool,
-    add_generation_prompt: bool,
-) -> Result<()> {
-    out.push_str("<｜User｜>");
-    write_chat_content(out, content)?;
-    write_user_like_suffix(out, opens_thinking, add_generation_prompt);
-    Ok(())
-}
-
-/// Shared trailing wrapper used by both real user turns and native developer
-/// turns after their content has already been written.
-fn write_user_like_suffix(out: &mut String, opens_thinking: bool, add_generation_prompt: bool) {
-    if !add_generation_prompt {
-        return;
-    }
-    out.push_str("<｜Assistant｜>");
+/// Hand the conversation over to the assistant.
+fn assistant_transition(opens_thinking: bool) -> &'static str {
     if opens_thinking {
-        out.push_str(THINKING_START_TOKEN);
+        "<｜Assistant｜><think>"
     } else {
-        out.push_str(THINKING_END_TOKEN);
+        "<｜Assistant｜></think>"
     }
 }
 
@@ -294,10 +292,10 @@ fn render_tool_message(
     message_index: usize,
     resumes_thinking: bool,
     _content: &ChatContent,
-) -> Result<()> {
+) -> Result<&'static str> {
     let (block_start, block_end) = tool_response_block_bounds(messages, message_index);
-    if message_index != block_start {
-        return Ok(());
+    if message_index + 1 != block_end {
+        return Ok("");
     }
 
     let Some(prev_assistant_idx) = previous_assistant_actual_index(messages, block_start) else {
@@ -372,14 +370,11 @@ fn render_tool_message(
     }
 
     out.push_str("\n</function_results>");
-    out.push_str("\n\n");
-    if resumes_thinking {
-        out.push_str(THINKING_START_TOKEN);
+    Ok(if resumes_thinking {
+        "\n\n<think>"
     } else {
-        out.push_str(THINKING_END_TOKEN);
-    }
-
-    Ok(())
+        "\n\n</think>"
+    })
 }
 
 /// Return the contiguous tool-response block containing `actual_index`.
