@@ -56,13 +56,44 @@ def test_shared_draft_weights_and_checkpoint_errors():
     weight = torch.ones(1)
     with pytest.raises(ValueError, match="Duplicate.*norm.weight"):
         model.load_weights([("norm.weight", weight), ("model.norm.weight", weight)])
-    weights = _DraftWeights({"norm.weight": weight}, torch.device("cpu"))
+    assert model.load_weights([("model.norm.weight", weight)]) == {"norm.weight"}
+    weights = _DraftWeights(model._raw_state, torch.device("cpu"))
     with pytest.raises(ValueError, match="Unexpected.*norm.weight"):
         weights.check_complete()
     with pytest.raises(ValueError, match="Missing.*bridge.pfx_q"):
         weights["bridge.pfx_q.weight"]
     assert weights["norm.weight"] is weights["norm.weight"]
     weights.check_complete()
+
+
+@pytest.mark.parametrize("size", [1, 2, 4, 8, 16])
+def test_draft_weight_shards(size):
+    kv = torch.arange(32).view(2, 16)
+    k, v = torch.arange(16), torch.arange(32) + 100
+    gate = torch.arange(96).view(3, 32)
+    source = {"kv": kv, "gdn": torch.cat((k, v)), "gate": gate}
+    for rank in range(size):
+        raw = _DraftWeights(source, torch.device("cpu"), size, rank)
+        expected = kv if size == 1 else kv[rank * 2 // size].unsqueeze(0)
+        torch.testing.assert_close(raw.shard("kv", kv=True), expected)
+        torch.testing.assert_close(
+            raw.shard("gdn", widths=(16, 32)),
+            torch.cat((k.chunk(size)[rank], v.chunk(size)[rank])),
+        )
+        actual = raw.shard("gate", dim=1, widths=(16, 16))
+        left, right = gate.chunk(2, dim=1)
+        torch.testing.assert_close(
+            actual,
+            torch.cat((left.chunk(size, 1)[rank], right.chunk(size, 1)[rank]), dim=1),
+        )
+        assert actual.is_contiguous()
+        raw.check_complete()
+
+
+def test_reject_invalid_packed_partition():
+    raw = _DraftWeights({"kv": torch.zeros(12)}, torch.device("cpu"), tp_size=4)
+    with pytest.raises(ValueError, match="Invalid TP partition"):
+        raw.shard("kv", widths=(6, 6))
 
 
 def test_gdn_conv_masks_uncommitted_history():

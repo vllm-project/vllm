@@ -15,8 +15,10 @@ from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNormGated
+from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.models.qwen3_dflash2 import _grouped_conv
+from vllm.model_executor.models.utils import WeightsMapper
 from vllm.v1.worker.gpu.spec_decode.dspine.config import (
     DSpine2SpeculatorConfig,
 )
@@ -66,16 +68,49 @@ def _normalize_head(x: torch.Tensor) -> torch.Tensor:
 class _DraftWeights(dict[str, torch.Tensor]):
     """Use the packing code as the checkpoint schema, including shared weights."""
 
-    def __init__(self, weights: dict[str, torch.Tensor], device: torch.device):
+    def __init__(
+        self,
+        weights: dict[str, torch.Tensor],
+        device: torch.device,
+        tp_size: int = 1,
+        tp_rank: int = 0,
+    ):
         super().__init__()
         self.pending = weights.copy()
         self.device = device
+        self.tp_size = tp_size
+        self.tp_rank = tp_rank
 
-    def __missing__(self, name: str) -> torch.Tensor:
+    def _take(self, name: str) -> torch.Tensor:
         if name not in self.pending:
             raise ValueError(f"Missing DSpine2 checkpoint weight: {name}")
-        self[name] = self.pending.pop(name).to(self.device)
+        return self.pending.pop(name)
+
+    def __missing__(self, name: str) -> torch.Tensor:
+        self[name] = self._take(name).to(self.device)
         return self[name]
+
+    def shard(
+        self, name: str, *, dim: int = 0, widths: tuple[int, ...] = (), kv: bool = False
+    ) -> torch.Tensor:
+        """Copy local sections straight from the checkpoint into the TP shard."""
+        weight = self._take(name)
+        # QSA has two KV heads. Ranks sharing a head load the same shard.
+        size = min(2, self.tp_size) if kv else self.tp_size
+        rank = self.tp_rank // (self.tp_size // size)
+        widths = widths or (weight.size(dim),)
+        if sum(widths) != weight.size(dim) or any(w % size for w in widths):
+            raise ValueError(
+                f"Invalid TP partition for {name}: {widths} across {size} ranks"
+            )
+        if size == 1:
+            return weight.to(self.device).contiguous()
+        shape = list(weight.shape)
+        shape[dim] //= size
+        out = weight.new_empty(shape, device=self.device)
+        loader = mamba_v2_sharded_weight_loader([(w, 0, 0) for w in widths], size, rank)
+        loader(out.movedim(dim, 0), weight.movedim(dim, 0))
+        return out
 
     def check_complete(self) -> None:
         if self.pending:
@@ -88,6 +123,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
     """Draft-only model for `tencent/Qwen4-35B-A3B-DSpine2-b8`."""
 
     speculator_config_class = DSpine2SpeculatorConfig
+    hf_to_vllm_mapper = WeightsMapper(orig_to_new_prefix={"model.": ""})
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -107,16 +143,13 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self._packed = False
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        loaded: set[str] = set()
         raw: dict[str, torch.Tensor] = {}
-        for name, tensor in weights:
-            clean = name.removeprefix("model.")
-            if clean in raw:
-                raise ValueError(f"Duplicate DSpine2 checkpoint weight: {clean}")
-            raw[clean] = tensor.detach()
-            loaded.add(name)
+        for name, tensor in self.hf_to_vllm_mapper.apply(weights):
+            if name in raw:
+                raise ValueError(f"Duplicate DSpine2 checkpoint weight: {name}")
+            raw[name] = tensor.detach()
         self._raw_state = raw
-        return loaded
+        return set(raw)
 
     def _validate_codebook(self, raw: dict[str, torch.Tensor]) -> None:
         core_ids = raw["bridge.core_ids"]
@@ -170,7 +203,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
             return
         if tp_size <= 0 or not 0 <= tp_rank < tp_size:
             raise ValueError(f"Invalid TP geometry: rank={tp_rank}, size={tp_size}.")
-        if 16 % tp_size or 32 % tp_size:
+        if 16 % tp_size:
             raise ValueError(
                 "DSpine2 requires TP size to divide 16 QSA/GDN K heads and "
                 f"32 GDN V heads, got {tp_size}."
@@ -183,37 +216,24 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 )
         if not self._raw_state:
             raise RuntimeError("DSpine2 draft weights were not loaded.")
-        raw = _DraftWeights(self._raw_state, device)
+        raw = _DraftWeights(self._raw_state, device, tp_size, tp_rank)
+        shard = raw.shard
         self._validate_codebook(raw)
 
         def bf16(name: str) -> torch.Tensor:
             return raw[name].to(torch.bfloat16).contiguous()
 
-        def packed(*names: str) -> torch.Tensor:
-            return torch.cat([bf16(name) for name in names])
+        def packed(prefix: str, *projections: str) -> torch.Tensor:
+            return torch.cat([bf16(f"{prefix}.{proj}.weight") for proj in projections])
 
-        self.device = device
-        self.tp_rank = tp_rank
         self.tp_size = tp_size
-        self.local_q_heads = 16 // tp_size
+        self.local_q_heads = self.local_k_heads = 16 // tp_size
         self.local_kv_heads = max(1, 2 // tp_size)
-        self.kv_head_start = tp_rank * 2 // tp_size
         self.group_size = self.local_q_heads // self.local_kv_heads
         self.local_v_heads = 32 // tp_size
-        self.local_k_heads = 16 // tp_size
-        q_h0 = tp_rank * self.local_q_heads
-        q_h1 = q_h0 + self.local_q_heads
-        kv_h0 = self.kv_head_start
-        kv_h1 = kv_h0 + self.local_kv_heads
-        hv0 = tp_rank * self.local_v_heads
-        hv1 = hv0 + self.local_v_heads
-        hk0 = tp_rank * self.local_k_heads
-        hk1 = hk0 + self.local_k_heads
 
-        self.embed_w = embed_weight.to(device=device, dtype=torch.bfloat16).contiguous()
-        self.lm_head_w = lm_head_weight.to(
-            device=device, dtype=torch.bfloat16
-        ).contiguous()
+        self.embed_w = embed_weight.to(device, torch.bfloat16).contiguous()
+        self.lm_head_w = lm_head_weight.to(device, torch.bfloat16).contiguous()
 
         core_ids = raw["bridge.core_ids"]
         self.emb_core = self.embed_w.index_select(0, core_ids)
@@ -258,25 +278,11 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self.layers: list[dict[str, Any]] = []
         for li in range(5):
             p = f"layers.{li}"
-            wq = raw[f"{p}.qsa_reader.q_proj.weight"][q_h0 * 512 : q_h1 * 512]
-            wk = raw[f"{p}.qsa_reader.k_proj.weight"][kv_h0 * 256 : kv_h1 * 256]
-            wv = raw[f"{p}.qsa_reader.v_proj.weight"][kv_h0 * 256 : kv_h1 * 256]
-            o_proj = raw[f"{p}.qsa_reader.o_proj.weight"][
-                :, q_h0 * 256 : q_h1 * 256
-            ].contiguous()
-            q_norm_1p = (
-                1.0 + raw[f"{p}.qsa_reader.q_norm.weight"].float()
-            ).contiguous()
-            k_norm_1p = (
-                1.0 + raw[f"{p}.qsa_reader.k_norm.weight"].float()
-            ).contiguous()
-            q_scale_1p = (
-                (1.0 + raw[f"{p}.qsa_reader.q_scale"].float())
-                .view(16, 256)[q_h0:q_h1]
-                .contiguous()
-            )
-            sink = raw[f"{p}.qsa_reader.sink_logits"].float()[q_h0:q_h1].contiguous()
-            w_gu = packed(f"{p}.mlp.gate_proj.weight", f"{p}.mlp.up_proj.weight")
+            qp = f"{p}.qsa_reader"
+            wq = shard(f"{qp}.q_proj.weight")
+            wk = shard(f"{qp}.k_proj.weight", kv=True)
+            wv = shard(f"{qp}.v_proj.weight", kv=True)
+            q_scale = shard(f"{qp}.q_scale").view(self.local_q_heads, 256)
 
             gdn: dict[str, Any] | None = None
             mode = self.speculator_config_class.gdn_modes[li]
@@ -284,48 +290,38 @@ class Qwen4DSpine2DraftModel(nn.Module):
             if mode != "none" and target_lid is not None:
                 gp = f"{p}.gdn_reader"
                 cp = f"{p}.clsm_gate"
-                gq = raw[f"{gp}.q_proj.weight"][hk0 * 128 : hk1 * 128].contiguous()
-                gz = raw[f"{gp}.in_proj_z.weight"][hv0 * 128 : hv1 * 128].contiguous()
-                gout = raw[f"{gp}.out_proj.weight"][
-                    :, hv0 * 128 : hv1 * 128
-                ].contiguous()
-                conv_q = bf16(f"{gp}.conv_q_weight")[hk0 * 128 : hk1 * 128]
+                gq = shard(f"{gp}.q_proj.weight")
+                gz = shard(f"{gp}.in_proj_z.weight")
+                conv_q = shard(f"{gp}.conv_q_weight").bfloat16()
                 gdn = {
                     "mode": mode,
                     "target_lid": target_lid,
                     "w_q": gq,
                     "norm_w": bf16(f"{gp}.norm.weight"),
-                    "out_proj": gout,
+                    "out_proj": shard(f"{gp}.out_proj.weight", dim=1),
+                    "gate_base_scale": raw[f"{cp}.base_scale"].float(),
+                    "gate_h_down_w": bf16(f"{cp}.h_down.weight"),
+                    "gate_s_down_w": shard(
+                        f"{cp}.s_down.weight", dim=1, widths=(16, 16)
+                    ).float(),
+                    "gate_s_down_b": raw[f"{cp}.s_down.bias"].float(),
+                    "gate_up_w": bf16(f"{cp}.gate_up.weight"),
                 }
                 if mode == "readonly":
                     gdn["w_z"] = gz
                     gdn["conv_w"] = conv_q
                 else:
-                    k_rows = slice(hk0 * 128, hk1 * 128)
-                    v_rows = slice(2048 + hv0 * 128, 2048 + hv1 * 128)
-                    kv = raw[f"{gp}.kv_proj.weight"]
-                    gkv = torch.cat((kv[k_rows], kv[v_rows]))
-                    ga = raw[f"{gp}.in_proj_a.weight"][hv0:hv1]
-                    gb = raw[f"{gp}.in_proj_b.weight"][hv0:hv1]
+                    # K and V have 16 and 32 heads respectively, each 128 wide.
+                    widths = (16 * 128, 32 * 128)
+                    gkv = shard(f"{gp}.kv_proj.weight", widths=widths)
+                    ga = shard(f"{gp}.in_proj_a.weight")
+                    gb = shard(f"{gp}.in_proj_b.weight")
                     gdn["w_kvzab"] = torch.cat((gkv, gz, ga, gb))
                     gdn["w_qkv_bnd"] = torch.cat((gq, gkv))
-                    ckv = bf16(f"{gp}.conv_kv_weight")
-                    gdn["conv_w"] = torch.cat((conv_q, ckv[k_rows], ckv[v_rows]))
-                    gdn["dt_bias"] = raw[f"{gp}.dt_bias"][hv0:hv1].float()
-                    gdn["A_log"] = raw[f"{gp}.A_log"][hv0:hv1].float()
-                s_down_full = raw[f"{cp}.s_down.weight"].float()
-                s_down_tp = torch.cat(
-                    (
-                        s_down_full[:, q_h0:q_h1],
-                        s_down_full[:, 16 + q_h0 : 16 + q_h1],
-                    ),
-                    dim=1,
-                ).contiguous()
-                gdn["gate_base_scale"] = raw[f"{cp}.base_scale"].float().contiguous()
-                gdn["gate_h_down_w"] = bf16(f"{cp}.h_down.weight")
-                gdn["gate_s_down_w"] = s_down_tp
-                gdn["gate_s_down_b"] = raw[f"{cp}.s_down.bias"].float().contiguous()
-                gdn["gate_up_w"] = bf16(f"{cp}.gate_up.weight")
+                    ckv = shard(f"{gp}.conv_kv_weight", widths=widths)
+                    gdn["conv_w"] = torch.cat((conv_q, ckv.bfloat16()))
+                    gdn["dt_bias"] = shard(f"{gp}.dt_bias").float()
+                    gdn["A_log"] = shard(f"{gp}.A_log").float()
 
             self.layers.append(
                 {
@@ -338,15 +334,15 @@ class Qwen4DSpine2DraftModel(nn.Module):
                     "mlp_conv_base": bf16(f"{p}.mlp_conv.base_kernel").float(),
                     "mlp_conv_proj": bf16(f"{p}.mlp_conv.kernel_projection.weight"),
                     "qsa_w_qkv": torch.cat((wq, wk, wv)),
-                    "qsa_o_proj": o_proj,
-                    "qsa_q_norm_1p": q_norm_1p,
-                    "qsa_k_norm_1p": k_norm_1p,
-                    "qsa_q_scale_1p": q_scale_1p,
-                    "qsa_sink": sink,
-                    "qsa_oadapt_down": bf16(f"{p}.qsa_reader.o_adapt_down.weight"),
-                    "qsa_oadapt_up": bf16(f"{p}.qsa_reader.o_adapt_up.weight"),
+                    "qsa_o_proj": shard(f"{qp}.o_proj.weight", dim=1),
+                    "qsa_q_norm_1p": 1 + raw[f"{qp}.q_norm.weight"].float(),
+                    "qsa_k_norm_1p": 1 + raw[f"{qp}.k_norm.weight"].float(),
+                    "qsa_q_scale_1p": 1 + q_scale.float(),
+                    "qsa_sink": shard(f"{qp}.sink_logits").float(),
+                    "qsa_oadapt_down": bf16(f"{qp}.o_adapt_down.weight"),
+                    "qsa_oadapt_up": bf16(f"{qp}.o_adapt_up.weight"),
                     "gdn": gdn,
-                    "mlp_w_gu": w_gu,
+                    "mlp_w_gu": packed(f"{p}.mlp", "gate_proj", "up_proj"),
                     "mlp_down": bf16(f"{p}.mlp.down_proj.weight"),
                 }
             )
@@ -363,49 +359,37 @@ class Qwen4DSpine2DraftModel(nn.Module):
             )
 
         self.qsp_alibi = alibi(8)
+
+        def scaled_hop(proj: str, scales: str, hop: int) -> torch.Tensor:
+            return scaled(f"bridge.{proj}.{hop}.weight", raw[f"bridge.{scales}"][hop])
+
         self.qsp_hops: list[dict[str, Any]] = []
         for hop in range(4):
-            w_rgd = packed(
-                f"bridge.read_gate.{hop}.weight", f"bridge.read_down.{hop}.weight"
+            # Each hop combines shared projections with hop-specific weights.
+            rgd = packed("bridge", f"read_gate.{hop}", f"read_down.{hop}")
+            hn = packed("bridge", "pfx_q", "gate_q", f"ctx_mods.{hop}")
+            en = packed(
+                "bridge", "pfx_k", "pfx_v", "adj_v", "gate_e", f"steer_e_projs.{hop}"
             )
-            w_hna = packed(
-                "bridge.pfx_q.weight",
-                "bridge.gate_q.weight",
-                f"bridge.ctx_mods.{hop}.weight",
-            )
-            w_ena = packed(
-                "bridge.pfx_k.weight",
-                "bridge.pfx_v.weight",
-                "bridge.adj_v.weight",
-                "bridge.gate_e.weight",
-                f"bridge.steer_e_projs.{hop}.weight",
-            )
-            # Keep learned scalars on device during packing.
             beta = 0.5 + 11.5 * raw["bridge.raw_inv_temp"][hop].float().sigmoid()
-            read_up = scaled(
-                f"bridge.read_up.{hop}.weight", raw["bridge.read_res_scales"][hop]
-            )
-            steer_out = scaled(
-                f"bridge.steer_out_projs.{hop}.weight", raw["bridge.steer_scales"][hop]
-            )
             self.qsp_hops.append(
                 {
                     "read_norm_w": bf16(f"bridge.read_norms.{hop}.weight"),
-                    "w_read_gd": w_rgd,
-                    "read_up_w": read_up,
+                    "w_read_gd": rgd,
+                    "read_up_w": scaled_hop("read_up", "read_res_scales", hop),
                     "router_w": bf16(f"bridge.cluster_routers.{hop}.weight"),
                     "beta": beta,
                     "emb_norm_w": bf16(f"bridge.emb_norms.{hop}.weight"),
                     "state_norm_w": bf16(f"bridge.state_norms.{hop}.weight"),
-                    "w_hn_all": w_hna,
-                    "w_en_all": w_ena,
+                    "w_hn_all": hn,
+                    "w_en_all": en,
                     "gate_bias": raw["bridge.gate_biases"][hop].float().contiguous(),
                     "rec_bias": raw["bridge.rec_gate_biases"][max(0, hop - 1)]
                     .float()
                     .contiguous(),
                     "write_proj": bf16(f"bridge.write_projs.{hop}.weight"),
                     "write_scale": raw["bridge.write_scales"][hop].float(),
-                    "steer_out": steer_out,
+                    "steer_out": scaled_hop("steer_out_projs", "steer_scales", hop),
                 }
             )
         self.innov_norm_w = bf16("bridge.innov_norm.weight")
@@ -416,16 +400,10 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self.tail_hn_w = bf16("tail_corrector.h_norm.weight")
         self.tail_en_w = bf16("tail_corrector.embed_norm.weight")
         self.tail_ln_w = bf16("tail_corrector.lm_norm.weight")
-        self.tail_w_gu = packed(
-            "tail_corrector.gate_proj.weight", "tail_corrector.up_proj.weight"
-        )
+        self.tail_w_gu = packed("tail_corrector", "gate_proj", "up_proj")
         self.tail_down_w = bf16("tail_corrector.down_proj.weight")
         self.tail_pfx_norm_w = bf16("tail_corrector.pfx_norm.weight")
-        self.tail_w_qkv = packed(
-            "tail_corrector.pfx_q.weight",
-            "tail_corrector.pfx_k.weight",
-            "tail_corrector.pfx_v.weight",
-        )
+        self.tail_w_qkv = packed("tail_corrector", "pfx_q", "pfx_k", "pfx_v")
         self.tail_pfx_o_w = bf16("tail_corrector.pfx_o.weight")
         self.tail_alibi = alibi(16)
 
