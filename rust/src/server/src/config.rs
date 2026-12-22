@@ -491,6 +491,8 @@ pub struct EngineCoreConfig {
     /// modality's name, and applied to chat requests that name no adapter
     /// but carry that modality.
     pub default_mm_loras: DefaultMmLoras,
+    /// Operator-configured root for resolving local adapters on demand.
+    pub lora_resolver_cache_dir: Option<std::path::PathBuf>,
     /// Minimum number of newly generated tokens batched into each streamed
     /// output after the first one. Requests can raise it with their own
     /// `stream_interval`.

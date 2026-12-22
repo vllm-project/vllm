@@ -28,8 +28,8 @@ fn token_strs(tokenizer: &vllm_text::tokenizer::DynTokenizer, ids: &[u32]) -> Ve
     ids.iter().map(|&id| tokenizer.id_to_token(id).unwrap_or_default()).collect()
 }
 
-async fn check_model(state: &AppState, model: Option<&str>) -> Result<(), ApiError> {
-    state.resolve_model_with_loras(model).await.model_names.check(model)
+async fn check_model(state: &Arc<AppState>, model: Option<&str>) -> Result<(), ApiError> {
+    state.resolve_http_model(model, []).await?.model_names.check(model)
 }
 
 pub async fn tokenize(
@@ -57,7 +57,7 @@ pub async fn tokenize(
 }
 
 async fn tokenize_completion(
-    state: &AppState,
+    state: &Arc<AppState>,
     request_id: &str,
     req: TokenizeCompletionRequest,
 ) -> Result<(Vec<u32>, bool), ApiError> {
@@ -77,7 +77,7 @@ async fn tokenize_completion(
 /// Checks the model name, prepares without engine submission, and maps errors
 /// to [`ApiError`].
 async fn tokenize_chat(
-    state: &AppState,
+    state: &Arc<AppState>,
     request_id: &str,
     req: TokenizeChatRequest,
 ) -> Result<(Vec<u32>, bool), ApiError> {

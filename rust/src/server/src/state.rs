@@ -2,12 +2,14 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::any::Any;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use openssl::error::ErrorStack;
 use openssl::hash::{MessageDigest, hash};
 use serde_json::Value;
+use thiserror_ext::AsReport as _;
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, Instant, sleep_until};
 use tracing::warn;
@@ -18,8 +20,10 @@ use vllm_engine_core_client::runtime::BackgroundShutdownRuntime;
 use vllm_llm::{EngineCoreLlm, Llm};
 
 use crate::config::{AccessLogConfig, ApiServerOptions, CorsConfig, LoraModulePath};
+use crate::error::ApiError;
 use crate::lora::{
-    LoadLoraError, LoadedLora, LoraDisabledError, LoraManager, LoraModelResolution, UnloadLoraError,
+    ExistingAdapter, LoadLoraError, LoadedLora, LoraDisabledError, LoraManager,
+    LoraModelResolution, UnloadLoraError, find_local_adapter,
 };
 use crate::model_names::ServedModelNames;
 use crate::routes::decisions::NextTokenReads;
@@ -61,6 +65,7 @@ pub struct AppState {
     server_load: AtomicU64,
     /// Dynamic LoRA adapter registry.
     lora_manager: LoraManager,
+    lora_resolver_cache_dir: Option<PathBuf>,
     /// Backend model path reported as `root` for base-model cards.
     model_path: Option<String>,
     /// Lazily initialized runtime for heavyweight request paths.
@@ -100,12 +105,28 @@ impl AppState {
             api_key_hashes: Vec::new(),
             server_load: AtomicU64::new(0),
             lora_manager: LoraManager::new(),
+            lora_resolver_cache_dir: None,
             model_path: None,
             request_runtime: OnceLock::new(),
             profiler: None,
             has_engine_core_client: false,
             decisions: None,
         }
+    }
+
+    pub(crate) fn with_lora_resolver_cache_dir(
+        mut self,
+        dir: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
+        if let Some(dir) = &dir {
+            anyhow::ensure!(
+                dir.is_dir(),
+                "VLLM_LORA_RESOLVER_CACHE_DIR must be a directory: {}",
+                dir.display()
+            );
+        }
+        self.lora_resolver_cache_dir = dir;
+        Ok(self)
     }
 
     /// Set HTTP/API-server behavior switches.
@@ -260,6 +281,58 @@ impl AppState {
         self.lora_manager
             .resolve_model(self.base_model_names(), model_name, media_modalities)
             .await
+    }
+
+    /// Resolve an HTTP request's model, trying the filesystem resolver only
+    /// when the name is absent from the current registry.
+    pub(crate) async fn resolve_http_model(
+        self: &Arc<Self>,
+        model_name: Option<&str>,
+        media_modalities: impl IntoIterator<Item = MmModality>,
+    ) -> Result<LoraModelResolution, ApiError> {
+        let mut resolution =
+            self.resolve_model_with_default_mm_loras(model_name, media_modalities).await;
+        let (Some(name), Some(dir), Some(base)) = (
+            model_name,
+            self.lora_resolver_cache_dir.as_deref(),
+            self.model_path(),
+        ) else {
+            return Ok(resolution);
+        };
+        if resolution.model_names.accepts(Some(name))
+            || !self.api_server_options.allow_runtime_lora_updating
+        {
+            return Ok(resolution);
+        }
+
+        let Some(module) = find_local_adapter(dir, name, base).await? else {
+            return Ok(resolution);
+        };
+        self.ensure_lora_enabled()
+            .map_err(|error| ApiError::invalid_request(error.to_string(), Some("model")))?;
+        // Like explicit loads, finish registration even if the request disconnects.
+        let state = Arc::clone(self);
+        let adapter = tokio::spawn(async move {
+            state
+                .lora_manager
+                .register(
+                    state.engine_core_client(),
+                    &state.served_model_names,
+                    module,
+                    ExistingAdapter::Reuse,
+                )
+                .await
+        })
+        .await
+        .expect("the runtime cancels tasks only at shutdown")
+        .map_err(|error| {
+            warn!(adapter = name, error = %error.to_report_string(), "Failed to load resolved LoRA adapter");
+            ApiError::invalid_request(format!("LoRA adapter '{name}' was found but could not be loaded."), None)
+        })?;
+        resolution.model_names =
+            resolution.model_names.with_adapter_names([adapter.lora_name.clone()]);
+        resolution.lora_request = Some(adapter.to_request());
+        Ok(resolution)
     }
 
     /// Load one dynamic LoRA adapter and register it as a public model name.

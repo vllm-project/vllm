@@ -10,6 +10,7 @@ use indexmap::IndexMap;
 use itertools::Itertools as _;
 use thiserror::Error;
 use thiserror_ext::Macro;
+use tokio::fs;
 use tokio::sync::{Mutex, RwLock};
 use tracing::info;
 use vllm_engine_core_client::EngineCoreClient;
@@ -18,6 +19,7 @@ use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmModality;
 
 use crate::config::{DefaultMmLoras, LoraModulePath};
+use crate::error::ApiError;
 use crate::model_names::ServedModelNames;
 use crate::state::AppState;
 
@@ -96,6 +98,87 @@ fn validate_lora_path_access(
     Ok(Some(canonical_path.to_string_lossy().into_owned()))
 }
 
+async fn canonical_child(root: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+    match fs::canonicalize(path).await {
+        Ok(path) => Ok((path != root && path.starts_with(root)).then_some(path)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::NotADirectory
+                    | io::ErrorKind::InvalidFilename
+                    | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Find an adapter in the operator's resolver directory. A request supplies a
+/// model name, so neither its directory nor its config may resolve outside that root.
+pub(crate) async fn find_local_adapter(
+    root: &Path,
+    name: &str,
+    base: &str,
+) -> Result<Option<LoraModulePath>, ApiError> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "peft_type")]
+    enum AdapterConfig {
+        #[serde(rename = "LORA")]
+        Lora {
+            // PEFT may serialize this required key as null.
+            #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+            base_model_name_or_path: Option<String>,
+        },
+        #[serde(other)]
+        Other,
+    }
+
+    if !Path::new(name).components().all(|part| matches!(part, Component::Normal(_))) {
+        return Ok(None);
+    }
+    let io_error = |error: io::Error| ApiError::server_error(error.to_string());
+    // A deployment may switch the resolver directory symlink between releases.
+    // Use one root snapshot for both containment checks in this lookup.
+    let root = fs::canonicalize(root).await.map_err(io_error)?;
+    let Some(path) = canonical_child(&root, &root.join(name)).await.map_err(io_error)? else {
+        return Ok(None);
+    };
+    let Some(config_path) = canonical_child(&root, &path.join("adapter_config.json"))
+        .await
+        .map_err(io_error)?
+    else {
+        return Ok(None);
+    };
+    if !fs::metadata(&config_path).await.map_err(io_error)?.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(config_path).await.map_err(io_error)?;
+    let config: AdapterConfig =
+        vllm_text::tokenizer::parse_checkpoint_json(&text).map_err(|_| {
+            ApiError::invalid_request(
+                format!("Invalid adapter_config.json for LoRA adapter `{name}`"),
+                Some("model"),
+            )
+        })?;
+    let AdapterConfig::Lora {
+        base_model_name_or_path,
+    } = config
+    else {
+        return Ok(None);
+    };
+    Ok(
+        (base_model_name_or_path.as_deref() == Some(base)).then(|| LoraModulePath {
+            name: name.to_owned(),
+            path: path.to_string_lossy().into_owned(),
+            base_model_name: None,
+            is_3d_lora_weight: false,
+        }),
+    )
+}
+
 /// A LoRA adapter registered under a public model name.
 ///
 /// Holds what identifies the loaded adapter, not the request that loaded it:
@@ -112,7 +195,7 @@ pub(crate) struct LoadedLora {
 
 impl LoadedLora {
     /// The engine request that selects this adapter.
-    fn to_request(&self) -> LoraRequest {
+    pub(crate) fn to_request(&self) -> LoraRequest {
         LoraRequest {
             lora_name: self.lora_name.clone(),
             lora_int_id: self.lora_int_id,
@@ -141,6 +224,14 @@ impl LoraModelResolution {
             .map(|request| request.lora_name.clone())
             .unwrap_or_else(|| self.model_names.primary().to_string())
     }
+}
+
+/// What to do when the requested name is already registered under the update lock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExistingAdapter {
+    Reject,
+    Replace,
+    Reuse,
 }
 
 /// Runtime registry for dynamically loaded LoRA adapters.
@@ -365,7 +456,12 @@ impl LoraManager {
         {
             module.path = canonical_path;
         }
-        self.register(engine_core_client, base_model_names, module, load_inplace).await
+        let existing = if load_inplace {
+            ExistingAdapter::Replace
+        } else {
+            ExistingAdapter::Reject
+        };
+        self.register(engine_core_client, base_model_names, module, existing).await
     }
 
     /// Load an operator-configured adapter (`--lora-modules`). Unlike the
@@ -377,15 +473,21 @@ impl LoraManager {
         base_model_names: &[String],
         module: &LoraModulePath,
     ) -> Result<LoadedLora, LoadLoraError> {
-        self.register(engine_core_client, base_model_names, module.clone(), false).await
+        self.register(
+            engine_core_client,
+            base_model_names,
+            module.clone(),
+            ExistingAdapter::Reject,
+        )
+        .await
     }
 
-    async fn register(
+    pub(crate) async fn register(
         &self,
         engine_core_client: &EngineCoreClient,
         base_model_names: &[String],
         module: LoraModulePath,
-        load_inplace: bool,
+        existing: ExistingAdapter,
     ) -> Result<LoadedLora, LoadLoraError> {
         check_lora_module(base_model_names, &module)?;
         let LoraModulePath {
@@ -396,10 +498,15 @@ impl LoraManager {
         } = module;
         let mut load_failed = self.update_lock.lock().await;
         let adapters = self.adapters.read().await;
-        let existing_lora_int_id = adapters.get(&lora_name).map(|adapter| adapter.lora_int_id);
-        if !load_inplace && existing_lora_int_id.is_some() {
-            return Err(LoadLoraError::AlreadyLoaded { lora_name });
+        let registered = adapters.get(&lora_name);
+        if let Some(adapter) = registered {
+            match existing {
+                ExistingAdapter::Reuse => return Ok(adapter.clone()),
+                ExistingAdapter::Reject => return Err(LoadLoraError::AlreadyLoaded { lora_name }),
+                ExistingAdapter::Replace => {}
+            }
         }
+        let load_inplace = existing == ExistingAdapter::Replace;
         let ready = engine_core_client.ready_response();
         let static_dp = uses_static_dp_lora(ready);
         if static_dp {
@@ -419,7 +526,8 @@ impl LoraManager {
                 );
             }
         }
-        let lora_int_id = existing_lora_int_id
+        let lora_int_id = registered
+            .map(|adapter| adapter.lora_int_id)
             .unwrap_or_else(|| self.id_counter.fetch_add(1, Ordering::Relaxed) + 1);
         let adapter = LoadedLora {
             lora_name: lora_name.clone(),
@@ -598,6 +706,33 @@ mod tests {
         assert_eq!(
             resolve("adapter-a", &[MmModality::Audio]).await.as_deref(),
             Some("adapter-a")
+        );
+    }
+
+    #[tokio::test]
+    async fn filesystem_lora_requires_matching_metadata_and_a_local_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let dir = root.path().join("adapter");
+        std::fs::create_dir(&dir).unwrap();
+        let config = outside.path().join("adapter_config.json");
+        std::fs::write(
+            &config,
+            r#"{"peft_type":"LORA","base_model_name_or_path":"base"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
+        std::os::unix::fs::symlink(&config, dir.join("adapter_config.json")).unwrap();
+        for name in ["adapter", "link"] {
+            assert!(super::find_local_adapter(root.path(), name, "base").await.unwrap().is_none());
+        }
+        std::fs::remove_file(dir.join("adapter_config.json")).unwrap();
+        std::fs::copy(config, dir.join("adapter_config.json")).unwrap();
+        assert!(
+            super::find_local_adapter(root.path(), "adapter", "other-base")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 
