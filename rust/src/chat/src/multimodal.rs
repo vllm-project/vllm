@@ -4077,6 +4077,8 @@ mod tests {
     ///   on `prompt_token_ids`, placeholder ranges (`offset`, `length`, `is_embed`),
     ///   and `mm_hash` across PNG, rectangular PNG, EXIF-rotated JPEG, and
     ///   `ImageDetail::{Low, High, Auto}`;
+    /// - every allowlisted image spec expands a large image identically for
+    ///   every `ImageDetail`, since the worker never receives it;
     /// - every unsupported image spec (plus `llava` with the Pixtral tower) is
     ///   cleanly rejected with `InvalidRequest`;
     /// - audio-only specs have no image support;
@@ -4090,6 +4092,7 @@ mod tests {
 
         let rect_png = solid_png(112, 56);
         let rotated_jpeg = jpeg_with_exif_orientation(96, 32, 6);
+        let large_png = solid_png(2048, 1024);
 
         let supported_models: Vec<(&'static str, MultimodalModelInfo)> = vec![
             ("deepseek_v41", deepseek_v41_info()),
@@ -4426,6 +4429,35 @@ mod tests {
                 Some(light_items[2].mm_hash.as_str()),
                 full_features[2].mm_hash.as_deref()
             );
+
+            // `MediaItem` cannot carry `detail`, so the worker preprocesses as
+            // `Auto`. The image is large enough that a `detail` tier capping its
+            // long side would change the expansion.
+            let mut expanded = Vec::new();
+            for detail in [ImageDetail::Auto, ImageDetail::Low, ImageDetail::High] {
+                let mut tokens = vec![10];
+                tokens.extend_from_slice(marker);
+                tokens.push(20);
+                let part = MediaContentPart::ImageData {
+                    data: large_png.clone(),
+                    mime_type: Some("image/png".to_owned()),
+                    uuid: None,
+                    detail: Some(detail),
+                };
+                let items = info
+                    .prepare_pre_expanded_raw_images(vec![part], &mut tokens)
+                    .await
+                    .unwrap_or_else(|e| panic!("{expected_spec} {detail:?} prepare failed: {e}"));
+                expanded.push((detail, tokens, items[0].placeholder.clone()));
+            }
+            let (_, auto_tokens, auto_placeholder) = &expanded[0];
+            for (detail, tokens, placeholder) in &expanded[1..] {
+                assert_eq!(
+                    (tokens, placeholder),
+                    (auto_tokens, auto_placeholder),
+                    "{expected_spec}: {detail:?} expands unlike Auto, which the worker uses"
+                );
+            }
         }
 
         let single_png = vec![MediaContentPart::ImageUrl {
