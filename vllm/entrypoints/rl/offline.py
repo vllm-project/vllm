@@ -8,6 +8,7 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferUpdateRequest,
     staging_finished,
 )
+from vllm.distributed.weight_transfer.state import WeightUpdateState
 from vllm.entrypoints.common.offline import OfflineInferenceMixin
 
 
@@ -73,10 +74,9 @@ class RLOfflineMixin(OfflineInferenceMixin):
         )
 
     def finish_weight_update(self, weight_version: str | None = None) -> None:
-        """Finish the weight update and set its version if provided."""
-        self.llm_engine.collective_rpc("finish_weight_update")
-        if weight_version is not None:
-            self.llm_engine.set_weight_version(weight_version)
+        """Finish the weight update and set its version if provided. Repeating
+        a finish that committed this version does nothing."""
+        self.llm_engine.finish_weight_update(weight_version)
 
     def update_weight_version(self, new_version: str) -> None:
         """Set the weight version without updating weights."""
@@ -85,3 +85,7 @@ class RLOfflineMixin(OfflineInferenceMixin):
     def get_weight_version(self) -> str:
         """Return the latest committed weight version."""
         return self.llm_engine.get_weight_version()
+
+    def get_weight_update_state(self) -> WeightUpdateState:
+        """Return the state weight updates left the model in."""
+        return self.llm_engine.get_weight_update_state()
