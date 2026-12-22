@@ -4,6 +4,7 @@
 //! Arguments that only a frontend driving engine-core can honor.
 
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -121,6 +122,16 @@ pub struct EngineCoreArgs {
     #[serde(default)]
     pub allow_runtime_lora_updating: bool,
 
+    /// Directory containing LoRA adapters to resolve by their requested model name.
+    #[arg(long, hide = true, env = "VLLM_LORA_RESOLVER_CACHE_DIR")]
+    #[serde(default)]
+    pub lora_resolver_cache_dir: Option<PathBuf>,
+
+    /// Plugin selection that enables the built-in filesystem LoRA resolver.
+    #[arg(long, hide = true, env = "VLLM_PLUGINS", value_delimiter = ',')]
+    #[serde(default)]
+    pub lora_resolver_plugins: Option<Vec<String>>,
+
     /// Profiler configuration forwarded by the Python supervisor.
     ///
     /// When set with a non-null `profiler` type, the Rust frontend registers
@@ -174,6 +185,7 @@ impl EngineCoreArgs {
             lora_modules: self.lora_modules.clone(),
             default_mm_loras: self.default_mm_loras.clone(),
             allow_runtime_lora_updating: self.allow_runtime_lora_updating,
+            lora_resolver_cache_dir: self.filesystem_lora_directory().map(Path::to_path_buf),
             stream_interval: self.stream_interval,
             admission_limits: self.admission_limits(),
             disable_log_stats: self.disable_log_stats,
@@ -183,6 +195,15 @@ impl EngineCoreArgs {
             manages_engine,
             profiler: self.profiler(),
         }
+    }
+
+    fn filesystem_lora_directory(&self) -> Option<&Path> {
+        self.lora_resolver_cache_dir.as_deref().filter(|dir| {
+            !dir.as_os_str().is_empty()
+                && self.lora_resolver_plugins.as_ref().is_none_or(|plugins| {
+                    plugins.iter().any(|name| name == "lora_filesystem_resolver")
+                })
+        })
     }
 
     fn admission_limits(&self) -> AdmissionLimits {

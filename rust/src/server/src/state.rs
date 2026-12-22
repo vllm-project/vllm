@@ -7,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use openssl::error::ErrorStack;
 use openssl::hash::{MessageDigest, hash};
+use thiserror_ext::AsReport as _;
 use tokio::runtime::Runtime;
 use tokio::time::{Duration, Instant, sleep_until};
 use tracing::warn;
@@ -19,8 +20,10 @@ use vllm_llm::{EngineCoreLlm, Llm};
 use crate::config::{
     AccessLogConfig, ApiServerOptions, CorsConfig, EngineCoreConfig, LoraModulePath,
 };
+use crate::error::ApiError;
 use crate::lora::{
-    LoadLoraError, LoadedLora, LoraDisabledError, LoraManager, LoraModelResolution, UnloadLoraError,
+    ExistingAdapter, LoadLoraError, LoadedLora, LoraDisabledError, LoraManager,
+    LoraModelResolution, UnloadLoraError, find_local_adapter,
 };
 use crate::model_names::ServedModelNames;
 use crate::routes::decisions::NextTokenReads;
@@ -242,6 +245,60 @@ impl AppState {
         self.lora_manager
             .resolve_model(self.base_model_names(), model_name, media_modalities)
             .await
+    }
+
+    /// Resolve an HTTP request's model, trying the filesystem resolver only
+    /// when the name is absent from the current registry.
+    pub(crate) async fn resolve_http_model(
+        self: &Arc<Self>,
+        model_name: Option<&str>,
+        media_modalities: impl IntoIterator<Item = MmModality>,
+    ) -> Result<LoraModelResolution, ApiError> {
+        let mut resolution =
+            self.resolve_model_with_default_mm_loras(model_name, media_modalities).await;
+        let (Some(name), Some(engine_core), Some(base)) =
+            (model_name, self.engine_core(), self.model_path())
+        else {
+            return Ok(resolution);
+        };
+        let Some(dir) = engine_core.config.lora_resolver_cache_dir.as_deref() else {
+            return Ok(resolution);
+        };
+        if !engine_core.config.allow_runtime_lora_updating
+            || resolution.model_names.accepts(Some(name))
+        {
+            return Ok(resolution);
+        }
+
+        let Some(module) = find_local_adapter(dir, name, base).await? else {
+            return Ok(resolution);
+        };
+        self.ensure_lora_enabled()
+            .map_err(|error| ApiError::invalid_request(error.to_string(), Some("model")))?;
+        // Like explicit loads, finish registration even if the request disconnects.
+        let state = Arc::clone(self);
+        let adapter = tokio::spawn(async move {
+            state
+                .lora_manager
+                .register(
+                    state.engine_core_client(),
+                    &state.served_model_names,
+                    module,
+                    ExistingAdapter::Reuse,
+                    None,
+                )
+                .await
+        })
+        .await
+        .expect("the runtime cancels tasks only at shutdown")
+        .map_err(|error| {
+            warn!(adapter = name, error = %error.to_report_string(), "Failed to load resolved LoRA adapter");
+            ApiError::invalid_request(format!("LoRA adapter '{name}' was found but could not be loaded."), None)
+        })?;
+        resolution.model_names =
+            resolution.model_names.with_adapter_names([adapter.lora_name.clone()]);
+        resolution.lora_request = Some(adapter.to_request());
+        Ok(resolution)
     }
 
     /// Load one dynamic LoRA adapter and register it as a public model name.

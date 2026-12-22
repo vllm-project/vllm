@@ -112,6 +112,7 @@ async fn main() -> Result<()> {
         lora_modules: Vec::new(),
         default_mm_loras: Default::default(),
         allow_runtime_lora_updating: false,
+        lora_resolver_cache_dir: None,
         stream_interval: NonZeroU32::MIN,
         admission_limits: Default::default(),
         disable_log_stats: false,
