@@ -48,6 +48,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers import (
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
+    OnHitStoreHandler,
     OnPreemptionStoreHandler,
     StoreTriggerHandler,
 )
@@ -404,6 +405,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if handler_cls is None:
                 raise ValueError(f"Unsupported store trigger: {trigger!r}")
             handler_classes.append(handler_cls)
+        if StoreTrigger.ON_COMPUTE in self.config.store_triggers:
+            # After ON_COMPUTE, so that a chunk both offer counts as new and
+            # reaches the tiers that take only new chunks.
+            handler_classes.append(OnHitStoreHandler)
         self._store_handlers: dict[StoreTrigger, StoreTriggerHandler] = {
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
@@ -1129,6 +1134,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             group_state.block_ids.clear()
         for handler in self._store_handlers.values():
             handler.on_request_restarted(request.request_id)
+        req_status.admission_pending = True
 
         if req_status.transfer_jobs:
             logger.debug(
@@ -1692,9 +1698,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             group_sizes.append(num_pending_gpu_blocks)
             block_indices.append(load_start_gpu_block_idx)
 
-        for handler in self._store_handlers.values():
-            handler.on_load_scheduled(req_status, num_cached_tokens)
-
         src_spec = self.manager.prepare_load(
             keys_to_load,
             positions,
@@ -1786,6 +1789,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     )
                     self._current_batch_write_candidate_block_ids.update(
                         bid for bid in group_blocks[num_prefix_blocks:] if bid != 0
+                    )
+
+            if is_full_table and req_status.admission_pending:
+                # Only now is the hit final: Core can shorten it after the
+                # lookup, and an async load can fail.
+                req_status.admission_pending = False
+                for handler in self._store_handlers.values():
+                    handler.on_request_admitted(
+                        req_status, req_status.req.num_computed_tokens
                     )
 
         self._current_batch_write_candidate_block_ids.update(

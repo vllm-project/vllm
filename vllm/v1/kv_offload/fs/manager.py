@@ -130,8 +130,13 @@ class FSOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
+        # The bounded index can forget a hit's files; do not rewrite them.
         keys_to_store = [
-            k for k in keys if k not in self._index and k not in self._storing
+            k
+            for k in keys
+            if trigger is not StoreTrigger.ON_HIT
+            and k not in self._index
+            and k not in self._storing
         ]
         self._storing.update(keys_to_store)
         # Empty, not None: None counts as an allocation failure.

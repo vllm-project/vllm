@@ -31,6 +31,7 @@ from tests.v1.kv_connector.unit.offloading_connector.utils import (
     record_transfers,
     release_worker_region_on_shutdown,
     sliding_window_layer,
+    store_missing,
     to_keys,
 )
 from tests.v1.kv_connector.unit.utils import (
@@ -918,6 +919,7 @@ def test_handoff_handler_runs_before_the_selected_trigger():
     assert list(scheduler._store_handlers) == [
         StoreTrigger.ON_HANDOFF,
         StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_HIT,
     ]
     _make_partial_tail_request(scheduler)
     req_status = scheduler._req_status["req"]
@@ -926,7 +928,10 @@ def test_handoff_handler_runs_before_the_selected_trigger():
 
 def test_handoff_handler_is_absent_without_handoffs(request_runner):
     runner = request_runner(block_size=4, num_gpu_blocks=32, async_scheduling=False)
-    assert list(runner.connector_scheduler._store_handlers) == [StoreTrigger.ON_COMPUTE]
+    assert list(runner.connector_scheduler._store_handlers) == [
+        StoreTrigger.ON_COMPUTE,
+        StoreTrigger.ON_HIT,
+    ]
 
 
 @pytest.mark.parametrize("reuse_kind", ["block_table", "cow", "prefill_checkpoint"])
@@ -1411,8 +1416,8 @@ def test_partial_tail_hit_still_stores_the_containing_chunk():
     req_status = scheduler._req_status["req"]
     req_status.num_locally_computed_tokens = 0
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
-    _as_mock(scheduler.manager.prepare_store).side_effect = (
-        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    _as_mock(scheduler.manager.prepare_store).side_effect = store_missing(
+        held=[make_offload_key(b"h3", 0)]
     )
     assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
 
@@ -5133,18 +5138,13 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     # 2 blocks, store all, without flushing
     # blocks = [0, 1, 2], [3, 4, 5]
     runner.new_request(token_ids=[0] * tokens_per_chunk * 2)
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
-    )
+    runner.manager.prepare_store.side_effect = store_missing()
     runner.run(
         decoded_tokens=[0],
         complete_transfers=False,
     )
 
     # decode 2 more blocks - 1 gpu block, storing [6, 7, 8] (no flush)
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
-    )
     runner.run(
         decoded_tokens=[0] * (2 * tokens_per_chunk - block_size),
         complete_transfers=False,
@@ -5165,9 +5165,8 @@ def test_request_preemption(request_runner, async_scheduling: bool, cpu_hit: boo
     free_block_queue.num_free_blocks = num_free_blocks_empty
     runner.scheduler.reset_prefix_cache()
 
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
-    )
+    if not cpu_hit:
+        runner.manager.prepare_store.side_effect = store_missing()
     if cpu_hit:
         # request should now return from preemption
         # re-load [0, ..., 8] from the CPU and store [9, 10, 11]
@@ -5674,15 +5673,10 @@ def test_two_groups_full_and_sliding_window(request_runner, async_scheduling: bo
 
     # Blocks [0, 1, 2] miss
     runner.new_request(token_ids=[0] * block_size * 3)
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
-    )
+    runner.manager.prepare_store.side_effect = store_missing()
     runner.run(decoded_tokens=[0])
 
     # store 3 more block
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
-    )
     runner.run(
         decoded_tokens=[0] * (block_size * 3 + 2),
         expected_stored=(0, 1, 2, 3, 4, 5),
@@ -7906,10 +7900,11 @@ def test_reset_cache(request_runner, async_scheduling: bool):
     # Record job counter to verify the reset counter is set correctly.
     job_counter_before_reset = runner.connector_scheduler._job_counter
 
-    # After update_state_after_alloc, the ON_COMPUTE progress is advanced to
-    # skip the loaded prefix; reset_cache must bring it back to 0.
+    # Admission advances the ON_COMPUTE progress past the hit; reset_cache must
+    # bring it back to 0.
     on_compute = _on_compute(runner.connector_scheduler)
     for req_status in runner.connector_scheduler._req_status.values():
+        on_compute.on_request_admitted(req_status, tokens_per_chunk)
         for idx in range(len(req_status.group_states)):
             first_live_chunk_idx = on_compute.first_live_chunk_idx(req_status, idx)
             assert first_live_chunk_idx is not None and first_live_chunk_idx > 0
@@ -8193,15 +8188,10 @@ def test_swa_alignment_skip(request_runner, async_scheduling: bool, extra_retain
     # freed blocks before the harness records its deferred stores.
     num_tokens = 33
     runner.new_request(token_ids=[0] * num_tokens)
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
-    )
+    runner.manager.prepare_store.side_effect = store_missing()
     runner.run(decoded_tokens=[0])
 
     # Decode 1 more token to complete the deferred stores from above.
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
-    )
     runner.run(
         decoded_tokens=[EOS_TOKEN_ID],
         # Retain each segment's tail, including MTP history when needed.
@@ -8271,13 +8261,8 @@ def test_swa_lookup_matches_stored_replay_tail(
     expected_blocks = ((0, 0), (0, 1), (0, 2), (0, 3), *expected_swa_tail)
 
     runner.new_request(token_ids=[0] * prompt_tokens)
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
-    )
+    runner.manager.prepare_store.side_effect = store_missing()
     runner.run(decoded_tokens=[0])
-    runner.manager.prepare_store.side_effect = (
-        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
-    )
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=expected_blocks)
 
     runner.scheduler.reset_prefix_cache()
@@ -9757,8 +9742,9 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
     stored_keys: set[OffloadKey] = set()
 
     def store(keys, positions, req_context, trigger):
-        stored_keys.update(keys)
-        return generate_store_output(keys)
+        missing = [key for key in keys if key not in stored_keys]
+        stored_keys.update(missing)
+        return generate_store_output(missing)
 
     runner.manager.prepare_store.side_effect = store
     runner.manager.lookup.side_effect = lambda key, req_context: (
@@ -9835,11 +9821,7 @@ class TestMTPOffload:
         )
 
         runner.new_request(token_ids=[0] * block_size * 3)
-        runner.manager.prepare_store.side_effect = (
-            lambda keys, positions, req_context, trigger, **_: generate_store_output(
-                keys
-            )
-        )
+        runner.manager.prepare_store.side_effect = store_missing()
         runner.run(decoded_tokens=[0])
         # Lookahead hashing is enabled for this connector, so each
         # block is published once the token after it is materialized: the

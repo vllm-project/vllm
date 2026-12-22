@@ -51,6 +51,8 @@ def select_store_candidates(
     scheduler_output: SchedulerOutput,
     req_status: RequestOffloadState,
     start_chunk_idxs: Sequence[int],
+    *,
+    num_hit_tokens: int | None = None,
 ) -> StoreCandidates:
     """Select the computed chunks of a request, from the given chunk of each group.
 
@@ -60,6 +62,7 @@ def select_store_candidates(
         req_status: the request.
         start_chunk_idxs: for each group, the first chunk that the trigger did
             not store yet.
+        num_hit_tokens: select only chunks of this cache hit, if given.
 
     Returns:
         The keys and positions of the reachable chunks, and the chunk range of
@@ -69,7 +72,10 @@ def select_store_candidates(
     blocks_per_chunk = config.blocks_per_chunk
     req = req_status.req
 
-    if req.status is RequestStatus.FINISHED_ABORTED:
+    if num_hit_tokens is not None:
+        # A preempted request has no computed tokens, and its block ids are stale.
+        num_tokens_after_batch = min(num_hit_tokens, req.num_computed_tokens)
+    elif req.status is RequestStatus.FINISHED_ABORTED:
         num_tokens_after_batch = req.num_computed_tokens
     elif req.is_finished():
         num_tokens_after_batch = _committed_num_tokens(req)
@@ -88,6 +94,8 @@ def select_store_candidates(
     group_store_ranges: list[tuple[int, int]] = []
 
     reachable_boundaries = store_boundaries(config, req)
+    if num_hit_tokens is not None:
+        reachable_boundaries += (num_hit_tokens,)
 
     for config_group_idx, (group_config, group_state, stored_chunk_idx) in enumerate(
         zip(config.kv_group_configs, req_status.group_states, start_chunk_idxs)
@@ -102,14 +110,15 @@ def select_store_candidates(
         )
         final_swa_alignment_blocks = _final_swa_alignment_blocks(config, group_config)
         reconsider_final_swa_tail = (
-            req.is_finished()
+            num_hit_tokens is None
+            and req.is_finished()
             and num_chunks != prompt_horizon_chunks
             and config.retention_interval is None
             and final_swa_alignment_blocks is not None
         )
         if config.retention_interval is not None:
             store_horizon_chunks = None
-        elif req.is_finished():
+        elif num_hit_tokens is not None or req.is_finished():
             store_horizon_chunks = num_chunks
         elif num_chunks <= prompt_horizon_chunks:
             store_horizon_chunks = prompt_horizon_chunks
