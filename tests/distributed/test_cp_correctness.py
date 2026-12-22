@@ -229,7 +229,9 @@ def test_lite_pcp_owner_and_cache(vllm_runner):
     _compare(*outputs)
 
 
-def _glm53_sparse_runner(vllm_runner, *, tp_size: int, pcp_size: int):
+def _glm53_sparse_runner(
+    vllm_runner, *, tp_size: int, pcp_size: int, dcp_size: int
+):
     # PCP expands the worker world by pcp_size. Keep TP=1 in the PCP leg so
     # both comparison legs use two GPUs.
     return vllm_runner(
@@ -239,7 +241,7 @@ def _glm53_sparse_runner(vllm_runner, *, tp_size: int, pcp_size: int):
         distributed_executor_backend="mp",
         tensor_parallel_size=tp_size,
         prefill_context_parallel_size=pcp_size,
-        decode_context_parallel_size=2,
+        decode_context_parallel_size=dcp_size,
         dcp_comm_backend="ag_rs",
         additional_config={"decode_backend": "stock"},
         attention_config={"backend": "FLASHMLA_SPARSE"},
@@ -258,12 +260,12 @@ def _glm53_sparse_runner(vllm_runner, *, tp_size: int, pcp_size: int):
 @_SM100
 @multi_gpu_test(num_gpus=2)
 def test_glm53_sparse_pcp_dcp(vllm_runner):
-    """GLM-5.3 sparse MLA matches between TP2-DCP2 and PCP2-DCP2."""
+    """GLM-5.3 sparse MLA matches between TP2 and PCP2-DCP2."""
     single, batch, cold, hot = _natural_pcp_prompts(_GLM53_SMALL)
     outputs = []
-    for tp_size, pcp_size in ((2, 1), (1, 2)):
+    for tp_size, pcp_size, dcp_size in ((2, 1, 1), (1, 2, 2)):
         with _glm53_sparse_runner(
-            vllm_runner, tp_size=tp_size, pcp_size=pcp_size
+            vllm_runner, tp_size=tp_size, pcp_size=pcp_size, dcp_size=dcp_size
         ) as runner:
             llm = runner.get_llm()
             results = _generate(llm, [single])
@@ -272,7 +274,7 @@ def test_glm53_sparse_pcp_dcp(vllm_runner):
             results.extend(_generate(llm, [cold], cached=0))
             results.extend(_generate(llm, [hot], cached=512))
             outputs.append(results)
-    _compare(outputs[0], outputs[1], name_0="TP2-DCP2", name_1="PCP2-DCP2")
+    _compare(outputs[0], outputs[1], name_0="TP2", name_1="PCP2-DCP2")
 
 
 @_SM90
