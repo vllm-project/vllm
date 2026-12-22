@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
 
 import torch
@@ -18,7 +17,10 @@ from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kNvfp4Dynamic,
+    kNvfp4Static,
 )
+
+from ..base import LinearKernel
 
 
 @dataclass(slots=True)
@@ -29,30 +31,31 @@ class NvFp4LinearLayerConfig:
     byte), FP8-E4M3 per-block weight scales (group size 16), and scalar global
     scales for both weights and activations. `act_dtype` is the activation
     dtype of weight-only layers, when the caller knows it.
+    `activation_quant_key` is `kNvfp4Dynamic` for W4A4, `None` for W4A16.
     """
 
     act_dtype: torch.dtype | None = None
+    activation_quant_key: QuantKey | None = kNvfp4Dynamic
 
 
-class NvFp4LinearKernel(ABC):
+class NvFp4LinearKernel(LinearKernel[NvFp4LinearLayerConfig]):
     """Base class for NVFP4 quantized linear kernels.
 
     Each subclass implements a specific GEMM backend (CUTLASS, Marlin, etc).
     The kernel selection mechanism iterates over registered subclasses in
-    priority order,calling `is_supported` and `can_implement` to find the best
-    match for the current hardware.
+    priority order, calling `is_supported`, `_supports_quant_scheme` and
+    `can_implement` to find the best match for the current hardware.
     """
 
-    def __init__(self, config: NvFp4LinearLayerConfig) -> None:
-        assert self.can_implement(config)[0]
-        assert self.is_supported()[0]
-        self.config = config
-
-    def input_quant_key(self) -> QuantKey | None:
-        """Return the input quantization key supported by this kernel. If the kernel
-        does not support input quantization outside of the kernel, return None.
-        """
-        return None
+    @classmethod
+    def _supports_quant_scheme(
+        cls,
+        weight_key: QuantKey | None,
+        activation_key: QuantKey | None,
+    ) -> bool:
+        """NVFP4 weights with FP4 activations (quantized with the checkpoint's
+        static input global scale) or unquantized activations."""
+        return weight_key == kNvfp4Static and activation_key in (None, kNvfp4Dynamic)
 
     def prepare_input(
         self,
@@ -82,47 +85,3 @@ class NvFp4LinearKernel(ABC):
         )
         data = pad_nvfp4_activation_for_cutlass(data, nvfp4_weight_padding_bytes(layer))
         return replace(qa, data=data)
-
-    @classmethod
-    @abstractmethod
-    def is_supported(
-        cls, compute_capability: int | None = None
-    ) -> tuple[bool, str | None]:
-        """Return whether this kernel can run on the current platform."""
-        raise NotImplementedError
-
-    @classmethod
-    def executed_activation_key(
-        cls, activation_quant_key: QuantKey | None
-    ) -> QuantKey | None:
-        """The activation quantization the kernel runs for a layer requesting
-        `activation_quant_key`. Weight-only kernels return None; kernel
-        selection then warns about, or under VLLM_STRICT_QUANT_SCHEME forbids,
-        the fallback."""
-        return activation_quant_key
-
-    @classmethod
-    @abstractmethod
-    def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
-        """Return whether this kernel can handle *config*."""
-        raise NotImplementedError
-
-    @abstractmethod
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        """Transform weights into the format required by this kernel.
-
-        Called once after checkpoint weights have been loaded onto the
-        device.  Implementations should repack / swizzle / pad weights
-        and scales in-place on *layer*.
-        """
-        raise NotImplementedError
-
-    @abstractmethod
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Run the quantized GEMM."""
-        raise NotImplementedError

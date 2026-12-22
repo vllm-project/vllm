@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +9,7 @@ use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, serde_as};
 use thiserror_ext::AsReport as _;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
+use vllm_tokenizer::read_checkpoint_json;
 
 use crate::error::{Error, Result};
 use crate::normalize_top_k;
@@ -153,6 +153,9 @@ impl HfSpecialTokens {
 pub struct ModelConfig {
     model_type: Option<String>,
     vocab_size: Option<u32>,
+    /// Real vocabulary size when `vocab_size` is the padded embedding size
+    /// (Inkling).
+    unpadded_vocab_size: Option<u32>,
     eos_token_id: Option<OneOrManyTokenIds>,
     num_experts: Option<OneOrManyExpertCount>,
     moe_num_experts: Option<OneOrManyExpertCount>,
@@ -287,8 +290,11 @@ impl ModelConfig {
 
     /// Return the effective model vocabulary size, following the same
     /// simplified text-config selection as `model_type`.
+    ///
+    /// `unpadded_vocab_size` wins over `vocab_size`, like Python's
+    /// `get_vocab_size`: rows past it pad the embedding and are not tokens.
     pub fn vocab_size(&self) -> Result<u32> {
-        if let Some(vocab_size) = self.vocab_size {
+        if let Some(vocab_size) = self.unpadded_vocab_size.or(self.vocab_size) {
             Ok(vocab_size)
         } else if let Some(text_config) = self.text_config.as_deref() {
             text_config.vocab_size()
@@ -386,25 +392,35 @@ where
     let Some(path) = path else {
         return Ok(T::default());
     };
-    let content = fs::read_to_string(path).map_err(|error| {
-        Error::Tokenizer(format!(
-            "failed to read {}: {}",
-            path.display(),
-            error.as_report()
-        ))
-    })?;
-    serde_json::from_str(&content).map_err(|error| {
-        Error::Tokenizer(format!(
-            "failed to parse {}: {}",
-            path.display(),
-            error.as_report()
-        ))
-    })
+    read_checkpoint_json(path).map_err(|error| Error::Tokenizer(error.to_report_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{HfTokenizerConfig, ModelConfig, ModelDtype, SamplingDefaults};
+
+    #[test]
+    fn config_json_reads_bare_constants_as_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"time_step_limit": [0.0, Infinity], "low": -Infinity, "nan": NaN,
+                "max": {"__float__": "Infinity"}, "text": "a \"NaN\" b"}"#,
+        )
+        .unwrap();
+        let config: serde_json::Value = super::read_json_file(Some(&path)).unwrap();
+        assert_eq!(
+            config,
+            serde_json::json!({
+                "time_step_limit": [0.0, null],
+                "low": null,
+                "nan": null,
+                "max": {"__float__": "Infinity"},
+                "text": "a \"NaN\" b",
+            })
+        );
+    }
 
     #[test]
     fn tokenizer_config_reads_single_and_named_chat_templates() {
@@ -542,6 +558,22 @@ mod tests {
         assert_eq!(config.num_experts(), 8);
         assert_eq!(config.model_type(), Some("top_level"));
         assert!(config.is_moe());
+    }
+
+    #[test]
+    fn model_config_prefers_unpadded_vocab_size() {
+        // Inkling-Small's `config.json`: `vocab_size` is the padded embedding size.
+        let config: ModelConfig = serde_json::from_str(
+            r#"{
+                "text_config": {
+                    "vocab_size": 201024,
+                    "unpadded_vocab_size": 200058
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.vocab_size().unwrap(), 200058);
     }
 
     #[test]

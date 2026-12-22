@@ -10,7 +10,7 @@ from prometheus_client import Counter, Gauge, Histogram
 
 import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphLogging
-from vllm.config import SupportsMetricsInfo, VllmConfig
+from vllm.config import CUDAGraphMode, SupportsMetricsInfo, VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.metrics import (
     ECConnectorLogging,
     ECConnectorProm,
@@ -26,16 +26,17 @@ from vllm.v1.metrics.buckets import histogram_buckets
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.perf import PerfMetricsLogging, PerfMetricsProm
 from vllm.v1.metrics.prometheus import unregister_vllm_metrics
+from vllm.v1.metrics.spec_decode import SpecDecodingLogging, SpecDecodingProm
 from vllm.v1.metrics.stats import (
     KV_FETCH_STAGES,
     CachingMetrics,
     IterationStats,
     MultiModalCacheStats,
     PromptTokenStats,
+    SchedulerIterationDetails,
     SchedulerStats,
 )
 from vllm.v1.metrics.utils import create_metric_per_engine
-from vllm.v1.spec_decode.metrics import SpecDecodingLogging, SpecDecodingProm
 
 logger = init_logger(__name__)
 
@@ -135,8 +136,7 @@ class LoggingStatLogger(StatLoggerBase):
         self.cudagraph_logging = None
         if self.vllm_config.observability_config.cudagraph_metrics:
             self.cudagraph_logging = CUDAGraphLogging(
-                self.vllm_config.compilation_config.cudagraph_mode,
-                self.vllm_config.compilation_config.cudagraph_capture_sizes,
+                self.vllm_config.compilation_config
             )
         self.last_prompt_throughput: float = 0.0
         self.last_generation_throughput: float = 0.0
@@ -186,21 +186,28 @@ class LoggingStatLogger(StatLoggerBase):
     def _log_iteration_details(
         self, scheduler_stats: SchedulerStats, engine_idx: int
     ) -> None:
-        details = scheduler_stats.iteration_details
-        if details is None:
-            return
+        for record in scheduler_stats.iteration_records:
+            self._log_iteration(record, scheduler_stats, engine_idx)
 
+    def _log_iteration(
+        self,
+        details: SchedulerIterationDetails,
+        scheduler_stats: SchedulerStats,
+        engine_idx: int,
+    ) -> None:
         encoder_msg = ""
         if details.num_encoder_inputs:
             encoder_msg = (
                 f", encoder inputs: {details.num_encoder_inputs}, "
                 f"encoder output embeddings: {details.num_encoder_output_tokens}"
             )
+        elapsed_msg = ""
+        if details.elapsed_ms is not None:
+            elapsed_msg = f", iteration elapsed time: {details.elapsed_ms:.2f} ms"
 
         logger.info(
             "%sIteration(%d): %d context requests, %d context tokens, "
-            "%d generation requests, %d generation tokens, "
-            "iteration elapsed time: %.2f ms%s, "
+            "%d generation requests, %d generation tokens%s%s, "
             "%s KV cache usage: %.1f%%%s",
             self._log_prefix_for_engine(engine_idx),
             details.iteration_index,
@@ -208,7 +215,7 @@ class LoggingStatLogger(StatLoggerBase):
             details.num_ctx_tokens,
             details.num_generation_requests,
             details.num_generation_tokens,
-            details.elapsed_ms,
+            elapsed_msg,
             " (dummy)" if details.is_dummy else "",
             self.kv_cache_device,
             scheduler_stats.kv_cache_usage * 100,
@@ -900,6 +907,35 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
             histogram_iteration_tokens, per_engine_labelvalues
         )
 
+        cudagraph_labelnames = labelnames + ["runtime_mode", "batch"]
+        histogram_cudagraph_step_tokens = self._histogram_cls(
+            name="vllm:cudagraph_step_tokens",
+            documentation=(
+                "Histogram of tokens per target-model forward before padding, "
+                "spec decode tokens included, by CUDA graph runtime mode and "
+                "batch kind (decode or prefill)."
+            ),
+            buckets=iteration_tokens_buckets,
+            labelnames=cudagraph_labelnames,
+        )
+        counter_cudagraph_padding_tokens = self._counter_cls(
+            name="vllm:cudagraph_padding_tokens",
+            documentation=(
+                "Number of padding tokens added to target-model forwards, to fit "
+                "CUDA graph sizes or align DP ranks, by runtime mode and batch kind."
+            ),
+            labelnames=cudagraph_labelnames,
+        )
+        self.cudagraph_step_metrics = {
+            (idx, mode, batch): (
+                histogram_cudagraph_step_tokens.labels(*labelvalues, mode, batch),
+                counter_cudagraph_padding_tokens.labels(*labelvalues, mode, batch),
+            )
+            for idx, labelvalues in per_engine_labelvalues.items()
+            for mode in map(str, CUDAGraphMode.valid_runtime_modes())
+            for batch in ("decode", "prefill")
+        }
+
         histogram_max_num_generation_tokens_request = self._histogram_cls(
             name="vllm:request_max_num_generation_tokens",
             documentation="Histogram of maximum number of requested generation tokens.",
@@ -1215,6 +1251,14 @@ class PrometheusStatLogger(AggregateStatLoggerBase):
 
             if scheduler_stats.perf_stats is not None:
                 self.perf_metrics_prom.observe(scheduler_stats.perf_stats, engine_idx)
+
+            if (cg_stat := scheduler_stats.cudagraph_stats) is not None and (
+                cg_metrics := self.cudagraph_step_metrics.get(
+                    (engine_idx, cg_stat.runtime_mode, cg_stat.batch)
+                )
+            ):
+                cg_metrics[0].observe(cg_stat.num_unpadded_tokens)
+                cg_metrics[1].inc(cg_stat.num_paddings)
 
             if (
                 self.kv_cache_metrics_enabled
