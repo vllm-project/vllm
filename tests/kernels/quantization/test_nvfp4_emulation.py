@@ -1156,6 +1156,13 @@ def test_nvfp4_flydsl_preprocessed_weights(monkeypatch, use_a16):
         (1024, 8192, 3840, True, torch.bfloat16),
         (129, 5120, 2048, True, torch.bfloat16),
         (129, 1024, 2048, True, torch.bfloat16),
+        (64, 6656, 19968, False, torch.bfloat16),
+        (128, 4608, 6656, True, torch.bfloat16),
+        (129, 6144, 4096, True, torch.bfloat16),
+        (145, 4096, 6656, True, torch.bfloat16),
+        (166, 6656, 19968, False, torch.bfloat16),
+        (166, 6656, 33280, True, torch.bfloat16),
+        (177, 16384, 5120, False, torch.bfloat16),
         (1024, 1088, 2048, True, torch.bfloat16),
     ],
 )

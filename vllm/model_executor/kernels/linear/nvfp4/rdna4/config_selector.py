@@ -129,7 +129,42 @@ def stream_activation(m: int, n: int, k: int, *, chunk: bool = False) -> bool:
     return 4096 <= n <= 5120 and (k >= 14336 or (m >= 48 and n >= 4608 and k >= 6144))
 
 
+def _deep_projection(n: int, k: int) -> bool:
+    return n == 6656 and k in (19968, 33280)
+
+
 def _aligned(m: int, n: int, k: int, bf16_conversion: bool) -> NvFp4GemmConfig:
+    deep = bf16_conversion and _deep_projection(n, k)
+    # Avoid a second, mostly empty M128 tile. K64 keeps the live operands
+    # small enough for one wave to cover up to eleven row fragments.
+    if (
+        bf16_conversion
+        and 128 < m <= 192
+        and n >= 4096
+        and n % 64 == 0
+        and k >= 4096
+        and k % 512 == 0
+    ):
+        # Once a tile would need twelve fragments, use two M96 tiles.
+        single = m <= 176
+        if n > 8192:
+            splits, cache = 1, 0
+        elif single and deep and k == 19968:
+            splits, cache = 8, 5
+        else:
+            splits, cache = (4 if single or deep else 2), 1
+        return NvFp4GemmConfig(
+            (m + 15) // 16 * 16 if single else 96,
+            64,
+            64 if single else 128,
+            1,
+            4,
+            split_k=splits,
+            k_unroll=1,
+            left_in_registers=False,
+            lds_mode="swizzle",
+            right_cache_modifier=cache,
+        )
     # With 18 column tiles, trade K partitions for row waves as the
     # KV-A grid grows. Keep the 128-row tile near 1,280 rows.
     if (n, k) == (576, 7168) and (128 < m <= 1088 or 1280 < m <= 1536):
@@ -203,6 +238,8 @@ def _aligned(m: int, n: int, k: int, bf16_conversion: bool) -> NvFp4GemmConfig:
     if m <= 64:
         if n <= 2048:
             split_k = 4
+        elif deep:
+            split_k = 4 if k == 33280 else 2
         elif n <= 5120 and k >= 6144:
             split_k = 2
     if m <= 64 and n % 64 == 0:
@@ -334,6 +371,13 @@ def _aligned(m: int, n: int, k: int, bf16_conversion: bool) -> NvFp4GemmConfig:
         )
     rows = 64 if m <= 64 else 128
     depth = 64 if m <= 64 and k <= 3072 else 128
+    split_k = 2 if tall and k >= 5120 else 1
+    # A single M128 tile gives only 72 or 104 column blocks on these grids.
+    if tall and bf16_conversion:
+        if deep or (n, k) == (4608, 6656):
+            split_k = 4
+        elif (n, k) == (6656, 4096):
+            split_k = 2
     return NvFp4GemmConfig(
         rows,
         64,
@@ -341,7 +385,7 @@ def _aligned(m: int, n: int, k: int, bf16_conversion: bool) -> NvFp4GemmConfig:
         2,
         2,
         4,
-        split_k=2 if tall and k >= 5120 else 1,
+        split_k=split_k,
         k_unroll=1,
         left_in_registers=False,
         lds_mode="swizzle",
@@ -519,6 +563,9 @@ def small_wmma_rows(m: int, n: int, k: int) -> int:
 
 def _select_activation(m: int, n: int, k: int) -> tuple[int, int] | None:
     """BF16 values per thread and fused output columns (zero for separate WMMA)."""
+    # Thirteen full waves convert each row and clear the split-K counters.
+    if _deep_projection(n, k) and (49 <= m <= 64 or 97 <= m <= 192):
+        return k // 416, 0
     if not 2048 <= k <= 32768 or k % 256 or m * k >= 2**31:
         return None
     rows = small_wmma_rows(m, n, k)
