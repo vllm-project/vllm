@@ -441,3 +441,131 @@ def test_rocm_pcp_attention_skips_stream_overlap_path(monkeypatch):
     ):
         assert attention(torch.arange(2), hidden_states) is hidden_states
     base_forward.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("ep", "tp", "dp", "pcp", "expected"),
+    [
+        (True, 2, 1, 2, True),
+        (True, 2, 1, 1, False),
+        (False, 2, 1, 2, False),
+        (True, 1, 1, 2, False),
+    ],
+)
+def test_use_sequence_parallel_enables_for_pcp(ep, tp, dp, pcp, expected):
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=ep,
+            tensor_parallel_size=tp,
+            data_parallel_size=dp,
+            prefill_context_parallel_size=pcp,
+        ),
+        kernel_config=SimpleNamespace(moe_backend="auto"),
+    )
+    assert model_module._use_sequence_parallel(cfg) is expected
+
+
+@pytest.mark.parametrize("rows_list", [[], [0, 2, 3]])
+def test_sp_replay_handles_sharded_and_late_aux_outputs(monkeypatch, rows_list):
+    """Two-rank TP simulation verifies exact gather/scatter, padding, and late aux."""
+    import vllm.models.deepseek_v41.decoder_replay_layers as drl
+
+    monkeypatch.setattr(drl.envs, "VLLM_MOE_SKIP_PADDING", True)
+
+    # Full unsharded inputs (4 tokens, 2 TP ranks -> sp_chunk=2 each).
+    full_h = torch.arange(8, dtype=torch.float32).view(4, 2)
+    full_pre = torch.arange(4, dtype=torch.float32).view(4, 1) * 10
+    pos = torch.arange(4)
+    ids = torch.arange(4)
+    rows = torch.tensor(rows_list, dtype=torch.int64)
+    num_padded = 3  # non-multiple of tp_size=2 -> padded to 4 (2 per TP rank)
+
+    def _shard(x, rank):
+        if x.shape[0] % 2:
+            x = torch.nn.functional.pad(x, (0, 0) * (x.ndim - 1) + (0, 1))
+        return x.chunk(2, dim=0)[rank]
+
+    expected_full_h = full_h[rows] if rows_list else full_h[:0]
+    expected_full_pre = full_pre[rows] if rows_list else full_pre[:0]
+    expected_ar = [
+        expected_full_h,
+        expected_full_pre,
+        expected_full_pre,
+        expected_full_pre,
+        expected_full_h,
+    ]
+    ar_inputs: dict[int, list[torch.Tensor]] = {0: [], 1: []}
+    ag_inputs: dict[int, list[torch.Tensor]] = {0: [], 1: []}
+
+    for tp_rank in (0, 1):
+        ar_queue = iter(expected_ar)
+
+        def _ar(x, _q=ar_queue, _r=tp_rank):
+            ar_inputs[_r].append(x.clone())
+            return next(_q)
+
+        def _ag(x, _r=tp_rank):
+            ag_inputs[_r].append(x.clone())
+            # Fill tail with non-zero sentinel 999.0 to verify [:rows.numel()] slice.
+            base = expected_full_h + 1 if x.shape[-1] == 2 else expected_full_pre + 2
+            pad_n = 4 - base.shape[0]
+            return torch.cat((base, base.new_full((pad_n, *base.shape[1:]), 999.0)))
+
+        monkeypatch.setattr(drl, "get_tensor_model_parallel_rank", lambda r=tp_rank: r)
+        monkeypatch.setattr(drl, "tensor_model_parallel_all_reduce", _ar)
+        monkeypatch.setattr(drl, "sp_shard", lambda x, r=tp_rank: _shard(x, r))
+        monkeypatch.setattr(drl, "sp_all_gather", _ag)
+        monkeypatch.setattr(
+            drl,
+            "sp_padding_mask",
+            lambda mask, p, r=tp_rank: torch.nn.functional.pad(
+                mask, (0, (-p.shape[0]) % 2), value=True
+            ).chunk(2)[r],
+        )
+
+        def run_layers(h, p, i, pre, post, mix, res, _rank=tp_rank):
+            assert p.shape == (num_padded,)
+            assert h.shape == (2, 2) and i.shape == (2,)
+            fc_pad = drl.get_forward_context().is_padding
+            assert fc_pad.tolist() == ([False, False] if _rank == 0 else [False, True])
+            return (h + 1, pre + 2, torch.full((num_padded, 2), 9.0))
+
+        layers = DecoderReplayLayers(
+            2, run_layers, lambda *a: None, set(), "swa", use_sequence_parallel=True
+        )
+        fc = ForwardContext(
+            no_compile_layers={},
+            attn_metadata=None,
+            slot_mapping={},
+            is_padding=torch.tensor([False, False, False]),
+        )
+        layers.replay_batch = ReplayBatch(rows, fc, num_padded=num_padded)
+        h_s, pre_s = _shard(full_h, tp_rank), _shard(full_pre, tp_rank)
+        out_h, out_pre, out_aux = layers(h_s, pos, ids, pre_s, pre_s, pre_s, h_s)
+
+        if rows_list:
+            exp_h = torch.zeros_like(full_h)
+            exp_h[rows] = full_h[rows] + 1
+            exp_pre = torch.zeros_like(full_pre)
+            exp_pre[rows] = full_pre[rows] + 2
+            torch.testing.assert_close(out_h, _shard(exp_h, tp_rank))
+            torch.testing.assert_close(out_pre, _shard(exp_pre, tp_rank))
+            assert (out_aux[rows] == 9.0).all() and (out_aux[1] == 0.0).all()
+        else:
+            assert not out_h.count_nonzero() and not out_pre.count_nonzero()
+            assert out_aux.shape == (4, 2) and not out_aux.count_nonzero()
+
+    if rows_list:
+        assert len(ar_inputs[0]) == len(ar_inputs[1]) == 5
+        for a0, a1, exp in zip(ar_inputs[0], ar_inputs[1], expected_ar):
+            torch.testing.assert_close(a0 + a1, exp)
+        assert len(ag_inputs[0]) == len(ag_inputs[1]) == 2
+        for g0, g1, exp in zip(
+            ag_inputs[0], ag_inputs[1], (expected_full_h + 1, expected_full_pre + 2)
+        ):
+            torch.testing.assert_close(
+                torch.cat((g0, g1), dim=0)[: len(rows_list)], exp
+            )
+    else:
+        assert not ar_inputs[0] and not ar_inputs[1]
+        assert not ag_inputs[0] and not ag_inputs[1]

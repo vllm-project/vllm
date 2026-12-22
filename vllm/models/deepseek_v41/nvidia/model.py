@@ -344,7 +344,11 @@ def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     return (
         parallel_config.enable_expert_parallel
         and parallel_config.tensor_parallel_size > 1
-        and (moe_needs_token_sharded_input or parallel_config.data_parallel_size > 1)
+        and (
+            moe_needs_token_sharded_input
+            or parallel_config.data_parallel_size > 1
+            or parallel_config.prefill_context_parallel_size > 1
+        )
     )
 
 
@@ -820,8 +824,8 @@ class DeepseekV4DecoderLayer(nn.Module):
     ) -> None:
         """Write the KV `forward` would for the replay layers' inputs, skipping
         the rest of the layer; the replay batch then reruns its rows."""
-        # The replay batch rules out Engram and sequence parallel here.
-        assert self.engram is None and not self.use_sequence_parallel
+        # The replay batch rules out Engram here.
+        assert self.engram is None
         *_, x, _, _ = mhc_shifted_post_pre(
             x,
             residual,
@@ -841,6 +845,8 @@ class DeepseekV4DecoderLayer(nn.Module):
             reduce_results=self.fuse_mhc_all_reduce,
             boundary_weight=self.hc_attn_boundary_weight,
         )
+        if self.use_sequence_parallel:
+            x = sp_all_gather(x)[: positions.shape[0]]
         self.attn.forward_kv(positions, x)
 
 
@@ -1139,6 +1145,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 metadata_prefixes,
                 self.layers[cut].attn.swa_cache_layer.prefix,
                 lambda: any(i < cut for i in self.aux_hidden_state_layers),
+                use_sequence_parallel=self.use_sequence_parallel,
             )
             logger.info_once(
                 "Decoder SWA bounded replay: in eager prefill steps, layer %d "
@@ -1335,6 +1342,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             )
 
         full_num_tokens = positions.shape[0]
+        full_input_ids = input_ids
         if self.use_sequence_parallel:
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
@@ -1384,12 +1392,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         )
         late_aux: list[torch.Tensor] = []
         if self.decoder_replay_layers is not None:
+            replay_input_ids = (
+                (full_input_ids if self.use_sequence_parallel else local_input_ids)
+                if self.decoder_replay_layers.replay_batch is not None
+                else input_ids
+            )
             hidden_states, pre_mix, *late_aux = self.decoder_replay_layers(
                 hidden_states,
                 positions,
-                local_input_ids
-                if self.decoder_replay_layers.replay_batch is not None
-                else input_ids,
+                replay_input_ids,
                 pre_mix,
                 post_mix,
                 res_mix,
@@ -1628,10 +1639,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "the pipeline stage holding the last KV source layer must also "
                 "hold every layer after it"
             )
-        elif self.use_sequence_parallel or parallel_config.use_ubatching:
+        elif parallel_config.use_ubatching:
             reason = (
-                "the replay-layer batch shrinks per rank, which sequence and "
-                "microbatching cannot follow"
+                "the replay-layer batch shrinks per rank, which microbatching "
+                "cannot follow"
             )
         elif any(i >= cut for i in getattr(self.config, "engram_layer_ids", ())):
             reason = "an Engram layer sits at or after the last KV source layer"

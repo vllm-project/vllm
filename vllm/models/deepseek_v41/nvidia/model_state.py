@@ -302,6 +302,7 @@ class DeepseekV41ModelState(DefaultModelState):
         self.replay_cudagraphs: DecoderReplayCudaGraphManager | None = None
         if (
             layers is not None
+            and not getattr(layers, "use_sequence_parallel", False)
             and compilation_config.cudagraph_decoder_replay
             and compilation_config.cudagraph_mode.has_piecewise_cudagraphs()
             and is_breakable_cudagraph_enabled(compilation_config)

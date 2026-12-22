@@ -14,11 +14,16 @@ break out to the replay batch, which may run in a graph of its own
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.distributed import (
+    get_tensor_model_parallel_rank,
+    tensor_model_parallel_all_reduce,
+)
 from vllm.forward_context import (
     ForwardContext,
     get_forward_context,
@@ -26,6 +31,11 @@ from vllm.forward_context import (
     override_forward_context,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import MoEOutput
+from vllm.models.common.ops.sequence_parallel import (
+    sp_all_gather,
+    sp_padding_mask,
+    sp_shard,
+)
 
 
 @dataclass(slots=True)
@@ -58,6 +68,7 @@ class DecoderReplayLayers:
         metadata_prefixes: set[str],
         first_swa_prefix: str,
         has_early_aux: Callable[[], bool] = lambda: False,
+        use_sequence_parallel: bool = False,
     ) -> None:
         self.window = window
         self.run_layers = run_layers
@@ -65,6 +76,7 @@ class DecoderReplayLayers:
         self.metadata_prefixes = metadata_prefixes
         self.first_swa_prefix = first_swa_prefix
         self.has_early_aux = has_early_aux
+        self.use_sequence_parallel = use_sequence_parallel
         # Set by the model state every step; None runs the layers on the batch.
         self.replay_batch: ReplayBatch | None = None
         # Set by the model state with replay graphs: PIECEWISE model graphs of
@@ -120,6 +132,8 @@ class DecoderReplayLayers:
         assert isinstance(hidden_states, torch.Tensor)
         rows = replay_batch.rows
         inputs = (hidden_states, *states)
+        if self.use_sequence_parallel:
+            return self._run_sequence_parallel(replay_batch, rows, inputs)
         with override_forward_context(replay_batch.forward_context):
             if replay_batch.run_graph is not None:
                 row_outputs = replay_batch.run_graph(rows, inputs)
@@ -144,3 +158,85 @@ class DecoderReplayLayers:
             )
             for out in row_outputs
         )
+
+    def _run_sequence_parallel(
+        self,
+        replay_batch: ReplayBatch,
+        rows: torch.Tensor,
+        inputs: tuple[torch.Tensor | None, ...],
+    ) -> tuple[torch.Tensor, ...]:
+        """Run the replay layers when hidden/mHC states are TP-sharded.
+
+        `inputs` is `(hidden_states, positions, input_ids, ...)`; `positions`
+        and `input_ids` are unsharded, while all other tensors are TP-sharded.
+        """
+        assert replay_batch.run_graph is None
+        hidden_states = inputs[0]
+        positions = inputs[1]
+        assert hidden_states is not None and positions is not None
+        full_num_tokens = positions.shape[0]
+        sp_chunk = hidden_states.shape[0]
+        tp_start = get_tensor_model_parallel_rank() * sp_chunk
+        tp_end = min(tp_start + sp_chunk, full_num_tokens)
+        owned = (rows >= tp_start) & (rows < tp_end)
+        local_rows = (rows - tp_start).clamp(0, max(sp_chunk - 1, 0))
+
+        row_inputs: list[torch.Tensor | None] = []
+        for idx, t in enumerate(inputs):
+            if t is None:
+                row_inputs.append(None)
+            elif idx in (1, 2):
+                row_inputs.append(t.index_select(0, rows))
+            else:
+                mask = owned.view(-1, *([1] * (t.ndim - 1)))
+                gathered = torch.where(mask, t.index_select(0, local_rows), 0)
+                if rows.numel() > 0:
+                    gathered = tensor_model_parallel_all_reduce(gathered)
+                row_inputs.append(gathered)
+
+        if replay_batch.num_padded is not None:
+            padding = replay_batch.num_padded - rows.numel()
+            if padding > 0:
+                row_inputs = [
+                    None
+                    if t is None
+                    else torch.cat((t, t.new_zeros((padding, *t.shape[1:]))))
+                    for t in row_inputs
+                ]
+
+        row_positions = row_inputs[1]
+        assert row_positions is not None
+        sp_inputs = [
+            t if (t is None or idx == 1) else sp_shard(t)
+            for idx, t in enumerate(row_inputs)
+        ]
+        fc = replay_batch.forward_context
+        if envs.VLLM_MOE_SKIP_PADDING:
+            fc = replace(fc, is_padding=sp_padding_mask(fc.is_padding, row_positions))
+        with override_forward_context(fc):
+            row_outputs = self.run_layers(*sp_inputs)
+
+        # Outputs 0..1 (hidden_states, pre_mix) are TP-sharded; any trailing
+        # late aux hidden states (idx >= 2) are already unsharded.
+        if rows.numel() == 0:
+            return tuple(
+                out.new_zeros(
+                    (sp_chunk if idx < 2 else full_num_tokens, *out.shape[1:])
+                )
+                for idx, out in enumerate(row_outputs)
+            )
+        # Sentinel slot sp_chunk absorbs unowned rows without GPU->CPU sync.
+        dst = torch.where(owned, rows - tp_start, sp_chunk)
+        results: list[torch.Tensor] = []
+        for idx, out in enumerate(row_outputs):
+            if idx < 2:
+                gathered_out = sp_all_gather(out)[: rows.numel()]
+                scattered = out.new_zeros((sp_chunk + 1, *out.shape[1:])).index_copy_(
+                    0, dst, gathered_out
+                )[:sp_chunk]
+            else:
+                scattered = out.new_zeros(
+                    (full_num_tokens, *out.shape[1:])
+                ).index_copy_(0, rows, out[: rows.numel()])
+            results.append(scattered)
+        return tuple(results)
