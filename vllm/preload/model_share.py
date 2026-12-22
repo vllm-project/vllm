@@ -65,12 +65,24 @@ class ModelShareEngine:
         device_index: int | None = None,
         is_draft: bool = False,
         ipc_backend: IPCBackendBase | None = None,
-        warmup_caches: Iterable[WarmupCache] = (),
+        warmup_cache_stores: Iterable[str] = (),
+        compile_cache_adopt_timeout_s: float = 0.0,
     ) -> None:
         self.vllm_config = vllm_config
         self.model_config = model_config
         self.is_draft = is_draft
-        self._warmup_caches = list(warmup_caches)
+        stores = tuple(warmup_cache_stores)
+        self._warmup_caches: list[WarmupCache] = [
+            FlashInferWarmupCache(stores, vllm_config=vllm_config, is_draft=is_draft),
+            CompileArtifactWarmupCache(
+                stores,
+                vllm_config=vllm_config,
+                global_rank=global_rank,
+                device_index=0 if device_index is None else device_index,
+                is_draft=is_draft,
+                adopt_timeout_s=compile_cache_adopt_timeout_s,
+            ),
+        ]
         self.cache_key = build_weight_cache_key(
             vllm_config, model_config, is_draft=is_draft
         )
@@ -121,29 +133,24 @@ class ModelShareEngine:
         seed_config = SeedConfig(
             listen=listen, source=source, token=config.resolve_token()
         )
-        warmup_caches: list[WarmupCache] = [
-            FlashInferWarmupCache(config.warmup_cache_stores, vllm_config=vllm_config),
-            CompileArtifactWarmupCache(
-                config.warmup_cache_stores,
-                vllm_config=vllm_config,
-                global_rank=rank,
-                device_index=device_index,
-                adopt_timeout_s=0.0,
-            ),
-        ]
         return cls(
             vllm_config,
             target_model_config,
             seed_config,
             global_rank=rank,
             device_index=device_index,
-            warmup_caches=warmup_caches,
+            warmup_cache_stores=config.warmup_cache_stores,
         )
 
-    def pull_warmup_caches(self, model: torch.nn.Module | None = None) -> None:
-        """Pull warmup caches from shared stores or the configured peer."""
+    def pull_before_load(self) -> None:
+        """Pull pre-load warmup caches (e.g. compiled artifacts)."""
         for cache in self._warmup_caches:
-            cache.pull(self.transport, model=model)
+            cache.pull_before_load(self.transport)
+
+    def pull_before_warmup(self, model: torch.nn.Module) -> None:
+        """Pull post-load warmup caches (e.g. FlashInfer autotune tables)."""
+        for cache in self._warmup_caches:
+            cache.pull_before_warmup(self.transport, model)
 
     def push_warmup_caches(self, model: torch.nn.Module) -> None:
         """Push post-warmup caches to configured shared stores."""
@@ -197,11 +204,12 @@ class ModelShareEngine:
 
     def share(self, target: torch.nn.Module | WeightCacheState) -> None:
         """Register post-processed weights and start serving peers."""
-        if isinstance(target, torch.nn.Module):
-            wait_for_async_model_load(target)
         if isinstance(target, WeightCacheState):
             state = target
         else:
+            if self.transport._seed_config.listen is None:
+                return
+            wait_for_async_model_load(target)
             tensors, kinds, aliases = collect_tensors(target)
             manifest, storages = build_manifest(tensors, kinds)
             records = [StorageRecord(storage, storage) for storage in storages]

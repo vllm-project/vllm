@@ -229,6 +229,17 @@ def resolve_rank_flashinfer_autotune_file(runner: "GPUModelRunner") -> Path:
     )
 
 
+def is_flashinfer_autotune_enabled(vllm_config: VllmConfig) -> bool:
+    from vllm.platforms import current_platform
+    from vllm.utils.flashinfer import has_flashinfer
+
+    return (
+        vllm_config.kernel_config.enable_flashinfer_autotune
+        and has_flashinfer()
+        and current_platform.has_device_capability(90)
+    )
+
+
 def is_flashinfer_autotune_v2_enabled(vllm_config: VllmConfig) -> bool:
     from vllm.distributed.parallel_state import get_node_count, get_world_group
     from vllm.utils.flashinfer import has_flashinfer_autotune_v2

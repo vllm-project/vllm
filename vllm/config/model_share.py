@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, field_validator, model_validator
 
@@ -28,7 +28,7 @@ class ModelShareConfig:
     """Inline shared secret (mutually exclusive with `token_file`)."""
     fallback: bool = True
     """Fall back to disk when no peer can serve the weights."""
-    warmup_cache_stores: list[str] = Field(default_factory=list)
+    warmup_cache_stores: list[Literal["mooncake"]] = Field(default_factory=list)
     """Shared warmup-cache store backends (e.g. `mooncake`, list or comma-separated)."""
 
     @field_validator("peers", "warmup_cache_stores", mode="before")

@@ -706,12 +706,17 @@ class Worker(WorkerBase):
         # may mutate cache_config or hf_config.quantization_config.
         if (
             not load_dummy_weights
-            and self.vllm_config.model_share_config is not None
-            and self.vllm_config.model_share_config.export
+            and (model_share_config := self.vllm_config.model_share_config) is not None
+            and (
+                model_share_config.export
+                or model_share_config.peers
+                or model_share_config.warmup_cache_stores
+            )
         ):
             self.model_share_engine = ModelShareEngine.from_config(
-                self.vllm_config, export=True
+                self.vllm_config, export=model_share_config.export
             )
+            self.model_share_engine.pull_before_load()
 
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model(
@@ -759,12 +764,6 @@ class Worker(WorkerBase):
                 self.device,
                 self.model_runner.get_model(),
             )
-
-        if not load_dummy_weights and self.vllm_config.model_share_config is not None:
-            engine = self.model_share_engine or ModelShareEngine.from_config(
-                self.vllm_config, export=self.vllm_config.model_share_config.export
-            )
-            engine.pull_warmup_caches(self.model_runner.get_model())
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
@@ -1225,6 +1224,9 @@ class Worker(WorkerBase):
                 randomize_inputs=self.randomize_dummy_inputs,
             )
         self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
+
+        if model_share_engine := getattr(self, "model_share_engine", None):
+            model_share_engine.pull_before_warmup(self.model_runner.get_model())
 
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.

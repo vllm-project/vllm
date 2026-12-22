@@ -14,18 +14,16 @@ from vllm.model_executor.warmup.flashinfer_autotune_cache import (
     flashinfer_autotune_config_hash,
     flashinfer_autotune_filename,
     flashinfer_autotune_root,
+    is_flashinfer_autotune_enabled,
     is_flashinfer_autotune_v2_enabled,
 )
-from vllm.platforms import current_platform
 from vllm.preload.artifact_store import (
     STORE_BACKENDS,
     ArtifactStore,
     DiskArtifactStore,
     artifact_key,
 )
-from vllm.preload.utils import is_draft_model_cacheable
 from vllm.preload.warmup_cache.base import WarmupCache
-from vllm.utils.flashinfer import has_flashinfer
 
 if TYPE_CHECKING:
     import torch
@@ -47,8 +45,10 @@ class FlashInferWarmupCache(WarmupCache):
         store_names: Iterable[str] = (),
         *,
         vllm_config: "VllmConfig | None" = None,
+        is_draft: bool = False,
     ) -> None:
         self._vllm_config = vllm_config
+        self._is_draft = is_draft
         self._store_names = tuple(store_names)
         self._store_sources: list[ArtifactStore] | None = None
 
@@ -66,30 +66,17 @@ class FlashInferWarmupCache(WarmupCache):
         return self._store_sources
 
     def _is_enabled(self) -> bool:
-        cfg = self._vllm_config
-        # Mirrors the gate in the engine's kernel warmup.
         return (
-            cfg is not None
-            and cfg.kernel_config.enable_flashinfer_autotune
-            and has_flashinfer()
-            and current_platform.has_device_capability(90)
-            and not is_draft_model_cacheable(cfg.speculative_config)
-        )
-
-    def _supports_v1_cache(self) -> bool:
-        return (
-            self._is_enabled()
+            not self._is_draft
             and self._vllm_config is not None
+            and is_flashinfer_autotune_enabled(self._vllm_config)
             and not is_flashinfer_autotune_v2_enabled(self._vllm_config)
         )
 
-    def pull(
-        self,
-        transport: "SeedTransport | None",
-        *,
-        model: "torch.nn.Module | None" = None,
+    def pull_before_warmup(
+        self, transport: "SeedTransport | None", model: "torch.nn.Module"
     ) -> None:
-        if model is None or not self._supports_v1_cache():
+        if not self._is_enabled():
             return
         # Shared stores come before peer D2D: they are built for read fan-out.
         if (
@@ -100,7 +87,7 @@ class FlashInferWarmupCache(WarmupCache):
             transport.adopt(self, model)
 
     def push(self, *, model: "torch.nn.Module | None" = None) -> None:
-        if model is None or not self._store_names or not self._supports_v1_cache():
+        if model is None or not self._store_names or not self._is_enabled():
             return
         self._publish_autotune_table(model)
 
@@ -162,7 +149,7 @@ class FlashInferWarmupCache(WarmupCache):
         key, _ = self._table_key(model)
         if (data := self.store_sources[0].get(key)) is None:
             return
-        wrote = [store.put(key, data) for store in self.store_sources]
+        wrote = [store.put(key, data) for store in self.store_sources[1:]]
         if all(wrote):
             logger.info("Published the FlashInfer autotune table: %s", key)
 

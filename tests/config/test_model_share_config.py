@@ -31,6 +31,8 @@ def test_model_share_config_tokens_and_peers(tmp_path: Path):
     assert ModelShareConfig(warmup_cache_stores="mooncake, ").warmup_cache_stores == [
         "mooncake"
     ]
+    with pytest.raises(ValidationError):
+        ModelShareConfig(warmup_cache_stores=["bogus"])
     bad_peers = ("no-port", "[::1]", "::1:29700", "[]:29700", "host:0", "host:65536")
     for bad_peer in bad_peers:
         with pytest.raises(ValidationError):

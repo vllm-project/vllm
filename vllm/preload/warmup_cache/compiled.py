@@ -98,20 +98,10 @@ class CompileArtifactWarmupCache(WarmupCache):
             self._store_sources = [STORE_BACKENDS[name]() for name in self._store_names]
         return self._store_sources
 
-    def pull(
-        self,
-        transport: "SeedTransport | None",
-        *,
-        model: torch.nn.Module | None = None,
-    ) -> None:
-        if (
-            self._key is not None
-            or not self.roots
-            or not self.store_sources
-            or self._vllm_config is None
-        ):
+    def pull_before_load(self, transport: "SeedTransport | None") -> None:
+        if not self.roots or not self.store_sources or self._vllm_config is None:
             return
-        # Named before loading/warmup: loading and warmup mutate the config.
+        # Named before loading: loading and warmup mutate the config.
         self._key = self.bundle_key()
         # Shared stores come before D2D: they need no live source.
         if self.adopt_from_stores(self._key):
@@ -156,14 +146,15 @@ class CompileArtifactWarmupCache(WarmupCache):
         It covers what decides the compiled outputs, so a peer that has
         compiled nothing yet can name the bundle of an earlier generation.
         """
-        assert self._vllm_config is not None
+        vllm_config = self._vllm_config
+        assert vllm_config is not None
         factors = {
-            "config": self._vllm_config.compile_factors(),
+            "config": vllm_config.compile_factors(),
             # A bundle only installs into the roots it was published from.
             "roots": sorted(self.roots),
             "toolchain": _toolchain_factors(self.roots),
             "aiter_gemm_warmup": (
-                self._vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup
+                vllm_config.kernel_config.enable_rocm_aiter_gemm_warmup
             ),
             "rank": self._global_rank,
             "is_draft": self._is_draft,
@@ -193,13 +184,6 @@ class CompileArtifactWarmupCache(WarmupCache):
         return False
 
     def push(self, *, model: torch.nn.Module | None = None) -> None:
-        if (
-            self._key is None
-            and self._vllm_config is not None
-            and self.roots
-            and self.store_sources
-        ):
-            self._key = self.bundle_key()
         if self._key is not None and self._payload is None:
             self.prepare(self._key)
 
