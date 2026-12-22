@@ -31,6 +31,7 @@ from transformers import BatchFeature, PreTrainedConfig
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.aimv2 import AIMv2Model
@@ -337,12 +338,12 @@ class OvisMultiModalProcessor(BaseMultiModalProcessor[OvisProcessingInfo]):
         """Filter image indicators placeholders and convert them to corresponding
         tokens in visual tokenizer.
         For example, [-301, -300, -302, -300, -303, -300, -304, -300, -305]
-        should return [vocab_size-1, vocab_size-2, ..., vocab_size-5]
+        should return [vocab_size-5, vocab_size-4, ..., vocab_size-1]
         """
         hf_config = self.info.get_hf_config()
         vte_vocab_size = hf_config.visual_tokenizer_config.vocab_size
         # -300 is image_atom token, filter them out
-        return [vte_vocab_size + x + 300 for x in image_indicators if x < -300]
+        return [vte_vocab_size - 5 - (x + 301) for x in image_indicators if x < -300]
 
     def _postprocess_hf_mm_data(
         self,
@@ -407,6 +408,8 @@ class OvisMultiModalProcessor(BaseMultiModalProcessor[OvisProcessingInfo]):
     dummy_inputs=OvisDummyInputsBuilder,
 )
 class Ovis(nn.Module, SupportsMultiModal, SupportsPP):
+    supports_mm_device_do_normalize = True
+
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
         if modality.startswith("image"):
@@ -429,6 +432,9 @@ class Ovis(nn.Module, SupportsMultiModal, SupportsPP):
             )
 
         with self._mark_tower_model(vllm_config, "image"):
+            self.input_norm = build_mm_input_norm(
+                vllm_config.model_config, layout="bchw"
+            )
             self.visual_tokenizer = VisualTokenizer(
                 config=config.visual_tokenizer_config,
                 quant_config=quant_config,
@@ -489,7 +495,9 @@ class Ovis(nn.Module, SupportsMultiModal, SupportsPP):
         )
 
         target_dtype = self.visual_tokenizer.dtype
-        visual_tokens = self.visual_tokenizer(image_patches_flat.to(target_dtype))
+        visual_tokens = self.visual_tokenizer(
+            self.input_norm(image_patches_flat, target_dtype)
+        )
         visual_embeds = self.vte(visual_tokens)  # 1:1 numeric eq.
 
         indicator_embeds = self.vte(indicator_tokens)
