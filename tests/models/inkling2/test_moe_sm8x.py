@@ -14,8 +14,11 @@ from vllm.models.inkling2.nvidia.ops.moe_sm90 import (
     select_experts,
     select_experts_aligned,
 )
+from vllm.platforms import current_platform
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+pytestmark = pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="the one-launch router is CUDA's"
+)
 
 
 @pytest.mark.parametrize("num_local, lo", [(64, 0), (64, 64), (128, 0)])
