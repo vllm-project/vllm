@@ -354,6 +354,15 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             request.request_id,
             completed_turn_hashes=completed_turn_hashes,
             shared_prefix_boundary=request.shared_prefix_boundary,
+            sparse_prompt_end=(
+                request.num_prompt_tokens
+                if self.retention_interval == 0
+                and self.layout.window_span is not None
+                and not cache.sub_block
+                and not self.layout.tail_groups
+                and not self.block_pool.num_hash_lookahead_tokens
+                else 0
+            ),
         )
         self.block_pool.release_cache_held(released)
 

@@ -64,6 +64,24 @@ class SnapshotLRU:
             self.clock += 1
             node.last_use = self.clock
 
+    def prefer_replay(self, tip: Snapshot, alignment: int) -> None:
+        """Break a tie between the two windows of a fresh aligned prompt."""
+        parent = tip.parent
+        if (
+            parent is not None
+            and parent.parent is None
+            and len(parent.children) == 1
+            and not tip.children
+            and tip.position - parent.position == alignment
+            and parent in self.lru
+            and tip in self.lru
+            and parent.last_use + 1 == tip.last_use == self.clock
+        ):
+            # Only the parent serves exact replay. An extension can fall
+            # back to it at the cost of one alignment unit.
+            self.lru.move_to_end(parent)
+            parent.last_use, tip.last_use = tip.last_use, parent.last_use
+
     def restore_order(self, node: Snapshot) -> None:
         """Make `node` a candidate at its place by `last_use`."""
         if node.pins or node in self.lru:

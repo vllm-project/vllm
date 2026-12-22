@@ -1180,6 +1180,30 @@ def test_sparse_prefill_publishes_both_replay_windows_before_free():
     _run(scheduler)
 
 
+@pytest.mark.parametrize("reuse_extension", [False, True])
+def test_sparse_replay_eviction(reuse_extension: bool):
+    scheduler = _scheduler([_fa_group(), _swa_group(2 * BS)], num_blocks=32)
+    prompt = list(range(8 * BS))
+    extension = prompt + [0]
+    _run(scheduler, _request(prompt))
+    assert _hit(scheduler, prompt) == len(prompt) - BS
+    assert _hit(scheduler, extension) == len(prompt)
+    if reuse_extension:
+        _run(scheduler, _request(extension))
+
+    pool = scheduler.kv_cache_manager.block_pool
+    held = _pop_uncached(scheduler)
+    held += pool.get_new_blocks(1)
+    if reuse_extension:
+        # A real hit takes precedence over the initial tie-break.
+        assert _hit(scheduler, extension) == len(prompt)
+    else:
+        assert _hit(scheduler, prompt) == len(prompt) - BS
+        assert _hit(scheduler, extension) == len(prompt) - BS
+    pool.free_blocks(held)
+    check_cache(_cache(scheduler), quiescent=True)
+
+
 def test_sparse_prefill_can_borrow_an_earlier_sibling_window():
     scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=128)
     tokens = list(range(512))
