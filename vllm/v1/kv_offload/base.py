@@ -505,10 +505,9 @@ class OffloadingManager(ABC):
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
         """Prepare the given blocks to be offloaded.
-        The given blocks will be protected from eviction until
-        on_step_end() completes the store. Accepted keys may complete in
-        disjoint subsets through separate transfers reported to on_step_end(),
-        in any order and across steps, each with its own outcome.
+        Each accepted key is protected from eviction until on_step_end()
+        completes its transfer. Disjoint subsets may complete in any order
+        and across steps, each with its own outcome.
 
         Args:
             keys: the keys identifying the blocks.
@@ -663,7 +662,7 @@ class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
 
     If block_indices is given, each group (determined by group_sizes) of block IDs
     corresponds to logically contiguous blocks, e.g. blocks 5-10 of a request,
-    except that split store jobs may omit whole chunks while preserving each
+    except that a spec may omit whole chunks while preserving each
     retained chunk's within-chunk block layout.
     block_indices[i] is the block index of the first block in group #i.
     Thus, len(block_indices) == len(group_sizes) = number of KV cache groups.

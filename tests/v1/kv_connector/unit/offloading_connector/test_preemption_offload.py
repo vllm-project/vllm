@@ -437,17 +437,14 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     assert isinstance(meta, OffloadingConnectorMetadata)
     # Only the reused SWA block is flushed synchronously; the remaining
     # untouched SWA + Full blocks run in an async background job.
-    assert len(meta.store_jobs) == 2
     (flushed_id,) = meta.jobs_to_flush or ()
     (bg_id,) = set(meta.store_jobs) - {flushed_id}
     flushed_job = meta.store_jobs[flushed_id]
     bg_job = meta.store_jobs[bg_id]
     assert isinstance(flushed_job.src_spec, GPULoadStoreSpec)
     assert isinstance(bg_job.src_spec, GPULoadStoreSpec)
-    assert flushed_job.src_spec.group_sizes is not None
-    assert bg_job.src_spec.group_sizes is not None
     # Together both jobs spill both active SWA window blocks and all 5 Full
-    # blocks, while every same-step reused SWA block is inside the flushed job.
+    # blocks, while only the same-step reused SWA block is flushed immediately.
     flushed_swa = flushed_job.src_spec.block_ids[
         : flushed_job.src_spec.group_sizes[0]
     ].tolist()
@@ -455,7 +452,8 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     window = set(req2_swa_window_blocks)
     assert set(flushed_swa) == window & reallocated_same_step
     assert set(bg_swa) == window - reallocated_same_step
-    assert flushed_job.src_spec.group_sizes[1] + bg_job.src_spec.group_sizes[1] == 5
+    assert flushed_job.src_spec.group_sizes[1] == 0
+    assert bg_job.src_spec.group_sizes[1] == 5
 
     # Complete both transfers and verify resumed req2 reloads all 20
     # committed tokens (prompt + decode) across both SWA and Full groups.
@@ -850,7 +848,6 @@ def test_preemption_partial_capacity_keeps_earliest_prefix(request_runner):
     (load_job,) = resume_meta.load_jobs.values()
     assert isinstance(load_job.dst_spec, GPULoadStoreSpec)
     assert len(load_job.dst_spec.block_ids) == 2
-    assert isinstance(cpu_manager, _RecordingCPUManager)
     assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
 
 
@@ -950,7 +947,7 @@ def test_preemption_hybrid_swa_evicts_obsolete_window_chunks(request_runner):
 
 def test_preemption_split_keeps_multiblock_chunk_atomic(request_runner):
     """Reusing one block of a multi-block chunk flushes the whole chunk."""
-    runner, _, req1_blocks, out2 = _setup_two_req_preemption(
+    _, _, req1_blocks, out2 = _setup_two_req_preemption(
         request_runner, blocks_per_chunk=2
     )
     assert out2.preempted_req_ids == {"req1"}
@@ -1017,7 +1014,7 @@ def test_preemption_split_interleaved_chunks(request_runner):
         offered_positions,
         [KeyChunk(0, i) for i in range(len(keys))],
         store_output,
-        _RecordingSink(),  # type: ignore[arg-type]
+        _RecordingSink(),
         write_candidate_block_ids={blocks[2], blocks[4]},
     )
     assert emitted == [

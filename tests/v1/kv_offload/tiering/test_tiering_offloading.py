@@ -3115,12 +3115,12 @@ class TestTieringOffloadingManager:
         self.manager.prepare_store(
             initial_chunks, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
         )
-        assert self.manager._req_state[ctx.req_id].pending_primary_stores == 2
+        assert self.manager._req_state[ctx.req_id].pending_primary_store_keys == 2
 
         self.manager.reset_cache()
 
         assert ctx.req_id in self.manager._req_state
-        assert self.manager._req_state[ctx.req_id].pending_primary_stores == 0
+        assert self.manager._req_state[ctx.req_id].pending_primary_store_keys == 0
         tier1_on_request_finished.assert_not_called()
         tier2_on_request_finished.assert_not_called()
 

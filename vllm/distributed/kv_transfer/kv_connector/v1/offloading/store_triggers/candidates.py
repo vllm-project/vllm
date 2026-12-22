@@ -178,14 +178,14 @@ def select_store_candidates(
 class _StoreBucket:
     chunks: list[list[tuple[int, OffloadKey]]]
     positions: dict[OffloadKey, int]
-    spec_indices: list[int] | None
+    spec_indices: list[int]
 
     @classmethod
-    def empty(cls, num_groups: int, *, track_indices: bool) -> "_StoreBucket":
+    def empty(cls, num_groups: int) -> "_StoreBucket":
         return cls(
             chunks=[[] for _ in range(num_groups)],
             positions={},
-            spec_indices=[] if track_indices else None,
+            spec_indices=[],
         )
 
 
@@ -198,7 +198,7 @@ def _emit_store_job(
     dst_spec: LoadStoreSpec,
     sink: StoreJobSink,
 ) -> None:
-    """Build the GPU spec and fencing lists for one job and submit it."""
+    """Build the GPU spec and fencing lists for one job and add it to the sink."""
     req = req_status.req
     blocks_per_chunk = config.blocks_per_chunk
     group_sizes: list[int] = []
@@ -263,7 +263,7 @@ def add_store_job(
     store_output: PrepareStoreOutput,
     sink: StoreJobSink,
     *,
-    write_candidate_block_ids: AbstractSet[int] | None = None,
+    write_candidate_block_ids: AbstractSet[int] = frozenset(),
 ) -> None:
     """Build GPU spec(s) and fencing lists for accepted keys and add job(s).
 
@@ -285,8 +285,8 @@ def add_store_job(
     )
     num_groups = len(config.kv_group_configs)
     blocks_per_chunk = config.blocks_per_chunk
-    bg = _StoreBucket.empty(num_groups, track_indices=can_split)
-    urgent = _StoreBucket.empty(num_groups, track_indices=True) if can_split else None
+    bg = _StoreBucket.empty(num_groups)
+    urgent = _StoreBucket.empty(num_groups) if can_split else None
 
     for spec_idx, key in enumerate(store_output.keys_to_store):
         if key in bg.positions or (urgent is not None and key in urgent.positions):
@@ -294,7 +294,6 @@ def add_store_job(
         pos, (group_idx, chunk_idx) = offered[key]
         bucket = bg
         if urgent is not None:
-            assert write_candidate_block_ids is not None
             block_ids = req_status.group_states[group_idx].block_ids
             start = chunk_idx * blocks_per_chunk
             if any(
@@ -304,14 +303,12 @@ def add_store_job(
                 bucket = urgent
         bucket.chunks[group_idx].append((chunk_idx, key))
         bucket.positions[key] = pos
-        if bucket.spec_indices is not None:
-            bucket.spec_indices.append(spec_idx)
+        bucket.spec_indices.append(spec_idx)
 
     if urgent is not None and urgent.positions and bg.positions:
         store_spec = store_output.store_spec
         assert isinstance(store_spec, SupportsChunkSelection)
         for bucket in (urgent, bg):
-            assert bucket.spec_indices is not None
             _emit_store_job(
                 config,
                 events_tracker,
