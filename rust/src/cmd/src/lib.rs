@@ -9,8 +9,6 @@
 //! server flags of `vllm-rs serve`, and converts them with
 //! [`ServerArgs::server_config`]. See `examples/provided_llm.rs`.
 
-mod cli;
-mod dry_run;
 mod frontend;
 mod process;
 
@@ -23,8 +21,8 @@ use thiserror_ext::AsReport as _;
 use tracing::error;
 use vllm_tracing::LogLevel;
 
-use crate::cli::{BenchCommand, Cli, Command};
-pub use crate::cli::{ListenerArgs, ServerArgs, StructuredOutputsConfig};
+use crate::frontend::cli::{BenchCommand, Cli, Command};
+pub use crate::frontend::cli::{ListenerArgs, ServerArgs, StructuredOutputsConfig};
 pub use crate::process::{build_runtime, raise_nofile_limit, shutdown_signal};
 
 /// Run the `vllm-rs` command line of this process.

@@ -3,6 +3,9 @@
 
 //! The serving commands of `vllm-rs`: `frontend`, `serve` and `render`.
 
+pub(crate) mod cli;
+mod dry_run;
+
 use std::process::ExitStatus;
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,10 +19,9 @@ use vllm_mm_cache::MmProcessorShmCache;
 use vllm_remote_llm::GrpcLlm;
 use vllm_server::{LlmSource, Server};
 
-use crate::cli::{
+use self::cli::{
     ArgsJsonError, FrontendArgs, RenderArgs, ServeArgs, frontend_ipc_handshake_address,
 };
-use crate::dry_run;
 use crate::process::shutdown_signal;
 
 /// Reason that caused a managed `serve` session to stop.

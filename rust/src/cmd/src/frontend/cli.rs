@@ -58,16 +58,16 @@ use vllm_server::{
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
 
-pub use crate::cli::args_json::ArgsJsonError;
-use crate::cli::args_json::parse_runtime_args_json;
-use crate::cli::engine_core::EngineCoreArgs;
-pub use crate::cli::listener::ListenerArgs;
-use crate::cli::logging::LoggingArgs;
-use crate::cli::media::MediaArgs;
-use crate::cli::mm_cache::MmProcessorCacheArgs;
-use crate::cli::model::ModelArgs;
-use crate::cli::ssl::SslArgs;
-use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
+pub use crate::frontend::cli::args_json::ArgsJsonError;
+use crate::frontend::cli::args_json::parse_runtime_args_json;
+use crate::frontend::cli::engine_core::EngineCoreArgs;
+pub use crate::frontend::cli::listener::ListenerArgs;
+use crate::frontend::cli::logging::LoggingArgs;
+use crate::frontend::cli::media::MediaArgs;
+use crate::frontend::cli::mm_cache::MmProcessorCacheArgs;
+use crate::frontend::cli::model::ModelArgs;
+use crate::frontend::cli::ssl::SslArgs;
+use crate::frontend::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
 
 /// Top-level parser for the `vllm-rs` binary.
 #[derive(Debug, Parser)]
