@@ -93,7 +93,7 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
     key = make_offload_key(b"block-hash", 0)
 
     output = manager.prepare_store(
-        [key], ReqContext(req_id="r1"), trigger=StoreTrigger.ON_COMPUTE
+        [key], [16], ReqContext(req_id="r1"), trigger=StoreTrigger.ON_COMPUTE
     )
 
     assert output is not None
@@ -127,15 +127,15 @@ def test_store_events_need_the_global_and_tier_flags(
     )
     manager = spec.get_manager(None)
     stored, failed = make_offload_key(b"a", 0), make_offload_key(b"b", 0)
-    ctx = ReqContext(req_id="r1", _offload_key_positions={stored: 16, failed: 32})
+    ctx = ReqContext(req_id="r1")
     trigger = StoreTrigger.ON_COMPUTE
-    manager.prepare_store([stored, failed], ctx, trigger=trigger)
+    manager.prepare_store([stored, failed], [16, 32], ctx, trigger=trigger)
 
     result = manager.on_step_end(
         StepEndContext(
             transfers=[
-                CompletedTransfer([stored], ctx, trigger=trigger),
-                CompletedTransfer([failed], ctx, trigger=trigger, success=False),
+                CompletedTransfer([stored], [16], ctx, trigger=trigger),
+                CompletedTransfer([failed], [32], ctx, trigger=trigger, success=False),
             ]
         )
     )

@@ -695,6 +695,24 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         },
         marks=[pytest.mark.core_model],
     ),
+    "isaac": VitCudagraphTestConfig(
+        model="PerceptronAI/Isaac-0.2-2B-Preview",
+        modalities=["image"],
+        image_prompt=qwen_vl_chat_template("<image>What is in this image?"),
+        max_model_len=4096,
+        compilation_config_overrides={
+            "encoder_cudagraph_token_budgets": [256, 1536],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+        vllm_runner_kwargs={
+            "load_format": "dummy",
+            "hf_overrides": partial(
+                dummy_hf_overrides,
+                model_arch="IsaacForConditionalGeneration",
+            ),
+        },
+        marks=[pytest.mark.core_model],
+    ),
     "llava_next": VitCudagraphTestConfig(
         model="llava-hf/llava-v1.6-mistral-7b-hf",
         modalities=["image"],
@@ -1718,6 +1736,235 @@ def test_phi4siglip_encoder_cudagraph(dist_init, tmp_path):
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
 )
+def test_isaac_encoder_cudagraph(dist_init, tmp_path):
+    """Verify IsaacForConditionalGeneration encoder graph capture, replay,
+    pixel-shuffle gather parity, replay isolation, and eager fallbacks."""
+    import json
+
+    import torch
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+
+    from vllm.config import CompilationConfig, ModelConfig, VllmConfig
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.model_executor.models.isaac import IsaacForConditionalGeneration
+    from vllm.triton_utils import HAS_TRITON
+    from vllm.utils.flashinfer import has_flashinfer
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    cfg_dir = tmp_path / "isaac_tiny"
+    cfg_dir.mkdir()
+    tok = Tokenizer(WordLevel({"<unk>": 0, "<image>": 1, "<|image_pad|>": 2}, "<unk>"))
+    tok.pre_tokenizer = Whitespace()
+    tok.save(str(cfg_dir / "tokenizer.json"))
+    (cfg_dir / "tokenizer_config.json").write_text(
+        json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"})
+    )
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "isaac",
+                "architectures": ["IsaacForConditionalGeneration"],
+                "vocab_size": 1024,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "pixel_shuffle_scale": 2,
+                "vision_min_num_patches": 64,
+                "vision_max_num_patches": 256,
+                "vision_patch_size": 16,
+                "vision_token": "<image>",
+                "vision_config": {
+                    "model_type": "isaac_vision",
+                    "hidden_size": 256,
+                    "intermediate_size": 512,
+                    "num_attention_heads": 4,
+                    "num_hidden_layers": 2,
+                    "patch_size": 16,
+                    "num_channels": 3,
+                    "num_patches": 64,
+                    "pixel_shuffle_scale_factor": 2,
+                },
+            }
+        )
+    )
+    device = torch.device(current_platform.device_type, 0)
+    dtype = torch.bfloat16
+
+    def build(attn_backend: str):
+        vllm_cfg = VllmConfig(
+            model_config=ModelConfig(
+                str(cfg_dir),
+                dtype="bfloat16",
+                max_model_len=1024,
+                mm_encoder_attn_backend=attn_backend,
+            ),
+            compilation_config=CompilationConfig(
+                cudagraph_mm_encoder=True,
+                encoder_cudagraph_token_budgets=[16, 40],
+                encoder_cudagraph_max_vision_items_per_batch=3,
+            ),
+        )
+        with set_default_torch_dtype(dtype):
+            m = initialize_model(vllm_cfg).to(device).eval()
+        assert isinstance(m, IsaacForConditionalGeneration)
+
+        torch.manual_seed(0)
+        for name, param in m.named_parameters():
+            if "norm" in name and param.ndim == 1:
+                param.data.zero_() if "bias" in name else param.data.fill_(1.0)
+            else:
+                param.data.normal_(std=0.02)
+        return m, vllm_cfg
+
+    def make_img(hw: tuple[int, int], seed: int):
+        h, w = hw
+        gen = torch.Generator(device=device).manual_seed(seed)
+        pv = torch.randn((h * w, 768), generator=gen, device=device, dtype=dtype)
+        grid = torch.tensor([1, h, w], dtype=torch.int64)
+        return pv, grid
+
+    with torch.inference_mode():
+        # Non-square aspect ratios, smallest first (48 -> 12 out, 80 -> 20 out)
+        # to exercise descending [1, 0] reorder, pixel-shuffle gather, and scatter.
+        pv0, grid0 = make_img((6, 8), seed=11)
+        pv1, grid1 = make_img((8, 10), seed=29)
+        pv_single, grid_single = make_img((4, 8), seed=37)
+        pv_alt, grid_alt = make_img((8, 6), seed=53)
+        pv_overflow, grid_overflow = make_img((14, 14), seed=71)  # 49 out > 40
+
+        pv_pair = torch.cat([pv0, pv1], dim=0)
+        grid_pair = torch.stack([grid0, grid1], dim=0)
+
+        sdpa_m, _ = build("TORCH_SDPA")
+        assert sdpa_m.get_encoder_cudagraph_config().modalities == []
+        assert (
+            sdpa_m.embed_multimodal(pixel_values=pv0[:0], image_grid_thw=grid_pair[:0])
+            == ()
+        )
+        # Use the legacy per-image path so eager and graph cannot share a
+        # pixel-shuffle indexing error with the reference.
+        with gpu_sync_allowed():
+            grids = grid_pair[:, 1:].to(device=device, dtype=torch.int32)
+            ref0 = sdpa_m.vision_embedding((pv0, grids[:1]))
+            ref1 = sdpa_m.vision_embedding((pv1, grids[1:]))
+        assert ref0.shape == (12, 256)
+        assert ref1.shape == (20, 256)
+        for actual, ref in zip(
+            sdpa_m.embed_multimodal(pixel_values=pv_pair, image_grid_thw=grid_pair),
+            (ref0, ref1),
+            strict=True,
+        ):
+            torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+
+        supported = current_platform.get_supported_vit_attn_backends()
+        default_backend = current_platform.get_vit_attn_backend(
+            head_size=64, dtype=dtype
+        )
+        backends: list[str] = []
+        if default_backend != AttentionBackendEnum.TORCH_SDPA:
+            backends.append(default_backend.name)
+        elif HAS_TRITON and AttentionBackendEnum.TRITON_ATTN in supported:
+            backends.append(AttentionBackendEnum.TRITON_ATTN.name)
+        if (
+            current_platform.is_cuda()
+            and has_flashinfer()
+            and AttentionBackendEnum.FLASHINFER in supported
+            and AttentionBackendEnum.FLASHINFER.name not in backends
+        ):
+            backends.append(AttentionBackendEnum.FLASHINFER.name)
+
+        last_model = None
+        for backend in backends:
+            m, vllm_cfg = build(backend)
+            last_model = m
+            cg_cfg = m.get_encoder_cudagraph_config()
+            assert cg_cfg.modalities == ["image"]
+            assert "gather_idx" in cg_cfg.buffer_keys
+            if backend == "FLASHINFER":
+                assert "sequence_lengths" in cg_cfg.buffer_keys
+
+            mgr = EncoderCudaGraphManager(
+                vllm_config=vllm_cfg, device=device, dtype=dtype, model=m
+            )
+            with graph_capture(device=device):
+                mgr.capture(graph_pool=current_platform.graph_pool_handle())
+
+            # 1. Single image replay (8 output tokens -> padded into budget 16).
+            eager_single = m.embed_multimodal(
+                pixel_values=pv_single, image_grid_thw=grid_single.unsqueeze(0)
+            )[0]
+            cg_single = mgr.execute(
+                {"pixel_values": pv_single, "image_grid_thw": grid_single.unsqueeze(0)}
+            )[0]
+            assert cg_single.shape == (8, 256)
+            torch.testing.assert_close(cg_single, eager_single, rtol=0.016, atol=0.016)
+            cg_single_snapshot = cg_single.clone()
+
+            # 2. Multi-image mixed-aspect replay (12 + 20 = 32 -> budget 40).
+            eager_pair = m.embed_multimodal(
+                pixel_values=pv_pair, image_grid_thw=grid_pair
+            )
+            before = mgr.get_cumulative_stats()
+            cg_pair = mgr.execute(
+                {"pixel_values": pv_pair, "image_grid_thw": grid_pair}
+            )
+            after = mgr.get_cumulative_stats()
+            assert after["graph_hits"] - before["graph_hits"] == 2
+            assert after["graph_misses"] - before["graph_misses"] == 0
+            for out in (eager_pair, cg_pair):
+                for actual, ref in zip(out, (ref0, ref1), strict=True):
+                    assert actual.device == device and torch.isfinite(actual).all()
+                    torch.testing.assert_close(actual, ref, rtol=0.016, atol=0.016)
+            cg_pair_snapshots = [t.clone() for t in cg_pair]
+
+            # 3. Consecutive replay with different shape/values must not pollute
+            # previously returned outputs.
+            eager_alt = m.embed_multimodal(
+                pixel_values=pv_alt, image_grid_thw=grid_alt.unsqueeze(0)
+            )[0]
+            cg_alt = mgr.execute(
+                {"pixel_values": pv_alt, "image_grid_thw": grid_alt.unsqueeze(0)}
+            )[0]
+            torch.testing.assert_close(cg_alt, eager_alt, rtol=0.016, atol=0.016)
+            torch.testing.assert_close(cg_single, cg_single_snapshot, rtol=0, atol=0)
+            for orig, snap in zip(cg_pair, cg_pair_snapshots):
+                torch.testing.assert_close(orig, snap, rtol=0, atol=0)
+
+            # 4. Budget overflow falls back to eager cleanly.
+            eager_ovf = m.embed_multimodal(
+                pixel_values=pv_overflow, image_grid_thw=grid_overflow.unsqueeze(0)
+            )[0]
+            before = mgr.get_cumulative_stats()
+            cg_ovf = mgr.execute(
+                {
+                    "pixel_values": pv_overflow,
+                    "image_grid_thw": grid_overflow.unsqueeze(0),
+                }
+            )[0]
+            after = mgr.get_cumulative_stats()
+            assert after["graph_misses"] - before["graph_misses"] == 1
+            assert cg_ovf.shape == (49, 256)
+            torch.testing.assert_close(cg_ovf, eager_ovf, rtol=0.016, atol=0.016)
+
+        if last_model is not None:
+            with gpu_sync_allowed():
+                last_model.vision_embedding.linear_fc1.to("cpu")
+            assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
 def test_eagle2_5_vl_encoder_cudagraph(dist_init, tmp_path):
     """Verify Eagle2.5-VL encoder graph capture, replay parity, and fallbacks."""
     import json
@@ -1952,9 +2199,9 @@ def test_llava_next_encoder_cudagraph(dist_init, tmp_path):
         CompilationConfig,
         ModelConfig,
         VllmConfig,
-        set_current_vllm_config,
     )
     from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.model_loader.utils import initialize_model
     from vllm.model_executor.models.llava_next import (
         LlavaNextForConditionalGeneration,
     )
@@ -2014,10 +2261,10 @@ def test_llava_next_encoder_cudagraph(dist_init, tmp_path):
             encoder_cudagraph_max_vision_items_per_batch=3,
         ),
     )
-    with set_current_vllm_config(vllm_cfg), set_default_torch_dtype(dtype):
-        model = (
-            LlavaNextForConditionalGeneration(vllm_config=vllm_cfg).to(device).eval()
-        )
+    with set_default_torch_dtype(dtype):
+        model = initialize_model(vllm_cfg)
+        assert isinstance(model, LlavaNextForConditionalGeneration)
+        model = model.to(device).eval()
 
     torch.manual_seed(0)
     for name, param in model.named_parameters():
