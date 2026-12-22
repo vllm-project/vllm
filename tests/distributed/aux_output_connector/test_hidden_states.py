@@ -14,7 +14,7 @@ from vllm.distributed.aux_output_connector.hidden_states import (
 )
 from vllm.entrypoints.generate.aux_outputs import hidden_states_response_fields
 from vllm.exceptions import GenerationError
-from vllm.outputs import CompletionOutput
+from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine import (
     EngineCoreOutput,
@@ -104,7 +104,10 @@ def test_prompt_rows_cross_chunks_keep_first_versions_and_reject_missing_rows():
         partial = processor.process_outputs(
             [
                 EngineCoreOutput(
-                    request_id="p", new_token_ids=[], prompt_hidden_states=(1, rows[:1])
+                    request_id="p",
+                    new_token_ids=[],
+                    prompt_hidden_states=(1, rows[:1]),
+                    remaining_prefill_tokens=2,
                 )
             ],
             weight_version=version,
@@ -114,27 +117,26 @@ def test_prompt_rows_cross_chunks_keep_first_versions_and_reject_missing_rows():
         assert not partial.request_outputs
         assert not stats.time_to_first_tokens_iter
     stats = IterationStats()
-    result = (
-        processor.process_outputs(
-            [
-                EngineCoreOutput(
-                    request_id="p",
-                    new_token_ids=[5],
-                    prompt_hidden_states=(2, rows[1:]),
-                    finish_reason=FinishReason.LENGTH,
-                )
-            ],
-            weight_version="second",
-            engine_core_timestamp=2.0,
-            iteration_stats=stats,
-        )
-        .request_outputs[0]
-        .outputs[0]
-    )
+    request_output = processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="p",
+                new_token_ids=[5],
+                prompt_hidden_states=(2, rows[1:]),
+                finish_reason=FinishReason.LENGTH,
+            )
+        ],
+        weight_version="second",
+        engine_core_timestamp=2.0,
+        iteration_stats=stats,
+    ).request_outputs[0]
+    assert isinstance(request_output, RequestOutput)
+    result = request_output.outputs[0]
     assert len(stats.time_to_first_tokens_iter) == 1
     assert result.hidden_states is None
     assert result.prompt_hidden_states_start == 1
     torch.testing.assert_close(result.prompt_hidden_states, rows, atol=0, rtol=0)
+    assert result.prompt_hidden_states_weight_versions is not None
     assert [
         (s.version, s.start, s.end) for s in result.prompt_hidden_states_weight_versions
     ] == [
@@ -153,8 +155,11 @@ def test_prompt_rows_cross_chunks_keep_first_versions_and_reject_missing_rows():
         ]
     )
     assert failed.reqs_to_abort == ["p"]
-    assert failed.request_outputs[0].error.code == "hidden_states_unavailable"
-    assert failed.request_outputs[0].outputs[0].prompt_hidden_states is None
+    failed_output = failed.request_outputs[0]
+    assert isinstance(failed_output, RequestOutput)
+    assert failed_output.error is not None
+    assert failed_output.error.code == "hidden_states_unavailable"
+    assert failed_output.outputs[0].prompt_hidden_states is None
     assert processor.get_num_unfinished_requests() == 0
 
 
@@ -182,22 +187,21 @@ def test_frontend_delivers_window_only_at_completion_and_rejects_missing_rows():
     first = processor.process_outputs(
         [EngineCoreOutput(request_id="r", new_token_ids=[4])]
     ).request_outputs[0]
+    assert isinstance(first, RequestOutput)
     assert first.outputs[0].hidden_states is None
     rows = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-    last = (
-        processor.process_outputs(
-            [
-                EngineCoreOutput(
-                    request_id="r",
-                    new_token_ids=[5, 6],
-                    hidden_states=rows,
-                    finish_reason=FinishReason.LENGTH,
-                ),
-            ]
-        )
-        .request_outputs[0]
-        .outputs[0]
-    )
+    request_output = processor.process_outputs(
+        [
+            EngineCoreOutput(
+                request_id="r",
+                new_token_ids=[5, 6],
+                hidden_states=rows,
+                finish_reason=FinishReason.LENGTH,
+            ),
+        ]
+    ).request_outputs[0]
+    assert isinstance(request_output, RequestOutput)
+    last = request_output.outputs[0]
     assert last.hidden_states_start == 3
     torch.testing.assert_close(last.hidden_states, rows, rtol=0, atol=0)
     processor.add_request(request, prompt=None)
@@ -212,8 +216,11 @@ def test_frontend_delivers_window_only_at_completion_and_rejects_missing_rows():
         ]
     )
     assert failed.reqs_to_abort == ["r"]
-    assert failed.request_outputs[0].error.code == "hidden_states_unavailable"
-    assert failed.request_outputs[0].outputs[0].hidden_states is None
+    failed_output = failed.request_outputs[0]
+    assert isinstance(failed_output, RequestOutput)
+    assert failed_output.error is not None
+    assert failed_output.error.code == "hidden_states_unavailable"
+    assert failed_output.outputs[0].hidden_states is None
     assert processor.get_num_unfinished_requests() == 0
 
 
@@ -249,9 +256,15 @@ def test_engine_output_preserves_existing_wire_positions():
         ],
         array_like=True,
     )
-    output = EngineCoreOutput(request_id="r", new_token_ids=[8], num_nans_in_logits=7)
+    output = EngineCoreOutput(
+        request_id="r",
+        new_token_ids=[8],
+        num_nans_in_logits=7,
+        remaining_prefill_tokens=12,
+    )
     decoded = MsgpackDecoder(baseline).decode(MsgpackEncoder().encode(output))
     assert decoded.num_nans_in_logits == 7
+    assert decoded.remaining_prefill_tokens == 12
     assert decoded.routed_experts is None
     assert decoded.error is None
 
@@ -301,8 +314,11 @@ def test_missing_hidden_rows_do_not_discard_other_requests(asynchronous):
         healthy = healthy_queue.get_nowait()
     else:
         failed, healthy = result.request_outputs
+        assert isinstance(failed, RequestOutput)
+        assert failed.error is not None
         assert failed.error.code == "hidden_states_unavailable"
         assert failed.outputs[0].finish_reason == "error"
+    assert isinstance(healthy, RequestOutput)
     assert healthy.outputs[0].finish_reason == "length"
     assert healthy.outputs[0].token_ids == [3]
 
@@ -346,6 +362,7 @@ def test_abort_discards_partial_prompt_rows_before_request_id_reuse():
             )
         ]
     ).request_outputs[0]
+    assert isinstance(result, RequestOutput)
     torch.testing.assert_close(
         result.outputs[0].prompt_hidden_states, fresh, atol=0, rtol=0
     )
@@ -404,7 +421,9 @@ def test_parallel_sampling_keeps_missing_hidden_error(output_kind, broken_index)
             ]
         )
         assert result.reqs_to_abort == ([child_id] if broken else [])
-        results.extend(result.request_outputs)
+        for output in result.request_outputs:
+            assert isinstance(output, RequestOutput)
+            results.append(output)
     assert processor.get_num_unfinished_requests() == 0
     assert results[-1].finished
     failed = next(result for result in results if result.error is not None)
