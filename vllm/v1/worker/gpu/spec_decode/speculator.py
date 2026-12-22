@@ -333,13 +333,6 @@ class DraftModelSpeculator(BaseSpeculator):
             )
 
         if self.use_acceptance_estimator:
-            if self.use_local_argmax_reduction:
-                raise ValueError(
-                    "Adaptive verification without a confidence head estimates "
-                    "per-position acceptance from the draft logits, which "
-                    "use_local_argmax_reduction never materializes. Disable one "
-                    "of them."
-                )
             logger.info_once(
                 "Adaptive verification uses the online acceptance estimator."
             )
@@ -602,9 +595,38 @@ class DraftModelSpeculator(BaseSpeculator):
                 f"{self.model.__class__.__name__} does not implement "
                 "get_top_tokens()."
             )
+        if self.use_acceptance_estimator:
+            if not hasattr(self.model, "get_local_draft_logits"):
+                raise ValueError(
+                    "Adaptive verification with use_local_argmax_reduction "
+                    f"requires {self.model.__class__.__name__} to implement "
+                    "get_local_draft_logits()."
+                )
+            d2t = getattr(self.model, "draft_id_to_target_id", None)
+            if d2t is not None:
+                # The full-logits path scatters into the target vocabulary.
+                # A duplicated target ID would change the probability mass.
+                target_vocab_size = self.vllm_config.model_config.get_vocab_size()
+                target_ids = d2t.detach().cpu().reshape(-1) + torch.arange(
+                    d2t.numel(), device="cpu"
+                )
+                if (
+                    d2t.ndim != 1
+                    or not d2t.is_contiguous()
+                    or not d2t.numel()
+                    or d2t.dtype not in (torch.int32, torch.int64)
+                    or d2t.numel() != self.model.logits_processor.org_vocab_size
+                    or target_ids.unique().numel() != d2t.numel()
+                    or target_ids.min() < 0
+                    or target_ids.max() >= target_vocab_size
+                ):
+                    raise ValueError(
+                        "Adaptive verification with local argmax requires a "
+                        "contiguous, one-to-one draft-to-target mapping."
+                    )
         logger.info(
             "Using local argmax reduction for draft token generation "
-            "(communication: O(2*tp_size) vs O(vocab_size))."
+            "(communication: O(tp_size) vs O(vocab_size))."
         )
 
     def compute_draft_logits(
@@ -630,6 +652,20 @@ class DraftModelSpeculator(BaseSpeculator):
         num_steps: int = 1,
     ) -> torch.Tensor:
         if draft_logits is None and self.use_local_argmax_reduction:
+            if self.acceptance_estimator is not None:
+                logits, vocab_start, tp_size = self.model.get_local_draft_logits(
+                    hidden_states
+                )
+                return self.acceptance_estimator.predict_sharded(
+                    logits,
+                    idx_mapping,
+                    draft_step,
+                    self.draft_token_confidence_probs,
+                    self.temperature,
+                    vocab_start,
+                    tp_size,
+                    getattr(self.model, "draft_id_to_target_id", None),
+                )
             return self.get_draft_top_tokens(hidden_states, spec_step_idx)
 
         logits = self.compute_draft_logits(hidden_states, spec_step_idx)

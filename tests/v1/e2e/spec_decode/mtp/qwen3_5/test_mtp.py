@@ -263,6 +263,56 @@ def test_mtp_draft_temperature_scale_preserves_greedy_target(vllm_runner):
 
 
 @pytest.mark.parametrize(
+    "tp_size", [1, pytest.param(2, marks=multi_gpu_marks(num_gpus=2))]
+)
+def test_mtp_local_argmax_adaptive_verification(vllm_runner, tp_size):
+    """Sharded draft confidence preserves the full-logits AV generation path."""
+    model = "Qwen/Qwen3.5-0.8B-Base"
+    prompts = [
+        "The capital of France is",
+        "Write a short story about a robot:",
+        "The first ten prime numbers are",
+    ]
+    params = SamplingParams(temperature=0, max_tokens=32, ignore_eos=True, logprobs=5)
+    results = []
+    for local_argmax in (False, True):
+        with vllm_runner(
+            model,
+            tensor_parallel_size=tp_size,
+            enforce_eager=False,
+            max_model_len=256,
+            max_num_batched_tokens=256,
+            max_num_seqs=len(prompts),
+            attention_backend="TRITON_ATTN",
+            compilation_config={"cudagraph_mode": "FULL_DECODE_ONLY"},
+            speculative_config={
+                "method": "mtp",
+                "num_speculative_tokens": 3,
+                "enable_adaptive_verification": True,
+                "use_local_argmax_reduction": local_argmax,
+            },
+            disable_log_stats=False,
+            enable_flashinfer_autotune=False,
+            limit_mm_per_prompt={"image": 0, "video": 0},
+        ) as runner:
+            outputs = runner.llm.generate(prompts, params)
+            assert compute_acceptance_rate(runner.llm.get_metrics()) > 0
+        results.append(
+            [
+                (list(o.outputs[0].token_ids), o.outputs[0].text, o.outputs[0].logprobs)
+                for o in outputs
+            ]
+        )
+
+    check_logprobs_close(
+        outputs_0_lst=results[0],
+        outputs_1_lst=results[1],
+        name_0="full_vocab_av",
+        name_1="local_argmax_av",
+    )
+
+
+@pytest.mark.parametrize(
     "connector", ["OffloadingConnector", "SimpleCPUOffloadConnector"]
 )
 @single_gpu_only
