@@ -515,6 +515,24 @@ def test_torchcodec_audio_uses_isolated_file_like_input(tmp_path):
     assert source.closed
 
 
+def test_load_audio_pyav_deinterleaves_packed_stereo():
+    """Packed frames are (1, samples * channels); decode stereo correctly."""
+    frames = 1600
+    stereo = np.tile(np.array([0.25, -0.25], dtype=np.float32), (frames, 1))
+    buffer = BytesIO()
+    sf.write(buffer, stereo, 16000, format="WAV", subtype="FLOAT")
+
+    audio, sr = load_audio_pyav(BytesIO(buffer.getvalue()), sr=None)
+    assert sr == 16000
+    assert audio.shape == (frames,)
+    np.testing.assert_allclose(audio, 0.0, atol=1e-4)
+
+    channels, _ = load_audio_pyav(BytesIO(buffer.getvalue()), sr=None, mono=False)
+    assert channels.shape == (2, frames)
+    np.testing.assert_allclose(channels[0], 0.25, atol=1e-4)
+    np.testing.assert_allclose(channels[1], -0.25, atol=1e-4)
+
+
 def test_load_audio_default_preserves_vorbis_length(dummy_audio_bytes):
     """Default decoding must not append Vorbis padding to the speech waveform."""
     expected, expected_sr = load_audio_soundfile(BytesIO(dummy_audio_bytes), sr=None)
