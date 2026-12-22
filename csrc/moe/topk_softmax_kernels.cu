@@ -750,9 +750,6 @@ void topkGatingLauncherHelper(const InputType* input, const bool* finished, floa
     const float* bias, const double routed_scaling_factor, cudaStream_t stream, const bool* is_padding,
     const int num_cols, const int64_t row_stride)
 {
-    if (num_rows == 0) {
-        return;
-    }
     static constexpr int BYTES_PER_LDG = MIN(MAX_BYTES_PER_LDG, sizeof(InputType) * EXPERTS);
     using Constants = detail::TopkConstants<EXPERTS, BYTES_PER_LDG, WARP_SIZE_PARAM, InputType>;
     static constexpr int VPT = Constants::VPT;
@@ -890,6 +887,12 @@ void topkGatingKernelLauncher(
     const double routed_scaling_factor,
     cudaStream_t stream,
     const bool* is_padding) {
+    // No work is required for an empty batch. Return before dispatch so both
+    // the fused and unfused paths avoid zero-sized CUDA kernel launches.
+    if (num_tokens == 0) {
+        return;
+    }
+
     static constexpr int WARPS_PER_TB = 4;
     static constexpr int BYTES_PER_LDG_POWER_OF_2 = 16;
 #ifndef USE_ROCM
