@@ -42,6 +42,8 @@ _ACTIVATION_QUANT_DEQUANT_FUNCS: dict[
 class EmulationMxfp6LinearKernel(MxFp6LinearKernel):
     """Software emulation fallback for OCP MXFP4/MXFP6 (dequant + F.linear)."""
 
+    backend = "emulation"
+
     def __init__(self, config: MxFp6LinearLayerConfig) -> None:
         super().__init__(config)
         self.dequant_func = _WEIGHT_DEQUANT_FUNCS[config.weight_quant_key]
