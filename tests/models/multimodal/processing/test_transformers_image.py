@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import transformers
@@ -12,6 +13,7 @@ from vllm.config import ModelConfig
 from vllm.model_executor.models.transformers.multimodal import _flatten_pixels
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.multimodal.utils import group_and_batch_mm_items
 from vllm.renderers.chat_utils import MultiModalItemTracker
 
 
@@ -360,45 +362,68 @@ def test_placeholder_str(model_id, modality, placeholder):
     assert tracker.add(modality, (None, None)) == placeholder
 
 
+def _process_image(image=None, hf_kwargs=None, **config_kwargs):
+    config = ModelConfig(model_impl="transformers", dtype="bfloat16", **config_kwargs)
+    mm_processor = MULTIMODAL_REGISTRY.create_processor(config)
+    if image is None:
+        image = ImageAsset("cherry_blossom").pil_image
+    result = mm_processor(
+        prompt=mm_processor.info.get_placeholder_str("image", 0),
+        mm_items=mm_processor.info.parse_mm_data({"image": image}),
+        hf_processor_mm_kwargs=hf_kwargs or {},
+    )
+    return mm_processor.info, result["mm_kwargs"]["image"][0]
+
+
 @pytest.mark.parametrize(
-    ("model_id", "hf_kwargs", "expected_dtype"),
+    ("model_id", "mm_processor_kwargs", "supported"),
     [
-        ("tencent/HunyuanOCR", {}, torch.uint8),
-        ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", {}, torch.uint8),
-        # The model only knows the processor's own mean
-        ("tencent/HunyuanOCR", {"image_mean": [0.1, 0.2, 0.3]}, torch.bfloat16),
+        ("tencent/HunyuanOCR", None, True),
+        ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", None, True),
+        # The operator's own mean
+        ("tencent/HunyuanOCR", {"image_mean": [0.1, 0.2, 0.3]}, False),
         # Pads after normalizing
-        ("BAAI/Emu3-Chat-hf", {}, torch.bfloat16),
+        ("BAAI/Emu3-Chat-hf", None, False),
         # Returns floats
-        ("HuggingFaceTB/SmolVLM-256M-Instruct", {}, torch.bfloat16),
+        ("HuggingFaceTB/SmolVLM-256M-Instruct", None, False),
     ],
 )
 def test_mm_device_do_normalize(
-    default_vllm_config, model_id, hf_kwargs, expected_dtype
+    default_vllm_config, model_id, mm_processor_kwargs, supported
 ):
     """Pixels are normalized on the device only if that gives the same values as the
     processor would."""
-
-    def process(mm_device_do_normalize: bool | None):
-        config = ModelConfig(
-            model=model_id,
-            model_impl="transformers",
-            dtype="bfloat16",
-            mm_device_do_normalize=mm_device_do_normalize,
-        )
-        mm_processor = MULTIMODAL_REGISTRY.create_processor(config)
-        image = ImageAsset("cherry_blossom").pil_image
-        result = mm_processor(
-            prompt=mm_processor.info.get_placeholder_str("image", 0),
-            mm_items=mm_processor.info.parse_mm_data({"image": image}),
-            hf_processor_mm_kwargs=hf_kwargs,
-        )
-        return mm_processor.info, result["mm_kwargs"].get_data()["pixel_values"]
-
-    info, pixel_values = process(None)
-    assert pixel_values.dtype == expected_dtype
-    if pixel_values.dtype == torch.uint8:
-        input_norm = info.get_input_norms()["image"].forward_native
-        normalized = input_norm(_flatten_pixels(pixel_values), torch.bfloat16)
+    kwargs = {"model": model_id, "mm_processor_kwargs": mm_processor_kwargs}
+    info, item = _process_image(**kwargs)
+    pixel_values = item["pixel_values"].data
+    norms = info.get_input_norms()
+    assert ("image" in norms) == (pixel_values.dtype == torch.uint8) == supported
+    if supported:
+        flat = _flatten_pixels(pixel_values[None])
+        normalized = norms["image"].forward_native(flat, torch.bfloat16)
         pixel_values = normalized.view(pixel_values.shape)
-    torch.testing.assert_close(pixel_values, process(False)[1])
+    _, expected = _process_image(**kwargs, mm_device_do_normalize=False)
+    torch.testing.assert_close(pixel_values, expected["pixel_values"].data)
+
+
+def test_mm_device_do_normalize_mixed_batch(default_vllm_config):
+    """Requests are batched together, so none of them may opt out of normalizing on
+    the device."""
+    model_id = "tencent/HunyuanOCR"
+    image = ImageAsset("cherry_blossom").pil_image
+    inputs = [
+        (image, {}),
+        (image, {"image_mean": [0.1, 0.2, 0.3]}),
+        (image, {"images_kwargs": {"do_normalize": True}}),
+        (np.asarray(image, dtype=np.float32), {}),
+    ]
+    results = [_process_image(*args, model=model_id) for args in inputs]
+    ((_, batch),) = group_and_batch_mm_items([item for _, item in results])
+    input_norm = results[0][0].get_input_norms()["image"].forward_native
+    normalized = input_norm(_flatten_pixels(batch["pixel_values"]), torch.bfloat16)
+
+    for (image, _), actual in zip(inputs, normalized.chunk(len(inputs))):
+        _, item = _process_image(image, model=model_id, mm_device_do_normalize=False)
+        # Float pixels are rounded to bfloat16 before rather than after normalizing
+        expected = item["pixel_values"].data
+        torch.testing.assert_close(actual, expected, atol=2e-2, rtol=0)
