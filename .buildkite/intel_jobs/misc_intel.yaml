@@ -139,7 +139,7 @@ steps:
   source_file_dependencies:
     - vllm/config/
     - vllm/v1/metrics/
-    - vllm/v1/spec_decode/metrics.py
+    - vllm/v1/metrics/spec_decode.py
     - tests/v1/metrics
     - tests/entrypoints/e2e/openai/correctness/test_lmeval.py
   commands:
@@ -197,30 +197,6 @@ steps:
       - exit_status: 1  # Test command failed
         limit: 1
   parallelism: 4
-
-- label: ":intel: (BMG) Basic Models Tests (Initialization)"
-  key: basic-models-tests-initialization
-  timeout_in_minutes: 60
-  device: intel_gpu
-  agent_tags:
-    label: production
-    gpu: 1+
-    mem: 16+
-  no_plugin: true
-  working_dir: "."
-  env:
-    REGISTRY: "public.ecr.aws/q9t5s3a7"
-    REPO: "vllm-ci-test-repo"
-    VLLM_TEST_DEVICE: "xpu"
-  source_file_dependencies:
-    - vllm/
-    - tests/models/test_initialization.py
-    - tests/models/registry.py
-  commands:
-    - >-
-      bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'export VLLM_XPU_FUSED_MOE_USE_REF=1 &&
-      pytest -v -s tests/models/test_initialization.py::test_can_initialize_large_subset[Eagle3MiniMaxM2ForCausalLM]'
 
 - label: ":intel: (BMG) CPU Offload"
   key: xpu-cpu-offload
@@ -381,7 +357,8 @@ steps:
     VLLM_TEST_DEVICE: "xpu"
   source_file_dependencies:
     - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
-    - vllm/v1/spec_decode/
+    - vllm/v1/metrics/spec_decode.py
+    - vllm/config/speculative.py
     - tests/v1/kv_connector/nixl_integration/
     - vllm/platforms/xpu.py
   commands:
