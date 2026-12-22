@@ -3238,7 +3238,7 @@ def stage_down_fast(c, tasks):
     down_shared(c, tasks)
     down_round_loop_942(c, tasks, nu)
     gpu.barrier()
-    for t0, nn in token_tiles(s):
+    for t0, nn in down_tiles(s, c["rs"]):
         for jt in range_constexpr(n):
             down_combine(c, tasks[jt], jt, t0, nn)
 
@@ -3792,6 +3792,18 @@ def _down_ug_flag(c, ucs, f, per_slot):
     )
 
 
+def down_tiles(s, rs):
+    """The token tiles of the down stage's shared rows and its combine
+    (`down_shared`, `down_combine`): `token_tiles`, but in gfx942's fast
+    build a step of up to three of them in tiles of two. Their LDS rows are
+    short (the shared intermediate's K = sh_inter, a token's 16 sums), and a
+    token's sums are the same in any tile and column."""
+    if not (rs.fast and s <= 3 * TILE):
+        return token_tiles(s)
+    assert 2 * TILE <= MFMA_N
+    return [(t0, min(2 * TILE, s - t0)) for t0 in range(0, s, 2 * TILE)]
+
+
 @traced
 def down_shared(c, tasks, put_unit=None):
     """Each of `tasks`' rows of the shared expert's down projection
@@ -3805,7 +3817,7 @@ def down_shared(c, tasks, put_unit=None):
         gemv_fp8_loads(c, a["sw2"], a["sw2_s"], d.sh_inter, task, row_major=True)
         for task in tasks
     ]
-    for t0, nn in token_tiles(s):
+    for t0, nn in down_tiles(s, c["rs"]):
         load_smid_tile(c, t0, nn, d.sh_inter // 32)
         for j in range_constexpr(len(tasks)):
             gemv_fp8_mfmas(
@@ -4428,6 +4440,8 @@ def reduce_pair(c, task, idx):
 
 def moe_smem(s, rs, timeline):
     """The MoE stages' LDS (`timeline`: with its own stamp record)."""
+    # (gfx942: the combine's tile, ``down_tiles``, the wider of the two)
+    pair_rows = down_tiles(s, rs)[0][1] if GFX942 else s
 
     @fx.struct
     class Smem:
@@ -4439,7 +4453,7 @@ def moe_smem(s, rs, timeline):
         # gfx942 sizes it for one tile, which is all a stage uses. Sized for
         # every token, the gfx942 kernels need more than 64 KB of LDS at 42
         # rows.
-        pair: fx.Array[fx.Float32, ROWS * (tile_rows(s) if GFX942 else s), 16]
+        pair: fx.Array[fx.Float32, ROWS * pair_rows, 16]
         # one stage's buffers at a time (``stage_lds``)
         stage: fx.Array[fx.Int32, sum(stage_lds(s, rs)["words"].values()), 16]
         tls: fx.Array[fx.Int64, TL_POINTS if timeline else 1, 16]
@@ -4474,8 +4488,10 @@ def stage_lds(s, rs):
     groups = rows * lds_row(HIDDEN // 32)
     # gfx942 loads the routed weights' scale codes straight into registers.
     wsl = 0 if GFX942 else WAVES * wsl_words(d)
-    shared_xl = rows * lds_row(d.sh_inter // 4) + lds_tail(d.sh_inter)
-    shared_xsl = rows * lds_row(d.sh_inter // 32)
+    # the down stage's tile of the shared intermediate (``down_tiles``)
+    drows = down_tiles(s, rs)[0][1]
+    shared_xl = drows * lds_row(d.sh_inter // 4) + lds_tail(d.sh_inter)
+    shared_xsl = drows * lds_row(d.sh_inter // 32)
     # Two down tasks' at most. A pick's 16 rows take 16 f32 words, or 8 words
     # of bf16 pairs on gfx942 (``contrib_store_942``).
     contrib = 2 * rs.picks * (8 if GFX942 else 16)
