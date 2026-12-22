@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from enum import Enum
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING, Any, Union
 
 import torch
 
@@ -127,6 +127,9 @@ class Mxfp4MoeBackend(Enum):
     AITER_TRITON_MXFP4_BF16 = "AITER_TRITON_MXFP4_BF16"
     # W4A16 interface: aiter FlyDSL SiTU MoE (gfx1250), fp8/fp4 acts internally
     AITER_FLYDSL_MXFP4_BF16 = "AITER_FLYDSL_MXFP4_BF16"
+    # W4A16: the same kernel with the activation unfused (gfx942). A member of
+    # its own, as it reads the checkpoint layout, not the TRITON_BACKENDS one.
+    AITER_TRITON_MXFP4_BF16_UNFUSED = "AITER_TRITON_MXFP4_BF16_UNFUSED"
     AITER_MXFP4_FP8 = "AITER_MXFP4_FP8"  # W4A8: triton kernel
     AITER_MXFP4_MXFP4 = "AITER_MXFP4_MXFP4"  # W4A4: CK kernel (gfx950)
     # W4A4: aiter Triton/Gluon moe_gemm_a4w4 kernel (gfx1250)
@@ -317,6 +320,13 @@ def backend_to_kernel_cls(
 
         return [AiterW4A16ExpertsMonolithic]
 
+    elif backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED:
+        from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+            AiterW4A16Experts,
+        )
+
+        return [AiterW4A16Experts]
+
     elif backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
         from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
             AiterW4A8ExpertsMonolithic,
@@ -418,6 +428,7 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
             Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP4,
             Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
+            Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED,
         ],
         "aiter_triton_mxfp4_bf16": [Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16],
         "aiter_mxfp4_fp8": [Mxfp4MoeBackend.AITER_MXFP4_FP8],
@@ -498,6 +509,7 @@ def _get_priority_backends() -> list[Mxfp4MoeBackend]:
         return [
             Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
             Mxfp4MoeBackend.AITER_MXFP4_BF16,
+            Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED,
             Mxfp4MoeBackend.EMULATION,
         ]
     if current_platform.is_xpu():
@@ -2027,6 +2039,7 @@ def make_mxfp4_moe_quant_config(
         Mxfp4MoeBackend.AITER_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_FLYDSL_MXFP4_BF16,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+        Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16_UNFUSED,
         Mxfp4MoeBackend.CPU,
         Mxfp4MoeBackend.ZEN_CPU,
     ) or (
@@ -2122,6 +2135,17 @@ def _validate_mxfp4_experts_config(
         )
 
 
+def mxfp4_backend_supports_csf_scales(
+    backend: Mxfp4MoeBackend, config: FusedMoEConfig
+) -> bool:
+    """Whether the selected MXFP4 backend can keep scales compressed."""
+    if backend != Mxfp4MoeBackend.B12X_MXFP4_MXFP8:
+        return False
+    from vllm.model_executor.layers.fused_moe.b12x import B12xExperts
+
+    return B12xExperts.supports_mxfp4_csf_scales(config)
+
+
 def make_mxfp4_moe_kernel(
     moe_quant_config: FusedMoEQuantConfig,
     moe_config: FusedMoEConfig,
@@ -2138,6 +2162,22 @@ def make_mxfp4_moe_kernel(
 
         expert_input_alignment = get_mk_alignment_for_contiguous_layout()[0]
 
+    experts_kwargs: dict[str, Any] = {}
+    vllm_config = get_current_vllm_config_or_none()
+    if (
+        vllm_config is not None
+        and vllm_config.kernel_config.compressed_scales_enabled(backend_default=False)
+        and mxfp4_backend in B12X_BACKENDS
+    ):
+        if mxfp4_backend_supports_csf_scales(mxfp4_backend, moe_config):
+            experts_kwargs["csf_scales"] = True
+        else:
+            logger.warning_once(
+                "--kernel-config.enable_compressed_scales is set, but "
+                "the selected b12x backend or layer geometry does not support "
+                "compressed MXFP4 scales. Keeping uncompressed scales."
+            )
+
     return make_moe_kernel(
         moe_quant_config,
         moe_config,
@@ -2147,4 +2187,5 @@ def make_mxfp4_moe_kernel(
             "expert_input_alignment": expert_input_alignment,
         },
         experts_log="Using %s",
+        experts_kwargs=experts_kwargs,
     )
