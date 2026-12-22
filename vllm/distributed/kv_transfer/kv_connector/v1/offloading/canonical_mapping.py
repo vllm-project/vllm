@@ -9,6 +9,8 @@ heads, all block_size * dcp * pcp tokens, in the worker's page encoding.
 Uncertifiable layers get an opaque fallback mapping (fail closed).
 """
 
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -16,13 +18,21 @@ import torch
 
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
+    KVCacheBlockSpan,
     KVCacheConfig,
     KVCacheLayout,
     KVCacheSpec,
+    KVCacheViews,
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import CanonicalPageMapping, CopyRun
+from vllm.v1.kv_offload.base import (
+    CanonicalKVCacheRef,
+    CanonicalKVCaches,
+    CanonicalKVCacheTensor,
+    CanonicalPageMapping,
+    CopyRun,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -451,3 +461,101 @@ def derive_canonical_mappings(
             _verify_tiling(layer_name, per_rank)
             mappings[layer_name] = per_rank[my_rank]
     return mappings
+
+
+def build_canonical_kv_caches(
+    vllm_config: "VllmConfig",
+    kv_cache_config: KVCacheConfig,
+    kv_caches: KVCacheViews,
+    selected_group_ids: Sequence[int],
+) -> CanonicalKVCaches:
+    """Build canonical KV cache transfer regions for `selected_group_ids`."""
+    memory = kv_caches.memory
+    mappings = derive_canonical_mappings(vllm_config, kv_cache_config, kv_caches)
+
+    # layer_name -> each span of its page, as a (num_blocks, bytes) tensor
+    tensors_per_block: dict[str, tuple[torch.Tensor, ...]] = {}
+    # layer_name -> size of the (un-padded) page in bytes, per span
+    unpadded_page_size_bytes: dict[str, int] = {}
+    for group_id in selected_group_ids:
+        kv_cache_group = kv_cache_config.kv_cache_groups[group_id]
+        assert not kv_cache_group.host_resident
+        split = kv_caches.kernel_block_sizes[group_id] != kv_cache_group.block_size
+        for layer_name, spec in kv_cache_group.kv_cache_specs.items():
+            if not isinstance(spec, (AttentionSpec, MambaSpec)):
+                raise NotImplementedError
+            unpadded = spec.unpadded_page_size_bytes
+            # A padded page split into kernel blocks spreads its padding
+            # over them, but offloading copies the payload from page start.
+            if split and spec.page_size_bytes > unpadded:
+                raise NotImplementedError(
+                    "KV offloading does not support padded KV pages split "
+                    f"into kernel blocks (layer {layer_name}). Use an "
+                    "attention backend that takes the full block size."
+                )
+            spans = memory.layer_spans[layer_name]
+            tensors_per_block[layer_name] = tuple(
+                memory.span_view(span, kv_cache_config.pool_num_blocks(span.pool))
+                for span in spans
+            )
+            unpadded_page_size_bytes[layer_name] = unpadded // len(spans)
+
+    # Packed layouts (e.g. DSv4) place several layers' pages in the block
+    # slots of the only segment. Offload the whole slot as one transfer region.
+    pages = {s for n in tensors_per_block for s in memory.layer_spans[n]}
+    segments = memory.segments
+    if len(segments) == 1 and len(pages) > 1:
+        (segment,) = segments
+        stride = segment.block_stride
+        packed = memory.span_view(
+            segment, kv_cache_config.pool_num_blocks(segment.pool)
+        )
+        return CanonicalKVCaches(
+            [CanonicalKVCacheTensor(packed, stride)],
+            [[CanonicalKVCacheRef(0, stride)] for _ in selected_group_ids],
+        )
+
+    block_tensors: list[CanonicalKVCacheTensor] = []
+    block_data_refs: dict[str, list[CanonicalKVCacheRef]] = defaultdict(list)
+    # Layers that alias the same bytes (cache groups overlay each other) have
+    # equal spans and share one transfer region.
+    aliased_layers: dict[tuple[KVCacheBlockSpan, ...], list[str]] = defaultdict(list)
+    for layer_name in tensors_per_block:
+        aliased_layers[memory.layer_spans[layer_name]].append(layer_name)
+
+    for tensor_layer_names in aliased_layers.values():
+        first_layer_name = tensor_layer_names[0]
+        for tensor in tensors_per_block[first_layer_name]:
+            block_tensors.append(CanonicalKVCacheTensor(tensor, tensor.shape[1]))
+
+            curr_tensor_idx = len(block_tensors) - 1
+            for layer_name in tensor_layer_names:
+                mapping = (
+                    mappings.get(layer_name)
+                    if len(tensors_per_block[first_layer_name]) == 1
+                    else None
+                )
+                assert (
+                    mapping is None
+                    or mapping.local_page_size_bytes
+                    == unpadded_page_size_bytes[layer_name]
+                )
+                block_data_refs[layer_name].append(
+                    CanonicalKVCacheRef(
+                        tensor_idx=curr_tensor_idx,
+                        page_size_bytes=(unpadded_page_size_bytes[layer_name]),
+                        mapping=mapping,
+                    )
+                )
+
+    group_data_refs: list[list[CanonicalKVCacheRef]] = []
+    for group_id in selected_group_ids:
+        group_refs: list[CanonicalKVCacheRef] = []
+        for layer_name in kv_cache_config.kv_cache_groups[group_id].layer_names:
+            group_refs += block_data_refs[layer_name]
+        group_data_refs.append(group_refs)
+
+    return CanonicalKVCaches(
+        tensors=block_tensors,
+        group_data_refs=group_data_refs,
+    )

@@ -49,6 +49,7 @@ def _make_request_info(
             else num_computed_tokens
         ),
         num_in_flight_tokens=request.num_in_flight_tokens,
+        num_preemptions=request.num_preemptions,
         kv_transfer_params=request.kv_transfer_params,
         kv_hints=request.kv_hints,
         session_id=request.session_id,

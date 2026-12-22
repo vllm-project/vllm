@@ -524,13 +524,17 @@ def get_kv_connector(
 ) -> KVConnector:
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is not None and kv_transfer_config.uses_api_v2:
+        from vllm.distributed.kv_transfer.kv_connector.v2 import factory as v2_factory
         from vllm.distributed.kv_transfer.kv_connector.v2.worker import (
             KVConnectorWorkerRuntime,
         )
 
         return V2KVConnector(
-            KVConnectorWorkerRuntime.from_config(
-                vllm_config, kv_cache_config, kv_caches_dict
+            KVConnectorWorkerRuntime(
+                v2_factory.worker_classes(vllm_config),
+                vllm_config,
+                kv_cache_config,
+                kv_caches_dict,
             )
         )
     if not has_kv_transfer_group():

@@ -26,8 +26,10 @@ if TYPE_CHECKING:
 
 
 class _Entry(NamedTuple):
-    module: str
+    config_module: str
+    scheduler_module: str
     scheduler_class: str
+    worker_module: str
     worker_class: str
     capabilities_fn: str
     validate_fn: str | None = None
@@ -39,8 +41,12 @@ class _Entry(NamedTuple):
 
 _REGISTRY: dict[str, _Entry] = {
     "OffloadingConnector": _Entry(
-        module="vllm.distributed.kv_transfer.kv_connector.v2.offloading",
+        config_module="vllm.distributed.kv_transfer.kv_connector.v2.offloading.config",
+        scheduler_module=(
+            "vllm.distributed.kv_transfer.kv_connector.v2.offloading.scheduler"
+        ),
         scheduler_class="OffloadingStoreConnector",
+        worker_module="vllm.distributed.kv_transfer.kv_connector.v2.offloading.worker",
         worker_class="OffloadingConnectorWorker",
         capabilities_fn="offloading_capabilities",
         validate_fn="validate_offloading_config",
@@ -69,7 +75,7 @@ def get_capabilities(
     vllm_config: "VllmConfig | None" = None,
 ) -> KVConnectorCapabilities:
     _, entry = _entry(kv_transfer_config)
-    fn = getattr(importlib.import_module(entry.module), entry.capabilities_fn)
+    fn = getattr(importlib.import_module(entry.config_module), entry.capabilities_fn)
     return fn(kv_transfer_config, vllm_config)
 
 
@@ -125,7 +131,7 @@ def validate_config(vllm_config: "VllmConfig") -> None:
             "Encoder-decoder models are not currently supported with KV connectors"
         )
     if entry.validate_fn is not None:
-        fn = getattr(importlib.import_module(entry.module), entry.validate_fn)
+        fn = getattr(importlib.import_module(entry.config_module), entry.validate_fn)
         fn(vllm_config)
 
 
@@ -137,7 +143,9 @@ def create_stores(
     kv_transfer_config = vllm_config.kv_transfer_config
     assert kv_transfer_config is not None
     name, entry = _entry(kv_transfer_config)
-    cls = getattr(importlib.import_module(entry.module), entry.scheduler_class)
+    cls = getattr(
+        importlib.import_module(entry.scheduler_module), entry.scheduler_class
+    )
     return {name: cls(name, vllm_config, kv_cache_config)}
 
 
@@ -147,5 +155,5 @@ def worker_classes(
     kv_transfer_config = vllm_config.kv_transfer_config
     assert kv_transfer_config is not None
     name, entry = _entry(kv_transfer_config)
-    cls = getattr(importlib.import_module(entry.module), entry.worker_class)
+    cls = getattr(importlib.import_module(entry.worker_module), entry.worker_class)
     return {name: cls}

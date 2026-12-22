@@ -28,7 +28,6 @@ from typing import TYPE_CHECKING, Generic, TypeVar
 import torch
 import zmq
 
-from vllm.distributed.kv_transfer.kv_connector.v2 import factory
 from vllm.distributed.kv_transfer.kv_connector.v2.base import KVConnectorWorker
 from vllm.distributed.kv_transfer.kv_connector.v2.channel import WorkerChannel
 from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
@@ -93,20 +92,6 @@ class EventWaiter(Generic[T]):
 
 
 class KVConnectorWorkerRuntime:
-    @classmethod
-    def from_config(
-        cls,
-        vllm_config: "VllmConfig",
-        kv_cache_config: "KVCacheConfig",
-        kv_caches: "KVCacheViews",
-    ) -> "KVConnectorWorkerRuntime":
-        return cls(
-            factory.worker_classes(vllm_config),
-            vllm_config,
-            kv_cache_config,
-            kv_caches,
-        )
-
     def __init__(
         self,
         connector_classes: Mapping[str, type[KVConnectorWorker]],
@@ -141,7 +126,7 @@ class KVConnectorWorkerRuntime:
 
         self._channel: WorkerChannel | None = None
         self._step_waiter: EventWaiter[int] | None = None
-        self._free_events: list[torch.Event] = []
+        self._free_events: deque[torch.Event] = deque()
         # Guards the completed step and whether a held job waits for a step,
         # so that a step completing while the connector thread holds a job
         # always wakes it.
@@ -176,9 +161,10 @@ class KVConnectorWorkerRuntime:
         """Called on the model thread once a step's GPU work is enqueued."""
         if self._step_waiter is None or step <= 0:
             return
-        event = (
-            self._free_events.pop() if self._free_events else torch.Event(blocking=True)
-        )
+        try:
+            event = self._free_events.pop()
+        except IndexError:
+            event = torch.Event(blocking=True)
         event.record()
         self._step_waiter.put(event, step)
 
@@ -229,7 +215,7 @@ class KVConnectorWorkerRuntime:
             torch.accelerator.set_device_index(self._device)
             # Copies a connector orders after the current stream need no ordering
             # here: a job starts only after the steps it depends on completed.
-            torch.cuda.set_stream(torch.cuda.Stream())
+            torch.accelerator.set_stream(torch.Stream(device=self._device))
             poller = zmq.Poller()
             poller.register(channel.commands, zmq.POLLIN)
             poller.register(self._wake_r, zmq.POLLIN)

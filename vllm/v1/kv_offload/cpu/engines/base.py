@@ -11,10 +11,12 @@ configuration of a mechanism -- are supplied by the runtime in `platforms/`.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import torch
+
+if TYPE_CHECKING:
+    import torch
 
 
 class CopyShutdownError(Exception):

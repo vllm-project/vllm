@@ -41,6 +41,7 @@ class RequestInfo:
     num_tokens: int
     num_computed_tokens: int = 0
     num_in_flight_tokens: int = 0
+    num_preemptions: int = 0
     kv_transfer_params: dict[str, Any] | None = None
     kv_hints: Any = None
     session_id: str | None = None

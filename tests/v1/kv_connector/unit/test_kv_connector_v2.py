@@ -41,7 +41,7 @@ from vllm.distributed.kv_transfer.kv_connector.v2.messages import (
     TransferJob,
     WorkerFailed,
 )
-from vllm.distributed.kv_transfer.kv_connector.v2.offloading import (
+from vllm.distributed.kv_transfer.kv_connector.v2.offloading.scheduler import (
     OffloadingStoreConnector,
 )
 from vllm.distributed.kv_transfer.kv_connector.v2.worker import (
@@ -939,14 +939,50 @@ def test_v2_offloading_store_chunked_load_and_max_load_tokens(tmp_path):
         )
         store.on_transfers_done([FinishedJob(save_job, True)])
 
-        # Full-prompt lookup hits all 64 tokens.
+        # Full-prompt lookup hits all 64 tokens; a chunk-aligned trim loads only
+        # the requested prefix, while an unaligned trim fails loudly instead of
+        # silently under-loading GPU blocks.
         info2 = RequestInfo(request_id="r2", num_prompt_tokens=64, num_tokens=64)
         store.on_new_request(info2)
         full_outcome = store.lookup(
             info2, hashes, local_hit_tokens=0, max_hit_tokens=64
         )
         assert full_outcome is not None and full_outcome.num_matched_tokens == 64
-        store.cancel_load_plan("r2")
+        with pytest.raises(ValueError, match="unaligned end token"):
+            store.prepare_load(
+                "r2",
+                GPUBlocks([GroupBlocks(0, 0, [10, 11, 12, 13])]),
+                num_local_tokens=0,
+                num_external_tokens=48,
+            )
+
+        assert (
+            store.lookup(info2, hashes, local_hit_tokens=0, max_hit_tokens=64)
+            is not None
+        )
+        trimmed_specs = store.prepare_load(
+            "r2",
+            GPUBlocks([GroupBlocks(0, 0, [10, 11, 12, 13])]),
+            num_local_tokens=0,
+            num_external_tokens=32,
+        )
+        assert len(trimmed_specs) == 1
+        assert trimmed_specs[0].dst == GPUBlocks([GroupBlocks(0, 0, [10, 11])])
+        store.on_transfers_done(
+            [
+                FinishedJob(
+                    TransferJob(
+                        99,
+                        trimmed_specs[0].connector,
+                        trimmed_specs[0].request_id,
+                        trimmed_specs[0].src,
+                        trimmed_specs[0].dst,
+                        0,
+                    ),
+                    True,
+                )
+            ]
+        )
 
         # max_load_tokens caps external tokens beyond local_hit_tokens.
         r0 = RequestInfo(
@@ -1066,13 +1102,27 @@ def test_v2_offloading_prompt_only_and_failed_load_cursor_reset(tmp_path):
             0,
         )
         store.on_transfers_done([FinishedJob(load_job, False)])
-        assert "r2" not in store._next_chunk_idx
         recompute_info = RequestInfo(
             request_id="r2", num_prompt_tokens=32, num_tokens=32, num_computed_tokens=32
         )
         # Recompute with a fresh hash (no reset_cache) still offers chunk 0.
         new_hashes = [BlockHash(f"n{i}".encode()) for i in range(4)]
         assert len(store.prepare_save(recompute_info, new_hashes, resolve_blocks)) == 1
+
+        # Preemption increments num_preemptions and resets the save cursor even
+        # when lookup() is skipped (e.g. skip_reading_external_kv=True).
+        preempted_hashes = [BlockHash(f"q{i}".encode()) for i in range(4)]
+        preempted_info = RequestInfo(
+            request_id="r1",
+            num_prompt_tokens=32,
+            num_tokens=32,
+            num_computed_tokens=32,
+            num_preemptions=1,
+        )
+        assert (
+            len(store.prepare_save(preempted_info, preempted_hashes, resolve_blocks))
+            == 1
+        )
     finally:
         store.shutdown()
 

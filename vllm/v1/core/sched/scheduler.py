@@ -3188,20 +3188,7 @@ class Scheduler(SchedulerInterface):
             error_req_ids.update(self.ec_connector.take_unavailable_requests())
 
         if error_req_ids:
-            error_reqs = self.finish_requests(
-                error_req_ids, RequestStatus.FINISHED_ERROR
-            )
-            for request in error_reqs:
-                outputs[request.client_index].append(
-                    EngineCoreOutput(
-                        request_id=request.request_id,
-                        new_token_ids=[],
-                        finish_reason=request.get_finished_reason(),
-                        events=request.take_events(),
-                        trace_headers=request.trace_headers,
-                        error=request_errors.get(request.request_id),
-                    )
-                )
+            self._finish_error_requests(error_req_ids, outputs, request_errors)
 
         # Drain scheduler-side KV completions when TP=1 returns None on 0-token steps.
         if v2_outcomes is not None:
@@ -4483,6 +4470,30 @@ class Scheduler(SchedulerInterface):
 
         return True
 
+    def _finish_error_requests(
+        self,
+        error_req_ids: set[str],
+        outputs: dict[int, list[EngineCoreOutput]],
+        request_errors: dict[str, RequestError] | None = None,
+    ) -> None:
+        for request in self.finish_requests(
+            error_req_ids, RequestStatus.FINISHED_ERROR
+        ):
+            outputs[request.client_index].append(
+                EngineCoreOutput(
+                    request_id=request.request_id,
+                    new_token_ids=[],
+                    finish_reason=request.get_finished_reason(),
+                    events=request.take_events(),
+                    trace_headers=request.trace_headers,
+                    error=(
+                        request_errors.get(request.request_id)
+                        if request_errors
+                        else None
+                    ),
+                )
+            )
+
     def apply_kv_transfer_reports(self) -> dict[int, EngineCoreOutputs]:
         """Drain and apply queued V2 KV transfer reports without stepping."""
         if self.kv_v2 is None:
@@ -4496,18 +4507,7 @@ class Scheduler(SchedulerInterface):
             if failed_ids and not self.recompute_kv_load_failures:
                 if self.aux_output_connector is not None:
                     self.aux_output_connector.loads_failed(failed_ids)
-                for request in self.finish_requests(
-                    failed_ids, RequestStatus.FINISHED_ERROR
-                ):
-                    outputs[request.client_index].append(
-                        EngineCoreOutput(
-                            request_id=request.request_id,
-                            new_token_ids=[],
-                            finish_reason=request.get_finished_reason(),
-                            events=request.take_events(),
-                            trace_headers=request.trace_headers,
-                        )
-                    )
+                self._finish_error_requests(failed_ids, outputs)
         self._apply_v2_outcomes(outcomes)
         return {
             client_idx: EngineCoreOutputs(
