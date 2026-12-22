@@ -12,7 +12,10 @@ from vllm.config import SpeculativeConfig
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadataBuilder,
 )
-from vllm.models.deepseek_v4.sparse_mla import DeepseekV4SparseMLABackend
+from vllm.models.deepseek_v4.sparse_mla import (
+    BuildC128ATopkMetadataKernel,
+    DeepseekV4SparseMLABackend,
+)
 from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV4SparseMLABackend as DeepseekV41SparseMLABackend,
 )
@@ -471,6 +474,15 @@ def test_compressed_slot_mapping_warmup_includes_index_kpool():
 
     keys = CompressedSlotMappingKernel().get_warmup_keys(config)
     assert {(key.compress_ratio, key.block_size) for key in keys} == {(32, 2)}
+
+
+def test_c128a_topk_metadata_warmup_is_not_tied_to_deepseek_v4():
+    hf_config = SimpleNamespace(model_type="other_compressed_model")
+    model_config = SimpleNamespace(hf_config=hf_config, max_model_len=4096)
+    config = SimpleNamespace(model_config=model_config)
+
+    (key,) = BuildC128ATopkMetadataKernel().get_warmup_keys(config)
+    assert (key.max_compressed_tokens, key.block_size) == (128, 2)
 
 
 @requires_accelerator

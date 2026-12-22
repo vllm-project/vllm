@@ -115,7 +115,7 @@ def _resolve_dsv4_kv_cache_dtype(
             kv_cache_dtype = "fp8"
         if not kv_cache_dtype.startswith("fp8"):
             raise ValueError(
-                "DeepseekV4 fp8_ds_mla layout only supports fp8 "
+                "The fp8_ds_mla layout only supports fp8 "
                 f"kv-cache, got {kv_cache_dtype}. Please set "
                 "`--kv-cache-dtype fp8` or select a backend that supports "
                 "bfloat16 KV cache."
@@ -283,7 +283,7 @@ class CompressedAttention(nn.Module, AttentionLayerBase, ABC):
         # What `compress` hands to `attend`
         self._index_inputs: IndexInputs = (None, None, None)
 
-        assert cache_config is not None, "DeepseekV4 attention requires cache_config"
+        assert cache_config is not None, "Compressed attention requires cache_config"
         # ---- Attention / KV-cache setup ----
         self.max_num_batched_tokens = (
             vllm_config.scheduler_config.max_num_batched_tokens

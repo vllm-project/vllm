@@ -209,7 +209,6 @@ class CompressorStateCache(torch.nn.Module, AttentionLayerBase):
         compilation_config.static_forward_context[prefix] = self
 
         assert self.dtype == torch.float32
-        assert compress_ratio in [4, 128]
         coff = 1 + (compress_ratio == 4)
         self.sliding_window = coff * compress_ratio
         # Block size is constrained by tensor sharing between compressor states

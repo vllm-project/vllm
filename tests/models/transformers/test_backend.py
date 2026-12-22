@@ -30,6 +30,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4GroupedLinear
 
 from vllm.config import (
+    KernelConfig,
     KVTransferConfig,
     ModelConfig,
     ParallelConfig,
@@ -41,6 +42,7 @@ from vllm.config.model_arch import ModelArchitectureConfig
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
+from vllm.model_executor.layers import rotary_embedding
 from vllm.model_executor.layers.attention import Attention, MLAAttention
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -92,6 +94,7 @@ from vllm.model_executor.parameter import (
     RowvLLMParameter,
 )
 from vllm.models.deepseek_v4.attention import CompressedAttention
+from vllm.models.deepseek_v4.nvidia.flashmla import FlashMLACompressedAttention
 from vllm.platforms import current_platform
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
@@ -1225,7 +1228,9 @@ class RecordedCompressor(nn.Module):
     def __init__(self, config, ratio):
         super().__init__()
         self.ape = nn.Parameter(torch.empty(ratio, config.head_dim))
-        self.fused_wkv_wgate = nn.Linear(config.hidden_size, 2 * config.head_dim)
+        self.fused_wkv_wgate = nn.Linear(
+            config.hidden_size, 2 * config.head_dim, bias=False
+        )
         self.norm = nn.RMSNorm(config.head_dim)
 
     def forward(self, kv_score, positions, rotary_emb):
@@ -1399,6 +1404,29 @@ def test_compressed_attention_loads_the_compressor_weights(compressed_backend):
     for i in (2, 3):
         name = f"model.layers.{i}.self_attn.attn.indexer.wq_b"
         assert compressed_backend.quant_config.is_layer_excluded(name)
+
+
+@pytest.mark.parametrize(
+    "layer_type", ["sliding_attention", "heavily_compressed_attention"]
+)
+def test_compressed_attention_stand_in_has_the_real_weights(
+    monkeypatch, tp_init, layer_type
+):
+    """A weight that `CompressedAttention` gains has to come from the Transformers model
+    too. A quantized checkpoint loads without a check for missing weights."""
+    config = AutoConfig.for_model(
+        "deepseek_v4", num_hidden_layers=1, layer_types=[layer_type]
+    )
+    vllm_config = VllmConfig(kernel_config=KernelConfig(enable_jit_warmup=False))
+    vllm_config.model_config = SimpleNamespace(hf_config=config, max_model_len=512)
+    monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
+    with set_current_vllm_config(vllm_config), torch.device("meta"):
+        real = FlashMLACompressedAttention(vllm_config, "layers.0.attn")
+        stand_in = RecordedCompressedAttention(vllm_config, "layers.0.attn", 1.0, None)
+    names, stand_in_names = (
+        {name for name, _ in m.named_parameters()} for m in (real, stand_in)
+    )
+    assert names == stand_in_names
 
 
 class EchoCompressedAttention(CompressedAttention):

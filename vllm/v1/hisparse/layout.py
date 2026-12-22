@@ -68,7 +68,7 @@ def get_hisparse_layers(
         isinstance(lc.spec, MLAAttentionSpec) and lc.spec.model_version == "deepseek_v4"
         for lc in layer_configs.values()
     ):
-        raise ValueError("HiSparse does not support DeepSeek V4.")
+        raise ValueError("HiSparse does not support compressed KV states.")
     return {
         name: lc
         for name, lc in layer_configs.items()
