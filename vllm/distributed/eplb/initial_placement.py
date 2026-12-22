@@ -171,6 +171,32 @@ class ExpertLayout:
     def num_routed_experts(self) -> int:
         return sum(self.rank_capacities)
 
+    def routed_weights(
+        self, weights: dict[int, torch.Tensor]
+    ) -> dict[int, torch.Tensor]:
+        """Validate router shapes and exclude any trailing sink rows."""
+        width = self.num_routed_experts
+        hidden_size = None
+        routed = {}
+        for lid in self.layer_ids:
+            gate = weights.get(lid)
+            if gate is None:
+                raise ValueError(f"No router weight for layer {lid}")
+            if (
+                gate.ndim != 2
+                or gate.shape[0] < width
+                or gate.shape[1] == 0
+                or (hidden_size is not None and gate.shape[1] != hidden_size)
+            ):
+                raise ValueError(
+                    f"Router weight for layer {lid}: expected a 2-D tensor with "
+                    f"at least {width} rows and hidden size {hidden_size or '> 0'}, "
+                    f"got shape {tuple(gate.shape)}"
+                )
+            hidden_size = gate.shape[1]
+            routed[lid] = gate if gate.shape[0] == width else gate[:width]
+        return routed
+
 
 class EpWeightPlan:
     """A CPU permutation per layer, in sorted layer order."""
@@ -240,7 +266,7 @@ class EpWeightPlan:
 def get_expert_layout(model: nn.Module, vllm_config: VllmConfig) -> ExpertLayout | None:
     """Resolve the target model's layout before the first expert is filtered."""
     pc = vllm_config.parallel_config
-    if not pc.eplb_config.use_covariance_placement:
+    if not pc.eplb_config.use_covariance_placement or vllm_config.is_mm_encoder_only:
         return None
     tp = pc.tensor_parallel_size
     ep_size = tp * pc.prefill_context_parallel_size * pc.data_parallel_size

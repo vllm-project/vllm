@@ -89,18 +89,13 @@ def _load_router_weights(
         if by_file is not None and name not in by_file:
             continue
         with safe_open(path, framework="pt", device="cpu") as shard:
-            keys = (
-                by_file[name] if by_file is not None else wanted.keys() & shard.keys()
-            )
-            for key in keys:
-                raw[key] = shard.get_slice(key)[: layout.num_routed_experts]
+            keys = by_file[name] if by_file is not None else wanted
+            for key in set(keys).intersection(shard.keys()):
+                raw[key] = shard.get_tensor(key)
 
     # Prefer the first matching prefix regardless of shard order.
     weights = {lid: raw[key] for key, lid in reversed(wanted.items()) if key in raw}
-    for lid in layout.layer_ids:
-        if lid not in weights:
-            raise ValueError(f"No router weight for layer {lid}")
-    return weights
+    return layout.routed_weights(weights)
 
 
 class DefaultModelLoader(BaseModelLoader):
@@ -392,19 +387,20 @@ class DefaultModelLoader(BaseModelLoader):
 
             if not use_safetensors:
                 raise ValueError("Covariance initial placement requires safetensors")
-            rank = get_ep_group().rank_in_group
-            routers = {}
-            if rank == 0:
-                index_path = None
-                if source.allow_patterns_overrides is None:
-                    index_path = os.path.join(hf_folder, index_file)
-                routers = _load_router_weights(
+            index_path = None
+            if source.allow_patterns_overrides is None:
+                index_path = os.path.join(hf_folder, index_file)
+            plan = compute_initial_placement(
+                lambda: _load_router_weights(
                     hf_weights_files, layout, index_path=index_path
-                )
-            plan = compute_initial_placement(routers, layout)
+                ),
+                layout,
+            )
             layout.owner.ep_weight_plan = plan
             if self.ep_filter_enabled:
-                self.local_expert_ids = plan.local_expert_ids(rank)
+                self.local_expert_ids = plan.local_expert_ids(
+                    get_ep_group().rank_in_group
+                )
 
         if self.load_config.load_format == "npcache":
             # Currently np_cache only support *.bin checkpoints

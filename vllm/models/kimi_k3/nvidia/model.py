@@ -1510,9 +1510,6 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
             )
         else:
             expert_params_mapping = []
-        # MegaMoE has six distinct suffixes per expert (5,376 on K3.1 Pro).
-        if use_mega_moe:
-            by_suffix = {entry[1]: [entry] for entry in expert_params_mapping}
         params_dict = dict(self.named_parameters())
 
         # Under the MXFP4 quant interface the routed experts register unpacked
@@ -1564,16 +1561,12 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
                 weight_loader(param, loaded_weight, shard_id)
                 break
             else:
-                candidates = expert_params_mapping
-                if use_mega_moe and ".experts." in name:
-                    key = "experts." + name.partition(".experts.")[2]
-                    candidates = by_suffix.get(key, expert_params_mapping)
                 for (
                     expert_param_name,
                     expert_weight_name,
                     expert_id,
                     expert_shard_id,
-                ) in candidates:
+                ) in expert_params_mapping:
                     if expert_weight_name not in name:
                         continue
                     name = name.replace(expert_weight_name, expert_param_name)

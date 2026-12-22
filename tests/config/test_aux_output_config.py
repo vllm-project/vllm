@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from vllm.config import AuxOutputConfig, VllmConfig
+from vllm.config import AuxOutputConfig, EPLBConfig, VllmConfig
 from vllm.config.utils import hash_config
 from vllm.distributed.aux_output_connector.connector import object_put_timeout_s
 from vllm.engine.arg_utils import EngineArgs
@@ -25,6 +25,8 @@ def _config(
     attention_chunk_size: int | None = None,
     enable_prefix_caching: bool = True,
     adaptive_verification: bool = False,
+    initial_placement: str | None = None,
+    enable_eplb: bool = False,
 ):
     return SimpleNamespace(
         model_config=SimpleNamespace(
@@ -34,7 +36,8 @@ def _config(
             attention_chunk_size=attention_chunk_size,
         ),
         parallel_config=SimpleNamespace(
-            eplb_config=SimpleNamespace(use_covariance_placement=False),
+            eplb_config=EPLBConfig(initial_placement=initial_placement),
+            enable_eplb=enable_eplb,
             pipeline_parallel_size=pp,
             decode_context_parallel_size=dcp,
             prefill_context_parallel_size=pcp,
@@ -104,6 +107,11 @@ def test_object_put_timeout_follows_execute_model_timeout(monkeypatch):
             "adaptive speculative verification",
         ),
         ({"pp": 2}, "pipeline parallelism"),
+        ({"initial_placement": "covariance"}, "renumbers experts"),
+        (
+            {"initial_placement": "covariance", "enable_eplb": True},
+            "renumbers experts",
+        ),
         ({"pcp": 2}, "prefill context parallelism"),
         ({"dcp": 2, "pcp": 2}, "prefill context parallelism"),
     ],

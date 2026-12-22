@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import math
 import time
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -149,7 +150,8 @@ def _solve_layer(
 
 
 def compute_initial_placement(
-    router_weights: dict[int, torch.Tensor], layout: ExpertLayout
+    router_weights: dict[int, torch.Tensor] | Callable[[], dict[int, torch.Tensor]],
+    layout: ExpertLayout,
 ) -> EpWeightPlan:
     """Broadcast FP32 probe products, solve layers on their owners and gather."""
     t0 = time.perf_counter()
@@ -159,11 +161,23 @@ def compute_initial_placement(
     layer_ids = sorted(layout.layer_ids)
     n_layers = len(layer_ids)
     width = layout.num_routed_experts
+    grams_dev = None
+    error = None
     if rank == 0:
-        grams_dev = _compute_probe_grams(
-            [router_weights[lid] for lid in layer_ids], device
-        )
-    else:
+        try:
+            if not isinstance(router_weights, dict):
+                router_weights = router_weights()
+            gates = layout.routed_weights(router_weights)
+            grams_dev = _compute_probe_grams([gates[lid] for lid in layer_ids], device)
+        except Exception as exc:
+            error = (isinstance(exc, ValueError), str(exc))
+
+    # Peers must learn of a failed read or probe before entering the broadcast.
+    error = ep_group.broadcast_object(error, src=0)
+    if error is not None:
+        is_value_error, message = error
+        raise (ValueError if is_value_error else RuntimeError)(message)
+    if grams_dev is None:
         grams_dev = torch.empty(
             (n_layers, width, width), dtype=torch.float32, device=device
         )
