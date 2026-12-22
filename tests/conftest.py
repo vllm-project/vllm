@@ -645,6 +645,7 @@ class HfRunner:
             self.tokenizer: "PythonBackend | TokenizersBackend" = (
                 AutoTokenizer.from_pretrained(
                     tokenizer_name or model_name,
+                    revision=revision if tokenizer_name is None else None,
                     trust_remote_code=trust_remote_code,
                 )
             )
@@ -662,6 +663,7 @@ class HfRunner:
             self.processor = with_retry(
                 lambda: AutoProcessor.from_pretrained(
                     model_name,
+                    revision=revision,
                     trust_remote_code=trust_remote_code,
                 ),
                 f"Error loading processor for {model_name}",
