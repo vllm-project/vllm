@@ -558,7 +558,8 @@ class SpeculativeConfig:
     use_local_argmax_reduction: bool | None = None
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
-    O(2 * tp_size) per token. Only applies to greedy draft selection in
+    O(tp_size) per token (two 32-bit words per rank, or four with the
+    online acceptance estimator). Only applies to greedy draft selection in
     non-tree speculation. Unset lets the model choose."""
 
     # Ngram proposer configuration
@@ -1631,11 +1632,11 @@ class SpeculativeConfig:
             config_cls.adaptive_verification_uses_draft_logits
             and self.enable_adaptive_verification
             and self.use_local_argmax_reduction
+            and not config_cls.one_token_draft_decodes
         ):
             raise ValueError(
-                "Adaptive verification estimates per-position acceptance from "
-                "the draft logits, which use_local_argmax_reduction never "
-                "materializes. Disable one of them."
+                "Adaptive verification with use_local_argmax_reduction "
+                "requires an autoregressive speculator with one-token draft decodes."
             )
 
         if self.draft_early_exit:

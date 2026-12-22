@@ -10,11 +10,16 @@ metrics to hint at.
 """
 
 import math
+import uuid
 
 import pytest
 import torch
+import torch.multiprocessing as mp
 
+from tests.utils import init_test_distributed_environment, multi_gpu_marks
+from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
     _MAX_LOG_ODDS,
     OnlineAcceptanceEstimator,
@@ -80,6 +85,112 @@ def _reference_feature(logits: torch.Tensor) -> torch.Tensor:
     top = scaled.max(dim=-1, keepdim=True)
     rest = scaled.scatter(-1, top.indices, float("-inf"))
     return -torch.logsumexp(rest - top.values, dim=-1)[0]
+
+
+def _check_sharded_prediction(
+    rank: int, tp_size: int, device: torch.device, dtype: torch.dtype
+):
+    # More than one reduction block per rank, including a non-aligned tail.
+    vocab_size = 2 * VOCAB_BLOCK_SIZE + 73
+    logits = torch.randn(
+        10, vocab_size, generator=torch.Generator().manual_seed(17)
+    ).to(device=device, dtype=dtype)
+    # Cross-shard ties, a one-hot row, and a very small complement on another rank.
+    logits[1:9].fill_(float("-inf"))
+    logits[1, 0] = logits[1, -1] = 2.0
+    logits[2, -1] = 0.0
+    logits[3, 0] = 0.0
+    logits[3, -1] = -28.0
+    # Row 4 is all masked. A non-finite logit on either rank invalidates the
+    # confidence, but greedy sampling must still follow the full-logits path.
+    logits[5, 0] = 1.0
+    logits[5, -1] = float("nan")
+    logits[6, 0] = 1.0
+    logits[6, -1] = float("inf")
+    logits[7, 0] = torch.finfo(dtype).max
+    logits[7, -1] = 0.0
+    logits[8, 0] = 1.0
+    logits[8, -1] = 0.0
+    slots = torch.tensor([5, 1, 7, 4, 0, 8, 9, 2, 3, -1], device=device)
+    temp = torch.ones(MAX_NUM_REQS, device=device)
+    temp[5] = 0.0
+    temp[1] = 0.5
+    temp[2] = 0.01
+    temp[3] = 0.7
+    step = torch.tensor(1, device=device)
+    # Split at a non-block boundary, as with a padded vocabulary shard.
+    width = (vocab_size + tp_size - 1) // tp_size
+    start = rank * width
+    local_logits = logits[:, start : start + width]
+
+    for remap in (False, True):
+        reference = _make_estimator(device)
+        sharded = _make_estimator(device)
+        full = logits
+        offsets = None
+        if remap:
+            # Non-monotonic mapping with holes: ties must use the lowest
+            # TARGET ID, and an all-masked row must still select token zero.
+            ids = torch.arange(vocab_size, device=device)
+            targets = 2 * (vocab_size - 1 - ids) + 1
+            offsets = targets - ids
+            full = logits.new_full((10, vocab_size * 2), float("-inf"))
+            full[:, targets] = logits
+        expected = torch.zeros_like(reference.predictions)
+        actual = torch.zeros_like(sharded.predictions)
+        reference.predict(full, slots, step, expected, temp)
+        sampled = sharded.predict_sharded(
+            local_logits, slots, step, actual, temp, start, tp_size, offsets
+        )
+
+        assert torch.equal(sampled[:-1], greedy_argmax(full)[:-1])
+        assert sampled[-1].item() == 0
+        torch.testing.assert_close(
+            sharded.features, reference.features, atol=5e-5, rtol=1e-5
+        )
+        torch.testing.assert_close(sharded.predictions, reference.predictions)
+        torch.testing.assert_close(actual, expected)
+        assert torch.equal(sharded.valid, reference.valid)
+
+        # Both paths share the final reduction. Also check against an
+        # independent FP64 reference on every finite distribution.
+        valid_rows = torch.tensor([0, 1, 2, 3, 8], device=device)
+        valid_slots = slots[valid_rows]
+        expected_probs = _expected_probs(
+            sharded, full[valid_rows], step, temp[valid_slots]
+        )
+        torch.testing.assert_close(actual[valid_rows, 1], expected_probs)
+        torch.testing.assert_close(
+            sharded.features[slots[3], 1], _reference_feature(full[3:4]).float()
+        )
+        assert sharded.valid[valid_slots, 1].all()
+        assert not sharded.valid[slots[4:8], 1].any()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_predict_sharded_single_rank(dtype):
+    _check_sharded_prediction(0, 1, torch.device(current_platform.device_type), dtype)
+
+
+def _sharded_prediction_worker(rank: int, tp_size: int, rendezvous: str):
+    device = torch.device(f"{current_platform.device_type}:{rank}")
+    torch.accelerator.set_device_index(device)
+    init_test_distributed_environment(tp_size, 1, rank, rendezvous)
+    try:
+        for dtype in (torch.bfloat16, torch.float32):
+            _check_sharded_prediction(rank, tp_size, device, dtype)
+    finally:
+        cleanup_dist_env_and_memory()
+
+
+@pytest.mark.parametrize(
+    "tp_size", [pytest.param(tp, marks=multi_gpu_marks(num_gpus=tp)) for tp in (2, 4)]
+)
+def test_predict_sharded_tp(tp_size):
+    """Gather compact statistics, including invalid and tied rows, across ranks."""
+    mp.spawn(
+        _sharded_prediction_worker, args=(tp_size, uuid.uuid4().hex), nprocs=tp_size
+    )
 
 
 def _predict_one_row(

@@ -1714,6 +1714,15 @@ class LocalArgmaxMixin:
             top = top + d2t[top]
         return top
 
+    def get_local_draft_logits(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, int, int]:
+        """Local logits for greedy sampling with an online acceptance estimator."""
+        logits, vocab_start = self.logits_processor.get_local_logits(
+            self.lm_head, hidden_states
+        )
+        return logits, vocab_start, self.lm_head.tp_size
+
 
 class EagleModelMixin:
     start_layer: int

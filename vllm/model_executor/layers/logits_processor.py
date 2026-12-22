@@ -217,6 +217,19 @@ class LogitsProcessor(PluggableLayer):
         if cutoff < logits.shape[-1]:
             logits[..., max(cutoff, 0) :] = -float("inf")
 
+    def get_local_logits(
+        self,
+        lm_head: VocabParallelEmbedding,
+        hidden_states: torch.Tensor,
+    ) -> tuple[torch.Tensor, int]:
+        """Return this TP shard's transformed logits and global start index."""
+        logits = self(lm_head, hidden_states, skip_gather=True)
+        assert logits is not None
+        indices = lm_head.shard_indices
+        start = indices.org_vocab_start_index
+        end = min(indices.org_vocab_end_index, self.org_vocab_size)
+        return logits[..., : max(end - start, 0)], start
+
     def get_top_tokens(
         self,
         lm_head: VocabParallelEmbedding,

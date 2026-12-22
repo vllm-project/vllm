@@ -132,6 +132,7 @@ steps:
   - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
   - tests/v1/e2e/spec_decode/test_sharded_sampling.py
   - tests/v1/e2e/spec_decode/utils.py
+  - tests/v1/spec_decode/test_acceptance_estimator.py
   commands:
   # https://github.com/NVIDIA/nccl/issues/1838
   - export NCCL_CUMEM_HOST_ENABLE=0
@@ -146,6 +147,12 @@ steps:
   # Batch-sharded sampling requires TP=2
   - pytest -v -s tests/v1/e2e/general/test_sharded_sampling.py
   - pytest -v -s tests/v1/e2e/spec_decode/test_sharded_sampling.py
+  - >-
+    pytest -v -s
+    'tests/v1/spec_decode/test_acceptance_estimator.py::test_predict_sharded_tp[2]'
+  - >-
+    pytest -v -s
+    'tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py::test_mtp_local_argmax_adaptive_verification[2]'
   mirror:
     amd:
       label: ":amd: (MI355) Distributed DP Basic"
@@ -168,6 +175,8 @@ steps:
       - tests/v1/distributed
       - tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
       - tests/v1/e2e/general/test_sharded_sampling.py
+      - tests/v1/e2e/spec_decode/mtp/qwen3_5/test_mtp.py
+      - tests/v1/spec_decode/test_acceptance_estimator.py
       - tests/models/inkling2/test_model.py
       - vllm/models/inkling2/
       - vllm/models/inkling/

@@ -3,11 +3,15 @@
 
 import torch
 
+from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.triton_utils import tl, triton
 
 # The feature is a log-odds, log(q / (1 - q)), which a row carrying all of its
 # mass on one token sends to infinity. Clamp it symmetrically.
 _MAX_LOG_ODDS = 40.0
+
+# Scaled maximum, excluding sumexp, unscaled maximum and int32 token ID.
+SHARDED_ACCEPTANCE_STATS_BYTES = 4 * 4
 
 # Cold-start coefficients: the median slope and intercept fitted online across
 # DeepSeek-V4-Flash, Muse-Glimmer-30B, MiMo-V2.5-Pro, Inkling and Kimi-K2.5.
@@ -204,7 +208,7 @@ def _max_and_excl_sumexp(logits):
     return block_max, tl.where(block_max > float("-inf"), excl_sumexp, 0.0)
 
 
-@triton.jit(do_not_specialize=["num_tokens"])
+@triton.jit(do_not_specialize=["num_tokens", "vocab_start"])
 def _local_max_sumexp_kernel(
     local_max_ptr,
     local_max_stride,
@@ -218,12 +222,18 @@ def _local_max_sumexp_kernel(
     num_tokens,
     vocab_size,
     BLOCK_SIZE: tl.constexpr,
+    PARTIAL_STRIDE: tl.constexpr = 1,
+    argmax_value_ptr=None,
+    argmax_id_ptr=None,
+    vocab_start=0,
+    draft_id_to_target_id_ptr=None,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     if token_idx >= num_tokens:
         return
 
     block_idx = tl.program_id(1)
+    partial_col = block_idx * PARTIAL_STRIDE
     req_state_idx = tl.load(idx_mapping_ptr + token_idx * idx_mapping_stride).to(
         tl.int64
     )
@@ -231,12 +241,21 @@ def _local_max_sumexp_kernel(
         # Cudagraph-padded requests carry -1. Write an empty partial so the
         # buffer holds nothing uninitialized; _predict_kernel skips these rows.
         tl.store(
-            local_max_ptr + token_idx * local_max_stride + block_idx, float("-inf")
+            local_max_ptr + token_idx * local_max_stride + partial_col, float("-inf")
         )
         tl.store(
-            local_excl_sumexp_ptr + token_idx * local_excl_sumexp_stride + block_idx,
+            local_excl_sumexp_ptr + token_idx * local_excl_sumexp_stride + partial_col,
             0.0,
         )
+        if argmax_value_ptr is not None:
+            tl.store(
+                argmax_value_ptr + token_idx * local_max_stride + partial_col,
+                float("-inf"),
+            )
+            tl.store(
+                argmax_id_ptr + token_idx * local_max_stride + partial_col,
+                0.0,
+            )
         return
 
     # Draft logits are pre-temperature, and acceptance is decided on the scaled
@@ -248,23 +267,89 @@ def _local_max_sumexp_kernel(
 
     offsets = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < vocab_size
-    logits = (
-        tl.load(
-            logits_ptr + token_idx * logits_stride + offsets,
-            mask=mask,
-            other=float("-inf"),
-        ).to(tl.float32)
-        / temp
-    )
-    block_max, block_excl_sumexp = _max_and_excl_sumexp(logits)
-    tl.store(local_max_ptr + token_idx * local_max_stride + block_idx, block_max)
+    logits = tl.load(
+        logits_ptr + token_idx * logits_stride + offsets,
+        mask=mask,
+        other=float("-inf"),
+    ).to(tl.float32)
+    if argmax_value_ptr is not None:
+        # Match greedy_argmax on the unscaled logits, including NaNs and ties.
+        # Temperature scaling may round unequal logits to the same value.
+        values = tl.where(logits == logits, logits, float("-inf"))
+        best = tl.max(values, axis=0)
+        is_candidate = mask & (values == best)
+        ids = (vocab_start + offsets).to(tl.int32)
+        if draft_id_to_target_id_ptr is not None:
+            ids += tl.load(
+                draft_id_to_target_id_ptr + ids, mask=is_candidate, other=0
+            ).to(tl.int32)
+        token_id = tl.min(tl.where(is_candidate, ids, 0x7FFFFFFF), axis=0)
+        tl.store(argmax_value_ptr + token_idx * local_max_stride + partial_col, best)
+        tl.store(
+            argmax_id_ptr + token_idx * local_max_stride + partial_col,
+            tl.cast(token_id, tl.float32, bitcast=True),
+        )
+
+    block_max, block_excl_sumexp = _max_and_excl_sumexp(logits / temp)
+    tl.store(local_max_ptr + token_idx * local_max_stride + partial_col, block_max)
     tl.store(
-        local_excl_sumexp_ptr + token_idx * local_excl_sumexp_stride + block_idx,
+        local_excl_sumexp_ptr + token_idx * local_excl_sumexp_stride + partial_col,
         block_excl_sumexp,
     )
 
 
-@triton.jit(do_not_specialize=["num_tokens"])
+@triton.jit
+def _combine_complement(maxes, excl_sumexps, mask):
+    # Reinsert each local maximum except one global maximum. Never subtract
+    # one from a full sumexp: a confident draft can have a tiny complement.
+    global_max, best = tl.max(maxes, axis=0, return_indices=True)
+    scale = tl.where(mask, tl.exp(maxes - global_max), 0.0)
+    complement = tl.sum(
+        excl_sumexps * scale
+        + tl.where(tl.arange(0, maxes.shape[0]) == best, 0.0, scale),
+        axis=0,
+    )
+    return global_max, complement
+
+
+@triton.jit
+def _combine_argmax(values, ids):
+    best = tl.max(values, axis=0)
+    token_id = tl.min(tl.where(values == best, ids, 0x7FFFFFFF), axis=0)
+    return best, token_id
+
+
+@triton.jit(do_not_specialize=["num_blocks"])
+def _pack_shard_stats_kernel(
+    partials_ptr,
+    stats_ptr,
+    num_blocks,
+    BLOCK: tl.constexpr,
+):
+    """Merge vocab-block partials into one four-word record per row."""
+    row = tl.program_id(0).to(tl.int64)
+    blocks = tl.arange(0, BLOCK)
+    mask = blocks < num_blocks
+    ptr = partials_ptr + (row * num_blocks + blocks) * 4
+    maxes = tl.load(ptr, mask=mask, other=float("-inf"))
+    excl = tl.load(ptr + 1, mask=mask, other=0.0)
+    values = tl.load(ptr + 2, mask=mask, other=float("-inf"))
+    ids = tl.load(ptr + 3, mask=mask, other=0.0).to(tl.int32, bitcast=True)
+    ids = tl.where(mask, ids, 0x7FFFFFFF)
+
+    maximum, complement = _combine_complement(maxes, excl, mask)
+    # An entirely masked shard contributes zero mass. Preserve NaNs from
+    # invalid distributions so the final prediction marks them invalid.
+    empty = tl.sum((maxes != float("-inf")).to(tl.int32), axis=0) == 0
+    complement = tl.where(empty, 0.0, complement)
+    best, token_id = _combine_argmax(values, ids)
+    tl.store(stats_ptr + row * 4, maximum)
+    tl.store(stats_ptr + row * 4 + 1, complement)
+    tl.store(stats_ptr + row * 4 + 2, best)
+    tl.store(stats_ptr + row * 4 + 3, tl.cast(token_id, tl.float32, bitcast=True))
+
+
+@triton.jit(do_not_specialize=["num_tokens", "partial_stride"])
 def _predict_kernel(
     features_ptr,
     features_stride,
@@ -289,6 +374,10 @@ def _predict_kernel(
     NUM_SPECULATIVE_STEPS: tl.constexpr,
     MAX_LOG_ODDS: tl.constexpr,
     PADDED_VOCAB_NUM_BLOCKS: tl.constexpr,
+    partial_stride,
+    argmax_value_ptr=None,
+    argmax_id_ptr=None,
+    draft_tokens_ptr=None,
 ):
     token_idx = tl.program_id(0).to(tl.int64)
     if token_idx >= num_tokens:
@@ -300,6 +389,8 @@ def _predict_kernel(
     if req_state_idx < 0:
         # Cudagraph-padded requests carry -1. Skip them so that they don't
         # scatter garbage over a live request's features.
+        if draft_tokens_ptr is not None:
+            tl.store(draft_tokens_ptr + token_idx, 0)
         return
 
     # A per-row step means the speculator sampled the whole block in one pass, so
@@ -316,13 +407,14 @@ def _predict_kernel(
 
     blocks = tl.arange(0, PADDED_VOCAB_NUM_BLOCKS)
     blocks_mask = blocks < vocab_num_blocks
+    cols = blocks if draft_tokens_ptr is None else blocks * partial_stride
     maxes = tl.load(
-        local_max_ptr + token_idx * local_max_stride + blocks,
+        local_max_ptr + token_idx * local_max_stride + cols,
         mask=blocks_mask,
         other=float("-inf"),
     )
     excl_sumexps = tl.load(
-        local_excl_sumexp_ptr + token_idx * local_excl_sumexp_stride + blocks,
+        local_excl_sumexp_ptr + token_idx * local_excl_sumexp_stride + cols,
         mask=blocks_mask,
         other=0.0,
     )
@@ -346,11 +438,7 @@ def _predict_kernel(
     # Every term is added, never subtracted, and none exceeds the total, so the
     # complement keeps fp32 relative accuracy however small it is -- which is
     # the point, since the feature is its logarithm and is read down to e^-40.
-    global_max, best_block = tl.max(maxes, axis=0, return_indices=True)
-    scale = tl.where(blocks_mask, tl.exp(maxes - global_max), 0.0)
-    complement_sumexp = tl.sum(
-        excl_sumexps * scale + tl.where(blocks == best_block, 0.0, scale), axis=0
-    )
+    _, complement_sumexp = _combine_complement(maxes, excl_sumexps, blocks_mask)
     # NaN for a NaN logit, a +inf max, or an all -inf row.
     valid = complement_sumexp < float("inf")
 
@@ -371,6 +459,25 @@ def _predict_kernel(
     prob = tl.where(valid, prob, 0.0)
     tl.store(pred_ptr + req_state_idx * pred_stride + step, prob)
     tl.store(conf_ptr + batch_idx * conf_stride + step, prob)
+
+    if draft_tokens_ptr is not None:
+        values = tl.load(
+            argmax_value_ptr + token_idx * local_max_stride + cols,
+            mask=blocks_mask,
+            other=float("-inf"),
+        )
+        ids = tl.load(
+            argmax_id_ptr + token_idx * local_max_stride + cols,
+            mask=blocks_mask,
+            other=0.0,
+        ).to(tl.int32, bitcast=True)
+        ids = tl.where(blocks_mask, ids, 0x7FFFFFFF)
+        best, token_id = _combine_argmax(values, ids)
+        # Full-vocab greedy_argmax returns token zero for an all-masked row.
+        tl.store(
+            draft_tokens_ptr + token_idx,
+            tl.where(best == float("-inf"), 0, token_id),
+        )
 
 
 class OnlineAcceptanceEstimator:
@@ -565,6 +672,92 @@ class OnlineAcceptanceEstimator:
             vocab_size,
             BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         )
+        self._predict_from_partials(
+            local_max, local_excl_sumexp, idx_mapping, draft_step, confidence_probs
+        )
+
+    def predict_sharded(
+        self,
+        logits: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        draft_step: torch.Tensor,
+        confidence_probs: torch.Tensor,
+        temperature: torch.Tensor,
+        vocab_start: int,
+        tp_size: int,
+        draft_id_to_target_id: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Sample greedily and predict acceptance from vocabulary-local logits.
+
+        Only a record of four 32-bit words per row is gathered across TP.
+        """
+        num_tokens, vocab_size = logits.shape
+        draft_tokens = torch.empty(num_tokens, dtype=torch.int64, device=self.device)
+        if num_tokens == 0:
+            return draft_tokens
+        VOCAB_BLOCK_SIZE = 4096
+        num_blocks = max(1, triton.cdiv(vocab_size, VOCAB_BLOCK_SIZE))
+        # Each record contains scaled max, excluding sumexp, raw max and
+        # target token ID (the latter stored as raw int32 bits).
+        partials = torch.empty(
+            num_tokens, num_blocks * 4, dtype=torch.float32, device=self.device
+        )
+        _local_max_sumexp_kernel[(num_tokens, num_blocks)](
+            partials,
+            partials.stride(0),
+            partials[:, 1:],
+            partials.stride(0),
+            logits,
+            logits.stride(0),
+            idx_mapping,
+            idx_mapping.stride(0),
+            temperature,
+            num_tokens,
+            vocab_size,
+            BLOCK_SIZE=VOCAB_BLOCK_SIZE,
+            PARTIAL_STRIDE=4,
+            argmax_value_ptr=partials[:, 2:],
+            argmax_id_ptr=partials[:, 3:],
+            vocab_start=vocab_start,
+            draft_id_to_target_id_ptr=draft_id_to_target_id,
+        )
+
+        if tp_size > 1:
+            stats = torch.empty(num_tokens, 4, dtype=torch.float32, device=self.device)
+            _pack_shard_stats_kernel[(num_tokens,)](
+                partials, stats, num_blocks, BLOCK=triton.next_power_of_2(num_blocks)
+            )
+            # Read NCCL rank-major output directly, without a transpose copy.
+            gathered = tensor_model_parallel_all_gather(stats, dim=0)
+            records = gathered.view(tp_size, num_tokens, 4).transpose(0, 1)
+        else:
+            records = partials.view(num_tokens, num_blocks, 4)
+
+        self._predict_from_partials(
+            records[..., 0],
+            records[..., 1],
+            idx_mapping,
+            draft_step,
+            confidence_probs,
+            argmax_values=records[..., 2],
+            argmax_ids=records[..., 3],
+            draft_tokens=draft_tokens,
+        )
+        return draft_tokens
+
+    def _predict_from_partials(
+        self,
+        local_max: torch.Tensor,
+        local_excl_sumexp: torch.Tensor,
+        idx_mapping: torch.Tensor,
+        draft_step: torch.Tensor,
+        confidence_probs: torch.Tensor,
+        *,
+        argmax_values: torch.Tensor | None = None,
+        argmax_ids: torch.Tensor | None = None,
+        draft_tokens: torch.Tensor | None = None,
+    ) -> None:
+        num_tokens, num_blocks = local_max.shape
         _predict_kernel[(num_tokens,)](
             self.features,
             self.features.stride(0),
@@ -589,4 +782,8 @@ class OnlineAcceptanceEstimator:
             NUM_SPECULATIVE_STEPS=self.num_speculative_steps,
             MAX_LOG_ODDS=_MAX_LOG_ODDS,
             PADDED_VOCAB_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
+            partial_stride=local_max.stride(1),
+            argmax_value_ptr=argmax_values,
+            argmax_id_ptr=argmax_ids,
+            draft_tokens_ptr=draft_tokens,
         )

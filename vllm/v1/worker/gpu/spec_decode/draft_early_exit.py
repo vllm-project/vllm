@@ -29,6 +29,9 @@ from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.cudagraph_utils import capture_while_body
+from vllm.v1.worker.gpu.spec_decode.acceptance_estimator import (
+    SHARDED_ACCEPTANCE_STATS_BYTES,
+)
 
 
 class DraftEarlyExit:
@@ -115,9 +118,13 @@ class DraftEarlyExit:
         logits_bytes = vllm_config.model_config.head_dtype.itemsize
         communicator = tp_group.device_communicator
         assert isinstance(communicator, CudaCommunicator)
-        return communicator.symm_mem_all_gather(
-            self.max_num_reqs * vocab_size * logits_bytes
+        # The conditional graph can also gather a compact record from each TP
+        # rank. Keep capacity for it even for very small vocabularies.
+        max_row_bytes = max(
+            vocab_size * logits_bytes,
+            SHARDED_ACCEPTANCE_STATS_BYTES * tp_group.world_size,
         )
+        return communicator.symm_mem_all_gather(self.max_num_reqs * max_row_bytes)
 
     def begin_propose(self, num_speculative_steps: int) -> None:
         # A captured decode graph overwrites it when it stops early.
