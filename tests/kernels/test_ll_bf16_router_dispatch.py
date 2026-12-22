@@ -5,6 +5,8 @@
 import pytest
 import torch
 
+_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
 
 class _Platform:
     def __init__(self, *, capability: int, is_cuda: bool = True):
@@ -133,30 +135,42 @@ def test_sm120_gate_linear_ll_bf16_guards(monkeypatch, params_dtype, bias, out_d
     assert not gate.allow_ll_bf16_gemm
 
 
-def test_sm120_gate_linear_dispatch_limit(monkeypatch):
-    gate = _make_router_gate_linear(monkeypatch)
+@pytest.mark.parametrize("compiled", [False, True])
+def test_sm120_gate_linear_dispatch_limit(monkeypatch, compiled):
+    """The batch size selects the kernel at run time, also in a compiled graph.
+
+    vLLM drops the Dynamo guards, so a Python branch on the batch size keeps
+    the choice of the first traced batch.
+    """
+    gate = _make_router_gate_linear(monkeypatch).to(_DEVICE)
     from vllm.model_executor.kernels.linear.cute_dsl import ll_bf16
 
     calls = []
 
     def fake_ll_bf16(x, weight):
         calls.append(("ll_bf16", x.shape[0]))
-        return torch.zeros(x.shape[0], weight.shape[0], dtype=torch.float32)
-
-    monkeypatch.setattr(ll_bf16, "ll_bf16_gemm", fake_ll_bf16)
-    out, bias = gate(torch.randn(32, 5120, dtype=torch.bfloat16))
-    assert bias is None
-    assert out.shape == (32, 384)
-    assert calls == [("ll_bf16", 32)]
+        return x.new_zeros((x.shape[0], weight.shape[0]), dtype=torch.float32)
 
     def fake_mm(a, b, out_dtype=None):
-        calls.append(("mm", a.shape[0], out_dtype))
-        return torch.zeros(a.shape[0], b.shape[1], dtype=out_dtype)
+        calls.append(("mm", a.shape[0]))
+        return a.new_zeros((a.shape[0], b.shape[1]), dtype=out_dtype)
 
+    monkeypatch.setattr(ll_bf16, "ll_bf16_gemm", fake_ll_bf16)
     monkeypatch.setattr(torch, "mm", fake_mm)
-    out, _ = gate(torch.randn(33, 5120, dtype=torch.bfloat16))
-    assert out.shape == (33, 384)
-    assert calls[-1] == ("mm", 33, torch.float32)
+    if compiled:
+        gate.compile(
+            backend="eager",
+            fullgraph=True,
+            dynamic=True,
+            options={"guard_filter_fn": torch.compiler.skip_all_guards_unsafe},
+        )
+    for tokens, kernel in ((40, "mm"), (33, "mm"), (32, "ll_bf16"), (1, "ll_bf16")):
+        x = torch.randn(tokens, 5120, dtype=torch.bfloat16, device=_DEVICE)
+        out, bias = gate(x)
+        assert bias is None
+        assert out.shape == (tokens, 384)
+        assert out.dtype == torch.float32
+        assert calls.pop() == (kernel, tokens)
 
 
 @pytest.mark.parametrize(

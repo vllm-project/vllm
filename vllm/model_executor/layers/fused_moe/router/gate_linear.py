@@ -377,17 +377,12 @@ class GateLinear(ReplicatedLinear):
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         # Tier 1: cuteDSL ll_bf16_gemm (SM90+ and SM12x; bf16 in, fp32 out,
-        # K divisible by 8)
-        if (
-            self.allow_ll_bf16_gemm
-            and x.shape[0] <= self.LL_BF16_MAX_TOKENS
-            and x.dtype == torch.bfloat16
-        ):
-            from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import (
-                ll_bf16_gemm,
+        # K divisible by 8). Wrapped in a custom op so torch.compile / CUDA-graph
+        # capture does not freeze the runtime num_tokens branch.
+        if self.allow_ll_bf16_gemm and x.dtype == torch.bfloat16:
+            output = torch.ops.vllm.ll_bf16_router_gemm_dispatch(
+                x, self.weight, self.LL_BF16_MAX_TOKENS
             )
-
-            output = ll_bf16_gemm(x, self.weight)
             return self._return(output)
 
         # Tier 5: ROCm bf16x3 router GEMM. Checked before tier 2 because both
@@ -682,6 +677,42 @@ direct_register_custom_op(
     op_name="fp32_router_gemm_dispatch",
     op_func=fp32_router_gemm_dispatch_impl,
     fake_impl=fp32_router_gemm_dispatch_fake,
+)
+
+
+def ll_bf16_router_gemm_dispatch_impl(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    max_tokens: int,
+) -> torch.Tensor:
+    """Run cuteDSL ll_bf16 for small batches, falling back to cuBLAS bf16->fp32.
+
+    A custom op for the same reason as `ll_fp32w_router_gemm_dispatch`. Every
+    router that allows ll_bf16 also meets the conditions of the cuBLAS tier.
+    """
+    if x.numel() == 0:
+        return x.new_empty((*x.shape[:-1], weight.shape[0]), dtype=torch.float32)
+
+    if x.shape[0] <= max_tokens:
+        from vllm.model_executor.kernels.linear.cute_dsl.ll_bf16 import ll_bf16_gemm
+
+        return ll_bf16_gemm(x.contiguous(), weight)
+
+    return torch.mm(x, weight.T, out_dtype=torch.float32)
+
+
+def ll_bf16_router_gemm_dispatch_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    max_tokens: int,
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], weight.shape[0]), dtype=torch.float32)
+
+
+direct_register_custom_op(
+    op_name="ll_bf16_router_gemm_dispatch",
+    op_func=ll_bf16_router_gemm_dispatch_impl,
+    fake_impl=ll_bf16_router_gemm_dispatch_fake,
 )
 
 
