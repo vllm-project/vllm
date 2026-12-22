@@ -15,7 +15,12 @@
 //! - `sha256` and `sha256_cbor`:
 //!   <https://github.com/vllm-project/vllm/blob/main/vllm/utils/hashing.py>
 
-use openssl::hash::{MessageDigest, hash};
+use std::ptr;
+
+use foreign_types::ForeignType;
+use openssl::error::ErrorStack;
+use openssl::md::Md;
+use openssl::md_ctx::MdCtx;
 
 use crate::protocol::handshake::PrefixHashConfig;
 use crate::protocol::request::{BlockHash, EngineCoreRequest};
@@ -148,6 +153,11 @@ impl PromptBlockHasher {
     ) -> Option<Vec<BlockHash>> {
         let lookahead = self.num_lookahead_tokens;
         let num_blocks = token_ids.len().saturating_sub(lookahead) / self.block_size;
+        if num_blocks == 0 {
+            return Some(Vec::new());
+        }
+        let mut ctx = MdCtx::new().ok()?;
+        ctx.digest_init(Md::sha256()).ok()?;
         let mut key = Vec::new();
         let mut parent = self.none_hash.clone();
         (0..num_blocks)
@@ -170,11 +180,29 @@ impl PromptBlockHasher {
                         encode_cbor_key(&mut key, &parent, &token_ids[start..end], &extra_keys)
                     }
                 }
-                parent = hash(MessageDigest::sha256(), &key).ok()?.to_vec();
+                ctx.digest_update(&key).ok()?;
+                finish_block(&mut ctx, &mut parent, index + 1 < num_blocks).ok()?;
                 Some(BlockHash(parent.clone()))
             })
             .collect()
     }
+}
+
+/// Keep the provider digest across blocks. MdCtx::digest_final resets the
+/// context, forcing another provider lookup on OpenSSL 3.
+fn finish_block(ctx: &mut MdCtx, parent: &mut Vec<u8>, has_next: bool) -> Result<(), ErrorStack> {
+    parent.resize(ctx.size(), 0);
+    // SAFETY: parent has room for the active digest. A null digest reuses
+    // that algorithm after a successful EVP_DigestFinal_ex.
+    unsafe {
+        if openssl_sys::EVP_DigestFinal_ex(ctx.as_ptr(), parent.as_mut_ptr(), ptr::null_mut()) != 1
+            || (has_next
+                && openssl_sys::EVP_DigestInit_ex(ctx.as_ptr(), ptr::null(), ptr::null_mut()) != 1)
+        {
+            return Err(ErrorStack::get());
+        }
+    }
+    Ok(())
 }
 
 /// Whether pickle may write one of these strings as a reference to an
