@@ -22,10 +22,11 @@ Target keys use `dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:{tensor_name}`, and draft keys
 use a `draft:` prefix (`both` is the union of both maps). Under pipeline
 parallelism, draft keys come from the last target stage.
 
-Invalid requests (such as non-object payloads, unknown fields, `"model": null`,
-or `compare` without `baseline`) return HTTP 400. Missing/empty drafts,
-unsupported draft reset backends, `draft`/`both` resets under PP > 1, and
-active or incomplete weight updates return HTTP 409.
+Invalid requests (such as non-object payloads, an unknown `model`, or `compare`
+without `baseline`) return HTTP 400. A `draft`/`both` request without a resident
+draft, or a `draft`/`both` reset under PP > 1, without a backend supporting draft
+updates, or with a drafter that has derived state, returns HTTP 409. Every worker
+is checked before any weight changes, so a 409 leaves all weights untouched.
 
 ## Shared weights and reset scope
 
@@ -91,11 +92,6 @@ jq '{baseline: .checksums}' baseline.json | \
 
 - Stay paused from `checksum` to `compare`: weights are invalid after `reset`,
   and EPLB moves experts while serving.
-- Validation is local to each worker and engine, so an HTTP 409 on `reset` does
-  not guarantee all workers kept their original weights. After a distributed
-  reset conflict, keep inference paused, restore all affected weights, and
-  re-run `compare` before resuming. Full cross-worker reset coordination is
-  tracked separately in [#69514](https://github.com/vllm-project/vllm/pull/69514).
 - A request covers only engines managed by the API server it reaches; under
   `--data-parallel-external-lb`, call each API server.
 - Checksum covers model parameters and can miss ordinary buffers or LoRA

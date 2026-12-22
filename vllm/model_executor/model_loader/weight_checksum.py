@@ -143,28 +143,4 @@ def zero_weights(model: nn.Module) -> None:
         weight.data.zero_()
 
 
-def has_weight_data(model: nn.Module) -> bool:
-    return any(weight.numel() for _, weight in _weights(model))
-
-
 WeightCheckerModel = Literal["target", "draft", "both"]
-
-WEIGHT_CHECKER_CONFLICT_PREFIX = "Weight checker conflict: "
-_MULTIPROC_ERROR_SUFFIX = "', please check the stack trace above for the root cause"
-
-
-class WeightCheckerConflictError(RuntimeError):
-    """Raised when a weight checker operation conflicts with current engine state."""
-
-    def __init__(self, reason: str) -> None:
-        self.reason = reason
-        super().__init__(f"{WEIGHT_CHECKER_CONFLICT_PREFIX}{reason}")
-
-
-def extract_weight_checker_conflict(exc: BaseException) -> str | None:
-    if isinstance(exc, WeightCheckerConflictError):
-        return exc.reason
-    _, sep, tail = str(exc).partition(WEIGHT_CHECKER_CONFLICT_PREFIX)
-    if not sep:
-        return None
-    return tail.splitlines()[0].removesuffix(_MULTIPROC_ERROR_SUFFIX)

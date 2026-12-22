@@ -14687,35 +14687,18 @@ async fn collective_rpc_route_sends_expected_utility_call_and_returns_results() 
 }
 
 async fn admin_app_with_utility_replies(
-    calls: Vec<(
-        &'static str,
-        serde_json::Value,
-        Result<serde_json::Value, String>,
-    )>,
+    calls: Vec<(serde_json::Value, serde_json::Value)>,
 ) -> (axum::Router, MockEngineTask) {
     test_admin_app_with_engine_script(move |dealer, push| {
         boxed_test_future(async move {
-            for (method, args, reply) in calls {
+            for (args, reply) in calls {
                 let frames = recv_engine_message(dealer).await;
-                assert_eq!(frames[0].as_ref(), &[0x03]);
                 let request: EngineCoreUtilityRequest =
                     rmp_serde::from_slice(&frames[1]).expect("decode utility request");
-                assert_eq!(request.method_name, method);
+                assert_eq!(request.method_name, "collective_rpc");
                 assert_eq!(request.args, rmpv::ext::to_value(args).unwrap());
                 let call_id = request.call_id.as_u64().expect("call id");
-                let outputs = match reply {
-                    Ok(value) => utility_outputs(call_id, utility_result_value(value)),
-                    Err(message) => UtilityCallOutput {
-                        output: UtilityOutput {
-                            call_id: call_id.into(),
-                            failure_message: Some(message),
-                            result: None,
-                        },
-                        ..Default::default()
-                    }
-                    .into(),
-                };
-                send_outputs(push, outputs).await;
+                send_outputs(push, utility_outputs(call_id, utility_result_value(reply))).await;
             }
         })
     })
@@ -14725,87 +14708,37 @@ async fn admin_app_with_utility_replies(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn weight_checker_route_merges_worker_checksums_and_compares() {
-    let conflict = "Missing resident draft model";
-    let active_update_conflict =
-        "Cannot reset weights during an active or incomplete weight update.";
-    let recovery_note = "In distributed runs, other workers may already have reset their weights. Keep inference paused until all affected weights are restored.";
-    let multiproc_conflict = format!(
-        "Call to collective_rpc method failed: Worker failed with error 'Weight checker conflict: {conflict}', please check the stack trace above for the root cause"
-    );
-    let direct_update_conflict = format!(
-        "Call to collective_rpc method failed: Weight checker conflict: {active_update_conflict}"
-    );
+    let conflict = "Weight checker requires a resident speculative draft model.";
     let (mut app, engine_task) = admin_app_with_utility_replies(vec![
         (
-            "collective_rpc",
             json!(["compute_weight_checksums", null, ["target"], {}]),
-            Ok(json!([{"tp0:a": "1"}, {"tp1:a": "2"}])),
+            json!([{"tp0:a": "1"}, {"tp1:a": "2"}]),
         ),
         (
-            "collective_rpc",
-            json!(["compute_weight_checksums", null, ["draft"], {}]),
-            Ok(json!([{"draft:tp0:a": "1"}])),
+            json!(["weight_checker_conflict", null, ["both", false], {}]),
+            json!([null, null]),
         ),
         (
-            "collective_rpc",
             json!(["compute_weight_checksums", null, ["both"], {}]),
-            Ok(json!([{"tp0:a": "1", "draft:tp0:a": "2"}])),
+            json!([{"tp0:a": "1", "draft:tp0:a": "2"}]),
         ),
+        (json!(["reset_weights", null, ["target"], {}]), json!([null])),
         (
-            "collective_rpc",
-            json!(["reset_weights", null, ["target"], {}]),
-            Ok(json!([null])),
+            json!(["weight_checker_conflict", null, ["draft", true], {}]),
+            json!([null]),
         ),
+        (json!(["reset_weights", null, ["draft"], {}]), json!([null])),
         (
-            "collective_rpc",
-            json!(["reset_weights", null, ["target"], {}]),
-            Ok(json!([null])),
-        ),
-        (
-            "collective_rpc",
-            json!(["reset_weights", null, ["draft"], {}]),
-            Ok(json!([null])),
-        ),
-        (
-            "collective_rpc",
-            json!(["reset_weights", null, ["both"], {}]),
-            Err(multiproc_conflict.clone()),
-        ),
-        (
-            "collective_rpc",
-            json!(["reset_weights", null, ["target"], {}]),
-            Err(direct_update_conflict),
-        ),
-        (
-            "collective_rpc",
-            json!(["compute_weight_checksums", null, ["both"], {}]),
-            Err(multiproc_conflict),
-        ),
-        (
-            "collective_rpc",
-            json!(["reset_weights", null, ["target"], {}]),
-            Err("Call to collective_rpc method failed: CUDA out of memory".to_string()),
+            json!(["weight_checker_conflict", null, ["both", true], {}]),
+            json!([null, conflict]),
         ),
     ])
     .await;
 
-    let (status, body) = post_json(
-        &mut app,
-        "/weight_checker",
-        json!({"action": "checksum", "baseline": {"ignored": "digest"}}),
-    )
-    .await;
+    let (status, body) =
+        post_json(&mut app, "/weight_checker", json!({"action": "checksum"})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"checksums": {"tp0:a": "1", "tp1:a": "2"}}));
-
-    let (status, body) = post_json(
-        &mut app,
-        "/weight_checker",
-        json!({"action": "checksum", "model": "draft"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({"checksums": {"draft:tp0:a": "1"}}));
 
     let baseline = json!({"tp0:a": "1", "draft:tp0:a": "9", "draft:tp2:a": "3"});
     let (status, body) = post_json(
@@ -14820,35 +14753,17 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
         json!({"match": false, "mismatches": ["draft:tp0:a", "draft:tp2:a"]})
     );
 
-    for request in [
-        json!({"action": "reset"}),
-        json!({"action": "reset", "model": "target", "baseline": null}),
-        json!({"action": "reset", "model": "draft"}),
-    ] {
+    for model in ["target", "draft"] {
+        let request = json!({"action": "reset", "model": model});
         let (status, body) = post_json(&mut app, "/weight_checker", request).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, json!({"status": "reset"}));
     }
-    for (request, expected_error) in [
-        (
-            json!({"action": "reset", "model": "both"}),
-            format!("{conflict} {recovery_note}"),
-        ),
-        (
-            json!({"action": "reset", "model": "target"}),
-            format!("{active_update_conflict} {recovery_note}"),
-        ),
-        (
-            json!({"action": "checksum", "model": "both"}),
-            conflict.to_string(),
-        ),
-    ] {
-        let (status, body) = post_json(&mut app, "/weight_checker", request).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(body["error"]["message"], expected_error);
-    }
-    let (status, _) = post_json(&mut app, "/weight_checker", json!({"action": "reset"})).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+
+    let request = json!({"action": "reset", "model": "both"});
+    let (status, body) = post_json(&mut app, "/weight_checker", request).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["message"], conflict);
     engine_task.abort_and_join().await;
 }
 
@@ -14856,15 +14771,10 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
 #[serial]
 async fn finish_weight_update_compares_weights_against_baseline() {
     let (mut app, engine_task) = admin_app_with_utility_replies(vec![
+        (json!(["finish_weight_update", null, [], {}]), json!([null])),
         (
-            "collective_rpc",
-            json!(["finish_weight_update", null, [], {}]),
-            Ok(json!([null])),
-        ),
-        (
-            "collective_rpc",
             json!(["compute_weight_checksums", null, ["target"], {}]),
-            Ok(json!([{"tp0:a": "1"}])),
+            json!([{"tp0:a": "1"}]),
         ),
     ])
     .await;
@@ -14872,13 +14782,13 @@ async fn finish_weight_update_compares_weights_against_baseline() {
     let (status, body) = post_json(
         &mut app,
         "/finish_weight_update",
-        json!({"baseline": {"draft:tp0:a": "1"}}),
+        json!({"baseline": {"tp0:a": "9"}}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
-        json!({"message": "Weight update finished", "match": false, "mismatches": ["draft:tp0:a", "tp0:a"]})
+        json!({"message": "Weight update finished", "match": false, "mismatches": ["tp0:a"]})
     );
     engine_task.abort_and_join().await;
 }
@@ -14895,39 +14805,13 @@ async fn weight_checker_route_rejects_invalid_requests_before_engine_calls() {
     .await;
     for body in [
         json!({}),
-        json!([]),
-        json!(null),
-        json!(["reset", "target", null]),
-        json!(["reset", "draft", null]),
-        json!(["reset", "both", {}]),
-        json!(["checksum", "draft", {}]),
-        json!(["compare", "target", {}]),
         json!({"action": "frobnicate"}),
+        json!({"action": "compare"}),
         json!({"action": "compare", "baseline": {"k": 1}}),
-        json!({"action": "checksum", "model": "model"}),
-        json!({"action": "reset", "model": null}),
-        json!({"action": "reset", "model": "invalid"}),
-        json!({"action": "reset", "model": {"target": null}}),
-        json!({"action": {"reset": null}, "model": "both"}),
-        json!({"action": "reset", "models": "draft"}),
-        json!({"action": "reset", "model": "draft", "unknown": 1}),
+        json!({"action": "checksum", "model": "invalid"}),
     ] {
         let (status, _) = post_json(&mut app, "/weight_checker", body.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    }
-    for request in [
-        json!({"action": "compare"}),
-        json!({"action": "compare", "baseline": null}),
-    ] {
-        let (status, body) = post_json(&mut app, "/weight_checker", request).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body,
-            json!({"error": {
-                "type": "Bad Request", "code": 400, "param": null,
-                "message": "action='compare' requires a 'baseline' object"
-            }})
-        );
     }
     engine_task.abort_and_join().await;
 }

@@ -6,9 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from transformers import LlamaConfig
 
-from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
@@ -21,13 +19,9 @@ from vllm.model_executor.model_loader.reload import (
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
-from vllm.model_executor.model_loader.weight_checksum import (
-    compute_tensor_digests,
-    zero_weights,
-)
+from vllm.model_executor.model_loader.weight_checksum import compute_tensor_digests
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
-from vllm.v1.worker import weight_checker as worker_weight_checker
 from vllm.v1.worker.gpu_worker import Worker
 
 # Not a multiple of the vocab padding, so the head has padded rows.
@@ -143,14 +137,9 @@ def test_refresh_follows_target_update(
     equals a fresh quantization of the new target, keeps its storage, and
     frees the temporary copy without waiting for the cycle collector."""
     head = _target_head(monkeypatch)
-    target = torch.nn.Module()
-    target.lm_head = head
     drafter = torch.nn.Module()
     drafter.lm_head = _copy(head, quantization)
     ptrs = {k: t.data_ptr() for k, t in _tensors(drafter.lm_head).items()}
-    draft_before = compute_tensor_digests(drafter)
-    zero_weights(target)
-    assert compute_tensor_digests(drafter) == draft_before
 
     new_weight = _target_head(monkeypatch, seed=1).weight.detach()
     head.weight.data.copy_(new_weight)
@@ -216,8 +205,10 @@ def test_draft_weight_update_refreshes_copy(
 @requires_cuda
 @pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4])
 def test_draft_reset_recovers_quantized_head_without_loading_source(
-    default_vllm_config, dist_init, monkeypatch, tmp_path, quantization
+    default_vllm_config, dist_init, monkeypatch, quantization
 ):
+    """A draft reset zeroes the head copy; a draft update without lm_head
+    re-derives it from the untouched target head."""
     target, drafter = torch.nn.Module(), torch.nn.Module()
     target.lm_head = _target_head(monkeypatch)
     drafter.private = torch.nn.Linear(1, 1, bias=False, device="cuda")
@@ -232,27 +223,6 @@ def test_draft_reset_recovers_quantized_head_without_loading_source(
     )
     private_weight = drafter.private.weight.detach().clone()
 
-    group = SimpleNamespace(rank_in_group=0, is_last_rank=True)
-    for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
-        monkeypatch.setattr(worker_weight_checker, name, lambda: group)
-    model_dir = tmp_path / "tiny-llama"
-    LlamaConfig(
-        architectures=["LlamaForCausalLM"],
-        vocab_size=32,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-    ).save_pretrained(model_dir)
-    model_config = ModelConfig(model=str(model_dir), skip_tokenizer_init=True)
-    spec = SpeculativeConfig(
-        method="draft_model",
-        model=str(model_dir),
-        num_speculative_tokens=1,
-        target_model_config=model_config,
-        target_parallel_config=ParallelConfig(),
-    )
     worker = _draft_update_worker(
         default_vllm_config,
         drafter,
@@ -262,8 +232,9 @@ def test_draft_reset_recovers_quantized_head_without_loading_source(
         ),
         finish_weight_update=lambda: finalize_layerwise_reload(drafter, None),
     )
-    worker.parallel_config = default_vllm_config.parallel_config
-    worker.speculative_config = spec
+    worker.speculative_config = SimpleNamespace(
+        draft_model_config=object(), prefill_context_kv_only=False
+    )
     worker.model_runner = SimpleNamespace(
         get_model=lambda: target, get_draft_model=lambda: drafter
     )

@@ -150,6 +150,7 @@ from vllm.v1.worker.startup_plan import (
 from vllm.v1.worker.weight_checker import (
     compute_worker_weight_checksums,
     reset_worker_weights,
+    weight_checker_conflict,
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
@@ -433,6 +434,11 @@ class Worker(WorkerBase):
         checkpoint_restore_distributed_state()
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_restore()
+
+    def weight_checker_conflict(
+        self, model: WeightCheckerModel, reset: bool
+    ) -> str | None:
+        return weight_checker_conflict(self, model, reset)
 
     def compute_weight_checksums(
         self, model: WeightCheckerModel = "target"

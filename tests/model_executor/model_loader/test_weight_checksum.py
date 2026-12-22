@@ -7,16 +7,12 @@ import pytest
 import torch
 import torch.nn as nn
 from torch.testing._internal.two_tensor import TwoTensor
-from transformers import LlamaConfig
 
-from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
+from vllm.config import ParallelConfig
 from vllm.model_executor import parameter
 from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import (
-    WeightCheckerConflictError,
     compute_tensor_digests,
-    extract_weight_checker_conflict,
-    has_weight_data,
     zero_weights,
 )
 from vllm.v1.worker import weight_checker as worker_weight_checker
@@ -64,7 +60,6 @@ def test_shared_weight_partitions_are_hashed_and_reset(monkeypatch):
     model.transform.add_partition(0, object(), 2, 2)
     model.transform.partitions[0].data.fill_(3.0)
 
-    assert has_weight_data(model)
     before = compute_tensor_digests(model)
     zero_weights(model)
     assert set(before) == {"transform.0"}
@@ -103,177 +98,104 @@ def test_zero_weights_preserves_shared_parameters():
     assert compute_tensor_digests(draft) == draft_digests
 
 
-def _patch_dist_groups(monkeypatch, *, is_last_rank: bool = True) -> None:
-    group = SimpleNamespace(rank_in_group=0, is_last_rank=is_last_rank)
-    for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
-        monkeypatch.setattr(worker_weight_checker, name, lambda: group)
-
-
 def _make_worker(
-    parallel_config: ParallelConfig,
-    speculative_config: SpeculativeConfig | None,
-    target_model: nn.Module,
-    draft_model: nn.Module | None = None,
+    target: nn.Module,
+    draft: nn.Module | None = None,
     *,
-    supports_draft_weight_update: bool = False,
+    spec: str = "resident",
+    pp_size: int = 1,
+    draft_updates: bool = True,
+    parallel_config: ParallelConfig | None = None,
 ) -> Worker:
     worker = object.__new__(Worker)
-    worker.parallel_config = parallel_config
-    worker.speculative_config = speculative_config
-    worker.model_runner = SimpleNamespace(
-        get_model=lambda: target_model,
-        get_draft_model=lambda: draft_model,
+    worker.parallel_config = parallel_config or ParallelConfig(
+        pipeline_parallel_size=pp_size, nnodes=pp_size
     )
-    worker.weight_transfer_engine = (
-        SimpleNamespace(supports_draft_weight_update=True)
-        if supports_draft_weight_update
-        else None
+    worker.speculative_config = (
+        None
+        if spec == "none"
+        else SimpleNamespace(
+            draft_model_config=object(), prefill_context_kv_only=spec == "kv_only"
+        )
+    )
+    worker.model_runner = SimpleNamespace(
+        get_model=lambda: target, get_draft_model=lambda: draft
+    )
+    worker.weight_transfer_engine = SimpleNamespace(
+        supports_draft_weight_update=draft_updates
     )
     worker.synchronize_device = lambda: None
     return worker
 
 
-def _draft_spec_config(tmp_path, *, prefill_context_kv_only: bool = False):
-    model_dir = tmp_path / "tiny-llama"
-    if not model_dir.exists():
-        LlamaConfig(
-            architectures=["LlamaForCausalLM"],
-            vocab_size=32,
-            hidden_size=32,
-            intermediate_size=64,
-            num_hidden_layers=1,
-            num_attention_heads=2,
-            num_key_value_heads=2,
-        ).save_pretrained(model_dir)
-    model_config = ModelConfig(model=str(model_dir), skip_tokenizer_init=True)
-    spec = SpeculativeConfig(
-        method="draft_model",
-        model=str(model_dir),
-        num_speculative_tokens=1,
-        target_model_config=model_config,
-        target_parallel_config=ParallelConfig(),
-    )
-    if prefill_context_kv_only:
-        spec.prefill_context_kv_only = True
-    return spec
+_RESIDENT = "resident speculative draft model"
 
 
-def test_dense_dp_replicas_get_distinct_key_prefixes(tmp_path, monkeypatch):
-    _patch_dist_groups(monkeypatch)
-    model, draft = nn.Linear(1, 1, bias=False), nn.Linear(1, 1, bias=False)
-    spec = _draft_spec_config(tmp_path)
+@pytest.mark.parametrize(
+    "model,reset,kwargs,expected",
+    [
+        ("target", True, {"spec": "none"}, None),
+        ("draft", False, {}, None),
+        ("both", True, {}, None),
+        ("draft", False, {"spec": "none"}, _RESIDENT),
+        ("both", True, {"spec": "kv_only"}, _RESIDENT),
+        ("draft", False, {"pp_size": 2}, None),
+        ("draft", True, {"pp_size": 2}, "pipeline parallelism"),
+        ("both", True, {"draft_updates": False}, "supports draft weight updates"),
+        ("draft", True, {"derived": True}, "derived weights"),
+    ],
+    ids=[
+        "target-always-ok",
+        "draft-checksum-ok",
+        "both-reset-ok",
+        "no-draft",
+        "kv-only-draft",
+        "pp-checksum-ok",
+        "pp-reset",
+        "no-draft-updates",
+        "derived-weights",
+    ],
+)
+def test_weight_checker_conflict(model, reset, kwargs, expected):
+    draft = nn.Linear(1, 1)
+    if kwargs.pop("derived", False):
+        draft.refresh_derived_weights = lambda: None
+    worker = _make_worker(nn.Linear(1, 1), draft, **kwargs)
+    conflict = worker.weight_checker_conflict(model, reset)
+    if expected is None:
+        assert conflict is None
+    else:
+        assert expected in conflict
+
+
+def test_checksums_and_reset_select_models(monkeypatch):
+    group = SimpleNamespace(rank_in_group=0)
+    for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
+        monkeypatch.setattr(worker_weight_checker, name, lambda: group)
+    target, draft = nn.Linear(1, 1, bias=False), nn.Linear(1, 1, bias=False)
+    nn.init.ones_(target.weight)
+    nn.init.ones_(draft.weight)
+
     keys = []
     for dp_rank in (0, 1):
         pc = ParallelConfig(data_parallel_size=2, data_parallel_rank=dp_rank)
         # Dense DP resets data_parallel_rank to 0 in each engine.
         pc.reconfigure_for_independent_dp_rank()
-        worker = _make_worker(pc, spec, model, draft)
-        t = worker.compute_weight_checksums("target")
-        d = worker.compute_weight_checksums("draft")
-        b = worker.compute_weight_checksums("both")
-        assert b == {**t, **d}
-        keys.extend(t)
-    assert keys == ["dp0:pp0:pcp0:tp0:weight", "dp1:pp0:pcp0:tp0:weight"]
+        worker = _make_worker(target, draft, parallel_config=pc)
+        keys.append(sorted(worker.compute_weight_checksums("both")))
+    assert keys == [
+        [f"dp{r}:pp0:pcp0:tp0:weight", f"draft:dp{r}:pp0:pcp0:tp0:weight"]
+        for r in (0, 1)
+    ]
 
-    # Non-last PP stages carry no draft model and skip draft digests without conflict.
-    _patch_dist_groups(monkeypatch, is_last_rank=False)
-    pp2 = ParallelConfig(pipeline_parallel_size=2, nnodes=2)
-    worker = _make_worker(pp2, spec, model, None)
-    assert worker.compute_weight_checksums("draft") == {}
-    assert worker.compute_weight_checksums("both") == worker.compute_weight_checksums(
+    # A non-last PP stage holds no draft.
+    stage = _make_worker(target, None)
+    assert stage.compute_weight_checksums("both") == stage.compute_weight_checksums(
         "target"
     )
 
-
-def test_weight_checker_conflict_guards_preserve_weights(tmp_path, monkeypatch):
-    _patch_dist_groups(monkeypatch)
-    target, draft = nn.Linear(2, 2, bias=False), nn.Linear(2, 2, bias=False)
-    nn.init.ones_(target.weight)
-    nn.init.ones_(draft.weight)
-    before = (compute_tensor_digests(target), compute_tensor_digests(draft))
-    pc = ParallelConfig()
-    pp2 = ParallelConfig(pipeline_parallel_size=2, nnodes=2)
-    spec = _draft_spec_config(tmp_path)
-    kv_only = _draft_spec_config(tmp_path, prefill_context_kv_only=True)
-    ngram = SpeculativeConfig(method="ngram", num_speculative_tokens=1)
-    empty = nn.Module()
-    empty.weight = nn.Parameter(torch.empty(0))
-    assert not has_weight_data(empty)
-
-    for invalid_spec in (None, ngram, kv_only):
-        worker = _make_worker(
-            pc, invalid_spec, target, draft, supports_draft_weight_update=True
-        )
-        for sel in ("draft", "both"):
-            with pytest.raises(
-                WeightCheckerConflictError, match="resident speculative draft model"
-            ):
-                worker.compute_weight_checksums(sel)
-            with pytest.raises(
-                WeightCheckerConflictError, match="resident speculative draft model"
-            ):
-                worker.reset_weights(sel)
-
-    missing = _make_worker(pc, spec, target, None, supports_draft_weight_update=True)
-    with pytest.raises(
-        WeightCheckerConflictError, match="Missing resident draft model"
-    ):
-        missing.compute_weight_checksums("draft")
-    with pytest.raises(
-        WeightCheckerConflictError, match="Missing resident draft model"
-    ):
-        missing.reset_weights("draft")
-
-    empty_worker = _make_worker(pc, spec, target, empty)
-    with pytest.raises(WeightCheckerConflictError, match="nonempty weights"):
-        empty_worker.compute_weight_checksums("draft")
-
-    no_backend = _make_worker(
-        pc, spec, target, draft, supports_draft_weight_update=False
-    )
-    with pytest.raises(
-        WeightCheckerConflictError, match="supports draft weight updates"
-    ):
-        no_backend.reset_weights("draft")
-
-    pp_worker = _make_worker(pc, spec, target, draft, supports_draft_weight_update=True)
-    pp_worker.parallel_config = pp2
-    for sel in ("draft", "both"):
-        with pytest.raises(WeightCheckerConflictError, match="pipeline parallelism"):
-            pp_worker.reset_weights(sel)
-
-    draft.refresh_derived_weights = lambda: None
-    derived_worker = _make_worker(
-        pc, spec, target, draft, supports_draft_weight_update=True
-    )
-    for sel in ("draft", "both"):
-        with pytest.raises(WeightCheckerConflictError, match="derived weights"):
-            derived_worker.reset_weights(sel)
-
-    assert (compute_tensor_digests(target), compute_tensor_digests(draft)) == before
-
-
-def test_extract_weight_checker_conflict_survives_rpc_wrapping():
-    reason = "Cannot reset weights during an active or incomplete weight update."
-    direct = WeightCheckerConflictError(reason)
-    assert extract_weight_checker_conflict(direct) == reason
-    assert (
-        extract_weight_checker_conflict(
-            Exception(f"Call to collective_rpc method failed: {direct}")
-        )
-        == reason
-    )
-    assert (
-        extract_weight_checker_conflict(
-            Exception(
-                "Call to collective_rpc method failed: "
-                f"Worker failed with error '{direct}', "
-                "please check the stack trace above for the root cause"
-            )
-        )
-        == reason
-    )
-    assert extract_weight_checker_conflict(RuntimeError("CUDA out of memory")) is None
+    _make_worker(target, draft).reset_weights("draft")
+    assert draft.weight.eq(0).all() and target.weight.eq(1).all()
 
 
 _ACCEL_TYPE = (

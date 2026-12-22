@@ -7,7 +7,6 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict
 
 from vllm.distributed.weight_transfer.base import (
     WeightTransferInitRequest,
@@ -17,10 +16,7 @@ from vllm.distributed.weight_transfer.base import (
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.rl.online.metrics import weight_operation_metrics
 from vllm.logger import init_logger
-from vllm.model_executor.model_loader.weight_checksum import (
-    WeightCheckerModel,
-    extract_weight_checker_conflict,
-)
+from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.v1.engine import PauseMode
 
 logger = init_logger(__name__)
@@ -254,44 +250,31 @@ async def weight_info(raw_request: Request):
     return JSONResponse(content={"weight_version": weight_version})
 
 
-DISTRIBUTED_RESET_CONFLICT_NOTE = (
-    "In distributed runs, other workers may already have reset their weights. "
-    "Keep inference paused until all affected weights are restored."
-)
-
-
-class WeightCheckerRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    action: Literal["checksum", "reset", "compare"]
-    baseline: dict[str, str] | None = None
-    model: WeightCheckerModel = "target"
-
-
 @router.post("/weight_checker")
 async def weight_checker(
     raw_request: Request,
-    body: WeightCheckerRequest,
+    action: Annotated[Literal["checksum", "reset", "compare"], Body(embed=True)],
+    baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
+    model: Annotated[WeightCheckerModel, Body(embed=True)] = "target",
 ) -> JSONResponse:
     """Checksum, reset, or compare model weights against a baseline."""
-    action, model, baseline = body.action, body.model, body.baseline
     client = engine_client(raw_request)
-    if action == "reset":
-        try:
-            await client.collective_rpc("reset_weights", args=(model,))
-        except Exception as exc:
-            if (conflict := extract_weight_checker_conflict(exc)) is not None:
-                raise HTTPException(
-                    status_code=HTTPStatus.CONFLICT.value,
-                    detail=f"{conflict} {DISTRIBUTED_RESET_CONFLICT_NOTE}",
-                ) from exc
-            raise
-        return JSONResponse(content={"status": "reset"})
     if action == "compare" and baseline is None:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="action='compare' requires a 'baseline' object",
         )
+    if model != "target":
+        # Check every worker before any of them changes its weights.
+        reset = action == "reset"
+        conflicts = await client.collective_rpc(
+            "weight_checker_conflict", args=(model, reset)
+        )
+        if conflict := next(filter(None, conflicts), None):
+            raise HTTPException(status_code=HTTPStatus.CONFLICT.value, detail=conflict)
+    if action == "reset":
+        await client.collective_rpc("reset_weights", args=(model,))
+        return JSONResponse(content={"status": "reset"})
 
     checksums = await _weight_checksums(client, model)
     if action == "checksum":
@@ -303,17 +286,8 @@ async def weight_checker(
 async def _weight_checksums(
     client: EngineClient, model: WeightCheckerModel = "target"
 ) -> dict[str, str]:
-    try:
-        workers = await client.compute_weight_checksums(model)
-    except Exception as exc:
-        if (conflict := extract_weight_checker_conflict(exc)) is not None:
-            raise HTTPException(
-                status_code=HTTPStatus.CONFLICT.value,
-                detail=conflict,
-            ) from exc
-        raise
     checksums: dict[str, str] = {}
-    for worker_checksums in workers:
+    for worker_checksums in await client.compute_weight_checksums(model):
         if duplicates := checksums.keys() & worker_checksums.keys():
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,

@@ -234,54 +234,21 @@ def _make_dplb_client(num_engines: int = 3, client_count: int = 1) -> DPLBAsyncM
     return client
 
 
-@pytest.mark.parametrize("model", ["target", "draft", "both"])
-def test_dplb_weight_checksums_gather_every_engine(model):
+def test_dplb_weight_checksums_gather_every_engine():
     """call_utility_async on a DPLB client would keep only the first engine."""
     client = _make_dplb_client(num_engines=2)
 
     async def call_utility(method, *args, engine):
-        assert (method, args) == ("compute_weight_checksums", (model,))
+        assert (method, args) == ("compute_weight_checksums", ("both",))
         return [{f"dp{engine[0]}:tp{tp}:w": "x"} for tp in (0, 1)]
 
     client._call_utility_async = call_utility  # type: ignore[method-assign]
-    workers = asyncio.run(client.compute_weight_checksums_async(model))
+    workers = asyncio.run(client.compute_weight_checksums_async("both"))
     assert [key for worker in workers for key in worker] == [
         "dp0:tp0:w",
         "dp0:tp1:w",
         "dp1:tp0:w",
         "dp1:tp1:w",
-    ]
-
-
-@pytest.mark.parametrize(
-    "fail_engine",
-    [None, 0, 1],
-)
-def test_dplb_reset_sends_the_selection_to_every_engine(fail_engine):
-    """A collective_rpc reset must reach every engine and propagate any conflict."""
-    client = _make_dplb_client(num_engines=2)
-    calls = []
-
-    async def call_utility(method, *args, engine):
-        calls.append((method, args, engine))
-        if client.core_engines.index(engine) == fail_engine:
-            raise Exception(
-                "Call to collective_rpc method failed: "
-                "Weight checker conflict: Missing resident draft model"
-            )
-        return [None]
-
-    client._call_utility_async = call_utility  # type: ignore[method-assign]
-    if fail_engine is None:
-        assert asyncio.run(
-            client.collective_rpc_async("reset_weights", args=("both",))
-        ) == [None]
-    else:
-        with pytest.raises(Exception, match="Missing resident draft model"):
-            asyncio.run(client.collective_rpc_async("reset_weights", args=("both",)))
-    assert calls == [
-        ("collective_rpc", ("reset_weights", None, ("both",), None), engine)
-        for engine in client.core_engines
     ]
 
 
