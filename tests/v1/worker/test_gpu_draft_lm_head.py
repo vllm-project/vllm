@@ -22,6 +22,7 @@ from vllm.model_executor.model_loader.reload import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.spec_decode.eagle.utils import share_target_lm_head
 from vllm.v1.worker.gpu_worker import Worker
 
 # Not a multiple of the vocab padding, so the head has padded rows.
@@ -250,23 +251,31 @@ def test_quantized_draft_head_with_fp32_target_head(
     default_vllm_config, dist_init, monkeypatch, quantization, min_top1
 ):
     """With an fp32 target head (`head_dtype=float32`), the drafter's quantized
-    copy runs its own kernel and returns fp32 logits like the target head."""
+    copy runs its own kernel and returns fp32 logits like the target head. The
+    target's own logits still need an unquantized head."""
     head = _target_head(monkeypatch)
-    logits_processor = LogitsProcessor(VOCAB)
-    logits_processor.head_dtype = torch.float32
+    target_processor = LogitsProcessor(VOCAB)
+    drafter = torch.nn.Module()
+    drafter.logits_processor = LogitsProcessor(VOCAB)
+    for processor in (target_processor, drafter.logits_processor):
+        processor.head_dtype = torch.float32
+    spec = QuantizationConfigArgs(lm_head=quantization).lm_head
+    draft_head = share_target_lm_head(drafter, head, spec)
 
     hidden = torch.randn(2048, HIDDEN, device="cuda", dtype=torch.bfloat16)
-    ref = logits_processor(head, hidden)
-    out = logits_processor(_copy(head, quantization), hidden)
+    ref = target_processor(head, hidden)
+    out = drafter.logits_processor(draft_head, hidden)
     assert ref.dtype == out.dtype == torch.float32
     assert (out.argmax(-1) == ref.argmax(-1)).float().mean().item() > min_top1
+    with pytest.raises(ValueError, match="unquantized"):
+        target_processor(draft_head, hidden)
 
 
 @requires_cuda
 def test_quantized_target_head_with_fp32_head_dtype_raises(
     default_vllm_config, dist_init, monkeypatch
 ):
-    """Only the drafter's copy is exempt: a quantized target head cannot run in
+    """Only the drafter is exempt: a quantized target head cannot run in
     `head_dtype`, so it must not silently fall back to the model dtype."""
     _target_head(monkeypatch)
     spec = QuantizationConfigArgs(lm_head="fp8_per_channel").lm_head

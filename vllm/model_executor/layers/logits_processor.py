@@ -94,6 +94,9 @@ class LogitsProcessor(PluggableLayer):
         # required for RL training-inference consistency.
         model_config = get_current_vllm_config().model_config
         self.head_dtype = model_config.head_dtype if model_config is not None else None
+        # Whether a quantized head may compute in its own dtype and be cast to
+        # head_dtype. Only for drafters, whose logits need not be exact.
+        self.allow_quantized_head = False
 
     def forward(
         self,
@@ -155,9 +158,7 @@ class LogitsProcessor(PluggableLayer):
         if not isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
         ):
-            # A drafter's quantized copy only proposes tokens, so it runs its own
-            # kernel and is cast after. The target head must honor head_dtype.
-            if not getattr(lm_head, "is_quantized_draft_copy", False):
+            if not self.allow_quantized_head:
                 raise ValueError(
                     "A head_dtype different from the model dtype is only "
                     "supported for an unquantized lm_head."

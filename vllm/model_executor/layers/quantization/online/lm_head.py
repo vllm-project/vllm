@@ -308,8 +308,6 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
         weight_loader=_quantized_at_load,
     )
     head.quant_method.process_weights_after_loading(head)
-    # Exempts the copy from the head_dtype check in `LogitsProcessor`.
-    head.is_quantized_draft_copy = True
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
     for param in head.parameters(recurse=False):
