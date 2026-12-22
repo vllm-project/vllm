@@ -149,6 +149,7 @@ def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
         model_runner=SimpleNamespace(
             load_model=load_model, intermediate_tensors=None, pp_handler=None
         ),
+        model_share_engine=None,
         _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _external_weight_charges=ExternalWeightCharges(),
@@ -778,6 +779,7 @@ def test_every_pp_rank_runs_a_forward_before_the_sync_check(
             _dummy_run=dummy_run,
             _dummy_sampler_run=lambda hidden_states: log.append("sampler"),
         ),
+        model_share_engine=None,
         _maybe_activate_jit_monitor=lambda: None,
     )
 

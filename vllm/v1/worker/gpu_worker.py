@@ -346,6 +346,10 @@ class Worker(WorkerBase):
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
+
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -413,6 +417,9 @@ class Worker(WorkerBase):
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
         # Connectors are created after the communicators, so release them first.
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_prepare()
@@ -547,7 +554,10 @@ class Worker(WorkerBase):
             if assigned_physical_gpu_ids is not None:
                 from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
-                set_assigned_physical_gpu_ids(assigned_physical_gpu_ids)
+                set_assigned_physical_gpu_ids(
+                    assigned_physical_gpu_ids,
+                    parallel_config.assigned_visible_device_ids,
+                )
                 assert self.local_rank < len(assigned_physical_gpu_ids), (
                     f"local_rank {self.local_rank} is out of bounds for "
                     f"assigned_physical_gpu_ids {assigned_physical_gpu_ids}"
@@ -572,6 +582,8 @@ class Worker(WorkerBase):
                         f"({len(assigned_physical_gpu_ids)})"
                     )
             else:
+                # Before initialization, unnamed MIG devices count as one GPU.
+                torch.cuda.init()
                 assert self.local_rank < torch.accelerator.device_count(), (
                     f"DP adjusted local rank {self.local_rank} is out of "
                     f"bounds for {torch.accelerator.device_count()} devices."
@@ -702,6 +714,15 @@ class Worker(WorkerBase):
             ):
                 yield
 
+        # Fingerprint before loading: model init and process_weights_after_loading
+        # may mutate cache_config or hf_config.quantization_config.
+        if not load_dummy_weights and self.vllm_config.model_share_config is not None:
+            self.model_share_engine = ModelShareEngine.from_config(
+                self.vllm_config,
+                export=self.vllm_config.model_share_config.export,
+            )
+            self.model_share_engine.pull_before_load()
+
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model(
                 load_dummy_weights=load_dummy_weights,
@@ -748,16 +769,6 @@ class Worker(WorkerBase):
                 self.device,
                 self.model_runner.get_model(),
             )
-
-        if (
-            not load_dummy_weights
-            and self.vllm_config.model_share_config is not None
-            and self.vllm_config.model_share_config.export
-        ):
-            self.model_share_engine = ModelShareEngine.from_config(
-                self.vllm_config, export=True
-            )
-            self.model_share_engine.share(self.model_runner.get_model())
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
@@ -1219,6 +1230,9 @@ class Worker(WorkerBase):
             )
         self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
 
+        if self.model_share_engine is not None:
+            self.model_share_engine.pull_before_warmup(self.model_runner.get_model())
+
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
         kernel_warmup(self)
@@ -1379,6 +1393,10 @@ class Worker(WorkerBase):
 
         wait_for_async_model_load(self.model_runner.model)
         startup_timing.dump()
+
+        if self.model_share_engine is not None:
+            self.model_share_engine.push_warmup_caches()
+            self.model_share_engine.share(self.model_runner.get_model())
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
