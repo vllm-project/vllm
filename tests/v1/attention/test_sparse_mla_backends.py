@@ -4576,6 +4576,7 @@ def test_hisparse_invalidation_covers_every_index_group():
         SimpleNamespace(
             index_group=SimpleNamespace(device_global_indices=table),
             cache_ops=torch.ops._C_cache_ops,
+            rows_per_unit=1,
         )
         for table in tables[:2]
     ]
