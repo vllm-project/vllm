@@ -666,25 +666,24 @@ def _store_cache_request(request_id, identifier, tokens):
     )
 
 
-def test_uncommitted_eviction_preserves_reusable_output():
-    """A request that loses its scheduling slot must not evict a cached output."""
+def test_capacity_check_evicts_immediately_without_commit():
+    """Capacity checks report eviction even if no later allocation is made."""
     manager = EncoderCacheManager(4, enable_events=True)
     old = _store_cache_request("old", "cached-image", 4)
     new = _store_cache_request("new", "new-image", 4)
     manager.allocate(old, 0)
     manager.free(old)
     manager.take_events()
-    with manager.plan_evictions() as evictions:
-        assert manager.can_allocate(new, 0, 4, 0, pending_evictions=evictions)
-        assert evictions == [("cached-image", 4)]
-    assert manager.get_cached_num_encoder_embeds(old, 0) == 4
-    assert manager.take_events() == []
-    manager.commit_evictions(evictions)
+    assert manager.can_allocate(new, 0, 4, 0)
+    assert manager.get_cached_num_encoder_embeds(old, 0) is None
+    assert manager.num_free_slots == 4
+    assert manager.num_freeable_slots == 4
+    assert any(isinstance(event, ECRemoved) for event in manager.take_events())
     manager.allocate(new, 0)
     assert manager.get_cached_num_encoder_embeds(old, 0) is None
     assert manager.get_cached_num_encoder_embeds(new, 0) == 4
     assert manager.num_free_slots == 0
-    assert any(isinstance(event, ECRemoved) for event in manager.take_events())
+    assert manager.get_freed_mm_hashes() == ["cached-image"]
 
 
 def test_load_rollback_preserves_other_request_reference():
