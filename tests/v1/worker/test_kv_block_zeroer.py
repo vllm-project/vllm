@@ -398,3 +398,110 @@ def test_zeroes_exactly_one_block_per_layer(layout: KVCacheLayout):
             assert (view[b].view(torch.int8) == 1).all(), layout
     zero_bytes = int((raw == 0).sum().item())
     assert zero_bytes == num_layers * spec.page_size_bytes, layout
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA or XPU required",
+)
+def test_model_runner_init_kv_zero_meta_includes_speculator_groups():
+    """GPUModelRunner._init_kv_zero_meta must include speculator attention groups
+    so draft KV pages are zeroed on block (re)allocation — both when draft layers
+    have separate segment addresses (e.g. LHBNC) and when they overlay a packed
+    backing buffer with a wider page span than target attention layers (e.g. FP8
+    target + BF16 draft under BLNHC)."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    device = torch.device(DEVICE)
+    num_blocks = 4
+    target_spec = AttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=4, dtype=torch.uint8
+    )
+    draft_spec = AttentionSpec(
+        block_size=4, num_kv_heads=1, head_size=4, dtype=torch.bfloat16
+    )
+
+    # 1. Separate allocations (as under LHBNC): draft layer has its own base ptr.
+    target_kv = torch.ones((num_blocks, 2, 4, 1, 4), dtype=torch.uint8, device=device)
+    draft_kv = torch.ones((num_blocks, 2, 4, 1, 4), dtype=torch.bfloat16, device=device)
+
+    # 2. Overlaid packed backing buffer (as under BLNHC): draft page is wider
+    # than the target attention page at the same block base address.
+    block_bytes = draft_spec.page_size_bytes
+    packed_backing = torch.ones(
+        (num_blocks, block_bytes), dtype=torch.uint8, device=device
+    )
+    packed_target = packed_backing[:, : target_spec.page_size_bytes].view(
+        num_blocks, 2, 4, 1, 4
+    )
+    packed_draft = packed_backing.view(torch.bfloat16).view(num_blocks, 2, 4, 1, 4)
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.device = device
+    runner.attn_groups = [
+        [AttentionGroup(None, ["target.attn"], target_spec, 0)],
+        [AttentionGroup(None, ["packed.target.attn"], target_spec, 2)],
+    ]
+    runner.speculator = SimpleNamespace(
+        attn_groups=[
+            [AttentionGroup(None, ["draft.attn"], draft_spec, 1)],
+            [AttentionGroup(None, ["packed.draft.attn"], draft_spec, 3)],
+        ]
+    )
+    runner.kernel_block_sizes = [4, 4, 4, 4]
+    runner.compilation_config = SimpleNamespace(
+        static_forward_context={
+            "target.attn": SimpleNamespace(kv_cache=target_kv),
+            "draft.attn": SimpleNamespace(kv_cache=draft_kv),
+            "packed.target.attn": SimpleNamespace(kv_cache=packed_target),
+            "packed.draft.attn": SimpleNamespace(kv_cache=packed_draft),
+        }
+    )
+    runner.kv_cache_config = SimpleNamespace(num_blocks=num_blocks)
+
+    runner._init_kv_zero_meta()
+    assert runner.kv_block_zeroer is not None
+
+    runner.kv_block_zeroer.zero_block_ids([1])
+    torch.accelerator.synchronize()
+
+    for tensor in (target_kv, draft_kv, packed_backing):
+        assert (tensor[1] == 0).all()
+        for b in (0, 2, 3):
+            assert (tensor[b] != 0).all()
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="CUDA or XPU required",
+)
+@pytest.mark.parametrize("speculator", [None, SimpleNamespace()])
+def test_model_runner_init_kv_zero_meta_without_speculator_attn_groups(speculator):
+    """_init_kv_zero_meta tolerates speculators with no attn_groups (or None)."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    device = torch.device(DEVICE)
+    num_blocks = 4
+    spec = AttentionSpec(block_size=2, num_kv_heads=1, head_size=4, dtype=torch.int32)
+    target_kv = torch.ones((num_blocks, 2, 2, 1, 4), dtype=torch.int32, device=device)
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.device = device
+    runner.attn_groups = [[AttentionGroup(None, ["target.attn"], spec, 0)]]
+    runner.speculator = speculator
+    runner.kernel_block_sizes = [2]
+    runner.compilation_config = SimpleNamespace(
+        static_forward_context={
+            "target.attn": SimpleNamespace(kv_cache=target_kv),
+        }
+    )
+    runner.kv_cache_config = SimpleNamespace(num_blocks=num_blocks)
+
+    runner._init_kv_zero_meta()
+    assert runner.kv_block_zeroer is not None
+    runner.kv_block_zeroer.zero_block_ids([2])
+    torch.accelerator.synchronize()
+
+    assert (target_kv[2] == 0).all()
+    for b in (0, 1, 3):
+        assert (target_kv[b] == 1).all()
