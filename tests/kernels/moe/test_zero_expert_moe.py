@@ -319,16 +319,24 @@ def test_zero_experts_compute_triton_initializes_scales(zero_expert_type):
     top_k = 2
     captured = []
 
-    def _stub_kernel(grid, *args, **kwargs):
-        captured.append(args)
-        return None
+    class _StubKernel:
+        """Emulate a triton.jit kernel, which is launched via
+        kernel[grid](args...): the stub must therefore be subscriptable,
+        and the launcher receives the kernel args without the grid."""
+
+        def __getitem__(self, grid):
+            def _launch(*args, **kwargs):
+                captured.append(args)
+                return None
+
+            return _launch
 
     def _run(idx, scales):
         captured.clear()
         with patch(
             "vllm.model_executor.layers.fused_moe.fused_moe."
             "compute_identity_kernel",
-            _stub_kernel,
+            _StubKernel(),
         ):
             zero_experts_compute_triton(idx, scales, num_experts,
                                        zero_expert_type, hs)
