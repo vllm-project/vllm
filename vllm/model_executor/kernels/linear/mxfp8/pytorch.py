@@ -31,6 +31,8 @@ class TorchMxFp8LinearKernel(Mxfp8LinearKernel):
     Supported on XPU (oneDNN) and CUDA (cuBLASLt, SM90+).
     """
 
+    backend = "torch"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None

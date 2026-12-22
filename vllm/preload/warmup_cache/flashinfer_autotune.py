@@ -11,26 +11,25 @@ import regex as re
 from vllm.distributed.parallel_state import get_world_group
 from vllm.logger import init_logger
 from vllm.model_executor.warmup.flashinfer_autotune_cache import (
-    flashinfer_autotune_cache_hash,
+    flashinfer_autotune_config_hash,
     flashinfer_autotune_filename,
     flashinfer_autotune_root,
-    use_flashinfer_autotune_v2,
+    is_flashinfer_autotune_enabled,
+    is_flashinfer_autotune_v2_enabled,
 )
-from vllm.platforms import current_platform
 from vllm.preload.artifact_store import (
     STORE_BACKENDS,
     ArtifactStore,
     DiskArtifactStore,
     artifact_key,
 )
-from vllm.preload.utils import is_draft_model_cacheable, warmup_runner
 from vllm.preload.warmup_cache.base import WarmupCache
-from vllm.utils.flashinfer import has_flashinfer
 
 if TYPE_CHECKING:
-    from vllm.preload.daemon import WeightCacheDaemon
+    import torch
+
+    from vllm.config import VllmConfig
     from vllm.preload.transport import SeedTransport
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
 _CONFIG_HASH_RE = re.compile(r"[0-9a-f]{64}")
@@ -41,9 +40,18 @@ class FlashInferWarmupCache(WarmupCache):
 
     kind = "flashinfer_autotune"
 
-    def __init__(self, store_names: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        store_names: Iterable[str] = (),
+        *,
+        vllm_config: "VllmConfig | None" = None,
+        is_draft: bool = False,
+    ) -> None:
+        self._vllm_config = vllm_config
+        self._is_draft = is_draft
         self._store_names = tuple(store_names)
         self._store_sources: list[ArtifactStore] | None = None
+        self._key: str | None = None
 
     @property
     def store_sources(self) -> list[ArtifactStore]:
@@ -58,42 +66,47 @@ class FlashInferWarmupCache(WarmupCache):
                 self._store_sources.append(STORE_BACKENDS[name]())
         return self._store_sources
 
-    def warmup(self, daemon: "WeightCacheDaemon", transport: "SeedTransport") -> None:
-        vllm_config = daemon.vllm_config
-        # Mirrors the gate in the engine's kernel warmup.
-        if (
-            not vllm_config.kernel_config.enable_flashinfer_autotune
-            or not has_flashinfer()
-            or not current_platform.has_device_capability(90)
-            or is_draft_model_cacheable(vllm_config.speculative_config)
-        ):
+    def _is_enabled(self) -> bool:
+        return (
+            not self._is_draft
+            and self._vllm_config is not None
+            and is_flashinfer_autotune_enabled(self._vllm_config)
+            # TODO(Isotr0py, liusy58): Support FlashInfer managed autotune v2
+            # cache seeding.
+            and not is_flashinfer_autotune_v2_enabled(self._vllm_config)
+        )
+
+    def pull_before_warmup(
+        self, transport: "SeedTransport | None", model: "torch.nn.Module"
+    ) -> None:
+        if not self._is_enabled():
             return
-        from vllm.model_executor.warmup.kernel_warmup import flashinfer_autotune
+        key, filename = self._table_key(model)
+        self._key = key
+        # Shared stores come before peer D2D: they are built for read fan-out.
+        if (
+            not self._adopt_from_stores(model, key, filename)
+            and transport is not None
+            and transport.source is not None
+        ):
+            transport.adopt(self, model)
 
-        with warmup_runner(daemon) as runner:
-            # Shared stores come before D2D: they are built for read fan-out.
-            if not self._adopt_from_stores(runner):
-                transport.adopt(self, runner)
-            # The runner requires skip_attn when no KV cache exists
-            flashinfer_autotune(runner, skip_attn=True)
-            logger.info(
-                "Weight cache %s daemon rank %d tuned FlashInfer; the tuned "
-                "configs are in the on-disk autotune cache",
-                daemon.role,
-                daemon.global_rank,
-            )
-            self._publish_autotune_table(runner)
+    def push(self) -> None:
+        if self._key is None or not self._store_names:
+            return
+        self._publish_autotune_table(self._key)
 
-    def request_params(self, runner: "GPUModelRunner") -> dict[str, Any]:
+    def request_params(self, model: "torch.nn.Module") -> dict[str, Any]:
+        assert self._vllm_config is not None
         return {
-            "config_hash": flashinfer_autotune_cache_hash(runner),
-            "dp_rank": runner.vllm_config.parallel_config.data_parallel_rank,
+            "config_hash": flashinfer_autotune_config_hash(self._vllm_config, model),
+            "dp_rank": self._vllm_config.parallel_config.data_parallel_rank,
             "rank": get_world_group().rank_in_group,
         }
 
-    def _runner_key(self, runner: "GPUModelRunner") -> tuple[str, str]:
+    def _table_key(self, model: "torch.nn.Module") -> tuple[str, str]:
         """The (key, filename) naming this rank's table in every store."""
-        params = self.request_params(runner)
+        params = self.request_params(model)
         filename = flashinfer_autotune_filename(params["dp_rank"], params["rank"])
         key = artifact_key(self.kind, params["config_hash"], filename)
         return key, filename
@@ -113,15 +126,13 @@ class FlashInferWarmupCache(WarmupCache):
                 return {filename: json.loads(data)}
         return None
 
-    def _adopt_from_stores(self, runner: "GPUModelRunner") -> bool:
-        """Pull this rank's table from the shared stores; True skips D2D."""
-        shared = self.store_sources[1:]
-        if not shared or use_flashinfer_autotune_v2(runner):
-            return False
-        key, filename = self._runner_key(runner)
+    def _adopt_from_stores(
+        self, model: "torch.nn.Module", key: str, filename: str
+    ) -> bool:
+        """Pull this rank's table from local disk or shared stores; True skips D2D."""
         if self.store_sources[0].get(key) is not None:
-            return False
-        for store in shared:
+            return True
+        for store in self.store_sources[1:]:
             if (data := store.get(key)) is not None:
                 break
         else:
@@ -131,20 +142,19 @@ class FlashInferWarmupCache(WarmupCache):
         except ValueError as e:
             logger.warning("Rejecting the shared autotune table %s: %s", key, e)
             return False
-        self.install(runner, payload)
+        self.install(model, payload)
         logger.info(
             "Adopted the FlashInfer autotune table from a shared store: %s", key
         )
         return True
 
-    def _publish_autotune_table(self, runner: "GPUModelRunner") -> None:
+    def _publish_autotune_table(self, key: str) -> None:
         """Publish this rank's tuned table from the disk store to every store."""
         if len(self.store_sources) == 1:
             return
-        key, _ = self._runner_key(runner)
         if (data := self.store_sources[0].get(key)) is None:
             return
-        wrote = [store.put(key, data) for store in self.store_sources]
+        wrote = [store.put(key, data) for store in self.store_sources[1:]]
         if all(wrote):
             logger.info("Published the FlashInfer autotune table: %s", key)
 
@@ -182,8 +192,8 @@ class FlashInferWarmupCache(WarmupCache):
             raise ValueError(f"autotune table environment mismatch: {details}")
         return payload
 
-    def install(self, runner: "GPUModelRunner", payload: dict[str, Any]) -> None:
+    def install(self, model: "torch.nn.Module", payload: dict[str, Any]) -> None:
         (data,) = payload.values()
-        key, _ = self._runner_key(runner)
+        key, _ = self._table_key(model)
         self.store_sources[0].put(key, json.dumps(data).encode())
         logger.info("Installed remote FlashInfer autotune table: %s", key)

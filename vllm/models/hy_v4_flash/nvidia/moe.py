@@ -111,6 +111,7 @@ class HYV4FlashMoE(HYV4MoEFused):
             config,
             quant_config=quant_config,
             prefix=prefix,
+            enable_eplb=get_current_vllm_config().parallel_config.enable_eplb,
             routed_hidden_size=latent,
             routed_input_transform=down,
             routed_output_transform=up,
