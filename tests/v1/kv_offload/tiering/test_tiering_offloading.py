@@ -1499,6 +1499,34 @@ class TestTieringOffloadingManager:
             chunks, [16, 32, 48], later_context
         ).sources == dict.fromkeys(chunks, CacheHitSource.HOST)
 
+    @pytest.mark.parametrize("submitted", [False, True])
+    def test_shared_promotion_keeps_source_until_completion(
+        self, manager_setup, submitted
+    ):
+        keys = to_keys([1])
+        self.secondary_tier1.chunks[keys[0]] = True
+        waiter = ReqContext(req_id="waiter")
+        for ctx in (_CTX, waiter):
+            self._start_request(ctx)
+            self._commit_promotion(keys, ctx)
+        if submitted:
+            self._simulate_on_schedule_end()
+
+        with patch.object(
+            self.secondary_tier1,
+            "on_request_finished",
+            wraps=self.secondary_tier1.on_request_finished,
+        ) as finish:
+            self.manager.on_request_finished(_CTX)
+            finish.assert_not_called()
+            if not submitted:
+                self._simulate_on_schedule_end()
+                finish.assert_not_called()
+            self._simulate_on_schedule_end()
+            assert self.manager.lookup(keys[0], waiter) is LookupResult.HIT
+            finish.assert_called_once_with(_CTX)
+        self.manager.on_request_finished(waiter)
+
     def test_finished_request_drops_queued_promotion(self, manager_setup):
         """A finished request's already-submitted promotion runs to
         completion, while its queued-but-unsubmitted promotion is dropped
