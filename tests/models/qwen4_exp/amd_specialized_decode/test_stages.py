@@ -2462,23 +2462,22 @@ def _connector_names() -> list[str]:
     return sorted(KVConnectorFactory._registry)
 
 
-@pytest.mark.parametrize("connector", _connector_names())
-@pytest.mark.parametrize("tp", [1, 2])
-def test_unsupported_refuses_every_kv_connector(monkeypatch, tp, connector):
-    """Every registered KV connector adds the KV transfer refusal (and only it)
-    at both TPs: the kernels read and write the KV cache with no connector
-    hooks."""
+def _unsupported_reasons(
+    monkeypatch, tp, prefix_caching=True, kv_transfer=None, spec=None
+) -> list[str]:
+    """`unsupported()` of a wide-shape deployment at `tp` that differs from a
+    supported one only in the given settings."""
     from types import SimpleNamespace
 
     from vllm.config import CompilationMode
-    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
+    from vllm.models.qwen4_exp.amd.specialized_decode import runtime
     from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
 
     monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
-
-    def cfg(kv_transfer_config):
-        return SimpleNamespace(
+    monkeypatch.setattr(runtime, "gdn_aiter_triton_available", lambda: True)
+    return runtime.unsupported(
+        SimpleNamespace(
             model_config=SimpleNamespace(
                 dtype=torch.bfloat16,
                 enable_sleep_mode=False,
@@ -2496,7 +2495,7 @@ def test_unsupported_refuses_every_kv_connector(monkeypatch, tp, connector):
                 use_sequence_parallel_moe=False,
             ),
             cache_config=SimpleNamespace(
-                enable_prefix_caching=True,
+                enable_prefix_caching=prefix_caching,
                 use_replayssm=False,
                 mamba_cache_dtype="auto",
                 mamba_ssm_cache_dtype="auto",
@@ -2506,18 +2505,54 @@ def test_unsupported_refuses_every_kv_connector(monkeypatch, tp, connector):
                 prefetch=SimpleNamespace(offload_group_size=0),
             ),
             lora_config=None,
-            kv_transfer_config=kv_transfer_config,
+            kv_transfer_config=kv_transfer,
             aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
             weight_transfer_config=None,
-            speculative_config=None,
+            speculative_config=spec,
             compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
         )
-
-    base = unsupported(cfg(None))
-    connected = unsupported(
-        cfg(SimpleNamespace(kv_connector=connector, kv_role="kv_both"))
     )
-    assert sorted(set(connected) - set(base)) == ["KV transfer connectors"]
+
+
+@pytest.mark.parametrize("connector", _connector_names())
+@pytest.mark.parametrize("tp", [1, 2])
+def test_unsupported_kv_connectors(monkeypatch, tp, connector):
+    """Every registered KV connector but SimpleCPUOffloadConnector adds the KV
+    transfer refusal (and only it) at both TPs: the kernels read and write the
+    KV cache with no connector hooks, while SimpleCPUOffloadConnector moves
+    whole blocks between steps."""
+    from types import SimpleNamespace
+
+    base = _unsupported_reasons(monkeypatch, tp)
+    connected = _unsupported_reasons(
+        monkeypatch,
+        tp,
+        kv_transfer=SimpleNamespace(kv_connector=connector, kv_role="kv_both"),
+    )
+    refused = sorted(set(connected) - set(base))
+    if connector == "SimpleCPUOffloadConnector":
+        assert refused == []
+    else:
+        assert refused == [
+            "KV transfer connectors other than SimpleCPUOffloadConnector"
+        ]
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+def test_unsupported_allows_prefix_caching_with_mtp(monkeypatch, tp):
+    """MTP with GDN prefix caching adds no refusal: a verify step updates each
+    request's current-block state slot in place, as a decode step does."""
+    from types import SimpleNamespace
+
+    mtp = SimpleNamespace(
+        method="mtp",
+        num_speculative_tokens=3,
+        enable_adaptive_verification=False,
+        uses_dynamic_speculative_decoding=lambda: False,
+    )
+    base = _unsupported_reasons(monkeypatch, tp, prefix_caching=False)
+    both = _unsupported_reasons(monkeypatch, tp, spec=mtp)
+    assert sorted(set(both) - set(base)) == []
 
 
 def test_qsa_invalid_inputs_raise_value_error():
