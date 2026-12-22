@@ -292,6 +292,7 @@ async def serve_http(
         # Apps built without init_app_state keep env-only control, like
         # the pre-flag watchdog read.
         keep_alive_on_engine_death = resolve_keep_alive_on_engine_death(False)
+        app.state.keep_alive_on_engine_death = keep_alive_on_engine_death
     watchdog_task = (
         loop.create_task(
             watchdog_loop(server, engine_client, keep_alive_on_engine_death)
