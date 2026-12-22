@@ -250,12 +250,14 @@ impl HuggingFaceTokenizer {
     fn fallback_for(&self, error: fastokens::Error) -> Result<&Self> {
         if let fastokens::Error::PreTokenizer(_) = error
             && let Some(fallback) = &self.fallback
-            && let Some(hf) =
-                fallback.tokenizer.get_or_init(|| self.load_hf_fallback(&fallback.json))
         {
-            warn!("fastokens split failed, retrying with Hugging Face");
-            return Ok(hf);
+            let cached = fallback.tokenizer.get_or_init(|| self.load_hf_fallback(&fallback.json));
+            if let Some(hf) = cached {
+                warn!("fastokens split failed, retrying with Hugging Face");
+                return Ok(hf);
+            }
         }
+
         Err(backend!("encoding failed: {}", error.as_report()))
     }
 
