@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""GLU projection fuser: `act(gate(x)) * up(x)` -> a fused gate/up linear, also with
-`up(x)` in a softcap."""
+"""GLU projection fuser: `act(gate(x)) * up(x)` -> a fused gate/up linear."""
 
 import ast
 import copy
@@ -107,8 +106,7 @@ class GLUFuser(MergedColumnParallelFuser):
     def _get_glu_nodes(
         cls, graph: fx.Graph, module: nn.Module
     ) -> tuple[fx.Node, fx.Node, fx.Node, fx.Node | None, fx.Node] | None:
-        """Search graph for the GLU pattern `act(gate(x)) * up(x)`, or
-        `act(gate(x)) * softcap(up(x))`."""
+        """Search graph for `act(gate(x)) * up(x)`, or `... * softcap(up(x))`."""
         for mul in graph.nodes:
             if (
                 mul.op == "call_function"
@@ -149,8 +147,7 @@ class GLUFuser(MergedColumnParallelFuser):
     def _get_act_and_mul(
         cls, act: nn.Module, softcap: nn.Module | None = None
     ) -> nn.Module:
-        """Get the `...AndMul` equivalent of a Transformers activation module, and of
-        the `softcap` on what it multiplies (SiTU only)."""
+        """Get the `...AndMul` equivalent of `act` and, for SiTU, its `softcap`."""
         name = cls._get_act_and_mul_name(act)
         if name == "situ":
             situ_and_mul = hw_agnostic.resolve("activation", "SituAndMul")
@@ -177,8 +174,7 @@ class GLUFuser(MergedColumnParallelFuser):
         )
 
     def update_forward(self, module: nn.Module) -> None:
-        """Replace `act(gate(x)) * up(x)`, or `act(gate(x)) * softcap(up(x))`, with
-        `act(gate_up(x))` in source."""
+        """Replace the matched GLU with `act(gate_up(x))` in source."""
         funcdef, fn = recover_forward(type(module))
         act_call = single_self_call(funcdef, self.act_name)
         calls = self._unguarded_calls(funcdef, (self.gate_name, self.up_name))
