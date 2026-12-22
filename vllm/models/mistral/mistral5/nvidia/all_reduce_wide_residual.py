@@ -18,6 +18,10 @@ import torch
 
 import vllm.envs as envs
 from vllm.distributed import get_tp_group
+from vllm.distributed.device_communicators.nvlink_fabric import (
+    SymmetricMemoryTopology,
+    get_symmetric_memory_topology,
+)
 from vllm.distributed.parallel_state import (
     get_dcp_world_size_and_rank,
     model_parallel_is_initialized,
@@ -171,6 +175,18 @@ def _get_or_create_workspace(
     ):
         return None
     if torch.cuda.is_current_stream_capturing():
+        return None
+    # A cross-node symmetric-memory rendezvous is only safe on a shared NVLink
+    # fabric; other multi-node groups keep the unfused all-reduce.
+    if (
+        get_symmetric_memory_topology(tp_group.cpu_group)
+        is SymmetricMemoryTopology.UNSUPPORTED
+    ):
+        logger.warning(
+            "TP ranks share no symmetric-memory fabric; falling back to "
+            "unfused all-reduce + Triton wide-residual."
+        )
+        _WORKSPACE_CACHE[key] = None
         return None
 
     from vllm.models.mistral.mistral5.nvidia import (
