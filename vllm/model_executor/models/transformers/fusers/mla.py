@@ -160,8 +160,7 @@ class MLAFuser(StackedFuser):
                 continue
             if not _is_rms_norm(module.get_submodule(node.target)):
                 continue
-            # The query latent is normalized whole, the KV latent after splitting off
-            # the rotary key. Widths can't tell them apart without RoPE (GLM-5-Next).
+            # Only the KV latent is split (off the rotary key) before its norm.
             if peel(node.args[0]) is source:
                 q_a_chains.append((source, node))
             # A norm on the rotary key (Dots3 Note) feeds no linear.
@@ -184,8 +183,7 @@ class MLAFuser(StackedFuser):
                 return None
             claimed_linears |= {q_a_proj.target, q_b_proj.target}
         else:
-            # Find `q_proj(placeholder)`. An output gate (Ling 3.0) also reads the
-            # input, but only after the attention interface.
+            # Find `q_proj(placeholder)`. An output gate runs after the attention call.
             placeholder_linears = {
                 node.target
                 for node in takewhile(lambda n: not is_leaf_call(n), graph.nodes)

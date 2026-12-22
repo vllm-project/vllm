@@ -114,8 +114,7 @@ def vllm_mla_attention_forward(
     num_tokens, num_heads = query.shape[:2]
     # [batch=1, num_tokens, kv_lora_rank] -> [num_tokens, kv_lora_rank]
     kv_c_normed = kv_c_normed.reshape(-1, kv_c_normed.shape[-1])
-    # [batch=1, heads=1, num_tokens, qk_rope] -> [num_tokens, 1, qk_rope],
-    # where qk_rope can be 0
+    # [batch=1, heads=1, num_tokens, qk_rope] -> [num_tokens, 1, qk_rope] (can be 0)
     k_pe = k_pe.reshape(num_tokens, 1, k_pe.shape[-1])
     attn_output = self_attn.forward(
         query,
