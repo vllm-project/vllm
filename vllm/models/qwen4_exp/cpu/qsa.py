@@ -17,6 +17,7 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.zentorch_utils import has_zentorch_op
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
@@ -58,11 +59,13 @@ from ..common.qsa_indexer import QSAIndexerMetadata, qsa_kv_cache_dtype
 from .qsa_indexer import QSAIndexer
 from .qsa_prefill import qsa_sparse_prefill
 
-_AMX_SUPPORTED_HEAD_SIZES = frozenset({32, 64, 96, 128, 160, 192, 224, 256, 512})
+logger = init_logger(__name__)
+
+_SUPPORTED_HEAD_SIZES = frozenset({32, 64, 96, 128, 160, 192, 224, 256, 512})
 
 
 def _can_use_cpu_qsa(head_size: int, block_size: int | None = None) -> bool:
-    if head_size not in _AMX_SUPPORTED_HEAD_SIZES:
+    if head_size not in _SUPPORTED_HEAD_SIZES:
         return False
     if block_size is not None and (block_size <= 0 or block_size % 32 != 0):
         return False
@@ -112,7 +115,7 @@ class Qwen4ExpQSACPUMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
         if not _can_use_cpu_qsa(self.head_dim, self.block_size):
             raise NotImplementedError(
                 "Qwen4Exp CPU QSA requires AVX512-BF16 with block_size divisible by 32 "
-                f"and head_dim in {sorted(_AMX_SUPPORTED_HEAD_SIZES)}, "
+                f"and head_dim in {sorted(_SUPPORTED_HEAD_SIZES)}, "
                 f"got head_dim={self.head_dim}, block_size={self.block_size}"
             )
         self.isa = _get_attn_isa(
@@ -213,7 +216,7 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         if not _can_use_cpu_qsa(head_size):
             raise NotImplementedError(
                 "Qwen4Exp CPU QSA requires AVX512-BF16 and head_size in "
-                f"{sorted(_AMX_SUPPORTED_HEAD_SIZES)}, got {head_size}"
+                f"{sorted(_SUPPORTED_HEAD_SIZES)}, got {head_size}"
             )
         if torch.cpu._is_amx_tile_supported():
             torch.cpu._init_amx()
@@ -222,7 +225,7 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         self.num_kv_heads = num_kv_heads
         self.kv_cache_dtype = kv_cache_dtype
         self.scale = head_size**-0.5
-        self.use_zentorch_sdpa = has_zentorch_op(["zentorch_sdpa_attn"])
+        self.use_zentorch_sdpa = has_zentorch_op(["zentorch_sdpa"])
 
     def do_kv_cache_update(
         self,
@@ -345,6 +348,11 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         """Sparse attention on the vec cache layout: decode rows (first in the
         batch) use the AVX-512 kernel, prefill rows use masked SDPA."""
         del layer
+        logger.info_once(
+            "Qwen4Exp CPU QSA: sparse attention uses the AVX-512 decode kernel "
+            "and %s prefill.",
+            "zentorch SDPA" if self.use_zentorch_sdpa else "torch SDPA",
+        )
         num_tokens = attn_metadata.num_actual_tokens
         output[num_tokens:].zero_()
         num_decode_tokens = compressed_metadata.num_decode_tokens

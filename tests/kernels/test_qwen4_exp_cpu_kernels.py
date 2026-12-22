@@ -1531,7 +1531,9 @@ def _vec_reference(
 
 @requires_vec_qsa
 @pytest.mark.parametrize(
-    "num_kv_heads,group_size", [(2, 8), (1, 4)], ids=["tp1_g8", "tp4_g4"]
+    "num_kv_heads,group_size",
+    [(2, 8), (1, 4), (1, 24)],
+    ids=["tp1_g8", "tp4_g4", "two_head_passes"],
 )
 @pytest.mark.parametrize("block_size", [32, 1152])
 @pytest.mark.parametrize("num_threads", [1, 32], ids=["one_split", "many_splits"])
@@ -1711,6 +1713,57 @@ def test_qsa_sparse_decode_vec_cpu_excludes_dropped_group() -> None:
 
 
 @requires_vec_qsa
+@pytest.mark.parametrize("num_threads", [1, 32], ids=["one_split", "many_splits"])
+def test_qsa_sparse_decode_vec_cpu_empty_rows_are_zero(num_threads: int) -> None:
+    """A row that attends no token (empty selection and no tail, or a padding
+    row outside every request) is written as zeros; other rows are unchanged."""
+    torch.manual_seed(23)
+    num_heads, num_kv_heads, head_dim, block_size = 16, 2, 256, 64
+    compress_ratio, block_topk, seq_len = 4, 512, 4096
+    impl = Qwen4ExpQSACPUAttentionImpl(num_heads, head_dim, num_kv_heads, "bfloat16")
+    kv_cache, block_table, keys, values = _fill_vec_cache(
+        impl, [seq_len], num_kv_heads, head_dim, block_size
+    )
+    pos = seq_len - 1
+    block_indices = torch.full((3, block_topk), -1, dtype=torch.int32)
+    block_indices[0] = _select_blocks(pos, seq_len, block_topk, compress_ratio, False)
+    query = torch.randn(3, num_heads, head_dim, dtype=torch.bfloat16)
+    output = torch.full_like(query, float("nan"))
+    key_cache, value_cache = kv_cache.view(
+        kv_cache.shape[0], num_kv_heads, block_size * 2, -1
+    ).chunk(2, dim=2)
+    previous_threads = torch.get_num_threads()
+    torch.set_num_threads(num_threads)
+    try:
+        cpu_ops.qsa_sparse_decode_vec_cpu(
+            query,
+            key_cache,
+            value_cache,
+            block_indices,
+            block_table,
+            torch.tensor([0, 0, 1], dtype=torch.int32),
+            torch.tensor([pos, pos, pos], dtype=torch.int64),
+            torch.tensor([seq_len], dtype=torch.int32),
+            compress_ratio,
+            head_dim**-0.5,
+            output,
+        )
+    finally:
+        torch.set_num_threads(previous_threads)
+    expected = _vec_reference(
+        query[0],
+        keys[0],
+        values[0],
+        block_indices[0],
+        pos,
+        compress_ratio,
+        head_dim**-0.5,
+    )
+    torch.testing.assert_close(output[0], expected, rtol=2e-2, atol=2e-2)
+    assert torch.equal(output[1:], torch.zeros_like(output[1:]))
+
+
+@requires_vec_qsa
 @pytest.mark.parametrize("query_chunk", [512, 2], ids=["one_chunk", "split_chunks"])
 @pytest.mark.parametrize("decode_rows", [1, 3], ids=["decode", "spec_decode"])
 def test_qsa_sparse_vec_mixed_batch_rows(
@@ -1733,7 +1786,7 @@ def test_qsa_sparse_vec_mixed_batch_rows(
     seq_lens = [4097, 2052, 2308, 8195]
     query_lens = [decode_rows, decode_rows, 5, 7]
     impl = Qwen4ExpQSACPUAttentionImpl(num_heads, head_dim, num_kv_heads, "bfloat16")
-    assert impl.use_zentorch_sdpa == has_zentorch_op(["zentorch_sdpa_attn"])
+    assert impl.use_zentorch_sdpa == has_zentorch_op(["zentorch_sdpa"])
     kv_cache, block_table, keys, values = _fill_vec_cache(
         impl, seq_lens, num_kv_heads, head_dim, block_size
     )

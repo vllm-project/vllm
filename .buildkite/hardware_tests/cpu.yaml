@@ -138,7 +138,6 @@ steps:
   no_plugin: true
   source_file_dependencies:
   - csrc/cpu/sgl-kernels/
-  - csrc/cpu/qsa_vec.cpp
   - csrc/cpu/torch_bindings.cpp
   - vllm/_cpu_ops.py
   - vllm/config/vllm.py

@@ -2,7 +2,7 @@
 // vec paged cache layout written by cpu_attn_vec.hpp reshape_and_cache: per
 // (block, kv head), K is [head_dim][block_size] and V is
 // [block_size][head_dim]. Selection, tail and split semantics follow
-// qsa_sparse_attention_cpu in sgl-kernels/qsa.cpp.
+// qsa_sparse_attention_cpu in qsa.cpp.
 
 #include <immintrin.h>
 
@@ -18,30 +18,18 @@
 
 #include "cpu/cpu_arch_macros.h"
 #include "cpu/cpu_types.hpp"
+#include "qsa_common.h"
 
 namespace {
 
 constexpr int32_t kTile = 32;
 constexpr int32_t kMaxHeadsPerPass = 16;
 constexpr int32_t kRowBlock = 8;
-constexpr int64_t kMaxSplits = 16;
 
 struct TokLoc {
   int32_t page;
   int32_t off;
 };
-
-inline int64_t read_idx(const void* ptr, bool is_int64, int64_t i) {
-  return is_int64
-             ? reinterpret_cast<const int64_t*>(ptr)[i]
-             : static_cast<int64_t>(reinterpret_cast<const int32_t*>(ptr)[i]);
-}
-
-inline bool check_idx_tensor(const at::Tensor& t, const char* name) {
-  TORCH_CHECK(t.scalar_type() == at::kInt || t.scalar_type() == at::kLong,
-              "qsa_sparse_decode_vec_cpu: ", name, " must be int32 or int64");
-  return t.scalar_type() == at::kLong;
-}
 
 inline __m512 load_bf16x16(const at::BFloat16* p) {
   const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
@@ -272,26 +260,6 @@ inline void run_tile(int32_t m, int32_t n, int64_t head_dim, float scale,
   }
 }
 
-inline void store_bf16_row_normalized(at::BFloat16* __restrict__ dst,
-                                      const float* __restrict__ src,
-                                      int64_t head_dim, float inv_sum) {
-  const __m512 v_inv = _mm512_set1_ps(inv_sum);
-  for (int64_t d = 0; d < head_dim; d += 32) {
-    const __m512 f0 = _mm512_mul_ps(_mm512_loadu_ps(src + d), v_inv);
-    const __m512 f1 = _mm512_mul_ps(_mm512_loadu_ps(src + d + 16), v_inv);
-    _mm512_storeu_si512(dst + d, (__m512i)_mm512_cvtne2ps_pbh(f1, f0));
-  }
-}
-
-inline void store_fp32_row_normalized(float* __restrict__ dst,
-                                      const float* __restrict__ src,
-                                      int64_t head_dim, float inv_sum) {
-  const __m512 v_inv = _mm512_set1_ps(inv_sum);
-  for (int64_t d = 0; d < head_dim; d += 16) {
-    _mm512_storeu_ps(dst + d, _mm512_mul_ps(_mm512_loadu_ps(src + d), v_inv));
-  }
-}
-
 template <typename page_t>
 void qsa_sparse_decode_vec_impl(
     const at::BFloat16* __restrict__ q_ptr, int64_t q_row_stride,
@@ -309,35 +277,12 @@ void qsa_sparse_decode_vec_impl(
     int64_t block_size, int64_t max_pages, int64_t block_topk,
     int64_t compress_ratio, float scale) {
   const int64_t group_size = num_heads / num_kv_heads;
-  const int64_t base_work = num_tokens * num_kv_heads;
-  const int64_t num_threads = std::max<int64_t>(1, at::get_num_threads());
-
-  int64_t num_splits = 1;
-  if (base_work < num_threads && block_topk >= 16) {
-    const int64_t desired = (num_threads + base_work - 1) / base_work;
-    const int64_t max_useful = std::max<int64_t>(1, block_topk / 8);
-    num_splits = std::min<int64_t>({kMaxSplits, max_useful, desired});
-  }
-
-  at::Tensor partial_out_tensor;
-  at::Tensor partial_lse_tensor;
-  float* partial_out_ptr = nullptr;
-  float* partial_lse_ptr = nullptr;
-  if (num_splits > 1) {
-    partial_out_tensor =
-        at::empty({num_tokens, num_kv_heads, num_splits, group_size, head_dim},
-                  at::TensorOptions().dtype(at::kFloat).device(at::kCPU));
-    partial_lse_tensor =
-        at::empty({num_tokens, num_kv_heads, num_splits, group_size},
-                  at::TensorOptions().dtype(at::kFloat).device(at::kCPU));
-    partial_out_ptr = partial_out_tensor.data_ptr<float>();
-    partial_lse_ptr = partial_lse_tensor.data_ptr<float>();
-  }
-
-  const int64_t total_tasks = num_tokens * num_kv_heads * num_splits;
+  const qsa::SplitPlan plan(num_tokens, num_kv_heads, group_size, head_dim,
+                            block_topk);
+  const int64_t num_splits = plan.num_splits();
   const bool fast_block4 = (compress_ratio == 4);
 
-  at::parallel_for(0, total_tasks, 1, [&](int64_t begin, int64_t end) {
+  at::parallel_for(0, plan.num_tasks(), 1, [&](int64_t begin, int64_t end) {
     auto align64 = [](auto* ptr) {
       const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
       return reinterpret_cast<decltype(ptr)>((addr + 63u) &
@@ -369,14 +314,11 @@ void qsa_sparse_decode_vec_impl(
       const int32_t req = row_req_ptr[token];
       const int64_t q_pos = row_qpos_ptr[token];
       const int64_t seq_len = row_seqlen_ptr[token];
-      const int64_t complete_blocks =
-          (req >= 0 && q_pos >= 0 && seq_len > 0)
-              ? std::min<int64_t>({(q_pos + 1) / compress_ratio,
-                                   seq_len / compress_ratio, block_topk})
-              : 0;
-      const int64_t blk_start = (split_id * complete_blocks) / num_splits;
-      const int64_t blk_end = ((split_id + 1) * complete_blocks) / num_splits;
-      const bool handle_tail = (split_id == num_splits - 1);
+      const qsa::BlockSpan span =
+          plan.block_span(req, q_pos, seq_len, compress_ratio, split_id);
+      const int64_t blk_start = span.begin;
+      const int64_t blk_end = span.end;
+      const bool handle_tail = span.tail;
 
       const int32_t* bi_row = block_indices_ptr + token * bi_row_stride;
       const page_t* bt_row =
@@ -507,96 +449,14 @@ void qsa_sparse_decode_vec_impl(
           }
         }
 
-        if (num_splits == 1) {
-          for (int32_t r = 0; r < m; ++r) {
-            at::BFloat16* out_r = out_ptr + token * out_row_stride +
-                                  (first_q_head + r) * out_head_stride;
-            if (running_sum[r] > 0.0f) {
-              store_bf16_row_normalized(out_r, acc + r * head_dim, head_dim,
-                                        1.0f / running_sum[r]);
-            } else {
-              std::memset(out_r, 0,
-                          static_cast<size_t>(head_dim * sizeof(at::BFloat16)));
-            }
-          }
-        } else {
-          const int64_t split_base =
-              ((token * num_kv_heads + kv_head) * num_splits + split_id) *
-                  group_size +
-              qh_start;
-          for (int32_t r = 0; r < m; ++r) {
-            float* p_out_r = partial_out_ptr + (split_base + r) * head_dim;
-            if (running_sum[r] > 0.0f) {
-              partial_lse_ptr[split_base + r] =
-                  running_max[r] + std::log(running_sum[r]);
-              store_fp32_row_normalized(p_out_r, acc + r * head_dim, head_dim,
-                                        1.0f / running_sum[r]);
-            } else {
-              partial_lse_ptr[split_base + r] =
-                  -std::numeric_limits<float>::infinity();
-            }
-          }
-        }
+        plan.finish_rows(token, kv_head, split_id, qh_start, m, acc,
+                         running_max, running_sum, out_ptr, out_row_stride,
+                         out_head_stride);
       }
     }
   });
 
-  if (num_splits > 1) {
-    at::parallel_for(
-        0, num_tokens * num_kv_heads, 1, [&](int64_t begin, int64_t end) {
-          std::vector<float> merged_vec(static_cast<size_t>(head_dim));
-          float* merged = merged_vec.data();
-          for (int64_t idx = begin; idx < end; ++idx) {
-            const int64_t token = idx / num_kv_heads;
-            const int64_t kv_head = idx % num_kv_heads;
-            const int64_t kv_base = idx * num_splits * group_size;
-            for (int64_t r = 0; r < group_size; ++r) {
-              float max_lse = -std::numeric_limits<float>::infinity();
-              for (int64_t sp = 0; sp < num_splits; ++sp) {
-                max_lse = std::max(
-                    max_lse, partial_lse_ptr[kv_base + sp * group_size + r]);
-              }
-              at::BFloat16* out_r =
-                  out_ptr + token * out_row_stride +
-                  (kv_head * group_size + r) * out_head_stride;
-              if (!std::isfinite(max_lse)) {
-                std::memset(
-                    out_r, 0,
-                    static_cast<size_t>(head_dim * sizeof(at::BFloat16)));
-                continue;
-              }
-              std::memset(merged, 0,
-                          static_cast<size_t>(head_dim * sizeof(float)));
-              float weight_sum = 0.0f;
-              for (int64_t sp = 0; sp < num_splits; ++sp) {
-                const float lse =
-                    partial_lse_ptr[kv_base + sp * group_size + r];
-                if (!std::isfinite(lse)) {
-                  continue;
-                }
-                const float w = std::exp(lse - max_lse);
-                weight_sum += w;
-                const __m512 vw = _mm512_set1_ps(w);
-                const float* src = partial_out_ptr +
-                                   (kv_base + sp * group_size + r) * head_dim;
-                for (int64_t d = 0; d < head_dim; d += 16) {
-                  _mm512_storeu_ps(
-                      merged + d, _mm512_fmadd_ps(_mm512_loadu_ps(src + d), vw,
-                                                  _mm512_loadu_ps(merged + d)));
-                }
-              }
-              if (weight_sum > 0.0f) {
-                store_bf16_row_normalized(out_r, merged, head_dim,
-                                          1.0f / weight_sum);
-              } else {
-                std::memset(
-                    out_r, 0,
-                    static_cast<size_t>(head_dim * sizeof(at::BFloat16)));
-              }
-            }
-          }
-        });
-  }
+  plan.merge(out_ptr, out_row_stride, out_head_stride);
 }
 
 }  // namespace
@@ -607,18 +467,10 @@ void qsa_sparse_decode_vec_cpu(
     const at::Tensor& block_table, const at::Tensor& token_to_req,
     const at::Tensor& query_positions, const at::Tensor& seq_lens,
     int64_t compress_ratio, double scale, at::Tensor& output) {
-  TORCH_CHECK(query.dim() == 3 && key_cache.dim() == 4 &&
-                  value_cache.sizes() == key_cache.sizes() &&
-                  output.sizes() == query.sizes() &&
-                  query.scalar_type() == at::kBFloat16 &&
-                  key_cache.scalar_type() == at::kBFloat16 &&
-                  value_cache.scalar_type() == at::kBFloat16 &&
-                  output.scalar_type() == at::kBFloat16 &&
-                  block_indices.dim() == 2 &&
-                  block_indices.scalar_type() == at::kInt &&
-                  block_table.dim() == 2 && token_to_req.dim() == 1 &&
-                  query_positions.dim() == 1 && seq_lens.dim() == 1,
-              "qsa_sparse_decode_vec_cpu: invalid tensor ranks or dtypes");
+  qsa::check_sparse_attention_inputs("qsa_sparse_decode_vec_cpu", query,
+                                     key_cache, value_cache, block_indices,
+                                     block_table, token_to_req, query_positions,
+                                     seq_lens, compress_ratio, output);
 
   const int64_t num_tokens = query.size(0);
   const int64_t num_heads = query.size(1);
@@ -629,51 +481,13 @@ void qsa_sparse_decode_vec_cpu(
   const int64_t num_reqs = block_table.size(0);
   const int64_t max_pages = block_table.size(1);
 
-  TORCH_CHECK(key_cache.size(3) == head_dim && head_dim > 0 &&
-                  head_dim % 32 == 0 && block_size > 0 &&
-                  block_size % 32 == 0 && num_kv_heads > 0 &&
-                  num_heads % num_kv_heads == 0 &&
-                  block_indices.size(0) == num_tokens &&
-                  token_to_req.size(0) == num_tokens &&
-                  query_positions.size(0) == num_tokens &&
-                  seq_lens.size(0) == num_reqs && compress_ratio > 0 &&
-                  compress_ratio <= 32,
-              "qsa_sparse_decode_vec_cpu: invalid shapes or alignment");
-  TORCH_CHECK(query.stride(2) == 1 && output.stride(2) == 1 &&
-                  block_indices.stride(1) == 1 && block_table.stride(1) == 1 &&
-                  key_cache.stride(3) == 1 && value_cache.stride(3) == 1 &&
-                  key_cache.stride(2) == head_dim &&
-                  value_cache.stride(2) == head_dim &&
-                  token_to_req.is_contiguous() &&
-                  query_positions.is_contiguous() && seq_lens.is_contiguous(),
-              "qsa_sparse_decode_vec_cpu: inputs must be contiguous");
-
   if (num_tokens == 0) {
     return;
   }
 
-  const bool req_i64 = check_idx_tensor(token_to_req, "token_to_req");
-  const bool pos_i64 = check_idx_tensor(query_positions, "query_positions");
-  const bool seq_i64 = check_idx_tensor(seq_lens, "seq_lens");
-
-  std::vector<int32_t> row_req(num_tokens);
-  std::vector<int64_t> row_qpos(num_tokens);
-  std::vector<int64_t> row_seqlen(num_tokens);
-  const void* req_void = token_to_req.const_data_ptr();
-  const void* pos_void = query_positions.const_data_ptr();
-  const void* seq_void = seq_lens.const_data_ptr();
-  for (int64_t t = 0; t < num_tokens; ++t) {
-    const int64_t r = read_idx(req_void, req_i64, t);
-    if (r < 0 || r >= num_reqs) {
-      row_req[t] = -1;
-      row_qpos[t] = -1;
-      row_seqlen[t] = 0;
-    } else {
-      row_req[t] = static_cast<int32_t>(r);
-      row_qpos[t] = read_idx(pos_void, pos_i64, t);
-      row_seqlen[t] = read_idx(seq_void, seq_i64, r);
-    }
-  }
+  const qsa::RowInfo row_info =
+      qsa::read_row_info("qsa_sparse_decode_vec_cpu", token_to_req,
+                         query_positions, seq_lens, num_reqs);
 
   const auto* q_ptr = query.const_data_ptr<at::BFloat16>();
   const auto* kc_ptr = key_cache.const_data_ptr<at::BFloat16>();
@@ -687,8 +501,8 @@ void qsa_sparse_decode_vec_cpu(
         q_ptr, query.stride(0), query.stride(1), kc_ptr, key_cache.stride(0),
         key_cache.stride(1), vc_ptr, value_cache.stride(0),
         value_cache.stride(1), bi_ptr, block_indices.stride(0), bt,
-        block_table.stride(0), row_req.data(), row_qpos.data(),
-        row_seqlen.data(), out_ptr, output.stride(0), output.stride(1),
+        block_table.stride(0), row_info.req.data(), row_info.qpos.data(),
+        row_info.seq_len.data(), out_ptr, output.stride(0), output.stride(1),
         num_tokens, num_heads, num_kv_heads, head_dim, num_cache_blocks,
         block_size, max_pages, block_indices.size(1), compress_ratio, scale_f);
   };
