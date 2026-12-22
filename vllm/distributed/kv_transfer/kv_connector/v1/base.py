@@ -646,6 +646,22 @@ class KVConnectorBase_V1(ABC):
         """Groups restored at the adopted endpoint, before block allocation."""
         return self.get_loaded_kv_cache_group_ids(request)
 
+    def get_kv_load_failure_policy(
+        self, request: "Request", *, end_token: int
+    ) -> Literal["fail", "recompute"] | None:
+        """Override the failure policy for an admitted sync or async load.
+
+        The scheduler queries once after allocation, before update_state_after_alloc,
+        and skips misses. MultiConnector may short-circuit child queries. The
+        policy covers all assigned groups, including any sliding windows.
+        end_token is the exclusive end of this source's range or, for a
+        window-only source, the window endpoint.
+
+        Return "fail" for a required handoff, "recompute" for a best-effort
+        load, or None to inherit the instance policy. Do not consume load hints.
+        """
+        return None
+
     def get_loadable_window_group_ids(
         self, request: "Request", end_token: int
     ) -> tuple[int, ...]:
