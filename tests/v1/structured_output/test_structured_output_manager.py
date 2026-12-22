@@ -10,9 +10,11 @@ import numpy as np
 import pytest
 from transformers import AutoTokenizer
 
+from tests.v1.core.utils import create_scheduler
 from vllm.config import (
     DeviceConfig,
     KVTransferConfig,
+    ParallelConfig,
     SchedulerConfig,
     StructuredOutputsConfig,
     VllmConfig,
@@ -339,7 +341,7 @@ def _create_manager(
         if skip_verification
         else None,
     )
-    manager = StructuredOutputManager(vllm_config)
+    manager = StructuredOutputManager(vllm_config, collect_stats=True)
     if use_reasoner:
         manager.reasoner_cls = MockReasoner
     return manager
@@ -977,11 +979,71 @@ def test_xgrammar_compiles_choice_without_rewrite(tokenizer):
     assert not accepts("maybe")
 
 
+def test_grammar_metrics_separate_queue_and_execution(tokenizer, monkeypatch):
+    scheduler = create_scheduler(model=TOKENIZER)
+    manager = scheduler.structured_output_manager
+    clock = iter([1.0, 1.25, 2.0])
+    monkeypatch.setattr("vllm.v1.structured_output.monotonic", clock.__next__)
+    try:
+        _build_request(manager, tokenizer, request_id="async", backend="xgrammar")
+        stats = scheduler.make_stats()
+        assert stats is not None and stats.grammar_timings == [(0.25, 0.75)]
+        stats = scheduler.make_stats()
+        assert stats is not None and stats.grammar_timings is None
+    finally:
+        manager.clear_backend()
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_grammar_metrics_sync_build_has_no_queue(tokenizer, monkeypatch, collect_stats):
+    # ParallelConfig disables multiprocessing for external launchers.
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    config = VllmConfig(
+        model_config=ModelConfig(model=TOKENIZER),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            distributed_executor_backend="external_launcher"
+        ),
+    )
+    manager = StructuredOutputManager(config, collect_stats=collect_stats)
+    clock = iter([1.0, 1.5] if collect_stats else [])
+    monkeypatch.setattr("vllm.v1.structured_output.monotonic", clock.__next__)
+    try:
+        _build_request(manager, tokenizer, request_id="sync", backend="xgrammar")
+        expected = [(None, 0.5)] if collect_stats else None
+        assert manager.drain_grammar_timings() == expected
+    finally:
+        manager.clear_backend()
+
+
+def test_grammar_metrics_exclude_failed_compilation():
+    manager = _create_manager(use_reasoner=False, num_spec_tokens=0)
+    params = StructuredOutputsParams(regex="[")
+    params._backend = "xgrammar"
+    request = Request(
+        request_id="invalid-regex",
+        prompt_token_ids=[],
+        sampling_params=SamplingParams(structured_outputs=params),
+        pooling_params=None,
+    )
+    try:
+        manager.grammar_init(request)
+        _wait_for_grammar(request)
+        assert request.structured_output_request is not None
+        assert isinstance(request.structured_output_request.grammar, Exception)
+        assert manager.drain_grammar_timings() is None
+    finally:
+        manager.clear_backend()
+
+
 def test_clear_backend_waits_for_running_grammar_and_cancels_pending(
     tokenizer, monkeypatch
 ):
     """Keep the compiler alive until running work finishes during shutdown."""
-    manager, request = _build_harness(tokenizer, "xgrammar", use_reasoner=False)
+    manager, request = _build_harness(
+        tokenizer, "xgrammar", use_reasoner=False, num_spec_tokens=0
+    )
     manager.executor.shutdown(wait=True)
     manager.executor = ThreadPoolExecutor(max_workers=1)
     started, release = Event(), Event()
@@ -1016,6 +1078,9 @@ def test_clear_backend_waits_for_running_grammar_and_cancels_pending(
         release.set()
         assert running.result(timeout=MAX_WAIT_SECONDS) is not None
         assert pending.cancelled()
+        # Only the initial and running builds completed.
+        timings = manager.drain_grammar_timings()
+        assert timings is not None and len(timings) == 2
         assert not manager.backends
         manager.clear_backend()
     finally:
