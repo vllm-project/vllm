@@ -316,11 +316,6 @@ def run_mixed_prefill_decode_warmup(
             max_prefill_reqs,
         )
     if num_spec_steps:
-        # The draft pass expands every scheduled request to decode_query_len
-        # query rows, so a step fits at most max_num_tokens /
-        # decode_query_len requests. Serving enforces this through the
-        # max_num_active_seqs cap in VllmConfig.__post_init__, but these
-        # synthetic batches bypass the scheduler, so apply the same limit.
         num_prefill_reqs = min(
             num_prefill_reqs,
             model_runner.max_num_tokens // decode_query_len - num_decode_reqs,
@@ -348,8 +343,6 @@ def run_mixed_prefill_decode_warmup(
         # The draft slots may have trimmed the tokens to fewer prompts.
         num_prefill_reqs = cdiv(total_prefill_len, max_prefill_len)
     if num_spec_steps:
-        # Re-apply the draft-pass request cap (see above) in case the token
-        # trim re-derived a larger prefill count.
         num_prefill_reqs = max(
             min(
                 num_prefill_reqs,
