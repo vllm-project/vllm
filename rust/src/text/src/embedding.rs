@@ -149,9 +149,14 @@ impl TextRequestProcessor {
         } = request;
         let arrival_time = arrival_time.unwrap_or_else(vllm_llm::current_unix_timestamp_secs);
 
-        let mut prompt_token_ids = self.tokenize_prompt(prompt, add_special_tokens)?;
+        let (mut prompt_token_ids, special_tokens_mask) =
+            self.tokenize_prompt(prompt, add_special_tokens, prompt_truncation.is_some())?;
         if let Some(prompt_truncation) = prompt_truncation {
-            prompt_truncation.apply_for_pooling(&mut prompt_token_ids, self.max_model_len)?;
+            prompt_truncation.apply_for_pooling(
+                &mut prompt_token_ids,
+                special_tokens_mask.as_deref(),
+                self.max_model_len,
+            )?;
         }
         if prompt_token_ids.is_empty() {
             return Err(Error::EmptyPromptTokenIds { request_id });

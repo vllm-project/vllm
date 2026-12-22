@@ -122,12 +122,25 @@ impl TextRequestProcessor {
         }
     }
 
-    fn tokenize_prompt(&self, prompt: Prompt, add_special_tokens: bool) -> Result<Vec<u32>> {
+    /// Tokenize a prompt. If it is going to be truncated, also return the mask
+    /// of the special tokens the tokenizer added, for [`PromptTruncation`].
+    fn tokenize_prompt(
+        &self,
+        prompt: Prompt,
+        add_special_tokens: bool,
+        truncated: bool,
+    ) -> Result<(Vec<u32>, Option<Vec<bool>>)> {
+        let tokenizer = self.backend.tokenizer();
         Ok(match prompt {
-            Prompt::Text(text) => self.backend.tokenizer().encode(&text, add_special_tokens)?,
+            // Truncation keeps the special tokens the tokenizer adds.
+            Prompt::Text(text) if add_special_tokens && truncated => {
+                let encoding = tokenizer.encode_with_special_tokens_mask(&text)?;
+                (encoding.token_ids, Some(encoding.special_tokens_mask))
+            }
+            Prompt::Text(text) => (tokenizer.encode(&text, add_special_tokens)?, None),
             // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
             // and infra workloads bypass chat rendering and tokenizer overhead entirely.
-            Prompt::TokenIds(token_ids) => token_ids,
+            Prompt::TokenIds(token_ids) => (token_ids, None),
         })
     }
 
@@ -137,9 +150,14 @@ impl TextRequestProcessor {
         add_special_tokens: bool,
         prompt_truncation: Option<PromptTruncation>,
     ) -> Result<Vec<u32>> {
-        let mut prompt_token_ids = self.tokenize_prompt(prompt, add_special_tokens)?;
+        let (mut prompt_token_ids, special_tokens_mask) =
+            self.tokenize_prompt(prompt, add_special_tokens, prompt_truncation.is_some())?;
         if let Some(prompt_truncation) = prompt_truncation {
-            prompt_truncation.apply(&mut prompt_token_ids, self.max_model_len)?;
+            prompt_truncation.apply(
+                &mut prompt_token_ids,
+                special_tokens_mask.as_deref(),
+                self.max_model_len,
+            )?;
         }
         Ok(prompt_token_ids)
     }
@@ -533,6 +551,49 @@ mod tests {
         assert_eq!(
             processor.prepare(request).unwrap().generate_request.prompt_token_ids,
             vec![3, 4, 5]
+        );
+    }
+
+    /// Truncating a text prompt from either side keeps the BOS the tokenizer
+    /// adds; a token-ID prompt is sliced as is.
+    #[test]
+    fn truncation_keeps_the_bos_the_tokenizer_adds_to_text() {
+        struct BosTextBackend;
+
+        impl TextBackend for BosTextBackend {
+            fn tokenizer(&self) -> DynTokenizer {
+                Arc::new(TestTokenizer::new().with_bos_token("<s>", 300))
+            }
+
+            fn model_id(&self) -> &str {
+                "test-model"
+            }
+        }
+
+        let processor = TextRequestProcessor::new(Arc::new(BosTextBackend), 10);
+        let tokenize = |prompt: Prompt, side| {
+            let request = TextRequest {
+                prompt,
+                add_special_tokens: true,
+                prompt_truncation: Some(PromptTruncation {
+                    limit: PromptTruncationLimit::Fixed(3),
+                    side,
+                }),
+                ..TextRequest::for_test()
+            };
+            processor.tokenize(request).unwrap()
+        };
+        let text = || Prompt::Text("abcd".to_owned());
+        let (a, b, c, d) = (97, 98, 99, 100);
+
+        assert_eq!(tokenize(text(), TruncationSide::Left), vec![300, c, d]);
+        assert_eq!(tokenize(text(), TruncationSide::Right), vec![300, a, b]);
+        assert_eq!(
+            tokenize(
+                Prompt::TokenIds(vec![300, a, b, c, d]),
+                TruncationSide::Left
+            ),
+            vec![b, c, d]
         );
     }
 
