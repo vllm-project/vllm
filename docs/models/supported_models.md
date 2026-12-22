@@ -902,7 +902,8 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `PaliGemmaForConditionalGeneration` attends bidirectionally over the whole
     prompt (image and prefix text), as in Transformers. Each prompt is
     prefilled in one step, so chunked prefill and prefix caching are disabled
-    for these models.
+    for these models. PaliGemma 2 prompts longer than the sliding window (896 px
+    checkpoints) are bidirectional only over the image.
 
 !!! note
     The official `openbmb/MiniCPM-V-2` doesn't work yet, so we need to use a fork (`HwwwH/MiniCPM-V-2`) for now.
