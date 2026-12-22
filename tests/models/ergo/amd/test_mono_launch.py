@@ -462,6 +462,7 @@ def _check_layer(
     from vllm.models.ergo.amd.mono.common.precompile import compile_only
     from vllm.models.ergo.amd.mono.ring import RingPool
     from vllm.models.ergo.amd.mono.runtime import RING_TENSORS, _tpx_tensors
+    from vllm.models.ergo.amd.mono.stages import row_owners
     from vllm.models.ergo.amd.ring_policy import pool_slots
 
     group = get_tp_group().cpu_group
@@ -520,6 +521,7 @@ def _check_layer(
                 wqkv_packed=packed,
                 ring=pool_slots(ring, 32) if ring else 0,
                 w2_rows=w2_rows,
+                row_owners=row_owners.applies(s, tp, tpx),
             )
             # every rank compiles before the first launch's waits start
             compile_only(K.build_layer(key))
@@ -616,6 +618,10 @@ def _check_step(
             ),
         }
         args = tensors | x | out
+        if key.row_owners:
+            # as the launch before leaves it: the rank's own rows only
+            mine = torch.arange(s, device=device)[:, None] % tp == rank
+            args["residual"] = torch.where(mine, x["residual"], torch.nan)
         args |= {
             "positions": positions,
             "slot_mapping": slots,
@@ -629,7 +635,7 @@ def _check_step(
         torch.distributed.barrier(group=get_tp_group().cpu_group)
         K.run_layer(
             key, args, scratch=scratch, peers=peer.addresses, rank=rank,
-            epoch=epoch, layer=0, front=True, rope=True, kv=2,
+            epoch=epoch, layer=0, front=True, rope=True, kv=2, aux=True,
         )  # fmt: skip
         torch.accelerator.synchronize()
         return out

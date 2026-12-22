@@ -409,6 +409,7 @@ class ErgoMono:
             scratch_bytes,
             scratch_layout,
         )
+        from .stages import row_owners
 
         tp = get_tp_group()
         self.tp_size = tp.world_size
@@ -489,6 +490,7 @@ class ErgoMono:
                 wqkv_packed=self.packed[1],
                 ring=ring,
                 w2_rows=self.w2_rows,
+                row_owners=row_owners.applies(s, self.tp_size, s in tpx),
             )
             for s in self.widths
         }
@@ -571,12 +573,14 @@ class ErgoMono:
         self.stash = None
         for i in self.tensors:
             model.layers[i].mono = self
+        own = [s for s, key in self.keys.items() if key.row_owners]
         logger.info_once(
-            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s%s",
+            "Ergo monokernel: %d MoE layers, widths %s, packed wo / wqkv %s / %s%s%s",
             len(self.tensors),
             ", ".join(map(str, self.widths)),
             *self.packed,
             ", w2 rows (ReLU² down-row skip)" if self.w2_rows else "",
+            f", row owners at widths {own}" if own else "",
         )
 
     def serves(self, num_tokens: int) -> bool:
@@ -666,6 +670,7 @@ class ErgoMono:
              "res_out": res_out},
             scratch=self.scratch[s], peers=self.peer.addresses, rank=self.rank,
             epoch=self.epoch, layer=i, front=front is not None, rope=rope, kv=kv,
+            aux=i + 1 in self.model.aux_hidden_state_layers,
         )  # fmt: skip
         return res_out, out
 

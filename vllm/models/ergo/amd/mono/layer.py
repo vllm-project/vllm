@@ -4,16 +4,16 @@
 projection's input, one persistent launch a layer and rank (`BLOCKS` x
 `THREADS`, every CTA resident), S <= `MAX_TOKENS` rows:
 
-    oproj   (all CTAs, 512 x 16 rows): wo, bf16 partial -> every rank's AR1
+    oproj   (all CTAs, 512 x 16 rows): wo, bf16 partial -> AR1
     attn    (CTAs 0 .. 63): AR1, post_attention_norm, the residual mix, ffn_norm
-            -> x (`stages.boundary`)
+            -> x (`stages.boundary`; `LayerBuild.row_owners`: `stages.row_owners`)
     router  (CTAs 64 .. 127): the 256 fp32 logits, K split 4
     shared  (CTAs 128 ..): the TP-sharded shared expert, bf16 partial -> AR2
     route   (every CTA): sigmoid + bias top-8 and this rank's union of experts
     experts (every CTA): MXFP8 x MXFP4 gate | relu2 | down, the per-expert
             output norm, the route-weighted sum -> AR3 (`stages.experts`)
     ffn     (CTAs 0 .. 63): AR2, AR3, the shared output norm, post_ffn_norm,
-            the residual mix -> `res_out`, the next norm -> `out`
+            the residual mix -> `res_out`, the next norm -> `out` (as attn)
 
 Peer regions are double-buffered by the step epoch's parity; every wait runs
 under the guard.
@@ -54,6 +54,7 @@ from vllm.models.ergo.amd.mono.stages import front as F
 from vllm.models.ergo.amd.mono.stages import gemv
 from vllm.models.ergo.amd.mono.stages import ring as RG
 from vllm.models.ergo.amd.mono.stages import route as R
+from vllm.models.ergo.amd.mono.stages import row_owners as OW
 from vllm.models.ergo.amd.mono.stages import rows_down as RD
 from vllm.models.ergo.amd.mono.stages import shared as SH
 from vllm.models.ergo.amd.mono.stages import tpx as TX
@@ -90,6 +91,9 @@ class LayerBuild(msgspec.Struct, frozen=True):
     # w2 in the row layout (`ergo_relu2_row_skip`, EP only): the routed down
     # reads only the rows ReLU² leaves live (`stages.rows_down`)
     w2_rows: bool = False
+    # each row reduced and normalized on one rank (`stages.row_owners`; TP8, whole
+    # experts, 5 .. 16 rows)
+    row_owners: bool = False
 
 
 ABI = (
@@ -138,6 +142,7 @@ ABI = (
     "front",
     "rope",
     "kv",
+    "aux",
 )
 
 
@@ -211,7 +216,8 @@ TPX_REGIONS = ("tssqe", "tinter", "tinters")
 def peer_layout(tp: int = L.TP):
     """One parity's peer regions at the widest width: every rank's wo, shared
     and routed partials, `[src rank][token][hidden]` bf16 pairs; the column
-    owners' row sums (`B.push_stats`, tagged pairs); then TPX's."""
+    owners' row sums (`B.push_stats`, tagged pairs); then TPX's;
+    then the row owners' landings."""
     ar = tp * S_MAX * H // 2
     st = NRED * S_MAX * B.STAT_SLOTS
     picks = S_MAX * L.TOPK
@@ -221,7 +227,8 @@ def peer_layout(tp: int = L.TP):
             ("tssqe", picks * BLOCKS),
             ("tinter", picks * L.INTER // 8),
             ("tinters", picks * E.INTERS_WORDS * 4 // 8),
-        ],
+        ]
+        + [(n, OW.REGION_PAIRS) for n in OW.REGIONS],
         start=guard.FLAG_BYTES,
     )
 
@@ -271,9 +278,10 @@ class _LazyPeers(dict):
         return [shift(preg(b, off, key), self._ph) for b in self._bases]
 
 
-def _peers(peers, own, epoch, tp: int, lazy: bool = False):
+def _peers(peers, own, epoch, tp: int, lazy: bool = False, regions=()):
     """This step's parity half of the peer regions: every rank's and this
-    rank's own (`<region>_own`). `lazy`: derived at each use."""
+    rank's own (`<region>_own`), `regions` beside the shared ones. `lazy`:
+    derived at each use."""
     play = peer_layout(tp)
     half = _half_bytes(tp)
     par = uniform(ld_i32(epoch, 0)) & 1  # signed `% 2` is -1 once it wraps
@@ -282,7 +290,7 @@ def _peers(peers, own, epoch, tp: int, lazy: bool = False):
         offs = {region: play[region][0] for region in TPX_REGIONS}
         return _LazyPeers(bases, own, fx.Int64(par) * half, play, offs)
     out = {}
-    for region in PEER_REGIONS + TPX_REGIONS:
+    for region in PEER_REGIONS + TPX_REGIONS + tuple(regions):
         off = play[region][0]
         out[region] = [shift(preg(b, off, region), fx.Int64(par) * half) for b in bases]
         out[region + "_own"] = shift(preg(own, off, region), fx.Int64(par) * half)
@@ -303,6 +311,11 @@ def build_layer(key: LayerBuild):
     core_k, local, si = L.core(tp), L.local(tp), L.si(tp)
     sp = L.s_pad(s)
     w2r = key.w2_rows
+    row_owners = key.row_owners
+    L.need(
+        not row_owners or OW.applies(s, tp, key.tpx),
+        "row_owners: EP builds of 5 .. 16 rows at TP8",
+    )
     if w2r:
         L.need(not key.tpx and s <= L.TILE_M, "w2_rows: EP builds of <= 16 rows")
     scr = scratch_layout(s, tp, w2r)
@@ -405,6 +418,7 @@ def build_layer(key: LayerBuild):
     name += "_pkq" if key.wqkv_packed else ""
     name += f"_ring{ring}" if ring else ""
     name += "_w2r" if w2r else ""
+    name += "_own" if key.row_owners else ""
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def klayer(
@@ -453,6 +467,7 @@ def build_layer(key: LayerBuild):
         front: Int32,
         rope: Int32,
         kv: Int32,
+        aux: Int32,
     ):
         _ = keyed
         tid = fx.thread_idx.x
@@ -517,7 +532,15 @@ def build_layer(key: LayerBuild):
                     "scan": lds.scan.ptr,
                 },
                 # the wider builds hold the peer bases only (SGPR pressure)
-                "peer": _peers(peers, own, epoch, tp, lazy=s > 8 and not tpx),
+                "peer": _peers(
+                    peers,
+                    own,
+                    epoch,
+                    tp,
+                    lazy=s > 8 and not tpx,
+                    regions=OW.REGIONS if row_owners else (),
+                ),
+                "row_owners": row_owners,
                 "args": {
                     "core": core,
                     "residual": residual,
@@ -556,6 +579,7 @@ def build_layer(key: LayerBuild):
                     "k_scale": k_scale,
                     "v_scale": v_scale,
                     "kv": kv,
+                    "aux": aux,
                     "w_o_next": w_o_next,
                 },
             }
@@ -593,6 +617,8 @@ def build_layer(key: LayerBuild):
                 issued = B.o_issue(c)
                 B.run_oproj(c, issued)
                 rops = R.router_loads(c, bid - R0)
+                if const_expr(row_owners):
+                    OW.land_x(c, bid - R0)
                 B.wait_x(c)
                 R.stage_router(c, bid - R0, rops)
             if is_u:
@@ -604,7 +630,10 @@ def build_layer(key: LayerBuild):
             if ~(is_r | is_u):
                 B.run_oproj(c, B.o_issue(c))
             if bid < NRED:
-                B.stage_attn_boundary(c, bid)
+                if const_expr(not row_owners):
+                    B.stage_attn_boundary(c, bid)
+                elif OW.is_owner(c):
+                    OW.stage_attn(c)
             if const_expr(ring):
                 c["ring_pre"] = RG.table_loads(c)
             # ---- the route and routed experts start immediately without
@@ -636,9 +665,12 @@ def build_layer(key: LayerBuild):
                 X.stage_enorm(c)
             X.stage_combine(c)
             if bid < NRED:
-                B.stage_ffn_boundary(c, bid)
-                # OUTF: for the next layer's front and the INTER re-arm
-                CP.publish(c, "outf", bid)
+                if const_expr(not row_owners):
+                    B.stage_ffn_boundary(c, bid)
+                    # OUTF: for the next layer's front and the INTER re-arm
+                    CP.publish(c, "outf", bid)
+                elif OW.is_owner(c):
+                    OW.stage_ffn(c)
             # the next layer's wo into the L2 of the XCDs that stream it first
             if const_expr(not tpx):  # noqa: SIM102
                 if (front != 0) & (bid >= BLOCKS - B.WO_TOUCH_CTAS):
@@ -647,6 +679,9 @@ def build_layer(key: LayerBuild):
             if front != 0:
                 if (bid >= F.F0) & (bid < F.N0):
                     fops = F.loads(c, bid - F.F0)
+                    if const_expr(row_owners):  # noqa: SIM102
+                        if bid < F.F0 + NRED:
+                            OW.land_out(c, bid - F.F0)
                     F.wait_out(c)
                     if const_expr(F.tasks(tp) > F.GEMV_CTAS):
                         fops2 = F.loads(c, bid - F.F0 + F.GEMV_CTAS)
@@ -657,6 +692,12 @@ def build_layer(key: LayerBuild):
                 if (bid >= F.N0) & (bid < F.N0 + F.heads(tp) * hg):
                     h = bid - F.N0
                     F.stage_head(c, h % F.heads(tp), h // F.heads(tp), hg)
+            elif const_expr(row_owners):
+                if (bid >= F.F0) & (bid < F.F0 + NRED):
+                    OW.land_out(c, bid - F.F0)
+            if const_expr(row_owners):  # noqa: SIM102
+                if (aux != 0) & (bid >= F.F0) & (bid < F.F0 + NRED):
+                    OW.land_residual(c, bid - F.F0)
             # the CTAs past the heads re-arm INTER (`E.inter_ready`)
             ra0 = F.N0 + F.heads(tp) * hg
             if bid >= ra0:
@@ -709,6 +750,7 @@ def build_layer(key: LayerBuild):
         front: Int32,
         rope: Int32,
         kv: Int32,
+        aux: Int32,
         stream: fx.Stream = _STREAM,
     ):
         _ = keyed
@@ -758,6 +800,7 @@ def build_layer(key: LayerBuild):
             front,
             rope,
             kv,
+            aux,
         ).launch(grid=(BLOCKS,), block=(THREADS,), stream=stream)
 
     _BUILT[key] = launch
@@ -766,13 +809,15 @@ def build_layer(key: LayerBuild):
 
 def run_layer(
     key: LayerBuild, tensors: dict, *, scratch, peers, rank, epoch, layer,
-    front=False, rope=False, kv=0,
+    front=False, rope=False, kv=0, aux=False,
 ):  # fmt: skip
     """One launch: `tensors` maps every tensor name of `ABI` to its tensor
     (vLLM's weights in place). `front`: also the next layer's q, k, v (its
     `w_qkv` ... `v_out`; without it they are any tensors), `rope` on a
     sliding-window next layer; `kv` 1 (bf16) / 2 (fp8): also k, v into the
-    next layer's `kv_cache` at `slot_mapping` (0: the attention does it)."""
+    next layer's `kv_cache` at `slot_mapping` (0: the attention does it).
+    `aux`: `res_out` is read outside the launches, so a build on row owners
+    fills every row of it (`stages.row_owners`)."""
     vals = {n: t.data_ptr() for n, t in tensors.items()}
     vals.setdefault("ring_tables", epoch.data_ptr())  # unread without the ring
     vals.setdefault("w_o_next", vals["w_o"])  # read only with a next layer
@@ -785,6 +830,7 @@ def run_layer(
         "front": int(front),
         "rope": int(rope),
         "kv": int(kv),
+        "aux": int(aux),
     }
     missing = set(ABI) - set(vals)
     L.need(not missing, f"missing launch arguments {sorted(missing)}")
