@@ -140,3 +140,24 @@ def compute_tensor_digests(model: nn.Module) -> dict[str, str]:
 def zero_weights(model: nn.Module) -> None:
     for _, weight in _weights(model):
         weight.data.zero_()
+
+
+def randomize_weights(model: nn.Module) -> None:
+    """Perturb every parameter in place with random non-zero bytes.
+
+    A zeroed parameter is reset-invariant: if an update skips it, it stays
+    zero and the digest still matches the baseline, so nothing catches the
+    omission. Random bytes move every parameter, skipped or not.
+    """
+    for _, weight in _weights(model):
+        nbytes = weight.numel() * weight.element_size()
+        fresh = torch.randint(
+            1, 256, (nbytes,), dtype=torch.uint8, device=weight.device
+        )
+        if weight.is_contiguous() and weight.dim() > 0:
+            as_bytes = weight.data.view(torch.uint8)
+            as_bytes.copy_(fresh.view(as_bytes.shape))
+        else:
+            # A strided view cannot be reinterpreted as bytes in place, and
+            # only its own elements may move.
+            weight.data.copy_(fresh.view(weight.dtype).view(weight.shape))
