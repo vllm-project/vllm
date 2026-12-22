@@ -2098,7 +2098,6 @@ def _prep_whole_blocks(worker, metadata, pairs, base_addresses) -> list[np.ndarr
 
     worker.nixl_wrapper = MagicMock()
     worker.nixl_wrapper.prep_xfer_dlist.side_effect = prep_xfer_dlist
-    worker._block_units = {metadata.engine_id: [(1, 1)] * len(worker._group_spec_types)}
     groups = list(range(len(worker._group_spec_types)))
     worker._link_groups = {metadata.engine_id: groups}
     worker.remote_group_ids = {metadata.engine_id: groups}

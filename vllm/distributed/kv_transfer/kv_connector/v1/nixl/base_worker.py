@@ -2652,7 +2652,8 @@ class NixlBaseConnectorWorker:
             # transfer clipped. _pair_blocks records the covered
             # sub-block range per request in meta.covered_sub_blocks.
             remote_info = self.transfer_topo.get_engine_info(meta.remote.engine_id)
-            ratios = [r for r, _ in self._block_units[meta.remote.engine_id]]
+            block_units = self._block_units.get(meta.remote.engine_id)
+            ratios = [r for r, _ in block_units] if block_units is not None else [1]
             hetero_ppl = (
                 remote_info.remote_physical_blocks_per_logical
                 != self._physical_blocks_per_logical_kv_block
