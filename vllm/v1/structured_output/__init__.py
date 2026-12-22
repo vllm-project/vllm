@@ -216,7 +216,7 @@ class StructuredOutputManager:
         """Fill one bitmask row per entry.
 
         A row the grammar does not constrain allows every token except
-        `masked_ids`, the implicit reasoning ends masked while reasoning.
+        `masked_ids`, the tokens masked while reasoning.
         """
         assert self._grammar_bitmask is not None
         for grammar, index, apply_bitmask, masked_ids in batch:
@@ -237,29 +237,63 @@ class StructuredOutputManager:
     ) -> Future:
         return self.executor_for_fillmask.submit(self._fill_bitmasks, batch)
 
-    def _masked_reasoning_ends(self, request: "Request") -> tuple[int, ...]:
-        """Implicit reasoning-end tokens the grammar rejects as first content.
+    @staticmethod
+    def _stops_masked_in_reasoning(
+        request: "Request", reasoner: "ReasoningParser"
+    ) -> set[int]:
+        """Stop tokens that would end the request before its constrained output.
 
-        Such a token (e.g. a tool-call start) ends reasoning and is also the
-        first content token, so sampling one where the grammar cannot start
-        with it would make the output invalid. These stay masked while the
-        request reasons. The grammar does not advance before reasoning ends,
-        so the set is fixed per request.
+        Empty unless the prompt ends by opening reasoning and the parser sees
+        its end token: otherwise the reasoning end may never come.
+        """
+        params = request.sampling_params
+        start, end = reasoner.reasoning_start_str, reasoner.reasoning_end_str
+        if params is None or not start or not end:
+            return set()
+        start_id, end_id = reasoner.vocab.get(start), reasoner.vocab.get(end)
+        if start_id is None or end_id is None:
+            return set()
+        # Templates may add a newline after the start token.
+        if start_id not in (request.prompt_token_ids or [])[-2:]:
+            return set()
+        if not reasoner.is_reasoning_end_streaming([end_id], [end_id]):
+            return set()
+        return params.all_stop_token_ids - reasoner.reasoning_end_token_ids - {end_id}
+
+    def _masked_reasoning_ends(self, request: "Request") -> tuple[int, ...]:
+        """Tokens masked while the request reasons.
+
+        These are its stop tokens and the implicit reasoning ends (e.g. a
+        tool-call start) the grammar rejects as first content. The grammar does
+        not advance before reasoning ends, so the set is fixed per request.
         """
         structured_req = request.structured_output_request
         assert structured_req is not None
         if structured_req.masked_reasoning_end_ids is None:
-            masked: tuple[int, ...] = ()
+            masked: set[int] = set()
             reasoner = self._get_reasoner(request)
-            if reasoner is not None and reasoner.implicit_reasoning_end_token_ids:
-                grammar = structured_req.grammar
-                assert isinstance(grammar, StructuredOutputGrammar)
-                masked = tuple(
+            if reasoner is not None:
+                vocab_size = self.vllm_config.model_config.get_vocab_size()
+                masked.update(
                     token_id
-                    for token_id in sorted(reasoner.implicit_reasoning_end_token_ids)
-                    if not grammar.validate_tokens([token_id])
+                    for token_id in self._stops_masked_in_reasoning(request, reasoner)
+                    if 0 <= token_id < vocab_size
                 )
-            structured_req.masked_reasoning_end_ids = masked
+                implicit_ends = reasoner.implicit_reasoning_end_token_ids
+                if implicit_ends:
+                    grammar = structured_req.grammar
+                    assert isinstance(grammar, StructuredOutputGrammar)
+                    # xgrammar logs a warning for each special token it is asked
+                    # to accept and rejects, so read its mask instead.
+                    bitmask = allocate_token_bitmask(1, vocab_size)
+                    grammar.fill_bitmask(bitmask, 0)
+                    row = bitmask[0].numpy().view(np.uint32)
+                    masked.update(
+                        token_id
+                        for token_id in implicit_ends
+                        if not (int(row[token_id >> 5]) >> (token_id & 31)) & 1
+                    )
+            structured_req.masked_reasoning_end_ids = tuple(sorted(masked))
         return structured_req.masked_reasoning_end_ids
 
     def _get_constraint_bounds(
