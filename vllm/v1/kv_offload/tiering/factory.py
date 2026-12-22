@@ -73,7 +73,7 @@ class SecondaryTierFactory:
         config.pop("module_path", None)
         locality = config.get("locality")
         if locality is not None:
-            config["locality"] = Locality(locality)
+            locality = config["locality"] = Locality(locality)
         if "enable_kv_events" in config:
             config["enable_kv_events"] = resolve_enable_kv_events(
                 offloading_spec.kv_events_config,

@@ -336,6 +336,8 @@ class SecondaryTierManager(ABC):
     # instance built without __init__ (a stub, a test double) readable as
     # readwrite instead of raising; __init__ overrides it from config.
     access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
+    # None when the tier emits no events, also for an instance without __init__.
+    events: list[OffloadingEvent] | None = None
 
     def __init__(
         self,
@@ -370,7 +372,6 @@ class SecondaryTierManager(ABC):
         self._block_size_bytes: int = self._primary_kv_view.strides[0]
         self.tier_type = tier_type
         self.locality = locality
-        self.events: list[OffloadingEvent] | None = None
         if enable_kv_events:
             assert self.medium is not None
             self.events = []

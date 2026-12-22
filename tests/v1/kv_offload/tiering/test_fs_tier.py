@@ -1258,27 +1258,6 @@ def test_events_disabled_by_default(fs_tier):
     assert list(tier.take_events()) == []
 
 
-def test_events_require_global_kv_events_flag(tmp_path):
-    """Tier-level opt-in alone is not enough; the global flag gates events."""
-    tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
-    tier = SecondaryTierFactory.create_secondary_tier(
-        {"type": "fs", "root_dir": str(tmp_path), "enable_kv_events": True},
-        _parent_ctx(memoryview(tensor.numpy())),
-        _make_offloading_spec(enable_kv_cache_events=False),
-    )
-    try:
-        assert isinstance(tier, FileSystemTierManager)
-        assert tier.events is None
-        tier.submit_store(make_job(1, [key(1)], [0]))
-        results = drain(tier)
-        assert len(results) == 1
-        assert results[0].success
-        assert list(tier.take_events()) == []
-        assert tier._job_records == {}
-    finally:
-        tier.shutdown()
-
-
 def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_lock):
     """A GPU->CPU->fs cascade surfaces the tier-owned FS stored event via the
     TieringOffloadingManager's aggregated take_events()."""

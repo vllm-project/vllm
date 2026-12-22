@@ -15,6 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from vllm.v1.kv_offload.base import OffloadingKVEventsConfig
 from vllm.v1.kv_offload.tiering.base import ParentContext, SecondaryTierManager
 from vllm.v1.kv_offload.tiering.example.manager import ExampleSecondaryTierManager
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
@@ -135,6 +136,22 @@ def test_register_new_tier_type(tier_type):
     assert isinstance(tier, ExampleSecondaryTierManager)
     # Attribution follows the tier's medium, never its registration name.
     assert tier.cache_hit_source is CacheHitSource.HOST
+
+
+def test_events_require_global_kv_events_flag():
+    """Tier-level opt-in alone is not enough; the global flag gates events."""
+    parent_ctx, offloading_spec = _make_mock_args()
+    offloading_spec.kv_events_config = OffloadingKVEventsConfig(
+        enable_kv_cache_events=False, self_describing_kv_events=False
+    )
+    tier_cls = MagicMock()
+    SecondaryTierFactory._registry["stub"] = lambda: tier_cls
+
+    SecondaryTierFactory.create_secondary_tier(
+        {"type": "stub", "enable_kv_events": True}, parent_ctx, offloading_spec
+    )
+
+    assert tier_cls.call_args.kwargs["enable_kv_events"] is False
 
 
 # ---------------------------------------------------------------------------
