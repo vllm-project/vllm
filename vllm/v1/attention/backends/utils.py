@@ -91,9 +91,7 @@ def compute_mm_prefix_ranges(
     req_doc_ranges: dict[int, list[tuple[int, int]]] = {}
     for req_idx, mm_features in enumerate(mm_features_per_req):
         if prompt_lens is not None and (
-            clamp_sliding_window
-            or sliding_window is None
-            or prompt_lens[req_idx] <= sliding_window
+            sliding_window is None or prompt_lens[req_idx] <= sliding_window
         ):
             req_doc_ranges[req_idx] = [(0, prompt_lens[req_idx] - 1)]
             continue
