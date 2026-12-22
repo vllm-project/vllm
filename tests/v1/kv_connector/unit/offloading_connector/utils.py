@@ -261,7 +261,6 @@ class MockOffloadingSpec(OffloadingSpec):
         self.async_init = bool(self.extra_config.get("async_init", False))
 
         self.manager = MagicMock(spec=OffloadingManager)
-        self.manager.supports_independent_store_completion = False
         self.manager.prepare_load = lambda keys, positions, req_context: (
             MockLoadStoreSpec(keys)
         )

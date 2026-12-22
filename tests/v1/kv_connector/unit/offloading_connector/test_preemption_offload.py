@@ -1051,26 +1051,17 @@ def test_preemption_split_partial_failure_cleans_up_fences(request_runner):
     assert all(manager.lookup(k, req1_ctx) is LookupResult.MISS for k in keys[:3])
 
 
-@pytest.mark.parametrize("reason", ["manager_capability", "opaque_spec"])
 def test_preemption_unsupported_split_falls_back_to_whole_job(
     request_runner,
-    reason: str,
 ):
-    """Splitting requires both manager opt-in and SupportsChunkSelection;
-    otherwise one whole job is emitted and fenced on conflict."""
-
-    class _NoSplitCPUManager(CPUOffloadingManager):
-        supports_independent_store_completion = False
+    """When dst_spec does not implement SupportsChunkSelection, one whole job
+    is emitted and fenced on conflict."""
 
     class _OpaqueSpecCPUManager(CPUOffloadingManager):
         def _get_load_store_spec(self, keys, chunks):
             return LoadStoreSpec()
 
-    manager = (
-        _NoSplitCPUManager(num_chunks=16)
-        if reason == "manager_capability"
-        else _OpaqueSpecCPUManager(num_chunks=16)
-    )
+    manager = _OpaqueSpecCPUManager(num_chunks=16)
     _, _, req1_blocks, out_fb = _setup_two_req_preemption(
         request_runner, manager=manager
     )
@@ -1080,8 +1071,6 @@ def test_preemption_unsupported_split_falls_back_to_whole_job(
     assert meta_fb.jobs_to_flush == {fb_id}
     assert isinstance(fb_job.src_spec, GPULoadStoreSpec)
     assert fb_job.src_spec.block_ids.tolist() == req1_blocks
-    if reason == "manager_capability":
-        assert isinstance(fb_job.dst_spec, CPULoadStoreSpec)
 
 
 def test_preemption_abort_in_flight_cleans_up_fences(request_runner):

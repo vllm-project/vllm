@@ -221,9 +221,7 @@ class _StoreJobSink:
         return self._scheduler._has_pending_work()
 
     @property
-    def split_write_candidates(self) -> AbstractSet[int] | None:
-        if not self._scheduler.manager.supports_independent_store_completion:
-            return None
+    def write_candidate_block_ids(self) -> AbstractSet[int]:
         return self._scheduler._current_batch_write_candidate_block_ids
 
     def record_allocation_failure(self) -> None:

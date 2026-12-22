@@ -67,9 +67,8 @@ class StoreJobSink(Protocol):
         ...
 
     @property
-    def split_write_candidates(self) -> AbstractSet[int] | None:
-        """GPU block IDs that this step may overwrite, or None when store
-        splitting is disabled."""
+    def write_candidate_block_ids(self) -> AbstractSet[int]:
+        """GPU block IDs that this step may overwrite."""
         ...
 
     def record_allocation_failure(self) -> None:

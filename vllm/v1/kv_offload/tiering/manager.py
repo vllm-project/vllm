@@ -1679,7 +1679,7 @@ class TieringOffloadingManager(OffloadingManager):
             return None
 
         if primary_result.keys_to_store:
-            state.pending_primary_stores += 1
+            state.pending_primary_stores += len(primary_result.keys_to_store)
             # A queued promotion skips a key this store writes, so the store
             # holds that key's slot instead.
             self._unallocated_promotion_keys.difference_update(
@@ -1836,8 +1836,8 @@ class TieringOffloadingManager(OffloadingManager):
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
-        assert state.pending_primary_stores > 0
-        state.pending_primary_stores -= 1
+        assert state.pending_primary_stores >= len(keys)
+        state.pending_primary_stores -= len(keys)
         self._maybe_finalize_request(req_id)
 
     def _quarantine_store(
@@ -1847,8 +1847,8 @@ class TieringOffloadingManager(OffloadingManager):
         self.primary_tier.quarantine_store(keys)
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
-        assert state.pending_primary_stores > 0
-        state.pending_primary_stores -= 1
+        assert state.pending_primary_stores >= len(keys)
+        state.pending_primary_stores -= len(keys)
         self._maybe_finalize_request(req_id)
 
     def _claim(

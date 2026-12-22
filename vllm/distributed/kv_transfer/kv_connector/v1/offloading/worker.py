@@ -225,8 +225,9 @@ class OffloadingConnectorWorker:
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
 
-        if kv_connector_metadata.store_jobs and self.spec.store_triggers == (
-            StoreTrigger.ON_PREEMPTION,
+        if (
+            kv_connector_metadata.store_jobs
+            and StoreTrigger.ON_PREEMPTION in self.spec.store_triggers
         ):
             # Remaining preemption stores already have computed KV; queue them
             # so the drain below submits them after any compute waits.

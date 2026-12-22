@@ -2900,17 +2900,28 @@ class TestTieringOffloadingManager:
         tier1_on_request_finished.assert_not_called()
         tier2_on_request_finished.assert_not_called()
 
+        # Completing only a subset of the admitted keys must not finalize yet.
         self.manager.complete_store(
-            chunks, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+            [chunks[0]], [16], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
+        )
+        tier1_on_request_finished.assert_not_called()
+        tier2_on_request_finished.assert_not_called()
+        assert ctx.req_id in self.manager._req_state
+
+        self.manager.complete_store(
+            [chunks[1]], [32], ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
 
         assert calls == [
             ("primary_finish", ctx.req_id),
             ("submit_store_1", ctx.req_id),
             ("submit_store_2", ctx.req_id),
+            ("submit_store_1", ctx.req_id),
+            ("submit_store_2", ctx.req_id),
             ("secondary_finish_1", ctx.req_id),
             ("secondary_finish_2", ctx.req_id),
         ]
+        assert ctx.req_id not in self.manager._req_state
 
     def test_failed_store_finalizes_finished_request(self, manager_setup, monkeypatch):
         """Failed primary stores still unblock secondary finalization."""
@@ -2943,8 +2954,28 @@ class TestTieringOffloadingManager:
         tier1_on_request_finished.assert_not_called()
         tier2_on_request_finished.assert_not_called()
 
+        # Quarantine the first key and fail the second separately: finalization
+        # waits until every admitted key finishes.
+        self.manager.on_step_end(
+            StepEndContext(
+                transfers=[
+                    CompletedTransfer(
+                        keys=[chunks[0]],
+                        positions=[16],
+                        req_context=ctx,
+                        trigger=StoreTrigger.ON_COMPUTE,
+                        success=False,
+                        fatal=True,
+                    )
+                ]
+            )
+        )
+        tier1_on_request_finished.assert_not_called()
+        tier2_on_request_finished.assert_not_called()
+        assert ctx.req_id in self.manager._req_state
+
         self.manager.complete_store(
-            chunks, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
+            [chunks[1]], [32], ctx, trigger=StoreTrigger.ON_COMPUTE, success=False
         )
 
         tier1_submit_store.assert_not_called()
@@ -3084,7 +3115,7 @@ class TestTieringOffloadingManager:
         self.manager.prepare_store(
             initial_chunks, [16, 32], ctx, trigger=StoreTrigger.ON_COMPUTE
         )
-        assert self.manager._req_state[ctx.req_id].pending_primary_stores == 1
+        assert self.manager._req_state[ctx.req_id].pending_primary_stores == 2
 
         self.manager.reset_cache()
 

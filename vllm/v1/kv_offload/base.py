@@ -224,8 +224,8 @@ class SupportsChunkSelection(Protocol):
 
 @dataclass(slots=True)
 class PrepareStoreOutput:
-    # Accepted keys in offered order. Managers supporting independent store
-    # completion return unique keys with one store_spec entry per key.
+    # Accepted keys in offered order. When store_spec implements
+    # SupportsChunkSelection, keys are unique with one destination chunk per key.
     keys_to_store: list[OffloadKey]
     store_spec: LoadStoreSpec
     evicted_keys: list[OffloadKey]
@@ -390,11 +390,6 @@ class ConfigInfo:
 
 
 class OffloadingManager(ABC):
-    # Whether the manager accepts independent completion reports (including
-    # failures and completions on different steps) for disjoint subsets of a
-    # single prepare_store() admission.
-    supports_independent_store_completion: ClassVar[bool] = False
-
     @property
     def lock(self) -> AbstractContextManager[Any]:
         """Context manager granting exclusive access to this manager's state.
@@ -511,7 +506,9 @@ class OffloadingManager(ABC):
     ) -> PrepareStoreOutput | None:
         """Prepare the given blocks to be offloaded.
         The given blocks will be protected from eviction until
-        on_step_end() completes the store.
+        on_step_end() completes the store. Accepted keys may complete in
+        disjoint subsets through separate transfers reported to on_step_end(),
+        in any order and across steps, each with its own outcome.
 
         Args:
             keys: the keys identifying the blocks.
