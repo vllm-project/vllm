@@ -138,20 +138,26 @@ def test_register_new_tier_type(tier_type):
     assert tier.cache_hit_source is CacheHitSource.HOST
 
 
+class _EventsTier(ExampleSecondaryTierManager):
+    """Example tier that passes `enable_kv_events` to the base class."""
+
+    def __init__(self, **kwargs):
+        SecondaryTierManager.__init__(self, **kwargs)
+
+
 def test_events_require_global_kv_events_flag():
     """Tier-level opt-in alone is not enough; the global flag gates events."""
     parent_ctx, offloading_spec = _make_mock_args()
     offloading_spec.kv_events_config = OffloadingKVEventsConfig(
         enable_kv_cache_events=False, self_describing_kv_events=False
     )
-    tier_cls = MagicMock()
-    SecondaryTierFactory._registry["stub"] = lambda: tier_cls
+    SecondaryTierFactory._registry["events"] = lambda: _EventsTier
 
-    SecondaryTierFactory.create_secondary_tier(
-        {"type": "stub", "enable_kv_events": True}, parent_ctx, offloading_spec
+    tier = SecondaryTierFactory.create_secondary_tier(
+        {"type": "events", "enable_kv_events": True}, parent_ctx, offloading_spec
     )
 
-    assert tier_cls.call_args.kwargs["enable_kv_events"] is False
+    assert tier.events is None
 
 
 # ---------------------------------------------------------------------------
