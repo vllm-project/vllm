@@ -10560,8 +10560,9 @@ def test_re_admission_lookup_miss_restores_prompt_store(request_runner):
     assert job.src_spec.block_ids.tolist() == [1, 2, 3, 4, 5, 6]
 
 
-def test_local_gpu_prefix_hit_with_lookup_miss_still_stores_prefix(request_runner):
-    """A local GPU prefix hit without an own offload hit stores from chunk 0."""
+@pytest.mark.parametrize("external_hit", [False, True])
+def test_local_gpu_prefix_hit_still_stores_prefix(request_runner, external_hit):
+    """A hit after the local prefix says nothing about that prefix's availability."""
     block_size = 4
     blocks_per_chunk = 2
     tokens_per_chunk = block_size * blocks_per_chunk
@@ -10580,13 +10581,18 @@ def test_local_gpu_prefix_hit_with_lookup_miss_still_stores_prefix(request_runne
     req_status = runner.connector_scheduler._req_status["0"]
     (group_state,) = req_status.group_states
 
-    # Two prompt chunks are in the local GPU prefix cache only; the
-    # connector's own lookup starts after them and misses.
-    runner.manager.lookup.return_value = LookupResult.MISS
-    assert runner.connector_scheduler.get_num_new_matched_tokens(
-        req, 2 * tokens_per_chunk
-    ) == (0, False)
-    assert req_status.num_offload_hit_tokens == 0
+    # A sibling loads the second chunk on a hit. The first chunk is GPU-only.
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.HIT
+        if external_hit and key == group_state.offload_keys[1]
+        else LookupResult.MISS
+    )
+    local_tokens = (1 if external_hit else 2) * tokens_per_chunk
+    scheduler = runner.connector_scheduler
+    hit_tokens, _ = scheduler.get_num_new_matched_tokens(req, local_tokens)
+    assert hit_tokens == (tokens_per_chunk if external_hit else 0)
+    blocks = runner.scheduler.kv_cache_manager.block_pool.blocks
+    scheduler.update_state_after_alloc(req, KVCacheBlocks((blocks[1:7],)), 0)
 
     req.num_computed_tokens = 2 * tokens_per_chunk
     group_state.block_ids[:] = list(range(1, prompt_chunks * blocks_per_chunk + 1))
