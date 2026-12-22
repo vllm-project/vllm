@@ -1,11 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import TYPE_CHECKING
+
 import torch
 
+from vllm.model_executor.kernels.linear import (
+    MPLinearKernel,
+    XPUW4A8IntLinearKernel,
+)
+from vllm.model_executor.kernels.linear.mixed_precision.xpu import (
+    apply_xpu_w4a8_gemm,
+)
 from vllm.model_executor.utils import replace_parameter
+from vllm.scalar_type import scalar_types
 
 from .inc_wna16_linear import INCXPULinearMethod
+
+if TYPE_CHECKING:
+    from ..config_parser import INCLayerConfig
 
 
 class INCXPUW4A8LinearMethod(INCXPULinearMethod):
@@ -37,6 +50,10 @@ class INCXPUW4A8LinearMethod(INCXPULinearMethod):
     # parallelism shards these, so an aligned model dimension can still yield an
     # unaligned partition.
     _DIM_ALIGNMENT = 8
+
+    def __init__(self, layer_config: "INCLayerConfig") -> None:
+        super().__init__(layer_config)
+        self.w4a8_kernel: MPLinearKernel | None = None
 
     def create_weights(
         self,
@@ -74,12 +91,29 @@ class INCXPUW4A8LinearMethod(INCXPULinearMethod):
             params_dtype=params_dtype,
             **extra_weight_attrs,
         )
+        kernel = self._select_xpu_mp_kernel(
+            input_size_per_partition=input_size_per_partition,
+            output_partition_sizes=output_partition_sizes,
+            input_size=input_size,
+            output_size=output_size,
+            params_dtype=params_dtype,
+            weight_type=scalar_types.int4,
+            w_s_param_name="scales_fp16",
+        )
+        if isinstance(kernel, XPUW4A8IntLinearKernel):
+            kernel.prepacked_nt_layout = True
+            kernel.x_scale_dtype = torch.float16
+            self.w4a8_kernel = kernel
+        else:
+            self.w4a8_kernel = None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         super().process_weights_after_loading(layer)
         # The kernel reads both scale tensors as fp16; keep an fp16 copy for the
-        # w4a8 path and leave ``scales`` untouched for the w4a16 fallback.
+        # w4a8 path and leave `scales` untouched for the w4a16 fallback.
         replace_parameter(layer, "scales_fp16", layer.scales.data.to(torch.float16))
+        if self.w4a8_kernel is not None:
+            self.w4a8_kernel.process_weights_after_loading(layer)
 
     def apply_weights(
         self,
@@ -91,21 +125,15 @@ class INCXPUW4A8LinearMethod(INCXPULinearMethod):
         if reshaped_x.shape[0] < self._MIN_TOKENS_FOR_INT8:
             return super().apply_weights(layer, x, bias)
 
-        from vllm._xpu_ops import xpu_ops as ops
+        if self.w4a8_kernel is not None:
+            return self.w4a8_kernel.apply_weights(layer, x, bias)
 
-        out_shape = x.shape[:-1] + (layer.qweight.shape[1],)
-        quant_x, x_scale, x_zero = ops.dynamic_per_token_int8_quant_ref(
-            reshaped_x, True, 8
+        return apply_xpu_w4a8_gemm(
+            x=x,
+            w_q_nt=layer.qweight,
+            w_s=layer.scales_fp16,
+            w_zp=layer.qzeros,
+            group_size=self.group_size,
+            bias=bias,
+            x_scale_dtype=torch.float16,
         )
-        out = torch.ops._xpu_C.int4_gemm_w4a8(
-            quant_x,
-            x_scale.to(torch.float16),
-            x_zero,
-            layer.qweight,
-            layer.scales_fp16,
-            layer.qzeros,
-            self.group_size,
-            None,  # Retained by the external XPU op ABI.
-            bias,
-        )
-        return out.to(x.dtype).reshape(out_shape)
