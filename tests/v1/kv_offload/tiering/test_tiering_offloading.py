@@ -1483,9 +1483,9 @@ class TestTieringOffloadingManager:
         assert count_hits(self.manager, chunks) == 3
 
         # The request that caused the promotion retains the secondary origin.
-        assert self.manager.commit_hits(chunks, [16, 32, 48], _CTX) == dict.fromkeys(
-            chunks, source
-        )
+        assert self.manager.commit_hits(
+            chunks, [16, 32, 48], _CTX
+        ).sources == dict.fromkeys(chunks, source)
 
         # A later request sees the chunks as ordinary host-memory primary hits.
         later_context = ReqContext(req_id="later")
@@ -1496,7 +1496,7 @@ class TestTieringOffloadingManager:
         )
         assert self.manager.commit_hits(
             chunks, [16, 32, 48], later_context
-        ) == dict.fromkeys(chunks, CacheHitSource.HOST)
+        ).sources == dict.fromkeys(chunks, CacheHitSource.HOST)
 
     def test_finished_request_drops_queued_promotion(self, manager_setup):
         """A finished request's already-submitted promotion runs to
@@ -2225,7 +2225,7 @@ class TestTieringOffloadingManager:
         self.secondary_tier1.chunks[secondary] = True
         self.manager._promotions_held = True
 
-        sources = self.manager.commit_hits([resident], [16], _CTX)
+        sources = self.manager.commit_hits([resident], [16], _CTX).sources
 
         assert sources == {resident: CacheHitSource.HOST}
         assert resident in self.manager._req_state[_CTX.req_id].commit_pins
@@ -2258,7 +2258,7 @@ class TestTieringOffloadingManager:
         assert chunk_state.ref_cnt == 0
 
         # A repeat commit re-pins the readable key.
-        sources = self.manager.commit_hits([chunk], [16], _CTX)
+        sources = self.manager.commit_hits([chunk], [16], _CTX).sources
         assert sources == {chunk: CacheHitSource.HOST}
         assert state.commit_pins == {chunk}
         assert chunk_state.ref_cnt == 1
@@ -2627,7 +2627,7 @@ class TestTieringOffloadingManager:
         assert self.manager.lookup(k2, _CTX) is LookupResult.HIT_PENDING
         assert not self.manager._inflight_promotion_keys
 
-        sources = self.manager.commit_hits([k1, k2], [16, 32], _CTX)
+        sources = self.manager.commit_hits([k1, k2], [16, 32], _CTX).sources
         assert sources == {
             k1: CacheHitSource.DISK,
             k2: CacheHitSource.P2P,
@@ -2659,7 +2659,7 @@ class TestTieringOffloadingManager:
         self._start_request()
         self._store_ready([chunk])
         self._simulate_on_schedule_end()
-        assert self.manager.commit_hits([chunk], [16], _CTX) == {
+        assert self.manager.commit_hits([chunk], [16], _CTX).sources == {
             chunk: CacheHitSource.HOST
         }
 
@@ -2675,7 +2675,7 @@ class TestTieringOffloadingManager:
 
         # Re-commit promotes from tier1: source updates from HOST to DISK.
         assert self.manager.lookup(chunk, _CTX) is LookupResult.HIT_PENDING
-        assert self.manager.commit_hits([chunk], [16], _CTX) == {
+        assert self.manager.commit_hits([chunk], [16], _CTX).sources == {
             chunk: CacheHitSource.DISK
         }
 
@@ -2806,6 +2806,22 @@ class TestTieringOffloadingManager:
 
         assert claim.rejected_keys == [chunk]
 
+    def test_commit_is_readable_once_every_key_is_pinned(self, manager_setup):
+        """A commit that queues a promotion is pending; committing the same
+        keys after the promotion lands reports them readable."""
+        resident, secondary = to_keys([70, 71])
+        self.secondary_tier1.chunks[secondary] = True
+        self._start_request()
+        self._store_ready([resident])
+
+        pending = self.manager.commit_hits([resident, secondary], [16, 32], _CTX)
+        assert pending is not None and not pending.readable
+        self._simulate_on_schedule_end()
+        self.manager._process_finished_jobs()
+
+        committed = self.manager.commit_hits([resident, secondary], [16, 32], _CTX)
+        assert committed is not None and committed.readable
+
     def test_commit_refuses_a_failed_request(self, manager_setup):
         """A request whose promotion could not claim primary space sees its
         secondary-only keys MISS, and a commit that needs a promotion is
@@ -2821,7 +2837,7 @@ class TestTieringOffloadingManager:
         assert not self.manager._pending_load_submissions
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
         # Residents need no promotion and still commit.
-        assert self.manager.commit_hits([resident], [16], _CTX) == {
+        assert self.manager.commit_hits([resident], [16], _CTX).sources == {
             resident: CacheHitSource.HOST
         }
 
@@ -3611,7 +3627,9 @@ class TestTieringOffloadingManager:
         # records its origin.
         assert self.manager.lookup(secondary, _CTX) is LookupResult.HIT_PENDING
 
-        sources = self.manager.commit_hits([resident, secondary], [16, 32], _CTX)
+        sources = self.manager.commit_hits(
+            [resident, secondary], [16, 32], _CTX
+        ).sources
 
         assert sources == {
             resident: CacheHitSource.HOST,
@@ -3658,7 +3676,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
 
         assert self.manager.commit_hits([kept, dropped], [16, 32], _CTX) is not None
-        assert self.manager.commit_hits([kept], [16], _CTX) == {
+        assert self.manager.commit_hits([kept], [16], _CTX).sources == {
             kept: CacheHitSource.HOST
         }
         assert set(self.manager._req_state[_CTX.req_id].plan_sources) == {kept}
