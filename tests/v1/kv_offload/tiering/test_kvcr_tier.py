@@ -548,7 +548,7 @@ def test_kvcr_tier_serves_primary_pin_request(
                     job_id=11,
                     keys=claimed,
                     chunk_ids=np.array(chunk_ids, dtype=np.int32),
-                    kind=JobKind.STORE,
+                    kind=JobKind.SERVE,
                     req_context=req_context,
                 ),
                 pending_keys=[],

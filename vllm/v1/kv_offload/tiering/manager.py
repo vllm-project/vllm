@@ -146,8 +146,9 @@ class TieringTransferJob(TransferJob):
     """TransferJob whose keys/chunk_ids are memoized in `_keys_chunks`.
 
     A promotion job passes `alloc_fn` and materializes lazily, on the
-    tier's first access, by claiming primary slots through it. A cascade
-    job passes `chunk_ids` instead and is materialized at construction.
+    tier's first access, by claiming primary slots through it. A store
+    or serve job passes `chunk_ids` instead and is materialized at
+    construction.
     `_keys_chunks is None` means the claim has not been materialized yet.
     """
 
@@ -181,7 +182,7 @@ class TieringTransferJob(TransferJob):
         else:
             # Materialized at construction
             assert chunk_ids is not None and alloc_fn is None, (
-                "Cascade jobs must materialize at construction"
+                "Store and serve jobs must materialize at construction"
             )
             assert len(chunk_ids) == len(keys), "Mismatch between chunk IDs and keys"
             self._keys_chunks = (keys, chunk_ids)
@@ -200,7 +201,7 @@ class TieringTransferJob(TransferJob):
 
     def materialize(self) -> bool:
         if not self.is_promotion:
-            # Cascade jobs materialize at construction
+            # Store and serve jobs materialize at construction
             return True
 
         if self.is_cancelled:
@@ -500,9 +501,10 @@ class TieringOffloadingManager(OffloadingManager):
 
         self._job_id_counter: int = 0
         # Job tracking: maps job_id to metadata for all in-flight transfers.
-        # TransferJob.is_promotion distinguishes direction:
-        #   True:  secondary → primary (promotion)
-        #   False: primary → secondary (cascade)
+        # TieringTransferJob.kind tells them apart:
+        #   PROMOTION: secondary → primary
+        #   STORE:     primary → secondary
+        #   SERVE:     primary chunks pinned for a tier to serve
         self._jobs: dict[JobId, JobMetadata] = {}
         # Finished promotions whose failed chunks await release until the tier
         # sets their JobResult.deferred_release event.
@@ -1883,6 +1885,7 @@ class TieringOffloadingManager(OffloadingManager):
         promote: bool = True,
     ) -> ClaimResult:
         """Shared claim path. `tier_idx` is excluded from promotion discovery."""
+        assert kind is not JobKind.PROMOTION
         keys = list(dict.fromkeys(keys))
 
         resident: list[OffloadKey] = []

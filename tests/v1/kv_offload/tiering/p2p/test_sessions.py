@@ -351,7 +351,7 @@ class FakeParent:
                 job_id=job_id,
                 keys=claimed,
                 chunk_ids=chunk_ids,
-                kind=JobKind.STORE,
+                kind=JobKind.SERVE,
                 req_context=ctx,
             )
         return ClaimResult(job, pending, missing, rejected)
