@@ -23,6 +23,7 @@ import zmq
 import zmq.asyncio
 from huggingface_hub.utils import httpx
 from numpy.typing import NDArray
+
 from vllm import envs
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
@@ -158,6 +159,9 @@ _PULL_LOST_EVENTS: Final[int] = zmq.EVENT_DISCONNECTED | zmq.EVENT_CONNECT_RETRI
 # answering, such as a frozen process or an unreachable host.
 _PULL_HEARTBEAT_IVL_MS: Final[int] = 2000
 _PULL_HEARTBEAT_TIMEOUT_MS: Final[int] = 10000
+# Bound both _send_lock acquisition and sock.send so one wedged peer cannot
+# starve concurrent pulls or lease heartbeats on a multiplexed channel.
+_PEER_SEND_TIMEOUT_S: Final[float] = 10.0
 
 
 def _load_transfer_engine() -> type | None:
@@ -3040,6 +3044,14 @@ class MooncakeConnectorWorker:
         if lost:
             self._evict_lost_peer(channel.worker_addr)
 
+    def _abort_peer_channel(self, worker_addr: str, channel: "_PeerChannel") -> None:
+        """Close and evict `channel` only if it is still registered."""
+        is_current = self._peer_channels.get(worker_addr) is channel
+        channel.abort()
+        if is_current and self._peer_channels.get(worker_addr) is channel:
+            del self._peer_channels[worker_addr]
+            self._evict_lost_peer(worker_addr)
+
     def _get_or_create_peer_channel(self, worker_addr: str) -> "_PeerChannel":
         channel = self._peer_channels.get(worker_addr)
         if channel is not None and not channel.closed:
@@ -3108,7 +3120,7 @@ class MooncakeConnectorWorker:
         include_layout = (
             not self._kv_layout_id or worker_addr not in self._acked_layout_peers
         )
-        timeout_s = envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60
+        timeout_s = self.worker_config.abort_request_timeout + 60
         # Each pass either returns or breaks out of the recv loop to resend
         # the layout after a LAYOUT_MISS.
         while True:
@@ -3129,7 +3141,15 @@ class MooncakeConnectorWorker:
             try:
                 if worker_addr in self._mux_peers:
                     channel = self._get_or_create_peer_channel(worker_addr)
-                    queue = await channel.start_pull(pull_id, encoded_data)
+                    try:
+                        queue = await channel.start_pull(
+                            pull_id, encoded_data, timeout=timeout_s
+                        )
+                    except zmq.ContextTerminated:
+                        raise
+                    except Exception:
+                        self._abort_peer_channel(worker_addr, channel)
+                        raise
                     try:
                         while True:
                             item = await asyncio.wait_for(
@@ -3148,6 +3168,11 @@ class MooncakeConnectorWorker:
                                     f"lost connection to prefill worker {worker_addr}",
                                 )
                                 return
+                            if not isinstance(item, MooncakeXferResponse):
+                                raise TypeError(
+                                    f"Unexpected response type from {worker_addr}: "
+                                    f"{type(item).__name__}"
+                                )
                             action = self._handle_pull_response(
                                 worker_addr,
                                 pull_metas,
@@ -3161,6 +3186,11 @@ class MooncakeConnectorWorker:
                                 break
                             if action is _PullAction.DONE:
                                 return
+                    except zmq.ContextTerminated:
+                        raise
+                    except Exception:
+                        self._abort_peer_channel(worker_addr, channel)
+                        raise
                     finally:
                         channel.finish_pull(pull_id)
                 else:
@@ -3176,7 +3206,11 @@ class MooncakeConnectorWorker:
                         ) as sock,
                         _lost_peer_monitor(sock) as monitor,
                     ):
-                        sock.setsockopt(zmq.RCVTIMEO, timeout_s * 1000)
+                        sock.setsockopt(zmq.RCVTIMEO, max(1, int(timeout_s * 1000)))
+                        sock.setsockopt(
+                            zmq.SNDTIMEO,
+                            max(1, int(min(timeout_s, _PEER_SEND_TIMEOUT_S) * 1000)),
+                        )
                         await sock.send(encoded_data)
                         while True:
                             ret_msg = await _recv_unless_lost(sock, monitor)
@@ -3454,9 +3488,15 @@ class MooncakeConnectorWorker:
         try:
             if worker_addr in self._mux_peers:
                 channel = self._get_or_create_peer_channel(worker_addr)
-                response = await channel.request_single(
-                    pull_id, payload, timeout=timeout_s
-                )
+                try:
+                    response = await channel.request_single(
+                        pull_id, payload, timeout=timeout_s
+                    )
+                except zmq.ContextTerminated:
+                    raise
+                except Exception:
+                    self._abort_peer_channel(worker_addr, channel)
+                    raise
                 if response is None:
                     return
             else:
@@ -3464,7 +3504,9 @@ class MooncakeConnectorWorker:
                     self.async_zmq_ctx, worker_addr, zmq.DEALER, bind=False, linger=0
                 ) as sock:
                     # Wait for the reply: linger=0 drops a message still unsent.
-                    sock.setsockopt(zmq.RCVTIMEO, int(timeout_s * 1000))
+                    timeout_ms = max(1, int(timeout_s * 1000))
+                    sock.setsockopt(zmq.RCVTIMEO, timeout_ms)
+                    sock.setsockopt(zmq.SNDTIMEO, timeout_ms)
                     await sock.send(payload)
                     response = self._xfer_resp_decoder.decode(await sock.recv())
                 if response.pull_id == pull_id:
@@ -4536,10 +4578,14 @@ class _PeerChannel:
         worker_addr: str,
         decoder: msgspec.msgpack.Decoder,
         on_closed: Callable[["_PeerChannel", bool], None],
+        send_timeout_s: float | None = None,
     ):
         self.worker_addr = worker_addr
         self._decoder = decoder
         self._on_closed = on_closed
+        self._send_timeout_s = (
+            _PEER_SEND_TIMEOUT_S if send_timeout_s is None else send_timeout_s
+        )
         self._loop = asyncio.get_running_loop()
         self._send_lock = asyncio.Lock()
         self._pending: dict[int, asyncio.Queue[Any]] = {}
@@ -4556,6 +4602,9 @@ class _PeerChannel:
                     heartbeat_ivl_ms=_PULL_HEARTBEAT_IVL_MS,
                     heartbeat_timeout_ms=_PULL_HEARTBEAT_TIMEOUT_MS,
                 )
+            )
+            self._sock.setsockopt(
+                zmq.SNDTIMEO, max(1, int(self._send_timeout_s * 1000))
             )
             self._monitor: zmq.asyncio.Socket = self._stack.enter_context(
                 _lost_peer_monitor(self._sock)
@@ -4620,21 +4669,38 @@ class _PeerChannel:
         self._stack.close()
         self._on_closed(self, lost)
 
-    async def start_pull(self, pull_id: int, payload: bytes) -> asyncio.Queue[Any]:
+    async def _send_locked(self, payload: bytes) -> None:
+        async with self._send_lock:
+            if self.closed:
+                raise ConnectionError(
+                    f"Mooncake peer channel {self.worker_addr} is closed"
+                )
+            await self._sock.send(payload)
+
+    async def start_pull(
+        self, pull_id: int, payload: bytes, *, timeout: float | None = None
+    ) -> asyncio.Queue[Any]:
         if self.closed:
             raise ConnectionError(f"Mooncake peer channel {self.worker_addr} is closed")
+        send_timeout = (
+            self._send_timeout_s
+            if timeout is None
+            else min(self._send_timeout_s, timeout)
+        )
         queue: asyncio.Queue[Any] = asyncio.Queue()
         self._pending[pull_id] = queue
         try:
-            async with self._send_lock:
-                if self.closed:
-                    raise ConnectionError(
-                        f"Mooncake peer channel {self.worker_addr} is closed"
-                    )
-                await self._sock.send(payload)
+            await asyncio.wait_for(self._send_locked(payload), timeout=send_timeout)
+        except zmq.ContextTerminated:
+            self._pending.pop(pull_id, None)
+            self._fail_all(lost=False)
+            raise
         except Exception:
             self._pending.pop(pull_id, None)
             self._fail_all(lost=True)
+            raise
+        except BaseException:
+            self._pending.pop(pull_id, None)
             raise
         return queue
 
@@ -4644,12 +4710,35 @@ class _PeerChannel:
     async def request_single(
         self, pull_id: int, payload: bytes, *, timeout: float
     ) -> MooncakeXferResponse | None:
-        queue = await self.start_pull(pull_id, payload)
+        deadline = self._loop.time() + timeout
+        queue = await self.start_pull(pull_id, payload, timeout=timeout)
         try:
-            item = await asyncio.wait_for(queue.get(), timeout=timeout)
-            return item if isinstance(item, MooncakeXferResponse) else None
+            remaining = deadline - self._loop.time()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out waiting for response from {self.worker_addr}"
+                )
+            item = await asyncio.wait_for(queue.get(), timeout=remaining)
+            if item is _CHANNEL_TERMINATED or item is None:
+                return None
+            if not isinstance(item, MooncakeXferResponse):
+                self.abort()
+                raise TypeError(
+                    f"Unexpected response type from {self.worker_addr}: "
+                    f"{type(item).__name__}"
+                )
+            return item
+        except zmq.ContextTerminated:
+            self.close()
+            raise
+        except Exception:
+            self.abort()
+            raise
         finally:
             self.finish_pull(pull_id)
+
+    def abort(self) -> None:
+        self._fail_all(lost=True)
 
     def close(self) -> None:
         self._fail_all(lost=False)

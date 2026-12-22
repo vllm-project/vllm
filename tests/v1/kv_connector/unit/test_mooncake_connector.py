@@ -24,6 +24,7 @@ import pytest
 import torch
 import zmq.asyncio
 from huggingface_hub.utils import httpx
+
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
@@ -4915,3 +4916,277 @@ async def test_peer_channel_fallback_for_legacy_producer_without_pull_id():
     await _pull_once(worker, addr, [finish])
     assert addr not in worker._mux_peers
     assert addr not in worker._peer_channels
+
+
+@pytest.mark.asyncio
+async def test_peer_channel_response_timeout_evicts_and_rebuilds_channel():
+    """Response/heartbeat timeouts abort the channel so later requests rebuild."""
+    ctx = zmq.asyncio.Context()
+    router = ctx.socket(zmq.ROUTER)
+    port = router.bind_to_random_port("tcp://127.0.0.1")
+    addr = f"tcp://127.0.0.1:{port}"
+    encoder = msgspec.msgpack.Encoder()
+    meta_dec = msgspec.msgpack.Decoder(MooncakeXferMetadata)
+    hb_dec = msgspec.msgpack.Decoder(MooncakeLeaseHeartbeat)
+
+    async def router_server():
+        while True:
+            try:
+                ident, payload = await router.recv_multipart()
+            except (asyncio.CancelledError, zmq.ContextTerminated):
+                return
+            hb = hb_dec.decode(payload)
+            if hb.lease_transfer_ids:
+                if "tx-hang" in hb.lease_transfer_ids:
+                    continue
+                resp = MooncakeXferResponse(
+                    status=MooncakeXferResponseStatus.FINISH, pull_id=hb.pull_id
+                )
+                await router.send_multipart((ident, encoder.encode(resp)))
+                continue
+            meta = meta_dec.decode(payload)
+            if "r-timeout" in meta.req_blocks:
+                # Drop response to trigger client-side timeout.
+                continue
+            resp = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.FINISH,
+                ok_reqs=list(meta.req_blocks),
+                layout_id=meta.layout_id,
+                pull_id=meta.pull_id,
+            )
+            await router.send_multipart((ident, encoder.encode(resp)))
+
+    def _pull(req_id: str, block_id: int) -> dict[str, PullReqMeta]:
+        return {
+            req_id: PullReqMeta(
+                d_req_id=req_id,
+                transfer_id=f"tx-{req_id}",
+                local_block_ids=[[block_id]],
+                remote_engine_id="p0",
+                remote_bootstrap_addr="http://bootstrap:1",
+                pull_tasks_count=1,
+            )
+        }
+
+    srv_task = asyncio.create_task(router_server())
+    vllm_config = _make_worker_vllm_config(
+        "kv_consumer", kv_connector_extra_config={"kv_lease_duration": 1.2}
+    )
+    try:
+        with (
+            set_current_vllm_config(vllm_config),
+            patch_worker_dependencies(),
+            patch.object(mooncake_connector, "make_zmq_socket", make_zmq_socket),
+        ):
+            worker = MooncakeConnector(
+                vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+            ).connector_worker
+            assert worker is not None
+            worker._remote_agents = {"p0": {0: {0: addr}}}
+
+            # 1) Probe negotiates mux; second pull creates channel ch1.
+            await asyncio.wait_for(
+                worker.receive_kv_from_single_worker(addr, _pull("r-probe", 1)),
+                timeout=5,
+            )
+            assert addr in worker._mux_peers
+            await asyncio.wait_for(
+                worker.receive_kv_from_single_worker(addr, _pull("r-ok-1", 2)),
+                timeout=5,
+            )
+            ch1 = worker._peer_channels[addr]
+            assert not ch1.closed
+
+            # 2) Response timeout aborts and evicts ch1 and clears _mux_peers.
+            orig_worker_config = worker.worker_config
+            worker.worker_config = replace(
+                orig_worker_config, abort_request_timeout=-59
+            )
+            await asyncio.wait_for(
+                worker.receive_kv_from_single_worker(addr, _pull("r-timeout", 3)),
+                timeout=5,
+            )
+            worker.worker_config = orig_worker_config
+            assert ch1.closed
+            assert ch1._pending == {}
+            assert addr not in worker._peer_channels
+            assert addr not in worker._mux_peers
+            assert worker.get_block_ids_with_load_errors() == {3}
+
+            # 3) Next pull succeeds on a fresh socket (re-adds _mux_peers), and
+            #    the pull after that builds a brand-new _PeerChannel.
+            await asyncio.wait_for(
+                worker.receive_kv_from_single_worker(addr, _pull("r-reprobe", 4)),
+                timeout=5,
+            )
+            assert addr in worker._mux_peers
+            await asyncio.wait_for(
+                worker.receive_kv_from_single_worker(addr, _pull("r-ok-2", 5)),
+                timeout=5,
+            )
+            ch2 = worker._peer_channels[addr]
+            assert ch2 is not ch1
+            assert not ch2.closed
+            assert {"r-reprobe", "r-ok-2"} <= worker.finished_recving_reqs
+
+            # 4) Stale abort of ch1 must not evict the newly registered ch2.
+            worker._abort_peer_channel(addr, ch1)
+            assert worker._peer_channels.get(addr) is ch2
+            assert addr in worker._mux_peers
+
+            # 5) Heartbeat timeout on ch2 also aborts and evicts ch2.
+            await asyncio.wait_for(
+                worker._send_heartbeat_to_worker(addr, ["tx-hang"]),
+                timeout=5,
+            )
+            assert ch2.closed
+            assert ch2._pending == {}
+            assert addr not in worker._peer_channels
+            assert addr not in worker._mux_peers
+            worker.shutdown()
+    finally:
+        srv_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await srv_task
+        router.close(linger=0)
+        ctx.term()
+
+
+@pytest.mark.asyncio
+async def test_peer_channel_send_timeout_aborts_and_evicts_channel():
+    """A blocked send or _send_lock times out and aborts the channel."""
+    ctx = zmq.asyncio.Context()
+    router = ctx.socket(zmq.ROUTER)
+    port = router.bind_to_random_port("tcp://127.0.0.1")
+    addr = f"tcp://127.0.0.1:{port}"
+    vllm_config = _make_worker_vllm_config("kv_consumer")
+    try:
+        with (
+            set_current_vllm_config(vllm_config),
+            patch_worker_dependencies(),
+            patch.object(mooncake_connector, "make_zmq_socket", make_zmq_socket),
+            patch.object(mooncake_connector, "_PEER_SEND_TIMEOUT_S", 0.1),
+        ):
+            worker = MooncakeConnector(
+                vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+            ).connector_worker
+            assert worker is not None
+
+            # Case A: sock.send blocks until send timeout fires.
+            worker._mux_peers.add(addr)
+            ch1 = worker._get_or_create_peer_channel(addr)
+            assert ch1._sock.getsockopt(zmq.SNDTIMEO) == 100
+            never_send = asyncio.Event()
+
+            async def _hanging_send(_payload: bytes) -> None:
+                await never_send.wait()
+
+            ch1._sock.send = _hanging_send
+            with pytest.raises(TimeoutError):
+                await ch1.start_pull(1, b"payload")
+            assert ch1.closed
+            assert ch1._pending == {}
+            assert addr not in worker._peer_channels
+            assert addr not in worker._mux_peers
+
+            # Case B: _send_lock is held by another coroutine -> send timeout.
+            worker._mux_peers.add(addr)
+            ch2 = worker._get_or_create_peer_channel(addr)
+            assert ch2 is not ch1
+            await ch2._send_lock.acquire()
+            try:
+                with pytest.raises(TimeoutError):
+                    await ch2.request_single(2, b"payload", timeout=0.1)
+            finally:
+                ch2._send_lock.release()
+            assert ch2.closed
+            assert ch2._pending == {}
+            assert addr not in worker._peer_channels
+            assert addr not in worker._mux_peers
+            worker.shutdown()
+    finally:
+        router.close(linger=0)
+        ctx.term()
+
+
+@pytest.mark.asyncio
+async def test_peer_channel_cancel_waiting_send_lock_cleans_pending():
+    """Cancelling while waiting on _send_lock drops _pending and keeps channel."""
+    ctx = zmq.asyncio.Context()
+    router = ctx.socket(zmq.ROUTER)
+    port = router.bind_to_random_port("tcp://127.0.0.1")
+    addr = f"tcp://127.0.0.1:{port}"
+    encoder = msgspec.msgpack.Encoder()
+    meta_dec = msgspec.msgpack.Decoder(MooncakeXferMetadata)
+
+    async def router_server():
+        while True:
+            try:
+                ident, payload = await router.recv_multipart()
+            except (asyncio.CancelledError, zmq.ContextTerminated):
+                return
+            meta = meta_dec.decode(payload)
+            resp = MooncakeXferResponse(
+                status=MooncakeXferResponseStatus.FINISH,
+                ok_reqs=list(meta.req_blocks),
+                layout_id=meta.layout_id,
+                pull_id=meta.pull_id,
+            )
+            await router.send_multipart((ident, encoder.encode(resp)))
+
+    srv_task = asyncio.create_task(router_server())
+    vllm_config = _make_worker_vllm_config("kv_consumer")
+    try:
+        with (
+            set_current_vllm_config(vllm_config),
+            patch_worker_dependencies(),
+            patch.object(mooncake_connector, "make_zmq_socket", make_zmq_socket),
+        ):
+            worker = MooncakeConnector(
+                vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
+            ).connector_worker
+            assert worker is not None
+            worker._mux_peers.add(addr)
+            ch = worker._get_or_create_peer_channel(addr)
+
+            # Hold _send_lock so start_pull blocks before sending.
+            await ch._send_lock.acquire()
+            try:
+                task = asyncio.create_task(ch.start_pull(99, b"never-sent"))
+                # Let the task register _pending[99] and wait on _send_lock.
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                assert 99 in ch._pending
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert ch._pending == {}
+                assert not ch.closed
+                assert worker._peer_channels.get(addr) is ch
+            finally:
+                ch._send_lock.release()
+
+            # Channel remains healthy and serves subsequent pulls.
+            pull = {
+                "r-after-cancel": PullReqMeta(
+                    d_req_id="r-after-cancel",
+                    transfer_id="tx-after",
+                    local_block_ids=[[7]],
+                    remote_engine_id="p0",
+                    remote_bootstrap_addr="http://bootstrap:1",
+                    pull_tasks_count=1,
+                )
+            }
+            await asyncio.wait_for(
+                worker.receive_kv_from_single_worker(addr, pull), timeout=5
+            )
+            assert "r-after-cancel" in worker.finished_recving_reqs
+            assert worker._peer_channels.get(addr) is ch
+            assert ch._pending == {}
+            worker.shutdown()
+    finally:
+        srv_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await srv_task
+        router.close(linger=0)
+        ctx.term()
