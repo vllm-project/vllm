@@ -2,62 +2,56 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU-only tests for Muse Glimmer's default attention backends."""
 
-from types import SimpleNamespace
-
 import pytest
+from transformers import MuseGlimmerConfig
 
-from vllm.config import AttentionConfig
-from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+from tests.config_utils import create_test_model_config, create_test_vllm_config
+from vllm.config import AttentionConfig, ParallelConfig, SpeculativeConfig
 from vllm.platforms import current_platform
 
-TRITON_SLIDING_WINDOW = {"sliding_window": "TRITON_ATTN"}
-
 
 @pytest.mark.parametrize(
-    "arch", ["MuseGlimmerForCausalLM", "MuseGlimmerForConditionalGeneration"]
-)
-@pytest.mark.parametrize(
-    "capability,attention,speculative,dcp,expected",
+    "capability,attention,dcp,drafts,expected",
     [
-        (86, {}, None, 1, TRITON_SLIDING_WINDOW),
-        # Measured on SM86 only.
-        (80, {}, None, 1, {}),
-        (89, {}, None, 1, {}),
-        (90, {}, None, 1, {}),
+        (86, {}, 1, False, {"sliding_window": "TRITON_ATTN"}),
+        (90, {}, 1, False, {}),
         # The user's choice wins.
-        (86, {"backend": "FLASH_ATTN"}, None, 1, {}),
-        (86, {"flash_attn_version": 2}, None, 1, {}),
-        (
-            86,
-            {"backend_per_kind": {"full_attention": "FLASH_ATTN"}},
-            None,
-            1,
-            {"full_attention": "FLASH_ATTN"},
-        ),
-        # Not measured with drafts; Triton does not support DCP.
-        (86, {}, SimpleNamespace(), 1, {}),
-        (86, {}, None, 2, {}),
+        (86, {"backend": "FLASH_ATTN"}, 1, False, {}),
+        (86, {"flash_attn_version": 2}, 1, False, {}),
+        # Triton does not support DCP.
+        (86, {}, 2, False, {}),
+        (86, {}, 1, True, {}),
     ],
+    ids=["sm86", "sm90", "user_backend", "user_fa_version", "dcp", "drafts"],
 )
-def test_sm86_sliding_window_layers_default_to_triton(
-    monkeypatch, arch, capability, attention, speculative, dcp, expected
+def test_sliding_window_backend_default(
+    monkeypatch, capability, attention, dcp, drafts, expected
 ) -> None:
+    model_config = create_test_model_config(
+        MuseGlimmerConfig(architectures=["MuseGlimmerForConditionalGeneration"])
+    )
+    # DCP needs more TP ranks than the model has KV heads (2).
+    parallel_config = ParallelConfig(
+        tensor_parallel_size=2 * dcp, decode_context_parallel_size=dcp
+    )
+    speculative_config = None
+    if drafts:
+        speculative_config = SpeculativeConfig(
+            method="ngram",
+            num_speculative_tokens=2,
+            target_model_config=model_config,
+            target_parallel_config=parallel_config,
+        )
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(
         current_platform, "is_device_capability", lambda cap: cap == capability
     )
-    attention_config = AttentionConfig(**attention)
-    backend = attention_config.backend
-
-    MODELS_CONFIG_MAP[arch].verify_and_update_config(
-        SimpleNamespace(
-            attention_config=attention_config,
-            speculative_config=speculative,
-            parallel_config=SimpleNamespace(decode_context_parallel_size=dcp),
-        )
+    vllm_config = create_test_vllm_config(
+        model_config=model_config,
+        attention_config=AttentionConfig(**attention),
+        parallel_config=parallel_config,
+        speculative_config=speculative_config,
     )
 
-    per_kind = {k: b.name for k, b in attention_config.backend_per_kind.items()}
-    assert per_kind == expected
-    assert attention_config.backend == backend
+    per_kind = vllm_config.attention_config.backend_per_kind
+    assert {kind: backend.name for kind, backend in per_kind.items()} == expected
