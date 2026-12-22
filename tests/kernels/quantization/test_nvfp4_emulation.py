@@ -1070,3 +1070,25 @@ def test_dequantize_swizzled_scale_padding(k: int):
     )
     expected = scales[:blocks].repeat_interleave(16).unsqueeze(0)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("m", [127, 128, 129])
+@pytest.mark.parametrize("k", [32, 64, 96])
+def test_dequantize_swizzled_batch_padding(m: int, k: int):
+    packed = torch.full((2, m, k // 2), 0x22, dtype=torch.uint8)
+    padded_m = (m + 127) // 128 * 128
+    padded_blocks = (k + 63) // 64 * 4
+    swizzled = torch.zeros(2, padded_m, padded_blocks)
+    # The first block of row zero starts each independently padded batch.
+    swizzled[:, 0, 0] = torch.tensor([1.0, 2.0])
+    swizzled = swizzled.to(torch.float8_e4m3fn)
+    scales = torch.tensor([1.0, 3.0])
+
+    expected = torch.stack(
+        [
+            dequantize_to_dtype(packed[i], swizzled[i], scales[i], torch.float32)
+            for i in range(2)
+        ]
+    )
+    actual = dequantize_to_dtype(packed, swizzled, scales, torch.float32)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

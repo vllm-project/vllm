@@ -571,14 +571,18 @@ def break_fp4_bytes(a, dtype):
     return values.reshape(m, n * 2).to(dtype=dtype)
 
 
-def convert_swizzled_to_linear(a_sf_swizzled: torch.Tensor, m, k, block_size):
+def convert_swizzled_to_linear(
+    a_sf_swizzled: torch.Tensor, m, k, block_size, batch_size: int | None = None
+):
     m_tiles = (m + 128 - 1) // 128
     f = block_size * 4
     k_tiles = (k + f - 1) // f
-    tmp = torch.reshape(a_sf_swizzled, (1, m_tiles, k_tiles, 32, 4, 4))
+    b = 1 if batch_size is None else batch_size
+    tmp = torch.reshape(a_sf_swizzled, (b, m_tiles, k_tiles, 32, 4, 4))
     tmp = torch.permute(tmp, (0, 1, 4, 3, 2, 5))
-    out = tmp.reshape(m_tiles * 128, k_tiles * f // block_size)
-    return out[:m, : k // block_size]
+    out = tmp.reshape(b, m_tiles * 128, k_tiles * f // block_size)
+    out = out[:, :m, : k // block_size]
+    return out[0] if batch_size is None else out
 
 
 def dequantize_to_dtype(
@@ -620,8 +624,8 @@ def dequantize_to_dtype(
     tensor_sf = tensor_sf.view(torch.float8_e4m3fn)
 
     if swizzle:
-        tensor_sf = convert_swizzled_to_linear(  # noqa: E501
-            tensor_sf, tensor_f32.size(0), k, block_size
+        tensor_sf = convert_swizzled_to_linear(
+            tensor_sf, m, k, block_size, batch_size=dim0 if is_3d else None
         )
 
     if is_3d:
