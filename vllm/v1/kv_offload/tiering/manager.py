@@ -1076,7 +1076,6 @@ class TieringOffloadingManager(OffloadingManager):
             part of it cannot be served from offloaded cache.
 
         """
-        self._report_request_keys(keys, positions, req_context)
         self._maybe_process_finished_jobs()
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
@@ -1124,17 +1123,6 @@ class TieringOffloadingManager(OffloadingManager):
             {key: state.plan_sources[key] for key in wanted},
             readable=len(state.commit_pins) == len(wanted),
         )
-
-    def _report_request_keys(
-        self,
-        keys: Sequence[OffloadKey],
-        positions: Sequence[int],
-        req_context: ReqContext,
-    ) -> None:
-        """Report a request's keys to the tiers. Runs before the tiers are polled,
-        so a job that completes in the poll sees them."""
-        for tier in self.secondary_tiers:
-            tier.on_request_keys(keys, positions, req_context)
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Pin the plan's `keys` that are readable and not pinned yet."""
@@ -1657,7 +1645,6 @@ class TieringOffloadingManager(OffloadingManager):
             evicted, or None if store cannot proceed.
 
         """
-        self._report_request_keys(keys, positions, req_context)
         # Step 1: Poll for completed async jobs FIRST
         # _process_finished_jobs() handles two kinds of completions here:
         #  - Cascade completions (store to a secondary tier, either a local
@@ -1963,6 +1950,16 @@ class TieringOffloadingManager(OffloadingManager):
             else OffloadPolicy.CHUNK_LEVEL
         )
         return RequestOffloadingContext(policy=policy)
+
+    @override
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        for tier in self.secondary_tiers:
+            tier.on_request_keys(keys, positions, req_context)
 
     @override
     def on_request_finished(

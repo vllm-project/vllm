@@ -506,16 +506,10 @@ class SecondaryTierManager(ABC):
         positions: Sequence[int],
         req_context: ReqContext,
     ) -> None:
-        """Called with the request's keys that the connector asks to load or
-        store, including keys that no job of this tier transfers.
+        """Called with the keys a request gained since the previous call,
+        including keys that no job of this tier transfers.
 
-        A key can be reported more than once.
-
-        Args:
-            keys: Keys of the request.
-            positions: Each key's end-token position.
-            req_context: Per-request context.
-
+        See OffloadingManager.on_request_keys().
         """
         return
 

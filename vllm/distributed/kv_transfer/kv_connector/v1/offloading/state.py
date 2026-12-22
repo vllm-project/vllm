@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any, NamedTuple, overload
 
 from vllm.config import VllmConfig
@@ -332,6 +333,13 @@ class _ChunkKeys(Sequence[OffloadKey]):
         return make_offload_key(self.hashes[index], self.group_idx)
 
 
+class KeyBatch(NamedTuple):
+    """Keys of one request and the end-token position of each."""
+
+    keys: list[OffloadKey]
+    positions: list[int]
+
+
 class LoadPlanInputs(NamedTuple):
     """What a committed load plan was computed from; a change re-plans."""
 
@@ -469,6 +477,14 @@ class RequestOffloadState:
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
     # Context captured at request_finished() and reused by post-finish calls.
     finished_context: ReqContext | None = None
+    # Positions of the partial-tail keys selected for a load or a store, without
+    # those that end a chunk of their group.
+    boundary_keys: dict[OffloadKey, int] = field(default_factory=dict)
+    # How far the manager knows the request's keys: the number of block hashes,
+    # the last of them, and the number of boundary keys.
+    num_reported_hashes: int = 0
+    last_reported_hash: BlockHash | None = None
+    num_reported_boundary_keys: int = 0
 
     def __post_init__(self) -> None:
         hashes = self.req.block_hashes
@@ -585,6 +601,46 @@ class RequestOffloadState:
     def boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
         hash_idx = boundary_tokens // self.config.tokens_per_hash - 1
         return make_offload_key(self.req.block_hashes[hash_idx], group_idx)
+
+    def register_boundary_key(
+        self, group_config: GroupOffloadConfig, boundary_tokens: int
+    ) -> OffloadKey:
+        """Build a partial-tail key and record it for `take_unreported_keys()`."""
+        key = self.boundary_key(group_config.group_idx, boundary_tokens)
+        # The hash cursor reports a key that ends one of the group's chunks.
+        if boundary_tokens % group_config.tokens_per_chunk != 0:
+            self.boundary_keys[key] = boundary_tokens
+        return key
+
+    def take_unreported_keys(self) -> KeyBatch:
+        """Return the keys the request gained since the last call."""
+        batch = KeyBatch([], [])
+        hashes = self.req.block_hashes
+        start, stop = self.num_reported_hashes, len(hashes)
+        if start and (start > stop or hashes[start - 1] != self.last_reported_hash):
+            # A streaming turn replaced hashes. They are chained, so an
+            # unchanged last hash means an unchanged prefix.
+            start = 0
+        if start < stop:
+            self.num_reported_hashes = stop
+            self.last_reported_hash = hashes[stop - 1]
+            for group_config, group_state in zip(
+                self.config.kv_group_configs, self.group_states
+            ):
+                first = start // group_config.hashes_per_chunk
+                last = stop // group_config.hashes_per_chunk
+                stride = group_config.tokens_per_chunk
+                batch.keys.extend(group_state.offload_keys[first:last])
+                batch.positions.extend(
+                    range((first + 1) * stride, (last + 1) * stride, stride)
+                )
+        num_reported = self.num_reported_boundary_keys
+        if len(self.boundary_keys) > num_reported:
+            for key, position in islice(self.boundary_keys.items(), num_reported, None):
+                batch.keys.append(key)
+                batch.positions.append(position)
+            self.num_reported_boundary_keys = len(self.boundary_keys)
+        return batch
 
     def update_num_hit_chunks(self, num_cached_tokens: int) -> None:
         for group_config, group_state in zip(

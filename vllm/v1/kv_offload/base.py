@@ -525,6 +525,29 @@ class OffloadingManager(ABC):
         """
         pass
 
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        """Called with the keys a request gained since the previous call.
+
+        This covers all complete chunks of the request, including those it never
+        loads or stores, such as a prefix that is already on the GPU, and any
+        other key it selects for a load or a store. It runs before the
+        commit_hits() or prepare_store() that first passes the keys, and before
+        on_request_finished(). A key is reported again only after the request's
+        tokens change.
+
+        Args:
+            keys: The new keys.
+            positions: Each key's end-token position.
+            req_context: Per-request context.
+
+        """
+        return
+
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.
 

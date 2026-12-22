@@ -75,6 +75,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     _create_req_context,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    KeyBatch,
     RequestOffloadState,
     SchedulerOffloadConfig,
 )
@@ -2709,9 +2710,7 @@ def test_empty_commit_keys_after_deferred_commit_releases_commit():
 
     # A changed input releases the plan and walks again.
     req_status.max_load_tokens = 1000
-    scheduler._keys_to_commit = lambda rs, num_cached: scheduler_module._LoadKeys(
-        [], []
-    )  # type: ignore[method-assign]
+    scheduler._keys_to_commit = lambda rs, num_cached: KeyBatch([], [])  # type: ignore[method-assign]
     _as_mock(manager.commit_hits).reset_mock()
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     _as_mock(manager.commit_hits).assert_called_once_with(
@@ -3012,6 +3011,108 @@ def test_partial_lookup_anchor_after_gpu_prefix_hit():
     )
     assert scheduler.get_num_new_matched_tokens(request, 16) == (12, True)
     assert scheduler._req_status["req"].partial_tail_boundary == 28
+
+
+def _record_key_reports(manager: OffloadingManager) -> list[Any]:
+    """Return a list that receives the (block hash, group, position) of the keys
+    in each report, and "store" for each store offer."""
+    events: list[Any] = []
+
+    def prepare_store(keys, *_, **__):
+        events.append("store")
+        return generate_store_output(keys)
+
+    _as_mock(manager.on_request_keys).side_effect = lambda keys, positions, _: (
+        events.append(
+            [
+                (get_offload_block_hash(key), get_offload_group_idx(key), position)
+                for key, position in zip(keys, positions, strict=True)
+            ]
+        )
+    )
+    _as_mock(manager.prepare_store).side_effect = prepare_store
+    return events
+
+
+@pytest.mark.cpu_test
+def test_gpu_hit_keys_are_reported_once_before_a_waiting_load():
+    """The manager gets the keys of the GPU prefix, which the load leaves out,
+    and committing the waiting plan again does not repeat any key."""
+    scheduler = _make_partial_tail_scheduler()
+    request, _ = _make_anchored_partial_tail_request(
+        scheduler, {0: {b"h6"}, 1: {b"h6"}}
+    )
+    events = _record_key_reports(scheduler.manager)
+
+    def commit_hits(keys, *_):
+        events.append("commit")
+        return CommittedHits(dict.fromkeys(keys, CacheHitSource.HOST), readable=False)
+
+    _as_mock(scheduler.manager.commit_hits).side_effect = commit_hits
+    for _ in range(2):
+        assert scheduler.get_num_new_matched_tokens(request, 16) == (None, False)
+
+    assert events == [
+        [(b"h3", 0, 16), (b"h3", 1, 16), (b"h6", 0, 28), (b"h6", 1, 28)],
+        "commit",
+        "commit",
+    ]
+
+
+@pytest.mark.cpu_test
+def test_tail_that_ends_a_chunk_of_one_group_is_reported_once():
+    """Token 48 is inside a 32-token attention chunk and ends a 16-token
+    recurrent chunk."""
+    scheduler = _make_dcp_shaped_hybrid_scheduler()
+    request = _make_dcp_shaped_request(scheduler, num_tokens=50)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    events = _record_key_reports(scheduler.manager)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
+    assert events == [
+        [
+            (b"h7", 0, 32),
+            (b"h3", 1, 16),
+            (b"h7", 1, 32),
+            (b"h11", 1, 48),
+            (b"h11", 0, 48),
+        ]
+    ]
+
+
+@pytest.mark.cpu_test
+def test_streaming_turn_reports_new_and_rewritten_keys():
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    events = _record_key_reports(scheduler.manager)
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
+    events.clear()
+
+    request.num_tokens = request.num_prompt_tokens = 46
+    request.all_token_ids = list(range(46))
+    request.block_hashes += [BlockHash(f"h{i}".encode()) for i in range(7, 11)]
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (44, True)
+    assert events == [
+        [(b"h7", 0, 32), (b"h7", 1, 32), (b"h10", 0, 44), (b"h10", 1, 44)]
+    ]
+    events.clear()
+
+    request.block_hashes[3:] = [BlockHash(f"new{i}".encode()) for i in range(3, 11)]
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (44, True)
+    chunks = [(b"new3", 0, 16), (b"new7", 0, 32), (b"new3", 1, 16), (b"new7", 1, 32)]
+    assert events == [[*chunks, (b"new10", 0, 44), (b"new10", 1, 44)]]
+    events.clear()
+
+    # A rewrite can also leave fewer hashes than were reported.
+    request.num_tokens = request.num_prompt_tokens = 30
+    request.all_token_ids = list(range(30))
+    request.block_hashes[3:] = [BlockHash(f"cut{i}".encode()) for i in range(3, 7)]
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
+    assert events == [
+        [(b"cut3", 0, 16), (b"cut3", 1, 16), (b"cut6", 0, 28), (b"cut6", 1, 28)]
+    ]
 
 
 @pytest.mark.parametrize(
@@ -3661,10 +3762,11 @@ def _finish_drain_request(
     blocks_per_chunk: int = 1,
     request_id: str = "req",
     first_block_id: int = 11,
+    kv_transfer_params: dict[str, Any] | None = None,
 ):
     num_tokens = num_chunks * blocks_per_chunk * 4
     request = _make_partial_tail_request(
-        scheduler, request_id=request_id, num_tokens=num_tokens
+        scheduler, kv_transfer_params, request_id, num_tokens
     )
     request.num_computed_tokens = num_tokens
     request.status = RequestStatus.FINISHED_STOPPED
@@ -3692,6 +3794,60 @@ def _drain_step(scheduler, output: SchedulerOutput):
         )
     )
     return triggers, blocks
+
+
+@pytest.mark.parametrize(
+    ("max_offload_tokens", "reset", "expected"),
+    [
+        (None, False, ["store", "finish"]),
+        (0, False, ["finish"]),
+        (None, True, ["finish"]),
+    ],
+)
+def test_keys_are_reported_before_the_store_and_the_finish(
+    max_offload_tokens, reset, expected
+):
+    """Keys that are never offered are still reported before the finish, also
+    when a cache reset finishes the request."""
+    scheduler = _make_dense_drain_scheduler()
+    events = _record_key_reports(scheduler.manager)
+    _as_mock(scheduler.manager.on_request_finished).side_effect = lambda _: (
+        events.append("finish")
+    )
+    _finish_drain_request(
+        scheduler,
+        num_chunks=3,
+        kv_transfer_params={"max_offload_tokens": max_offload_tokens},
+    )
+    if reset:
+        scheduler.reset_cache()
+    else:
+        output = SchedulerOutput.make_empty()
+        output.finished_req_ids = {"req"}
+        scheduler.build_connector_meta(output)
+
+    assert events == [[(b"h0", 0, 4), (b"h1", 0, 8), (b"h2", 0, 12)], *expected]
+
+
+def test_handoff_reports_the_partial_tail_before_storing_it():
+    scheduler = _make_partial_tail_scheduler()
+    _make_partial_tail_request(scheduler)
+    events = _record_key_reports(scheduler.manager)
+    req_status = scheduler._req_status["req"]
+    req_status.group_states[0].block_ids[:] = [11, 12]
+    req_status.group_states[1].block_ids[:] = [0, 21]
+    output = SimpleNamespace(
+        kv_connector_block_state=KVConnectorBlockState(
+            req_ids=set(),
+            resolve_block_ids={}.__getitem__,
+            boundary_state_offloads={"req": [(1, 99, 28)]},
+        )
+    )
+    assert len(_partial_tail_store_jobs(scheduler, output)) == 1
+    assert events == [
+        [(b"h3", 0, 16), (b"h3", 1, 16), (b"h6", 0, 28), (b"h6", 1, 28)],
+        "store",
+    ]
 
 
 def test_store_job_rejects_unoffered_key():

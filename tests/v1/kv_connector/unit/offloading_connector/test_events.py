@@ -1257,7 +1257,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         max_load_tokens=None,
         partial_tail_boundary=None,
         group_states=[group_state],
-        boundary_key=lambda group_idx, b: tail_key,
+        register_boundary_key=lambda group, b: tail_key,
     )
     scheduler = SimpleNamespace(
         config=SimpleNamespace(
@@ -1321,7 +1321,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
                 max_load_tokens=None,
                 partial_tail_boundary=None,
                 group_states=[group_state],
-                boundary_key=lambda group_idx, b: tail_key,
+                register_boundary_key=lambda group, b: tail_key,
             ),
             complete_hit=0,
             full_attention_hit_boundary=8,

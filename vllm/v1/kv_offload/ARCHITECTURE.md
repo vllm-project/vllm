@@ -74,9 +74,10 @@ Native offload core
    record. `ReqContext` is the frozen manager-facing context the adapter builds
    for each call: token counts (fixed once the request finishes), transfer
    params, hints, the session id, and the tier filter. Calls that insert or
-   rank chunks also take each key's position with the keys. The tiering manager
-   reports the keys of load commits and store offers to its tiers through
-   `on_request_keys`.
+   rank chunks also take each key's position with the keys. The adapter
+   reports the keys a request gains through `on_request_keys`, before the
+   commit or store that first passes them, and the tiering manager forwards
+   them to its tiers.
    `RequestOffloadingContext` is the manager's `on_new_request` return: the
    offload policy it applies to that request, not stored state. Managers and
    tiers key their own per-request state by `req_id`.

@@ -1303,49 +1303,28 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert count_hits(self.manager, keys[:5]) == 5
 
-    def test_tiers_get_every_offered_and_committed_key(
-        self, manager_setup, monkeypatch
-    ):
-        """Tiers get a request's keys before they are polled, including keys that
-        are already stored or do not fit."""
-        calls: list[object] = []
-        for tier in (self.secondary_tier1, self.secondary_tier2):
+    def test_each_tier_gets_a_key_report_once(self, manager_setup, monkeypatch):
+        """The manager forwards a report, and storing or committing the keys
+        does not repeat it."""
+        calls = []
+        tiers = (self.secondary_tier1, self.secondary_tier2)
+        for tier in tiers:
             monkeypatch.setattr(
                 tier,
                 "on_request_keys",
-                lambda keys, positions, ctx: calls.append(
-                    (list(keys), list(positions), ctx.req_id)
-                ),
+                lambda *args, tier=tier: calls.append((tier, *args)),
             )
-        get_finished_jobs = self.secondary_tier2.get_finished_jobs
-
-        def poll():
-            calls.append("poll")
-            return get_finished_jobs()
-
-        monkeypatch.setattr(self.secondary_tier2, "get_finished_jobs", poll)
         self._start_request()
+        keys, positions = to_keys(range(2)), [16, 32]
         trigger = StoreTrigger.ON_COMPUTE
-        stored = to_keys(range(2))
-        self.manager.prepare_store(stored, [16, 32], _CTX, trigger=trigger)
+        self.manager.on_request_keys(keys, positions, _CTX)
+        self.manager.prepare_store(keys, positions, _CTX, trigger=trigger)
         self.manager.complete_store(
-            stored, [16, 32], _CTX, trigger=trigger, success=True
+            keys, positions, _CTX, trigger=trigger, success=True
         )
         self._simulate_on_schedule_end()
-
-        offered = to_keys(range(8))
-        positions = positions_for(offered)
-        calls.clear()
-        output = self.manager.prepare_store(offered, positions, _CTX, trigger=trigger)
-        assert output is not None and output.keys_to_retry == offered[5:]
-        report = (offered, list(positions), _CTX.req_id)
-        assert calls[:3] == [report, report, "poll"]
-
-        self._simulate_on_schedule_end()
-        calls.clear()
-        assert self.manager.commit_hits(stored, [16, 32], _CTX) is not None
-        report = (stored, [16, 32], _CTX.req_id)
-        assert calls[:3] == [report, report, "poll"]
+        assert self.manager.commit_hits(keys, positions, _CTX) is not None
+        assert calls == [(tier, keys, positions, _CTX) for tier in tiers]
 
     def test_promotions_share_the_primary_space_across_requests(self, manager_setup):
         """A promotion queued for one request holds its room until it claims a
