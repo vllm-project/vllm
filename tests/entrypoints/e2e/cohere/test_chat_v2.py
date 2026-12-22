@@ -75,6 +75,7 @@ def server():
     env_dict = {
         "VLLM_CPU_KVCACHE_SPACE": "1",
         "VLLM_ENABLE_COHERE_API": "1",
+        "VLLM_SERVER_DEV_MODE": "1",  # /pause and /resume
     }
 
     with RemoteOpenAIServer(MODEL_NAME, args, env_dict=env_dict) as remote_server:
@@ -132,16 +133,20 @@ async def test_cohere_v2_chat_non_streaming(httpx_client: httpx.AsyncClient):
 
 
 @pytest.mark.asyncio
-async def test_cohere_v2_chat_streaming(httpx_client: httpx.AsyncClient):
+@pytest.mark.parametrize("abort", [False, True])
+async def test_cohere_v2_chat_streaming(httpx_client: httpx.AsyncClient, abort: bool):
     """Streaming returns SSE frames in the v2 message-lifecycle shape."""
     events: list[dict] = []
+    aborted = False
+    prompt = "Write all the numbers from 1 to 500 in order, one per line."
     async with httpx_client.stream(
         "POST",
         "/cohere/v2/chat",
         json={
             "model": SERVED_MODEL_NAME,
-            "messages": [{"role": "user", "content": "Hi"}],
-            "max_tokens": 8,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 512 if abort else 8,
+            "temperature": 0,
             "stream": True,
         },
     ) as resp:
@@ -155,6 +160,12 @@ async def test_cohere_v2_chat_streaming(httpx_client: httpx.AsyncClient):
                 events.append({"type": "_DONE_"})
                 continue
             events.append(json.loads(data))
+            if abort and not aborted and events[-1]["type"] == "content-delta":
+                try:
+                    (await httpx_client.post("/pause?mode=abort")).raise_for_status()
+                    aborted = True
+                finally:
+                    (await httpx_client.post("/resume")).raise_for_status()
 
     types = [ev["type"] for ev in events]
     # The lifecycle always starts with message-start and ends with [DONE]
@@ -164,6 +175,12 @@ async def test_cohere_v2_chat_streaming(httpx_client: httpx.AsyncClient):
     assert types[-2] == "message-end"
     # message-start must carry the chunk/message id.
     assert events[0].get("id")
+    if abort:
+        assert aborted
+        assert types.count("message-end") == 1
+        end = events[-2]["delta"]
+        assert end["finish_reason"] == "ERROR"
+        assert 0 < end["usage"]["tokens"]["output_tokens"] < 512
 
 
 @pytest.mark.asyncio
