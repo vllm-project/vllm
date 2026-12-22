@@ -1072,11 +1072,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def request_finished(
         self,
         request: "Request",
-        blocks: list[int],
+        block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         return self._aggregate_request_finished(
             request,
-            lambda c: c.request_finished(request, blocks),
+            lambda c: c.request_finished(request, block_ids),
         )
 
     def register_finished_partial_tail(

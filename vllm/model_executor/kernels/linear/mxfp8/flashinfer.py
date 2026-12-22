@@ -82,7 +82,8 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        c = config
         can_implement, reason = _check_mm_mxfp8_shape(c.weight_shape)
         if not can_implement:
             return False, reason
@@ -181,7 +182,8 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        c = config
         return _check_mm_mxfp8_shape(c.weight_shape)
 
     def input_quant_key(self) -> QuantKey:
@@ -268,7 +270,7 @@ class FlashInferTrtllmMxfp8LinearKernel(Mxfp8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:

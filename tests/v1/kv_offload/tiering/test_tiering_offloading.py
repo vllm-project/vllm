@@ -431,7 +431,7 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
         }
 
     @classmethod
-    def config_info_keys(cls, extra_config):
+    def config_info_keys(cls, tier_config):
         return ("path",)
 
     def config_info(self):
@@ -4193,8 +4193,8 @@ def test_tiering_spec_passes_each_tier_its_own_config():
 
     class _RecordingTier(MetricsSecondaryTierManager):
         @classmethod
-        def config_info_keys(cls, extra_config):
-            seen.append(extra_config)
+        def config_info_keys(cls, tier_config):
+            seen.append(tier_config)
             return ()
 
     tier_configs = [{"type": "test_metrics", "root_dir": "/mnt/a"}]
@@ -4213,7 +4213,7 @@ def test_tiering_spec_rejects_a_tier_that_declares_the_reserved_tier_label():
 
     class _ReservedLabelTier(MetricsSecondaryTierManager):
         @classmethod
-        def config_info_keys(cls, extra_config):
+        def config_info_keys(cls, tier_config):
             return ("tier",)
 
     tier_configs = [{"type": "test_metrics"}]

@@ -1555,13 +1555,13 @@ class AsyncMPClient(MPClient):
         return [worker for workers in per_engine for worker in workers]
 
     async def handle_fault(
-        self, ft_request: FaultToleranceRequest
+        self, fault_tolerance_request: FaultToleranceRequest
     ) -> FaultToleranceResult:
         status = self._engine_status[self.engine_ranks_managed[0]]
-        is_pause = ft_request.instruction == "pause"
+        is_pause = fault_tolerance_request.instruction == "pause"
         if is_pause and status["status"] != "healthy":
             return FaultToleranceResult(
-                request_id=ft_request.request_id,
+                request_id=fault_tolerance_request.request_id,
                 success=False,
                 reason=f"cannot pause: status is {status['status'].upper()}",
             )
@@ -1569,21 +1569,25 @@ class AsyncMPClient(MPClient):
         # Reject a second recovery while one is in flight
         if status.get("ft_state") == "recovering":
             return FaultToleranceResult(
-                request_id=ft_request.request_id,
+                request_id=fault_tolerance_request.request_id,
                 success=False,
                 reason="another recovery is in progress",
             )
 
         if not is_pause:
             status["ft_state"] = "recovering"
-            status["last_ft_request_id"] = ft_request.request_id
+            status["last_ft_request_id"] = fault_tolerance_request.request_id
             status.pop("ft_error", None)
 
         try:
-            res = await self.call_utility_async(FT_UTILITY_METHOD, ft_request)
+            res = await self.call_utility_async(
+                FT_UTILITY_METHOD, fault_tolerance_request
+            )
             result = msgspec.convert(res, FaultToleranceResult)
         except Exception as e:
-            result = FaultToleranceResult(ft_request.request_id, False, str(e))
+            result = FaultToleranceResult(
+                fault_tolerance_request.request_id, False, str(e)
+            )
 
         if not result.success and not is_pause:
             # Status pushes replace the cached entry; re-read before recording.

@@ -164,8 +164,8 @@ class Step5FusedQKVIndexerWithLoRA(MergedColumnParallelLinearWithLoRA):
             )
         ]
 
-    def forward(self, hidden_states):
-        output = self.apply(hidden_states)
+    def forward(self, input_):
+        output = self.apply(input_)
         size = self.base_layer.qkv_size
         return output[..., :size], output[..., size:]
 

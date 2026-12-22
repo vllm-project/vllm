@@ -49,7 +49,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.dynamic_module import get_transformers_model_class
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
-from .base import Base
+from .base import Base, _ModelBase
 from .fx_utils import trace_tokenwise_head
 
 if TYPE_CHECKING:
@@ -299,16 +299,13 @@ def split_tokenwise_head(head: OutputHead) -> None:
     head.kind = HeadKind.PRE_HEAD
 
 
-class CausalMixin(VllmModelForTextGeneration, Base):
+class _CausalModelMixin(_ModelBase):
     embedding_modules = {"lm_head": "output_embeddings"}
     lm_head: nn.Module
     logits_processor: LogitsProcessor
 
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
-        # Skip VllmModelForTextGeneration.__init__ and call the next class in MRO
-        super(VllmModelForTextGeneration, self).__init__(
-            vllm_config=vllm_config, prefix=prefix
-        )
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
 
         spec = self._head_spec
         self.pre_head: nn.Module | None = None
@@ -468,6 +465,14 @@ class CausalMixin(VllmModelForTextGeneration, Base):
 
         return super().load_weights(auto_load_lm_head_bias(weights)) | lm_head_bias
 
+    def compute_logits(self, hidden_states: "torch.Tensor") -> "torch.Tensor | None":
+        if (opaque_head := self.opaque_head) is None:
+            return self.logits_processor(self.lm_head, hidden_states, self.lm_head.bias)
+        output = opaque_head(inputs_embeds=hidden_states.unsqueeze(0))
+        return output.logits.squeeze(0)
+
+
+class CausalMixin(_CausalModelMixin, Base, VllmModelForTextGeneration):
     def forward(self, *args, **kwargs) -> torch.Tensor | IntermediateTensors:
         output = super().forward(*args, **kwargs)
         if self.pre_head is None or isinstance(output, IntermediateTensors):
@@ -478,9 +483,3 @@ class CausalMixin(VllmModelForTextGeneration, Base):
             buffer[offset : offset + hidden_states.shape[0]].copy_(hidden_states)
         hidden_states = self.pre_head(hidden_states)
         return (hidden_states, *aux) if aux else hidden_states
-
-    def compute_logits(self, hidden_states: "torch.Tensor") -> "torch.Tensor | None":
-        if (opaque_head := self.opaque_head) is None:
-            return self.logits_processor(self.lm_head, hidden_states, self.lm_head.bias)
-        output = opaque_head(inputs_embeds=hidden_states.unsqueeze(0))
-        return output.logits.squeeze(0)

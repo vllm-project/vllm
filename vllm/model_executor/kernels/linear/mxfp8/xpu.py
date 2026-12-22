@@ -32,7 +32,7 @@ class XPUMxFp8LinearKernel(Mxfp8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
     def input_quant_key(self) -> QuantKey | None:

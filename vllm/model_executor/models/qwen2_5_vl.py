@@ -1358,7 +1358,7 @@ class Qwen2_5_VLForConditionalGeneration(
         )
 
         with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.visual = Qwen2_5_VisionTransformer(
+            self.visual: Qwen2_5_VisionTransformer = Qwen2_5_VisionTransformer(
                 vision_config=config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 quant_config=self.quant_config,

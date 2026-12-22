@@ -23,7 +23,7 @@ from vllm.model_executor.model_loader.weight_utils import (
 )
 from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2DecoderLayer,
-    DeepseekV3ForCausalLM,
+    _DeepseekV2ForCausalLMBase,
 )
 
 from .utils import AutoWeightsLoader, maybe_prefix, process_eagle_weight
@@ -191,7 +191,7 @@ class DeepseekV2Model(nn.Module):
         return loaded_params
 
 
-class EagleDeepseekV3ForCausalLM(DeepseekV3ForCausalLM):
+class EagleDeepseekV3ForCausalLM(_DeepseekV2ForCausalLMBase):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         nn.Module.__init__(self)
         assert vllm_config.speculative_config is not None
@@ -223,7 +223,7 @@ class EagleDeepseekV3ForCausalLM(DeepseekV3ForCausalLM):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,

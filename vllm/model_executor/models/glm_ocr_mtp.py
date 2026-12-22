@@ -46,7 +46,7 @@ from .glm4_moe_lite_mtp import (
     Glm4MoeLiteMultiTokenPredictor,
     SharedHead,
 )
-from .interfaces import SupportsPP
+from .interfaces import SupportsPPDraft
 from .utils import (
     get_spec_layer_idx_from_weight_name,
     is_pp_missing_parameter,
@@ -132,7 +132,7 @@ class GlmOcrMultiTokenPredictor(Glm4MoeLiteMultiTokenPredictor):
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
 
-class GlmOcrMTP(nn.Module, SupportsPP):
+class GlmOcrMTP(nn.Module, SupportsPPDraft):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.config = vllm_config.model_config.hf_config.text_config
@@ -151,7 +151,7 @@ class GlmOcrMTP(nn.Module, SupportsPP):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,

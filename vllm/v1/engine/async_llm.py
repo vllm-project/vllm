@@ -1551,16 +1551,16 @@ class AsyncLLM(EngineClient):
         return EngineDeadError()
 
     async def init_weight_transfer_engine(
-        self, request: WeightTransferInitRequest
+        self, init_request: WeightTransferInitRequest
     ) -> None:
         """Initialize weight transfer for RL training.
 
         Args:
-            request: Weight transfer initialization request with backend-specific info
+            init_request: Initialization request with backend-specific info.
 
         """
         await self.collective_rpc(
-            "init_weight_transfer_engine", kwargs={"init_info": request.init_info}
+            "init_weight_transfer_engine", kwargs={"init_info": init_request.init_info}
         )
 
     async def shutdown_weight_transfer_engine(self) -> None:

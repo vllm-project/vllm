@@ -4,7 +4,7 @@ import os
 from collections.abc import Callable
 from concurrent.futures import Future
 from multiprocessing import Lock
-from typing import Any
+from typing import Any, Literal, overload
 
 import torch
 import torch.distributed as dist
@@ -102,7 +102,22 @@ class UniProcExecutor(Executor):
             future.set_exception(e)
         return future
 
-    def execute_model(  # type: ignore[override]
+    @overload
+    def execute_model(
+        self, scheduler_output: SchedulerOutput, non_block: Literal[False] = False
+    ) -> ModelRunnerOutput | None: ...
+
+    @overload
+    def execute_model(
+        self, scheduler_output: SchedulerOutput, non_block: Literal[True] = True
+    ) -> Future[ModelRunnerOutput | None]: ...
+
+    @overload
+    def execute_model(
+        self, scheduler_output: SchedulerOutput, non_block: bool
+    ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]: ...
+
+    def execute_model(
         self, scheduler_output: SchedulerOutput, non_block: bool = False
     ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
         output = self.collective_rpc(
@@ -117,7 +132,22 @@ class UniProcExecutor(Executor):
             output.result()
         return output
 
-    def sample_tokens(  # type: ignore[override]
+    @overload
+    def sample_tokens(
+        self, grammar_output: GrammarOutput | None, non_block: Literal[False] = False
+    ) -> ModelRunnerOutput | None: ...
+
+    @overload
+    def sample_tokens(
+        self, grammar_output: GrammarOutput | None, non_block: Literal[True] = True
+    ) -> Future[ModelRunnerOutput | None]: ...
+
+    @overload
+    def sample_tokens(
+        self, grammar_output: GrammarOutput | None, non_block: bool
+    ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]: ...
+
+    def sample_tokens(
         self, grammar_output: GrammarOutput | None, non_block: bool = False
     ) -> ModelRunnerOutput | None | Future[ModelRunnerOutput | None]:
         return self.collective_rpc(

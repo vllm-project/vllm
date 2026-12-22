@@ -1434,7 +1434,9 @@ class MuseSparkAttention(nn.Module):
         return output
 
 
-class MuseSparkDecoderLayer(nn.Module):
+class _MuseSparkDecoderLayerBase(nn.Module):
+    """Shared target and DSpark layer initialization."""
+
     moe_cls = MuseSparkMoE
 
     def __init__(
@@ -1552,7 +1554,6 @@ class MuseSparkDecoderLayer(nn.Module):
 
         self.is_sequence_parallel = is_sequence_parallel_enabled(vllm_config)
         self.sp_min_tokens = get_trtllm_token_threshold(vllm_config) + 1
-        self.is_sequence_parallel_input = self.is_sequence_parallel
         self.self_attn.is_sequence_parallel_output = self.is_sequence_parallel
         self.self_attn.sp_min_tokens = self.sp_min_tokens
         if self.is_sequence_parallel:
@@ -1576,6 +1577,12 @@ class MuseSparkDecoderLayer(nn.Module):
         else:
             self.add_attn = MuseSparkResidualConnection()
             self.add_ffn = MuseSparkResidualConnection()
+
+
+class MuseSparkDecoderLayer(_MuseSparkDecoderLayerBase):
+    def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__(vllm_config, prefix)
+        self.is_sequence_parallel_input = self.is_sequence_parallel
 
     def forward(
         self,
@@ -1904,12 +1911,13 @@ class MuseSparkModel(LlamaModel):
         hidden_states = self.embed_tokens(input_ids)
         return self.tok_embeddings_norm(hidden_states, out_dtype=self.residual_dtype)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
+        **extra_layer_kwargs: object,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -1942,7 +1950,10 @@ class MuseSparkModel(LlamaModel):
         for idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer], start=self.start_layer
         ):
-            x = layer(positions, x)
+            if extra_layer_kwargs:
+                x = layer(positions, x, **extra_layer_kwargs)
+            else:
+                x = layer(positions, x)
             if (
                 isinstance(x, MuseSparkColumnShardedStream)
                 and idx + 1 in self.aux_hidden_state_layers

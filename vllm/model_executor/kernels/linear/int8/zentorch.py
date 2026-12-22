@@ -40,12 +40,12 @@ class ZentorchInt8LinearKernel(Int8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Int8LinearLayerConfig) -> tuple[bool, str | None]:
-        if c.is_static_input_scheme:
+    def can_implement(cls, config: Int8LinearLayerConfig) -> tuple[bool, str | None]:
+        if config.is_static_input_scheme:
             return False, "requires dynamic activation quantization."
-        if not c.input_symmetric:
+        if not config.input_symmetric:
             return False, "requires symmetric activation quantization."
-        if not c.is_channelwise:
+        if not config.is_channelwise:
             return False, "requires per-channel weight quantization."
         return True, None
 

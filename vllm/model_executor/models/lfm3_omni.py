@@ -135,7 +135,7 @@ class Lfm3OmniMultiModalProcessor(Lfm3VlMultiModalProcessor):
 
     def _postprocess_hf_mm_data(
         self,
-        mm_inputs: Mapping[str, object],
+        mm_data: Mapping[str, object],
         hf_processor_mm_kwargs: Mapping[str, object],
         processed_data: BatchFeature,
     ) -> BatchFeature:

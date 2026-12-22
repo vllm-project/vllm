@@ -34,29 +34,29 @@ class MarlinLinearKernel(MPLinearKernel):
         return 75
 
     @classmethod
-    def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: MPLinearLayerConfig) -> tuple[bool, str | None]:
         # Marlin uses inline PTX, so it can only be compatible with Nvidia
         if not current_platform.is_cuda():
             return False, "Marlin only supported on CUDA"
 
-        if c.act_type.itemsize == 1:
+        if config.act_type.itemsize == 1:
             return False, "Marlin does not support 8-bit activations"
 
-        quant_types = query_marlin_supported_quant_types(c.zero_points)
-        if c.weight_type not in quant_types:
+        quant_types = query_marlin_supported_quant_types(config.zero_points)
+        if config.weight_type not in quant_types:
             return (
                 False,
                 (
-                    f"Quant type ({c.weight_type}) not supported by"
+                    f"Quant type ({config.weight_type}) not supported by"
                     f" Marlin, supported types are: {quant_types}"
                 ),
             )
 
-        if c.group_size not in MARLIN_SUPPORTED_GROUP_SIZES:
+        if config.group_size not in MARLIN_SUPPORTED_GROUP_SIZES:
             return (
                 False,
                 (
-                    f"Group size ({c.group_size}) not supported by "
+                    f"Group size ({config.group_size}) not supported by "
                     "Marlin, supported group sizes are: "
                     f"{MARLIN_SUPPORTED_GROUP_SIZES}"
                 ),
@@ -64,13 +64,13 @@ class MarlinLinearKernel(MPLinearKernel):
 
         # A group straddling TP ranks cannot be fixed by padding.
         if (
-            c.group_size != -1
-            and c.group_size < c.full_weight_shape[0]
-            and c.partition_weight_shape[0] % c.group_size != 0
+            config.group_size != -1
+            and config.group_size < config.full_weight_shape[0]
+            and config.partition_weight_shape[0] % config.group_size != 0
         ):
             return False, (
-                f"in_features per partition {c.partition_weight_shape[0]} is "
-                f"not divisible by group_size = {c.group_size}."
+                f"in_features per partition {config.partition_weight_shape[0]} is "
+                f"not divisible by group_size = {config.group_size}."
             )
 
         # Tile misalignment is fixed by zero-padding at weight prep.

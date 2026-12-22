@@ -65,8 +65,8 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
-        del c
+    def can_implement(cls, config: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+        del config
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:

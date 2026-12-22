@@ -21,7 +21,7 @@ from vllm.model_executor.models.interfaces import (
     LocalArgmaxMixin,
     MultiModalEmbeddings,
     SupportsMultiModal,
-    SupportsPP,
+    SupportsPPDraft,
     _require_is_multimodal,
 )
 from vllm.model_executor.models.qwen3_next import QwenNextMixtureOfExperts
@@ -170,7 +170,7 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
-class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
+class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPPDraft):
     def process_weights_after_loading(self) -> None:
         initialize_specialized_decode(self)
 
@@ -238,7 +238,7 @@ class Qwen3_5MTP(LocalArgmaxMixin, nn.Module, SupportsMultiModal, SupportsPP):
 
         return inputs_embeds
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,

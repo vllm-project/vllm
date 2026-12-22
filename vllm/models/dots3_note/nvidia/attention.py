@@ -274,8 +274,8 @@ class Dots3NoteFlashAttnPrefillBackend(FlashAttnPrefillBackend):
     """FA3 varlen prefill for the NOTE SWA MLA dimensions."""
 
     @classmethod
-    def supports_mla_dimensions(cls, dims: MLADimensions) -> bool:
-        return dims == MLADimensions(
+    def supports_mla_dimensions(cls, mla_dimensions: MLADimensions) -> bool:
+        return mla_dimensions == MLADimensions(
             qk_nope_head_dim=192,
             qk_rope_head_dim=64,
             v_head_dim=128,
@@ -744,13 +744,13 @@ class Dots3NotePaddedSparseImpl(FlashAttnMLASparseImpl):
             skip_scale=skip_scale,
         )
 
-    def forward_mha(  # type: ignore[override]
+    def forward_mha(
         self,
         q: torch.Tensor,
         kv_c_normed: torch.Tensor,
         k_pe: torch.Tensor,
         kv_c_and_k_pe_cache: torch.Tensor,
-        attn_metadata: FlashAttnMLASparseMetadata,
+        attn_metadata: MLACommonMetadata,
         k_scale: torch.Tensor,
         output: torch.Tensor,
         output_scale: torch.Tensor | None = None,

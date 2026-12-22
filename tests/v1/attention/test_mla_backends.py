@@ -36,6 +36,7 @@ from vllm.model_executor.layers.attention.mla_attention import (
     build_mla_chunked_context_metadata,
 )
 from vllm.model_executor.layers.attention.sparse_mla_attention import _use_masked_mha
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
@@ -1274,24 +1275,15 @@ class MockSparseMLAAttentionLayer:
         return output
 
 
-class MockMLAAttentionLayer(MLAAttention):
+class MockMLAAttentionLayer(torch.nn.Module, AttentionLayerBase[MLAAttentionImpl]):
     """A mock MLA attention layer for testing.
 
     This replicates the forward_impl logic from MLAAttention to allow
     testing MLA backends without the full layer infrastructure.
 
-    Subclasses MLAAttention so that backends that filter
-    `static_forward_context` by `isinstance(layer, MLAAttention)` (e.g.
-    FlashInfer prefill, which reads sm_scale through that filter) see the
-    mock as a real MLA layer. MLAAttention.__init__ is intentionally
-    skipped — it would create its own impl/prefill_backend and self-register
-    in static_forward_context, which fights what the test sets up below.
+    Registers the supplied implementation through the same attention-layer
+    interface used by model layers. Tests control construction and registration.
     """
-
-    # AttentionLayerBase declares ``impl`` as the dense AttentionImpl; an MLA
-    # layer holds an MLAAttentionImpl (vLLM's own MLAAttention.__init__ ignores
-    # the same mismatch).
-    impl: MLAAttentionImpl
 
     def __init__(
         self,
@@ -1307,8 +1299,8 @@ class MockMLAAttentionLayer(MLAAttention):
         q_scale: float,
         k_scale: float,
     ):
-        torch.nn.Module.__init__(self)
-        self.impl = impl
+        super().__init__()
+        self.impl: MLAAttentionImpl = impl
         self.kv_cache_dtype = kv_cache_dtype
         self.num_heads = num_heads
         self.qk_nope_head_dim = qk_nope_head_dim
@@ -1353,8 +1345,7 @@ class MockMLAAttentionLayer(MLAAttention):
     def get_kv_cache_config(self, vllm_config):
         raise NotImplementedError
 
-    # test replica takes only the arguments the test passes
-    def forward_impl(  # type: ignore[override]
+    def forward_with_metadata(
         self,
         q: torch.Tensor,
         kv_c: torch.Tensor,
@@ -1553,7 +1544,7 @@ def test_mock_mla_dcp_fp8_decode_gathers_quantized_query(
         num_prefills = 0
         slot_mapping = torch.empty(0, dtype=torch.long, device=device)
 
-    layer.forward_impl(q, kv_c, k_pe, kv_cache, _AttnMeta(), output)
+    layer.forward_with_metadata(q, kv_c, k_pe, kv_cache, _AttnMeta(), output)
 
     assert fake_group.calls == 1
     assert fake_group.input_dtype == current_platform.fp8_dtype()
@@ -2203,7 +2194,7 @@ def run_attention_backend(
         )
 
         # Run forward pass
-        output = mock_layer.forward_impl(
+        output = mock_layer.forward_with_metadata(
             query, kv_c, k_pe, kv_cache, attn_metadata, output
         )
 

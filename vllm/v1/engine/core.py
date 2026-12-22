@@ -235,7 +235,8 @@ class EngineCore:
         # to eliminate pipeline bubbles.
         self.batch_queue_size = vllm_config.max_concurrent_batches
         self.batch_queue: (
-            deque[tuple[Future[ModelRunnerOutput], SchedulerOutput, Future[Any]]] | None
+            deque[tuple[Future[ModelRunnerOutput | None], SchedulerOutput, Future[Any]]]
+            | None
         ) = None
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
@@ -716,6 +717,8 @@ class EngineCore:
             model_output = self._wait_for_output(future)
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+                if model_output is None:
+                    raise RuntimeError("Sampling returned no model output")
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
@@ -798,7 +801,7 @@ class EngineCore:
 
             if self.is_pooling_model or not model_executed:
                 # No sampling required (no requests scheduled).
-                future = cast(Future[ModelRunnerOutput], exec_future)
+                future = exec_future
             else:
                 if not scheduler_output.pending_structured_output_tokens:
                     if scheduler_output.has_structured_output_spec_decode:

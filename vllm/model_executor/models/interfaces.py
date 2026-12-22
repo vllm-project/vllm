@@ -24,6 +24,7 @@ from typing import (
     Protocol,
     Self,
     TypeAlias,
+    TypeGuard,
     overload,
     runtime_checkable,
 )
@@ -880,6 +881,23 @@ class SupportsPP(Protocol):
         ...
 
 
+class SupportsPPDraft(Protocol):
+    """A drafter that runs on the last stage of a pipelined target."""
+
+    supports_pp: ClassVar[Literal[True]] = True
+
+    def forward(
+        self,
+        input_ids: Tensor,
+        positions: Tensor,
+        hidden_states: Tensor,
+        *,
+        intermediate_tensors: "IntermediateTensors | None" = None,
+    ) -> "Tensor | IntermediateTensors":
+        """Accept target hidden states supplied by the speculator."""
+        ...
+
+
 # We can't use runtime_checkable with ClassVar for issubclass checks
 # so we need to treat the class as an instance and use isinstance instead
 @runtime_checkable
@@ -898,16 +916,18 @@ class _SupportsPPType(Protocol):
 
 
 @overload
-def supports_pp(model: type[object]) -> TypeIs[type[SupportsPP]]: ...
+def supports_pp(
+    model: type[object],
+) -> TypeGuard[type[SupportsPP | SupportsPPDraft]]: ...
 
 
 @overload
-def supports_pp(model: object) -> TypeIs[SupportsPP]: ...
+def supports_pp(model: object) -> TypeGuard[SupportsPP | SupportsPPDraft]: ...
 
 
 def supports_pp(
     model: type[object] | object,
-) -> bool | TypeIs[type[SupportsPP]] | TypeIs[SupportsPP]:
+) -> bool:
     supports_attributes = _supports_pp_attributes(model)
     supports_inspect = _supports_pp_inspect(model)
 
@@ -943,9 +963,13 @@ def supports_pp(
 
 def _supports_pp_attributes(model: type[object] | object) -> bool:
     if isinstance(model, type):
-        return SupportsPP in model.__mro__ or isinstance(model, _SupportsPPType)
+        return (
+            SupportsPP in model.__mro__
+            or SupportsPPDraft in model.__mro__
+            or isinstance(model, _SupportsPPType)
+        )
 
-    return isinstance(model, SupportsPP)
+    return isinstance(model, SupportsPP) or SupportsPPDraft in type(model).__mro__
 
 
 def _supports_pp_inspect(model: type[object] | object) -> bool:

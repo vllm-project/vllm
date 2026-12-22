@@ -59,7 +59,7 @@ from .glm4_moe_lite import (
     Glm4MoeLite,
     Glm4MoeLiteDecoderLayer,
 )
-from .interfaces import SupportsPP
+from .interfaces import SupportsPPDraft
 from .utils import (
     extract_layer_index,
     get_fused_shared_expert_layers,
@@ -222,7 +222,7 @@ class Glm4MoeLiteMultiTokenPredictor(nn.Module):
         return logits
 
 
-class Glm4MoeLiteMTP(nn.Module, SupportsPP, Glm4MixtureOfExperts):
+class Glm4MoeLiteMTP(nn.Module, SupportsPPDraft, Glm4MixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.config = vllm_config.model_config.hf_config
@@ -255,7 +255,7 @@ class Glm4MoeLiteMTP(nn.Module, SupportsPP, Glm4MixtureOfExperts):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,

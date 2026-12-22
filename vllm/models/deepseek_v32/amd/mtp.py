@@ -29,7 +29,7 @@ from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2MoE,
     get_spec_layer_idx_from_weight_name,
 )
-from vllm.model_executor.models.interfaces import SupportsPP
+from vllm.model_executor.models.interfaces import SupportsPPDraft
 from vllm.model_executor.models.utils import (
     extract_layer_index,
     get_fused_shared_expert_layers,
@@ -191,7 +191,7 @@ class DeepseekV32MultiTokenPredictor(nn.Module):
         return self.logits_processor.get_top_tokens(head, hidden_states)
 
 
-class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
+class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPPDraft):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.config = vllm_config.model_config.hf_config
@@ -226,7 +226,7 @@ class DeepseekV32MTP(nn.Module, DeepseekV2MixtureOfExperts, SupportsPP):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def forward(  # type: ignore[override]
+    def forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,

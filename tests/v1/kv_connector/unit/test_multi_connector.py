@@ -120,7 +120,7 @@ class MockConnector(KVConnectorBase_V1):
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         return (0, False)
 
-    def update_state_after_alloc(self, request, blocks, num_tokens) -> None:
+    def update_state_after_alloc(self, request, blocks, num_external_tokens) -> None:
         pass
 
 
@@ -156,7 +156,7 @@ class MockHMAConnector(KVConnectorBase_V1, SupportsHMA):
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         return (0, False)
 
-    def update_state_after_alloc(self, request, blocks, num_tokens) -> None:
+    def update_state_after_alloc(self, request, blocks, num_external_tokens) -> None:
         pass
 
     def request_finished_all_groups(self, request, block_ids):

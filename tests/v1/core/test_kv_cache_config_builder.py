@@ -269,7 +269,9 @@ class TestBytesPerBlockProbe:
         from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 
         class PerGroupAllocationBuilder(DefaultKVCacheConfigBuilder):
-            def get_kv_cache_config_from_groups(self, vllm_config, groups, num_blocks):
+            def get_kv_cache_config_from_groups(
+                self, vllm_config, kv_cache_groups, num_blocks
+            ):
                 tensors = [
                     KVCacheTensor(
                         size=page * num_blocks,
@@ -277,11 +279,11 @@ class TestBytesPerBlockProbe:
                         layer_stride=page * num_blocks,
                         block_stride=page,
                     )
-                    for group, page in zip(groups, (64, 32))
+                    for group, page in zip(kv_cache_groups, (64, 32))
                 ]
-                return KVCacheConfig(num_blocks, tensors, groups)
+                return KVCacheConfig(num_blocks, tensors, kv_cache_groups)
 
-            def _get_pool_bytes_per_block(self, vllm_config, groups):
+            def _get_pool_bytes_per_block(self, vllm_config, kv_cache_groups):
                 return 64 + 32 if declares_pool_bytes else None
 
         vc = _make_vllm_config()

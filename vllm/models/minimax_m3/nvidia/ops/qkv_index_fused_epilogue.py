@@ -838,12 +838,12 @@ class _QkvIndexFusedEpilogueJit(
         # a layer's keys differ only in the tile config, picked per batch size
         return [self.CompileKey(cta_group=cg, **fields) for cg in (1, 2)]
 
-    def warmup_inputs(self, key: CompileKey) -> tuple:
+    def warmup_inputs(self, compile_key: CompileKey) -> tuple:
         M = cute.sym_int()
         N = cute.sym_int()
         K = cute.sym_int()
         P = cute.sym_int()
-        slot_bytes = key.block_size * (HEAD_DIM // 2 + HEAD_DIM // 16)
+        slot_bytes = compile_key.block_size * (HEAD_DIM // 2 + HEAD_DIM // 16)
 
         A = make_fake_tensor(
             Float8E4M3FN, (M, K), (cute.sym_int64(divisibility=16), 1), assumed_align=16
@@ -857,10 +857,10 @@ class _QkvIndexFusedEpilogueJit(
         SFB = make_fake_tensor(
             Float8E8M0FNU, (cute.sym_int(divisibility=512),), (1,), assumed_align=16
         )
-        q_cols = 16 * key.nkv * HEAD_DIM
+        q_cols = 16 * compile_key.nkv * HEAD_DIM
         Q = (
             make_fake_tensor(BFloat16, (M, q_cols), (q_cols, 1), assumed_align=32)
-            if key.has_q
+            if compile_key.has_q
             else None
         )
         WQ, WK, WIQ, WIK = (
@@ -873,7 +873,7 @@ class _QkvIndexFusedEpilogueJit(
         # may exceed int32, and cross-layer layouts space pages wider than a page
         KVC = make_fake_tensor(
             Uint8,
-            (cute.sym_int(), 2 * key.nkv * slot_bytes),
+            (cute.sym_int(), 2 * compile_key.nkv * slot_bytes),
             (cute.sym_int64(divisibility=32), 1),
             assumed_align=32,
         )
@@ -887,13 +887,13 @@ class _QkvIndexFusedEpilogueJit(
         IDX_SLOT = make_fake_tensor(Int64, (M,), (1,), assumed_align=16)
         IQFP8 = make_fake_tensor(
             Float8E4M3FN,
-            (M, key.nkv * HEAD_DIM),
-            (key.nkv * HEAD_DIM, 1),
+            (M, compile_key.nkv * HEAD_DIM),
+            (compile_key.nkv * HEAD_DIM, 1),
             assumed_align=32,
         )
         QFP8 = (
             make_fake_tensor(Float8E4M3FN, (M, q_cols), (q_cols, 1), assumed_align=32)
-            if key.has_qfp8
+            if compile_key.has_qfp8
             else None
         )
 

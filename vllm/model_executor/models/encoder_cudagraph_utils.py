@@ -3,7 +3,7 @@
 """Reusable implementations of the `SupportsEncoderCudaGraph` protocol."""
 
 from collections.abc import Hashable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -32,7 +32,12 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
     method itself.
     """
 
-    visual: Any
+    if TYPE_CHECKING:
+        # Model constructors may assign the tower or expose an alias to it.
+        @property
+        def visual(self) -> Any: ...
+    else:
+        visual: Any
 
     def get_input_modality(self, mm_kwargs: dict[str, Any]) -> str:
         if "image_grid_thw" in mm_kwargs:
@@ -172,11 +177,11 @@ class Qwen2VLEncoderCudaGraphMixin(SupportsEncoderCudaGraph):
 
     def encoder_cudagraph_forward(
         self,
-        inputs: dict[str, torch.Tensor],
+        values: dict[str, torch.Tensor],
         path: str = "default",
     ) -> torch.Tensor:
-        pixel_values = inputs.pop("pixel_values")
-        return self.visual(pixel_values, None, encoder_metadata=inputs)
+        pixel_values = values.pop("pixel_values")
+        return self.visual(pixel_values, None, encoder_metadata=values)
 
     def encoder_eager_forward(
         self,

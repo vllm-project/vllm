@@ -809,7 +809,7 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
     """Failed initialization must release shared or private registrations."""
 
     class Backend(CUDAHiSparseBackend):
-        def prepare_kv_cache_views(self, *args):
+        def prepare_kv_cache_views(self, kv_cache_config, kv_caches, forward_context):
             if failure_phase == "views":
                 raise RuntimeError("initialization failed")
 

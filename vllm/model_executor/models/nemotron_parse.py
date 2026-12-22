@@ -84,8 +84,8 @@ class BartScaledWordEmbedding(VocabParallelEmbedding):
         super().__init__(num_embeddings, embedding_dim)
         self.embed_scale = embed_scale
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return super().forward(input_ids) * self.embed_scale
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        return super().forward(input_) * self.embed_scale
 
 
 class BartDecoderLayer(nn.Module):

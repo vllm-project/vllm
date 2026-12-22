@@ -45,7 +45,7 @@ from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.model_executor.layers.attention.mla_attention import MLAAttention
+    from vllm.model_executor.layers.attention.mla_attention import MLAAttentionBase
 
 logger = init_logger(__name__)
 
@@ -57,7 +57,7 @@ DcpShardQPlanner = Callable[
 ]
 
 
-def _token_bytes(spec: KVCacheSpec, mla_layer: "MLAAttention") -> tuple[int, int]:
+def _token_bytes(spec: KVCacheSpec, mla_layer: "MLAAttentionBase") -> tuple[int, int]:
     """(MLA, indexer) cache bytes per token of a layer DCP ShardQ can gather,
     or (0, 0): one-byte MLA entries in blocks of whole pages, and an indexer."""
     index_bytes = mla_layer.shardq_index_entry_bytes
@@ -114,7 +114,7 @@ def _workspace(nbytes: int, device: torch.device) -> _Workspace:
 _dcp_path_warmed_up = False
 
 
-def reserve_dcp_shardq(mla_layer: "MLAAttention", device: torch.device) -> None:
+def reserve_dcp_shardq(mla_layer: "MLAAttentionBase", device: torch.device) -> None:
     """In the memory profile run: allocate the workspace (symmetric memory is
     non-torch memory), and run one full step of the DCP path's query gather
     and combine. DCP ShardQ takes most prefill steps off that path, so its
@@ -384,7 +384,7 @@ def build_dcp_shardq_context(
 
 
 def make_dcp_shardq_planner(
-    spec: KVCacheSpec, mla_layer: "MLAAttention", device: torch.device
+    spec: KVCacheSpec, mla_layer: "MLAAttentionBase", device: torch.device
 ) -> DcpShardQPlanner | None:
     """The step planner of a sparse MLA metadata builder under DCP, or None
     when DCP ShardQ cannot gather the layer's caches."""

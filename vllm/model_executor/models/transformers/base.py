@@ -169,12 +169,10 @@ class PreTrainedModelClasses(NamedTuple):
     """Modality -> encoder class, for each modality that has one."""
 
 
-class Base(
+class _ModelBase(
     nn.Module,
-    VllmModel,
     SupportsQuant,
     SupportsLoRA,
-    SupportsPP,
     SupportsEagle,
     SupportsEagle3,
     EagleModelMixin,
@@ -995,7 +993,10 @@ class Base(
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.get_input_embeddings()(input_ids)
 
-    def forward(
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        return False
+
+    def _forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -1242,3 +1243,17 @@ class Base(
     def get_eagle3_default_aux_hidden_state_layers(self) -> tuple[int, ...]:
         num_layers = self.text_config.num_hidden_layers
         return (2, num_layers // 2, num_layers - 3)
+
+
+class Base(_ModelBase, VllmModel, SupportsPP):
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor | IntermediateTensors:
+        return self._forward(
+            input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+        )

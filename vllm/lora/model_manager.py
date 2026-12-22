@@ -1500,15 +1500,15 @@ class LoRAModelManager:
 class LRUCacheLoRAModelManager(LoRAModelManager):
     """A model manager that manages multiple LoRAs with LRU cache."""
 
-    def add_adapter(self, lora: LoRAModel) -> bool:
+    def add_adapter(self, adapter: LoRAModel) -> bool:
         """Add a LoRAModel to the manager."""
-        logger.debug("Adding lora. Model id: %d, int id: %d", lora.id, lora.id)
-        if lora.id not in self._registered_adapters:
-            self._add_adapter(lora)
+        logger.debug("Adding lora. Model id: %d, int id: %d", adapter.id, adapter.id)
+        if adapter.id not in self._registered_adapters:
+            self._add_adapter(adapter)
             was_added = True
         else:
             # We always touch to update the LRU cache order
-            self._registered_adapters.touch(lora.id)
+            self._registered_adapters.touch(adapter.id)
             was_added = False
         return was_added
 

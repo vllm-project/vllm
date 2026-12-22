@@ -18,8 +18,8 @@ from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.models.deepseek_v2 import (
     DeepseekV2DecoderLayer,
-    DeepseekV2Model,
     DeepseekV2MoE,
+    _DeepseekV2ModelBase,
 )
 from vllm.model_executor.models.mistral_large_3 import MistralLarge3ForCausalLM
 
@@ -46,7 +46,7 @@ else:
 
 
 @support_torch_compile
-class EagleMistralLarge3Model(DeepseekV2Model):
+class EagleMistralLarge3Model(_DeepseekV2ModelBase):
     def __init__(
         self, *, vllm_config: VllmConfig, prefix: str = "", start_layer_id: int = 0
     ):
@@ -123,7 +123,7 @@ class EagleMistralLarge3Model(DeepseekV2Model):
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
         inputs_embeds = self.fc(torch.cat((inputs_embeds, hidden_states), dim=-1))
-        output = super().forward(
+        output = self._forward(
             input_ids, positions, intermediate_tensors=None, inputs_embeds=inputs_embeds
         )
         assert isinstance(output, torch.Tensor)

@@ -217,7 +217,7 @@ def test_manager_checks_target_varlen_cudagraph_bound(
             if bound is not None:
 
                 @classmethod
-                def get_varlen_cudagraph_max_query_len(cls, *_args):
+                def get_varlen_cudagraph_max_query_len(cls, vllm_config, kv_cache_spec):
                     return bound
 
         backend = type(

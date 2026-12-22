@@ -290,7 +290,7 @@ class MockOffloadingSpec(OffloadingSpec):
     def get_manager(self, offloading_parent) -> OffloadingManager:
         return self.manager
 
-    def get_worker(self, _: CanonicalKVCaches) -> OffloadingWorker:
+    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
         return self.handler
 
     def complete_transfers(self):

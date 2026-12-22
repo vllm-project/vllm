@@ -76,7 +76,7 @@ class CandidatePagePlanKernel(VllmCuTeDSLJitKernel[tuple[int, int]]):
     ) -> list[tuple[int, int]]:
         return [(page_size, sparse_block_size)]
 
-    def warmup_inputs(self, key: tuple[int, int]) -> tuple[Any, ...]:
+    def warmup_inputs(self, compile_key: tuple[int, int]) -> tuple[Any, ...]:
         def matrix(dtype):
             return make_fake_tensor(
                 dtype,
@@ -447,7 +447,7 @@ class CandidatePagedLogitsKernel(
             )
         ]
 
-    def warmup_inputs(self, key: CompileKey) -> tuple[Any, ...]:
+    def warmup_inputs(self, compile_key: CompileKey) -> tuple[Any, ...]:
         rows, width = cute.sym_int(), cute.sym_int(divisibility=64)
         return (
             make_fake_tensor(
@@ -460,7 +460,7 @@ class CandidatePagedLogitsKernel(
                 Int32,
                 (cute.sym_int64(),),
                 (1,),
-                assumed_align=16 if key.aligned_cache else 4,
+                assumed_align=16 if compile_key.aligned_cache else 4,
             ),
             make_fake_tensor(Float32, (rows, 32), (cute.sym_int(), 1), assumed_align=4),
             make_fake_tensor(

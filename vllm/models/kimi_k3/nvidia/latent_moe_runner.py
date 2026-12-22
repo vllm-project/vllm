@@ -18,7 +18,11 @@ from vllm.distributed.device_communicators.nvlink_fabric import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner, _unpack
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
+    MoERunner,
+    NativeMoERouting,
+    _unpack,
+)
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.platforms import current_platform
@@ -57,7 +61,7 @@ class LatentTailTier(IntEnum):
     COLUMN_PARALLEL = 2
 
 
-class LatentMoERunner(MoERunner):
+class LatentMoERunner(MoERunner[NativeMoERouting]):
     """MoE runner for latent MoE with a replicated routed up-projection.
 
     The fused path (tp>1, un-reduced combine output, shared expert, no SP)
@@ -314,7 +318,7 @@ class LatentMoERunner(MoERunner):
             shared_output, trunc_size, output_is_reduced=False
         )
 
-    def forward(
+    def _forward_latent(
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
@@ -325,9 +329,11 @@ class LatentMoERunner(MoERunner):
             return self._fused_forward(
                 hidden_states, router_logits, input_ids, shared_experts_input
             )
-        return super().forward(
+        return super()._forward_native(
             hidden_states, router_logits, input_ids, shared_experts_input
         )
+
+    _forward_dispatch = _forward_latent
 
     def _fused_forward(
         self,

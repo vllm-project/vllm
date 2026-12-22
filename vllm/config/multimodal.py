@@ -274,7 +274,7 @@ class MultiModalDummyOptions(dict[str, BaseDummyOptions]):
     [`BaseDummyOptions`][vllm.config.multimodal.BaseDummyOptions].
     """
 
-    @overload  # type: ignore[override]
+    @overload
     def get(self, key: Literal["image"], /) -> ImageDummyOptions | None: ...
 
     @overload
@@ -293,12 +293,15 @@ class MultiModalDummyOptions(dict[str, BaseDummyOptions]):
     def get(self, key: Literal["audio"], default: _T, /) -> AudioDummyOptions | _T: ...
 
     @overload
-    def get(self, key: str, /) -> BaseDummyOptions | None: ...
+    def get(self, key: object, default: None = None, /) -> BaseDummyOptions | None: ...
 
     @overload
-    def get(self, key: str, default: _T, /) -> BaseDummyOptions | _T: ...
+    def get(self, key: object, default: BaseDummyOptions, /) -> BaseDummyOptions: ...
 
-    def get(self, key: str, default: object = None, /) -> object:
+    @overload
+    def get(self, key: object, default: _T, /) -> BaseDummyOptions | _T: ...
+
+    def get(self, key: object, default: object = None, /) -> object:
         return super().get(key, default)
 
     @classmethod

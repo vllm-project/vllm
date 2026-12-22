@@ -20,9 +20,10 @@ import warnings
 from collections.abc import Callable, Iterable, MutableMapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack, contextmanager
-from multiprocessing import Process, get_context
+from multiprocessing import get_context
+from multiprocessing.process import BaseProcess
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
 import anthropic
 import cloudpickle
@@ -189,7 +190,10 @@ def _run_in_new_process_group(
     child_process_fxn(env_dict, model, vllm_serve_args)
 
 
-class RemoteVLLMServer:
+_ServerProcessT = TypeVar("_ServerProcessT", bound=subprocess.Popen | BaseProcess)
+
+
+class RemoteVLLMServer(Generic[_ServerProcessT]):
     """Base class for launching vLLM server subprocesses for testing.
 
     Subclasses must override `_create_cli_subcommand` and
@@ -202,7 +206,7 @@ class RemoteVLLMServer:
     _cleanup_hooks_registered = False
     _signal_hooks_registered = False
     _previous_signal_handlers: dict[int, Any] = {}
-    proc: subprocess.Popen
+    proc: _ServerProcessT
 
     def _create_cli_subcommand(self):
         """Return a CLISubcommand instance used to parse CLI args."""
@@ -387,52 +391,7 @@ class RemoteVLLMServer:
             raise SystemExit(128 + signum)
 
     def _terminate_process_tree(self) -> None:
-        """Kill the server process tree without waiting for GPU memory release.
-
-        Split out from `_shutdown` so that `shutdown_many` can run this
-        phase in parallel for sibling servers and then wait for GPU memory
-        release once at the end.
-        """
-        pid = self.proc.pid
-
-        # Get the process group ID. Because we used
-        # start_new_session=True the pgid equals the server's pid.
-        try:
-            pgid = os.getpgid(pid)
-        except (ProcessLookupError, OSError):
-            pgid = None
-
-        # Phase 1: graceful SIGTERM to the root process
-        with contextlib.suppress(ProcessLookupError, OSError):
-            self.proc.terminate()
-            print(f"[RemoteOpenAIServer] Sent SIGTERM to process {pid}")
-
-        try:
-            self.proc.wait(timeout=self._get_process_termination_timeout())
-            print(f"[RemoteOpenAIServer] Server {pid} terminated gracefully")
-        except subprocess.TimeoutExpired:
-            # Phase 2: SIGKILL the entire process group
-            print(
-                f"[RemoteOpenAIServer] Server {pid} did not respond "
-                "to SIGTERM, sending SIGKILL to process group"
-            )
-            if pgid is not None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    os.killpg(pgid, signal.SIGKILL)
-            else:
-                self.proc.kill()
-
-            try:
-                self.proc.wait(timeout=10)
-                print(f"[RemoteOpenAIServer] Server {pid} killed")
-            except subprocess.TimeoutExpired:
-                pass
-
-        # After killing the root process, ensure all children in the
-        # process group (e.g. EngineCore workers) are also dead.
-        # On ROCm especially, surviving children hold GPU contexts and
-        # prevent VRAM from being reclaimed by the driver.
-        self._kill_process_group_survivors(pgid)
+        raise NotImplementedError
 
     @classmethod
     def shutdown_many(cls, servers: Sequence["RemoteVLLMServer"]) -> None:
@@ -665,8 +624,7 @@ class RemoteVLLMServer:
         )
 
     def _poll(self) -> int | None:
-        """Subclasses override this method to customize process polling."""
-        return self.proc.poll()
+        raise NotImplementedError
 
     def _wait_for_server(self, *, url: str, timeout: float):
         # run health check
@@ -743,9 +701,60 @@ class RemoteVLLMServer:
         )
 
 
-class RemoteOpenAIServer(RemoteVLLMServer):
-    """Launches `vllm serve` for testing OpenAI-compatible endpoints."""
+class _RemotePopenServer(RemoteVLLMServer[subprocess.Popen]):
+    def _poll(self) -> int | None:
+        return self.proc.poll()
 
+    def _terminate_process_tree(self) -> None:
+        """Kill the server process tree without waiting for GPU memory release.
+
+        Split out from `_shutdown` so that `shutdown_many` can run this
+        phase in parallel for sibling servers and then wait for GPU memory
+        release once at the end.
+        """
+        pid = self.proc.pid
+
+        # Get the process group ID. Because we used
+        # start_new_session=True the pgid equals the server's pid.
+        try:
+            pgid = os.getpgid(pid)
+        except (ProcessLookupError, OSError):
+            pgid = None
+
+        # Phase 1: graceful SIGTERM to the root process
+        with contextlib.suppress(ProcessLookupError, OSError):
+            self.proc.terminate()
+            print(f"[RemoteOpenAIServer] Sent SIGTERM to process {pid}")
+
+        try:
+            self.proc.wait(timeout=self._get_process_termination_timeout())
+            print(f"[RemoteOpenAIServer] Server {pid} terminated gracefully")
+        except subprocess.TimeoutExpired:
+            # Phase 2: SIGKILL the entire process group
+            print(
+                f"[RemoteOpenAIServer] Server {pid} did not respond "
+                "to SIGTERM, sending SIGKILL to process group"
+            )
+            if pgid is not None:
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(pgid, signal.SIGKILL)
+            else:
+                self.proc.kill()
+
+            try:
+                self.proc.wait(timeout=10)
+                print(f"[RemoteOpenAIServer] Server {pid} killed")
+            except subprocess.TimeoutExpired:
+                pass
+
+        # After killing the root process, ensure all children in the
+        # process group (e.g. EngineCore workers) are also dead.
+        # On ROCm especially, surviving children hold GPU contexts and
+        # prevent VRAM from being reclaimed by the driver.
+        self._kill_process_group_survivors(pgid)
+
+
+class _RemoteOpenAIServerBase(RemoteVLLMServer[_ServerProcessT]):
     def _get_process_termination_timeout(self) -> float:
         engine_timeout = get_engine_process_shutdown_timeout(
             self._request_shutdown_timeout,
@@ -756,6 +765,10 @@ class RemoteOpenAIServer(RemoteVLLMServer):
 
     def _create_cli_subcommand(self):
         return ServeSubcommand()
+
+
+class RemoteOpenAIServer(_RemoteOpenAIServerBase[subprocess.Popen], _RemotePopenServer):
+    """Launches `vllm serve` for testing OpenAI-compatible endpoints."""
 
     def _start_server(
         self, model: str, vllm_serve_args: list[str], env_dict: dict[str, str] | None
@@ -781,7 +794,7 @@ class RemoteOpenAIServer(RemoteVLLMServer):
         )
 
 
-class RemoteLaunchRenderServer(RemoteVLLMServer):
+class RemoteLaunchRenderServer(_RemotePopenServer):
     """Launches `vllm launch render` for GPU-less serving tests."""
 
     def _create_cli_subcommand(self):
@@ -840,7 +853,7 @@ def find_server_process(server: RemoteVLLMServer, process_name: str) -> psutil.P
     return processes[0]
 
 
-class RemoteOpenAIServerCustom(RemoteOpenAIServer):
+class RemoteOpenAIServerCustom(_RemoteOpenAIServerBase[BaseProcess]):
     """Launch test server with custom child process."""
 
     def _start_server(
@@ -848,7 +861,7 @@ class RemoteOpenAIServerCustom(RemoteOpenAIServer):
     ) -> None:
         method = "spawn" if requires_spawn_multiprocessing() else "fork"
         ctx = get_context(method)
-        self.proc: Process = cast(Any, ctx).Process(
+        self.proc = cast(Any, ctx).Process(
             target=_run_in_new_process_group,
             args=(self.child_process_fxn, env_dict, model, vllm_serve_args),
         )

@@ -92,7 +92,8 @@ class PerTensorTorchFp8LinearKernel(TorchFp8LinearKernel):
     backend = "torch"
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        c = config
         per_tensor_activation_scales = (
             c.activation_quant_key.scale.group_shape.is_per_tensor()
         )
@@ -152,13 +153,15 @@ class RowWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
         per_tensor_activation_scales = (
-            c.activation_quant_key.scale.group_shape.is_per_tensor()
+            config.activation_quant_key.scale.group_shape.is_per_tensor()
         )
-        per_tensor_weight_scales = c.weight_quant_key.scale.group_shape.is_per_tensor()
+        per_tensor_weight_scales = (
+            config.weight_quant_key.scale.group_shape.is_per_tensor()
+        )
 
-        if c.out_dtype == torch.float16 and current_platform.is_rocm():
+        if config.out_dtype == torch.float16 and current_platform.is_rocm():
             # hipblaslt rowwise _scaled_mm only supports BFloat16
             return False, "supports BFloat16 output data type only on ROCm."
 
@@ -218,7 +221,8 @@ class ChannelWiseTorchFp8LinearKernel(TorchFp8LinearKernel):
     backend = "torch"
 
     @classmethod
-    def can_implement(cls, c: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Fp8LinearLayerConfig) -> tuple[bool, str | None]:
+        c = config
         per_tensor_activation_scales = (
             c.activation_quant_key.scale.group_shape.is_per_tensor()
         )

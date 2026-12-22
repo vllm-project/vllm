@@ -29,7 +29,7 @@ class CPUInt8LinearKernel(Int8LinearKernel):
         return True, None
 
     @classmethod
-    def can_implement(cls, c: Int8LinearLayerConfig) -> tuple[bool, str | None]:
+    def can_implement(cls, config: Int8LinearLayerConfig) -> tuple[bool, str | None]:
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
