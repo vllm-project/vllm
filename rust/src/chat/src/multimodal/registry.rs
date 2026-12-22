@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use llm_multimodal::registry::{ModelRegistryError, RegistryResult};
@@ -59,6 +59,8 @@ pub struct MultimodalRegistry {
     /// Video metadata the model reads under another key than the processor
     /// writes, by checkpoint `model_type`: processor key → model key.
     renamed_video_metadata: HashMap<String, HashMap<String, String>>,
+    /// Checkpoint `model_type`s whose images are preprocessed one by one.
+    separate_images: HashSet<String>,
 }
 
 impl MultimodalRegistry {
@@ -105,6 +107,14 @@ impl MultimodalRegistry {
     ) -> &mut Self {
         (self.renamed_video_metadata.entry(model_type.to_string()).or_default())
             .insert(key.to_string(), model_key.to_string());
+        self
+    }
+
+    /// Preprocess the images of a request one by one for a checkpoint whose
+    /// config `model_type` is `model_type`: its processor pads a batch to the
+    /// largest image, and the model takes each image at its own size.
+    pub fn preprocess_images_separately(&mut self, model_type: &str) -> &mut Self {
+        self.separate_images.insert(model_type.to_string());
         self
     }
 
@@ -167,6 +177,13 @@ impl MultimodalRegistry {
             .and_then(|model_type| self.renamed_video_metadata.get(model_type))
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Whether a loaded model's images are preprocessed one by one.
+    pub(crate) fn preprocesses_images_separately(&self, metadata: &ModelMetadata<'_>) -> bool {
+        metadata
+            .config_model_type()
+            .is_some_and(|model_type| self.separate_images.contains(model_type))
     }
 }
 
