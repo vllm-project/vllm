@@ -88,7 +88,7 @@ def _run_vllm_requests(
     disable_detokenize: bool,
     do_profile: bool,
     prequeue_requests: bool,
-    enable_lora: bool,
+    enable_lora: bool | None,
 ) -> tuple[float, list[RequestOutput] | None]:
     from vllm import SamplingParams
 

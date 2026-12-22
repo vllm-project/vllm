@@ -10,6 +10,7 @@ import torch
 import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.platform_utils import num_compute_units
 
 
 @dataclass(slots=True)
@@ -239,6 +240,127 @@ def hc_down_silu_sm100(
     inj_out = xn.new_empty(M, 4)
     torch.ops._C.qwen4_exp_hc_down_silu(lowrank, inj_out, xn, w_down)
     return lowrank, inj_out
+
+
+def _hc_down_config(num_tokens: int, n: int, k: int, num_sms: int) -> tuple[int, ...]:
+    """(SPLIT_K, BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages).
+
+    Tiles by M bucket (RTX 3080 sweep); SPLIT_K is the smallest power of two
+    that gives at least 2 programs per SM, so the weight read uses every SM.
+    """
+    block_m = min(triton.next_power_of_2(num_tokens), 32)
+    block_n, block_k, warps = (16, 128, 2) if num_tokens <= 8 else (32, 64, 4)
+    tiles = triton.cdiv(n, block_n) * triton.cdiv(num_tokens, block_m)
+    split_k = 1
+    while (
+        tiles * split_k < 2 * num_sms
+        and split_k < 32
+        and k % (2 * split_k * block_k) == 0
+    ):
+        split_k *= 2
+    return split_k, block_m, block_n, block_k, warps, 3
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _hc_down_partial_kernel(
+    x_ptr,
+    w_ptr,
+    ws_ptr,
+    num_tokens,
+    stride_x,
+    K: tl.constexpr,
+    K_SPLIT: tl.constexpr,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+) -> None:
+    offs_m = tl.program_id(2) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    pid_k = tl.program_id(1)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for k in range(pid_k * K_SPLIT, (pid_k + 1) * K_SPLIT, BLOCK_K):
+        a = tl.load(
+            x_ptr + offs_m[:, None] * stride_x + (k + offs_k)[None, :],
+            mask=offs_m[:, None] < num_tokens,
+            other=0.0,
+        )
+        b = tl.load(
+            w_ptr + offs_n[:, None] * K + (k + offs_k)[None, :],
+            mask=offs_n[:, None] < N,
+            other=0.0,
+        )
+        acc = tl.dot(a, tl.trans(b), acc)
+    ws = ws_ptr + (pid_k * num_tokens + offs_m[:, None]) * N + offs_n[None, :]
+    tl.store(ws, acc, mask=(offs_m[:, None] < num_tokens) & (offs_n[None, :] < N))
+
+
+@triton.jit(do_not_specialize=["num_tokens"])
+def _hc_down_silu_epilogue_kernel(
+    ws_ptr,
+    lowrank_ptr,
+    inj_ptr,
+    num_tokens,
+    N: tl.constexpr,
+    RANK: tl.constexpr,
+    HC: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    offs = tl.arange(0, triton.next_power_of_2(N))
+    acc = tl.zeros(offs.shape, tl.float32)
+    for s in tl.static_range(SPLIT_K):
+        acc += tl.load(ws_ptr + (s * num_tokens + row) * N + offs, offs < N, 0.0)
+    v = acc.to(lowrank_ptr.dtype.element_ty)
+    x = v.to(tl.float32) / HC
+    tl.store(lowrank_ptr + row * RANK + offs, x * tl.sigmoid(x), offs < RANK)
+    tl.store(inj_ptr + row * HC + offs - RANK, v, (offs >= RANK) & (offs < N))
+
+
+def hc_down_silu_triton(
+    xn: torch.Tensor, w_down: torch.Tensor, rank: int, hc_count: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split-K down+inject GEMM + SiLU for small M (the caller caps M per K).
+
+    Same outputs as the Linear module + hc_silu (SiLU of the bf16-rounded
+    accumulator) up to fp32 summation order. Pad rows of `w_down` are skipped.
+    """
+    num_tokens, K = xn.shape
+    n = rank + hc_count
+    split_k, block_m, block_n, block_k, warps, stages = _hc_down_config(
+        num_tokens, n, K, num_compute_units(xn.device.index)
+    )
+    ws = xn.new_empty(split_k, num_tokens, n, dtype=torch.float32)
+    lowrank = xn.new_empty(num_tokens, rank)
+    injection = xn.new_empty(num_tokens, hc_count)
+    grid = (triton.cdiv(n, block_n), split_k, triton.cdiv(num_tokens, block_m))
+    _hc_down_partial_kernel[grid](
+        xn,
+        w_down,
+        ws,
+        num_tokens,
+        xn.stride(0),
+        K=K,
+        K_SPLIT=K // split_k,
+        N=n,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=warps,
+        num_stages=stages,
+    )
+    _hc_down_silu_epilogue_kernel[(num_tokens,)](
+        ws,
+        lowrank,
+        injection,
+        num_tokens,
+        N=n,
+        RANK=rank,
+        HC=hc_count,
+        SPLIT_K=split_k,
+    )
+    return lowrank, injection
 
 
 @triton.jit(do_not_specialize=["num_tokens"])

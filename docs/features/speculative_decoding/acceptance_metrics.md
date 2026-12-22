@@ -86,24 +86,17 @@ all-zero histogram if the request drafted nothing). It is `null` otherwise.
 
 ## Anchor replay
 
-Enable `--per-request-spec-decode-metrics replay` on a trusted MRV2 engine.
-For offline generation, set `LLM(..., per_request_spec_decode_metrics="replay")`
-and read `result.outputs[0].spec_decode_metrics.to_dict()` after generation.
-The server returns the same data under `metrics.speculative_decoding`.
-This mode exposes rejected model tokens and increases transfer and storage by
-up to one full draft block per verification round. Keep it off on public endpoints.
+Use `replay` only on trusted autoregressive MRV2 endpoints. It exposes rejected
+tokens and transfers up to one extra draft block per verification step. Offline,
+set `LLM(..., per_request_spec_decode_metrics="replay")` and read
+`result.outputs[0].spec_decode_metrics.to_dict()`.
 
-For each round `i`, `per_step_anchor[i]` is the zero-based position of the last
-committed token in the prompt plus generated IDs, before the current step.
-`per_step_draft_token_ids[i]` contains the original proposal without padding,
-target corrections or bonus tokens. No per-step arrays are sent for zero rounds.
-
-For a proposal `[11, 12, 13, 14]` with two accepted and three verified tokens,
-`11, 12` were accepted, `13` was rejected and `14` was never verified. To
-score the whole proposal use `trajectory[:anchor + 1] + proposal`. Start the
-next branch from the committed trajectory. Acceptance counts precede any stop
-or length truncation. Use the original token IDs, since decoding and retokenizing
-may change the prefix.
+For step `i`, `per_step_anchor[i]` indexes the last committed token in the
+prompt plus generated IDs (zero-based). Score the full branch with
+`trajectory[:anchor + 1] + per_step_draft_token_ids[i]` using original IDs.
+The proposal excludes padding, corrections and bonus tokens. For example,
+if two tokens of `[11, 12, 13, 14]` were accepted and three verified, `13`
+was rejected and `14` was unverified. Counts precede stop or length truncation.
 
 ## Streaming
 
@@ -126,3 +119,10 @@ all-`n == 1` workloads):
 | `num_draft_tokens` | `vllm:spec_decode_num_draft_tokens_total` |
 | `num_accepted_draft_tokens` | `vllm:spec_decode_num_accepted_tokens_total` |
 | `num_verified_draft_tokens` | `vllm:spec_decode_num_verified_tokens_total` |
+
+The per-position counters `vllm:spec_decode_num_accepted_tokens_per_pos_total`
+and `vllm:spec_decode_num_draft_tokens_per_pos_total` (label `position`) give
+the per-position acceptance rate, accepted over drafted at each position. A
+draft shorter than `num_speculative_tokens` (for example under dynamic
+speculative decoding) does not count toward the positions it did not reach, so divide by the per-position draft counter rather than by
+`vllm:spec_decode_num_drafts_total`.

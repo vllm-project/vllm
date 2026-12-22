@@ -36,6 +36,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.connector import ECCPUConnector
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+    ECExampleConnector,
     ECExampleConnectorMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
@@ -99,6 +100,7 @@ from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
     KVConnectorOutput,
+    LogprobsLists,
     LogprobsTensors,
     ModelRunnerOutput,
     SamplingMaskLists,
@@ -801,6 +803,38 @@ def test_max_num_active_seqs_caps_admission():
     assert scheduler.max_num_running_reqs == 16
 
 
+def test_new_request_sends_only_uncached_prompt_embeds():
+    """A request sends workers only the prompt_embeds rows past its prefix-cache
+    hit: B shares two cached 16-row blocks with A."""
+    scheduler = create_scheduler(enable_prefix_caching=True)
+    init_none_hash(sha256)
+    block_hasher = get_request_block_hasher(16, sha256)
+    shared = torch.randn(40, 8)
+
+    def request(request_id: str) -> Request:
+        sampling_params = SamplingParams(max_tokens=4)
+        sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
+        return Request(
+            request_id=request_id,
+            prompt_token_ids=None,
+            sampling_params=sampling_params,
+            pooling_params=None,
+            prompt_embeds=torch.cat([shared, torch.randn(8, 8)]),
+            block_hasher=block_hasher,
+        )
+
+    scheduler.add_request(request("a"))
+    (new_a,) = scheduler.schedule().scheduled_new_reqs
+    assert new_a.prompt_embeds_offset == 0
+    scheduler.add_request(b := request("b"))
+    (new_b,) = scheduler.schedule().scheduled_new_reqs
+
+    assert new_b.prompt_embeds_offset == 32
+    assert b.prompt_embeds is not None and new_b.prompt_embeds is not None
+    torch.testing.assert_close(new_b.prompt_embeds, b.prompt_embeds[32:])
+    assert new_b.prompt_len == 48
+
+
 def _bind_hisparse_connector(scheduler):
     connector = object.__new__(HiSparseConnector)
     connector.connector_scheduler = HiSparseConnectorScheduler(async_speculative=False)
@@ -814,11 +848,11 @@ def _bind_hisparse_connector(scheduler):
     return coordinator
 
 
-def test_pending_hisparse_spill_keeps_scheduler_alive():
-    """A final host spill must complete after the last request finishes."""
+def test_pending_hisparse_write_back_keeps_scheduler_alive():
+    """A final host write-back must complete after the last request finishes."""
     scheduler = create_scheduler()
     coordinator = _bind_hisparse_connector(scheduler)
-    pending = coordinator.pending_spills
+    pending = coordinator.pending_transfers
     pending[0] = Mock()
     assert scheduler.has_requests()
     pending.clear()
@@ -1742,6 +1776,104 @@ def test_cache_aware_admission_requires_fcfs_and_prefix_caching(kwargs: dict):
     assert scheduler.cache_aware_window == 0
 
 
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_short_conv_same_step_hit_waits_a_step(async_scheduling: bool):
+    """A group that writes and reads its state in one launch (Inkling's short
+    conv, `same_step_hits=False`) cannot read blocks another request fills in
+    the same step. A copy of a prompt scheduled with it waits one step, then
+    takes the full hit, even once it is the only request left: the deferral
+    skips it for this step and never rejects it."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        async_scheduling=async_scheduling,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+            same_step_hits=False,
+        ),
+    )
+    num_tokens = 3 * block_size + 5
+    (a,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a"]
+    )
+    (a_copy,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a_copy"]
+    )
+    scheduler.add_request(a)
+    scheduler.add_request(a_copy)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a"]
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[0]])
+    )
+    assert a.is_finished()
+    assert scheduler.get_request_counts() == (0, 1)
+    assert a_copy.status == RequestStatus.WAITING
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a_copy"]
+    assert output.num_scheduled_tokens["a_copy"] == num_tokens - 3 * block_size
+    engine_outputs = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a_copy"], sampled_token_ids=[[0]])
+    )
+    assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_short_conv_same_step_hit_admits_independent_request(async_scheduling: bool):
+    """A deferred same-step hit on a `same_step_hits=False` group skips only
+    the copy: an independent request queued behind it joins the first step
+    when KV space allows, while the copy waits one step and takes the hit."""
+    block_size = 16
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        block_size=block_size,
+        async_scheduling=async_scheduling,
+        mamba_layer_config=SlidingWindowManager.layer_config(
+            AttentionSpec(
+                block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+            ),
+            sliding_window=4,
+            same_step_hits=False,
+        ),
+    )
+    num_tokens = 3 * block_size + 5
+    a, c = create_requests(
+        num_requests=2, num_tokens=num_tokens, max_tokens=1, req_ids=["a", "c"]
+    )
+    (a_copy,) = create_requests(
+        num_requests=1, num_tokens=num_tokens, max_tokens=1, req_ids=["a_copy"]
+    )
+    scheduler.add_request(a)
+    scheduler.add_request(a_copy)
+    scheduler.add_request(c)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a", "c"]
+    assert [r.request_id for r in scheduler.waiting] == ["a_copy"]
+    assert a_copy.status == RequestStatus.WAITING
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a", "c"], sampled_token_ids=[[0], [0]])
+    )
+    assert a.is_finished() and c.is_finished()
+    assert scheduler.get_request_counts() == (0, 1)
+
+    output = scheduler.schedule()
+    assert [r.req_id for r in output.scheduled_new_reqs] == ["a_copy"]
+    assert output.scheduled_new_reqs[0].num_computed_tokens == 3 * block_size
+    assert output.num_scheduled_tokens["a_copy"] == num_tokens - 3 * block_size
+    engine_outputs = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=["a_copy"], sampled_token_ids=[[0]])
+    )
+    assert [o.finish_reason for o in engine_outputs[0].outputs] == [FinishReason.LENGTH]
+    assert scheduler.get_request_counts() == (0, 0)
+
+
 def _setup_remote_kv_resume(num_prompt_tokens: int, matched_tokens: int):
     """Drive a remote-KV request `r2` to the resume point (async load complete)
     while another request `r1` is already decoding, so the step is throttle-
@@ -2216,6 +2348,170 @@ def test_long_prefill_threshold_floored_by_fair_share():
     # 100 is below the fair share (1024 // 2 = 512), so the floor binds.
     assert output.num_scheduled_tokens[long_req.request_id] == 512
     assert output.num_scheduled_tokens[short_req.request_id] == 10
+
+
+def test_prefill_progress_reports_nothing_when_disabled():
+    """A scheduler created with reporting off emits no progress."""
+    scheduler = create_scheduler(max_num_batched_tokens=16, max_model_len=256)
+    request = create_requests(num_requests=1, num_tokens=64, max_tokens=2)[0]
+    scheduler.add_request(request)
+
+    outputs = scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+    )
+    assert [
+        entry
+        for batch in outputs.values()
+        for entry in batch.outputs
+        if entry.remaining_prefill_tokens is not None
+    ] == []
+
+
+def test_prefill_progress_reports_chunks_and_ends_with_zero():
+    """Report each scheduled chunk of prefill work, ending with a final zero."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=16, max_model_len=256, enable_prefill_progress=True
+    )
+    request = create_requests(num_requests=1, num_tokens=64, max_tokens=2)[0]
+    scheduler.add_request(request)
+
+    def step() -> list[int]:
+        outputs = scheduler.update_from_output(
+            scheduler.schedule(),
+            ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+        )
+        return [
+            entry.remaining_prefill_tokens
+            for batch in outputs.values()
+            for entry in batch.outputs
+            if entry.remaining_prefill_tokens is not None
+        ]
+
+    assert [step() for _ in range(5)] == [[48], [32], [16], [0], []]
+
+    # The step that finishes a prefill samples the first token, so the report
+    # rides on that output.
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64, max_model_len=256, enable_prefill_progress=True
+    )
+    request = create_requests(num_requests=1, num_tokens=64, max_tokens=4)[0]
+    scheduler.add_request(request)
+    outputs = scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[7]]),
+    )
+    merged = [
+        entry
+        for batch in outputs.values()
+        for entry in batch.outputs
+        if entry.remaining_prefill_tokens is not None
+    ]
+    assert len(merged) == 1
+    assert merged[0].new_token_ids == [7]
+    assert merged[0].remaining_prefill_tokens == 0
+
+    # A drop smaller than the throttle still reports when it reaches zero.
+    request.prefill_remaining_token_num = 2
+    request.prefill_progress_report_interval = 3
+    request.num_computed_tokens = request.num_tokens
+    zero = scheduler._report_prefill_progress(request)
+    assert zero == 0
+
+
+def test_preemption_reports_the_work_it_requeues_and_yields_to_a_newer_one():
+    """A preemption queues the discarded work; a resuming report replaces it."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=16, max_model_len=256, enable_prefill_progress=True
+    )
+    request = create_requests(num_requests=1, num_tokens=64, max_tokens=2)[0]
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]])
+    )
+
+    def reported(outputs) -> list[int]:
+        return [
+            entry.remaining_prefill_tokens
+            for batch in outputs.values()
+            for entry in batch.outputs
+            if entry.remaining_prefill_tokens is not None
+        ]
+
+    def preempt() -> None:
+        scheduler.running.remove(request)
+        scheduler._preempt_request(request, 0.0)
+
+    # A flush with nothing scheduled still reports the work that came back.
+    preempt()
+    output.num_scheduled_tokens.clear()
+    outputs = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=[], sampled_token_ids=[])
+    )
+    assert reported(outputs) == [request.num_tokens]
+
+    # Let it run so the next preemption has a running request, then resume it
+    # before the queued snapshot flushes; its own report wins.
+    scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+    )
+    preempt()
+    outputs = scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(req_ids=[request.request_id], sampled_token_ids=[[]]),
+    )
+    assert reported(outputs) == [48]
+
+    # A request that already produced a token has no prefill work to report.
+    request.num_computed_tokens = request.num_tokens
+    request.append_output_token_ids([7])
+    preempt()
+    output = scheduler.schedule()
+    output.num_scheduled_tokens.clear()
+    assert (
+        reported(
+            scheduler.update_from_output(
+                output, ModelRunnerOutput(req_ids=[], sampled_token_ids=[])
+            )
+        )
+        == []
+    )
+
+
+def test_standalone_prefill_progress_is_counted_in_packed_logprobs():
+    """A progress-only output must still be part of the packed logprobs batch."""
+    scheduler = create_scheduler(
+        max_num_batched_tokens=16, max_model_len=256, enable_prefill_progress=True
+    )
+    decoding = create_requests(
+        1,
+        num_tokens=8,
+        req_ids=["decoding"],
+        sampling_params=SamplingParams(logprobs=0),
+    )[0]
+    prefilling = create_requests(1, num_tokens=64, req_ids=["prefilling"])[0]
+    scheduler.add_request(decoding)
+    scheduler.add_request(prefilling)
+
+    outputs = scheduler.update_from_output(
+        scheduler.schedule(),
+        ModelRunnerOutput(
+            req_ids=[decoding.request_id, prefilling.request_id],
+            sampled_token_ids=[[7], []],
+            logprobs=LogprobsLists(
+                np.array([[7]], dtype=np.int32),
+                np.array([[-0.1]], dtype=np.float32),
+                np.array([1], dtype=np.int32),
+            ),
+        ),
+    )
+
+    client_outputs = outputs[decoding.client_index]
+    assert [o.remaining_prefill_tokens for o in client_outputs.outputs] == [0, 56]
+    assert client_outputs.packed_logprobs is not None
+    assert client_outputs.packed_logprobs.cu_num_generated_tokens == [0, 1]
 
 
 def test_update_from_output_routes_sampling_masks_by_request():
@@ -2766,8 +3062,8 @@ def test_preempt_during_execution():
     assert requests[1].output_token_ids[0] == 42
 
 
-def test_pending_hisparse_reclamation_defers_preemption(monkeypatch):
-    """Pending reclamation must stall rather than preempt its owning request."""
+def test_pending_hisparse_block_frees_defer_preemption(monkeypatch):
+    """Pending block frees must stall rather than preempt its owning request."""
     scheduler = create_scheduler(enable_prefix_caching=False)
     request = create_requests(num_requests=1, num_tokens=16, block_size=16)[0]
     scheduler.add_request(request)
@@ -2792,7 +3088,7 @@ def test_pending_hisparse_reclamation_defers_preemption(monkeypatch):
     )
     monkeypatch.setattr(
         coordinator,
-        "has_pending_reclamation",
+        "has_pending_block_frees",
         Mock(return_value=True),
     )
 
@@ -3385,11 +3681,7 @@ def test_schedule_spec_decoding_stats(
 
 
 def _run_spec_verify_steps(
-    scheduler,
-    rounds,
-    num_drafted_per_round=None,
-    num_verified_per_round=None,
-    replay_rows=None,
+    scheduler, rounds, num_drafted_per_round=None, num_verified_per_round=None
 ):
     """Drive prefill + one draft/verify step per round for a single request.
 
@@ -3424,21 +3716,26 @@ def _run_spec_verify_steps(
         scheduler.update_draft_token_ids(DraftTokenIds([rid], [spec]))
         output = scheduler.schedule()
         model_output = _mk_output([out], num_drafted, num_verified)
-        if replay_rows is not None:
-            model_output.replay_draft_token_ids = [next(replay_rows)]
+        if scheduler.spec_decode_metrics_level == "replay":
+            model_output.replay_draft_token_ids = [spec]
         scheduler.update_from_output(output, model_output)
     return req
 
 
 @pytest.mark.parametrize(
-    "drafted_per_step, verified_per_step", [(None, None), ([3, 3, 2], [3, 2, 1])]
+    "level, drafted_per_step, verified_per_step",
+    [
+        ("detailed", None, None),
+        ("detailed", [3, 3, 2], [3, 2, 1]),
+        ("replay", [3, 3, 2], [3, 2, 1]),
+    ],
 )
 def test_per_request_spec_decode_detailed_records_per_step(
-    drafted_per_step, verified_per_step
+    level, drafted_per_step, verified_per_step
 ):
     scheduler = create_scheduler(
         num_speculative_tokens=3,
-        per_request_spec_decode_metrics="detailed",
+        per_request_spec_decode_metrics=level,
     )
     # Three verify steps for one request; num_accepted = len(output) - 1, so the
     # outputs below accept 3, 1, then 0 drafts across the steps. The model
@@ -3461,27 +3758,10 @@ def test_per_request_spec_decode_detailed_records_per_step(
     assert payload["per_step_drafted"] == (drafted_per_step or [3, 3, 3])
     assert payload["per_step_verified"] == (verified_per_step or [3, 3, 3])
     assert payload["num_spec_steps"] == 3
-
-
-def test_anchor_replay_preserves_unscheduled_suffix_and_committed_positions():
-    scheduler = create_scheduler(
-        num_speculative_tokens=3, per_request_spec_decode_metrics="replay"
-    )
-    # Only two tokens were verified in the first round. Keep the full
-    # proposal, including the rejected 2 and the unverified 3.
-    req = _run_spec_verify_steps(
-        scheduler,
-        [([1, 2], [1, 9]), ([4], [8]), ([5, 6], [5, 6, 7])],
-        num_drafted_per_round=[3, 1, 2],
-        num_verified_per_round=[2, 1, 2],
-        replay_rows=iter([[1, 2, 3], [4, -1, -1], [5, 6, -1]]),
-    )
-    assert req.spec_decode_metrics is not None
-    payload = req.spec_decode_metrics.to_dict()
-    assert payload["per_step_anchor"] == [1, 3, 4]
-    assert payload["per_step_draft_token_ids"] == [[1, 2, 3], [4], [5, 6]]
-    assert payload["per_step_accepted"] == [1, 0, 2]
-    assert payload["per_step_verified"] == [2, 1, 2]
+    if level == "replay":
+        assert payload["per_step_anchor"] == [1, 5, 7]
+        # Include rejected and unverified IDs, but not stale slots.
+        assert payload["per_step_draft_token_ids"] == [[1, 2, 3], [5, 6, 7], [9, 10]]
 
 
 def test_anchor_replay_uses_worker_order_instead_of_async_placeholders():
@@ -3505,14 +3785,14 @@ def test_anchor_replay_uses_worker_order_instead_of_async_placeholders():
         ModelRunnerOutput(
             req_ids=[b.request_id, a.request_id],
             sampled_token_ids=[[9], [1, 8]],
-            num_drafted_tokens_per_req=[2, 2],
-            num_verified_tokens_per_req=[2, 2],
-            replay_draft_token_ids=[[5, 6], [1, 2]],
+            num_drafted_tokens_per_req=[1, 2],
+            num_verified_tokens_per_req=[1, 2],
+            replay_draft_token_ids=[[5, -1], [1, 2]],
         ),
     )
     assert a.spec_decode_metrics is not None and b.spec_decode_metrics is not None
     assert a.spec_decode_metrics.per_step_draft_token_ids == [[1, 2]]
-    assert b.spec_decode_metrics.per_step_draft_token_ids == [[5, 6]]
+    assert b.spec_decode_metrics.per_step_draft_token_ids == [[5]]
     assert a.spec_decode_metrics.per_step_accepted == [1]
     assert b.spec_decode_metrics.per_step_accepted == [0]
 
@@ -5651,6 +5931,8 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
 
     scheduler.perf_metrics = None
     scheduler.prefill_hold = None
+    scheduler._pending_prefill_progress = {}
+    scheduler.scheduler_config = Mock(enable_prefill_progress=False)
     scheduler.connector = None
     scheduler.ec_connector = None
     scheduler.structured_output_manager = Mock()
@@ -7109,6 +7391,16 @@ def test_ec_connector_allocate_encoder_tokens_with_external_load(use_kv_connecto
     )
 
 
+def _save_example_encoder_caches(config: ECTransferConfig, *identifiers: str) -> None:
+    producer_config = dataclasses.replace(config, ec_role="ec_both")
+    producer = ECExampleConnector(
+        VllmConfig(ec_transfer_config=producer_config),
+        ECConnectorRole.WORKER,
+    )
+    for identifier in identifiers:
+        producer.save_caches({identifier: torch.zeros(1)}, identifier)
+
+
 @pytest.mark.parametrize("case", ["waiting-kv", "running-kv", "full-prefill"])
 def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
     running = case == "running-kv"
@@ -7153,10 +7445,7 @@ def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
         manager.free(warm)
         manager.take_events()
 
-        # A file is enough for the real connector's scheduler-side hit check.
-        external_dir = tmp_path / "external"
-        external_dir.mkdir()
-        (external_dir / "encoder_cache.safetensors").touch()
+        _save_example_encoder_caches(ec_config, "external")
         scheduler.add_request(cold)
         scheduler.add_request(external)
         if running:
@@ -7174,6 +7463,43 @@ def test_deferred_external_hit_preserves_encoder_cache(tmp_path, case):
         assert manager.get_cached_num_encoder_embeds(warm, 0) == 1
     finally:
         scheduler.shutdown()
+
+
+def test_same_step_preemption_refunds_encoder_compute_budget():
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        scheduling_policy="priority",
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        long_prefill_token_threshold=16,
+        num_blocks=9,
+        block_size=16,
+    )
+    scheduler.max_num_encoder_input_tokens = 2
+    anchor, victim, urgent, later = create_requests(
+        4,
+        num_tokens=36,
+        req_ids=["anchor", "victim", "urgent", "later"],
+        mm_positions=[
+            [],
+            [PlaceholderRange(offset=32, length=1)],
+            [PlaceholderRange(offset=16, length=1)],
+            [PlaceholderRange(offset=16, length=1)],
+        ],
+    )
+    victim.priority = 10
+    scheduler.add_request(anchor)
+    scheduler.add_request(victim)
+    scheduler.schedule()
+    scheduler.add_request(urgent)
+    scheduler.add_request(later)
+    scheduler.schedule()
+
+    # All three images are due. Making KV space for urgent cancels victim's
+    # encode, leaving enough compute for both urgent and later this step.
+    out = scheduler.schedule()
+    assert out.preempted_req_ids == {"victim"}
+    assert out.scheduled_encoder_inputs == {"urgent": [0], "later": [0]}
 
 
 @pytest.mark.parametrize("case", ["restore", "reuse-capacity", "shared-load"])
@@ -7208,10 +7534,7 @@ def test_same_step_preemption_preserves_needed_encoder_loads(tmp_path, case):
         manager.allocate(warm, 0)
         manager.free(warm)
         manager.take_events()
-        for identifier in ("external", "later"):
-            folder = tmp_path / identifier
-            folder.mkdir()
-            (folder / "encoder_cache.safetensors").touch()
+        _save_example_encoder_caches(ec_config, "external", "later")
 
         scheduler.add_request(cold)
         scheduler.add_request(victim)
@@ -7496,7 +7819,8 @@ def test_abort_request_finished_recving():
     assert not scheduler.finished_recving_kv_req_ids
 
 
-def test_delayed_kv_connector_free_keeps_scheduler_active():
+@pytest.mark.parametrize("reported_by", ["worker", "scheduler"])
+def test_delayed_kv_connector_free_keeps_scheduler_active(reported_by, monkeypatch):
     scheduler = create_scheduler(use_kv_connector=True)
     queued_request, request = create_requests(
         num_requests=2, req_ids=["queued", "finished"]
@@ -7522,10 +7846,19 @@ def test_delayed_kv_connector_free_keeps_scheduler_active():
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
     )
-    model_runner_output = ModelRunnerOutput(
-        req_ids=[],
-        kv_connector_output=KVConnectorOutput(finished_sending={request.request_id}),
-    )
+    finished_sending = {request.request_id}
+    if reported_by == "worker":
+        model_runner_output = ModelRunnerOutput(
+            req_ids=[],
+            kv_connector_output=KVConnectorOutput(finished_sending=finished_sending),
+        )
+    else:
+        model_runner_output = EMPTY_MODEL_RUNNER_OUTPUT
+        monkeypatch.setattr(
+            scheduler.connector,
+            "update_connector_output",
+            lambda output: setattr(output, "finished_sending", finished_sending),
+        )
 
     scheduler.update_from_output(scheduler_output, model_runner_output)
 
@@ -7749,6 +8082,8 @@ def _create_encoder_decoder_scheduler(
     from vllm.v1.core.encoder_cache_manager import EncoderDecoderCacheManager
 
     model_config = ModelConfig(model="facebook/opt-125m", dtype="float16", seed=42)
+    # Without chunked prefill the config rejects a context longer than the step.
+    model_config.max_model_len = min(model_config.max_model_len, max_num_batched_tokens)
     scheduler_config = SchedulerConfig(
         max_num_seqs=max_num_seqs,
         max_num_batched_tokens=max_num_batched_tokens,
@@ -8560,6 +8895,66 @@ def test_waiting_encoder_stall_kv_holder_keeps_drain_priority():
     assert stalled in scheduler.kv_holding_waiting
 
 
+@pytest.mark.parametrize(
+    "kv_exhausted", [False, True], ids=["lookahead", "kv-exhausted"]
+)
+def test_running_skip_releases_only_new_encoder_cache_hits(kv_exhausted):
+    """Skipping a running request preserves the prior chunk's encoder reference."""
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_batched_tokens=600,
+        long_prefill_token_threshold=1,
+        max_model_len=2048,
+        encoder_cache_size=576,
+        block_size=1 if kv_exhausted else 16,
+        num_blocks=2 if kv_exhausted else 10000,
+    )
+    scheduler.num_prefill_lookahead = 1 if kv_exhausted else 3
+    if kv_exhausted:
+        scheduler.scheduler_reserve_full_isl = False
+        scheduler.defer_block_free = True
+    manager = scheduler.encoder_cache_manager
+    owner, successor = create_requests(
+        2,
+        num_tokens=578,
+        mm_hashes_list=[["owner_image", "next_image"], ["successor_image"]],
+        mm_positions=[
+            [PlaceholderRange(0, 574), PlaceholderRange(574, 1)],
+            [PlaceholderRange(0, 574)],
+        ],
+        req_ids=["owner", "successor"],
+    )
+    manager.allocate(owner, 0)
+
+    running = create_requests(
+        1,
+        num_tokens=4,
+        mm_hashes_list=[["prior_image", "next_image"]],
+        mm_positions=[[PlaceholderRange(0, 2), PlaceholderRange(2, 1)]],
+        req_ids=["running"],
+    )[0]
+    scheduler.add_request(running)
+    scheduler.add_request(successor)
+    assert scheduler.schedule().num_scheduled_tokens == {"running": 1}
+    assert manager.get_cached_input_ids(running) == {0}
+
+    # Make the second image a hit before the running request's next step.
+    manager.free(owner)
+    assert manager.can_allocate(owner, 1, 576, 0)
+    manager.allocate(owner, 1)
+    manager.free(owner)
+    output = scheduler.schedule()
+
+    assert running.status == RequestStatus.RUNNING
+    assert manager.get_cached_input_ids(running) == {0}
+    if kv_exhausted:
+        assert not output.num_scheduled_tokens
+        assert "next_image" in manager.freeable
+    else:
+        assert output.num_scheduled_tokens == {"successor": 1}
+        assert "next_image" in output.free_encoder_mm_hashes
+
+
 def test_waiting_skip_releases_encoder_cache_hits_on_lookahead_zero():
     """Skipping a waiting request after an encoder hit must release its pin.
 
@@ -9351,20 +9746,23 @@ def test_failed_load_reservation_keeps_new_async_loads_out():
         output, create_model_runner_output([], finished_recving=ids, failed_recving=ids)
     )
 
-    # The retry waits on a deferred lookup, so the promoted load holds no blocks.
-    lookups = {"failed": (None, False), "new": (96, True)}
+    # Failed loads ignore external hits. Keep the promoted request waiting
+    # for in-flight output while the scheduler considers the new async load.
     assert scheduler.connector is not None
-    scheduler.connector.get_num_new_matched_tokens = (  # type: ignore[method-assign]
-        lambda r, _: lookups[r.request_id]
-    )
+    failed.num_stale_output_tokens = 1
     scheduler.schedule()
     assert failed.status == RequestStatus.WAITING
+    assert failed.skip_reading_external_kv
+    assert (
+        scheduler._parked_reserved_blocks == failed.num_tokens // scheduler.block_size
+    )
     scheduler.add_request(new)
     scheduler.schedule()
     assert new.status == RequestStatus.WAITING
 
-    lookups["failed"] = (0, False)
-    scheduler.schedule()
+    failed.num_stale_output_tokens = 0
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens[failed.request_id] == failed.num_tokens
     assert failed.status == RequestStatus.RUNNING
 
 
@@ -11002,8 +11400,8 @@ def test_cpu_encoder_input_updates_resume_and_abort(async_scheduling):
 
 
 @pytest.mark.parametrize("prefix_hit", [False, True])
-def test_cpu_encoder_input_updates_restore_after_kv_load_failure(prefix_hit):
-    """A connector failure rewinds a running request and requires its pixels again."""
+def test_cpu_encoder_input_updates_resend_after_kv_load_failure(prefix_hit):
+    """A sync KV load failure preempts the request and resends its pixels."""
     scheduler = create_scheduler(
         model="llava-hf/llava-1.5-7b-hf",
         enable_prefix_caching=prefix_hit,
@@ -11056,16 +11454,17 @@ def test_cpu_encoder_input_updates_restore_after_kv_load_failure(prefix_hit):
     )
     assert request.num_computed_tokens == 0
     replay = scheduler.schedule()
-    assert replay.scheduled_new_reqs == []
+    # The preempted request is reinstalled, pixels included.
+    [resent] = replay.scheduled_new_reqs
+    assert resent.mm_features[0].data is not None
     assert replay.scheduled_encoder_inputs == {request.request_id: [0]}
-    assert replay.encoder_input_updates == {
-        request.request_id: {0: request.mm_features[0].data},
-    }
+    assert replay.encoder_input_updates == {}
     scheduler.update_from_output(replay, model_output)
     assert scheduler.schedule().encoder_input_updates == {request.request_id: {0: None}}
 
 
-def test_cpu_encoder_input_updates_preserve_shm_handles():
+@pytest.mark.parametrize("reuse_shm", [False, True])
+def test_cpu_encoder_input_updates_preserve_shm_handles(reuse_shm):
     """Only tensor payloads participate; SHM ACK descriptors are untouched."""
     scheduler = create_scheduler(model="llava-hf/llava-1.5-7b-hf")
     (request,) = create_requests(
@@ -11089,6 +11488,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
         }
     )
     request.mm_features[0].data = handle
+    if reuse_shm:
+        request.mm_features[1].shm_encoder_input_source = 0
     scheduler.add_request(request)
     first = scheduler.schedule()
     scheduler.update_from_output(
@@ -11101,7 +11502,8 @@ def test_cpu_encoder_input_updates_preserve_shm_handles():
             pooler_output=[],
         ),
     )
-    assert scheduler.schedule().encoder_input_updates == {request.request_id: {1: None}}
+    expected = {} if reuse_shm else {request.request_id: {1: None}}
+    assert scheduler.schedule().encoder_input_updates == expected
     assert request.mm_features[0].data is handle
 
 

@@ -12,7 +12,7 @@ from vllm.logger import init_logger
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.metrics.iteration_workload import QueuedWorkload, ScheduledWorkload
 from vllm.v1.metrics.perf import PerfStats
-from vllm.v1.spec_decode.metrics import SpecDecodingStats
+from vllm.v1.metrics.spec_decode import SpecDecodingStats
 
 logger = init_logger(__name__)
 
@@ -249,6 +249,10 @@ class SchedulerStats:
     # iterations in iteration_records ran. Only with
     # --enable-logging-iteration-details.
     queued_workload: QueuedWorkload | None = None
+    # True on the stats EngineCore sends when it stops stepping, False on those
+    # it sends when it resumes, None on all others. Only with
+    # --enable-logging-iteration-details.
+    engine_idle: bool | None = None
 
     prefix_cache_stats: PrefixCacheStats = field(default_factory=PrefixCacheStats)
     connector_prefix_cache_stats: PrefixCacheStats | None = None
@@ -419,16 +423,18 @@ class RequestSpecDecodeMetrics:
         draft_token_ids: list[int] | None = None,
     ) -> None:
         if anchor is not None:
+            # Early exit can leave stale IDs past the actual proposal width.
+            proposal = (draft_token_ids or [])[:num_draft_tokens]
             if (
                 draft_token_ids is None
+                or len(proposal) != num_draft_tokens
                 or not 0 <= num_accepted <= num_verified_tokens <= num_draft_tokens
-                or num_draft_tokens > min(len(draft_token_ids), self.num_spec_tokens)
-                or any(t < 0 for t in draft_token_ids[:num_draft_tokens])
-                or any(t != -1 for t in draft_token_ids[num_draft_tokens:])
+                or num_draft_tokens > self.num_spec_tokens
+                or any(t < 0 for t in proposal)
             ):
                 raise ValueError("Missing or invalid draft proposal for anchor replay")
             self.per_step_anchor.append(anchor)
-            self.per_step_draft_token_ids.append(draft_token_ids[:num_draft_tokens])
+            self.per_step_draft_token_ids.append(proposal)
             detailed = True
         self.histogram[num_accepted] += 1
         self.num_draft_tokens += num_draft_tokens

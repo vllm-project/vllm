@@ -16,6 +16,7 @@ from vllm.logger import init_logger
 logger = init_logger(__name__)
 
 DetailedTraceModules = Literal["model", "worker", "all"]
+SpecDecodeMetricsLevel = Literal["none", "summary", "detailed", "replay"]
 
 
 @config
@@ -49,9 +50,7 @@ class ObservabilityConfig:
     Note that collecting detailed timing information for each request can be
     expensive."""
 
-    per_request_spec_decode_metrics: Literal[
-        "none", "summary", "detailed", "replay"
-    ] = "none"
+    per_request_spec_decode_metrics: SpecDecodeMetricsLevel = "none"
     """Include per-request speculative-decoding acceptance metrics in the
     response under `metrics.speculative_decoding`. `none` disables; `summary` adds mean
     acceptance length, draft acceptance rate, and the step-by-draft-length
@@ -86,8 +85,11 @@ class ObservabilityConfig:
     set."""
 
     cudagraph_metrics: bool = False
-    """Enable CUDA graph metrics (number of padded/unpadded tokens, runtime cudagraph
-    dispatch modes, and their observed frequencies at every logging interval)."""
+    """Log, at every stats logging interval, how the steps ran: their share per CUDA
+    graph mode and batch kind, token counts and padding, and how many eager steps
+    were too large for any graph. The same data is exported as Prometheus metrics
+    whenever stats logging is enabled. See
+    https://docs.vllm.ai/en/latest/design/cuda_graphs/#checking-cuda-graph-coverage."""
 
     enable_layerwise_nvtx_tracing: bool = False
     """Deprecated: per-layer tracing was only implemented by the removed Model Runner
@@ -114,6 +116,10 @@ class ObservabilityConfig:
     `scheduled_workload`, a summary of the KV context lengths of the requests
     that iteration scheduled, and `SchedulerStats` has `queued_workload`, a
     summary of the requests that are still waiting.
+
+    Stat loggers also get a `SchedulerStats` with `engine_idle` set to `True`
+    when the engine has no work left and stops stepping, and one with `False`
+    when it resumes.
 
     With `--api-server-count` above 1, the engine sends the stats of each
     step to only one of the API servers, so the stat loggers of any one
