@@ -20,7 +20,7 @@ There is no explicit lock.  Thread safety is achieved by ownership:
 
 * _lookup_queue is written by the scheduler (flush → put_nowait, one item
   per step) and read by the background thread (get).  reset() also empties
-  it on the scheduler thread.  queue.Queue is thread-safe.
+  it under the manager lock.  queue.SimpleQueue is thread-safe.
 
 * _pending_results is written by the background thread (put) and read by
   the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
