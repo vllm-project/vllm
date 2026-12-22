@@ -293,9 +293,9 @@ def test_peer_layout_requires_unique_layer_names():
     worker = _packed_mla_worker([0])
     meta = worker._build_xfer_metadata({}, include_regions=True)
     meta.regions = meta.regions * 2
-    for pull in (False, True):
+    for prepare in (worker._prepare_push_plan, worker._prepare_pull_plan):
         with pytest.raises(ValueError, match="Duplicate layer"):
-            worker._prepare_transfer_plan(meta, is_pull=pull)
+            prepare(meta)
 
 
 def test_del_keeps_quiet_when_the_constructor_did_not_finish():
@@ -322,7 +322,7 @@ def test_plan_writes_separates_prefill_pp_layers():
     meta.remote_pp_size = 2
     for indices in ([0, 1], [2, 3]):
         producer = _packed_mla_worker(indices)
-        plan = producer._prepare_transfer_plan(meta)
+        plan = producer._prepare_push_plan(meta)
         send = SendBlockMeta("p", "x", [[2, 3]], asyncio.Event())
         src, dst, lengths, errors, msg = producer._plan_writes(
             [("d", send)], meta, plan
@@ -2674,7 +2674,7 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
         ] * 2
         assert [r.layer_name for r in worker.registered_regions] == list(kv_caches)
         meta = worker._build_xfer_metadata({}, include_regions=True)
-        plan = worker._prepare_transfer_plan(meta)
+        plan = worker._prepare_push_plan(meta)
         copies = plan.by_group[((0, 0),)]
         assert all(
             c.src + (tensor1.size(0) - 1) * c.src_stride + c.size
@@ -2756,7 +2756,7 @@ def test_register_kv_caches_shared_mla_storage(transfer_mode, tail):
     assert [r.group_index for r in worker.registered_regions] == [0, 1]
     meta = worker._build_pull_metadata({}, include_layout=True)
     if transfer_mode == "request":
-        plan = worker._prepare_transfer_plan(meta)
+        plan = worker._prepare_push_plan(meta)
         assert list(plan.by_group) == [((0, 0), (1, 1))]
     else:
         layers = worker._prepare_layerwise_regions(meta)
@@ -2826,7 +2826,7 @@ def test_plan_writes_sends_packed_region_once(groups):
         worker.register_kv_caches(caches)
         ids = [[i + 1] for i in range(groups)]
         meta = worker._build_xfer_metadata({"d": ("x", ids)}, include_regions=True)
-        plan = worker._prepare_transfer_plan(meta)
+        plan = worker._prepare_push_plan(meta)
         send = SendBlockMeta("p", "x", ids, asyncio.Event())
         src, dst, sizes, errors, msg = worker._plan_writes([("d", send)], meta, plan)
         assert not errors and msg is None
@@ -2916,14 +2916,14 @@ def test_only_the_consumer_can_require_draft_kv_from_its_peer():
     peer = worker._build_xfer_metadata({}, include_regions=True)
     peer.requires_draft_context_kv = True
     with pytest.raises(ValueError, match="Configure the same drafter"):
-        worker._prepare_transfer_plan(peer)
-    assert worker._prepare_transfer_plan(peer, is_pull=True).by_group
+        worker._prepare_push_plan(peer)
+    assert worker._prepare_pull_plan(peer).by_group
 
 
 def test_registration_invalidates_peer_plans():
     worker = _packed_mla_worker([0, 1], kv_role="kv_consumer")
     meta = worker._build_xfer_metadata({}, include_regions=True)
-    plan = worker._prepare_transfer_plan(meta)
+    plan = worker._prepare_push_plan(meta)
     steady = worker._build_xfer_metadata({}, include_regions=False)
     assert not steady.regions and not steady.physical_blocks_per_group
     assert worker._lookup_peer_layout(steady) is plan
@@ -2931,7 +2931,7 @@ def test_registration_invalidates_peer_plans():
     with patch.object(FakeMooncakeWrapper, "batch_register_memory", return_value=0):
         worker.register_kv_caches(caches)
     assert worker._lookup_peer_layout(meta) is None
-    (copy,) = worker._prepare_transfer_plan(meta, is_pull=True).by_group[((0, 0),)]
+    (copy,) = worker._prepare_pull_plan(meta).by_group[((0, 0),)]
     assert copy.src == meta.regions[0].base_addr
     assert copy.dst == caches.memory.base_tensors[0].data_ptr()
 
@@ -2950,9 +2950,9 @@ def _tp_plan(producer, decoder):
         meta = sender._build_xfer_metadata({}, include_regions=True)
         return receiver._xfer_meta_decoder.decode(sender._encoder.encode(meta))
 
-    plan = producer._prepare_transfer_plan(metadata(decoder, producer))
+    plan = producer._prepare_push_plan(metadata(decoder, producer))
     remote = metadata(producer, decoder)
-    assert decoder._prepare_transfer_plan(remote, is_pull=True) == plan
+    assert decoder._prepare_pull_plan(remote) == plan
     return plan
 
 
@@ -3093,10 +3093,13 @@ def test_partial_shard_and_replica_keep_separate_block_ids():
 def test_tp_shared_mla_rejects_missing_layer():
     producer = _tp_worker(_shared_mla_groups(), KVCacheLayout.LBNHC, 1)
     decoder = _tp_worker(_shared_mla_groups()[:1], KVCacheLayout.LBNHC, 2, 1)
-    for worker, peer, pull in ((producer, decoder, False), (decoder, producer, True)):
+    for prepare, peer in (
+        (producer._prepare_push_plan, decoder),
+        (decoder._prepare_pull_plan, producer),
+    ):
         meta = peer._build_xfer_metadata({}, include_regions=True)
         with pytest.raises(ValueError, match="No matching"):
-            worker._prepare_transfer_plan(meta, is_pull=pull)
+            prepare(meta)
 
 
 @pytest.mark.cpu_test
@@ -3226,7 +3229,7 @@ def test_packed_bhlnc_partial_pp_copies_only_common_layers():
     decoder = _tp_worker([make_kv_cache_group(names, spec)], layout, 1)
     meta = producer._build_xfer_metadata({}, include_regions=True)
     meta.remote_pp_size = 2
-    copies = decoder._prepare_transfer_plan(meta, is_pull=True).by_group[((0, 0),)]
+    copies = decoder._prepare_pull_plan(meta).by_group[((0, 0),)]
     for side, worker in (("src", producer), ("dst", decoder)):
         layer = worker.device_kv_caches[names[1]]
         assert [getattr(c, side) for c in copies] == [h.data_ptr() for h in layer[0]]
@@ -3268,25 +3271,25 @@ def test_tp_slicing_validates_peer_views_before_copy(remote_tp_size):
     worker = _tp_worker([make_kv_cache_group([name], spec)], KVCacheLayout.LHBNC, 1)
     meta = worker._build_xfer_metadata({}, include_regions=True)
     meta.remote_tp_size = remote_tp_size
-    assert worker._prepare_transfer_plan(meta).by_group
+    assert worker._prepare_push_plan(meta).by_group
     (region,) = meta.regions
     _, second = region.span_offsets
-    for pull in (False, True):
+    for prepare in (worker._prepare_push_plan, worker._prepare_pull_plan):
         meta.regions = [msgspec.structs.replace(region, views={})]
         with pytest.raises(ValueError, match="Missing or incompatible TP views"):
-            worker._prepare_transfer_plan(meta, is_pull=pull)
+            prepare(meta)
         views = {"": (second + region.block_stride, (1, 1), (1, 1))}
         meta.regions = [msgspec.structs.replace(region, views=views)]
         with pytest.raises(ValueError, match="Invalid TP view"):
-            worker._prepare_transfer_plan(meta, is_pull=pull)
+            prepare(meta)
 
         # The second head starts in the gap before its advertised span.
         meta.regions = [msgspec.structs.replace(region, span_offsets=(0, second + 1))]
         with pytest.raises(ValueError, match="outside page spans"):
-            worker._prepare_transfer_plan(meta, is_pull=pull)
+            prepare(meta)
 
 
-def test_prepare_transfer_plan_validates_kernel_splits():
+def test_transfer_plan_validates_kernel_splits():
     """Peer splits are checked per aligned region for push, pull, and region maps."""
     worker = _packed_mla_worker([0, 1])
     base_meta = worker._build_xfer_metadata({}, include_regions=True)
@@ -3295,7 +3298,7 @@ def test_prepare_transfer_plan_validates_kernel_splits():
             base_meta, physical_blocks_per_group=bad_splits
         )
         with pytest.raises(ValueError, match="kernel block split"):
-            worker._prepare_transfer_plan(bad_meta)
+            worker._prepare_push_plan(bad_meta)
 
     # Region-mapped pull: producer has 1 group ([1]), decoder has 2 ([1, 1]).
     decoder_cfg = _make_packed_mla_kv_cache_config(4, num_groups=2)
@@ -3325,11 +3328,11 @@ def test_prepare_transfer_plan_validates_kernel_splits():
             ],
             {},
         )
-        plan = decoder._prepare_transfer_plan(ok_meta, is_pull=True)
+        plan = decoder._prepare_pull_plan(ok_meta)
         assert set(plan.by_group) == {((0, 0),), ((0, 1),)}
         split_meta = msgspec.structs.replace(ok_meta, physical_blocks_per_group=[2])
         with pytest.raises(ValueError, match="kernel block split"):
-            decoder._prepare_transfer_plan(split_meta, is_pull=True)
+            decoder._prepare_pull_plan(split_meta)
 
 
 @pytest.mark.cpu_test
@@ -3491,7 +3494,7 @@ async def test_steady_pull_omits_layout_and_unknown_id_asks_for_resend():
             layout_id=layout_id,
         )
 
-    plan = worker._prepare_transfer_plan(handshake(1))
+    plan = worker._prepare_push_plan(handshake(1))
     assert worker._lookup_peer_layout(_short_xfer_meta(worker, 1, req_blocks)) is plan
 
     sock = MagicMock()
@@ -3517,10 +3520,10 @@ async def test_peer_layouts_evict_least_recently_used(monkeypatch):
             layout_id=layout_id,
         )
 
-    worker._prepare_transfer_plan(handshake(1))
-    worker._prepare_transfer_plan(handshake(3))
+    worker._prepare_push_plan(handshake(1))
+    worker._prepare_push_plan(handshake(3))
     assert worker._lookup_peer_layout(_short_xfer_meta(worker, 1, req_blocks))
-    worker._prepare_transfer_plan(handshake(5))
+    worker._prepare_push_plan(handshake(5))
 
     assert worker._lookup_peer_layout(_short_xfer_meta(worker, 1, req_blocks))
     assert worker._lookup_peer_layout(_short_xfer_meta(worker, 5, req_blocks))
@@ -3776,7 +3779,7 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     worker.finished_sending_reqs = set()
     worker.transfer_topo = MagicMock()
     worker.transfer_topo.handshake_target_ranks.return_value = [0]
-    worker._prepare_transfer_plan = lambda _meta: TransferPlan({}, ())
+    worker._prepare_push_plan = lambda _meta: TransferPlan({}, ())
     worker._plan_writes = MagicMock(
         return_value=(
             np.asarray([0x1000], dtype=np.uint64),

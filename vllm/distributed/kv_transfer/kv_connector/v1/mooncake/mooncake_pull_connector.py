@@ -992,7 +992,7 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                     ),
                 )
             try:
-                plan = self._prepare_transfer_plan(meta, is_pull=True)
+                plan = self._prepare_pull_plan(meta)
             except (ValueError, RuntimeError, OverflowError) as exc:
                 return None, str(exc)
             layout = _PeerLayout(

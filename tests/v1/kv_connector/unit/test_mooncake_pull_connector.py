@@ -542,11 +542,12 @@ def test_plan_reads_addresses_producer_and_local_blocks(
         meta = worker._build_xfer_metadata({}, include_regions=True)
         (region,) = meta.regions
         meta.regions = [msgspec.structs.replace(region, base_addr=0x1000)]
-        plan = worker._prepare_transfer_plan(meta, is_pull=True)
+        layout, error = worker._resolve_peer_layout("producer", meta, None)
+        assert error is None and layout is not None
         local_ptrs, remote_ptrs, lengths, err_reqs, err_msg = worker._plan_reads(
             pull_metas,
             {"d-req": ("xfer", resolved_ids)},
-            plan,
+            layout.plan,
         )
 
     assert (err_reqs, err_msg) == ([], None)

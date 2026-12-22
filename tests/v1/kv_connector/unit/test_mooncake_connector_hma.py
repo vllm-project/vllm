@@ -626,7 +626,7 @@ def test_hisparse_import_copies_uncached_pages(
                 expected_regs.append((host_reg.data_ptr(), host_reg.nbytes))
             assert set(zip(*reg.call_args.args)) == set(expected_regs)
         assert pull.local_block_ids == [[6, 5], [7, 2, 6]]
-        plan = producer._prepare_transfer_plan(meta)
+        plan = producer._prepare_push_plan(meta)
         sources, destinations, lengths, errors, message = producer._plan_writes(
             [("d", send)], meta, plan
         )
@@ -719,7 +719,7 @@ def test_hisparse_import_rejects_incompatible_layout(hisparse_producer):
     meta = _xfer_meta(regions, {"d": ("x", [[5, 6], [7]])})
     meta.remote_tp_size = 2
     with pytest.raises(ValueError) as exc:
-        producer._prepare_transfer_plan(meta)
+        producer._prepare_push_plan(meta)
     error = str(exc.value)
     assert error == (
         "Region-mapped source and destination payloads differ "

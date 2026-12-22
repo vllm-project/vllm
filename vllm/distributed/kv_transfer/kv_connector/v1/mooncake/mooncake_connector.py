@@ -228,28 +228,27 @@ class _TransferLayout:
     requires_draft_context_kv: bool
     splits: list[int] = field(default_factory=list)
     layers: dict[str, TransferRegion] = field(default_factory=dict)
-    local_views: dict[str, dict[str, torch.Tensor]] | None = None
+    layer_views: dict[str, dict[str, torch.Tensor]] = field(default_factory=dict)
 
     @classmethod
     def from_peer(cls, meta: MooncakeXferMetadata) -> "_TransferLayout":
         layers = {}
+        layer_views = {}
         for region in meta.regions:
-            if region.layer_name in layers:
+            name = region.layer_name
+            if name in layers:
                 raise ValueError("Duplicate layer in Mooncake peer layout")
             region.validate_views()
-            layers[region.layer_name] = region
+            layers[name] = region
+            layer_views[name] = deserialize_layer_meta_tensors(region.views)
         return cls(
             (meta.remote_tp_size, meta.remote_tp_rank),
             meta.remote_pp_size,
             meta.requires_draft_context_kv,
             meta.physical_blocks_per_group,
             layers,
+            layer_views,
         )
-
-    def views_for(self, region: TransferRegion) -> dict[str, torch.Tensor]:
-        if self.local_views is not None:
-            return self.local_views[region.layer_name]
-        return deserialize_layer_meta_tensors(region.views)
 
 
 def _contiguous_runs(
@@ -281,10 +280,10 @@ def _tp_slices(
         raise ValueError(f"Page length mismatch for {src.layer_name}")
 
     pairs = pair_shards(
-        producer.views_for(src),
+        producer.layer_views[src.layer_name],
         p_size,
         p_rank,
-        consumer.views_for(dst),
+        consumer.layer_views[dst.layer_name],
         d_size,
         receiving=False,
     ).get(d_rank)
@@ -2213,7 +2212,7 @@ class MooncakeConnectorWorker:
             plan = stored
         else:
             try:
-                plan = self._prepare_transfer_plan(meta)
+                plan = self._prepare_push_plan(meta)
             except (ValueError, RuntimeError, OverflowError) as exc:
                 response = MooncakeXferResponse(
                     status=MooncakeXferResponseStatus.ERROR,
@@ -2585,7 +2584,7 @@ class MooncakeConnectorWorker:
 
         splits = self._resolve_physical_blocks_per_group(kv_caches)
         layers: dict[str, TransferRegion] = {}
-        local_views: dict[str, dict[str, torch.Tensor]] = {}
+        layer_views: dict[str, dict[str, torch.Tensor]] = {}
         # Packed rows start at pool offset zero. Other spans start their own segment.
         segment_starts = {(s.pool, s.offset) for s in memory.segments}
         skip_host = config.hisparse_shared_host_pool and (
@@ -2612,7 +2611,7 @@ class MooncakeConnectorWorker:
             assert length % kernel_blocks == 0
             block = byte_view(kv_caches[layer_name][:1])
             views = layer_spec.slice_for_tp_transfer(block)
-            local_views[layer_name] = views
+            layer_views[layer_name] = views
             # Singleton strides do not affect which bytes a view addresses.
             serialized = serialize_layer_meta_tensors(views)
             for name, (offset, shape, strides) in serialized.items():
@@ -2645,7 +2644,7 @@ class MooncakeConnectorWorker:
             raise RuntimeError("No KV cache tensors were registered with Mooncake.")
 
         self._layout = replace(
-            self._layout, splits=splits, layers=layers, local_views=local_views
+            self._layout, splits=splits, layers=layers, layer_views=layer_views
         )
         if self._layerwise:
             self._init_layerwise_layout()
@@ -3353,14 +3352,11 @@ class MooncakeConnectorWorker:
         )
         return TransferPlan(copies, tuple(producer.splits), mamba_groups, remapped)
 
-    def _prepare_transfer_plan(
-        self, meta: MooncakeXferMetadata, *, is_pull: bool = False
-    ) -> TransferPlan:
-        peer = _TransferLayout.from_peer(meta)
-        if is_pull:
-            return self._plan_layer_copies(peer, self._layout)
+    def _prepare_pull_plan(self, meta: MooncakeXferMetadata) -> TransferPlan:
+        return self._plan_layer_copies(_TransferLayout.from_peer(meta), self._layout)
 
-        plan = self._plan_layer_copies(self._layout, peer)
+    def _prepare_push_plan(self, meta: MooncakeXferMetadata) -> TransferPlan:
+        plan = self._plan_layer_copies(self._layout, _TransferLayout.from_peer(meta))
         if meta.layout_id:
             key = self._peer_layout_key(meta)
             self._layout_by_peer[key] = plan

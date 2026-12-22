@@ -401,7 +401,7 @@ def test_non_overlapping_physical_pages(block_offsets):
     with mooncake_register_worker(kv_cache_config) as (worker, _):
         worker.register_kv_caches(kv_caches)
     meta = worker._build_xfer_metadata({}, include_regions=True)
-    plan = worker._prepare_transfer_plan(meta)
+    plan = worker._prepare_push_plan(meta)
     addr = kv_caches["model.layers.0.self_attn"].data_ptr()
     size = uniform_spec(kv_cache_config.kv_cache_groups[0]).page_size_bytes // ratio
     request = TransferRequest(
