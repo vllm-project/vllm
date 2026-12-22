@@ -2196,19 +2196,6 @@ class MooncakeConnectorWorker:
     ):
         if meta.protocol_version != int(self._layerwise):
             raise ValueError("Mooncake peers must use the same transfer_mode")
-        if (
-            self._layerwise
-            and meta.requires_draft_context_kv
-            and not self.projects_draft_context_kv
-        ):
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR,
-                err_msg=(
-                    "Missing draft context KV. Configure the same drafter on prefill."
-                ),
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
         if self._layerwise:
             await self._layerwise_request_handler.receive_decode_ready(
                 identity, sock, meta
@@ -2481,18 +2468,17 @@ class MooncakeConnectorWorker:
 
     def _validate_region_mapped_layout(
         self,
-        meta: MooncakeXferMetadata,
+        producer: MooncakeXferMetadata,
+        consumer: MooncakeXferMetadata,
         pairs: list[tuple[TransferRegion, TransferRegion]],
-        consumer_layers: int,
     ) -> None:
-        if (
-            self.pp_size != 1
-            or meta.remote_pp_size != 1
-            or any(ratio != 1 for ratio in self._physical_blocks_per_logical_kv_block)
-            or not self.use_mla
+        if not self.use_mla or any(
+            layout.remote_pp_size != 1
+            or any(s != 1 for s in layout.physical_blocks_per_group)
+            for layout in (producer, consumer)
         ):
             raise ValueError("Region-mapped imports require PP1 and unsplit MLA pages")
-        if len(pairs) != consumer_layers:
+        if len(pairs) != len(consumer.regions):
             raise ValueError("Region-mapped imports require matching layer sets")
         for source, destination in pairs:
             if source.page_size != destination.page_size:
@@ -3346,71 +3332,64 @@ class MooncakeConnectorWorker:
             )
 
     def _pair_layers(
-        self, meta: MooncakeXferMetadata, *, is_pull: bool = False
+        self, producer: MooncakeXferMetadata, consumer: MooncakeXferMetadata
     ) -> list[tuple[TransferRegion, TransferRegion]]:
-        """Pair the common PP layers in producer order, including for reads."""
-        local = self.registered_regions
-        remote = meta.regions
-        producer, consumer = (remote, local) if is_pull else (local, remote)
-        src_splits = self._physical_blocks_per_logical_kv_block
-        dst_splits = meta.physical_blocks_per_group
-        if is_pull:
-            src_splits, dst_splits = dst_splits, src_splits
-        if len({r.layer_name for r in remote}) != len(remote):
-            raise ValueError("Duplicate layer in Mooncake peer layout")
-        by_name = {r.layer_name: r for r in consumer}
-        pairs = []
-        for src in producer:
-            dst = by_name.get(src.layer_name)
-            if dst is None:
-                if self._layerwise or self.pp_size != meta.remote_pp_size:
-                    continue
-                raise ValueError(f"No matching consumer layer for {src.layer_name}")
-            i, j = src.group_index, dst.group_index
-            if not (0 <= i < len(src_splits) and 0 <= j < len(dst_splits)):
-                raise ValueError(f"Missing kernel block split for {src.layer_name}")
-            if src_splits[i] <= 0 or src_splits[i] != dst_splits[j]:
-                raise ValueError(
-                    f"Expected matching kernel block splits for {src.layer_name}"
-                )
-            pairs.append((src, dst))
-        return pairs
-
-    def _prepare_transfer_plan(
-        self, meta: MooncakeXferMetadata, *, is_pull: bool = False
-    ) -> TransferPlan:
-        src_tp = (self.tp_size, self.tp_rank)
-        dst_tp = (meta.remote_tp_size, meta.remote_tp_rank)
-        has_draft = self.projects_draft_context_kv
-        needs_draft = meta.requires_draft_context_kv
-        if is_pull:
-            src_tp, dst_tp = dst_tp, src_tp
-            has_draft, needs_draft = needs_draft, has_draft
-        if needs_draft and not has_draft:
+        """Pair the common PP layers in producer order."""
+        if (
+            consumer.requires_draft_context_kv
+            and not producer.requires_draft_context_kv
+        ):
             raise ValueError(
                 "Missing draft context KV. Configure the same drafter on prefill."
             )
-        pairs = self._pair_layers(meta, is_pull=is_pull)
+        src_splits = producer.physical_blocks_per_group
+        dst_splits = consumer.physical_blocks_per_group
+        destinations = consumer.index_layers()
+        partial = self._layerwise or producer.remote_pp_size != consumer.remote_pp_size
+        pairs = []
+        for name, src in producer.index_layers().items():
+            dst = destinations.get(name)
+            if dst is None:
+                if partial:
+                    continue
+                raise ValueError(f"No matching consumer layer for {name}")
+            i, j = src.group_index, dst.group_index
+            if not (0 <= i < len(src_splits) and 0 <= j < len(dst_splits)):
+                raise ValueError(f"Missing kernel block split for {name}")
+            if src_splits[i] <= 0 or src_splits[i] != dst_splits[j]:
+                raise ValueError(f"Expected matching kernel block splits for {name}")
+            pairs.append((src, dst))
+        return pairs
+
+    def _plan_layer_copies(
+        self, producer: MooncakeXferMetadata, consumer: MooncakeXferMetadata
+    ) -> TransferPlan:
+        pairs = self._pair_layers(producer, consumer)
         remapped = any(src.group_index != dst.group_index for src, dst in pairs)
         if remapped:
-            consumer = self.registered_regions if is_pull else meta.regions
-            self._validate_region_mapped_layout(meta, pairs, len(consumer))
+            self._validate_region_mapped_layout(producer, consumer, pairs)
         copies = _coalesce_copies(
-            (src, dst, _tp_slices(src, dst, src_tp=src_tp, dst_tp=dst_tp))
+            (src, dst, _tp_slices(src, dst, src_tp=producer.tp, dst_tp=consumer.tp))
             for src, dst in pairs
-        )
-        splits = (
-            meta.physical_blocks_per_group
-            if is_pull
-            else self._physical_blocks_per_logical_kv_block
         )
         mamba_groups = frozenset(
             i
             for i, group in enumerate(self.kv_cache_config.transfer_groups)
             if issubclass(group.manager_cls, MambaManager)
         )
-        plan = TransferPlan(copies, tuple(splits), mamba_groups, remapped)
-        if meta.layout_id and not is_pull:
+        return TransferPlan(
+            copies, tuple(producer.physical_blocks_per_group), mamba_groups, remapped
+        )
+
+    def _prepare_transfer_plan(
+        self, meta: MooncakeXferMetadata, *, is_pull: bool = False
+    ) -> TransferPlan:
+        local = self._build_xfer_metadata({}, include_regions=True)
+        if is_pull:
+            return self._plan_layer_copies(meta, local)
+
+        plan = self._plan_layer_copies(local, meta)
+        if meta.layout_id:
             key = self._peer_layout_key(meta)
             self._layout_by_peer[key] = plan
             self._layout_by_peer.move_to_end(key)
@@ -3498,9 +3477,7 @@ class MooncakeConnectorWorker:
             req_blocks=req_blocks,
             regions=self.registered_regions if include_regions else [],
             requires_draft_context_kv=(
-                self.projects_draft_context_kv
-                if include_regions or self._layerwise
-                else False
+                include_regions and self.projects_draft_context_kv
             ),
             read_lease_timeout_s=read_lease_timeout_s,
         )
@@ -3660,29 +3637,25 @@ class MooncakeConnectorWorker:
             self.cached_block_slices.clear()
 
     def _prepare_layerwise_regions(
-        self, meta: MooncakeXferMetadata
+        self, consumer: MooncakeXferMetadata
     ) -> dict[str, LayerTransfer]:
+        producer = self._build_xfer_metadata({}, include_regions=True)
         layers = {}
-        for src, dst in self._pair_layers(meta):
+        for src, dst in self._pair_layers(producer, consumer):
             name = src.layer_name
             group = self.kv_cache_config.transfer_groups[src.group_index]
             if (
                 issubclass(group.manager_cls, (MambaManager, CircularBufferManager))
-                and meta.remote_tp_size != self.tp_size
+                and producer.remote_tp_size != consumer.remote_tp_size
             ):
                 raise ValueError("Recurrent states currently require equal TP sizes")
-            if meta.cache_specs.get(name) != self._cache_specs[name]:
+            if consumer.cache_specs.get(name) != self._cache_specs[name]:
                 raise ValueError(f"Incompatible cache semantics for {name}")
-            ranges = _tp_slices(
-                src,
-                dst,
-                src_tp=(self.tp_size, self.tp_rank),
-                dst_tp=(meta.remote_tp_size, meta.remote_tp_rank),
-            )
+            ranges = _tp_slices(src, dst, src_tp=producer.tp, dst_tp=consumer.tp)
             if ranges:
                 layers[name] = LayerTransfer(
                     dst.group_index,
-                    self._physical_blocks_per_logical_kv_block[src.group_index],
+                    producer.physical_blocks_per_group[src.group_index],
                     [
                         BlockCopy(
                             src.base_addr + a,

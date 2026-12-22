@@ -58,6 +58,16 @@ class MooncakeXferMetadata(
     # Independent of layout caching; zero means a release-only notification.
     req_num_external_tokens: dict[ReqId, int] = msgspec.field(default_factory=dict)
 
+    def index_layers(self) -> dict[str, TransferRegion]:
+        layers = {region.layer_name: region for region in self.regions}
+        if len(layers) != len(self.regions):
+            raise ValueError("Duplicate layer in Mooncake peer layout")
+        return layers
+
+    @property
+    def tp(self) -> tuple[int, int]:
+        return self.remote_tp_size, self.remote_tp_rank
+
     @property
     def worker_key(self) -> WorkerKey:
         return (

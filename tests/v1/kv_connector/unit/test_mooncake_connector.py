@@ -3047,6 +3047,15 @@ def test_coalesce_only_adjacent_bytes(src_gap, dst_gap):
     assert sizes == ([1000, 1000] if src_gap or dst_gap else [2000])
 
 
+def test_only_the_consumer_can_require_draft_kv_from_its_peer():
+    worker, _, _, _ = _register_sliced_packed_mla([0])
+    peer = worker._build_xfer_metadata({}, include_regions=True)
+    peer.requires_draft_context_kv = True
+    with pytest.raises(ValueError, match="Configure the same drafter"):
+        worker._prepare_transfer_plan(peer)
+    assert worker._prepare_transfer_plan(peer, is_pull=True).by_group
+
+
 def test_registration_invalidates_peer_plans():
     worker, _, _, _ = _register_sliced_packed_mla([0, 1], kv_role="kv_consumer")
     meta = worker._build_xfer_metadata({}, include_regions=True)
@@ -3054,9 +3063,6 @@ def test_registration_invalidates_peer_plans():
     steady = worker._build_xfer_metadata({}, include_regions=False)
     assert not steady.regions and not steady.physical_blocks_per_group
     assert worker._lookup_peer_layout(steady) is plan
-    needs_draft = msgspec.structs.replace(meta, requires_draft_context_kv=True)
-    with pytest.raises(ValueError, match="Configure the same drafter"):
-        worker._prepare_transfer_plan(needs_draft)
     _, caches = _allocate_packed_mla([0, 1])
     with patch.object(FakeMooncakeWrapper, "batch_register_memory", return_value=0):
         worker.register_kv_caches(caches)

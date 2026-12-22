@@ -762,13 +762,21 @@ def test_layerwise_rejects_unsupported_execution_mode(role, graph, error):
 
 
 @pytest.mark.asyncio
-async def test_layerwise_rejects_request_protocol_before_copy():
+@pytest.mark.parametrize(
+    "version,needs_draft,error",
+    [(0, False, "same transfer_mode"), (1, True, "same drafter")],
+)
+async def test_layerwise_rejects_incompatible_handshake_before_copy(
+    version, needs_draft, error
+):
     with _layerwise_copy_worker() as worker:
         source = next(iter(worker.device_kv_caches.values()))
         destination = torch.zeros_like(source)
         remote = _copy_destination_metadata(worker, [destination], {"a": (3,)})
-        remote = msgspec.structs.replace(remote, protocol_version=0)
-        with pytest.raises(ValueError, match="same transfer_mode"):
+        remote = msgspec.structs.replace(
+            remote, protocol_version=version, requires_draft_context_kv=needs_draft
+        )
+        with pytest.raises(ValueError, match=error):
             await worker.send_kv_to_decode(b"decode", AsyncMock(), remote)
         assert not torch.any(destination)
 
