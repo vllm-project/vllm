@@ -7,7 +7,9 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import patch
 
+import numpy as np
 import torch
 
 from vllm.config.multimodal import MultiModalConfig
@@ -417,8 +419,55 @@ def test_set_default_torch_num_threads_concurrent_and_nested():
         t1.join(timeout=5)
         t2.join(timeout=5)
 
+        assert not t1.is_alive()
+        assert not t2.is_alive()
         assert errors == []
         assert torch.get_num_threads() == baseline
+
+        # A concurrent wider cap (e.g. OMP_NUM_THREADS > 1) must not raise
+        # num_threads above an active narrower cap (e.g. audio resampler = 1).
+        narrow_entered = threading.Event()
+        wide_entered = threading.Event()
+        narrow_checked = threading.Event()
+        cap_errors: list[BaseException] = []
+
+        def worker_narrow() -> None:
+            try:
+                with set_default_torch_num_threads(1):
+                    narrow_entered.set()
+                    assert wide_entered.wait(timeout=5)
+                    assert torch.get_num_threads() == 1
+                    narrow_checked.set()
+            except BaseException as exc:
+                cap_errors.append(exc)
+            finally:
+                narrow_entered.set()
+                narrow_checked.set()
+
+        def worker_wide() -> None:
+            try:
+                assert narrow_entered.wait(timeout=5)
+                with set_default_torch_num_threads(target_outer):
+                    assert torch.get_num_threads() == 1
+                    wide_entered.set()
+                    assert narrow_checked.wait(timeout=5)
+            except BaseException as exc:
+                cap_errors.append(exc)
+            finally:
+                wide_entered.set()
+
+        t_narrow = threading.Thread(target=worker_narrow)
+        t_wide = threading.Thread(target=worker_wide)
+        t_narrow.start()
+        t_wide.start()
+        t_narrow.join(timeout=5)
+        t_wide.join(timeout=5)
+
+        assert not t_narrow.is_alive()
+        assert not t_wide.is_alive()
+        assert cap_errors == []
+        assert torch.get_num_threads() == baseline
+
         # Verify the process-wide default (observed by newly spawned threads),
         # not just the main thread's OpenMP ICV, was restored to baseline.
         observed: list[int] = []
@@ -478,3 +527,92 @@ def test_numba_workqueue_threading_layer_serializes_concurrent_threads():
     assert max_active == 1
     assert os.environ.get("NUMBA_THREADING_LAYER") == prev_env
     assert numba.config.THREADING_LAYER == prev_cfg
+
+
+def test_audio_resampler_torchaudio_concurrent_preserves_mkldnn():
+    from vllm.multimodal import audio as mm_audio
+
+    original = torch.backends.mkldnn.enabled
+    resampler = mm_audio.AudioResampler(target_sr=16000, method="torchaudio")
+    waveform = np.sin(np.linspace(0, 10, 4410, dtype=np.float32))
+
+    t1_inside = threading.Event()
+    t2_calling = threading.Event()
+    t2_inside = threading.Event()
+    t1_exited = threading.Event()
+    active = 0
+    max_active = 0
+    state_lock = threading.Lock()
+    errors: list[BaseException] = []
+    outputs: list[np.ndarray] = []
+    real_get = mm_audio._get_torchaudio_resampler
+
+    def synced_get(orig_sr: int, target_sr: int):
+        real_resampler = real_get(orig_sr, target_sr)
+
+        def wrapped(tensor: torch.Tensor) -> torch.Tensor:
+            nonlocal active, max_active
+            with state_lock:
+                active += 1
+                max_active = max(max_active, active)
+                is_first = not t1_inside.is_set()
+            try:
+                assert torch.backends.mkldnn.enabled is False
+                if is_first:
+                    t1_inside.set()
+                    assert t2_calling.wait(timeout=5)
+                    # If unguarded, worker_2 enters here and overlaps.
+                    t2_inside.wait(timeout=0.05)
+                else:
+                    t2_inside.set()
+                    if not t1_exited.is_set():
+                        assert t1_exited.wait(timeout=5)
+                assert torch.backends.mkldnn.enabled is False
+                return real_resampler(tensor)
+            finally:
+                with state_lock:
+                    active -= 1
+
+        return wrapped
+
+    def worker_1() -> None:
+        try:
+            outputs.append(resampler.resample(waveform, orig_sr=44100))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            t1_inside.set()
+            t1_exited.set()
+
+    def worker_2() -> None:
+        try:
+            assert t1_inside.wait(timeout=5)
+            t2_calling.set()
+            outputs.append(resampler.resample(waveform, orig_sr=44100))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            t2_calling.set()
+            t2_inside.set()
+
+    try:
+        torch.backends.mkldnn.enabled = True
+        with patch.object(
+            mm_audio, "_get_torchaudio_resampler", side_effect=synced_get
+        ):
+            t1 = threading.Thread(target=worker_1)
+            t2 = threading.Thread(target=worker_2)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+        assert errors == []
+        assert max_active == 1
+        assert len(outputs) == 2
+        np.testing.assert_allclose(outputs[0], outputs[1])
+        assert torch.backends.mkldnn.enabled is True
+    finally:
+        torch.backends.mkldnn.enabled = original

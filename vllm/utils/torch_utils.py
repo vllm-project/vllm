@@ -318,6 +318,10 @@ def set_default_torch_num_threads(num_threads: int | None = None):
 
     `None` means using the value of the environment variable `OMP_NUM_THREADS`
     (or `1` if that is not available).
+
+    When nested or entered concurrently across threads, the effective thread
+    count is the minimum across all active contexts until the last context
+    exits and restores the original process default.
     """
     if num_threads is None:
         num_threads = 1
@@ -340,7 +344,7 @@ def set_default_torch_num_threads(num_threads: int | None = None):
         if not _torch_num_threads_active:
             _torch_num_threads_saved = torch.get_num_threads()
         _torch_num_threads_active.append(num_threads)
-        torch.set_num_threads(num_threads)
+        torch.set_num_threads(min(_torch_num_threads_active))
 
     try:
         yield
@@ -351,7 +355,7 @@ def set_default_torch_num_threads(num_threads: int | None = None):
                     _torch_num_threads_active.pop(idx)
                     break
             if _torch_num_threads_active:
-                torch.set_num_threads(_torch_num_threads_active[-1])
+                torch.set_num_threads(min(_torch_num_threads_active))
             elif _torch_num_threads_saved is not None:
                 torch.set_num_threads(_torch_num_threads_saved)
                 _torch_num_threads_saved = None
