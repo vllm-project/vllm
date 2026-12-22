@@ -136,6 +136,46 @@ def test_gemma_fused_add_rmsnorm(shape, dtype):
     assert torch.equal(got_res, ref_res)
 
 
+@pytest.mark.parametrize("shape", [(1, 4096), (37, 6144), (128, 2048)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_gemma_rmsnorm_non_contiguous_weight(shape, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(*shape, device=DEVICE, dtype=dtype)
+    w = torch.randn(shape[-1], device=DEVICE, dtype=dtype) * 0.1
+    backing = torch.zeros(2 * shape[-1], device=DEVICE, dtype=dtype)
+    backing[::2] = w
+    w_strided = backing[::2]
+    assert w_strided.stride(0) == 2 and torch.equal(w_strided, w)
+    got = gemma_rmsnorm(x, w_strided, EPS)
+    ref = _ref_gemma_rmsnorm(x, w, EPS)
+    ctrl = gemma_rmsnorm(x, w, EPS)
+    assert got.shape == x.shape
+    assert _relerr(got, ref) < 5e-3
+    assert torch.equal(got, ctrl)
+
+
+@pytest.mark.parametrize("shape", [(1, 6144), (64, 4096)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@torch.inference_mode()
+def test_gemma_fused_add_rmsnorm_non_contiguous_weight(shape, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(*shape, device=DEVICE, dtype=dtype)
+    res = torch.randn(*shape, device=DEVICE, dtype=dtype)
+    w = torch.randn(shape[-1], device=DEVICE, dtype=dtype) * 0.1
+    backing = torch.zeros(2 * shape[-1], device=DEVICE, dtype=dtype)
+    backing[::2] = w
+    w_strided = backing[::2]
+    assert w_strided.stride(0) == 2 and torch.equal(w_strided, w)
+    got_out, got_res = gemma_fused_add_rmsnorm(x, res, w_strided, EPS)
+    ref_out, ref_res = _ref_gemma_rmsnorm(x, w, EPS, residual=res)
+    ctrl_out, ctrl_res = gemma_fused_add_rmsnorm(x, res, w, EPS)
+    assert _relerr(got_out, ref_out) < 5e-3
+    assert torch.equal(got_out, ctrl_out)
+    assert torch.equal(got_res, ref_res)
+    assert torch.equal(got_res, ctrl_res)
+
+
 @torch.inference_mode()
 def test_gemma_rmsnorm_per_head_strided():
     """q_norm/k_norm normalize a non-contiguous `qkv.split` slice over head_dim."""

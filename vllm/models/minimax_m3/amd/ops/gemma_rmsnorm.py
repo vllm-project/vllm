@@ -46,6 +46,7 @@ def _gemma_rmsnorm_kernel(
     n_cols,
     stride_row,
     stride_col,
+    stride_w,
     eps,
     BLOCK_N: tl.constexpr,
 ):
@@ -57,7 +58,7 @@ def _gemma_rmsnorm_kernel(
     )
     var = tl.sum(x * x, axis=0) / n_cols
     rstd = 1.0 / tl.sqrt(var + eps)
-    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols * stride_w, mask=mask, other=0.0).to(tl.float32)
     out = x * rstd * (1.0 + w)
     tl.store(
         out_ptr + row * n_cols + cols,
@@ -80,6 +81,7 @@ def _gemma_fused_add_rmsnorm_kernel(
     stride_xcol,
     stride_rrow,
     stride_rcol,
+    stride_w,
     eps,
     BLOCK_N: tl.constexpr,
     QUANT_MXFP8: tl.constexpr,
@@ -105,7 +107,7 @@ def _gemma_fused_add_rmsnorm_kernel(
     )
     var = tl.sum(s * s, axis=0) / n_cols
     rstd = 1.0 / tl.sqrt(var + eps)
-    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols * stride_w, mask=mask, other=0.0).to(tl.float32)
     out = s * rstd * (1.0 + w)
     if ALSO_BF16:
         # The bf16 normed row too, for consumers that cannot take MXFP8 input.
@@ -167,6 +169,7 @@ def gemma_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Te
         n,
         x2.stride(0),
         x2.stride(1),
+        weight.stride(0),
         eps,
         BLOCK_N=block_n,
         num_warps=_num_warps(block_n),
@@ -300,6 +303,7 @@ def _gemma_fused_add_rmsnorm(
         x2.stride(1),
         r2.stride(0),
         r2.stride(1),
+        weight.stride(0),
         eps,
         BLOCK_N=block_n,
         QUANT_MXFP8=quant_mxfp8,
