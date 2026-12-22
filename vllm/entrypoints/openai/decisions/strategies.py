@@ -217,15 +217,18 @@ class ReadStrategy(ABC):
         )
 
     async def _process_media(
-        self, prompt: TokensPrompt, cache_salt: str | None
+        self,
+        prompt: TokensPrompt,
+        cache_salt: str | None,
+        *,
+        skip_mm_cache: bool = True,
     ) -> MultiModalInput:
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
         renderer = self.context.online_renderer.renderer
         try:
-            # Validation can still reject the prompt before the engine sees the media.
             engine_input = await renderer.process_for_engine_async(
-                prompt, time.time(), skip_mm_cache=True
+                prompt, time.time(), skip_mm_cache=skip_mm_cache
             )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
@@ -976,6 +979,9 @@ class JointSchemaStrategy(ReadStrategy):
         renderer = context.online_renderer.renderer
         self.tokenizer = renderer.get_tokenizer()
         self._encode_async = make_async(self.encode, executor=renderer._executor)
+        self._encode_bounded_async = make_async(
+            _encode_bounded, executor=renderer._executor
+        )
         self.max_length = min(
             self.MAX_LENGTH, context.engine_client.model_config.max_model_len
         )
@@ -1026,9 +1032,8 @@ class JointSchemaStrategy(ReadStrategy):
         return self._tokens(state[:end])[:remaining]
 
     async def _media_prefix(self, text: str) -> list[int]:
-        renderer = self.context.online_renderer.renderer
         limit = self.max_length - len(self.prefix) - len(self.suffix)
-        ids = await make_async(_encode_bounded, executor=renderer._executor)(
+        ids = await self._encode_bounded_async(
             self.tokenizer, text, limit, "media placeholders exceed the context length"
         )
         return self.prefix + ids
@@ -1356,6 +1361,16 @@ class D3Strategy(ReadStrategy):
         self._encode_async = make_async(
             self._encode_prompts, executor=renderer._executor
         )
+        bounds = None
+        if renderer.mm_processor is not None:
+            info = renderer.mm_processor.info
+            # The processor's image token bound assumes resizing.
+            kwargs = info._get_effective_mm_processor_kwargs({})
+            if kwargs.get("images_kwargs", {}).get("do_resize"):
+                bounds = info.get_mm_max_tokens_per_item(
+                    self.max_model_len, {"image": 1}
+                )
+        self._max_image_tokens = bounds.get("image") if bounds else None
 
     def limits(self) -> DecisionLimits:
         return DecisionLimits(
@@ -1460,6 +1475,8 @@ class D3Strategy(ReadStrategy):
         prefix: list[int],
         media: Mapping[str, Sequence[str]],
         cache_salt: str | None,
+        *,
+        max_tail_len: int,
     ) -> MultiModalInput:
         """The system prompt and the media placeholders, with the media read
         once for every question of the request."""
@@ -1497,7 +1514,15 @@ class D3Strategy(ReadStrategy):
             multi_modal_data=mm_data,
             mm_processor_kwargs={"videos_kwargs": {"do_sample_frames": False}},
         )
-        return await self._process_media(prompt, cache_salt)
+        # Only populate the sender cache if every question fits even at maximum
+        # image expansion. Video timestamps can add tokens beyond the visual budget.
+        fits = (
+            not videos
+            and self._max_image_tokens is not None
+            and len(prefix) + max_tail_len + len(images) * self._max_image_tokens
+            <= self.max_model_len
+        )
+        return await self._process_media(prompt, cache_salt, skip_mm_cache=not fits)
 
     async def read(
         self,
@@ -1527,7 +1552,9 @@ class D3Strategy(ReadStrategy):
 
         engine_inputs: list[EngineInput] = []
         if placeholders:
-            media_input = await self._render_media(prefix, media or {}, cache_salt)
+            media_input = await self._render_media(
+                prefix, media or {}, cache_salt, max_tail_len=max(map(len, prompt_ids))
+            )
             expanded = media_input["prompt_token_ids"]
             for i, ids in enumerate(prompt_ids):
                 if len(expanded) + len(ids) > self.max_model_len:

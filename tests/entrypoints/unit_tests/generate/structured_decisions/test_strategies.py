@@ -1102,7 +1102,40 @@ async def test_d3_checks_expanded_media_length(d3):
     serving.strategy.max_model_len = 512
     response = await serving.create_decision(request)
     assert isinstance(response, StructuredDecisionResponse)
-    assert engine.encode.call_args.args[0]["mm_kwargs"]["image"][0] is not None
+    prompt = engine.encode.call_args.args[0]
+    assert prompt["skip_mm_cache"]
+    assert prompt["mm_kwargs"]["image"][0] is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decision_model,cacheable",
+    [
+        ({"model": "Qwen/Qwen3.5-0.8B"}, True),
+        (
+            {
+                "model": "Qwen/Qwen3.5-0.8B",
+                "mm_processor_kwargs": {"images_kwargs": {"do_resize": False}},
+            },
+            False,
+        ),
+    ],
+)
+async def test_d3_reuses_image_only_when_all_questions_fit(d3, cacheable):
+    serving, engine, _ = d3
+    image = encode_image_url(Image.new("RGB", (256, 256)), format="PNG")
+    request = StructuredDecisionRequest(
+        state="test", questions=D3_REQUEST["questions"], images=[image]
+    )
+    for cached in (False, cacheable):
+        engine.encode.reset_mock()
+        response = await serving.create_decision(request)
+        assert isinstance(response, StructuredDecisionResponse)
+        assert engine.encode.call_count == len(request.questions)
+        for call in engine.encode.call_args_list:
+            prompt = call.args[0]
+            assert prompt.get("skip_mm_cache", False) is not cacheable
+            assert (prompt["mm_kwargs"]["image"][0] is None) == cached
 
 
 @pytest.mark.asyncio
