@@ -7,6 +7,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
@@ -20,7 +21,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadKey,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
@@ -42,12 +42,16 @@ JobId = int
 TIER_LABEL = "tier"
 
 
-@dataclass(slots=True)
-class SecondaryTierRequestContext(RequestOffloadingContext):
-    """Per-request offloading preferences of a secondary tier."""
+class StoreScope(Enum):
+    """Which of a request's chunks a secondary tier is given to store."""
 
-    # Whether newly stored primary chunks are cascaded to this tier.
-    receives_stores: bool = True
+    # No chunks: the tier is not ready, or has no destination for them.
+    NONE = "none"
+    # The chunks the request computed, never the ones it hit (ON_HIT).
+    NEW = "new"
+    # Every chunk of the request, including hits and chunks that are already
+    # in the primary tier.
+    REQUEST = "request"
 
 
 class TieringOffloadingMetrics:
@@ -216,7 +220,7 @@ class ParentManager(ABC):
     """
 
     @abstractmethod
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext: ...
+    def on_new_request(self, req_context: ReqContext) -> None: ...
 
     @abstractmethod
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult: ...
@@ -488,17 +492,17 @@ class SecondaryTierManager(ABC):
         """Take KV events for storage state owned by this tier."""
         return ()
 
-    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
+    def on_new_request(self, req_context: ReqContext) -> StoreScope:
         """Called when a new request is first seen by the scheduler.
-
-        Returns a SecondaryTierRequestContext expressing this tier's preference
-        for how chunks should be offloaded for this request.
 
         Args:
             req_context: Per-request context.
 
+        Returns:
+            Which of the request's chunks this tier stores.
+
         """
-        return SecondaryTierRequestContext()
+        return StoreScope.NEW
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.

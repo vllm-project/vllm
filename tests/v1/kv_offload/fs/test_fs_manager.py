@@ -339,3 +339,15 @@ def test_disk_hit_checks_this_engines_ranks(tmp_path):
         assert _resolve(manager, key) is LookupResult.MISS
     finally:
         manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    "trigger,stored", [(StoreTrigger.ON_HIT, False), (StoreTrigger.ON_COMPUTE, True)]
+)
+def test_hit_chunks_are_not_rewritten(manager, trigger, stored):
+    """The bounded index forgets files, so a miss there is no reason to write
+    a hit's chunks again."""
+    output = manager.prepare_store([_key(1)], [16], _CTX, trigger=trigger)
+    assert output is not None
+    assert output.keys_to_store == ([_key(1)] if stored else [])
+    assert not output.keys_to_retry

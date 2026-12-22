@@ -23,7 +23,6 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
     StepResult,
@@ -335,7 +334,7 @@ class CPUOffloadingManager(OffloadingManager):
     # --- OffloadingManager interface ---
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, req_context: ReqContext) -> None:
         self._finished_req_ids.pop(req_context.req_id, None)
         state = self._get_request_cache_access(req_context)
         invalidations = self._retention.on_new_request(req_context)
@@ -345,7 +344,6 @@ class CPUOffloadingManager(OffloadingManager):
             self._invalidate(
                 (key, self._policy.get(key)) for key in invalidations.lease_keys
             )
-        return RequestOffloadingContext()
 
     @override
     def lookup(

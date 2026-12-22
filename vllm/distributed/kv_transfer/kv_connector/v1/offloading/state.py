@@ -28,7 +28,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
     ReqContext,
-    RequestOffloadingContext,
     StoreTrigger,
     TierFilter,
     TierMatcher,
@@ -519,7 +518,6 @@ def parse_load_tier_filter(params: dict[str, Any] | None) -> TierFilter:
 class RequestOffloadState:
     config: SchedulerOffloadConfig
     req: Request
-    offloading_context: RequestOffloadingContext
     load_tier_filter: TierFilter = field(init=False)
     group_states: tuple[RequestGroupState, ...] = field(init=False)
     # upper bound on tokens to load for this request; None means no cap
@@ -531,6 +529,8 @@ class RequestOffloadState:
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
+    # A lookup restarted this request, and it has not been scheduled since.
+    admission_pending: bool = False
     # In-flight job IDs. Per the connector's invariant, at any given time
     # this contains either a single load job, or one or more store jobs.
     transfer_jobs: set[int] = field(default_factory=set)

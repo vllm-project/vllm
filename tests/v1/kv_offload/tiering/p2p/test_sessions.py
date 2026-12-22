@@ -27,7 +27,6 @@ from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
     ReqContext,
-    RequestOffloadingContext,
 )
 from vllm.v1.kv_offload.tiering.base import ClaimResult
 from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
@@ -311,9 +310,8 @@ class FakeParent:
         self.calls: list[tuple] = []
         self.demands: list[list[OffloadKey]] = []
 
-    def on_new_request(self, ctx: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, ctx: ReqContext) -> None:
         self.calls.append(("on_new_request", ctx.req_id))
-        return RequestOffloadingContext()
 
     def lookup(self, key: OffloadKey, ctx: ReqContext) -> LookupResult:
         self.calls.append(("lookup", key, ctx.req_id))

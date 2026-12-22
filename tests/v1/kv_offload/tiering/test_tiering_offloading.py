@@ -44,7 +44,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingGaugeMetadata,
     OffloadingKVEventsConfig,
     OffloadKey,
-    OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
     StepEndContext,
@@ -72,7 +71,7 @@ from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
     SecondaryTierManager,
-    SecondaryTierRequestContext,
+    StoreScope,
     TieringOffloadingMetrics,
     TransferJob,
 )
@@ -464,8 +463,8 @@ class MetricsSecondaryTierManager(SecondaryTierManager):
     def drain_jobs(self) -> None:
         return
 
-    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
-        return SecondaryTierRequestContext()
+    def on_new_request(self, req_context: ReqContext) -> StoreScope:
+        return StoreScope.NEW
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats = self.stats
@@ -1235,7 +1234,7 @@ class TestTieringOffloadingManager:
                 monkeypatch.setattr(
                     tier,
                     "on_new_request",
-                    lambda _: SecondaryTierRequestContext(receives_stores=False),
+                    lambda _: StoreScope.NONE,
                 )
 
         ctx = ReqContext(req_id=f"drain-{cascade_state}")
@@ -2011,6 +2010,35 @@ class TestTieringOffloadingManager:
         assert not result.keys_to_retry
         cascaded = [k for keys in self._cascaded_keys_for("req_partial") for k in keys]
         assert sorted(cascaded) == sorted(to_keys([0, 1, 2, 3, 4]))
+
+    def test_on_hit_store_cascades_to_request_level_tiers_only(
+        self, manager_setup, monkeypatch
+    ):
+        """A hit's chunks were computed by an earlier request, so a tier that
+        takes newly computed chunks must not be given them again."""
+        resident, lost, computed = to_keys(range(3))
+        trigger = StoreTrigger.ON_COMPUTE
+        self._start_request()
+        self.manager.prepare_store([resident], [16], _CTX, trigger=trigger)
+        self.manager.complete_store([resident], [16], _CTX, trigger=trigger)
+        self._simulate_on_schedule_end()
+        ctx = self._make_request_level_request(monkeypatch, "req_hit")
+        tier2_submit_store = MagicMock(wraps=self.secondary_tier2.submit_store)
+        monkeypatch.setattr(self.secondary_tier2, "submit_store", tier2_submit_store)
+
+        for keys, positions, trigger in (
+            ([resident, lost], [16, 32], StoreTrigger.ON_HIT),
+            ([computed], [48], StoreTrigger.ON_COMPUTE),
+        ):
+            result = self.manager.prepare_store(keys, positions, ctx, trigger=trigger)
+            assert result is not None
+            assert result.keys_to_store == keys[-1:]
+            self.manager.complete_store(keys[-1:], positions[-1:], ctx, trigger=trigger)
+
+        assert self._cascaded_keys_for("req_hit") == [{resident}, {lost}, {computed}]
+        assert [set(c.args[0].keys) for c in tier2_submit_store.call_args_list] == [
+            {computed}
+        ]
 
     def test_request_order_survives_late_cascade_completion(self, manager_setup):
         """Cascade completion must not replace request order with I/O order."""
@@ -3163,29 +3191,29 @@ class TestTieringOffloadingManager:
         assert ctx.req_id not in self.manager._req_state
 
     def test_on_new_request_lifecycle(self, manager_setup, monkeypatch):
-        """Policy defaults to CHUNK_LEVEL, escalates when a tier requests it,
-        and is cleaned up on on_request_finished."""
-        # Default: all tiers return CHUNK_LEVEL
+        """Each tier's scope is kept, defaults to NEW, and is cleaned up on
+        on_request_finished."""
         ctx = ReqContext(req_id="req_policy_lifecycle")
-        result = self.manager.on_new_request(ctx)
-        assert result.policy == OffloadPolicy.CHUNK_LEVEL
-        assert self.manager._req_state[ctx.req_id].request_level_tiers is None
+        self.manager.on_new_request(ctx)
+        assert self.manager._req_state[ctx.req_id].store_scopes == (
+            StoreScope.NEW,
+            StoreScope.NEW,
+        )
         self.manager.on_request_finished(ctx)
         assert ctx.req_id not in self.manager._req_state
 
-        # Escalate: tier1 requests REQUEST_LEVEL
         monkeypatch.setattr(
             self.secondary_tier1,
             "on_new_request",
-            lambda req_context: SecondaryTierRequestContext(
-                policy=OffloadPolicy.REQUEST_LEVEL
-            ),
+            lambda req_context: StoreScope.REQUEST,
         )
 
         ctx = ReqContext(req_id="req_policy_lifecycle_2")
-        result = self.manager.on_new_request(ctx)
-        assert result.policy == OffloadPolicy.REQUEST_LEVEL
-        assert self.manager._req_state[ctx.req_id].request_level_tiers == {0}
+        self.manager.on_new_request(ctx)
+        assert self.manager._req_state[ctx.req_id].store_scopes == (
+            StoreScope.REQUEST,
+            StoreScope.NEW,
+        )
 
         # Cleanup
         self.manager.on_request_finished(ctx)
@@ -3226,9 +3254,7 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(
             self.secondary_tier1,
             "on_new_request",
-            lambda req_context: SecondaryTierRequestContext(
-                policy=OffloadPolicy.REQUEST_LEVEL
-            ),
+            lambda req_context: StoreScope.REQUEST,
         )
 
         ctx = ReqContext(req_id="req_cascade")
@@ -3268,9 +3294,7 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(
             self.secondary_tier1,
             "on_new_request",
-            lambda req_context: SecondaryTierRequestContext(
-                policy=OffloadPolicy.REQUEST_LEVEL
-            ),
+            lambda req_context: StoreScope.REQUEST,
         )
         ctx = ReqContext(req_id=req_id)
         self.manager.on_new_request(ctx)
@@ -3490,9 +3514,7 @@ class TestTieringOffloadingManager:
         monkeypatch.setattr(
             self.secondary_tier1,
             "on_new_request",
-            lambda req_context: SecondaryTierRequestContext(
-                policy=OffloadPolicy.REQUEST_LEVEL
-            ),
+            lambda req_context: StoreScope.REQUEST,
         )
         rl_ctx = ReqContext(req_id="rl")
         self.manager.on_new_request(rl_ctx)

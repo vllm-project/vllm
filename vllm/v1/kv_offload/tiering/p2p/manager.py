@@ -22,7 +22,6 @@ from vllm.v1.core.kv_cache_utils import get_none_hash_seed
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
-    OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
 )
@@ -31,7 +30,7 @@ from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
-    SecondaryTierRequestContext,
+    StoreScope,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.deferred_setup import DeferredPrimaryRegionSetup
@@ -501,7 +500,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         return LookupResult.HIT
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
+    def on_new_request(self, req_context: ReqContext) -> StoreScope:
         """Parse kv_transfer_params and open the outbound session.
 
         On the consumer side (`remote_prefiller` for PD or
@@ -513,8 +512,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         submit_store no longer pre-creates anything.
 
         Producer-leg requests (`remote_decoder` present) ask for
-        REQUEST_LEVEL: the peer needs every block of the request, not just
-        the ones this request computed.
+        StoreScope.REQUEST: the peer needs every block of the request, not
+        just the ones this request computed.
 
         Requests without a `remote_decoder` opt out of cascades of newly
         stored primary chunks, since there is no destination to receive them.
@@ -524,12 +523,12 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             self._kv_to_req_ids.setdefault(source.kv_request_id, set()).add(
                 req_context.req_id
             )
-        context = super().on_new_request(req_context)
-        if not context.receives_stores:
+        scope = super().on_new_request(req_context)
+        if scope is StoreScope.NONE:
             dest = _parse_dest(req_context.kv_transfer_params)
             if dest is not None and dest.kv_request_id and not self._init_failed:
                 self._skipped_prefill_ids.add(dest.kv_request_id)
-            return context
+            return scope
         if source is not None:
             session = self._get_or_create_session(source.peer_id)
             self._fetching[req_context.req_id] = _FetchingRequest(
@@ -538,9 +537,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             if session is None:
                 self._failed_req_ids.add(req_context.req_id)
         dest = _parse_dest(req_context.kv_transfer_params)
-        if dest is not None and dest.kv_request_id:
-            return SecondaryTierRequestContext(policy=OffloadPolicy.REQUEST_LEVEL)
-        return SecondaryTierRequestContext(receives_stores=dest is not None)
+        if dest is None:
+            return StoreScope.NONE
+        # Without an id, submit_store() fails the stores instead of losing them.
+        return StoreScope.REQUEST if dest.kv_request_id else StoreScope.NEW
 
     @override
     def on_request_finished(self, req_context: ReqContext) -> None:

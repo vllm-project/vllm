@@ -69,7 +69,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     OffloadKey,
     PrepareStoreOutput,
-    RequestOffloadingContext,
     StepEndContext,
     StepResult,
     StoreTrigger,
@@ -270,7 +269,7 @@ class MockOffloadingSpec(OffloadingSpec):
         self.manager.complete_store = MagicMock()
         self.manager.on_step_end.side_effect = partial(record_transfers, self.manager)
         self.manager.config_info.return_value = [{}]
-        self.manager.on_new_request.return_value = RequestOffloadingContext()
+        self.manager.on_new_request.return_value = None
 
         self._gpu_spec_map: dict[int, GPULoadStoreSpec] = {}
         self.handler = MockOffloadingWorker(self._gpu_spec_map)
@@ -929,3 +928,18 @@ def generate_store_output(keys: Iterable[OffloadKey]):
         store_spec=MockLoadStoreSpec(keys),
         evicted_keys=[],
     )
+
+
+def store_missing(
+    held: Iterable[OffloadKey] = (),
+) -> Callable[..., PrepareStoreOutput]:
+    """A prepare_store side effect that stores each key once, as a manager that
+    keeps what it stored. `held` are the keys it starts with."""
+    held_keys = set(held)
+
+    def prepare_store(keys, positions, req_context, **_):
+        missing = [key for key in keys if key not in held_keys]
+        held_keys.update(missing)
+        return generate_store_output(missing)
+
+    return prepare_store

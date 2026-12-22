@@ -18,7 +18,6 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     PrepareStoreOutput,
     ReqContext,
-    RequestOffloadingContext,
     ScheduleEndContext,
     StepEndContext,
     StepResult,
@@ -70,8 +69,8 @@ class FSOffloadingManager(OffloadingManager):
             self._index.popitem(last=False)
 
     @override
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
-        return RequestOffloadingContext()
+    def on_new_request(self, req_context: ReqContext) -> None:
+        pass
 
     @override
     def lookup(
@@ -130,8 +129,13 @@ class FSOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
+        # The bounded index can forget a hit's files; do not rewrite them.
         keys_to_store = [
-            k for k in keys if k not in self._index and k not in self._storing
+            k
+            for k in keys
+            if trigger is not StoreTrigger.ON_HIT
+            and k not in self._index
+            and k not in self._storing
         ]
         self._storing.update(keys_to_store)
         # Empty, not None: None counts as an allocation failure.

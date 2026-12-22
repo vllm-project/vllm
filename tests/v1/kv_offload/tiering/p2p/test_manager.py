@@ -30,7 +30,6 @@ from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED, init_none_hash
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
-    OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
     StoreTrigger,
@@ -41,6 +40,7 @@ from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
+    StoreScope,
     TieringOffloadingMetrics,
     TransferJob,
 )
@@ -391,25 +391,25 @@ class TestLookup:
 
 
 # ---------------------------------------------------------------------------
-# Tests for on_new_request offload policy
+# Tests for the on_new_request store scope
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
     "kv_params,expected",
     [
-        (_remote_decoder_kv_params(), OffloadPolicy.REQUEST_LEVEL),
-        (None, OffloadPolicy.CHUNK_LEVEL),
-        (_remote_prefiller_kv_params(), OffloadPolicy.CHUNK_LEVEL),
-        ({"remote_decoder": {}}, OffloadPolicy.CHUNK_LEVEL),
+        (_remote_decoder_kv_params(), StoreScope.REQUEST),
+        (None, StoreScope.NONE),
+        (_remote_prefiller_kv_params(), StoreScope.NONE),
+        ({"remote_decoder": {}}, StoreScope.NEW),
     ],
     ids=["producer", "plain", "consumer", "producer_no_id"],
 )
-def test_on_new_request_policy(monkeypatch, kv_params, expected):
-    """Only a producer leg carrying a kv_request_id widens to REQUEST_LEVEL."""
+def test_on_new_request_store_scope(monkeypatch, kv_params, expected):
+    """Only a producer leg carrying a kv_request_id widens to REQUEST."""
     mgr = _make_manager()
     monkeypatch.setattr(mgr, "_get_or_create_session", lambda peer_id: None)
-    assert mgr.on_new_request(_req_context(kv_params=kv_params)).policy is expected
+    assert mgr.on_new_request(_req_context(kv_params=kv_params)) is expected
 
 
 @pytest.mark.parametrize(
@@ -473,9 +473,7 @@ class _RecordingParent:
         self.finished: list[str] = []
 
     def on_new_request(self, ctx):
-        from vllm.v1.kv_offload.base import RequestOffloadingContext
-
-        return RequestOffloadingContext()
+        pass
 
     def lookup(self, key, ctx):
         return LookupResult.MISS
@@ -3989,7 +3987,7 @@ def test_decoder_fetch_is_rejected_for_skipped_prefill(drain_peers, monkeypatch)
     prefill = ReqContext(
         req_id="prefill", kv_transfer_params=_remote_decoder_kv_params()
     )
-    assert not prefiller.on_new_request(prefill).receives_stores
+    assert prefiller.on_new_request(prefill) is StoreScope.NONE
     prefiller.on_request_finished(prefill)
     elapse_p2p_retention_window(monkeypatch)
     list(prefiller.get_finished_jobs())
@@ -4032,8 +4030,8 @@ def test_p2p_registration_only_enables_new_requests(drain_peers):
     key = OffloadKey(b"key")
 
     # A ready sibling can populate routing metadata on the same request.
-    assert ready.on_new_request(old).receives_stores
-    assert not warming.on_new_request(old).receives_stores
+    assert ready.on_new_request(old) is not StoreScope.NONE
+    assert warming.on_new_request(old) is StoreScope.NONE
     assert warming.lookup(key, old) is LookupResult.MISS
     warming.start_background_init()
     warming._finish_background_init()
@@ -4043,7 +4041,7 @@ def test_p2p_registration_only_enables_new_requests(drain_peers):
         TieringTransferJob(1, old, [key], is_promotion=False, chunk_ids=np.array([0]))
     )
     assert list(warming.get_finished_jobs()) == [JobResult(1, False)]
-    assert warming.on_new_request(new).policy is OffloadPolicy.REQUEST_LEVEL
+    assert warming.on_new_request(new) is StoreScope.REQUEST
     assert warming.lookup(key, new) is LookupResult.HIT
     warming.on_request_finished(old)
     assert warming.lookup(key, new) is LookupResult.HIT
@@ -4332,8 +4330,7 @@ class TestNonDictRoleParamsRejected:
         on_new_request or lookup — the request is handled locally."""
         mgr = _make_manager()
         ctx = _req_context(kv_params={"remote_prefiller": "not-a-dict"})
-        result = mgr.on_new_request(ctx)
-        assert result.policy is OffloadPolicy.CHUNK_LEVEL
+        assert mgr.on_new_request(ctx) is StoreScope.NONE
         assert mgr.lookup(b"key", ctx) is LookupResult.MISS
 
     def test_malformed_decoder_role_fails_store(self):
@@ -4341,8 +4338,7 @@ class TestNonDictRoleParamsRejected:
         closed instead of succeeding as a local store."""
         mgr = _make_manager()
         ctx = _req_context(kv_params={"remote_decoder": "not-a-dict"})
-        result = mgr.on_new_request(ctx)
-        assert result.policy is OffloadPolicy.CHUNK_LEVEL
+        assert mgr.on_new_request(ctx) is StoreScope.NEW
         job = _job_metadata(job_id=1, kv_params={"remote_decoder": "not-a-dict"})
         mgr.submit_store(job)
         assert mgr._finished_jobs == [JobResult(job_id=1, success=False)]
@@ -4352,8 +4348,7 @@ class TestNonDictRoleParamsRejected:
         locally."""
         mgr = _make_manager()
         ctx = _req_context(kv_params={"remote_kv_source": "not-a-dict"})
-        result = mgr.on_new_request(ctx)
-        assert result.policy is OffloadPolicy.CHUNK_LEVEL
+        assert mgr.on_new_request(ctx) is StoreScope.NONE
         assert mgr.lookup(b"key", ctx) is LookupResult.MISS
 
 

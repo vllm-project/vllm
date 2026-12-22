@@ -61,18 +61,6 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         self._cached_block_ids = cached_block_ids
 
     @override
-    def on_load_scheduled(
-        self,
-        req_status: RequestOffloadState,
-        num_cached_tokens: int,
-    ) -> None:
-        req_id = req_status.req.request_id
-        self._last_computed_tokens[req_id] = max(
-            self._last_computed_tokens.get(req_id, 0),
-            num_cached_tokens,
-        )
-
-    @override
     def on_request_removed(self, req_id: ReqId) -> None:
         self._last_computed_tokens.pop(req_id, None)
 

@@ -31,10 +31,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.cand
 )
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.kv_offload.base import (
-    OffloadPolicy,
-    StoreTrigger,
-)
+from vllm.v1.kv_offload.base import StoreTrigger
 
 logger = init_logger(__name__)
 
@@ -69,6 +66,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         super().__init__(config, events_tracker)
         # req_id -> per group, the index of the next chunk to offer.
         self._next_stored_chunk_idxs: dict[ReqId, list[int]] = {}
+        # req_id -> the hit tokens left to offer. Only ON_HIT fills it.
+        self._hits: dict[ReqId, int] = {}
         # Finished requests whose unstored tail is still offered.
         self._draining: set[ReqId] = set()
         # Per draining request, the chunks a reused source block dropped.
@@ -77,38 +76,41 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._drain_declines: dict[ReqId, int] = {}
 
     @override
-    def on_load_scheduled(
+    def on_request_admitted(
         self,
         req_status: RequestOffloadState,
-        num_cached_tokens: int,
+        num_hit_tokens: int,
     ) -> None:
-        # Skip prefix-hit chunks for block-level policy; for
-        # request-level, the next stored chunk stays at 0 so all
-        # chunks (including hits) are offloaded.
+        # Start at the hit boundary: ON_HIT offers the chunks below it.
         # Round down: after a partial-tail hit the last chunk is only
         # checkpointed up to the hit, so it must still be offered.
-        if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
-            return
-        self._next_stored_chunk_idxs[req_status.req.request_id] = [
-            num_cached_tokens // group_config.tokens_per_chunk
+        req_id = req_status.req.request_id
+        next_idxs = [
+            num_hit_tokens // group_config.tokens_per_chunk
             for group_config in self._config.kv_group_configs
         ]
+        # A preempted request can hit chunks that it computed itself and that
+        # were declined. They are still new.
+        if (previous := self._next_stored_chunk_idxs.get(req_id)) is not None:
+            next_idxs = [min(pair) for pair in zip(previous, next_idxs, strict=True)]
+        self._next_stored_chunk_idxs[req_id] = next_idxs
 
     @override
     def on_request_removed(self, req_id: ReqId) -> None:
+        self._hits.pop(req_id, None)
         self._next_stored_chunk_idxs.pop(req_id, None)
         self._forget_drain(req_id)
 
     @override
     def on_request_restarted(self, req_id: ReqId) -> None:
-        # Offer every chunk again.
-        self._next_stored_chunk_idxs.pop(req_id, None)
+        # Keep the progress: on_request_admitted() lowers it to the next hit.
         self._forget_drain(req_id)
 
     @override
     def reset(self) -> None:
         # Active requests store again from chunk 0.
         self._next_stored_chunk_idxs.clear()
+        self._hits.clear()
         self._draining.clear()
         self._dropped_chunks.clear()
         self._drain_declines.clear()
@@ -210,8 +212,10 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             if req_id in finished:
                 continue
             req_status = req_states.get(req_id)
-            if req_status is not None:
-                self._offer(req_status, scheduler_output, sink, drain=False)
+            if req_status is not None and (
+                self._offer(req_status, scheduler_output, sink, drain=False).done
+            ):
+                self._hits.pop(req_id, None)
 
         # Recurrent groups are not in the chunk drain. The finish callback
         # snapshotted the last retained decode block before Core freed it.
@@ -222,7 +226,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 finished_boundary_state_offloads[req_id] = (
                     req_status.finished_boundary_state_offloads
                 )
-        if finished_boundary_state_offloads:
+        # ON_HIT offers only hit chunks.
+        if finished_boundary_state_offloads and self.trigger is StoreTrigger.ON_COMPUTE:
             build_aligned_boundary_store_jobs(
                 self._config,
                 self._events_tracker,
@@ -259,6 +264,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             scheduler_output,
             req_status,
             next_idxs,
+            num_hit_tokens=self._hits.get(req_id),
         )
         dropped = (
             self._dropped_pending_chunks(req_status, next_idxs, candidates)

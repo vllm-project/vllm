@@ -94,10 +94,9 @@ class StoreTriggerHandler(ABC):
     the store jobs. The scheduler gives the jobs their IDs, tracks them, and
     completes them.
 
-    Handlers are isolated. A handler does not know of other handlers, and its
-    result does not depend on which handlers run, or on their order. A handler
-    keeps its own state. The scheduler holds only global state, and gives the
-    same hooks to each handler.
+    Handlers do not share state. Their order only decides which one stores a
+    chunk that several offer in the same step. The scheduler holds only global
+    state, and gives the same hooks to each handler.
     """
 
     # The trigger that this handler serves.
@@ -111,16 +110,19 @@ class StoreTriggerHandler(ABC):
         self._config = config
         self._events_tracker = events_tracker
 
-    def on_load_scheduled(
+    def on_request_admitted(
         self,
         req_status: RequestOffloadState,
-        num_cached_tokens: int,
+        num_hit_tokens: int,
     ) -> None:
-        """Called when the scheduler makes a load job for a request.
+        """Called on the first step that schedules a request after a lookup.
+
+        Any async load has completed.
 
         Args:
-            req_status: the request of the load.
-            num_cached_tokens: the number of tokens on the GPU after the load.
+            req_status: the admitted request.
+            num_hit_tokens: the number of tokens served from the GPU prefix
+                cache and the load, 0 on a miss.
 
         """
         return

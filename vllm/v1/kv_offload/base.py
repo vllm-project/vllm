@@ -175,25 +175,14 @@ class StoreTrigger(Enum):
 
     # The chunks are complete. The eager store.
     ON_COMPUTE = "on_compute"
+    # The chunks a request hit. Refreshes the ones the manager holds and
+    # stores the ones it lost. Internal: it accompanies ON_COMPUTE.
+    ON_HIT = "on_hit"
     # The KV cache manager hands off a state block that is about to be reused.
     # The source is short-lived, so the store cannot be postponed.
     ON_HANDOFF = "on_handoff"
     # The request is preempted and its GPU blocks are about to be freed.
     ON_PREEMPTION = "on_preemption"
-
-
-class OffloadPolicy(Enum):
-    # Offload only newly-computed chunks as they arrive; prefix-hit
-    # chunks (already offloaded by a prior request) are skipped.
-    CHUNK_LEVEL = "chunk_level"
-    # Offload all chunks for the request, including prefix hits.
-    # Used by tiers that need the complete KV context for a request.
-    REQUEST_LEVEL = "request_level"
-
-
-@dataclass(slots=True)
-class RequestOffloadingContext:
-    policy: OffloadPolicy = OffloadPolicy.CHUNK_LEVEL
 
 
 class ScheduleEndContext(NamedTuple):
@@ -531,11 +520,8 @@ class OffloadingManager(ABC):
         pass
 
     @abstractmethod
-    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+    def on_new_request(self, req_context: ReqContext) -> None:
         """Called when a new request is first seen by the scheduler.
-
-        Returns a RequestOffloadingContext indicating how this request's
-        blocks should be offloaded.
 
         Args:
             req_context: per-request context.
