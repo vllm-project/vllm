@@ -349,6 +349,13 @@ def stage_prefill_pages(
     """
     pages, groups, block_size, width = cache.shape
     assert groups == 1 and cache.stride(-1) == 1
+    if staged.pages.numel():
+        low, high = staged.pages.aminmax()
+        low, high = int(low), int(high)
+        if low < 0 or high >= pages:
+            raise ValueError(
+                f"staged page ids must be in [0, {pages}), got [{low}, {high}]"
+            )
     fp8_cache = cache.dtype in (torch.uint8, torch.float8_e4m3fn)
     if fp8_cache:
         assert k_scale is not None and v_scale is not None
