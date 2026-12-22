@@ -59,7 +59,9 @@ class ScoringRequestMixin(PoolingBasicRequestMixin, ClassifyRequestMixin):
         default=None,
         description=(
             "Additional keyword args to pass to the chat template renderer. "
-            "Will be accessible by the score/rerank chat template."
+            "Request values override server defaults, which override the saved "
+            "model template settings. Both `add_generation_prompt` and "
+            "`continue_final_message` default to false and cannot both be true."
         ),
     )
     # --8<-- [end:scoring-common-params]

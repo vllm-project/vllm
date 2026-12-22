@@ -77,6 +77,28 @@ def test_pooling_chat_uses_explicit_template_config(renderer: HfRenderer):
     assert params.chat_template_kwargs["enable_thinking"] is False
 
 
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ({}, (True, False)),
+        ({"add_generation_prompt": None}, (True, False)),
+        ({"chat_template_kwargs": {"add_generation_prompt": False}}, (False, False)),
+        (
+            {"add_generation_prompt": False, "continue_final_message": True},
+            (False, True),
+        ),
+    ],
+)
+def test_pooling_generation_flags(renderer: HfRenderer, flags, expected):
+    config = ChatTemplateConfig(
+        default_chat_template_kwargs={"add_generation_prompt": True}
+    )
+    renderer.set_chat_template_config(config)
+    request = ChatRequestOptionsMixin(**flags)
+    params = renderer.resolve_chat_params(request.build_chat_params())
+    assert (params.add_generation_prompt, params.continue_final_message) == expected
+
+
 def test_pooling_chat_uses_current_renderer_config(renderer: HfRenderer):
     renderer.set_chat_template_config(ChatTemplateConfig(chat_template="first"))
     processor = PoolingIOProcessor(renderer.config, renderer, None)
@@ -104,6 +126,7 @@ def test_pooling_chat_uses_current_renderer_config(renderer: HfRenderer):
     (cleared,) = processor.get_request_factory_online(ctx)
     cleared = cast(EncodeChatRenderParams, cleared)
     assert cleared["chat_params"].chat_template is None
+    assert cleared["chat_params"].add_generation_prompt is False
 
 
 def test_rejects_mismatched_pooling_params(processor: PoolingIOProcessor):
