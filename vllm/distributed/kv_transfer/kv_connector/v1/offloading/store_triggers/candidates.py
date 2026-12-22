@@ -39,6 +39,7 @@ class StoreCandidates(NamedTuple):
 
     num_offloadable_tokens: int
     keys: list[OffloadKey]
+    positions: list[int]
     # the chunk of each key
     key_chunks: list[KeyChunk]
     # (start_chunk_idx, end_chunk_idx) of each group
@@ -82,6 +83,7 @@ def select_store_candidates(
     # Filter out chunks skipped due to sliding window attention / SSM
     # or unreachable by the load path's alignment constraints.
     new_offload_keys: list[OffloadKey] = []
+    positions: list[int] = []
     new_offload_key_chunks: list[KeyChunk] = []
     group_store_ranges: list[tuple[int, int]] = []
 
@@ -156,11 +158,13 @@ def select_store_candidates(
                 ):
                     continue
             new_offload_keys.append(group_state.offload_keys[abs_chunk_idx])
+            positions.append((abs_chunk_idx + 1) * group_config.tokens_per_chunk)
             new_offload_key_chunks.append(KeyChunk(config_group_idx, abs_chunk_idx))
 
     return StoreCandidates(
         num_offloadable_tokens,
         new_offload_keys,
+        positions,
         new_offload_key_chunks,
         group_store_ranges,
     )
@@ -171,6 +175,7 @@ def add_store_job(
     events_tracker: OffloadingEventsTracker,
     req_status: RequestOffloadState,
     offered_keys: Sequence[OffloadKey],
+    offered_positions: Sequence[int],
     offered_chunks: Sequence[KeyChunk],
     store_output: PrepareStoreOutput,
     sink: StoreJobSink,
@@ -178,14 +183,15 @@ def add_store_job(
     """Build the GPU spec and fencing lists for accepted keys and add the job."""
     req = req_status.req
     blocks_per_chunk = config.blocks_per_chunk
-    ordered_keys = tuple(dict.fromkeys(store_output.keys_to_store))
-    keys_to_store = set(ordered_keys)
+    # The manager can accept a subset. Keep its order and deduplicate keys.
+    offered = dict(zip(offered_keys, offered_positions, strict=True))
+    accepted = {key: offered[key] for key in store_output.keys_to_store}
 
     store_chunks: list[list[tuple[int, OffloadKey]]] = [
         [] for _ in config.kv_group_configs
     ]
     for key, (group_idx, chunk_idx) in zip(offered_keys, offered_chunks, strict=True):
-        if key in keys_to_store:
+        if key in accepted:
             store_chunks[group_idx].append((chunk_idx, key))
 
     group_sizes: list[int] = []
@@ -227,7 +233,7 @@ def add_store_job(
 
     sink.add_job(
         req.request_id,
-        ordered_keys,
+        accepted,
         GPULoadStoreSpec(
             src_block_ids,
             group_sizes=group_sizes,
