@@ -3625,8 +3625,9 @@ def down_slot(c, tasks, sls, avs, first, count, live, r0=None):
 @traced
 def take_down_rank(c):
     """This CTA's arrival rank at the down stage (DQ, a word a tag): which
-    CTAs take the extra tiles. A tile's result is the same whichever CTA
-    computes it."""
+    CTAs take the extra tiles, or (gfx942's fast build past one token tile)
+    which tiles each takes (`run_moe`). A tile's result is the same
+    whichever CTA computes it."""
     if c["tid"] == 0:
         at = c["dq"].value + fx.Int64(c["tag"] * 4)
         ptr = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), at)
@@ -4753,7 +4754,8 @@ def run_moe(c, key, bid, tls, tl0):
         load_route(c, c["tab"])
     # every CTA its tile; the first DOWN_TASKS - BLOCKS to get here an extra
     # one too: the CTAs whose ug ended first (by bid, those ending last held
-    # two tiles and ended the stage)
+    # two tiles and ended the stage). gfx942's fast build past one token tile
+    # places none: every tile by arrival, below
     down_task = launch_task(bid, DOWN0, ctas)
     if const_expr(c["rs"].down_y):
         rank, unit0 = take_down_rank_unit(c)
@@ -4766,15 +4768,19 @@ def run_moe(c, key, bid, tls, tl0):
         # two to each of the first `pairs` CTAs. A CTA whose ug ends a round
         # late (a shared unit's, whose ug task follows it, or one that took a
         # task from the queue) would run its whole down after the others': with
-        # as many more pairs, those `late` CTAs take none
+        # as many more pairs, those `late` CTAs take none. An estimate past two
+        # token tiles, where the shared units wrap past CTA BLOCKS: who takes
+        # a tile is a matter of speed alone
         extra = DOWN_TASKS - ctas
         late = fx.max(ug_total - (ctas - c["rs"].shared_units), 0)
         late = fx.min(late, ctas - extra)
-        pairs = fx.min(late + extra, ctas - late)
-        rank = take_down_rank(c)
+        # (one value a CTA each: the tiles' numbers stay scalars, as a placed
+        # tile's is)
+        pairs = uniform(fx.min(late + extra, ctas - late))
+        rank = uniform(take_down_rank(c))
         if rank < pairs:
             stage_down(c, [2 * rank, 2 * rank + 1])
-        elif rank + pairs < DOWN_TASKS:
+        if (rank >= pairs) & (rank + pairs < DOWN_TASKS):
             stage_down(c, [rank + pairs])
     else:
         rank = take_down_rank(c)
