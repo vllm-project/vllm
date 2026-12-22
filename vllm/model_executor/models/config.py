@@ -15,12 +15,27 @@ from vllm.utils.math_utils import round_up
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
-    from vllm.config import CacheConfig, ModelConfig, VllmConfig
+    from vllm.config import CacheConfig, CompilationConfig, ModelConfig, VllmConfig
     from vllm.config.cache import MambaDType
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 
 logger = init_logger(__name__)
+
+
+def _capture_sizes_unset(compilation_config: "CompilationConfig") -> bool:
+    """Whether the user left every CUDA graph capture size at its default."""
+    return all(
+        getattr(compilation_config, name) is None
+        for name in (
+            "cudagraph_capture_sizes",
+            "max_cudagraph_capture_size",
+            "prefill_cudagraph_capture_token_sizes",
+            "max_prefill_cudagraph_capture_tokens",
+            "decode_cudagraph_capture_request_sizes",
+            "max_decode_cudagraph_capture_requests",
+        )
+    )
 
 
 class VerifyAndUpdateConfig:
@@ -1167,16 +1182,8 @@ class GptOssForCausalLMConfig(VerifyAndUpdateConfig):
         compilation_config = vllm_config.compilation_config
         # Only override when the user has not set any capture size, and not on
         # SM100, whose defaults are already wider.
-        if all(
-            getattr(compilation_config, name) is None
-            for name in (
-                "cudagraph_capture_sizes",
-                "max_cudagraph_capture_size",
-                "prefill_cudagraph_capture_token_sizes",
-                "max_prefill_cudagraph_capture_tokens",
-                "decode_cudagraph_capture_request_sizes",
-                "max_decode_cudagraph_capture_requests",
-            )
+        if _capture_sizes_unset(
+            compilation_config
         ) and not current_platform.is_device_capability_family(100):
             # Cover every target decode query length as the legacy 1024-token cap
             # does. Data parallelism turns dynamic speculative decoding off later.
@@ -1740,6 +1747,12 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
     multimodal prefill.
     """
 
+    # Largest prefill CUDA graph of Qwen4 MoE on gfx942. The AMD model runs without
+    # torch.compile, so an eager prefill step launches every kernel from Python
+    # while running requests wait. On MI325X, GPU time dominates wider steps, and
+    # padding them to a graph size would only add to it.
+    GFX942_PREFILL_GRAPH_TOKENS = 2560
+
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.platforms import current_platform
@@ -1783,6 +1796,19 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
 
             verify_cpu_config(vllm_config)
+        compilation_config = vllm_config.compilation_config
+        if (
+            current_platform.is_rocm()
+            and vllm_config.model_config.architecture
+            == "Qwen4MoeForConditionalGeneration"
+            and _capture_sizes_unset(compilation_config)
+        ):
+            from vllm.platforms.rocm import get_cdna_version
+
+            if get_cdna_version() == 3:
+                compilation_config.max_prefill_cudagraph_capture_tokens = (
+                    Qwen4ExpForConditionalGenerationConfig.GFX942_PREFILL_GRAPH_TOKENS
+                )
 
 
 class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
@@ -2262,17 +2288,7 @@ class ZayaForCausalLMConfig(VerifyAndUpdateConfig):
         ):
             # The ROCm canvas and joint kernels run inside the decode graphs.
             compilation.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
-        if all(
-            getattr(compilation, name) is None
-            for name in (
-                "cudagraph_capture_sizes",
-                "max_cudagraph_capture_size",
-                "prefill_cudagraph_capture_token_sizes",
-                "max_prefill_cudagraph_capture_tokens",
-                "decode_cudagraph_capture_request_sizes",
-                "max_decode_cudagraph_capture_requests",
-            )
-        ):
+        if _capture_sizes_unset(compilation):
             # Graphs for every scheduled step size: steps past the platform's
             # prefill cap (8,192 or 512 tokens) run eagerly, far slower here.
             compilation.max_prefill_cudagraph_capture_tokens = (
