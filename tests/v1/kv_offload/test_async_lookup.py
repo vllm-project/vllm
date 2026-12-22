@@ -292,6 +292,7 @@ class TestAsyncLookupManager:
             mgr.cleanup("req_a")
             existing.clear()
             if reset:
+                # Reset must drop this queued batch before the worker probes it.
                 assert mgr.lookup(_key(2), ctx_b) is None
                 mgr.flush()
                 mgr.reset()
