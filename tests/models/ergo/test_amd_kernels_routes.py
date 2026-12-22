@@ -256,3 +256,17 @@ def test_routed_experts_follow_the_moe_activation(
             rows,
             err,
         )
+
+
+def test_key_norm_limit_covers_cached_keys():
+    """The limit passed to the prefill kernel holds for an RMS-normed key and
+    for its e4m3 copy in the cache, for weights across one binade."""
+    gen = torch.Generator().manual_seed(0)
+    x = torch.randn(4096, 128, generator=gen)
+    x[0] = 1.0  # all elements equal: |K| = sqrt(128) max|weight|
+    for scale in torch.linspace(1.0, 2.0, 65):
+        weight = torch.full((128,), float(scale))
+        key = torch.nn.functional.rms_norm(x, (128,), weight, 1e-6).bfloat16()
+        cached = key.to(torch.float8_e4m3fn).float()
+        largest = max(key.float().norm(dim=-1).max(), cached.norm(dim=-1).max())
+        assert largest <= akr_attention.key_norm_limit(weight)

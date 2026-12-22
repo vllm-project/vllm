@@ -73,6 +73,13 @@ def _unpacked(wp: torch.Tensor) -> torch.Tensor:
     return unpack_weight(wp, out)
 
 
+def key_norm_limit(weight: torch.Tensor) -> float:
+    """A limit on the L2 norm of every key of one head, new or cached: an
+    RMS-normed row has |K| <= sqrt(head_dim) max|weight|, RoPE keeps it, and
+    e4m3 adds at most 1 / 16 to it."""
+    return 1.08 * weight.numel() ** 0.5 * weight.abs().max().item()
+
+
 def _stock_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return torch.ops.vllm.rocm_unquantized_gemm(x, weight, None)
 
@@ -95,6 +102,7 @@ class ErgoAttentionKernels:
         self.verify = ROUTES.on("attn_swa_verify" if is_local else "attn_verify_fp8kv")
         self.prefill = not is_local and ROUTES.on("attn_prefill_fp8kv")
         self.prefill_host_lens = False
+        self.prefill_kw: dict[str, float] = {}
         # Packed weights: the parameters themselves unless `dual`.
         self.wqkv_packed: torch.Tensor | None = None
         self.wo_packed: torch.Tensor | None = None
@@ -148,6 +156,8 @@ class ErgoAttentionKernels:
                 self.prefill_host_lens = (
                     "seq_lens_host" in inspect.signature(fp8kv_prefill).parameters
                 )
+                if "k_norm" in inspect.signature(fp8kv_prefill).parameters:
+                    self.prefill_kw["k_norm"] = key_norm_limit(layer.k_norm.weight)
                 fp8kv_prefill_warm_up(layer.wqkv.weight.device)
                 impl.akr_prefill = self.prefill_attention
 
@@ -412,7 +422,7 @@ class ErgoAttentionKernels:
             return False
         if seq_lens_host is not None and self.prefill_host_lens:
             kw["seq_lens_host"] = seq_lens_host
-        fp8kv_prefill(*args, **kw)
+        fp8kv_prefill(*args, **kw, **self.prefill_kw)
         return True
 
 
