@@ -45,8 +45,9 @@ Native offload core
 | `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
+| `StorePacer` | Per-tier store queue, held chunk count, read priority, slice concurrency and job completion. | Primary tier contents, scheduler state or transfer backend. |
 | Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
-| FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
+| FS thread pool | Disk I/O tasks on shared or dedicated read and write workers. | Domain types such as `JobId`. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 
 ## Boundary rules

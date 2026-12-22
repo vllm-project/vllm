@@ -70,10 +70,9 @@ class JobState(Generic[_JobIdT]):
 class DualQueueThreadPool(Generic[_JobIdT]):
     """Thread pool with two task queues (load and store) and two thread groups.
 
-    Load-priority threads drain the load queue first, then fall back to the
-    store queue.  Store-priority threads do the reverse.  Both queues share
-    a condition variable. Idle waiters have a separate condition under the
-    same lock so job completion does not wake workers looking for tasks.
+    Workers prefer their own queue and help the other group when idle.
+    With dedicated_threads and both groups present, workers serve only their
+    own queue. Separate conditions wake only workers that can take the work.
     """
 
     def __init__(
@@ -81,16 +80,23 @@ class DualQueueThreadPool(Generic[_JobIdT]):
         n_read_threads: int,
         n_write_threads: int,
         thread_name_prefix: str = "fs_secondary_tier",
+        dedicated_threads: bool = False,
     ) -> None:
         self._load_q: deque[tuple[Callable, JobState[_JobIdT]]] = deque()
         self._store_q: deque[tuple[Callable, JobState[_JobIdT]]] = deque()
         lock = threading.Lock()
         self._condition = threading.Condition(lock)
+        self._dedicated = (
+            dedicated_threads and n_read_threads > 0 and n_write_threads > 0
+        )
+        self._store_cond = (
+            threading.Condition(lock) if self._dedicated else self._condition
+        )
         self._idle = threading.Condition(lock)
         self._stop = False
         self._threads: list[threading.Thread] = []
         self._finished_q: deque[FinishedJob[_JobIdT]] = deque()
-        self._inflight_jobs = 0  # guarded by _condition
+        self._inflight_jobs = 0  # guarded by the shared lock
 
         for i in range(n_read_threads):
             t = threading.Thread(
@@ -111,6 +117,10 @@ class DualQueueThreadPool(Generic[_JobIdT]):
             )
             t.start()
             self._threads.append(t)
+
+    @property
+    def dedicated(self) -> bool:
+        return self._dedicated
 
     def enqueue_load(
         self,
@@ -134,11 +144,11 @@ class DualQueueThreadPool(Generic[_JobIdT]):
     ) -> None:
         """Enqueue store tasks for a job (high-priority for store-priority threads)."""
         state = JobState(job_id, n_tasks)
-        with self._condition:
+        with self._store_cond:
             self._inflight_jobs += 1
             for fn in tasks:
                 self._store_q.append((fn, state))
-            self._condition.notify(n_tasks)
+            self._store_cond.notify(n_tasks)
 
     def get_finished(self) -> list[FinishedJob[_JobIdT]]:
         # No lock needed: deque is thread-safe for concurrent append/popleft,
@@ -168,23 +178,31 @@ class DualQueueThreadPool(Generic[_JobIdT]):
             self._load_q.clear()
             self._store_q.clear()
             self._condition.notify_all()
+            if self._dedicated:
+                self._store_cond.notify_all()
             self._idle.notify_all()
         if wait:
             for t in self._threads:
                 t.join()
 
     def _worker(self, load_priority: bool) -> None:
-        # Wait for tasks, process from primary queue first, fall back to secondary.
+        cond = self._condition if load_priority else self._store_cond
+        primary = self._load_q if load_priority else self._store_q
+        secondary = (
+            None
+            if self._dedicated
+            else (self._store_q if load_priority else self._load_q)
+        )
         while True:
-            with self._condition:
-                self._condition.wait_for(
-                    lambda: self._stop or self._load_q or self._store_q
-                )
+            with cond:
+                cond.wait_for(lambda: self._stop or bool(primary) or bool(secondary))
                 if self._stop:
                     return
-                primary = self._load_q if load_priority else self._store_q
-                secondary = self._store_q if load_priority else self._load_q
-                task, state = primary.popleft() if primary else secondary.popleft()
+                if primary:
+                    task, state = primary.popleft()
+                else:
+                    assert secondary
+                    task, state = secondary.popleft()
             try:
                 start_time = time.monotonic()
                 task()
@@ -205,7 +223,7 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                 finished = FinishedJob(
                     state.job_id, success, total_time, start_time + transfer_time
                 )
-                with self._condition:
+                with cond:
                     self._finished_q.append(finished)
                     self._inflight_jobs -= 1
                     if self._inflight_jobs == 0:

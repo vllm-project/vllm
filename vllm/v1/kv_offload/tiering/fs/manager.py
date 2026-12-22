@@ -16,6 +16,8 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
+import threading
+import time
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -50,6 +52,7 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     probe_o_direct,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.store_pacer import StorePacer, StoreSlice
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
@@ -73,8 +76,7 @@ class FileSystemTierManager(SecondaryTierManager):
     """Pure-Python disk-backed secondary tier.
 
     Read-priority threads service load jobs preferentially; write-priority
-    threads service store jobs preferentially.  Both groups can drain either
-    queue, so neither starves.
+    threads service store jobs preferentially (see DualQueueThreadPool).
 
     submit_store / submit_load are non-blocking: they enqueue tasks and return.
     get_finished_jobs() polls job completion and returns completed JobResults.
@@ -105,6 +107,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        store_pacing: bool = False,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -123,8 +126,17 @@ class FileSystemTierManager(SecondaryTierManager):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
+        store_pacing: Send stores in slices that yield to loads on this tier
+            (see StorePacer). Cannot be combined with backpressure_detector.
 
         """
+        if not isinstance(store_pacing, bool):
+            raise ValueError(f"{tier_type!r} tier: store_pacing must be a bool.")
+        if store_pacing and backpressure_detector is not None:
+            raise ValueError(
+                f"{tier_type!r} tier: store_pacing and backpressure cannot both "
+                "be enabled. Configure backpressure per tier for the others."
+            )
         super().__init__(
             offloading_spec,
             parent_ctx,
@@ -187,10 +199,28 @@ class FileSystemTierManager(SecondaryTierManager):
                 tier_type,
             )
 
-        self._pool: DualQueueThreadPool[JobId] = DualQueueThreadPool(
+        self._pool: DualQueueThreadPool[JobId | StoreSlice] = DualQueueThreadPool(
             n_read_threads,
             n_write_threads,
             thread_name_prefix="vllm_kv_py_fs",
+            dedicated_threads=store_pacing,
+        )
+        # Workers refill under this lock, outside the manager and pool locks.
+        # Lock order: manager_lock -> _pacer_lock -> pool condition.
+        self._pacer_lock = threading.Lock()
+        # Scale writes with read occupancy only when both groups are dedicated.
+        self._store_pacer = (
+            StorePacer(
+                self._submit_store_slice,
+                len(self._primary_kv_view),
+                self._block_size,
+                max_slices=max(1, n_write_threads),
+                dedicated_readers=(
+                    n_read_threads if n_read_threads > 0 and n_write_threads > 0 else 0
+                ),
+            )
+            if store_pacing
+            else None
         )
 
         self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
@@ -208,21 +238,55 @@ class FileSystemTierManager(SecondaryTierManager):
     def submit_store(self, job_metadata: TransferJob) -> None:
         job_id = job_metadata.job_id
         record = self._job_records[job_id] = _JobRecord(job_metadata)
+        if self._store_pacer is not None:
+            with self._pacer_lock:
+                self._store_pacer.submit_store(job_metadata)
+            return
 
         keys = list(job_metadata.keys)
         paths = [self.file_mapper.get_file_name(key) for key in keys]
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
         def store_task() -> None:
-            record.transferred_blocks = batch_store_block(
-                paths,
-                self._primary_kv_view,
-                offsets,
-                self._block_size,
-                self._use_o_direct,
-            )
+            record.transferred_blocks = self._write_blocks(paths, offsets)
 
         self._pool.enqueue_store(job_id, 1, [store_task])
+
+    def _write_blocks(self, paths: list[str], offsets: list[int]) -> int:
+        return batch_store_block(
+            paths,
+            self._primary_kv_view,
+            offsets,
+            self._block_size,
+            self._use_o_direct,
+        )
+
+    def _submit_store_slice(self, store_slice: StoreSlice) -> None:
+        offsets = [int(cid) * self._block_size for cid in store_slice.chunk_ids]
+
+        def store_slice_task() -> None:
+            # Dedicated writers refill as each write finishes, without waiting
+            # for a poll; shared workers would keep loads queued behind refills.
+            assert self._store_pacer is not None
+            start = time.monotonic()
+            block_count = None
+            try:
+                paths = [self.file_mapper.get_file_name(k) for k in store_slice.keys]
+                block_count = self._write_blocks(paths, offsets)
+            finally:
+                finished_at = time.monotonic()
+                with self._pacer_lock:
+                    self._store_pacer.on_slice_finished(
+                        store_slice,
+                        block_count is not None,
+                        finished_at - start,
+                        0 if block_count is None else block_count * self._block_size,
+                        finished_at,
+                    )
+                    if self._pool.dedicated and not self._draining:
+                        self._store_pacer.refill_stores()
+
+        self._pool.enqueue_store(store_slice, 1, [store_slice_task])
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
@@ -274,7 +338,23 @@ class FileSystemTierManager(SecondaryTierManager):
                 )
                 raise
 
-        self._pool.enqueue_load(job_id, 1, [load_task])
+        pacer = self._store_pacer
+        if pacer is None:
+            self._pool.enqueue_load(job_id, 1, [load_task])
+            return
+
+        def paced_load_task() -> None:
+            try:
+                load_task()
+            finally:
+                with self._pacer_lock:
+                    pacer.on_load_finished(job_id)
+                    if self._pool.dedicated and not self._draining:
+                        pacer.refill_stores()
+
+        with self._pacer_lock:
+            pacer.on_load_submitted(job_id)
+        self._pool.enqueue_load(job_id, 1, [paced_load_task])
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
@@ -284,16 +364,32 @@ class FileSystemTierManager(SecondaryTierManager):
             # Raise allocation errors in scheduler thread.
             raise next(iter(self._job_errors.values()))
         results = []
-        for finished in self._pool.get_finished():
-            job_id = finished.job_id
-            record = self._job_records.pop(job_id)
-
-            block_count = record.transferred_blocks
+        for done in self._pool.get_finished():
+            token = done.job_id
+            if isinstance(token, StoreSlice):
+                # The worker already reported this slice to the pacer.
+                continue
+            block_count = self._job_records[token].transferred_blocks
             transfer_bytes = (
                 block_count * self._block_size if block_count is not None else None
             )
+            results.append(
+                JobResult(
+                    job_id=token,
+                    success=done.success,
+                    transfer_time=done.transfer_time,
+                    transfer_bytes=transfer_bytes,
+                    finished_at=done.finished_at,
+                )
+            )
+        if self._store_pacer is not None:
+            with self._pacer_lock:
+                results.extend(self._store_pacer.take_finished())
 
-            if (not record.job.is_promotion) and finished.success:
+        for result in results:
+            record = self._job_records.pop(result.job_id)
+            block_count = record.transferred_blocks
+            if not record.job.is_promotion and result.success:
                 # Successful store makes previously absent keys known-present.
                 store_keys = record.job.keys
                 self._lookup_manager.mark_present(store_keys)
@@ -311,7 +407,7 @@ class FileSystemTierManager(SecondaryTierManager):
                     )
 
             is_load_materialized = record.job.is_promotion and block_count is not None
-            if is_load_materialized and not finished.success:
+            if is_load_materialized and not result.success:
                 # A batched load stops at the first bad block and reports how
                 # many loaded before it. Those earlier blocks are kept in the
                 # primary tier (reported via successful_keys); only this block
@@ -322,27 +418,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 failed = load_keys[block_count:]
 
                 self._lookup_manager.mark_miss(failed)
-                results.append(
-                    JobResult(
-                        job_id=finished.job_id,
-                        success=False,
-                        successful_keys=tuple(successful) if successful else None,
-                        transfer_time=finished.transfer_time,
-                        transfer_bytes=transfer_bytes,
-                        finished_at=finished.finished_at,
-                    )
-                )
-                continue
-
-            results.append(
-                JobResult(
-                    job_id=finished.job_id,
-                    success=finished.success,
-                    transfer_time=finished.transfer_time,
-                    transfer_bytes=transfer_bytes,
-                    finished_at=finished.finished_at,
-                )
-            )
+                result.successful_keys = tuple(successful) if successful else None
         return results
 
     @override
@@ -378,7 +454,11 @@ class FileSystemTierManager(SecondaryTierManager):
 
     @override
     def drain_jobs(self) -> None:
-        """Block until all in-flight transfers in the threadpool finish."""
+        """Fail queued stores, then block until all in-flight transfers in the
+        threadpool finish."""
+        if self._store_pacer is not None:
+            with self._pacer_lock:
+                self._store_pacer.cancel_queued()
         with self._drain_scope():
             self._pool.wait_idle()
 
@@ -388,6 +468,9 @@ class FileSystemTierManager(SecondaryTierManager):
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         self._lookup_manager.flush()
+        if self._store_pacer is not None:
+            with self._pacer_lock:
+                self._store_pacer.release_stores()
 
     @override
     def shutdown(self) -> None:
@@ -397,5 +480,8 @@ class FileSystemTierManager(SecondaryTierManager):
         clearing pending tasks and waiting for active threads to complete.
         """
         self._lookup_manager.shutdown()
+        if self._store_pacer is not None:
+            with self._pacer_lock:
+                self._store_pacer.cancel_queued()
         with self._drain_scope():
             self._pool.shutdown(wait=True)
