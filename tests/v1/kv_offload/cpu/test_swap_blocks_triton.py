@@ -33,20 +33,17 @@ def test_triton_swap_copies_source_bytes():
 
 
 @pytest.mark.parametrize(
-    ("multi_processor_count", "max_threads_per_sm", "expected_programs"),
+    ("sm_count", "max_threads_per_sm", "expected_programs"),
     [(7, 768, 2), (11, 1280, 5), (110, 1536, 66), (152, 2048, 121)],
 )
 def test_resolve_launch_uses_device_budget(
-    monkeypatch, multi_processor_count, max_threads_per_sm, expected_programs
+    monkeypatch, sm_count, max_threads_per_sm, expected_programs
 ):
     class _Props:
-        pass
+        multi_processor_count = sm_count
+        max_threads_per_multi_processor = max_threads_per_sm
 
-    props = _Props()
-    props.multi_processor_count = multi_processor_count
-    props.max_threads_per_multi_processor = max_threads_per_sm
-
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: props)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: _Props())
     monkeypatch.setattr(cuda_module, "OCCUPANCY_FRACTION", 0.1)
     cuda_module._resolve_launch.cache_clear()
     assert cuda_module._resolve_launch(0) == (expected_programs, 8)
