@@ -97,7 +97,11 @@ def rope_supported_args(
 ) -> bool:
     # The C++ kernels need a [max_position, rot_dim] cache (FoPE uses 3D). They
     # read it in its own dtype, so it need not match the query's.
-    return cos_sin_cache.dim() == 2 and (key is None or key.dtype == query.dtype)
+    return (
+        query.is_cuda
+        and cos_sin_cache.dim() == 2
+        and (key is None or key.dtype == query.dtype)
+    )
 
 
 def rotary_embedding_functional(

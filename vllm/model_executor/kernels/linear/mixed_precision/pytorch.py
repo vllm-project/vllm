@@ -28,6 +28,8 @@ class TorchInt4W4A16LinearKernel(MPLinearKernel):
     `torch._weight_int4pack_mm_with_scales_and_zeros` on XPU.
     """
 
+    backend = "torch"
+
     @classmethod
     def get_min_capability(cls) -> int:
         return -1
