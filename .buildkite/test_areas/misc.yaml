@@ -953,6 +953,7 @@ steps:
   - tests/parser
   - tests/transformers_utils
   - tests/config
+  - tests/config_utils.py
   - tests/device_allocator
   device: cpu-small
   working_dir: "/vllm-workspace/"
