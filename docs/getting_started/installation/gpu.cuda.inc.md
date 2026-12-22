@@ -183,6 +183,8 @@ uv pip install -e . --torch-backend=auto
 !!! note "CUDA Architecture & PTX Flags"
     vLLM normalizes CUDA architectures on a per-source basis to optimize build times and wheel sizes. Global `+PTX` requests in `TORCH_CUDA_ARCH_LIST` (e.g., `TORCH_CUDA_ARCH_LIST="8.0+PTX"`) are ignored for general extension targets; vLLM generates PTX only for specific internal kernels that require it.
 
+    On DGX Spark (SM121), builds with CUDA 13.0 or newer emit native Marlin kernels when `TORCH_CUDA_ARCH_LIST="12.1"` is selected. This avoids relying on PTX JIT for those kernels when the installed driver cannot consume the compiler's PTX version. Rebuild the CUDA extensions to obtain these native images; a Python-only installation retains the existing binaries.
+
     For plain or family requests, vLLM prefers a matching target declared by the kernel and can reuse a compatible family image already selected for another device in the build. For example, a kernel that declares `10.0f` can use that image for both `10.0` and `10.7`. An explicit architecture-specific request such as `10.7a` compiles compatible family code for that architecture. A plain request also retains an available plain kernel variant at the same compute capability, preserving its forward compatibility alongside specialized code.
 
 !!! tip

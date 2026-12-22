@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import regex as re
 
 
 def _get_cmake_bin() -> str:
@@ -275,6 +276,48 @@ def _source_flags(tmp_path: Path, commands: str) -> str:
         check=True,
     )
     return proc.stderr
+
+
+@pytest.mark.parametrize(
+    "kernel", ["marlin_fp16", "marlin_bf16", "marlin", "marlin_moe", "marlin_moe_ops"]
+)
+@pytest.mark.parametrize(
+    ("compiler", "target"),
+    [
+        ("13.0", "12.1"),
+        ("13.2", "12.1"),
+        ("13.2", "12.1a"),
+        ("13.2", "8.0"),
+        ("13.2", "9.0"),
+        ("12.9", "12.1"),
+    ],
+)
+def test_marlin_native_sm121_and_existing_fallbacks(tmp_path, kernel, compiler, target):
+    """Exercise the actual Marlin declarations without requiring a CUDA toolkit."""
+    source = (Path(__file__).parents[1] / "CMakeLists.txt").read_text()
+    declarations = "\n".join(
+        re.findall(r"^\s*set\(MARLIN_(?:SM121_)?ARCHS [^\n]+\)", source, re.M)
+    )
+    block = re.search(
+        rf"optional_cuda_sources\({kernel}\s.*?\n\s*\)", source, re.S
+    ).group()
+    block = re.sub(
+        r"SRCS\s+.*?(?=\s+(?:EXT|COMPILE_OPTIONS)\b)",
+        "SRCS probe.cu",
+        block,
+        flags=re.S,
+    )
+    flags = _source_flags(
+        tmp_path,
+        f'set(CMAKE_CUDA_COMPILER_VERSION "{compiler}")\n'
+        f'set(CUDA_ARCHS "{target}")\n{declarations}\n{block}',
+    )
+    images = [part.split(">")[0] for part in flags.split(",code=")[1:]]
+    if compiler != "12.9" and target.startswith("12.1"):
+        assert images == ["sm_" + target.replace(".", "")]
+    else:
+        fallback = "90" if kernel == "marlin_bf16" and target != "8.0" else "80"
+        assert images == ["sm_" + fallback, "compute_" + fallback]
 
 
 @pytest.mark.parametrize("suffix", ["a", "f"])
