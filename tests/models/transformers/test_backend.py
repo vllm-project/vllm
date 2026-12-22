@@ -30,6 +30,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4GroupedLinear
 
 from vllm.config import (
+    AttentionConfig,
     KernelConfig,
     KVTransferConfig,
     ModelConfig,
@@ -1243,8 +1244,8 @@ class RecordedIndexer(nn.Module):
     def __init__(self, config, ratio):
         super().__init__()
         self.compressor = RecordedCompressor(config, ratio)
-        self.wq_b = nn.Linear(config.q_lora_rank, 1)
-        self.weights_proj = nn.Linear(config.hidden_size, 1)
+        self.wq_b = nn.Linear(config.q_lora_rank, 1, bias=False)
+        self.weights_proj = nn.Linear(config.hidden_size, 1, bias=False)
         # vLLM's linear layers return their bias as well
         self.weights_proj.register_forward_hook(lambda module, args, out: (out, None))
 
@@ -1407,7 +1408,12 @@ def test_compressed_attention_loads_the_compressor_weights(compressed_backend):
 
 
 @pytest.mark.parametrize(
-    "layer_type", ["sliding_attention", "heavily_compressed_attention"]
+    "layer_type",
+    [
+        "sliding_attention",
+        "heavily_compressed_attention",
+        "compressed_sparse_attention",
+    ],
 )
 def test_compressed_attention_stand_in_has_the_real_weights(
     monkeypatch, tp_init, layer_type
@@ -1417,9 +1423,13 @@ def test_compressed_attention_stand_in_has_the_real_weights(
     config = AutoConfig.for_model(
         "deepseek_v4", num_hidden_layers=1, layer_types=[layer_type]
     )
-    vllm_config = VllmConfig(kernel_config=KernelConfig(enable_jit_warmup=False))
+    vllm_config = VllmConfig(
+        attention_config=AttentionConfig(sparse_mla_prefill_workspace_factor=2),
+        kernel_config=KernelConfig(enable_jit_warmup=False),
+    )
     vllm_config.model_config = SimpleNamespace(hf_config=config, max_model_len=512)
     monkeypatch.setattr(rotary_embedding, "_ROPE_DICT", {})
+    monkeypatch.setattr(torch.cuda, "Event", lambda: None)
     with set_current_vllm_config(vllm_config), torch.device("meta"):
         real = FlashMLACompressedAttention(vllm_config, "layers.0.attn")
         stand_in = RecordedCompressedAttention(vllm_config, "layers.0.attn", 1.0, None)
