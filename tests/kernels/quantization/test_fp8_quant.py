@@ -172,6 +172,27 @@ def test_quantfp8_per_tensor_ignores_padding_rows(default_vllm_config, backend) 
     assert unmasked_scale.item() == expected
 
 
+@torch.inference_mode()
+def test_dynamic_per_tensor_fp8_quant_subnormal_scale() -> None:
+    """A subnormal dynamic per-tensor scale whose reciprocal overflows must
+    still divide accurately instead of saturating to max FP8."""
+    x = torch.tensor(
+        [[0.0, 2.0**-130, -(2.0**-130), 2.0**-131]],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    out, scale = ops.scaled_fp8_quant(x)
+    max_fp8 = torch.finfo(FP8_DTYPE).max
+    expected = torch.tensor(
+        [[0.0, max_fp8, -max_fp8, max_fp8 / 2.0]],
+        dtype=torch.float32,
+        device="cuda",
+    )
+    assert torch.isinf(1.0 / scale).item()
+    assert torch.equal(out.float(), expected)
+    assert out[0, 0].view(torch.uint8).item() == 0
+
+
 @pytest.mark.parametrize("width", [4, 16])
 @torch.inference_mode()
 def test_static_fp8_quant_subnormal_scale(width: int) -> None:
