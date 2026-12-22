@@ -225,8 +225,17 @@ class LoadStoreSpec:
     """
 
 
+@runtime_checkable
+class SupportsChunkSelection(Protocol):
+    """Select destination chunks by index in PrepareStoreOutput.keys_to_store."""
+
+    def select_chunks(self, indices: Sequence[int]) -> LoadStoreSpec: ...
+
+
 @dataclass(slots=True)
 class PrepareStoreOutput:
+    # Accepted keys in offered order. When store_spec implements
+    # SupportsChunkSelection, keys are unique with one destination chunk per key.
     keys_to_store: list[OffloadKey]
     store_spec: LoadStoreSpec
     evicted_keys: list[OffloadKey]
@@ -507,8 +516,9 @@ class OffloadingManager(ABC):
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
         """Prepare the given blocks to be offloaded.
-        The given blocks will be protected from eviction until
-        on_step_end() completes the store.
+        Each accepted key is protected from eviction until on_step_end()
+        completes its transfer. Disjoint subsets may complete in any order
+        and across steps, each with its own outcome.
 
         Args:
             keys: the keys identifying the blocks.
@@ -662,8 +672,10 @@ class GPULoadStoreSpec(BlockIDsLoadStoreSpec):
     group_sizes=None indicates a single KV group.
 
     If block_indices is given, each group (determined by group_sizes) of block IDs
-    will correspond to logically contiguous blocks, e.g. blocks 5-10 of a some request.
-    block_indices[i] will represent the block index of the first block in group #i.
+    corresponds to logically contiguous blocks, e.g. blocks 5-10 of a request,
+    except that a spec may omit whole chunks while preserving each
+    retained chunk's within-chunk block layout.
+    block_indices[i] is the block index of the first block in group #i.
     Thus, len(block_indices) == len(group_sizes) = number of KV cache groups.
     This information is required in order to support off/loading from offloaded blocks
     which are larger than GPU blocks.
