@@ -837,7 +837,11 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 ),
                 template_config=template_config,
             )
+            # Instructions are free text, including the literal "auto".
+            instruction = (chat_template_kwargs or {}).get("instruction")
             chat_template_kwargs = chat_params.chat_template_kwargs
+            if instruction is not None:
+                chat_template_kwargs["instruction"] = instruction
             given_format = chat_params.chat_template_content_format
             content_format = (
                 resolve_chat_template_content_format(

@@ -249,7 +249,11 @@ def test_offline_scoring_uses_default_template_unless_overridden(
 
 @pytest.mark.parametrize(
     "request_kwargs,expected",
-    [(None, "a a bc"), ({"instruction": "bc"}, "bc a bc")],
+    [
+        (None, "a a bc"),
+        ({"instruction": "bc"}, "bc a bc"),
+        ({"instruction": "auto"}, "auto a bc"),
+    ],
 )
 def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     llm_reranker_processor, request_kwargs, expected
@@ -270,13 +274,27 @@ def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     assert text == expected
 
 
-@pytest.mark.parametrize("instruction", [None, "auto"])
-def test_jina_ranking_instruction(llm_reranker_processor, instruction):
+@pytest.mark.parametrize(
+    "instruction, kwargs, expected",
+    [
+        (None, None, "default"),
+        (None, {"instruction": "nested"}, "nested"),
+        ("auto", {"instruction": "nested"}, "auto"),
+    ],
+)
+def test_jina_ranking_instruction(
+    llm_reranker_processor, instruction, kwargs, expected
+):
     config = ChatTemplateConfig(default_chat_template_kwargs={"instruction": "default"})
     processor = JinaRankingIOProcessor(
         llm_reranker_processor.vllm_config, llm_reranker_processor.renderer, config
     )
-    request = RerankRequest(query="a", documents=["bc"], instruction=instruction)
+    request = RerankRequest(
+        query="a",
+        documents=["bc"],
+        instruction=instruction,
+        chat_template_kwargs=kwargs,
+    )
     ctx = PoolingServeContext(
         request=request,
         model_name="test-model",
@@ -289,7 +307,6 @@ def test_jina_ranking_instruction(llm_reranker_processor, instruction):
     (params,) = processor.get_request_factory_online(ctx)
     prompt = cast(EncodeCMPLRenderParams, params)["prompts"]
     assert isinstance(prompt, dict) and "prompt" in prompt
-    expected = instruction or "default"
     assert f"<instruct>\n{expected}\n</instruct>" in prompt["prompt"]
 
 

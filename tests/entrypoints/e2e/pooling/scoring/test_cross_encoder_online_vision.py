@@ -529,7 +529,7 @@ class TestRerankApiInstruction:
         assert len(instructed.results) == len(default.results)
         assert instructed.usage.prompt_tokens > default.usage.prompt_tokens
 
-    async def test_instruction_field_matches_chat_template_kwargs(self, server):
+    async def test_top_level_instruction_overrides_chat_template_kwargs(self, server):
         remote_server, backend = server
         docs = [
             DOCUMENT,
@@ -541,7 +541,11 @@ class TestRerankApiInstruction:
             ),
         ]
         field = _call_rerank(
-            remote_server, query=QUERY, documents=docs, instruction=INSTRUCTION
+            remote_server,
+            query=QUERY,
+            documents=docs,
+            instruction=INSTRUCTION,
+            chat_template_kwargs={"instruction": "Rank by date."},
         )
         kwargs = _call_rerank(
             remote_server,
