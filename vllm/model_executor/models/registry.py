@@ -80,7 +80,7 @@ _TEXT_GENERATION_MODELS = {
     "BailingMoeForCausalLM": ("bailing_moe", "BailingMoeForCausalLM"),
     "BailingMoeV2ForCausalLM": ("bailing_moe", "BailingMoeV2ForCausalLM"),
     "BailingMoeV2_5ForCausalLM": ("bailing_moe_linear", "BailingMoeV25ForCausalLM"),
-    "BailingMoeV3ForCausalLM": ("bailing_moe_v3", "BailingMoeV3ForCausalLM"),
+    "BailingMoeV3ForCausalLM": ("vllm.models.bailing_v3", "BailingMoeV3ForCausalLM"),
     "BeamForCausalLM": ("vllm.models.beam", "BeamForCausalLM"),
     "BloomForCausalLM": ("bloom", "BloomForCausalLM"),
     "ChatGLMModel": ("chatglm", "ChatGLMForCausalLM"),
@@ -99,6 +99,7 @@ _TEXT_GENERATION_MODELS = {
     "DeepseekV4ForCausalLM": ("vllm.models.deepseek_v4", "DeepseekV4ForCausalLM"),
     "DomynEdgeForCausalLM": ("domyn_edge", "DomynEdgeForCausalLM"),
     "DoryForCausalLM": ("dory", "DoryForCausalLM"),
+    "EkaV1ForCausalLM": ("eka_v1", "EkaV1ForCausalLM"),
     "ErgoForCausalLM": ("vllm.models.ergo", "ErgoForCausalLM"),
     "Ernie4_5_MoeForCausalLM": ("ernie45_moe", "Ernie4_5_MoeForCausalLM"),
     "Exaone4ForCausalLM": ("exaone4", "Exaone4ForCausalLM"),
@@ -177,6 +178,14 @@ _TEXT_GENERATION_MODELS = {
         "vllm.models.mistral.mistral_large4",
         "MistralLarge4ForCausalLM",
     ),
+    "Mistral5ForCausalLM": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5ForCausalLM",
+    ),
+    "Mistral5MTP": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5MTP",
+    ),
     "MixtralForCausalLM": ("mixtral", "MixtralForCausalLM"),
     "MiMoForCausalLM": ("mimo", "MiMoForCausalLM"),
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
@@ -232,6 +241,7 @@ _EMBEDDING_MODELS = {
     "LlamaBidirectionalModel": ("llama", "LlamaBidirectionalModel"),
     "ModernBertModel": ("modernbert", "ModernBertModel"),
     "NomicBertModel": ("bert_with_rope", "NomicBertModel"),
+    "Qwen3_5TextModel": ("vllm.models.qwen3_5", "Qwen3_5ForCausalLM"),
     "RobertaForMaskedLM": ("roberta", "RobertaEmbeddingModel"),
     "RobertaModel": ("roberta", "RobertaEmbeddingModel"),
     "VoyageQwen3BidirectionalEmbedModel": (
@@ -282,7 +292,7 @@ _LATE_INTERACTION_MODELS = {
     "OpsColQwen3Model": ("colqwen3", "ColQwen3Model"),
     "ColQwen3_5": ("colqwen3_5", "ColQwen3_5Model"),
     "OmniEVIEBackbone": ("omnievie", "OmniEVIEBackbone"),
-    "Qwen3VLNemotronEmbedModel": ("colqwen3", "ColQwen3Model"),
+    "Qwen3VLNemotronEmbedModel": ("colqwen3", "Qwen3VLNemotronEmbedModel"),
 }
 
 _REWARD_MODELS = {
@@ -293,6 +303,7 @@ _REWARD_MODELS = {
 
 _TOKEN_CLASSIFICATION_MODELS = {
     "BertForTokenClassification": ("bert", "BertForTokenClassification"),
+    "Clef2ForJointSchema": ("clef2", "Clef2ForJointSchema"),
     "ClefFlashForJointSchema": ("clef_flash", "ClefFlashForJointSchema"),
     "ClefOmniForJointSchema": ("clef_omni", "ClefOmniForJointSchema"),
     "ModernBertForTokenClassification": (
@@ -358,7 +369,7 @@ _MULTIMODAL_MODELS = {
     ),
     "BagelForConditionalGeneration": ("bagel", "BagelForConditionalGeneration"),
     "BailingMoeV3VLForConditionalGeneration": (
-        "bailing_moe_v3_vl",
+        "vllm.models.bailing_v3",
         "BailingMoeV3VLForConditionalGeneration",
     ),
     "BeeForConditionalGeneration": ("bee", "BeeForConditionalGeneration"),
@@ -571,6 +582,10 @@ _MULTIMODAL_MODELS = {
         "Mistral3ForConditionalGeneration",
     ),
     "MolmoForCausalLM": ("molmo", "MolmoForCausalLM"),
+    "Mistral5ForConditionalGeneration": (
+        "vllm.models.mistral.mistral5",
+        "Mistral5ForConditionalGeneration",
+    ),
     "Molmo2ForConditionalGeneration": ("molmo2", "Molmo2ForConditionalGeneration"),
     "Molmo3ForConditionalGeneration": ("molmo3", "Molmo3ForConditionalGeneration"),
     "Moondream3ForCausalLM": ("moondream3", "Moondream3ForCausalLM"),
@@ -774,7 +789,7 @@ _SPECULATIVE_DECODING_MODELS = {
     "DeepseekV32MTPModel": ("vllm.models.deepseek_v32", "DeepseekV32MTP"),
     "Dots3NoteMTPModel": ("vllm.models.dots3_note", "Dots3NoteMTP"),
     "DeepSeekV4MTPModel": ("vllm.models.deepseek_v4", "DeepSeekV4MTP"),
-    "BailingMoeV3MTPModel": ("bailing_moe_v3_mtp", "BailingMoeV3MTPModel"),
+    "BailingMoeV3MTPModel": ("vllm.models.bailing_v3", "BailingMoeV3MTPModel"),
     "MiniMaxM3MTP": ("vllm.models.minimax_m3", "MiniMaxM3MTP"),
     "BailingMoeV25MTPModel": ("bailing_moe_mtp", "BailingMoeV25MTPModel"),
     "InklingMTPModel": ("vllm.models.inkling", "InklingMTP"),
