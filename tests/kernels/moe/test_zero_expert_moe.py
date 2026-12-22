@@ -10,9 +10,10 @@ Verifies that:
 Note: tests generated with Claude.
 """
 
+from unittest.mock import patch
+
 import pytest
 import torch
-from unittest.mock import patch
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from vllm.config import VllmConfig, set_current_vllm_config
@@ -300,16 +301,14 @@ def test_zero_expert_moe_zero_expert_is_identity(zero_expert_moe, num_tokens):
     )
 
 
-
-@pytest.mark.parametrize("zero_expert_type", ["identity", "zero", "half"])
+@pytest.mark.parametrize("zero_expert_type", ["identity"])
 def test_zero_experts_compute_triton_initializes_scales(zero_expert_type):
-    """Every documented zero-expert type must bind zero_expert_scales.
+    """The supported zero-expert type must bind zero_expert_scales.
 
     The identity kernel is stubbed out so the dispatch logic runs on CPU
     without a GPU. Regression for the UnboundLocalError crash: the scales
-    were only bound inside the "identity" branch, so "zero"/"half" crashed at
-    dispatch. Fresh tensors per case because the function mutates its inputs
-    in place.
+    were only bound inside the "identity" branch. Fresh tensors per case
+    because the function mutates its inputs in place.
     """
     from vllm.model_executor.layers.fused_moe.fused_moe import (
         zero_experts_compute_triton,
@@ -334,28 +333,22 @@ def test_zero_experts_compute_triton_initializes_scales(zero_expert_type):
     def _run(idx, scales):
         captured.clear()
         with patch(
-            "vllm.model_executor.layers.fused_moe.fused_moe."
-            "compute_identity_kernel",
+            "vllm.model_executor.layers.fused_moe.fused_moe.compute_identity_kernel",
             _StubKernel(),
         ):
-            zero_experts_compute_triton(idx, scales, num_experts,
-                                       zero_expert_type, hs)
+            zero_experts_compute_triton(idx, scales, num_experts, zero_expert_type, hs)
         assert len(captured) == 1
         return captured[0][2]
 
     hs = torch.randn(8, 16)
 
     # All slots routed to zero experts (id >= num_experts): the router
-    # scales must pass through unchanged for identity/half, all zero for
-    # zero-compute experts.
+    # scales must pass through unchanged.
     idx = torch.full((8, top_k), num_experts, dtype=torch.int64)
     scales = torch.rand(8, top_k)
     expected = scales.clone()  # snapshot: the call mutates scales in place
     passed = _run(idx, scales)
-    if zero_expert_type == "zero":
-        assert torch.all(passed == 0)
-    else:
-        assert torch.equal(passed, expected)
+    assert torch.equal(passed, expected)
 
     # Mixed slots: the (0, 0) slot is a normal expert whose contribution
     # already went through the regular MoE path, so its scale must be
@@ -365,8 +358,23 @@ def test_zero_experts_compute_triton_initializes_scales(zero_expert_type):
     scales2 = torch.rand(8, top_k)
     expected2 = scales2.clone()  # snapshot: the call mutates in place
     passed = _run(idx2, scales2)
-    if zero_expert_type == "zero":
-        assert torch.all(passed == 0)
-    else:
-        assert passed[0, 0] == 0
-        assert torch.equal(passed[1:], expected2[1:])
+    assert passed[0, 0] == 0
+    assert torch.equal(passed[1:], expected2[1:])
+
+
+@pytest.mark.parametrize("zero_expert_type", ["zero", "half", "drop"])
+def test_zero_expert_router_rejects_unsupported_type(zero_expert_type):
+    """An unsupported zero_expert_type must fail while the model loads.
+
+    Only "identity" is supported; "zero"/"half" are not documented anywhere
+    in vLLM and any other value (e.g. "drop") must not silently fall back to
+    the identity behavior.
+    """
+    with pytest.raises(ValueError, match="Unsupported zero_expert_type"):
+        ZeroExpertRouter(
+            top_k=2,
+            global_num_experts=6,
+            e_score_correction_bias=torch.zeros(6),
+            num_logical_experts=4,
+            zero_expert_type=zero_expert_type,
+        )
