@@ -25,6 +25,12 @@ from vllm.model_executor.layers.fused_moe import (
     RoutedScaleMode,
 )
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a8_moe import (
+    AiterTritonMxfp4Mxfp8Experts,
+)
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+    AiterW4A16Experts,
+)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
@@ -317,9 +323,9 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.n_physical_experts = num_experts + self.n_redundant_experts
         self.top_k = config.num_experts_per_tok
         self.routed_scaling_factor = config.moe_routed_scaling_factor or 1.0
-        # The stock experts run BF16 activations, the higher-precision fallback
-        # of MXFP8 (`oracle.mxfp4`); the amd_kernels routes and the monokernel
-        # run MXFP8.
+        # The stock gfx9 experts run BF16 activations, the higher-precision
+        # fallback of MXFP8 (`oracle.mxfp4`); the gfx1250 experts, the amd_kernels
+        # routes and the monokernel run MXFP8.
         if user_activation_override("moe", vllm_config)[0] not in (
             None,
             kMxfp8Dynamic,
@@ -484,7 +490,13 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         quant_method = self.experts.routed_experts.quant_method
         moe_kernel = getattr(quant_method, "moe_kernel", None)
         experts = None if moe_kernel is None else moe_kernel.fused_experts
-        if not isinstance(experts, (ErgoAiterMxfp4Experts, TritonExperts)):
+        hookable = (
+            ErgoAiterMxfp4Experts,
+            AiterTritonMxfp4Mxfp8Experts,
+            AiterW4A16Experts,
+            TritonExperts,
+        )
+        if not isinstance(experts, hookable):
             raise NotImplementedError(
                 "Ergo needs an expert backend with unweighted GEMM2 rows; got "
                 f"{type(experts).__name__} from {type(quant_method).__name__}."
