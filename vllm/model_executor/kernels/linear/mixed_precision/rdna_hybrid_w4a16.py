@@ -352,7 +352,7 @@ def _row_zoff_sums(x_2d: torch.Tensor, chunk: int, zoff: float) -> torch.Tensor:
     M, K = x_2d.shape
     num_chunks = K // chunk
     rs = torch.empty((num_chunks, M), dtype=torch.float32, device=x_2d.device)
-    rb = 16 if M >= 16 else 1 << (M - 1).bit_length()
+    rb = 16
     _act_zoff_rowsum_kernel[(num_chunks, triton.cdiv(M, rb))](
         x_2d, rs, M, x_2d.stride(0), ZOFF=zoff, CHUNK=chunk, RB=rb, num_warps=2
     )
@@ -411,11 +411,7 @@ def _triton_w4a16_bf16_prefill_zr_kernel(
     s_ptrs = scales_ptr + offs_n * stride_sn
     z_ptrs = zr_ptr + offs_m
     shifts4 = (tl.arange(0, 4) * 4)[None, None, :]
-    if EVEN:
-        sc_prev = tl.load(s_ptrs).to(tl.float32)
-    else:
-        sc_prev = tl.load(s_ptrs, mask=mask_n, other=1.0).to(tl.float32)
-    sc_prev = tl.where(sc_prev == 0.0, _ZERO_SCALE_EPS, sc_prev)
+    sc_prev = tl.full((BLOCK_N,), 1.0, dtype=tl.float32)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for _ in range(0, nk):
         if EVEN:
@@ -428,7 +424,7 @@ def _triton_w4a16_bf16_prefill_zr_kernel(
             b_packed = tl.load(b_ptrs, mask=mask_n[:, None], other=0)
             sc = tl.load(s_ptrs, mask=mask_n, other=1.0).to(tl.float32)
             zr = tl.load(z_ptrs, mask=mask_m, other=0.0)
-        sc = tl.where(sc == 0.0, _ZERO_SCALE_EPS, sc)
+        sc = tl.where(tl.abs(sc) < _ZERO_SCALE_EPS, _ZERO_SCALE_EPS, sc)
 
         bp_shift = tl.reshape(b_packed[:, :, None] >> shifts4, (BLOCK_N, BLOCK_K // 2))
         packed_hl = _int4_pair_to_bf16x2(bp_shift)
@@ -467,7 +463,7 @@ def _use_gfx1151_bf16_prefill_zr(
         and not has_zp
         and group_size == 128
         and K % group_size == 0
-        and M >= 64
+        and M > 128
     )
 
 
@@ -1002,11 +998,8 @@ def _rdna_hybrid_w4a16_apply_impl(
             return rocm_unquantized_gemm_impl(x_2d, w_dequant, bias)
 
     with _profile_scope(f"hybrid_triton_w4a16 {M}x{N}x{K} g={group_size} {symmetry}"):
-        skip_act_pad = _on_gfx1151() and _use_gfx1151_bf16_prefill_zr(
-            M, N, K, group_size, x_2d.dtype, w_zp is not None
-        )
         output = triton_w4a16_skinny_fmt_gemm(
-            a=x_2d if skip_act_pad else _pad_activation_rows(x_2d),
+            a=_pad_activation_rows(x_2d),
             b_q=w_q.view(torch.int32),
             scales=w_s,
             group_size=group_size,

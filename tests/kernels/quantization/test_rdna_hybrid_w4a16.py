@@ -384,20 +384,19 @@ def test_gfx1151_bf16_decode_tile_selection(M, K, N, G, expected):
 @pytest.mark.parametrize(
     "M,K,N,G,dtype,has_zp,expected",
     [
-        (64, 5120, 5120, 128, torch.bfloat16, False, True),
-        (64, 17408, 5120, 128, torch.bfloat16, False, True),
-        (128, 5120, 34816, 128, torch.bfloat16, False, True),
+        (129, 5120, 5120, 128, torch.bfloat16, False, True),
         (256, 5120, 14336, 128, torch.bfloat16, False, True),
         (512, 17408, 5120, 128, torch.bfloat16, False, True),
-        (63, 5120, 5120, 128, torch.bfloat16, False, False),
-        (64, 5120, 5120, 128, torch.float16, False, False),
+        (64, 5120, 5120, 128, torch.bfloat16, False, False),
+        (128, 5120, 34816, 128, torch.bfloat16, False, False),
+        (256, 5120, 5120, 128, torch.float16, False, False),
         (256, 5120, 5120, 128, torch.bfloat16, True, False),
         (256, 5120, 5120, 64, torch.bfloat16, False, False),
         (256, 5120, 5120, 32, torch.bfloat16, False, False),
     ],
 )
 def test_gfx1151_bf16_prefill_zr_selection(M, K, N, G, dtype, has_zp, expected):
-    """Symmetric bf16 g128 prefill (M >= 64) selects prefill_zr on gfx1151."""
+    """Symmetric bf16 g128 prefill (M > 128) selects prefill_zr on gfx1151."""
     assert (
         hybrid_module._use_gfx1151_bf16_prefill_zr(M, N, K, G, dtype, has_zp)
         == expected
@@ -409,9 +408,7 @@ def test_gfx1151_bf16_prefill_zr_selection(M, K, N, G, dtype, has_zp, expected):
 @pytest.mark.parametrize(
     "M,K,N",
     [
-        (64, 5120, 5120),
-        (70, 5120, 1096),  # non-multiple M and N
-        (128, 5120, 5120),
+        (130, 5120, 1096),  # non-multiple M and N
         (256, 5120, 5120),
         (512, 17408, 1024),
     ],
@@ -423,9 +420,11 @@ def test_gfx1151_bf16_prefill_zr_matches_reference(dtype, M, K, N):
     x, w_int4, b_q, scales, zp_raw, zp_packed = _make_prefill_case(
         M, K, N, G, dtype, has_zp=False
     )
-    # Include a zero group scale to cover the _ZERO_SCALE_EPS guard.
-    if dtype == torch.bfloat16 and M == 64:
+    # Include both exact zero and tiny sub-threshold scale (2e-38) to cover
+    # the abs(sc) < _ZERO_SCALE_EPS overflow guard.
+    if dtype == torch.bfloat16 and M == 256:
         scales[:, 0] = 0
+        scales[:, 1] = 2e-38
     x_pad = torch.zeros((M, K + 64), device=device, dtype=dtype)[:, :K]
     x_pad.copy_(x)
     b_pad = torch.zeros((N, K // 8 + 32), device=device, dtype=b_q.dtype)[:, : K // 8]
