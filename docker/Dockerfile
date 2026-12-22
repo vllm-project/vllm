@@ -14,17 +14,17 @@
 # `PHASE <n>` jumps to it. Stages appear in the order listed here.
 #
 # PHASE 1, build environment (manylinux):
-#   toolchain            compilers, sccache, uv venv           (no Python packages)
+#   toolchain            compilers, sccache, uv venv           (no Python requirements)
 #   ├─ requirement-pins  PyTorch/FlashInfer/Rubin pins plus [tool.uv]
 #   │                    cut out of pyproject.toml (each cached by content)
-#   └─ base              + PyTorch                             (changes only with the pins)
+#   └─ base              + PyTorch                             (no other requirement edit reruns it)
 #
 # PHASE 2, build artifacts (each top-level stage names its phase 1 parent):
 #   hybrid-test-wheels  [base]       mamba-ssm / causal-conv1d wheels for the test image
 #   rust-build-cache    [toolchain]  compiles the Rust frontend           (changes with rust/)
-#   └─ rust-build                    relinks it with the commit's version (reruns on every commit)
+#   └─ rust-build                    stamps the commit's version into it   (reruns on every commit)
 #   build-deps          [base]       + build requirements
-#   ├─ csrc-build                    compiles the C++/CUDA extensions     (slow; changes with csrc/, cmake/)
+#   ├─ csrc-build                    compiles the C++/CUDA extensions     (slow; changes with csrc/, cmake/, setup.py, vllm/envs.py)
 #   │  └─ kernel-symbol-map-build → kernel-symbol-map  CI artifact, only built by its own bake target
 #   └─ build                         packages the vLLM wheel              (reruns on every commit)
 #   extensions-build    [base]       DeepEP wheels
@@ -34,8 +34,8 @@
 #   vllm-runtime-base    Python, CUDA JIT tools, PyTorch, FlashInfer kernels, runtime requirements
 #
 # PHASE 4, CI test image (`--target test`):
-#   test-deps  [vllm-runtime-base]  + every test requirement, DeepEP  (changes with requirements/)
-#   test-wheel [test-deps]         installs the wheel and groups its files by how often they change
+#   test-deps  [vllm-runtime-base]  + test requirements, KV connectors and EFA (x86_64 CUDA 13), DeepEP
+#   test-wheel [test-deps]         installs the wheel and splits it into native, Rust and Python files
 #   test-src   [toolchain]         lays out the source tree
 #   test       [test-deps]         adds the files from test-wheel and test-src in separate layers
 #
@@ -44,11 +44,7 @@
 #   └─ vllm-openai-base  + optional KV connectors and EFA, Rubin overrides, labels
 #      ├─ vllm-sagemaker
 #      └─ vllm-openai          release image (default `docker-bake.hcl` target)
-#         └─ vllm-openai-nonroot  opt-in non-root variant (last stage in file)
-#
-# Start with phase 3, then follow phase 4 for CI or phase 5 for release.
-# Both paths use pins and PyTorch versions from phase 1 and install vLLM
-# and DeepEP wheels from phase 2. CI also uses the hybrid test wheels.
+#         └─ vllm-openai-nonroot  non-root variant (last stage, so `docker build` without --target builds it)
 #
 # Ordering rule: within a stage, steps that change rarely come first. A step
 # reruns when its own inputs change or when any step above it reran, so keep
@@ -155,7 +151,6 @@ ARG INSTALL_KV_CONNECTORS=false
 
 # =============================================================================
 # PHASE 1 of 5: BUILD ENVIRONMENT
-# Stages: toolchain, requirement-pins, base.
 # Rust uses the toolchain directly. CUDA builds also need the pinned PyTorch.
 # =============================================================================
 
@@ -181,6 +176,7 @@ ARG SCCACHE_S3_NO_CREDENTIALS=0
 # `extensions-build`) inherit a root-owned, non-root-unreadable layout.
 # See #15174, #15359, #31959. Child stages inherit these via Dockerfile
 # `ENV` unless they override them explicitly.
+# Some dependency downloads exceed uv's default HTTP timeout.
 ENV UV_HTTP_TIMEOUT=500
 ENV UV_INDEX_STRATEGY="unsafe-best-match"
 ENV UV_PYTHON_INSTALL_DIR=/opt/uv/python
@@ -201,7 +197,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
-# Install sccache once in base so Rust and CMake/CUDA build stages share the
+# Install sccache once here so Rust and CMake/CUDA build stages share the
 # same binary and remote cache configuration.
 RUN if [ "$USE_SCCACHE" = "1" ]; then \
         echo "Installing sccache..." \
@@ -331,7 +327,6 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 
 # CUDA arch list used by torch. Keep this explicit so GPU-less container builds
 # do not depend on PyTorch's changing common-architecture fallback.
-# From versions.json: .torch.cuda_arch_list
 # Do not add +PTX here: vLLM filters torch's top-level PTX flag when it
 # converts global gencode flags into per-kernel arch lists. If a specific
 # kernel needs PTX, add +PTX to that kernel's CMake arch list instead.
@@ -340,10 +335,7 @@ ENV TORCH_CUDA_ARCH_LIST=${torch_cuda_arch_list}
 
 # =============================================================================
 # PHASE 2 of 5: BUILD ARTIFACTS
-# Stages: hybrid-test-wheels, rust-build-cache, rust-build, build-deps,
-# csrc-build, kernel-symbol-map-build, kernel-symbol-map, build,
-# extensions-build, dev.
-# Build the wheels that phases 4 and 5 install.
+# The wheels that phases 4 and 5 install, plus the symbol map and dev image.
 # =============================================================================
 
 #################### STAGE: hybrid-test-wheels ####################
@@ -479,7 +471,6 @@ ARG VLLM_USE_PRECOMPILED=""
 ARG VLLM_MERGE_BASE_COMMIT=""
 ARG VLLM_MAIN_CUDA_VERSION=""
 
-# Use dummy version for csrc-build wheel (only .so files are extracted, version doesn't matter)
 ENV SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0+csrc.build"
 
 # Use existing torch for nightly and Rubin prerelease builds
@@ -603,10 +594,8 @@ RUN if [ "$RUN_WHEEL_CHECK" = "true" ] && \
 # DeepEP wheels. Runs in parallel with csrc-build.
 FROM base AS extensions-build
 
-# Build DeepEP wheels
 COPY tools/ep_kernels/install_python_libraries.sh /tmp/install_python_libraries.sh
 COPY tools/ep_kernels/patches /tmp/patches
-# Defaults moved here from tools/ep_kernels/install_python_libraries.sh for centralized version management
 ARG DEEPEP_COMMIT_HASH=a56d6156febcd9976e55adc85b5155bfac9f28f8
 ARG NVSHMEM_VER
 ARG NCCL_VERSION
@@ -700,7 +689,6 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 
 # =============================================================================
 # PHASE 3 of 5: RUNTIME BASE
-# Stage: vllm-runtime-base.
 # What the release image and the CI test image share: OS packages, Python,
 # CUDA JIT tools and the runtime Python requirements. No vLLM code yet.
 # =============================================================================
@@ -979,12 +967,7 @@ RUN if [ "$(printf '%s\n' 13.4 "${CUDA_VERSION}" | sort -V | head -n1)" = "13.4"
         && rm /tmp/flashinfer-sdist.tar.gz; \
     fi
 
-# ============================================================
-# OPENAI API SERVER DEPENDENCIES
-# Pre-install these to avoid reinstalling on every vLLM wheel rebuild
-# ============================================================
-
-# Install gdrcopy (saves ~6s per build)
+# Install gdrcopy
 # TODO (huydhn): There is no prebuilt gdrcopy package on 12.9 at the moment
 ARG GDRCOPY_CUDA_VERSION=12.8
 ARG GDRCOPY_OS_VERSION=Ubuntu24_04
@@ -999,10 +982,8 @@ RUN set -eux; \
     /tmp/install_gdrcopy.sh "${GDRCOPY_OS_VERSION}" "${GDRCOPY_CUDA_VERSION}" "${UUARCH}" && \
     rm /tmp/install_gdrcopy.sh
 
-# Install vllm-openai dependencies (saves ~2.6s per build)
-# These are stable packages that don't depend on vLLM itself
-# From versions.json: .openai_server_extras.timm, .openai_server_extras.runai_model_streamer,
-# .openai_server_extras.gguf (NVFP4 GGUF checkpoints, e.g. RecursiveSI/flint-nvfp4-gguf)
+# Install the API server extras here so a new vLLM wheel does not reinstall them.
+# gguf reads NVFP4 GGUF checkpoints, e.g. RecursiveSI/flint-nvfp4-gguf.
 ARG TIMM_VERSION=">=1.0.17"
 ARG RUNAI_MODEL_STREAMER_VERSION=">=0.17.1"
 ARG GGUF_VERSION=">=0.19.0"
@@ -1011,16 +992,12 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         "timm${TIMM_VERSION}" "runai-model-streamer[s3,gcs,azure]${RUNAI_MODEL_STREAMER_VERSION}" \
         "gguf${GGUF_VERSION}"
 
-# CUDA image changed from /usr/local/nvidia to /usr/local/cuda in 12.8 but will
-# return to /usr/local/nvidia in 13.0 to allow container providers to mount drivers
-# consistently from the host (see https://github.com/vllm-project/vllm/issues/18859).
-# Until then, add /usr/local/nvidia/lib64 before the image cuda path (already on
-# LD_LIBRARY_PATH via CUDA_HOME above) to allow override.
+# Search /usr/local/nvidia/lib64 before the image's CUDA path so container
+# providers can mount host drivers there (https://github.com/vllm-project/vllm/issues/18859).
 ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib64:${LD_LIBRARY_PATH}
 
 # =============================================================================
 # PHASE 4 of 5: CI TEST IMAGE
-# Stages: test-deps, test-wheel, test-src, test.
 # The per-commit CI image (`--target test`). Nothing in the release image
 # comes from this phase.
 # =============================================================================
@@ -1195,7 +1172,7 @@ RUN --mount=type=bind,source=.git,target=/git \
     || { test "$?" = 1 && rm -f /src/.ci-merge-base; }
 
 #################### STAGE: test ####################
-# Link each tree separately so Python edits can reuse compiled layers.
+# Link each tree separately so Python edits can reuse the native layer.
 FROM test-deps AS test
 
 COPY --link --from=test-wheel /split/native/ /
@@ -1214,8 +1191,6 @@ ENV VLLM_GPU_SYNC_CHECK=error
 
 # =============================================================================
 # PHASE 5 of 5: RELEASE IMAGE
-# Stages: vllm-base, vllm-openai-base, vllm-sagemaker, vllm-openai,
-# vllm-openai-nonroot.
 # From here to the end of the file: the image users run
 # (`--target vllm-openai`).
 # =============================================================================
@@ -1337,7 +1312,6 @@ LABEL org.opencontainers.image.source="https://github.com/vllm-project/vllm" \
       ai.vllm.image.tag="${VLLM_IMAGE_TAG}"
 
 #################### STAGE: vllm-sagemaker ####################
-# define sagemaker first, so it is not default from `docker build`
 FROM vllm-openai-base AS vllm-sagemaker
 
 COPY examples/deployment/sagemaker-entrypoint.sh .
