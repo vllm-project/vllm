@@ -255,9 +255,138 @@ class Fp8BlockAgGemm(AgGemm):
         return self._add_bias(output[:num_tokens])
 
 
+def _resolve_mxfp8_kernel(linear: LinearBase) -> object | None:
+    """The MXFP8 kernel of a compressed-tensors scheme or the online MXFP8
+    method, else `None`."""
+    from vllm.model_executor.kernels.linear.mxfp8.pytorch import (
+        TorchMxFp8LinearKernel,
+    )
+    from vllm.model_executor.kernels.linear.mxfp8.xpu import XPUMxFp8LinearKernel
+
+    kernel = getattr(getattr(linear, "scheme", None), "kernel", None) or getattr(
+        linear.quant_method, "kernel", None
+    )
+    if isinstance(kernel, XPUMxFp8LinearKernel | TorchMxFp8LinearKernel):
+        return kernel
+    return None
+
+
+class Mxfp8AgGemm(AgGemm):
+    """MXFP8 linears on XPU.
+
+    - W8A8 kernels: each rank quantizes its own token shard, and the FP8
+      activation and its E8M0 scale cross the wire. Shards run through
+      `torch._scaled_mm`, which gives the same result as either XPU MXFP8
+      kernel.
+    - Weight-only kernels (W8A16): the 16-bit activation crosses the wire and
+      shards run through the kernel's own `apply_weights`.
+
+    The all-gather is pipelined with the per-shard GEMM through symmetric
+    memory when the shard is large enough."""
+
+    def __init__(self, linear: LinearBase):
+        super().__init__(linear)
+        from vllm.model_executor.kernels.linear.mxfp8 import Mxfp8LinearKernel
+        from vllm.model_executor.kernels.linear.mxfp8.xpu import XPUMxFp8LinearKernel
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kMxfp8Dynamic,
+        )
+
+        kernel = _resolve_mxfp8_kernel(linear)
+        assert isinstance(kernel, Mxfp8LinearKernel)
+        self.kernel = kernel
+        self._weight_only = kernel.executed_activation_key(kMxfp8Dynamic) is None
+        # The XPU kernel keeps the `fp8_gemm` layout: `[N, K]` weight and
+        # `[N, K//32]` scale, rather than `[K, N]` and `[K//32, N]`.
+        self._fp8_gemm_layout = isinstance(kernel, XPUMxFp8LinearKernel)
+
+    @classmethod
+    def can_implement(cls, linear: LinearBase) -> tuple[bool, str]:
+        ok, reason = super().can_implement(linear)
+        if not ok:
+            return False, reason
+        if _resolve_mxfp8_kernel(linear) is None:
+            return False, "requires an XPU MXFP8 linear"
+        return True, ""
+
+    def _can_fuse(self, x: torch.Tensor, num_tokens: int) -> bool:
+        return (
+            x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
+            and _has_pipelined_all_gather()
+        )
+
+    def _shard_inputs(self, x: torch.Tensor) -> list[torch.Tensor]:
+        """The per-rank tensors to all-gather: the FP8 activation and its scale,
+        sent as bytes, or `[x]` for weight-only kernels."""
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+            xpu_mxfp8_quantize,
+        )
+
+        if self._weight_only:
+            return [x.contiguous()]
+        x_q, x_scale = xpu_mxfp8_quantize(x)
+        return [x_q, x_scale.view(torch.uint8)]
+
+    def _mm(
+        self,
+        inputs: list[torch.Tensor],
+        out_dtype: torch.dtype,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        layer = self.linear
+        bias = None if layer.skip_bias_add else layer.bias
+        if self._weight_only:
+            y = self.kernel.apply_weights(layer, inputs[0], bias)
+            return y if out is None else out.copy_(y)
+        weight, scale = layer.weight, layer.weight_scale
+        if self._fp8_gemm_layout:
+            weight, scale = weight.t(), scale.t()
+        return torch._scaled_mm(
+            inputs[0],
+            weight,
+            scale_a=inputs[1].view(torch.float8_e8m0fnu),
+            scale_b=scale,
+            bias=bias,
+            out_dtype=out_dtype,
+            out=out,
+        )
+
+    def _unfused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        inputs = [sp_all_gather(t) for t in self._shard_inputs(x)]
+        return self._mm(inputs, x.dtype)[:num_tokens]
+
+    def _fused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        """Run the GEMM on each shard as its symmetric-memory all-gather
+        arrives, writing into that shard's rows of the output."""
+        from torch.distributed._symmetric_memory import (
+            _pipelined_multi_all_gather_and_consume,
+        )
+
+        from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
+
+        inputs = self._shard_inputs(x)
+        world_size = get_tensor_model_parallel_world_size()
+        gathered_tokens = x.shape[0] * world_size
+        output = x.new_empty(gathered_tokens, self.linear.output_size_per_partition)
+        output_shards = output.chunk(world_size)
+
+        def consume(shards: list[torch.Tensor], rank: int) -> None:
+            self._mm(shards, x.dtype, output_shards[rank])
+
+        _pipelined_multi_all_gather_and_consume(
+            inputs,
+            consume,
+            [t.new_empty(gathered_tokens, t.shape[1]) for t in inputs],
+            get_tp_group().device_group.group_name,
+            False,
+        )
+        return output[:num_tokens]
+
+
 # in priority order; the unfused AgGemm is the last resort
 _POSSIBLE_AG_GEMMS: list[type[AgGemm]] = [
     Fp8BlockAgGemm,
+    Mxfp8AgGemm,
     BF16AgGemm,
     AgGemm,
 ]
