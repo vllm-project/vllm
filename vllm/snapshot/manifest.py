@@ -204,7 +204,7 @@ def _is_trusted_sticky_directory(path_stat: os.stat_result) -> bool:
 
 
 def _is_user_private_group(uid: int, gid: int) -> bool:
-    """Whether gid matches uid's primary user-private group entry."""
+    """Whether gid matches uid's primary user-private group entry (local NSS)."""
     if uid == 0 or uid != os.geteuid() or gid != os.getegid():
         return False
     try:
@@ -221,10 +221,15 @@ def _is_user_private_group(uid: int, gid: int) -> bool:
 
 
 def _require_trusted_path_chain(
-    path: Path, *, what: str, allow_user_private_group: bool = False
+    path: Path,
+    *,
+    what: str,
+    allow_user_private_group: bool = False,
+    private_group_cache: dict[tuple[int, int], bool] | None = None,
 ) -> None:
     """Reject paths whose components can be replaced by untrusted users."""
     effective_uid = os.geteuid()
+    cache = private_group_cache if private_group_cache is not None else {}
     for component in _existing_path_chain(path):
         component_stat = component.lstat()
         if stat.S_ISLNK(component_stat.st_mode):
@@ -234,12 +239,12 @@ def _require_trusted_path_chain(
         writable = component_stat.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
         if not writable or _is_trusted_sticky_directory(component_stat):
             continue
-        if (
-            allow_user_private_group
-            and writable == stat.S_IWGRP
-            and _is_user_private_group(component_stat.st_uid, component_stat.st_gid)
-        ):
-            continue
+        if allow_user_private_group and writable == stat.S_IWGRP:
+            key = (component_stat.st_uid, component_stat.st_gid)
+            if key not in cache:
+                cache[key] = _is_user_private_group(*key)
+            if cache[key]:
+                continue
         raise SnapshotSecurityError(
             f"{what} has a group- or world-writable ancestor: {component}"
         )

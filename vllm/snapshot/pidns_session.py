@@ -39,6 +39,14 @@ from vllm.snapshot.types import (
 _EXTERNAL_PIDNS_KEY = "vllm_pidns"
 _DIAGNOSTIC_LIMIT = 8192
 _PIDFD_POLL_MASK = select.POLLIN | select.POLLHUP | select.POLLERR
+_AF_UNIX_PATH_MAX = 107
+_ARM_SOCKET_DIR_PREFIX = "vllm-pidns-"
+_ARM_SOCKET_NAME = "arm.sock"
+# Reserve "/<prefix><8-char mkdtemp suffix>/<sock_name>" within sun_path[108].
+_ARM_SOCKET_TMPDIR_MAX_BYTES = (
+    _AF_UNIX_PATH_MAX - 1 - len(_ARM_SOCKET_DIR_PREFIX) - 8 - 1 - len(_ARM_SOCKET_NAME)
+)
+_UNREAPED_ZOMBIE_GRACE_S = 2.0
 
 
 def read_process_command(pid: int) -> tuple[str, ...]:
@@ -72,11 +80,25 @@ def pidfd_send_signal(pidfd: int, sig: int) -> None:
     sender(pidfd, sig, None, 0)
 
 
+def _proc_exit_info(
+    pid: int, *, proc_root: Path = Path("/proc")
+) -> tuple[str, int, int, int]:
+    """Return `(state, ppid, num_threads, starttime)` from `/proc/<pid>/stat`."""
+    payload = (proc_root / str(pid) / "stat").read_text()
+    command_end = payload.rfind(")")
+    fields = payload[command_end + 2 :].split()
+    if command_end < 0 or len(fields) < 20:
+        raise ValueError(f"invalid process state for PID {pid}")
+    return fields[0], int(fields[1]), int(fields[17]), int(fields[19])
+
+
 def wait_pidfds_exit(
     handles: Iterable[tuple[int, int]],
     timeout_s: float,
     *,
     incomplete_message: str = "restored process cleanup is incomplete",
+    pidns: PortablePidns | None = None,
+    proc_root: Path = Path("/proc"),
 ) -> None:
     poller = select.poll()
     pending: set[int] = set()
@@ -84,16 +106,46 @@ def wait_pidfds_exit(
         poller.register(pidfd, _PIDFD_POLL_MASK)
         pending.add(pidfd)
     deadline = time.monotonic() + timeout_s
+    zombie_since: float | None = None
+    stuck_zombies: tuple[tuple[int, int], ...] = ()
     while pending:
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        remaining = deadline - now
         if remaining <= 0:
             raise SnapshotRestoreError(incomplete_message)
-        for pidfd, event in poller.poll(max(1, int(remaining * 1000))):
+        only_stub_pending = pidns is not None and pending == {pidns.stub_pidfd}
+        poll_s = (
+            min(remaining, 0.2, max(0.01, _UNREAPED_ZOMBIE_GRACE_S / 2))
+            if only_stub_pending
+            else remaining
+        )
+        for pidfd, event in poller.poll(max(1, int(poll_s * 1000))):
             if not pidfd_event_is_exit(event):
                 continue
             pending.discard(pidfd)
             with suppress(KeyError, OSError):
                 poller.unregister(pidfd)
+        if not pending or not only_stub_pending or pidns is None:
+            zombie_since = None
+            stuck_zombies = ()
+            continue
+        zombies = pidns.unreaped_outer_zombies(proc_root=proc_root)
+        if not zombies:
+            zombie_since = None
+            stuck_zombies = ()
+            continue
+        now = time.monotonic()
+        if zombies != stuck_zombies or zombie_since is None:
+            stuck_zombies = zombies
+            zombie_since = now
+            continue
+        if now - zombie_since >= _UNREAPED_ZOMBIE_GRACE_S:
+            joined = ", ".join(str(pid) for pid, _start in zombies)
+            raise SnapshotRestoreError(
+                f"{incomplete_message}: restored PID namespace init is blocked "
+                f"waiting for unreaped zombie PID(s) [{joined}] (ensure outer "
+                "PID 1 reaps zombies, e.g. run with --init or --pid=host)"
+            )
 
 
 def _abspath_command(command: str) -> str:
@@ -105,18 +157,34 @@ def _abspath_command(command: str) -> str:
     return os.path.abspath(command) if os.sep in command else command
 
 
+def _arm_socket_parent(*, privileged: bool) -> str:
+    # Non-root sudo launches drop supplementary groups in the init stub; prefer
+    # /tmp when writable so group-gated TMPDIR trees do not fail connect().
+    if privileged and os.access("/tmp", os.W_OK | os.X_OK):
+        return "/tmp"
+    tmpdir = os.path.abspath(tempfile.gettempdir())
+    if len(os.fsencode(tmpdir.rstrip(os.sep))) <= _ARM_SOCKET_TMPDIR_MAX_BYTES:
+        return tmpdir
+    return "/tmp"
+
+
 def portable_dump_args(process_tree: tuple[int, ...]) -> tuple[str, ...]:
-    """Return CRIU `--external` arguments for a portable snapshot dump."""
+    """Return CRIU `--external` arguments for an isolated portable dump."""
+    if not process_tree:
+        raise SnapshotCreateError("snapshot process tree cannot be empty")
     if 1 in process_tree:
         raise SnapshotCreateError(
             "snapshot process tree containing PID 1 cannot use a portable PID namespace"
         )
     try:
-        pid_ns_inode = read_namespace_inode(process_tree[0], "pid")
+        pid_ns_inodes = {read_namespace_inode(pid, "pid") for pid in process_tree}
     except (OSError, ValueError) as error:
         raise SnapshotCreateError(
             f"could not read target PID namespace: {error}"
         ) from error
+    if len(pid_ns_inodes) != 1:
+        raise SnapshotCreateError("snapshot process tree spans multiple PID namespaces")
+    pid_ns_inode = next(iter(pid_ns_inodes))
     return ("--external", f"pid[{pid_ns_inode}]:{_EXTERNAL_PIDNS_KEY}")
 
 
@@ -138,6 +206,7 @@ def validate_pidns_paths(*, privileged: bool) -> tuple[str, Path]:
     if "=" in str(python_bin):
         raise SnapshotRestoreError(f"invalid command path: {str(python_bin)!r}")
     if privileged:
+        private_group_cache: dict[tuple[int, int], bool] = {}
         for path, what in (
             (helper, "PID namespace helper"),
             (python_bin, "Python executable"),
@@ -145,7 +214,10 @@ def validate_pidns_paths(*, privileged: bool) -> tuple[str, Path]:
         ):
             try:
                 _require_trusted_path_chain(
-                    path, what=what, allow_user_private_group=True
+                    path,
+                    what=what,
+                    allow_user_private_group=True,
+                    private_group_cache=private_group_cache,
                 )
             except SnapshotSecurityError as error:
                 raise SnapshotRestoreError(str(error)) from error
@@ -175,14 +247,17 @@ class PortablePidns:
         timeout_s: float,
     ) -> PortablePidns:
         paths = validate_pidns_paths(privileged=bool(privileged))
-        base_tmp = None if len(tempfile.gettempdir()) <= 80 else "/tmp"
-        sock_dir = tempfile.mkdtemp(prefix="vllm-pidns-", dir=base_tmp)
-        sock_path = os.path.join(sock_dir, "arm.sock")
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        base_tmp = _arm_socket_parent(privileged=bool(privileged))
+        sock_dir: str | None = None
+        sock_path: str | None = None
+        server: socket.socket | None = None
         arm_conn: socket.socket | None = None
         session: PortablePidns | None = None
         owned_stub = False
         try:
+            sock_dir = tempfile.mkdtemp(prefix=_ARM_SOCKET_DIR_PREFIX, dir=base_tmp)
+            sock_path = os.path.join(sock_dir, _ARM_SOCKET_NAME)
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             server.bind(sock_path)
             os.chmod(sock_path, 0o600)
             server.listen(1)
@@ -277,12 +352,15 @@ class PortablePidns:
                 f"could not pin restore PID namespace: {error}"
             ) from error
         finally:
-            with suppress(OSError):
-                server.close()
-            with suppress(OSError):
-                os.unlink(sock_path)
-            with suppress(OSError):
-                os.rmdir(sock_dir)
+            if server is not None:
+                with suppress(OSError):
+                    server.close()
+            if sock_path is not None:
+                with suppress(OSError):
+                    os.unlink(sock_path)
+            if sock_dir is not None:
+                with suppress(OSError):
+                    os.rmdir(sock_dir)
 
     def wrap_criu_command(self, criu_command: list[str]) -> list[str]:
         if pidfd_exited(self.stub_pidfd):
@@ -312,6 +390,7 @@ class PortablePidns:
         process_tree: tuple[int, ...],
         cuda_holders: tuple[int, ...],
         *,
+        read_restored_pid: Callable[[Path], int] | None = None,
         proc_root: Path = Path("/proc"),
     ) -> tuple[tuple[int, ...], tuple[int, ...], dict[int, int]]:
         if pidfd_exited(self.stub_pidfd):
@@ -320,15 +399,25 @@ class PortablePidns:
             )
         mapped = self._map_processes(proc_root=proc_root)
         if set(mapped) != set(process_tree):
+            pidfile = work_dir / "restored.pid"
+            outer_root: int | None = None
             try:
-                outer_root = int((work_dir / "restored.pid").read_text().strip())
-                read_namespace_inode(outer_root, "pid", proc_root=proc_root)
-            except PermissionError as error:
-                raise SnapshotRestoreError(
-                    "restored process UID does not match the restore controller"
-                ) from error
-            except (OSError, ValueError):
-                pass
+                outer_root = (
+                    read_restored_pid(pidfile)
+                    if read_restored_pid is not None
+                    else int(pidfile.read_text().strip())
+                )
+            except (SnapshotRestoreError, OSError, ValueError):
+                outer_root = None
+            if outer_root is not None:
+                try:
+                    read_namespace_inode(outer_root, "pid", proc_root=proc_root)
+                except PermissionError as error:
+                    raise SnapshotRestoreError(
+                        "restored process UID does not match the restore controller"
+                    ) from error
+                except (OSError, ValueError):
+                    pass
             raise SnapshotRestoreError(
                 "restored PID namespace does not match the captured process tree"
             )
@@ -337,6 +426,55 @@ class PortablePidns:
             tuple(mapped[inner] for inner in cuda_holders),
             mapped,
         )
+
+    def unreaped_outer_zombies(
+        self, *, proc_root: Path = Path("/proc")
+    ) -> tuple[tuple[int, int], ...]:
+        """Return `(pid, starttime)` for outer-parented zombies blocking exit.
+
+        After `SIGKILL` is sent to `stub_pid`, Linux `zap_pid_ns_processes()`
+        blocks inner PID 1 in `TASK_IDLE` until every task in the namespace is
+        reaped, including a restored root whose parent is outer PID 1. A
+        multithreaded task whose leader is in `Z` while sibling threads are
+        still tearing down (`num_threads > 1`) is not yet reapable and is
+        excluded.
+        """
+        in_ns: dict[int, tuple[str, int, int, int]] = {}
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            return ()
+        for entry in entries:
+            if not entry.name.isascii() or not entry.name.isdigit():
+                continue
+            outer_pid = int(entry.name)
+            if outer_pid == self.stub_pid:
+                continue
+            try:
+                if (
+                    read_namespace_inode(outer_pid, "pid", proc_root=proc_root)
+                    != self.pid_ns_inode
+                ):
+                    continue
+            except (OSError, ValueError):
+                continue
+            try:
+                in_ns[outer_pid] = _proc_exit_info(outer_pid, proc_root=proc_root)
+            except (OSError, ValueError):
+                return ()
+        if not in_ns or any(
+            state != "Z" or num_threads != 1
+            for state, _ppid, num_threads, _start in in_ns.values()
+        ):
+            return ()
+        outer_zombies = tuple(
+            sorted(
+                (pid, starttime)
+                for pid, (_state, ppid, _threads, starttime) in in_ns.items()
+                if ppid != self.stub_pid and ppid not in in_ns
+            )
+        )
+        return outer_zombies if len(outer_zombies) == len(in_ns) else ()
 
     def verify_mount_ns(
         self, outer_pids: tuple[int, ...], *, proc_root: Path = Path("/proc")
@@ -380,14 +518,20 @@ class PortablePidns:
                 f"failed to arm restored PID namespace init: {error}"
             ) from error
 
+    def close_arm_channel(self) -> None:
+        with suppress(OSError):
+            self._arm_conn.close()
+
     def terminate(self, timeout_s: float) -> None:
         try:
+            self.close_arm_channel()
             with suppress(ProcessLookupError):
                 pidfd_send_signal(self.stub_pidfd, signal.SIGKILL)
             wait_pidfds_exit(
                 (self.stub_handle,),
                 timeout_s,
                 incomplete_message="restored PID namespace cleanup is incomplete",
+                pidns=self,
             )
         except SnapshotRestoreError:
             raise
@@ -399,6 +543,6 @@ class PortablePidns:
             self.close()
 
     def close(self) -> None:
-        with suppress(OSError):
-            self._arm_conn.close()
-        _close_fd(self.stub_pidfd)
+        self.close_arm_channel()
+        stub_pidfd, self.stub_pidfd = self.stub_pidfd, -1
+        _close_fd(stub_pidfd)

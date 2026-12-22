@@ -50,9 +50,9 @@ def _child_engine_argv(
         ):
             if not separator:
                 next(iterator, None)
-        elif option == "--portable":
+        elif option in ("--portable", "--isolate-pid-namespace"):
             # The create parser rejects abbreviations, so only the full
-            # spelling reaches the child argv.
+            # spellings reach the child argv.
             continue
         else:
             child_argv.append(item)
@@ -67,6 +67,10 @@ def create_snapshot(
     engine_argv: tuple[str, ...] | None = None,
     tools: LocalSnapshotTools | None = None,
 ) -> None:
+    portable = bool(getattr(args, "portable", False))
+    external_pid_namespace = bool(getattr(args, "isolate_pid_namespace", False))
+    if external_pid_namespace and not portable:
+        raise SnapshotCreateError("--isolate-pid-namespace requires --portable")
     target = Path(args.snapshot_dir).absolute()
     toolset = tools or LocalSnapshotTools()
     toolset.preflight("create", target)
@@ -79,7 +83,6 @@ def create_snapshot(
     root_pid: int | None = None
     work_dir: Path | None = None
     cleanup_work_dir = False
-    portable = bool(getattr(args, "portable", False))
     target.mkdir(mode=0o700)
     try:
         validate_artifact_root(target, creating=False)
@@ -92,7 +95,17 @@ def create_snapshot(
         root_pid = toolset.launch_child(work_dir, child_argv)
         oracle = toolset.wait_ready(work_dir, root_pid)
         inventory = toolset.inventory(root_pid, target, work_dir, portable=portable)
-        attachments = toolset.dump(target, work_dir, inventory, portable=portable)
+        attachments = (
+            toolset.dump(
+                target,
+                work_dir,
+                inventory,
+                portable=portable,
+                external_pid_namespace=True,
+            )
+            if external_pid_namespace
+            else toolset.dump(target, work_dir, inventory, portable=portable)
+        )
         toolset.verify_dead(inventory)
         manifest = toolset.make_manifest(
             args,

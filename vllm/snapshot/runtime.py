@@ -755,8 +755,13 @@ class LocalSnapshotTools:
         inventory: ProcessInventory,
         *,
         portable: bool = False,
+        external_pid_namespace: bool = False,
     ) -> tuple[SnapshotAttachment, ...]:
-        extra_args = portable_dump_args(inventory.process_tree) if portable else ()
+        if external_pid_namespace and not portable:
+            raise SnapshotCreateError("--isolate-pid-namespace requires --portable")
+        extra_args = (
+            portable_dump_args(inventory.process_tree) if external_pid_namespace else ()
+        )
         images = artifact / "images"
         images.mkdir(mode=0o700)
         fd_map = artifact / "ignored-nvidia-fds.tsv"
@@ -933,13 +938,14 @@ class LocalSnapshotTools:
             source_model, getattr(args, "served_model_name", None)
         )
         portable = bool(getattr(args, "portable", False))
+        external_pid_namespace = bool(getattr(args, "isolate_pid_namespace", False))
         return SnapshotManifest(
             schema_version=1,
             boundary="post-engine-init-reloadable-state-released",
             created_at=datetime.now(UTC).isoformat(),
             artifact_bytes=self._artifact_bytes(artifact),
             portable=portable,
-            external_pid_namespace=portable,
+            external_pid_namespace=external_pid_namespace,
             work_dir=str(work_dir),
             cleanup_work_dir=cleanup_work_dir,
             **identity.model_dump(),
@@ -1031,7 +1037,10 @@ class LocalSnapshotTools:
         mapped: dict[int, int] = {}
         if pidns is not None:
             process_tree, cuda_holders, mapped = pidns.resolve_tree(
-                work_dir, process_tree, cuda_holders
+                work_dir,
+                process_tree,
+                cuda_holders,
+                read_restored_pid=self._read_restored_pid,
             )
         root_pid = process_tree[0]
         expected_pids = set(process_tree)
@@ -1453,6 +1462,8 @@ class LocalSnapshotTools:
         except BaseException as error:
             first_error = error
         finally:
+            if pidns is not None:
+                pidns.close_arm_channel()
             for handle in wait_handles:
                 try:
                     with suppress(ProcessLookupError):
@@ -1468,7 +1479,15 @@ class LocalSnapshotTools:
             else tuple(killed)
         )
         try:
-            wait_pidfds_exit(to_wait, self.timeout_s)
+            wait_pidfds_exit(
+                to_wait,
+                self.timeout_s,
+                pidns=(
+                    pidns
+                    if pidns is not None and pidns.stub_handle in to_wait
+                    else None
+                ),
+            )
         except Exception as error:
             if isinstance(error, SnapshotRestoreError) and first_error is None:
                 raise
