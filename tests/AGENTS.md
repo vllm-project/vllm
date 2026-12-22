@@ -14,13 +14,16 @@
   `vllm bench`) and include results in the PR.
 - **Test real objects on the lightest real path.** Construct vLLM objects with
   their real constructors; do not stand them in with `SimpleNamespace` or
-  `MagicMock`, set private attributes, or patch methods to reach a state. Mock
-  only external services. Pick the cheapest setup that exercises the change: a
-  layer or kernel test does not need `vllm_runner`, and single-rank parallel
-  state is enough when parallelism is irrelevant. A fix to user-visible behavior
-  needs at least one regression test through `LLM` (`vllm_runner`) or
-  `RemoteOpenAIServer`, with real weights when loading is involved. A test that
-  only asserts `assert_called*` or "no exception" guards nothing.
+  `MagicMock`, set private attributes, or patch methods to reach a state. For
+  unit tests that need a `ModelConfig` or `VllmConfig` without downloading a
+  checkpoint, use `create_test_model_config` or `create_test_vllm_config`
+  (search for `def create_test_model_config`). Mock only external services.
+  Pick the cheapest setup that exercises the change: a layer or kernel test
+  does not need `vllm_runner`, and single-rank parallel state is enough when
+  parallelism is irrelevant. A fix to user-visible behavior needs at least one
+  regression test through `LLM` (`vllm_runner`) or `RemoteOpenAIServer`, with
+  real weights when loading is involved. A test that only asserts
+  `assert_called*` or "no exception" guards nothing.
 - **Show the failure before the fix.** When the bug is reproducible, run the new
   test on the base commit (rebuild if the fix touches `csrc/`) and confirm it
   fails for the reported reason, then passes with the fix. Paste both commands
