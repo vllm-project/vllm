@@ -15,7 +15,7 @@ Based on: Qwen3-VL backbone with custom text projection
 Target models:
 - TomoroAI/tomoro-colqwen3-embed-8b
 - OpenSearch-AI/Ops-Colqwen3-4B
-- nvidia/nemotron-colembed-vl-4b-v2
+- nvidia/nemotron-colembed-vl-4b-v2 / 8b-v2 (via Qwen3VLNemotronEmbedModel)
 """
 
 from collections.abc import Iterable, Mapping
@@ -25,6 +25,7 @@ import torch.nn as nn
 from transformers.models.qwen3_vl import Qwen3VLProcessor
 
 from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.pooler.tokwise import pooler_for_token_embed
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -39,6 +40,24 @@ from .qwen3_vl import (
     Qwen3VLProcessingInfo,
 )
 from .utils import AutoWeightsLoader, WeightsMapper
+
+
+class _SkipFinalNorm(nn.Module):
+    """Merge the final residual without applying RMSNorm.
+
+    Nemotron Colembed extracts pre-norm last-layer hidden states. The
+    checkpoint keeps final RMSNorm weights for architecture compatibility,
+    but the official HF forward does not apply them.
+    """
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        residual: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if residual is not None:
+            hidden_states = hidden_states + residual
+        return hidden_states, residual
 
 
 class ColQwen3ProcessingInfo(Qwen3VLProcessingInfo):
@@ -134,8 +153,6 @@ class ColQwen3Model(Qwen3VLForConditionalGeneration, SupportsLateInteraction):
 
     # Mark this as a pooling model so vLLM routes to pooler path
     is_pooling_model = True
-    # Mark as false to avoid collision with the checkpoint's custom code path
-    supports_mm_device_do_normalize = False
 
     # Override hf_to_vllm_mapper to handle ColQwen3 weight naming.
     # NOTE: WeightsMapper applies ALL matching prefix rules sequentially
@@ -223,7 +240,7 @@ class ColQwen3Model(Qwen3VLForConditionalGeneration, SupportsLateInteraction):
         )
 
         if not isinstance(hidden_states, torch.Tensor):
-            return hidden_states  # type: ignore
+            return hidden_states
 
         if self.custom_text_proj is not None:
             proj_dtype = self.custom_text_proj.weight.dtype
@@ -295,9 +312,60 @@ class ColQwen3Model(Qwen3VLForConditionalGeneration, SupportsLateInteraction):
                 if self.custom_text_proj is not None:
                     param_name = name.split(".")[-1]
                     param = getattr(self.custom_text_proj, param_name, None)
+                    if param is None and param_name == "bias":
+                        # ColPali defines the projection with bias=True, so
+                        # checkpoints can carry a trained bias even though the
+                        # layer is built bias-less; attach it on demand.
+                        param = nn.Parameter(
+                            torch.empty(
+                                weight.shape,
+                                device=self.custom_text_proj.weight.device,
+                                dtype=self.custom_text_proj.weight.dtype,
+                            )
+                        )
+                        self.custom_text_proj.bias = param
                     if param is not None:
                         weight = weight.to(device=param.device, dtype=param.dtype)
                         default_weight_loader(param, weight)
                         loaded.add(f"custom_text_proj.{param_name}")
 
         return loaded
+
+
+@default_pooling_type(seq_pooling_type="CLS", tok_pooling_type="ALL")
+@MULTIMODAL_REGISTRY.register_processor(
+    Qwen3VLMultiModalProcessor,
+    info=ColQwen3ProcessingInfo,
+    dummy_inputs=Qwen3VLDummyInputsBuilder,
+)
+class Qwen3VLNemotronEmbedModel(ColQwen3Model):
+    """NVIDIA Nemotron Colembed VL late-interaction embedding model.
+
+    Differs from ColQwen3 in two ways that match the official HF
+    `modeling_qwen3_vl_nemotron_embed.py`:
+
+    1. Bidirectional attention (`is_causal=False`), applied via
+       `Qwen3VLNemotronEmbedModelConfig`.
+    2. Skip the final language-model RMSNorm and only merge the residual,
+       so embeddings come from pre-norm last-layer states.
+    """
+
+    # Drop the unused final RMSNorm weights; more specific prefixes must come
+    # first in `WeightsMapper`.
+    hf_to_vllm_mapper = (
+        WeightsMapper(
+            orig_to_new_prefix={
+                "vlm.model.language_model.norm.": None,
+                "model.language_model.norm.": None,
+            }
+        )
+        | ColQwen3Model.hf_to_vllm_mapper
+    )
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+
+        # Only the last PP rank owns the final norm; replace it so we merge
+        # residual without multiplying the unused pretrained RMSNorm weights.
+        if get_pp_group().is_last_rank:
+            self.language_model.model.norm = _SkipFinalNorm()

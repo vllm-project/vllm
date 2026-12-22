@@ -183,11 +183,14 @@ class WeightTransferTrainerFactory(_LazyEngineFactory[TrainerWeightTransferEngin
 
         """
         engine_cls = cls._resolve_engine(init_info.backend)
-        return engine_cls.trainer_init(
+        engine = engine_cls.trainer_init(
             init_info=init_info,
             client=client,
             source=source,
         )
+        # Covers out-of-tree backends whose trainer_init does not apply it.
+        engine._apply_pause_config(init_info)
+        return engine
 
 
 # Register built-in weight transfer engines here.
@@ -213,9 +216,21 @@ WeightTransferEngineFactory.register_engine(
 )
 
 WeightTransferEngineFactory.register_engine(
+    "sparse_disk",
+    "vllm.distributed.weight_transfer.sparse_disk_engine",
+    "SparseDiskWeightTransferEngine",
+)
+
+WeightTransferEngineFactory.register_engine(
     "sharded_rdt",
     "vllm.distributed.weight_transfer.sharded_rdt_engine",
     "ShardedRDTWeightTransferEngine",
+)
+
+WeightTransferEngineFactory.register_engine(
+    "sharded_nixl",
+    "vllm.distributed.weight_transfer.sharded_nixl_engine",
+    "ShardedNIXLWeightTransferEngine",
 )
 
 WeightTransferEngineFactory.register_engine(
@@ -235,6 +250,12 @@ WeightTransferEngineFactory.register_engine(
     "connex",
     "vllm.distributed.weight_transfer.connex_engine",
     "ConnexWeightTransferEngine",
+)
+
+WeightTransferEngineFactory.register_engine(
+    "inproc",
+    "vllm.distributed.weight_transfer.inproc_engine",
+    "InprocWeightTransferEngine",
 )
 
 
@@ -258,9 +279,21 @@ WeightTransferTrainerFactory.register_engine(
 )
 
 WeightTransferTrainerFactory.register_engine(
+    "sparse_disk",
+    "vllm.distributed.weight_transfer.sparse_disk_engine",
+    "SparseDiskTrainerWeightTransferEngine",
+)
+
+WeightTransferTrainerFactory.register_engine(
     "sharded_rdt",
     "vllm.distributed.weight_transfer.sharded_rdt_trainer",
     "ShardedRDTTrainerWeightTransferEngine",
+)
+
+WeightTransferTrainerFactory.register_engine(
+    "sharded_nixl",
+    "vllm.distributed.weight_transfer.sharded_nixl_trainer",
+    "ShardedNIXLTrainerWeightTransferEngine",
 )
 
 WeightTransferTrainerFactory.register_engine(
@@ -273,4 +306,10 @@ WeightTransferTrainerFactory.register_engine(
     "connex",
     "vllm.distributed.weight_transfer.connex_engine",
     "ConnexTrainerWeightTransferEngine",
+)
+
+WeightTransferTrainerFactory.register_engine(
+    "inproc",
+    "vllm.distributed.weight_transfer.inproc_engine",
+    "InprocTrainerWeightTransferEngine",
 )

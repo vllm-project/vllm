@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -25,6 +26,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
     HiSparseConnectorWorker,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.hisparse import runtime as runtime_module
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -33,12 +37,13 @@ from vllm.v1.hisparse.runtime import (
     update_hisparse_residency,
 )
 from vllm.v1.hisparse.types import (
-    SparseKVOffloadCommand,
-    SparseKVPageTransfer,
-    SparseKVResidencyUpdate,
-    SparseKVRowMirror,
+    HiSparsePageTransfer,
+    HiSparseResidencyUpdate,
+    HiSparseRowMirror,
+    HiSparseTransferCommand,
 )
 from vllm.v1.metrics.stats import KVCacheEvictionEvent
+from vllm.v1.worker import ubatching
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 
 
@@ -74,6 +79,17 @@ def test_cache_manager_binding_preserves_hisparse_and_legacy_pool_hooks(
 def test_hisparse_requires_block_outermost_device_layout(use_mla, layout):
     config = MagicMock()
     config.model_config.use_mla = use_mla
+    assert HiSparseConnector.get_required_kvcache_layout(config) == layout
+
+
+@pytest.mark.parametrize(("use_mla", "layout"), [(True, "BLHNC"), (False, "BLNHC")])
+def test_offloading_matches_hisparse_layout(use_mla, layout):
+    """OffloadingConnector must request the same layout as HiSparseConnector,
+    or a MultiConnector combining both fails with a layout mismatch."""
+    config = MagicMock()
+    config.model_config.use_mla = use_mla
+    config.attention_config.hisparse_config = object()
+    assert OffloadingConnector.get_required_kvcache_layout(config) == layout
     assert HiSparseConnector.get_required_kvcache_layout(config) == layout
 
 
@@ -164,6 +180,7 @@ def test_no_forward_enqueues_deferred_hisparse_transfers(
     """A zero-token step must still enqueue deferred post-forward transfers."""
     connector = object.__new__(ActiveKVConnector)
     connector._disabled = False
+    connector._polls = False
     monkeypatch.setattr(connector, "pre_forward", MagicMock())
     monkeypatch.setattr(connector, "finish_forward", MagicMock())
     monkeypatch.setattr(connector, "post_forward", MagicMock(return_value=None))
@@ -177,10 +194,14 @@ def test_no_forward_enqueues_deferred_hisparse_transfers(
     connector.finish_forward.assert_called_once_with()
 
 
+@pytest.mark.parametrize("microbatched", [False, True])
 def test_full_graph_step_prepares_host_mirror_outside_model(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, microbatched: bool
 ):
-    """Graph replay must restore host-mirror state cleared at step start."""
+    """Graph replay must restore host-mirror state cleared at step start.
+
+    A DBO step has no step-wide metadata and must give the same whole-step view.
+    """
     runtime = SimpleNamespace(
         is_group_leader=True,
         eager_host_mirror=True,
@@ -195,6 +216,7 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
     worker._submitted_mirror_layers = set()
     worker._draft_layers = ()
     worker.is_host_writer = True
+    worker._block_row_offsets = torch.arange(1)
     monkeypatch.setattr(worker, "_enqueue_row_dma", MagicMock())
     monkeypatch.setattr(worker, "_invalidate_written_slots", MagicMock(), raising=False)
     monkeypatch.setattr(
@@ -212,29 +234,85 @@ def test_full_graph_step_prepares_host_mirror_outside_model(
         "_get_connector_metadata",
         MagicMock(return_value=HiSparseConnectorMetadata(None, (), (), {}, True, {})),
     )
-    req_id_per_token = torch.tensor([0, 1], dtype=torch.int32)
     attn_metadata = SimpleNamespace(
         num_actual_tokens=2,
         num_decode_tokens=2,
         num_reqs=2,
         max_query_len=1,
-        req_id_per_token=req_id_per_token,
+        req_id_per_token=torch.tensor([0, 1], dtype=torch.int32),
     )
 
     connector.start_load_kv(
         SimpleNamespace(),
         request_state_indices=None,
-        request_ids=[],
-        attn_metadata={"layer": attn_metadata},
+        request_ids=["a", "b"],
+        num_tokens=2,
+        attn_metadata=None if microbatched else {"layer": attn_metadata},
     )
 
     worker._enqueue_host_mirror()
 
+    assert handle.forward.decode_batch
     assert isinstance(worker._enqueue_row_dma, MagicMock)
     worker._enqueue_row_dma.assert_called_once_with((0,), ready_event=None)
     assert isinstance(worker._invalidate_written_slots, MagicMock)
     worker._invalidate_written_slots.assert_called_once()
     assert worker._invalidate_written_slots.call_args.args[0] == [runtime]
+    req_id_per_token = worker._invalidate_written_slots.call_args.args[2]
+    assert req_id_per_token.dtype == torch.int32
+    assert req_id_per_token.tolist() == [0, 1]
+
+
+def test_microbatches_keep_their_own_forward_state(monkeypatch: pytest.MonkeyPatch):
+    """DBO interleaves microbatches layer by layer over one cache handle."""
+    runtime = SimpleNamespace(
+        is_group_leader=True,
+        eager_host_mirror=False,
+        begin_forward=MagicMock(),
+        max_num_reqs=4,
+        max_swap_rows=4,
+    )
+    handle = HiSparseCacheHandle(runtime)
+    handle.view = SimpleNamespace(cache=None)
+    handle.slot_mapping = torch.arange(10, 14)
+    monkeypatch.setattr(
+        ubatching,
+        "_CURRENT_CONTEXTS",
+        [
+            SimpleNamespace(id=0, token_offset=0, request_offset=0),
+            SimpleNamespace(id=1, token_offset=3, request_offset=3),
+        ],
+    )
+
+    def run_as(ubatch_id: int) -> None:
+        monkeypatch.setitem(
+            ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident(), ubatch_id
+        )
+
+    for ubatch_id, num_tokens in ((0, 3), (1, 1)):
+        run_as(ubatch_id)
+        handle.prepare_group_for_batch(
+            SimpleNamespace(
+                num_actual_tokens=num_tokens,
+                num_decode_tokens=num_tokens,
+                num_reqs=num_tokens,
+                max_query_len=1,
+                req_id_per_token=torch.arange(num_tokens),
+            )
+        )
+
+    # Each microbatch writes its own rows of the parent batch's slot mapping.
+    run_as(0)
+    assert handle.write_target(4, 4)[1].tolist() == [10, 11, 12]
+    run_as(1)
+    assert handle.write_target(4, 4)[1].tolist() == [13]
+    # The step thread keeps the whole step's state.
+    monkeypatch.delitem(ubatching._THREAD_ID_TO_CONTEXT, threading.get_ident())
+    assert handle.forward.num_actual_tokens == 0
+    # Clearing from the step thread drops every microbatch's state.
+    handle.clear_forward_state()
+    run_as(1)
+    assert handle.forward.num_actual_tokens == 0
 
 
 class _FakeEvent:
@@ -264,10 +342,10 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
 
     The drafter writes its layers' rows after the target forward. Mirroring
     them at the end of the target forward (the only mirror a FULL graph gets)
-    leaves pre-draft rows on the host, and the page is still reported clean.
+    leaves pre-draft rows on the host, and the page is still reported host-synced.
     """
     block_size, width = 4, 8
-    resident_block, host_block, transfer_id = 2, 1, 7
+    device_block, host_block, transfer_id = 2, 1, 7
     log: list[tuple[str, object]] = []
     _FakeEvent.log = log
 
@@ -286,14 +364,14 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         lambda: SimpleNamespace(cudagraph_runtime_mode=cg_mode),
     )
 
-    slots = torch.arange(block_size) + resident_block * block_size
+    slots = torch.arange(block_size) + device_block * block_size
     request_state_indices = torch.full((1,), -1, dtype=torch.int32)
     handles = []
     for draft_layer in (False, True):
         runtime = SimpleNamespace(
             is_group_leader=True,
             eager_host_mirror=True,
-            resident_source_index=0,
+            device_group_index=0,
             host_cache=torch.zeros(4 * block_size, width),
             request_state_indices=request_state_indices,
             begin_forward=MagicMock(),
@@ -309,7 +387,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
     target, draft = handles
     # Rows the draft layer held before this step's drafter ran.
     assert draft.view is not None
-    draft.view.cache[resident_block] = -1.0
+    draft.view.cache[device_block] = -1.0
 
     worker = HiSparseConnectorWorker(
         SimpleNamespace(
@@ -335,12 +413,12 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         "_get_connector_metadata",
         MagicMock(
             return_value=HiSparseConnectorMetadata(
-                SparseKVOffloadCommand(
+                HiSparseTransferCommand(
                     [
-                        SparseKVPageTransfer(
+                        HiSparsePageTransfer(
                             transfer_id=transfer_id,
                             host_block_id=host_block,
-                            resident_block_ids=(resident_block,),
+                            device_block_ids=(device_block,),
                         )
                     ]
                 ),
@@ -348,8 +426,8 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
                 (),
                 {
                     "req": (
-                        SparseKVRowMirror(
-                            source_starts=(resident_block * block_size,),
+                        HiSparseRowMirror(
+                            source_starts=(device_block * block_size,),
                             destination_start=host_block * block_size,
                             num_rows=block_size,
                         ),
@@ -377,7 +455,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
         attn_metadata={"target": attn_metadata, "draft": attn_metadata},
     )
     assert target.view is not None
-    target.view.cache[resident_block] = 1.0
+    target.view.cache[device_block] = 1.0
     if cg_mode != CUDAGraphMode.FULL:
         target.finish_kv_update()
     connector.finish_forward()
@@ -386,7 +464,7 @@ def test_draft_layer_rows_mirrored_after_drafter(monkeypatch, cg_mode):
     # The drafter writes the draft layer's rows for the same positions.
     if cg_mode != CUDAGraphMode.FULL:
         draft.prepare_group_for_batch(attn_metadata)
-    draft.view.cache[resident_block] = 2.0
+    draft.view.cache[device_block] = 2.0
     if cg_mode != CUDAGraphMode.FULL:
         draft.finish_kv_update()
     # The next step's start mirrors the drafter's rows, then hands the page over.
@@ -482,8 +560,8 @@ def test_zero_token_step_holds_tp_ranks_after_host_write_wait(
     assert calls == expected
 
 
-def test_scheduled_prefix_hit_publishes_adopted_copies():
-    """Copies adopted after scheduling reach the worker as a residency update,
+def test_scheduled_prefix_hit_publishes_revived_copies():
+    """Copies revived after scheduling reach the worker as a residency update,
     leaving the block-table row the scheduler output carries untouched."""
     from tests.v1.core.test_prefix_caching import (
         HISPARSE_BLOCK_SIZE,
@@ -551,15 +629,15 @@ def test_residency_updates_persist_by_state_row():
     update_hisparse_residency(
         table,
         {
-            "a": SparseKVResidencyUpdate([0, 1, 2], ([1, 2, 3], [11, 12, 13])),
-            "b": SparseKVResidencyUpdate([0, 1], ([4, 5], [14, 15])),
+            "a": HiSparseResidencyUpdate([0, 1, 2], ([1, 2, 3], [11, 12, 13])),
+            "b": HiSparseResidencyUpdate([0, 1], ([4, 5], [14, 15])),
         },
         ["a", "b"],
         torch.tensor([2, 0], dtype=torch.int32),
     )
     update_hisparse_residency(
         table,
-        {"a": SparseKVResidencyUpdate([1, 3], ([0, 6], [0, 16]))},
+        {"a": HiSparseResidencyUpdate([1, 3], ([0, 6], [0, 16]))},
         ["b", "a"],
         torch.tensor([0, 2], dtype=torch.int32),
     )

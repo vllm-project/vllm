@@ -20,7 +20,7 @@ class CustomAttentionImpl(AttentionImpl):
     """Mock custom attention implementation for testing."""
 
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        pass
 
     def forward(self, *args, **kwargs):
         """Mock forward pass."""
@@ -48,7 +48,7 @@ class CustomMambaAttentionImpl(AttentionImpl):
     """Mock custom mamba attention implementation for testing."""
 
     def __init__(self, *args, **kwargs):
-        super().__init__()
+        pass
 
     def forward(self, *args, **kwargs):
         """Mock forward pass."""
@@ -88,10 +88,6 @@ class StringDecoratorAttentionBackend(AttentionBackend):
     def get_builder_cls():
         return None
 
-    @staticmethod
-    def get_required_kv_cache_layout():
-        return None
-
 
 class StringDecoratorMambaBackend(AttentionBackend):
     """Mock mamba backend defined at module level so get_class() can
@@ -107,10 +103,6 @@ class StringDecoratorMambaBackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        return None
-
-    @staticmethod
-    def get_required_kv_cache_layout():
         return None
 
 
