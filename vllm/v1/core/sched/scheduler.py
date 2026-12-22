@@ -344,10 +344,7 @@ class Scheduler(SchedulerInterface):
                 self.ec_connector, "bind_encoder_cache_allocator", None
             )
             if bind_allocator is not None:
-                bind_allocator(
-                    self.encoder_cache_manager,
-                    self.max_num_encoder_input_tokens,
-                )
+                bind_allocator(self.encoder_cache_manager)
         speculative_config = vllm_config.speculative_config
         self.num_spec_tokens = vllm_config.num_scheduled_spec_tokens
         self.num_lookahead_tokens = vllm_config.num_lookahead_tokens
@@ -2194,6 +2191,8 @@ class Scheduler(SchedulerInterface):
         # trackers for accounting at the encoder input level.
         mm_hashes_to_schedule: dict[str, int] = {}
         num_embeds_to_schedule = 0
+        initial_encoder_compute_budget = encoder_compute_budget
+        blocked_encoder_input = None
 
         encoder_window_end = (
             num_computed_tokens + num_new_tokens + shift_computed_tokens
@@ -2335,6 +2334,7 @@ class Scheduler(SchedulerInterface):
                 num_embeds_to_schedule,
             ):
                 # The encoder cache is full or the encoder budget is exhausted.
+                blocked_encoder_input = i
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.
@@ -2366,6 +2366,14 @@ class Scheduler(SchedulerInterface):
             encoder_compute_budget -= num_encoder_embeds
             mm_hashes_to_schedule[item_identifier] = num_encoder_embeds
             encoder_inputs_to_schedule.append(i)
+
+        if (
+            self.ec_connector is not None
+            and not self.ec_connector.prepare_encoder_inputs(
+                request, encoder_inputs_to_schedule, blocked_encoder_input
+            )
+        ):
+            return [], 0, initial_encoder_compute_budget, [], []
 
         return (
             encoder_inputs_to_schedule,

@@ -77,10 +77,13 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `store_max_pending_items` | unset (`None`) | Optional positive limit on pending publications per Encoder. Omitted or `null` means no item-count limit; the byte budget still applies. |
 | `store_read_buffer_bytes` | `134217728` (128 MiB) | Registered CPU read capacity per Encoder. Must be positive. |
 
-Reads start on demand when the Scheduler considers a request. The Scheduler
-synchronously queries the selected images in a batch before reserving Encoder
-cache capacity. Lookup misses go directly to normal local-encoding planning in
-that scheduling pass, subject to capacity and compute budget. Only hits reserve
+Reads start on demand for images selected by the core Scheduler's encoder
+planning for the current step. Images beyond that step's token range, or excluded
+by its encoder budget or cache capacity, do not start new Store reads or reserve
+restoration capacity. The Store path does not perform a separate prefix selection.
+The Scheduler synchronously queries the selected images in a batch before
+reserving Encoder cache capacity. Lookup misses continue with the selected local
+encoding in that scheduling pass. Only hits reserve
 restoration capacity and are sent to the Worker for background GET. The Worker
 does not repeat the query. Request arrival does not initiate speculative reads.
 

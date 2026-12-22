@@ -99,15 +99,26 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         self._scheduler.update_state_after_alloc(request, index)
 
+    def prepare_encoder_inputs(
+        self,
+        request: Request,
+        input_ids: list[int],
+        blocked_input_id: int | None = None,
+    ) -> bool:
+        assert self._scheduler is not None
+        return self._scheduler.prepare_encoder_inputs(
+            request, input_ids, blocked_input_id
+        )
+
     def bind_encoder_cache_query(
         self, query: Callable[[Request, int], int | None]
     ) -> None:
         assert self._scheduler is not None
         self._scheduler.bind_encoder_cache_query(query)
 
-    def bind_encoder_cache_allocator(self, manager: Any, compute_budget: int) -> None:
+    def bind_encoder_cache_allocator(self, manager: Any) -> None:
         assert self._scheduler is not None
-        self._scheduler.bind_encoder_cache_allocator(manager, compute_budget)
+        self._scheduler.bind_encoder_cache_allocator(manager)
 
     def update_state_after_free(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
