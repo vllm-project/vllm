@@ -122,6 +122,7 @@ from vllm.v1.worker.gpu.async_utils import (
 from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
     build_slot_mappings_by_layer,
+    check_spec_tree_support,
     get_kv_cache_layer_configs,
     init_attn_backend,
     init_kv_cache,
@@ -149,6 +150,7 @@ from vllm.v1.worker.gpu.host_pinned_kv import alloc_registered_host_tensor
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
     InputBuffers,
+    SpecTreeInputs,
     combine_sampled_and_draft_tokens,
     expand_idx_mapping,
     post_update,
@@ -202,6 +204,9 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
     get_max_chunk_logits,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+from vllm.v1.worker.gpu.spec_decode.tree_rejection_sampler import (
+    TreeRejectionSampler,
+)
 from vllm.v1.worker.gpu.spec_decode.utils import (
     DraftTokensHandler,
     get_drafter_hidden_states,
@@ -386,7 +391,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Samplers and decode_query_len created in load_model() after
         # model_state exists (num_new_sampled_tokens_per_step from ModelState).
         self.sampler: Sampler | None = None
-        self.rejection_sampler: RejectionSampler | None = None
+        self.rejection_sampler: RejectionSampler | TreeRejectionSampler | None = None
+        self.spec_tree: SpecTreeInputs | None = None
         self.batch_sharder: BatchSharder | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
@@ -484,6 +490,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             load_dummy_weights,
                         )
                     self.speculator.free_unused_weights(self.model)
+                    if self.speculator.spec_tree_parents is not None:
+                        if not self.speculative_config.speculator_config.drafts_trees:
+                            raise ValueError(
+                                "A speculator that drafts trees needs a "
+                                "SpeculatorConfig with drafts_trees = True."
+                            )
+                        self.spec_tree = SpecTreeInputs(
+                            self.speculator.spec_tree_parents, self.input_buffers
+                        )
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -591,8 +606,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     **sampler_kwargs,
                 )
             custom = self.model_state.custom_sampler(self.sampler)
-
-            if custom:
+            if self.spec_tree is not None:
+                if custom or custom_logits_processors:
+                    raise ValueError(
+                        "Tree speculative decoding does not support a model-specific "
+                        "sampler or custom logits processors."
+                    )
+                self.rejection_sampler = TreeRejectionSampler(
+                    self.sampler,
+                    self.max_num_reqs,
+                    self.spec_tree.parents.shape[1],
+                    self.device,
+                )
+            elif custom:
                 assert draft_logits is None or draft_logits.row_mapping is None, (
                     "A custom rejection sampler cannot read batch-sharded draft logits"
                 )
@@ -895,6 +921,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.cudagraph_manager, self.max_num_tokens
             )
         check_attention_cp_compatibility(self.vllm_config, target_attn_layer_names)
+        if self.spec_tree is not None:
+            check_spec_tree_support(self.attn_groups, target_attn_layer_names)
         if isinstance(self.speculator, DraftModelSpeculator):
             # HACK(woosuk)
             self.speculator.set_attn(
@@ -2162,6 +2190,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         input_block_tables=block_tables,
                     )
 
+        if self.spec_tree is not None:
+            self.spec_tree.apply(input_batch, dummy_run)
+
         if self.dcp_size > 1 and not (dummy_run and skip_attn_for_dummy_run):
             input_buffers = self.input_buffers
             if self.pcp_manager is not None:
@@ -2541,6 +2572,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             mm_inputs = self.model_state.gather_mm_embeddings(
                 input_batch, draft_lookahead=1
             )
+
+        if self.spec_tree is not None:
+            assert self.speculator is not None
+            self.speculator.commit_spec_tree(input_batch, num_sampled)
 
         # Postprocess results and update request states.
         # NOTE: This is intentionally done after creating the AsyncOutput,

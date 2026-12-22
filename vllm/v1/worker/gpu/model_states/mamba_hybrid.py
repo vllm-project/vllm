@@ -366,6 +366,7 @@ class MambaHybridModelState(DefaultModelState):
             for_cudagraph_capture=for_capture,
             rswa_prefix_lens=input_batch.prompt_lens,
             pcp_partitioned=input_batch.pcp is not None,
+            spec_tree_parents=input_batch.spec_tree_parents,
         )
         if self._use_replayssm_trackers:
             self._replayssm_query_start_loc = None

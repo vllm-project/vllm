@@ -66,6 +66,9 @@ class SpeculatorConfig:
     one_token_draft_decodes: ClassVar[bool] = False
 
     supports_watermarking: ClassVar[bool] = False
+    # Its speculator drafts trees (`BaseSpeculator.spec_tree_parents`). The
+    # input processor rejects requests that tree verification can't serve.
+    drafts_trees: ClassVar[bool] = False
     # Prefill context parallelism.
     supports_pcp: ClassVar[bool] = False
     # Its context KV is projected from the target's hidden states, so it supports
@@ -514,6 +517,9 @@ def get_speculator_config_class(
         return config_cls
     declared_cls = _get_draft_declared_config_class(spec_config)
     if declared_cls is not None and issubclass(declared_cls, config_cls):
+        # A declared class is final unless it defines its own `specialize`.
+        if "specialize" in vars(declared_cls):
+            return declared_cls.specialize(spec_config)
         return declared_cls
     return config_cls.specialize(spec_config)
 
