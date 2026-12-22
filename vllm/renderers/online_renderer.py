@@ -66,6 +66,7 @@ from vllm.renderers.inputs.preprocess import (
 )
 from vllm.renderers.metrics import observe_request_render_duration
 from vllm.renderers.types import ChatTemplateConfig
+from vllm.tool_parsers.utils import iter_response_function_tool_dicts
 from vllm.utils.mistral import is_mistral_tool_parser
 from vllm.utils.mistral import mt as _mt
 
@@ -485,7 +486,8 @@ class OnlineRenderer:
         `function_call` item. Built-in tools such as web search do not need
         the chat tool parser and are left alone.
         """
-        if self.parser is not None or self.renderer.is_mistral_tokenizer:
+        tool_parser = self.parser.tool_parser_cls if self.parser is not None else None
+        if tool_parser is not None or self.renderer.is_mistral_tokenizer:
             return None
         tool_choice = request.tool_choice
         if tool_choice in (None, "none"):
@@ -496,9 +498,11 @@ class OnlineRenderer:
         else:
             choice_type = getattr(tool_choice, "type", None)
             choice_name = getattr(tool_choice, "name", None)
+            if choice_type == "allowed_tools":
+                choice_type = getattr(tool_choice, "mode", None)
         if choice_type not in ("auto", "required", "function", "custom"):
             return None
-        if not (extract_tool_types(request.tools) & {"function", "custom"}):
+        if not iter_response_function_tool_dicts(request.tools):
             return None
         if choice_type == "auto":
             if self.enable_auto_tools:
