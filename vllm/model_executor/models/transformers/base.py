@@ -1026,16 +1026,25 @@ class Base(
             return MLAAttention
         arch_config = self.model_config.model_arch_config[layer_idx]
         if layer_type == "indexed_attention":
-            reason = (
-                "did not fuse as MLA"
-                if arch_config.is_deepseek_mla
-                else "is not MLA, or no MLA backend supports its dimensions"
-            )
-            raise ValueError(
-                f"Layer {layer_idx} uses `{layer_type}`, which the Transformers "
-                "modeling backend only supports with MLA, but "
-                f"{attn_fuser.source_cls} {reason}."
-            )
+            # Up to `index_topk` tokens it is the same as full attention
+            max_len = getattr(self.text_config, "index_topk", 0)
+            if self.model_config.max_model_len > max_len:
+                reason = (
+                    "did not fuse as MLA"
+                    if arch_config.is_deepseek_mla
+                    else "is not MLA, or no MLA backend supports its dimensions"
+                )
+                hint = (
+                    f" It is the same as full attention up to {max_len} tokens, "
+                    f"so `--max-model-len {max_len}` avoids this error."
+                    if max_len
+                    else ""
+                )
+                raise ValueError(
+                    f"Layer {layer_idx} uses `{layer_type}`, which the Transformers "
+                    "modeling backend only supports with MLA, but "
+                    f"{attn_fuser.source_cls} {reason}.{hint}"
+                )
         if self.model_config.use_mla and arch_config.is_deepseek_mla:
             logger.warning_once(
                 "This model uses MLA but `MLAFuser` failed to match and/or fuse %s. "
