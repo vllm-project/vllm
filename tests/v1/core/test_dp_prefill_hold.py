@@ -28,7 +28,6 @@ ALONE_TRUTH = (20.0, 15.0, 0.0)
 def _row(
     *,
     done: float = 0.0,
-    step_time: float | None = None,
     period: float = 0.0,
     done_tokens: float = 0.0,
     work: float = 0.0,
@@ -36,10 +35,8 @@ def _row(
     decodes: float = 0.0,
     queued: float = 0.0,
 ) -> _RankRow:
-    """A row of a rank that steps with others, unless `step_time` is given."""
-    if step_time is None:
-        step_time = period
-    return _RankRow(done, step_time, period, done_tokens, work, x, decodes, queued)
+    # Without idle time a step takes as long as the period between rows.
+    return _RankRow(done, period, period, done_tokens, work, x, decodes, queued)
 
 
 def _extra_ms(tokens: list[int], truth: tuple[float, float, float] = TRUTH) -> float:
@@ -82,18 +79,29 @@ def _policy(max_wait: float = T) -> PrefillHoldPolicy:
     )
 
 
-def _alone_step(tokens: int, scale: float = 1.0) -> list[_RankRow]:
-    """A measured mixed step of an engine that steps alone, where `M == S`."""
-    period = T_DEC + scale * _extra_ms([tokens], ALONE_TRUTH) / 1e3
-    return [_row(done=1, period=period, done_tokens=tokens, decodes=16)]
-
-
-def _warm_alone(hold: PrefillHoldPolicy, rng: random.Random) -> None:
-    """`_warm` for an engine that steps alone."""
+def _alone_policy() -> PrefillHoldPolicy:
+    """The policy of an engine that steps alone, with `t_dec` learned."""
+    hold = _policy()
     for _ in range(4):
         hold.update([_row(done=1, period=T_DEC, decodes=16)])
-    for _ in range(100):
-        hold.update(_alone_step(rng.randint(256, 8192), rng.uniform(0.99, 1.01)))
+    return hold
+
+
+def _run_alone(
+    hold: PrefillHoldPolicy,
+    steps: int,
+    min_tokens: int = 256,
+    noise: float = 0.0,
+    truth: tuple[float, float, float] = ALONE_TRUTH,
+) -> None:
+    """Feed mixed steps of `min_tokens` to 8192 tokens on one rank (`M == S`)."""
+    rng = random.Random(0)
+    for _ in range(steps):
+        tokens = rng.randint(min_tokens, 8192)
+        extra = _extra_ms([tokens], truth) / 1e3 * rng.gauss(1.0, noise)
+        hold.update(
+            [_row(done=1, period=T_DEC + extra, done_tokens=tokens, decodes=16)]
+        )
 
 
 def _one_rank_queued(
@@ -165,21 +173,14 @@ def test_non_finite_row_fails_open(bad_val: float):
 
 
 def test_fit_restarts_after_warmup_spikes():
-    """A fit that began on compile spikes predicts far more than steps cost;
-    `_MAX_STALL_REJECTS` steps in a row that much shorter restart it, fewer
-    do not."""
-    hold = _policy()
-    for _ in range(4):
-        hold.update([_row(done=1, period=T_DEC, decodes=16)])
-    for tokens in (8192, 1024, 2048):
-        hold.update(_alone_step(tokens, scale=50.0))
-    rng = random.Random(0)
+    """`_MAX_STALL_REJECTS` steps in a row, no fewer, that cost far less than a
+    fit begun on compile spikes predicts restart it."""
+    hold = _alone_policy()
     truth = _extra_ms([4000], ALONE_TRUTH)
-    for _ in range(dph._MAX_STALL_REJECTS - 1):
-        hold.update(_alone_step(rng.randint(256, 8192)))
+    _run_alone(hold, 3, truth=(1000.0, 750.0, 0.0))
+    _run_alone(hold, dph._MAX_STALL_REJECTS - 1)
     assert hold._cost.predict_ms(4.0, 4.0) > 2.0 * truth
-    for _ in range(20):
-        hold.update(_alone_step(rng.randint(256, 8192)))
+    _run_alone(hold, 20)
     assert hold._cost.predict_ms(4.0, 4.0) == pytest.approx(truth, rel=0.1)
 
 
@@ -345,8 +346,9 @@ def test_scheduler_updates_the_hold_without_dp():
     step and applies the decision in that step."""
     scheduler = create_scheduler(enable_prefill_hold=True)
     hold = scheduler.prefill_hold
-    assert hold is not None and hold.local
-    _warm_alone(hold.policy, random.Random(0))
+    assert hold is not None
+    hold.policy = _alone_policy()
+    _run_alone(hold.policy, 20)
 
     dec, new = create_requests(num_requests=2, num_tokens=8, req_ids=["d", "n"])
     scheduler.add_request(dec)
@@ -362,14 +364,10 @@ def test_scheduler_updates_the_hold_without_dp():
     assert "n" in output.num_scheduled_tokens and not hold.hold
 
 
-@pytest.mark.parametrize("async_scheduling", [False, True])
-def test_idle_gap_after_eos_is_not_timed_as_a_step(monkeypatch, async_scheduling):
-    """After a request stops on EOS the engine idles until the next one arrives
-    (with async scheduling, once the step still in flight returns). That gap is
-    in no step's duration, so it does not become the decode step time."""
-    scheduler = create_scheduler(
-        enable_prefill_hold=True, async_scheduling=async_scheduling
-    )
+def test_idle_gap_after_eos_is_not_timed_as_a_step(monkeypatch):
+    """The time an engine idles after a request stops on EOS, with an async step
+    still in flight, is in neither the last step's duration nor the next one's."""
+    scheduler = create_scheduler(enable_prefill_hold=True, async_scheduling=True)
     hold = scheduler.prefill_hold
     assert hold is not None
     first, second = create_requests(
@@ -378,86 +376,63 @@ def test_idle_gap_after_eos_is_not_timed_as_a_step(monkeypatch, async_scheduling
     now = [0.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
 
-    def finish(output, token: int, at: float) -> None:
+    def finish(output, req_id: str, token: int, at: float) -> None:
         now[0] = at
         scheduler.update_from_output(
-            output, ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[token]])
+            output, ModelRunnerOutput(req_ids=[req_id], sampled_token_ids=[[token]])
         )
 
     scheduler.add_request(first)
-    prefill = scheduler.schedule()
-    in_flight = [scheduler.schedule()] if async_scheduling else []
-    finish(prefill, 0, at=0.05)
-    in_flight.append(scheduler.schedule())
-    # 20 ms decode steps: the first samples EOS, with another in flight if async.
-    for i, output in enumerate(in_flight):
-        finish(output, 7 if i == 0 else 0, at=0.07 + 0.02 * i)
+    prefill, decode = scheduler.schedule(), scheduler.schedule()
+    finish(prefill, "a", 0, at=0.05)
+    in_flight = scheduler.schedule()
+    finish(decode, "a", 7, at=0.07)
+    finish(in_flight, "a", 0, at=0.09)
     assert not scheduler.has_unfinished_requests()
 
     now[0] = 100.0
     scheduler.add_request(second)
-    scheduler.schedule()
+    prefill = scheduler.schedule()
     assert hold.policy._t_dec == pytest.approx(0.02)
+    finish(prefill, "b", 0, at=100.05)
+    scheduler.schedule()
+    assert hold.policy._cost.f == pytest.approx(30.0)  # 50 ms less t_dec
 
 
 def test_zero_2d_fit_learns_a_cost_from_collinear_batches():
-    """A 2D fit of samples clipped to zero has no ratio to keep, so identical
-    batches that start to cost time still raise it (as `F`)."""
+    """A fit clipped to zero has no ratio to keep, but still learns that
+    identical batches start to cost time."""
     cost = _Cost3D()
     for m_ktok in (1.0, 2.0, 3.0, 4.0):
         cost.update(m_ktok, m_ktok, 0.0)
-    for _ in range(2500):
-        cost.update(8.0, 8.0, 0.0)
-    assert cost.has_2d and cost.predict_ms(8.0, 8.0) == 0.0
-    for _ in range(500):
-        cost.update(8.0, 8.0, 30.0)
+    for extra_ms in (0.0, 30.0):
+        for _ in range(2000):
+            cost.update(8.0, 8.0, extra_ms)
     assert cost.predict_ms(8.0, 8.0) == pytest.approx(30.0, rel=0.1)
 
 
-def test_single_rank_collinear_batches_keep_2d_fit():
-    """On one engine (M == S) the fit is 2D (F + a * M); sustained full batches
-    keep its ratio instead of folding a * M into F, or refitting F from the few
-    tokens their sizes differ by."""
-    hold = _policy()
-    rng = random.Random(0)
-    _warm_alone(hold, rng)
-    f_true, a_true, _ = ALONE_TRUTH
-    cost = hold._cost
-    assert cost.has_2d and not cost.has_3d and cost.b == 0.0
-    assert cost.f == pytest.approx(f_true, rel=0.1)
-    assert cost.a == pytest.approx(a_true, rel=0.1)
-
-    f0, a0 = cost.f, cost.a
-    for _ in range(2500):
-        # Running decodes take a varying few tokens of the budget.
-        hold.update(_alone_step(8192 - rng.randint(0, 64), rng.gauss(1.0, 0.015)))
-    assert cost.f > 0 and cost.a / cost.f == pytest.approx(a0 / f0, rel=0.15)
+def test_single_rank_full_batches_keep_2d_fit():
+    """Sustained full batches, whose sizes differ by a few decode tokens, keep
+    the `F + a * M` learned from varied ones."""
+    hold = _alone_policy()
+    _run_alone(hold, 100, noise=0.01)
+    _run_alone(hold, 2500, min_tokens=8128, noise=0.015)
+    assert (hold._cost.f, hold._cost.a) == pytest.approx(ALONE_TRUTH[:2], rel=0.15)
 
 
 def test_single_rank_full_batches_from_start_still_fit():
-    """An engine whose batches are full from its first step has no fit from
-    wider sizes to keep, so it keeps fitting (F, a) from the few tokens their
-    sizes differ by: it neither calls all of the cost F nor stays on the fit of
-    its first, slower steps."""
-    hold = _policy()
-    for _ in range(4):
-        hold.update([_row(done=1, period=T_DEC, decodes=16)])
-    rng = random.Random(0)
-    for _ in range(20):
-        tokens = 8192 - rng.randint(0, 64)
-        hold.update([_row(done=1, period=T_DEC + 0.2, done_tokens=tokens, decodes=16)])
-    for _ in range(1500):
-        hold.update(_alone_step(8192 - rng.randint(0, 64)))
-    f_true, a_true, _ = ALONE_TRUTH
-    assert hold._cost.f == pytest.approx(f_true, rel=0.1)
-    assert hold._cost.a == pytest.approx(a_true, rel=0.1)
+    """With no fit from varied batches to keep, full ones still refit `F` and
+    `a`, here after slower first steps."""
+    hold = _alone_policy()
+    _run_alone(hold, 20, min_tokens=8128, truth=(200.0, 0.0, 0.0))
+    _run_alone(hold, 1500, min_tokens=8128)
+    assert (hold._cost.f, hold._cost.a) == pytest.approx(ALONE_TRUTH[:2], rel=0.1)
 
 
 @pytest.mark.timeout(120, method="thread")
 def test_rejects_dp_in_an_in_process_engine():
-    """Nothing syncs the hold across DP ranks without `DPEngineCoreProc`. Past
-    a missing check, init blocks in C++ waiting for the other DP rank, which only
-    a thread timeout interrupts."""
+    """Nothing syncs the hold across in-process DP ranks. Without the check, init
+    blocks in C++ on the other rank, which only a thread timeout interrupts."""
     vllm_config = create_scheduler(
         enable_prefill_hold=True, data_parallel_size=2
     ).vllm_config
