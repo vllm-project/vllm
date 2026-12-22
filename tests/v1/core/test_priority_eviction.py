@@ -781,9 +781,10 @@ class TestBlockPoolPriorityEviction:
         # the priority queue.
         ret = pool.get_new_blocks(free_lru_before + 1)
         assert len(ret) == free_lru_before + 1
-        # The last block returned should be the one we marked prioritized
-        # (since the LRU drained first).
-        assert ret[-1].block_id in prioritized_ids
+        # Exactly one returned block is one we marked prioritized (the LRU
+        # drained first). get_new_blocks returns blocks sorted by block_id
+        # (#74129), so its position says nothing about the eviction order.
+        assert sum(b.block_id in prioritized_ids for b in ret) == 1
 
     def test_get_num_free_blocks_sums_both(self):
         pool = self._make_pool(num_blocks=8)
@@ -1406,7 +1407,11 @@ class TestHintFreePath:
             for block_id in hits:
                 if holders.get(block_id, 0) == 0:
                     model.remove(block_id)
-            assert new == model[: len(new)], "allocation must take the LRU head"
+            # get_new_blocks sorts what it returns by block_id (#74129), so
+            # compare the set of blocks taken, not their order.
+            assert sorted(new) == sorted(model[: len(new)]), (
+                "allocation must take the LRU head"
+            )
             del model[: len(new)]
             for block_id in blocks:
                 holders[block_id] = holders.get(block_id, 0) + 1
