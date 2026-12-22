@@ -28,6 +28,8 @@ from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
+    layer_major_worker_area_end,
+    layer_major_worker_bytes,
 )
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 
@@ -376,6 +378,29 @@ class CPUOffloadingSpec(OffloadingSpec):
                 finally:
                     self._shared_region_barrier()
 
+            private = not self.replicated_layout
+            tensor_page_sizes = [
+                t.page_size_bytes * self.blocks_per_chunk for t in kv_caches.tensors
+            ]
+            worker_area_end = layer_major_worker_area_end(
+                self.num_chunks,
+                row_bytes,
+                self.cpu_page_size_per_worker,
+                rank=0,
+                private=private,
+            )
+            layer_major = (
+                layer_major_worker_bytes(
+                    self.num_chunks, tensor_page_sizes, self.BLOCK_SIZE_ALIGNMENT
+                )
+                <= worker_area_end
+            )
+            if not layer_major:
+                logger.info(
+                    "Falling back to chunk-major CPU offload layout: "
+                    "aligned layer-major slabs exceed region size"
+                )
+
             mmap_region = SharedOffloadRegion(
                 engine_id=engine_id,
                 num_chunks=self.num_chunks,
@@ -384,11 +409,12 @@ class CPUOffloadingSpec(OffloadingSpec):
                 cpu_page_size=self.cpu_page_size_per_worker,
                 barrier=self._shared_region_barrier if self.replicated_layout else None,
                 num_segments=REGION_SEGMENTS,
-                private=not self.replicated_layout,
+                private=private,
                 unlink_owner=prefault_shard is None or prefault_shard[0] == 0,
                 populate_shard=None if self.async_init else prefault_shard,
                 populate=not self.async_init,
                 registrar=runtime,
+                layer_major=layer_major,
             )
         endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,

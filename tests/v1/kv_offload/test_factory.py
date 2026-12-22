@@ -1237,3 +1237,64 @@ def test_tiering_spec_rejects_secondary_tiers_across_nodes(
     # them every group is queried, even after one spans nodes, since each
     # query is a collective that the group's other ranks also join.
     assert sorted(queried) == (["pcp", "pp", "tp"] if secondary_tiers else [])
+
+
+@pytest.mark.parametrize(
+    ("num_chunks", "page_ratios", "expect_layer_major"),
+    [
+        # 2, 16, 2 KiB (at 4 KiB pages) with odd chunks leaves no slack to
+        # page-align the 16 KiB slab -> fall back to chunk-major.
+        (65537, (0.5, 4.0, 0.5), False),
+        # Same sizes with even chunks need zero slab padding -> layer-major.
+        (65536, (0.5, 4.0, 0.5), True),
+        # Odd chunks with row-alignment slack fit the aligned 16 KiB slab.
+        (65537, (0.5, 4.0, 0.25), True),
+    ],
+)
+def test_cpu_spec_layer_major_fallback_when_aligned_slabs_do_not_fit(
+    monkeypatch: pytest.MonkeyPatch,
+    num_chunks: int,
+    page_ratios: tuple[float, ...],
+    expect_layer_major: bool,
+) -> None:
+    """CPUOffloadingSpec falls back to chunk-major when aligning layer-major
+    slab starts would overflow the region's fixed chunk budget."""
+    import vllm.v1.kv_offload.cpu.spec as cpu_spec_module
+
+    _install_runtime(monkeypatch, shared_region=True, async_init=True)
+    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    tensor_page_sizes = [int(r * page) for r in page_ratios]
+    cpu_page_size = sum(tensor_page_sizes)
+    row_bytes = (cpu_page_size + page - 1) // page * page
+    spec = _create_spec(
+        cpu_bytes_to_use=num_chunks * row_bytes,
+        worker_kv_bytes_per_block=cpu_page_size,
+        extra_config={"async_init": True},
+    )
+    assert isinstance(spec, CPUOffloadingSpec)
+    assert spec.num_chunks == num_chunks
+
+    region_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        cpu_spec_module,
+        "SharedOffloadRegion",
+        lambda **kwargs: region_calls.append(kwargs) or MagicMock(),
+    )
+    monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", MagicMock())
+    monkeypatch.setattr(spec, "_shared_region_barrier", MagicMock())
+    _patch_local_rank(monkeypatch, 0)
+
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(
+                tensor=torch.empty(0, dtype=torch.int8), page_size_bytes=sz
+            )
+            for sz in tensor_page_sizes
+        ],
+        group_data_refs=[],
+    )
+    spec.create_worker(kv_caches)
+    assert len(region_calls) == 1
+    assert region_calls[0]["layer_major"] is expect_layer_major

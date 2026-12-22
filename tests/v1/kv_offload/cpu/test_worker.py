@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import make_offloading_config
 from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
@@ -24,8 +25,13 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     TransferResult,
 )
+from vllm.v1.kv_offload.cpu import spec as cpu_spec_module
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
+from vllm.v1.kv_offload.cpu.endpoints import local as local_endpoint_module
+from vllm.v1.kv_offload.cpu.endpoints.local import (
+    LocalCPUEndpoint,
+    pin_mmap_region,
+)
 from vllm.v1.kv_offload.cpu.engines.base import (
     CopyBatch,
     CopyEngine,
@@ -34,10 +40,12 @@ from vllm.v1.kv_offload.cpu.engines.base import (
 )
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine, TorchEngineConfig
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
+from vllm.v1.kv_offload.cpu.platforms.base import RuntimeCapabilities
 from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.cpu.worker import (
     CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
@@ -332,7 +340,7 @@ def test_handler_shutdown_keeps_transfers_when_it_cannot_quiesce() -> None:
         handler.shutdown()
     failed_stream.synchronize.assert_called_once_with()
     skipped_stream.synchronize.assert_not_called()
-    # The second transfer may still touch the rows; keep everything alive.
+    # The second transfer may still touch the rows, so keep everything alive.
     assert len(handler._transfers) == 2
     assert handler._job_transfers
     assert handler._stream_pool
@@ -1341,7 +1349,9 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
         list(range(num_blocks)), group_sizes=(num_blocks,), block_indices=(0,)
     )
     device_ptrs = resolve_device_pointers(gpu_spec, kv_caches)
-    cpu_spec = CPULoadStoreSpec(list(range(num_blocks)))
+    # Reverse CPU block order so coalescing keeps all num_blocks descriptors
+    # separate and still exercises multi-batch submission for num_blocks > 8192.
+    cpu_spec = CPULoadStoreSpec(list(range(num_blocks - 1, -1, -1)))
     try:
         if device_to_cpu:
             assert worker.submit_store(1, device_ptrs, cpu_spec)
@@ -1361,4 +1371,281 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
     finally:
         if engine.config.clear_error is not None:
             engine.config.clear_error()
+        worker.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("tensor_page_sizes", "num_chunks", "max_chunk_bytes"),
+    [
+        ((4096, 4096), 64, 32 * 4096),
+        ((3 * 4096, 3 * 4096), 32, 10 * 4096),
+        ((512, 512, 512, 512), 19, 4 * 4096),
+        ((300, 300), 40, 2 * 4096),
+    ],
+)
+def test_layer_major_pin_mmap_region_never_splits_blocks(
+    tensor_page_sizes: tuple[int, ...],
+    num_chunks: int,
+    max_chunk_bytes: int,
+) -> None:
+    """Multi-chunk pinning of a layer-major region must stay page-aligned and
+    never cut across any individual tensor block."""
+    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    cpu_page_size = sum(tensor_page_sizes)
+    row_stride = round_up(cpu_page_size, page)
+    registered: list[tuple[int, int]] = []
+
+    class RecordingRegistrar:
+        def register_host(self, ptr: int, num_bytes: int) -> bool:
+            registered.append((ptr, num_bytes))
+            return True
+
+        def unregister_host(self, ptr: int) -> None:
+            pass
+
+    region = SharedOffloadRegion(
+        engine_id=f"test_lm_pin_{uuid.uuid4().hex[:8]}",
+        num_chunks=num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=row_stride,
+        cpu_page_size=cpu_page_size,
+        private=True,
+        unlink_owner=True,
+        registrar=RecordingRegistrar(),
+        layer_major=True,
+    )
+    try:
+        views = [region.create_next_worker_view(sz) for sz in tensor_page_sizes]
+        pin_mmap_region(region, worker_slot_only=True, max_chunk_bytes=max_chunk_bytes)
+        assert region.is_pinned
+        base = region._base.data_ptr()
+        # Every registration must be page-aligned and cover [0, total_size).
+        cursor = base
+        boundaries: list[int] = []
+        for ptr, length in registered:
+            assert ptr == cursor
+            assert (ptr - base) % page == 0
+            assert length > 0 and length % page == 0
+            if ptr > base:
+                boundaries.append(ptr - base)
+            cursor += length
+        assert cursor == base + region.total_size_bytes
+
+        # No single tensor block may straddle any interior registration cut.
+        for view in views:
+            v_start = view.storage_offset()
+            block_bytes = view.shape[1]
+            v_end = v_start + view.shape[0] * block_bytes
+            for cut in boundaries:
+                if v_start < cut < v_end:
+                    assert (cut - v_start) % block_bytes == 0
+    finally:
+        region.cleanup()
+
+
+def test_layer_major_aligns_slab_starts_for_bounded_pin_chunks() -> None:
+    """Aligning each slab start to gcd(page_size, tensor_page_size) keeps a
+    page-multiple slab (e.g. 16 KiB after an odd number of 2 KiB blocks)
+    splittable within max_chunk_bytes instead of registering the whole slab."""
+    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    tensor_page_sizes = (page // 2, 4 * page, page // 4)
+    num_chunks = 65
+    max_chunk_bytes = 8 * page
+    cpu_page_size = sum(tensor_page_sizes)
+    row_stride = round_up(cpu_page_size, page)
+    registered: list[tuple[int, int]] = []
+
+    class RecordingRegistrar:
+        def register_host(self, ptr: int, num_bytes: int) -> bool:
+            registered.append((ptr, num_bytes))
+            return True
+
+        def unregister_host(self, ptr: int) -> None:
+            pass
+
+    region = SharedOffloadRegion(
+        engine_id=f"test_lm_align_{uuid.uuid4().hex[:8]}",
+        num_chunks=num_chunks,
+        rank=0,
+        kv_bytes_per_chunk=row_stride,
+        cpu_page_size=cpu_page_size,
+        private=True,
+        unlink_owner=True,
+        registrar=RecordingRegistrar(),
+        layer_major=True,
+    )
+    try:
+        views = [region.create_next_worker_view(sz) for sz in tensor_page_sizes]
+        # Slab 0 ends halfway into a page; slab 1 (4 * page) must be page-aligned.
+        assert (num_chunks * tensor_page_sizes[0]) % page != 0
+        assert views[1].storage_offset() % page == 0
+
+        pin_mmap_region(region, worker_slot_only=True, max_chunk_bytes=max_chunk_bytes)
+        assert region.is_pinned
+        assert all(length <= max_chunk_bytes for _, length in registered)
+
+        base = region._base.data_ptr()
+        pinned_end = registered[-1][0] + registered[-1][1] - base
+        boundaries = [ptr - base for ptr, _ in registered[1:]]
+        for view in views:
+            v_start = view.storage_offset()
+            block_bytes = view.shape[1]
+            v_end = v_start + view.shape[0] * block_bytes
+            assert v_end <= pinned_end
+            for cut in boundaries:
+                if v_start < cut < v_end:
+                    assert (cut - v_start) % block_bytes == 0
+    finally:
+        region.cleanup()
+
+
+def test_cuda_swap_blocks_batch_routes_large_coalesced_runs_to_dma(
+    monkeypatch,
+) -> None:
+    """When coalescing raises the mean descriptor size to >= THRESHOLD_BYTES,
+    cuda.swap_blocks_batch switches from Triton to ops.swap_blocks_batch."""
+    dma_calls: list[int] = []
+    triton_calls: list[int] = []
+
+    def fake_dma(src, dst, sizes, is_src_access_order_any=False):
+        dma_calls.append(sizes.numel())
+
+    class FakeKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                triton_calls.append(args[3])
+
+            return launch
+
+    monkeypatch.setattr(cuda_module.ops, "swap_blocks_batch", fake_dma)
+    monkeypatch.setattr(cuda_module, "_swap_blocks_kernel", FakeKernel())
+
+    n = cuda_module.MIN_N + 4
+    addrs = torch.zeros(n, dtype=torch.int64)
+    # Coalesced batch at THRESHOLD_BYTES -> DMA path (no CUDA copy needed).
+    large_sizes = torch.full((n,), cuda_module.THRESHOLD_BYTES, dtype=torch.int64)
+    cuda_module.swap_blocks_batch(addrs, addrs, large_sizes, bytes_per_chunk=4096)
+    assert dma_calls == [n]
+    assert triton_calls == []
+
+
+def test_async_init_load_splits_across_deferred_registrations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With async_init=True, a worker created before pinning picks up the
+    registration boundaries populated by start_deferred_setup() and splits
+    a subsequent load across those registrations."""
+    page = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+    num_chunks = 8
+    chunk_pin_bytes = 4 * page
+    registered: list[tuple[int, int]] = []
+    submitted_loads: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+
+    def record_load(batch: CopyBatch, num_ops: int) -> None:
+        submitted_loads.append(
+            (
+                batch.src_ptrs[:num_ops].copy(),
+                batch.dst_ptrs[:num_ops].copy(),
+                batch.sizes[:num_ops].copy(),
+            )
+        )
+
+    class FakeAsyncInitRuntime:
+        capabilities = RuntimeCapabilities(
+            cpu_offload=True, shared_region=True, async_init=True
+        )
+
+        def register_host(self, ptr: int, num_bytes: int) -> bool:
+            registered.append((ptr, num_bytes))
+            return True
+
+        def unregister_host(self, ptr: int) -> None:
+            pass
+
+        def relax_stream_capture(self) -> None:
+            pass
+
+        def create_copy_engine(
+            self,
+            *,
+            device_to_cpu: bool,
+            host_memory_is_pinned: bool,
+            page_sizes: list[int],
+        ) -> FakeCopyEngine:
+            return FakeCopyEngine(
+                submit_fn=None if device_to_cpu else record_load,
+            )
+
+    runtime = FakeAsyncInitRuntime()
+    monkeypatch.setattr(cpu_spec_module, "get_device_runtime", lambda: runtime)
+    monkeypatch.setattr(
+        cpu_spec_module, "check_shm_free_space", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        CPUOffloadingSpec, "_shared_region_barrier", staticmethod(lambda: None)
+    )
+    monkeypatch.setattr(
+        local_endpoint_module, "_DEFERRED_PIN_CHUNK_BYTES", chunk_pin_bytes
+    )
+    monkeypatch.setattr(local_endpoint_module, "PIN_MEMORY", True)
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
+
+    config = make_offloading_config(
+        engine_id=f"test_async_init_pin_{uuid.uuid4().hex[:8]}",
+        worker_kv_bytes_per_block=page,
+        cpu_bytes_to_use=num_chunks * page,
+        extra_config={"async_init": True, "async_init_pin_pace": 0.0},
+    )
+    spec = CPUOffloadingSpec(config)
+    assert spec.async_init
+
+    kv_caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(
+                tensor=torch.empty((num_chunks, page), dtype=torch.int8),
+                page_size_bytes=page,
+            )
+        ],
+        group_data_refs=[[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page)]],
+    )
+    worker = spec.create_worker(kv_caches)
+    try:
+        # Worker and its planners exist before any host registration runs.
+        assert not worker.is_ready()
+        assert worker._endpoint.pin_addresses == []
+        assert registered == []
+
+        worker.start_deferred_setup()
+        endpoint = worker._endpoint
+        assert isinstance(endpoint, LocalCPUEndpoint)
+        assert endpoint._setup_thread is not None
+        endpoint._setup_thread.join(timeout=10)
+        assert not endpoint._setup_thread.is_alive()
+        assert worker.is_ready()
+        assert len(registered) == 2
+
+        cpu_base = endpoint.cpu_rows[0].base
+        assert endpoint.pin_addresses == [cpu_base, cpu_base + chunk_pin_bytes]
+
+        # Contiguous load spanning all 8 chunks across both registrations.
+        dev_base = 0x40000
+        dev_ptrs = DevicePointers(
+            ptrs=np.array(
+                [dev_base + i * page for i in range(num_chunks)], dtype=np.uint64
+            ),
+            sizes=np.full(num_chunks, page, dtype=np.uint64),
+            group_block_counts=(num_chunks,),
+            group_data_ref_counts=(1,),
+            block_indices=(0,),
+        )
+        assert worker.submit_load(
+            1, CPULoadStoreSpec(list(range(num_chunks))), dev_ptrs
+        )
+        assert len(submitted_loads) == 1
+        src, dst, sizes = submitted_loads[0]
+        np.testing.assert_array_equal(src, [cpu_base, cpu_base + chunk_pin_bytes])
+        np.testing.assert_array_equal(dst, [dev_base, dev_base + chunk_pin_bytes])
+        np.testing.assert_array_equal(sizes, [chunk_pin_bytes, chunk_pin_bytes])
+    finally:
         worker.shutdown()

@@ -41,6 +41,11 @@ class CPUEndpoint(ABC):
     def layer_refs_per_group(self) -> list[list[CanonicalKVCacheRef]]:
         """The data refs the rows were built for, per group."""
 
+    @property
+    def pin_addresses(self) -> list[int] | None:
+        """Live list of host-registered chunk start addresses, if any."""
+        return None
+
     @abstractmethod
     def create_engine(self, device_to_cpu: bool) -> CopyEngine:
         """Create the copy engine for one direction."""
