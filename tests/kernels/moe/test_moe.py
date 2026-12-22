@@ -2405,6 +2405,55 @@ def test_batched_moe_align_block_size_opcheck():
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("ep", [False, True])
+@pytest.mark.parametrize(
+    ("m", "k", "topk"),
+    [
+        (1, 2048, 4),
+        (5, 2056, 7),
+        (8, 8192, 8),
+        (9, 8192, 8),
+        (3, 3072, 10),
+        (1, 2304, 16),
+        (1, 4096, 16),
+    ],
+)
+def test_moe_sum_small_rows(m, k, topk, dtype, ep):
+    """Exercise partial CTAs, the tile limit and fallback with poisoned slots."""
+    x = torch.randn((m, topk + 1, k), dtype=dtype, device="cuda")[:, :topk]
+    ids = expert_map = None
+    if ep:
+        ids = torch.arange(topk, dtype=torch.int32, device="cuda").repeat(m, 1)
+        ids[0, 0] = -1
+        expert_map = torch.arange(topk, dtype=torch.int32, device="cuda")
+        expert_map[1::2] = -1
+        mask = (ids < 0) | (expert_map[ids.clamp_min(0).long()] < 0)
+        x[mask] = float("nan")
+
+    expected = torch.zeros((m, k), dtype=torch.float32, device="cuda")
+    for i in range(topk):
+        v = x[:, i].float()
+        if ep:
+            v = v.masked_fill(mask[:, i, None], 0)
+        expected.add_(v)
+
+    storage = torch.full((m * k + 16,), 23, dtype=dtype, device="cuda")
+    out = storage[8:-8].view(m, k)
+    torch.ops._moe_C.moe_sum(x, out, ids, expert_map)
+    torch.testing.assert_close(out, expected.to(dtype), rtol=0, atol=0)
+    assert (storage[:8] == 23).all() and (storage[-8:] == 23).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_moe_sum_ids_only_empty(dtype):
+    x = torch.full((8, 8, 8192), float("nan"), dtype=dtype, device="cuda")
+    ids = torch.full((8, 8), -1, dtype=torch.int32, device="cuda")
+    out = torch.full_like(x[:, 0], 1)
+    torch.ops._moe_C.moe_sum(x, out, ids, None)
+    assert torch.count_nonzero(out) == 0
+
+
 # topk=8 covers topk > 4; k=511 covers the non-vectorized scalar path. The
 # layouts exercise contiguous input plus the two non-contiguous cases: a
 # transpose (strided hidden -> scalar gather) and a topk-slice (hidden still
