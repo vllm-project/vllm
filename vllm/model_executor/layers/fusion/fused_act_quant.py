@@ -32,22 +32,21 @@ from vllm.model_executor.layers.fusion.act_nvfp4_quant import (
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
     get_input_quant_key,
-    get_input_scale_layout,
 )
 from vllm.model_executor.layers.fusion.relu2_fp8_quant import (
     relu_squared_static_fp8_quant,
 )
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization.utils.humming.act_quant import (
+    maybe_humming_act_quant,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
-    ScaleLayout,
     kFp8Dynamic128Sym,
     kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
-    kMxfp8Dynamic,
     kNvfp4Dynamic,
 )
-from vllm.model_executor.utils import get_live_param
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -163,50 +162,11 @@ def _silu_and_mul_nvfp4_dynamic(
     )
 
 
-def _silu_and_mul_humming(
-    x: torch.Tensor, linear: LinearBase, quant_key: QuantKey
-) -> QuantizedActivation:
-    """SiluAndMul fused into the input quantization of a Humming `linear`."""
-    from vllm.utils.humming import may_process_input
-
-    d = x.shape[-1] // 2
-    out_shape = x.shape[:-1] + (d,)
-    config = linear.humming_layer_config
-    data, scale, _ = may_process_input(
-        config,
-        x.reshape(-1, x.shape[-1]),
-        token_scales=get_live_param(linear, "input_scale_2"),
-        activation_type="binary_split",
-        activation_impl="a / (1.0f + expf(-a)) * b",
-    )
-    # Humming packs four 1-byte group scales into each int32 word.
-    scale = scale.view(torch.uint8)
-    return QuantizedActivation(
-        data=data.view(out_shape[:-1] + (data.shape[-1],)),
-        scale=scale.view(out_shape[:-1] + (scale.shape[-1],)),
-        orig_dtype=x.dtype,
-        orig_shape=out_shape,
-        quant_key=quant_key,
-        scale_layout=ScaleLayout.ROW_MAJOR,
-    )
-
-
-def _silu_and_mul_humming_supported(
-    act_fn: torch.nn.Module, x: torch.Tensor, linear: LinearBase
-) -> bool:
-    config = getattr(linear, "humming_layer_config", None)
-    return (
-        config is not None
-        # Whole int32 words of scales, so that none are padding.
-        and x.shape[-1] // 2 % (4 * config.input_scale_group_size) == 0
-    )
-
-
-# (activation module type, consumer input quantization key, consumer scale layout)
-# -> fused producer. Add a row for each supported manual producer.
-_FusedActQuantKey = tuple[type, QuantKey, ScaleLayout | None]
-_FUSED_ACT_QUANT: dict[_FusedActQuantKey, Callable] = {
-    (SiluAndMul, kFp8StaticTensorSym, None): _silu_and_mul_fp8_static,
+# (activation module type, consumer input quantization key) -> fused producer.
+# Add a row for each supported manual producer. Combinations without a row fall
+# back to maybe_humming_act_quant when the consumer is a Humming linear.
+_FUSED_ACT_QUANT: dict[tuple[type, QuantKey], Callable] = {
+    (SiluAndMul, kFp8StaticTensorSym): _silu_and_mul_fp8_static,
 }
 
 
@@ -283,17 +243,12 @@ def _relu_squared_nvfp4_quant_supported(
 # Optional per-entry predicates preserve the unconditional fallback contract
 # for producers whose supported inputs are narrower than their registry key.
 _FUSED_ACT_QUANT_SUPPORT: dict[
-    _FusedActQuantKey, Callable[[torch.nn.Module, torch.Tensor, LinearBase], bool]
+    tuple[type, QuantKey], Callable[[torch.nn.Module, torch.Tensor, LinearBase], bool]
 ] = {}
-
-for _key in (kMxfp8Dynamic, kNvfp4Dynamic):
-    _HUMMING_KEY = (SiluAndMul, _key, ScaleLayout.ROW_MAJOR)
-    _FUSED_ACT_QUANT[_HUMMING_KEY] = partial(_silu_and_mul_humming, quant_key=_key)
-    _FUSED_ACT_QUANT_SUPPORT[_HUMMING_KEY] = _silu_and_mul_humming_supported
 
 # This path is validated on SM90 and newer CUDA devices.
 if current_platform.is_cuda() and current_platform.has_device_capability(90):
-    _RELU2_STATIC_FP8_KEY = (ReLUSquaredActivation, kFp8StaticTensorSym, None)
+    _RELU2_STATIC_FP8_KEY = (ReLUSquaredActivation, kFp8StaticTensorSym)
     _FUSED_ACT_QUANT[_RELU2_STATIC_FP8_KEY] = relu_squared_static_fp8_quant
     _FUSED_ACT_QUANT_SUPPORT[_RELU2_STATIC_FP8_KEY] = (
         _relu_squared_static_fp8_quant_supported
@@ -324,7 +279,7 @@ if current_platform.is_rocm():
         gelu_tanh_mul_fp8_per_token_quant,
     )
 
-    _GELU_TOKEN_FP8_KEY = (GeluAndMul, kFp8DynamicTokenSym, None)
+    _GELU_TOKEN_FP8_KEY = (GeluAndMul, kFp8DynamicTokenSym)
     _FUSED_ACT_QUANT[_GELU_TOKEN_FP8_KEY] = gelu_tanh_mul_fp8_per_token_quant
     _FUSED_ACT_QUANT_SUPPORT[_GELU_TOKEN_FP8_KEY] = (
         _gelu_tanh_mul_fp8_per_token_supported
@@ -332,20 +287,18 @@ if current_platform.is_rocm():
 
 # Add CUDA-specific entries for dynamic block quantization
 if current_platform.is_cuda_alike():
-    _FUSED_ACT_QUANT[(SiluAndMul, kFp8Dynamic128Sym, None)] = (
-        _silu_and_mul_fp8_dynamic_128
-    )
+    _FUSED_ACT_QUANT[(SiluAndMul, kFp8Dynamic128Sym)] = _silu_and_mul_fp8_dynamic_128
 
 # Add NVFP4 if supported (requires SM100+)
 if current_platform.is_cuda() and hasattr(torch.ops._C, "silu_and_mul_nvfp4_quant"):
-    _FUSED_ACT_QUANT[(SiluAndMul, kNvfp4Dynamic, None)] = _silu_and_mul_nvfp4_dynamic
+    _FUSED_ACT_QUANT[(SiluAndMul, kNvfp4Dynamic)] = _silu_and_mul_nvfp4_dynamic
 
 # The Triton act + NVFP4 producer uses Blackwell FP4/FP8 conversion PTX.
 if current_platform.is_cuda() and current_platform.has_device_capability(100):
-    _RELU2_NVFP4_KEY = (ReLUSquaredActivation, kNvfp4Dynamic, None)
+    _RELU2_NVFP4_KEY = (ReLUSquaredActivation, kNvfp4Dynamic)
     _FUSED_ACT_QUANT[_RELU2_NVFP4_KEY] = partial(act_nvfp4_quant, act="relu2")
     _FUSED_ACT_QUANT_SUPPORT[_RELU2_NVFP4_KEY] = _relu_squared_nvfp4_quant_supported
-    _GELU_NVFP4_KEY = (GELU, kNvfp4Dynamic, None)
+    _GELU_NVFP4_KEY = (GELU, kNvfp4Dynamic)
     _FUSED_ACT_QUANT[_GELU_NVFP4_KEY] = partial(act_nvfp4_quant, act="gelu")
     _FUSED_ACT_QUANT_SUPPORT[_GELU_NVFP4_KEY] = _act_nvfp4_quant_supported
 
@@ -358,15 +311,14 @@ def maybe_fused_act_quant(
     """Apply act_fn, fusing the downstream linear's input quant when possible.
 
     Returns a QuantizedActivation when a fused kernel matches the activation and
-    the consumer's effective input quantization key and scale layout, else the
-    plain activation.
+    the consumer's effective input quantization key, else the plain activation.
     """
-    layout = get_input_scale_layout(linear)
-    key = get_input_quant_key(linear, layout)
+    key = get_input_quant_key(linear)
     if key is not None:
-        registry_key = (type(act_fn), key, layout)
+        registry_key = (type(act_fn), key)
         producer = _FUSED_ACT_QUANT.get(registry_key)
         support = _FUSED_ACT_QUANT_SUPPORT.get(registry_key)
         if producer is not None and (support is None or support(act_fn, x, linear)):
             return producer(x, linear)
-    return act_fn(x)
+    fused = maybe_humming_act_quant(act_fn, x, linear)
+    return act_fn(x) if fused is None else fused

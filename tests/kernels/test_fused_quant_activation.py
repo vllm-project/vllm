@@ -489,7 +489,7 @@ def test_relu2_nvfp4_oversized_dispatch_falls_back(
         pytest.fail("Oversized input reached the int32-indexed producer")
 
     monkeypatch.setitem(
-        _FUSED_ACT_QUANT, (ReLUSquaredActivation, kNvfp4Dynamic, None), fail_fused
+        _FUSED_ACT_QUANT, (ReLUSquaredActivation, kNvfp4Dynamic), fail_fused
     )
     act = ReLUSquaredActivation(compile_native=False)
     with FakeTensorMode():
