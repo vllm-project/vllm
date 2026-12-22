@@ -340,7 +340,7 @@ class NixlBaseConnectorWorker:
                 raise NotImplementedError(
                     f"The KV blocks of {name!r} scale differently between P and D "
                     "than those of other layers. Use the same tensor parallel "
-                    "size on P and D."
+                    "size and block size on P and D."
                 )
             block_len = self.block_len_per_layer[local] // ratio
             layout = nixl_agent_meta.kv_cache_layout
