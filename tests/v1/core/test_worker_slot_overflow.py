@@ -20,6 +20,12 @@ faithful model of the worker's slot accounting.
 
 import pytest
 
+from tests.v1.kv_connector.unit.utils import (
+    create_model_runner_output,
+    create_vllm_config,
+)
+from tests.v1.kv_connector.unit.utils import create_request as create_kv_request
+from tests.v1.kv_connector.unit.utils import create_scheduler as create_kv_scheduler
 from vllm.config import LoRAConfig
 from vllm.lora.request import LoRARequest
 from vllm.v1.outputs import ModelRunnerOutput
@@ -345,6 +351,7 @@ def test_resumed_session_runs_ahead_of_loaded_request_waiting_for_slot():
     slots.apply(out)
     assert set(out.num_scheduled_tokens) == {"session"}
     assert loaded in scheduler.kv_holding_waiting
+    assert loaded not in scheduler.deferred_waiting
     assert slots.occupied == {"session"}
 
 
@@ -449,3 +456,58 @@ def test_session_parked_after_preemption_reserves_no_slot():
     slots.apply(out)
     assert set(out.num_scheduled_tokens) == {"other"}
     assert slots.occupied == {"other"}
+
+
+def test_resumed_session_preserves_async_kv_loads_when_slots_full():
+    """Scanning for a resumed streaming session while all runner slots are full
+    must leave async_kv_waiting intact so loads_only can still start async KV
+    loads in the same step once resumed_req_ids drains."""
+    vllm_config = create_vllm_config(max_num_seqs=1)
+    vllm_config.scheduler_config.max_num_inflight_kv_loads = 1
+    block_size = vllm_config.cache_config.block_size
+    scheduler = create_kv_scheduler(vllm_config)
+    slots = WorkerSlots(max_num_reqs=1)
+
+    session = create_kv_request(
+        request_id=1, block_size=block_size, num_tokens=block_size
+    )
+    session.resumable = True
+    scheduler.add_request(session)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    scheduler.update_from_output(
+        out, create_model_runner_output([session], use_eos=True)
+    )
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+
+    # Remote-prefill request queued in async_kv_waiting with an earlier arrival
+    # time than the session update.
+    remote = create_kv_request(
+        request_id=2,
+        block_size=block_size,
+        num_tokens=block_size * 3,
+        do_remote_prefill=True,
+    )
+    remote.arrival_time = 1.0
+    scheduler.add_request(remote)
+    assert remote in scheduler.async_kv_waiting
+
+    update = create_kv_request(
+        request_id=1, block_size=block_size, num_tokens=block_size
+    )
+    update.resumable = True
+    update.arrival_time = 2.0
+    scheduler.add_request(update)
+
+    # Also exercise the waiting-queue fallback path (kv_holding_waiting empty,
+    # resumed session in self.waiting while an earlier request is in
+    # async_kv_waiting).
+    scheduler.kv_holding_waiting.remove_request(session)
+    scheduler.waiting.add_request(session)
+
+    out = scheduler.schedule()
+    slots.apply(out)
+    assert set(out.num_scheduled_tokens) == {session.request_id}
+    assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert slots.occupied == {session.request_id}

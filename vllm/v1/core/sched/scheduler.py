@@ -1116,9 +1116,10 @@ class Scheduler(SchedulerInterface):
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
-            def skip_request(from_queue: RequestQueue) -> None:
+            def skip_request(from_queue: RequestQueue, *, defer: bool = True) -> None:
                 request_to_skip = from_queue.pop_request()
-                self.deferred_waiting.add(request_to_skip)
+                if defer:
+                    self.deferred_waiting.add(request_to_skip)
                 holds_blocks = self._holds_kv_blocks(request_to_skip)
                 if holds_blocks and from_queue is not self.kv_holding_waiting:
                     step_started_kv_loads.append(request_to_skip)
@@ -1135,54 +1136,33 @@ class Scheduler(SchedulerInterface):
             )
             # Cleared once self.async_kv_waiting's head can't start a load.
             take_async_kv = True
+            # Sessions with input to run that this step has not tried yet.
+            resumed_req_ids = {
+                req_id
+                for req_id in self.held_streaming_slot_req_ids
+                if self.requests[req_id].status
+                != RequestStatus.WAITING_FOR_STREAMING_REQ
+            }
             while True:
-                # Non-running streaming sessions (both parked and resumed-waiting)
-                # still hold a model-runner request slot until re-scheduled or
-                # finished (#69139).
+                # Parked and resumed streaming sessions are not in `running` but
+                # still hold a model-runner request slot (#69139).
                 num_running = len(self.running) + len(self.held_streaming_slot_req_ids)
                 slots_full = num_running >= self.max_num_active_reqs
-                has_resumed_kv_slot = (
-                    slots_full
-                    and token_budget > 0
-                    and bool(self.held_streaming_slot_req_ids)
-                    and any(
-                        r.request_id in self.held_streaming_slot_req_ids
-                        and r.status != RequestStatus.WAITING_FOR_STREAMING_REQ
-                        for r in self.kv_holding_waiting
-                    )
-                )
-                has_resumed_waiting_slot = (
-                    slots_full
-                    and not has_resumed_kv_slot
-                    and token_budget > 0
-                    and self._pause_state == PauseState.UNPAUSED
-                    and bool(self.held_streaming_slot_req_ids)
-                    and any(
-                        r.request_id in self.held_streaming_slot_req_ids
-                        and r.status != RequestStatus.WAITING_FOR_STREAMING_REQ
-                        for r in self.waiting
-                    )
-                )
-                can_resume_held_slot = has_resumed_kv_slot or has_resumed_waiting_slot
-                loads_only = (
-                    slots_full and not can_resume_held_slot
-                ) or token_budget <= 0
+                # With no free slot, only a resumed session can still be admitted.
+                loads_only = token_budget <= 0 or (slots_full and not resumed_req_ids)
                 if not loads_only:
-                    if slots_full:
+                    # Requests holding KV blocks are always drained first, and are
+                    # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
+                    request_queue = self.kv_holding_waiting
+                    if not request_queue and self._pause_state == PauseState.UNPAUSED:
+                        # Keep async_kv_waiting intact while scanning for a
+                        # resumed session so loads_only can still start async
+                        # KV loads once resumed_req_ids drains.
                         request_queue = (
-                            self.kv_holding_waiting
-                            if has_resumed_kv_slot
-                            else self.waiting
+                            self.waiting
+                            if slots_full
+                            else self._next_waiting_queue(take_async_kv)
                         )
-                    else:
-                        # Requests holding KV blocks are always drained first, and are
-                        # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
-                        request_queue = self.kv_holding_waiting
-                        if (
-                            not request_queue
-                            and self._pause_state == PauseState.UNPAUSED
-                        ):
-                            request_queue = self._next_waiting_queue(take_async_kv)
                 elif (
                     take_async_kv
                     and self.scheduler_config.max_num_inflight_kv_loads
@@ -1206,8 +1186,9 @@ class Scheduler(SchedulerInterface):
                     and not loads_only
                     and request_id not in self.held_streaming_slot_req_ids
                 ):
-                    skip_request(request_queue)
+                    skip_request(request_queue, defer=False)
                     continue
+                resumed_req_ids.discard(request_id)
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
