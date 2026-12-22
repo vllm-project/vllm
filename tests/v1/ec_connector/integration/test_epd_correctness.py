@@ -70,7 +70,8 @@ def _canonical_request_id(request_id: str) -> str:
     marker = " (round "
     if marker in request_id and request_id.endswith(")"):
         prefix, _, round_number = request_id.rpartition(marker)
-        if round_number[:-1].isdigit():
+        suffix = round_number[:-1]
+        if suffix.isascii() and suffix.isdigit():
             return prefix
     return request_id
 
@@ -83,9 +84,12 @@ def _load_baseline_outputs(path: str) -> dict[str, str]:
     outputs: dict[str, str] = {}
     for raw_request_id, output in raw_outputs.items():
         request_id = _canonical_request_id(str(raw_request_id))
-        # Keep the first value when reading a legacy multi-round file.  New
-        # files contain one stable expected value per logical request ID.
-        outputs.setdefault(request_id, output)
+        if request_id in outputs and outputs[request_id] != output:
+            raise ValueError(
+                f"Inconsistent baseline outputs for request ID {request_id!r}: "
+                f"{outputs[request_id]!r} != {output!r}"
+            )
+        outputs[request_id] = output
     return outputs
 
 
@@ -102,6 +106,10 @@ def _compare_outputs(
     for request_id, outputs in outputs_by_request_id.items():
         if request_id not in baseline_outputs:
             print(f"❌ Unexpected request ID in disagg outputs: {request_id}")
+            all_match = False
+            continue
+        if not outputs:
+            print(f"❌ No outputs recorded for request ID: {request_id}")
             all_match = False
             continue
         expected = baseline_outputs[request_id]
@@ -121,48 +129,49 @@ def _compare_outputs(
     return all_match
 
 
-# Sample prompts with multimodal content
-image_1 = ImageAsset("stop_sign").pil_image.resize((1280, 720))
-image_2 = ImageAsset("cherry_blossom").pil_image.resize((1280, 720))
+def _build_sample_prompts_mm() -> list[dict]:
+    """Lazily load multimodal prompt assets to avoid network downloads on import."""
+    image_1 = ImageAsset("stop_sign").pil_image.resize((1280, 720))
+    image_2 = ImageAsset("cherry_blossom").pil_image.resize((1280, 720))
+    image_local_path = f"{os.path.dirname(os.path.abspath(__file__))}/hato.jpg"
 
-image_local_path = f"{os.path.dirname(os.path.abspath(__file__))}/hato.jpg"
+    return [
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": encode_image_url(image_1)},
+                        },
+                        {"type": "text", "text": "What's in this image?"},
+                    ],
+                }
+            ],
+            "description": "Single image query",
+        },
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": encode_image_url(image_2)},
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"file://{image_local_path}"},
+                        },
+                        {"type": "text", "text": "Describe these 2 images in detail."},
+                    ],
+                }
+            ],
+            "description": "2 images with detailed query",
+        },
+    ]
 
-SAMPLE_PROMPTS_MM: list[dict] = [
-    {
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": encode_image_url(image_1)},
-                    },
-                    {"type": "text", "text": "What's in this image?"},
-                ],
-            }
-        ],
-        "description": "Single image query",
-    },
-    {
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": encode_image_url(image_2)},
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"file://{image_local_path}"},
-                    },
-                    {"type": "text", "text": "Describe these 2 images in detail."},
-                ],
-            }
-        ],
-        "description": "2 images with detailed query",
-    },
-]
 
 # Text-only prompts for mixed testing
 SAMPLE_PROMPTS_TEXT: list[dict] = [
@@ -329,9 +338,11 @@ def main():
         raise RuntimeError(f"vLLM server at {args.service_url} is not ready!")
 
     # Select prompts to use
+    sample_prompts_mm: list[dict] = []
     if args.use_mm_prompts:
+        sample_prompts_mm = _build_sample_prompts_mm()
         test_prompts = (
-            SAMPLE_PROMPTS_MM[:1] if args.skip_two_image_prompt else SAMPLE_PROMPTS_MM
+            sample_prompts_mm[:1] if args.skip_two_image_prompt else sample_prompts_mm
         )
         print("Using multimodal prompts")
     else:
@@ -339,8 +350,8 @@ def main():
         print("Using text-only prompts for quick testing")
 
     if args.mm_smoke_test:
-        image = SAMPLE_PROMPTS_MM[0]["messages"][0]["content"][0]
-        image_pair = SAMPLE_PROMPTS_MM[1]["messages"][0]["content"][:2]
+        image = sample_prompts_mm[0]["messages"][0]["content"][0]
+        image_pair = sample_prompts_mm[1]["messages"][0]["content"][:2]
         cases = [
             (
                 "Single image",
@@ -384,6 +395,11 @@ def main():
             for description, images, question, expected in cases
         ]
 
+    request_ids = [_request_id(prompt_data) for prompt_data in test_prompts]
+    assert len(request_ids) == len(set(request_ids)), (
+        f"Duplicate request IDs in test prompts: {request_ids}"
+    )
+
     # Run completions
     service_url = f"{args.service_url}/v1"
     outputs_by_request_id: dict[str, list[str]] = {}
@@ -420,12 +436,16 @@ def main():
         # Baseline mode: Save outputs
         print(f"\nSaving baseline outputs to {args.baseline_file}")
         try:
-            # Store one expected output per stable logical request ID.
-            # Repeated rounds are validation samples, not new baseline keys.
-            baseline_outputs = {
-                request_id: outputs[0]
-                for request_id, outputs in outputs_by_request_id.items()
-            }
+            # Verify repeated baseline rounds are consistent, then store one
+            # expected output per stable logical request ID.
+            baseline_outputs: dict[str, str] = {}
+            for request_id, outputs in outputs_by_request_id.items():
+                assert outputs, f"No baseline outputs recorded for {request_id!r}"
+                assert all(output == outputs[0] for output in outputs[1:]), (
+                    f"Inconsistent repeated baseline outputs for {request_id!r}: "
+                    f"{outputs!r}"
+                )
+                baseline_outputs[request_id] = outputs[0]
             with open(args.baseline_file, "w") as json_file:
                 json.dump(baseline_outputs, json_file, indent=4)
             print("✅ Baseline outputs saved successfully")
