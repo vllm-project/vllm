@@ -368,8 +368,17 @@ steps:
   - image-build-amd
   source_file_dependencies:
   - vllm/models/minimax_m3/amd/
-  # the gfx942 FP4 conversion and scale helpers of mono/a16w4.py
+  # the gfx942 FP4 conversion and scale helpers of mono/a16w4.py, and the
+  # -0 rewrite of the experts' copy
   - vllm/models/deepseek_v41/amd/mono/common/
+  - vllm/models/deepseek_v41/amd/mono/weights942.py
+  # the stock gfx942 load path the copy hooks into (runtime/weights.py):
+  # the layout conversion, the Triton experts, the shared expert's linear
+  # scheme, the device names
+  - vllm/model_executor/layers/fused_moe/oracle/mxfp4.py
+  - vllm/model_executor/layers/fused_moe/experts/aiter_mxfp4_w4a16_moe.py
+  - vllm/model_executor/layers/quantization/quark/schemes/quark_ocp_mx.py
+  - vllm/platforms/rocm.py
   - tests/models/minimax_m3/amd_specialized_decode/
   commands:
   # The FFN launch (specialized_decode) on four MI300X. The MI355 step's other
