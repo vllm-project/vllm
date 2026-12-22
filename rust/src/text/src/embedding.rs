@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_llm::{EncodeOutput, EncodeRequest, PoolingParams as LlmPoolingParams, PoolingTask};
 
 use crate::error::{Error, Result};
 use crate::lower::token_ids::validate_prompt_token_ids;
+use crate::request::validate_cache_salt;
 use crate::{Prompt, PromptTruncation, TextLlm, TextRequestProcessor};
 
 #[derive(Debug, thiserror::Error)]
@@ -27,8 +27,7 @@ pub enum EmbeddingError {
 /// Original Python definitions:
 /// <https://github.com/vllm-project/vllm/blob/6ec92bcbc8/vllm/pooling_params.py>
 /// <https://github.com/vllm-project/vllm/blob/6ec92bcbc8/vllm/config/pooler.py>
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EmbeddingParams {
     /// Reduce the dimensions of embeddings when the model supports
     /// Matryoshka representation.
@@ -43,7 +42,7 @@ pub struct EmbeddingParams {
 ///
 /// Original Python request fields:
 /// <https://github.com/vllm-project/vllm/blob/6ec92bcbc8/vllm/entrypoints/pooling/base/protocol.py>
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EmbeddingRequest {
     /// Request ID used throughout inference and returned in the response.
     pub request_id: String,
@@ -147,6 +146,9 @@ impl TextRequestProcessor {
             lora_request,
             arrival_time,
         } = request;
+        if let Some(salt) = cache_salt.as_deref() {
+            validate_cache_salt(salt)?;
+        }
         let arrival_time = arrival_time.unwrap_or_else(vllm_llm::current_unix_timestamp_secs);
 
         let (mut prompt_token_ids, special_tokens_mask) =
@@ -334,6 +336,43 @@ mod tests {
             )
         "#]]
         .assert_debug_eq(&(right_ids, left_ids));
+    }
+
+    /// Pooling the last token of a truncated prompt must still pool the
+    /// tokenizer's own EOS, so truncation drops text and never added tokens.
+    #[test]
+    fn preparation_truncation_keeps_the_special_tokens_added_to_text() {
+        let processor = processor();
+        let truncate = |limit, side| {
+            let mut embedding_request = request(Prompt::Text("abcd".to_string()));
+            embedding_request.prompt_truncation = Some(PromptTruncation { limit, side });
+            processor.prepare_embedding(embedding_request).unwrap().prompt_token_ids
+        };
+
+        let fixed = crate::PromptTruncationLimit::Fixed(3);
+        assert_eq!(
+            truncate(fixed, crate::TruncationSide::Right),
+            vec![300, 97, 98]
+        );
+        assert_eq!(
+            truncate(fixed, crate::TruncationSide::Left),
+            vec![300, 99, 100]
+        );
+        let input_budget = crate::PromptTruncationLimit::InputBudget;
+        assert_eq!(
+            truncate(input_budget, crate::TruncationSide::Right),
+            vec![300, 97, 98, 99]
+        );
+    }
+
+    #[test]
+    fn preparation_rejects_unsafe_cache_salt() {
+        let mut embedding_request = request(Prompt::TokenIds(vec![1, 2]));
+        embedding_request.cache_salt = Some("tenant/a".to_string());
+
+        let error = processor().prepare_embedding(embedding_request).unwrap_err();
+
+        assert!(matches!(error, Error::InvalidCacheSalt));
     }
 
     #[test]

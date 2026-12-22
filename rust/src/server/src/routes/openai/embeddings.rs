@@ -10,12 +10,14 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
 use futures::future;
+use tracing::Instrument as _;
 use vllm_text::{EmbeddingParams, PromptTruncation, TruncationSide};
 
 use self::types::{
     EmbeddingData, EmbeddingRequest, EmbeddingResponse, EmbeddingResponseData, EncodingFormat,
-    Endianness,
+    Endianness, Padding,
 };
+use super::completions::validate_prompt_count;
 use super::utils::types::Usage;
 use crate::error::{ApiError, bail_invalid_request, engine_error, text_request_error};
 use crate::state::AppState;
@@ -31,10 +33,17 @@ pub async fn embeddings(
     let ctx = resolve_request_context(&headers, "embd-", request.request_id.as_deref())?;
     let lora_resolution = state.resolve_model_with_loras(request.model.as_deref()).await;
     lora_resolution.model_names.check(request.model.as_deref())?;
+    validate_prompt_count(
+        "input",
+        Some(&request.input),
+        state.api_server_options.max_completion_prompts,
+    )?;
     reject_unsupported_fields(&request)?;
 
     let prompt_truncation = (request.truncate_prompt_tokens)
         .map(|limit| {
+            // Unlike generation, Python loads pooling tokenizers with
+            // `truncation_side="right"`.
             PromptTruncation::from_wire(
                 limit,
                 request.truncation_side.unwrap_or(TruncationSide::Right),
@@ -42,12 +51,9 @@ pub async fn embeddings(
         })
         .transpose()
         .map_err(|error| text_request_error("invalid prompt truncation", error))?;
-    let prompts = request.input.into_prompts();
-    if prompts.is_empty() {
-        bail_invalid_request!(param = "input", "input must not be empty.");
-    }
 
     let response_id = ctx.request_id.clone();
+    let request_span = tracing::info_span!("embeddings", request_id = %response_id);
     let params = EmbeddingParams {
         dimensions: request.dimensions,
         use_activation: request.use_activation,
@@ -57,7 +63,7 @@ pub async fn embeddings(
 
     // Prepare every input before submitting any, so a request that fails
     // validation leaves nothing in flight.
-    let prepared = prompts
+    let prepared = (request.input.into_prompts())
         .into_iter()
         .enumerate()
         .map(|(index, prompt)| {
@@ -66,7 +72,7 @@ pub async fn embeddings(
                 prompt,
                 params: params.clone(),
                 prompt_truncation,
-                add_special_tokens: request.add_special_tokens,
+                add_special_tokens: request.add_special_tokens.unwrap_or(true),
                 priority,
                 cache_salt: request.cache_salt.clone(),
                 trace_headers: None,
@@ -82,18 +88,18 @@ pub async fn embeddings(
         .collect::<Result<Vec<_>, _>>()?;
 
     let created = unix_timestamp();
-    let outputs = future::try_join_all(
-        prepared
-            .into_iter()
-            .map(|prepared| async { text.embed_prepared(prepared).await }),
-    )
-    .await
-    .map_err(|error| match error {
-        vllm_text::Error::Llm(vllm_llm::Error::EngineRequestFailed { error, .. }) => {
-            engine_error(error.as_deref())
-        }
-        error => text_request_error("failed to submit embedding request", error),
-    })?;
+    let outputs =
+        future::try_join_all((prepared.into_iter()).map(|prepared| text.embed_prepared(prepared)))
+            .instrument(request_span)
+            .await
+            .map_err(|error| match error {
+                // Like Python, the engine's message without the request context that
+                // the shared error report adds.
+                vllm_text::Error::Llm(vllm_llm::Error::EngineRequestFailed { error, .. }) => {
+                    engine_error(error.as_deref())
+                }
+                error => text_request_error("failed to submit embedding request", error),
+            })?;
 
     let prompt_tokens = outputs.iter().map(|output| output.prompt_token_ids.len()).sum();
     let data = outputs
@@ -128,7 +134,21 @@ pub async fn embeddings(
     .into_response())
 }
 
+/// Reject request fields that are accepted for deserialization but not
+/// implemented in the Rust frontend.
 fn reject_unsupported_fields(request: &EmbeddingRequest) -> Result<(), ApiError> {
+    if request.normalize.is_some() {
+        bail_invalid_request!(
+            param = "normalize",
+            "Parameter `normalize` was removed; use `use_activation` instead."
+        );
+    }
+    if request.padding == Some(Padding::MaxLength) {
+        bail_invalid_request!(
+            param = "padding",
+            "The Rust frontend currently supports only padding=\"do_not_pad\"."
+        );
+    }
     if request.embed_dtype.as_deref().is_some_and(|value| value != "float32") {
         bail_invalid_request!(
             param = "embed_dtype",
