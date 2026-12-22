@@ -3468,6 +3468,61 @@ def test_waiting_cpu_hit_is_not_pinned(secondary_tiers, tmp_path, monkeypatch):
         scheduler.shutdown()
 
 
+def test_waiting_secondary_hit_is_promoted_then_not_pinned(tmp_path, monkeypatch):
+    """A hit held only by the secondary tier is committed while the free GPU
+    blocks cannot hold it, so it is promoted as the request waits. Once it is
+    readable in CPU, the request waits without pinning its chunks."""
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
+    )
+    transitions: list[str] = []
+    monkeypatch.setattr(RecordingLRUCachePolicy, "transitions", transitions)
+    model = tmp_path / "model"
+    OPTConfig(architectures=["OPTForCausalLM"]).save_pretrained(model)
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [{"type": "example"}],
+        num_blocks=12,
+        model=str(model),
+        eviction_policy="RecordingLRUCachePolicy",
+        cache_policy_module_path=__name__,
+    )
+
+    def schedule() -> tuple[SchedulerOutput, tuple[int, int]]:
+        transitions.clear()
+        output = scheduler.schedule()
+        return output, (transitions.count("pin"), transitions.count("unpin"))
+
+    try:
+        # The blocker leaves too few free GPU blocks for the reader.
+        blocker = create_request(request_id=1, num_tokens=32, block_size=4)
+        scheduler.add_request(blocker)
+        output, _ = schedule()
+        scheduler.update_from_output(output, create_model_runner_output([blocker]))
+
+        reader = create_request(request_id=2, num_tokens=17, block_size=4)
+        keys = [make_offload_key(h, 0) for h in reader.block_hashes]
+        assert len(keys) == 4
+        secondary = manager.secondary_tiers[0]
+        assert isinstance(secondary, ExampleSecondaryTierManager)
+        secondary.chunks.update(dict.fromkeys(keys, True))
+
+        scheduler.add_request(reader)
+        pins_and_unpins = []
+        for _ in range(5):
+            output, counts = schedule()
+            pins_and_unpins.append(counts)
+            assert reader.status is RequestStatus.WAITING
+            scheduler.update_from_output(output, create_model_runner_output([blocker]))
+        # The first steps promote; the later ones wait without pinning.
+        assert pins_and_unpins[2:] == [(0, 0)] * 3
+        ctx = ReqContext("check")
+        assert all(
+            manager.primary_tier.lookup(key, ctx) is LookupResult.HIT for key in keys
+        )
+    finally:
+        scheduler.shutdown()
+
+
 @patch(NIXL_WRAPPER_PATCH, FakeNixlWrapper)
 def test_waiting_remote_prefill_does_not_pin_cpu_hit(tmp_path, monkeypatch):
     """P/D decode with MultiConnector(NIXL, OffloadingConnector): NIXL supplies

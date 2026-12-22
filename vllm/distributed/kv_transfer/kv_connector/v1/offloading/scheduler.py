@@ -1203,10 +1203,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         walk and commit a new one, as the tiers may have changed meanwhile.
 
         Returns the hit count once the committed set is readable, None while
-        pending, and 0 if nothing can be committed. A hit whose full-attention
-        blocks, less one per group for a trimmed tail, exceed
+        pending, and 0 if nothing can be committed. A readable hit whose
+        full-attention blocks, less one per group for a trimmed tail, exceed
         `num_free_gpu_blocks` is returned uncommitted: its GPU allocation
-        fails, so the request keeps its place without pinning.
+        fails, so the request keeps its place without pinning. An unreadable
+        one is committed, so its promotion starts while the request waits.
         """
         inputs = req_status.load_plan_inputs(max_num_new_tokens)
         plan = req_status.committed_plan
@@ -1227,7 +1228,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 for group in self.config.kv_group_configs
                 if issubclass(group.manager_cls, FullAttentionManager)
             )
-            if min_new_blocks > num_free_gpu_blocks:
+            if min_new_blocks > num_free_gpu_blocks and probe.readable_keys.issuperset(
+                self._keys_to_commit(req_status, end).keys
+            ):
                 self._release_plan(req_status)
                 return num_hit_tokens
         return self._commit_load(
