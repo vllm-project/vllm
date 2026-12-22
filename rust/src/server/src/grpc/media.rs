@@ -26,13 +26,7 @@ pub(super) fn from_proto(
     media: Vec<pb::MediaItem>,
     media_io_kwargs: Option<&prost_types::Struct>,
 ) -> Result<MultimodalInput, Status> {
-    let options = media_io_kwargs
-        .map(|kwargs| MediaIoKwargs::deserialize(proto_struct_to_json(kwargs)))
-        .transpose()
-        .map_err(|error| {
-            Status::invalid_argument(format!("invalid media_io_kwargs: {}", error.as_report()))
-        })?
-        .unwrap_or_default();
+    let options = media_io_kwargs.map(decode_media_io_kwargs).transpose()?.unwrap_or_default();
     if !media
         .iter()
         .any(|item| matches!(item.source, Some(pb::media_item::Source::Features(_))))
@@ -66,6 +60,26 @@ pub(super) fn from_proto(
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(MultimodalInput::from(features))
+}
+
+fn decode_media_io_kwargs(kwargs: &prost_types::Struct) -> Result<MediaIoKwargs, Status> {
+    use prost_types::value::Kind;
+
+    // JSON conversion would turn a nonfinite protobuf number into null,
+    // making an invalid override inherit the startup setting.
+    if let Some(Kind::StructValue(video)) = kwargs.fields.get("video").and_then(|v| v.kind.as_ref())
+    {
+        for (name, value) in &video.fields {
+            if matches!(value.kind, Some(Kind::NumberValue(n)) if !n.is_finite()) {
+                return Err(Status::invalid_argument(format!(
+                    "invalid media_io_kwargs: video.{name} must be finite"
+                )));
+            }
+        }
+    }
+    MediaIoKwargs::deserialize(proto_struct_to_json(kwargs)).map_err(|error| {
+        Status::invalid_argument(format!("invalid media_io_kwargs: {}", error.as_report()))
+    })
 }
 
 fn feature_from_proto(item: pb::MediaItem) -> Result<MmFeatureSpec, Status> {
@@ -203,6 +217,7 @@ fn raw_parts_from_proto(media: Vec<pb::MediaItem>) -> Result<Vec<MediaContentPar
                 pb::media_item::Source::Url(url) | pb::media_item::Source::DataUri(url),
             ) => MediaContentPart::VideoUrl {
                 url: url.into(),
+                detail: None,
                 uuid,
                 fps: None,
                 max_long_side_pixel: None,
@@ -328,6 +343,39 @@ mod tests {
     }
 
     #[test]
+    fn media_io_kwargs_require_finite_protobuf_numbers() {
+        use prost_types::{Struct, Value, value::Kind};
+
+        for (field, number) in [
+            ("fps", f64::NAN),
+            ("fps", f64::INFINITY),
+            ("num_frames", f64::NEG_INFINITY),
+        ] {
+            let kwargs = Struct {
+                fields: BTreeMap::from([(
+                    "video".into(),
+                    Value {
+                        kind: Some(Kind::StructValue(Struct {
+                            fields: BTreeMap::from([(
+                                field.into(),
+                                Value {
+                                    kind: Some(Kind::NumberValue(number)),
+                                },
+                            )]),
+                        })),
+                    },
+                )]),
+            };
+            let status = from_proto(Vec::new(), Some(&kwargs)).unwrap_err();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                status.message(),
+                format!("invalid media_io_kwargs: video.{field} must be finite")
+            );
+        }
+    }
+
+    #[test]
     fn media_io_kwargs_that_cannot_apply_are_rejected() {
         let url = video(pb::media_item::Source::Url(
             "https://example.com/clip.mp4".to_owned(),
@@ -417,6 +465,34 @@ mod tests {
             let error = from_proto(vec![media], None).unwrap_err();
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
             assert!(error.message().starts_with("media[0]:"));
+        }
+    }
+
+    #[test]
+    fn protobuf_features_reject_reserved_model_argument() {
+        let kwargs = BTreeMap::from([(
+            "self",
+            MmFieldElem {
+                data: Some(MmKwargValue::Int(1)),
+                field: MmField::Batched(MmBatchedField { keep_on_cpu: false }),
+            },
+        )]);
+        let encoded = rmp_serde::to_vec_named(&kwargs).unwrap();
+        for modality in [
+            pb::Modality::Image,
+            pb::Modality::Video,
+            pb::Modality::Audio,
+        ] {
+            let mut item = preprocessed();
+            item.modality = modality as i32;
+            let Some(pb::media_item::Source::Features(feature)) = &mut item.source else {
+                unreachable!()
+            };
+            feature.kwargs = Some(encoded.clone());
+
+            let error = from_proto(vec![item], None).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().contains("reserved key 'self'"));
         }
     }
 

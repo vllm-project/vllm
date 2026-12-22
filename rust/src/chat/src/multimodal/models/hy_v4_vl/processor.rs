@@ -41,8 +41,8 @@
 //! Resampling note: the reference image processor is torchvision-backed and
 //! its resize is `torch.nn.functional.interpolate(mode="bicubic",
 //! antialias=True)` on a `uint8` tensor, so this port uses
-//! [`resize_bicubic_torch_aa_rgb`], which mirrors
-//! that resampler bit-exactly, rather than the Pillow-exact bicubic variant.
+//! [`resize_bicubic_torch_aa_rgb`], which mirrors that resampler bit-exactly,
+//! rather than the Pillow-exact bicubic variant.
 
 use image::{DynamicImage, RgbImage};
 
@@ -51,6 +51,9 @@ use llm_multimodal::{
     ModelSpecificValue, PixelNorm, PreProcessorConfig, PreprocessedEncoderInputs, RgbFrameRef,
     TransformError, VideoClipOptions, VisionPreProcessor,
 };
+
+use super::round_half_to_even;
+use crate::multimodal::models::{CLIP_MEAN, CLIP_STD, PreProcessorConfigExt};
 
 const DEFAULT_PATCH_SIZE: usize = 16;
 const DEFAULT_MERGE_SIZE: usize = 2;
@@ -120,8 +123,8 @@ impl HyV4VisionParams {
             video_max_image_size: DEFAULT_VIDEO_MAX_IMAGE_SIZE,
             use_image_newline_token: true,
             cat_extra_token: 0,
-            image_mean: PreProcessorConfig::CLIP_MEAN,
-            image_std: PreProcessorConfig::CLIP_STD,
+            image_mean: CLIP_MEAN,
+            image_std: CLIP_STD,
             rescale_factor: 1.0 / 255.0,
         }
     }
@@ -223,8 +226,8 @@ fn smart_resize(
         )));
     }
     let factor = factor as u64;
-    let mut h = (height as f64 / factor as f64).round_ties_even() as u64 * factor;
-    let mut w = (width as f64 / factor as f64).round_ties_even() as u64 * factor;
+    let mut h = round_half_to_even(height as f64 / factor as f64) as u64 * factor;
+    let mut w = round_half_to_even(width as f64 / factor as f64) as u64 * factor;
     if h * w > max_pixels as u64 {
         let scale = (height as f64 * width as f64 / max_pixels as f64).sqrt();
         h = ((height as f64 / scale / factor as f64).floor() as u64 * factor).max(factor);
@@ -403,11 +406,11 @@ impl VisionPreProcessor for HyV4VLImageProcessor {
         // Reference `HYV4VLImageProcessor.image_mean` (OPENAI_CLIP_MEAN), the
         // stats `preprocess` normalizes with unless the checkpoint overrides
         // them (see the module docs).
-        PreProcessorConfig::CLIP_MEAN
+        CLIP_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
+        CLIP_STD
     }
 
     fn preprocess(
@@ -651,11 +654,11 @@ impl VisionPreProcessor for HyV4VLVideoProcessor {
         // The reference `HYV4VLVideoProcessor.image_mean` is 0.5/0.5, but
         // serving normalizes both lanes with the image processor's CLIP stats
         // (see the module docs), which is what `preprocess_video` applies.
-        PreProcessorConfig::CLIP_MEAN
+        CLIP_MEAN
     }
 
     fn default_std(&self) -> [f64; 3] {
-        PreProcessorConfig::CLIP_STD
+        CLIP_STD
     }
 
     fn preprocess(
@@ -854,8 +857,8 @@ mod tests {
     /// The normalized value a patch byte carries: the processor's fused
     /// rescale (1/255) + CLIP normalize in byte units.
     fn normalized(byte: u8, channel: usize) -> f32 {
-        let mean = PreProcessorConfig::CLIP_MEAN[channel] as f32;
-        let std = PreProcessorConfig::CLIP_STD[channel] as f32;
+        let mean = CLIP_MEAN[channel] as f32;
+        let std = CLIP_STD[channel] as f32;
         (f32::from(byte) - mean * 255.0) / (std * 255.0)
     }
 

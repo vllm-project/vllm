@@ -14,13 +14,22 @@ use std::sync::Arc;
 
 use llm_multimodal::{
     AudioSource, FetchSourceKind, FrameSampling, ImageDetail, ImageFetchConfig, ImageSource,
-    MAX_LONG_SIDE_PIXEL_FACTOR, MAX_SAMPLE_FPS, MAX_VIDEO_LONG_SIDE, MIN_SAMPLE_FPS,
-    MIN_VIDEO_LONG_SIDE, MediaConnector, MediaConnectorError, MediaContentPart, MediaSource,
-    Modality, MultiModalError, RawMedia, TransparencyPolicy, VIDEO_LONG_SIDE_FACTOR,
-    VideoFetchConfig, VideoSource,
+    MediaConnector, MediaConnectorError, MediaContentPart, MediaSource, Modality, MultiModalError,
+    RawMedia, TransparencyPolicy, VideoFetchConfig, VideoSource, hasher::hash_video_with_sampling,
 };
 
-use crate::error::{Result, bail_mm_uuid_reference};
+use crate::error::{Error, Result, bail_mm_uuid_reference};
+
+// The MiniMax-M3 media extension bounds `llm-multimodal` enforces.
+/// Multiple of a requested image `max_long_side_pixel`.
+const MAX_LONG_SIDE_PIXEL_FACTOR: u32 = 28;
+/// Range of a requested video sampling rate.
+pub const MIN_SAMPLE_FPS: f64 = 0.2;
+pub const MAX_SAMPLE_FPS: f64 = 5.0;
+/// Range and multiple of a requested video `max_long_side_pixel`.
+const MIN_VIDEO_LONG_SIDE: u32 = 150;
+const MAX_VIDEO_LONG_SIDE: u32 = 3584;
+const VIDEO_LONG_SIDE_FACTOR: u32 = 28;
 
 /// Encoded media payload ready for decoding on cache miss, or a warm-UUID
 /// reference whose fetch is deferred until a miss actually occurs.
@@ -61,7 +70,7 @@ impl<S, Cfg> RawMediaInput<S, Cfg> {
 }
 
 /// Request-scoped fetched raw media, split per modality with tagged cache keys
-/// (`uuid:{uuid}` or `content:{hash}`) preserved in request order.
+/// (`uuid:{uuid}`, `video-config:{hash}` or `content:{hash}`) in request order.
 #[derive(Default)]
 pub(super) struct TrackedRawMedia {
     pub(super) images: Vec<(RawMediaInput<ImageSource, ImageFetchConfig>, String)>,
@@ -77,6 +86,7 @@ pub(super) struct AsyncMultiModalTracker {
     video_frame_sampling: FrameSampling,
     default_video_sample_fps: Option<f64>,
     video_loader_fps: Option<f64>,
+    model_video_policy: Option<(FrameSampling, Option<f64>)>,
 }
 
 impl AsyncMultiModalTracker {
@@ -87,6 +97,7 @@ impl AsyncMultiModalTracker {
             video_frame_sampling: FrameSampling::default(),
             default_video_sample_fps: None,
             video_loader_fps: None,
+            model_video_policy: None,
         }
     }
 
@@ -107,6 +118,15 @@ impl AsyncMultiModalTracker {
 
     pub(super) fn with_video_loader_fps(mut self, fps: Option<f64>) -> Self {
         self.video_loader_fps = fps;
+        self
+    }
+
+    pub(super) fn with_model_video_policy(
+        mut self,
+        sampling: FrameSampling,
+        fps: Option<f64>,
+    ) -> Self {
+        self.model_video_policy = Some((sampling, fps));
         self
     }
 
@@ -134,7 +154,7 @@ impl AsyncMultiModalTracker {
             fetch_plans(
                 video_plans,
                 |s| self.connector.fetch_video_bytes(s),
-                llm_multimodal::hasher::hash_video_with_config,
+                video_cache_identity,
             ),
             fetch_plans(
                 audio_plans,
@@ -213,16 +233,26 @@ impl AsyncMultiModalTracker {
                     uuid,
                     fps,
                     max_long_side_pixel,
-                } => (
-                    url_source(url)?,
-                    uuid,
-                    PartCfg::Video(video_fetch_config(
-                        self.video_frame_sampling,
-                        fps.or(self.default_video_sample_fps),
-                        max_long_side_pixel,
-                        self.video_loader_fps,
-                    )?),
-                ),
+                    detail: _,
+                } => {
+                    if fps.is_some()
+                        && matches!(self.video_frame_sampling, FrameSampling::UpTo { .. })
+                    {
+                        return Err(Error::UnsupportedMultimodalContent(
+                            "video fps for a model that samples a fixed number of frames",
+                        ));
+                    }
+                    (
+                        url_source(url)?,
+                        uuid,
+                        PartCfg::Video(video_fetch_config(
+                            self.video_frame_sampling,
+                            fps.or(self.default_video_sample_fps),
+                            max_long_side_pixel,
+                            self.video_loader_fps,
+                        )?),
+                    )
+                }
                 MediaContentPart::VideoData { data, uuid, .. } => (
                     MediaSource::InlineBytes(data),
                     uuid,
@@ -266,7 +296,10 @@ impl AsyncMultiModalTracker {
             };
             let plan = match uuid {
                 Some(uuid) => {
-                    let key = format!("uuid:{uuid}");
+                    let key = match &cfg {
+                        PartCfg::Video(cfg) => video_uuid_key(&uuid, cfg, self.model_video_policy),
+                        _ => format!("uuid:{uuid}"),
+                    };
                     if is_cached(modality, &key) {
                         FetchPlan::Deferred(has_content.then_some(source), modality_index, key)
                     } else if !has_content {
@@ -303,6 +336,38 @@ impl AsyncMultiModalTracker {
         }
 
         Ok((image_plans, video_plans, audio_plans))
+    }
+}
+
+fn video_cache_identity(input: &[u8], cfg: &VideoFetchConfig) -> String {
+    let key =
+        hash_video_with_sampling(input, cfg.sample_fps, cfg.max_long_side_pixel, cfg.sampling);
+    // An explicit loader rate changes frame selection even when it equals
+    // the default sample FPS. Keep its presence in the cache identity.
+    match cfg.loader_fps {
+        Some(fps) => format!("loader-fps:{fps}:{key}"),
+        None => key,
+    }
+}
+
+fn video_uuid_key(
+    uuid: &str,
+    cfg: &VideoFetchConfig,
+    model_policy: Option<(FrameSampling, Option<f64>)>,
+) -> String {
+    let default = VideoFetchConfig::default();
+    let (sampling, fps) = model_policy.unwrap_or((default.sampling, None));
+    if cfg.sampling == sampling
+        && cfg.sample_fps == fps.unwrap_or(default.sample_fps)
+        && cfg.loader_fps.is_none()
+        && cfg.max_long_side_pixel.is_none()
+    {
+        format!("uuid:{uuid}")
+    } else {
+        format!(
+            "video-config:{}",
+            video_cache_identity(uuid.as_bytes(), cfg)
+        )
     }
 }
 
@@ -438,6 +503,32 @@ fn local_file_path(url: &str) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_uuid_namespaces_are_disjoint_for_warm_lookups() {
+        let policy = (FrameSampling::UpTo { max_frames: 32 }, Some(2.0));
+        let default = video_fetch_config(policy.0, policy.1, None, None).unwrap();
+        let changed =
+            video_fetch_config(FrameSampling::UpTo { max_frames: 8 }, policy.1, None, None)
+                .unwrap();
+        let loader_rate = video_fetch_config(changed.sampling, policy.1, None, Some(2.0)).unwrap();
+        assert_ne!(
+            video_cache_identity(b"clip", &changed),
+            video_cache_identity(b"clip", &loader_rate)
+        );
+        let cache =
+            std::collections::HashSet::from([video_uuid_key("clip", &changed, Some(policy))]);
+        let same = video_uuid_key("clip", &changed, Some(policy));
+        assert!(cache.contains(&same));
+        for key in [
+            video_uuid_key("clip", &default, Some(policy)),
+            video_uuid_key("clip", &loader_rate, Some(policy)),
+            video_uuid_key("other", &changed, Some(policy)),
+        ] {
+            assert!(!cache.contains(&key));
+        }
+        assert_eq!(video_uuid_key("clip", &default, Some(policy)), "uuid:clip");
+    }
 
     #[test]
     fn long_side_pixel_bounds_match_upstream() {

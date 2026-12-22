@@ -21,6 +21,7 @@ use llm_multimodal::{
 };
 
 use self::processor::Step3VLProcessor;
+use crate::multimodal::registry::ModelMetadataExt;
 
 mod processor;
 
@@ -176,6 +177,10 @@ impl ModelProcessorSpec for Step3VLVisionSpec {
             ("num_patches".to_string(), FieldLayout::Batched),
         ])
     }
+
+    fn keep_on_cpu_keys(&self) -> Vec<String> {
+        vec!["num_patches".to_string(), "patch_newline_mask".to_string()]
+    }
 }
 
 #[cfg(test)]
@@ -266,8 +271,8 @@ mod tests {
             .with_extra(
                 "patch_newline_mask",
                 ModelSpecificValue::UintTensor {
-                    data: newline_mask.to_vec(),
                     shape: vec![newline_mask.len()],
+                    data: newline_mask.to_vec(),
                 },
             )
     }
@@ -391,5 +396,13 @@ mod tests {
         );
         assert_eq!(layouts.get("pixel_values"), Some(&FieldLayout::Batched));
         assert_eq!(layouts.get("num_patches"), Some(&FieldLayout::Batched));
+    }
+
+    #[test]
+    fn patch_metadata_stays_on_cpu() {
+        assert_eq!(
+            Step3VLVisionSpec.keep_on_cpu_keys_for(Modality::Image),
+            ["num_patches", "patch_newline_mask"]
+        );
     }
 }

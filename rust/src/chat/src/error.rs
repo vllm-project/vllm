@@ -69,6 +69,8 @@ pub enum Error {
     UnsupportedMultimodalRenderer,
     #[error("unsupported multimodal content: {0}")]
     UnsupportedMultimodalContent(&'static str),
+    #[error("video.num_frames ({requested}) exceeds the model's frame limit ({max})")]
+    VideoFrameBudgetExceeded { requested: usize, max: usize },
     #[error("`{0}` content parts are not supported by this chat renderer")]
     UnsupportedContentPart(&'static str),
     #[error("`{modality}` input is not supported by this model")]
@@ -215,6 +217,9 @@ impl Error {
         match self {
             Self::Text(error) => error.kind(),
             Self::MediaAfterPreprocessed { source, .. } => source.kind(),
+            Self::VideoFrameBudgetExceeded { .. } => {
+                ErrorKind::invalid_param("media_io_kwargs.video.num_frames")
+            }
             Self::EmptyMessages
             | Self::UnsupportedChatRole { .. }
             | Self::ToolReferenceNotFound { .. }
@@ -329,9 +334,9 @@ fn transform_error_kind(error: &llm_multimodal::TransformError) -> ErrorKind {
         TransformError::InvalidShape { .. }
         | TransformError::EmptyBatch
         | TransformError::InconsistentShapes
+        | TransformError::ShapeError(_)
         | TransformError::ReserveRefused(_)
-        | TransformError::CpuBudgetExhausted(_)
-        | TransformError::ShapeError(_) => ErrorKind::Internal,
+        | TransformError::CpuBudgetExhausted(_) => ErrorKind::Internal,
     }
 }
 
@@ -395,6 +400,7 @@ mod tests {
                 "image slot refers to a slot that was never fetched".to_string(),
             )),
             Error::from(TransformError::DecodedTooLarge {
+                stage: "decoded",
                 bytes: 2048,
                 limit: 1024,
                 knob: "SMG_AUDIO_MAX_DECODED_BYTES",

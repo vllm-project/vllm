@@ -485,12 +485,14 @@ mod tests {
         const VISION_END_ID: u32 = 151653;
 
         let mut prompt_token_ids = vec![1, VISION_START_ID, QWEN3_VIDEO_PAD_ID, VISION_END_ID, 2];
-        let mut replacement = PromptReplacement::sequence(
-            Modality::Video,
-            "<|video_pad|>",
-            vec![QWEN3_VIDEO_PAD_ID as TokenId; 3],
-        );
-        replacement.structural_prefix = 1;
+        let replacement = PromptReplacement {
+            structural_prefix: 1,
+            ..PromptReplacement::sequence(
+                Modality::Video,
+                "<|video_pad|>",
+                vec![QWEN3_VIDEO_PAD_ID as TokenId; 3],
+            )
+        };
         let prepared = vec![qwen3_video_prepared(vec![replacement])];
 
         let ranges = expand_prompt_token_ids(&mut prompt_token_ids, &prepared).unwrap();
