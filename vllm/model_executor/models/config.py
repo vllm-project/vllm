@@ -255,6 +255,7 @@ class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.platforms import current_platform
         from vllm.v1.attention.backends.registry import AttentionBackendEnum
+        from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
         attention_config = vllm_config.attention_config
         if (
@@ -265,6 +266,8 @@ class MuseGlimmerAttentionConfig(VerifyAndUpdateConfig):
             and attention_config.flash_attn_version is None
             and vllm_config.speculative_config is None
             and vllm_config.parallel_config.decode_context_parallel_size == 1
+            # FA2 is not used then, and Triton needs SM89 for an FP8 KV cache.
+            and not is_quantized_kv_cache(vllm_config.cache_config.cache_dtype)
         ):
             # With a sliding window, FA2 reads the KV cache once per query head
             # (16 per KV head here). Triton reads it once per KV head.

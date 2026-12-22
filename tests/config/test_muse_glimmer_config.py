@@ -6,26 +6,43 @@ import pytest
 from transformers import MuseGlimmerConfig
 
 from tests.config_utils import create_test_model_config, create_test_vllm_config
-from vllm.config import AttentionConfig, ParallelConfig, SpeculativeConfig
+from vllm.config import (
+    AttentionConfig,
+    CacheConfig,
+    ParallelConfig,
+    SpeculativeConfig,
+)
 from vllm.platforms import current_platform
 
 
 @pytest.mark.parametrize(
-    "capability,attention,dcp,drafts,expected",
+    "capability,attention,dcp,drafts,cache_dtype,expected",
     [
-        (86, {}, 1, False, {"sliding_window": "TRITON_ATTN"}),
-        (90, {}, 1, False, {}),
+        (86, {}, 1, False, "auto", {"sliding_window": "TRITON_ATTN"}),
+        (90, {}, 1, False, "auto", {}),
         # The user's choice wins.
-        (86, {"backend": "FLASH_ATTN"}, 1, False, {}),
-        (86, {"flash_attn_version": 2}, 1, False, {}),
+        (86, {"backend": "FLASH_ATTN"}, 1, False, "auto", {}),
+        (86, {"flash_attn_version": 2}, 1, False, "auto", {}),
         # Triton does not support DCP.
-        (86, {}, 2, False, {}),
-        (86, {}, 1, True, {}),
+        (86, {}, 2, False, "auto", {}),
+        (86, {}, 1, True, "auto", {}),
+        # Triton does not support these on SM86.
+        (86, {}, 1, False, "fp8_e5m2", {}),
+        (86, {}, 1, False, "nvfp4", {}),
     ],
-    ids=["sm86", "sm90", "user_backend", "user_fa_version", "dcp", "drafts"],
+    ids=[
+        "sm86",
+        "sm90",
+        "user_backend",
+        "user_fa_version",
+        "dcp",
+        "drafts",
+        "fp8_kv",
+        "nvfp4_kv",
+    ],
 )
 def test_sliding_window_backend_default(
-    monkeypatch, capability, attention, dcp, drafts, expected
+    monkeypatch, capability, attention, dcp, drafts, cache_dtype, expected
 ) -> None:
     model_config = create_test_model_config(
         MuseGlimmerConfig(architectures=["MuseGlimmerForConditionalGeneration"])
@@ -49,6 +66,7 @@ def test_sliding_window_backend_default(
     vllm_config = create_test_vllm_config(
         model_config=model_config,
         attention_config=AttentionConfig(**attention),
+        cache_config=CacheConfig(cache_dtype=cache_dtype),
         parallel_config=parallel_config,
         speculative_config=speculative_config,
     )
