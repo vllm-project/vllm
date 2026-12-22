@@ -37,6 +37,7 @@ from vllm.v1.attention.ops.flashmla import (
     flash_mla_sparse_fwd,
     flash_mla_with_kvcache,
     get_mla_metadata,
+    get_sparse_decode_padded_heads,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -77,6 +78,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
 
     backend_cls = DeepseekV4FlashMLABackend
     swa_backend_cls = DeepseekSparseSWAFlashMLABackend
+    _PACKED_TILE_HEADS: ClassVar[int] = 64
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -84,16 +86,18 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
             self._o_proj_block_size
         )
         register_dsv41_o_proj_warmup(self)
-        self._prefill_num_heads = self._get_prefill_num_heads()
-        # Spec-decode packing: each request's 1 + K positions share one head
-        # tile, n_local_heads rows apiece.
+        # Spec-decode packing: each request's 1 + K positions share one 64-row
+        # head tile, n_local_heads rows apiece (the SM90 row-mask kernel uses
+        # h_q = 64 and at most 8 slots).
         self._pack_slots = max_decode_query_len(get_current_vllm_config())
         self._pack_spec_decode = (
             envs.VLLM_DSV41_PACK_SPEC_DECODE
             and current_platform.is_device_capability_family(90)
-            and self.padded_heads == 64
             and self._pack_slots > 1
-            and self._pack_slots * self.n_local_heads <= self.padded_heads
+            and self.n_local_heads > 0
+            and self._PACKED_TILE_HEADS % self.n_local_heads == 0
+            and self._PACKED_TILE_HEADS // self.n_local_heads <= 8
+            and self._pack_slots * self.n_local_heads <= self._PACKED_TILE_HEADS
         )
         self._packed_attn_sink: torch.Tensor | None = None
 
@@ -101,32 +105,18 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         # Built on first use so it sees the loaded sink. Tile row r holds head
         # r % n_local_heads; rows past the packed slots stay -inf.
         if self._packed_attn_sink is None:
-            sink = torch.full_like(self.attn_sink, float("-inf"))
+            sink = self.attn_sink.new_full((self._PACKED_TILE_HEADS,), float("-inf"))
             n = self._pack_slots * self.n_local_heads
             sink[:n] = self.attn_sink[: self.n_local_heads].repeat(self._pack_slots)
             self._packed_attn_sink = sink
         return self._packed_attn_sink
-
-    def _get_prefill_num_heads(self) -> int:
-        return (
-            self.n_local_heads
-            if current_platform.is_device_capability_family(90)
-            and self.n_local_heads in (8, 16, 32)
-            else self.padded_heads
-        )
 
     def _o_proj(self, attn_out: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         return dsv41_o_proj(self, attn_out, positions)
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
-        # FP8 decode kernel only supports h_q = 64 or 128.
-        if num_heads > 128:
-            raise ValueError(
-                f"DeepseekV4 FlashMLA does not support {num_heads} heads "
-                "(FP8 decode kernel requires h_q in {64, 128})."
-            )
-        return 64 if num_heads <= 64 else 128
+        return get_sparse_decode_padded_heads(num_heads)
 
     def forward_mqa(
         self,
@@ -187,7 +177,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
         )
         assert swa_metadata is not None
 
-        if self.use_pcp:
+        if swa_metadata.pcp_partitioned:
             num_tokens = (
                 swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
             )
@@ -383,7 +373,7 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 cache[sched_key] = (get_mla_metadata()[0],)
             tile_metadata = cache[sched_key][0]
 
-        q_packed = pack_slot_rows(q, num_decodes, slots, rows, self.padded_heads)
+        q_packed = pack_slot_rows(q, num_decodes, slots, rows, self._PACKED_TILE_HEADS)
         out_packed, _ = flash_mla_with_kvcache(
             q=q_packed,
             k_cache=swa_cache,
@@ -509,11 +499,11 @@ class DeepseekV4FlashMLAAttention(DeepseekV4Attention):
                 out=(combined_indices_out, combined_lens_out),
             )
             flash_mla_sparse_fwd(
-                q=q[query_start:query_end, : self._prefill_num_heads],
+                q=q[query_start:query_end],
                 kv=kv.view(-1, 1, q.shape[-1]),
                 indices=combined_indices.unsqueeze(1),
                 sm_scale=self.scale,
-                attn_sink=self.attn_sink[: self._prefill_num_heads],
+                attn_sink=self.attn_sink,
                 topk_length=combined_lens,
-                out=output[query_start:query_end, : self._prefill_num_heads],
+                out=output[query_start:query_end],
             )
