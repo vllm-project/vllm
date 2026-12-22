@@ -31,6 +31,68 @@ class _MatmulShapeConfig(NamedTuple):
 _BATCH_INVARIANT_MATMUL_TUNED_CONFIGS: dict[
     str, dict[tuple[int, int], _MatmulShapeConfig]
 ] = {
+    # Qwen3.5-4B, BF16, TP=1.
+    "ampere": {
+        (18432, 2560): _MatmulShapeConfig(
+            block_k=64,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 256, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 4, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (2048, _MatmulMConfig(128, 128, 8, 3)),
+            ),
+        ),
+        (12288, 2560): _MatmulShapeConfig(
+            block_k=64,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 128, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 4, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (2048, _MatmulMConfig(128, 128, 8, 3)),
+            ),
+        ),
+        (10240, 2560): _MatmulShapeConfig(
+            block_k=64,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 128, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 4, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (2048, _MatmulMConfig(128, 128, 8, 3)),
+            ),
+        ),
+        (248320, 2560): _MatmulShapeConfig(
+            block_k=64,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 128, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 4, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (2048, _MatmulMConfig(128, 128, 8, 3)),
+            ),
+        ),
+        (2560, 4096): _MatmulShapeConfig(
+            block_k=64,
+            m_buckets=(
+                (4, _MatmulMConfig(16, 64, 8, 5)),
+                (16, _MatmulMConfig(16, 64, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 4, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (2048, _MatmulMConfig(128, 128, 8, 3)),
+            ),
+            split_k=2,
+            m_split=256,
+        ),
+        (2560, 9216): _MatmulShapeConfig(
+            block_k=64,
+            m_buckets=(
+                (16, _MatmulMConfig(16, 64, 4, 5)),
+                (32, _MatmulMConfig(32, 64, 4, 5)),
+                (64, _MatmulMConfig(64, 64, 4, 5)),
+                (2048, _MatmulMConfig(128, 128, 8, 3)),
+            ),
+            split_k=2,
+            m_split=256,
+        ),
+    },
     "ada": {
         (12288, 2048): _MatmulShapeConfig(
             block_k=64,

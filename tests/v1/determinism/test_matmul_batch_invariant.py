@@ -258,7 +258,6 @@ def test_sm80_shape_specific_matmul_config_takes_precedence(
     mock_cuda_capability, monkeypatch
 ):
     mock_cuda_capability(8, 0)
-    # SM80 currently has no shape-specific entries.
     tuned = bi_configs._MatmulShapeConfig(
         block_k=128, m_buckets=((64, bi_configs._MatmulMConfig(32, 128, 8, 3)),)
     )
@@ -277,6 +276,104 @@ def test_sm80_shape_specific_matmul_config_takes_precedence(
             "num_warps": 8,
             "num_stages": 3,
         }
+
+
+_QWEN35_AMPERE_SHAPES = {
+    (18432, 2560): (16, 256, 4, 5),
+    (12288, 2560): (16, 128, 4, 5),
+    (10240, 2560): (16, 128, 4, 5),
+    (248320, 2560): (16, 128, 4, 5),
+    (2560, 4096): (16, 64, 4, 5),
+    (2560, 9216): (16, 64, 4, 5),
+}
+
+
+def test_sm80_qwen35_ampere_matmul_configs(mock_cuda_capability):
+    """Qwen3.5-4B BF16 shapes use tuned small-M tiles and the stock large-M tile."""
+    mock_cuda_capability(8, 0)
+    stock = {
+        "BLOCK_SIZE_M": 128,
+        "BLOCK_SIZE_N": 128,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 8,
+        "num_stages": 3,
+    }
+    generic_m17 = {
+        "BLOCK_SIZE_M": 32,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 5,
+    }
+    generic_m64 = {
+        "BLOCK_SIZE_M": 64,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 4,
+        "num_stages": 5,
+    }
+    for (n, k), (block_m, block_n, warps, stages) in _QWEN35_AMPERE_SHAPES.items():
+        assert bi_configs._get_matmul_config(8, n, k, torch.bfloat16, stock) == {
+            "BLOCK_SIZE_M": block_m,
+            "BLOCK_SIZE_N": block_n,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 8,
+            "num_warps": warps,
+            "num_stages": stages,
+        }
+        assert (
+            bi_configs._get_matmul_config(17, n, k, torch.bfloat16, stock)
+            == generic_m17
+        )
+        assert (
+            bi_configs._get_matmul_config(64, n, k, torch.bfloat16, stock)
+            == generic_m64
+        )
+        assert bi_configs._get_matmul_config(65, n, k, torch.bfloat16, stock) == stock
+    # (2560, 4096) has a dedicated M<=4 bucket.
+    assert bi_configs._get_matmul_config(2, 2560, 4096, torch.bfloat16, stock) == {
+        "BLOCK_SIZE_M": 16,
+        "BLOCK_SIZE_N": 64,
+        "BLOCK_SIZE_K": 64,
+        "GROUP_SIZE_M": 8,
+        "num_warps": 8,
+        "num_stages": 5,
+    }
+    # Fixed split_k across M; two-pass up to m_split=256.
+    for n, k in ((2560, 4096), (2560, 9216)):
+        assert bi_configs._get_matmul_split_k(256, n, k, torch.bfloat16) == (2, True)
+        assert bi_configs._get_matmul_split_k(257, n, k, torch.bfloat16) == (2, False)
+    assert bi_configs._get_matmul_split_k(8, 18432, 2560, torch.bfloat16) == (
+        1,
+        False,
+    )
+
+
+@skip_unsupported
+@pytest.mark.parametrize("m", [1, 16, 17, 64, 65, 256, 257])
+@pytest.mark.parametrize("transpose_b", [False, True], ids=["contiguous", "transposed"])
+@pytest.mark.parametrize("n,k", [(10240, 2560), (2560, 4096), (2560, 9216)])
+def test_sm80_qwen35_matmul_batch_invariance(m, transpose_b, n, k):
+    capability = (
+        current_platform.get_device_capability() if current_platform.is_cuda() else None
+    )
+    if capability != DeviceCapability(8, 0):
+        pytest.skip("Qwen3.5-4B SM80 table only applies to SM80")
+    device = torch.device(DEVICE_TYPE)
+    torch.manual_seed(42)
+    a = torch.rand((m, k), dtype=torch.bfloat16, device=device)
+    if transpose_b:
+        b = torch.rand((n, k), dtype=torch.bfloat16, device=device).t()
+    else:
+        b = torch.rand((k, n), dtype=torch.bfloat16, device=device)
+    single = matmul_batch_invariant(a[:1], b)
+    batch = matmul_batch_invariant(a, b)
+    assert torch.equal(single[0], batch[0])
+    rolled = matmul_batch_invariant(a.roll(m - 1, dims=0).contiguous(), b)
+    assert torch.equal(single[0], rolled[m - 1])
 
 
 @pytest.fixture
