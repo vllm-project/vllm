@@ -244,14 +244,23 @@ def test_auto_without_binary_chooses_python(stub, no_binary, monkeypatch):
 
 
 def test_sagemaker_environment_is_python_only(stub, monkeypatch):
-    stub("auto", TEXT, "unreached")
+    stub("auto", TEXT, SUPPORTED)
     monkeypatch.setenv("SAGEMAKER_ENABLE_STATEFUL_SESSIONS", "true")
     assert resolve_frontend(serve_args()) == FrontendDecision(
         "python", "auto", "sagemaker"
     )
+    for disable_val in ("sagemaker", "all"):
+        assert resolve_frontend(
+            serve_args("--disable-endpoint-plugins", disable_val)
+        ) == FrontendDecision("rust", "auto")
+
     monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
     with pytest.raises(FrontendUnsupported):
         resolve_frontend(serve_args())
+    for disable_val in ("sagemaker", "all"):
+        assert resolve_frontend(
+            serve_args("--disable-endpoint-plugins", disable_val)
+        ) == FrontendDecision("rust", "forced")
 
 
 def entry_point(name: str, dist: str = "my-plugins") -> SimpleNamespace:

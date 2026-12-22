@@ -276,7 +276,7 @@ def _attach_router(
     app.include_router(router)
 
 
-def configure_sagemaker_middlewares(app: FastAPI) -> FastAPI:
+def configure_sagemaker_middlewares(app: FastAPI) -> None:
     """Install SageMaker container-standards middlewares on `app` in place
     without modifying `app.router.routes`.
 
@@ -298,34 +298,21 @@ def configure_sagemaker_middlewares(app: FastAPI) -> FastAPI:
         # Only evict middleware entries whose exact object identity was added
         # by a previous vLLM build_app() call, preserving any middleware
         # registered or replaced directly by customer scripts.
-        for name, prev_info in list(_VLLM_LOADED_SAGEMAKER_MIDDLEWARES.items()):
-            if middleware_registry._middlewares.get(name) is prev_info:
-                middleware_registry._middlewares.pop(name, None)
-        _VLLM_LOADED_SAGEMAKER_MIDDLEWARES.clear()
+        reg_middlewares = getattr(middleware_registry, "_middlewares", None)
+        if isinstance(reg_middlewares, dict):
+            for name, prev_info in list(_VLLM_LOADED_SAGEMAKER_MIDDLEWARES.items()):
+                if reg_middlewares.get(name) is prev_info:
+                    reg_middlewares.pop(name, None)
+            _VLLM_LOADED_SAGEMAKER_MIDDLEWARES.clear()
+            pre_existing = dict(reg_middlewares)
+        else:
+            pre_existing = None
 
-        pre_existing = dict(middleware_registry._middlewares)
         sagemaker_function_loader = SageMakerFunctionLoader.get_function_loader()
         core_load_middlewares(app, sagemaker_function_loader)
-        for name, info in middleware_registry._middlewares.items():
-            if pre_existing.get(name) is not info:
-                _VLLM_LOADED_SAGEMAKER_MIDDLEWARES[name] = info
+        if isinstance(reg_middlewares, dict) and pre_existing is not None:
+            for name, info in reg_middlewares.items():
+                if pre_existing.get(name) is not info:
+                    _VLLM_LOADED_SAGEMAKER_MIDDLEWARES[name] = info
     finally:
         _restore_handler_levels(snapshot)
-    return app
-
-
-def sagemaker_standards_bootstrap(app: FastAPI) -> FastAPI:
-    """Bootstrap the app with the SageMaker hosting standards.
-
-    Handler levels are restored right after the import because importing
-    model_hosting_container_standards may reconfigure root logging, and
-    bootstrap must run with the original levels.
-    """
-    snapshot = _snapshot_handler_levels()
-    try:
-        import model_hosting_container_standards.sagemaker as sagemaker_standards
-
-        app = sagemaker_standards.bootstrap(app)
-    finally:
-        _restore_handler_levels(snapshot)
-    return app

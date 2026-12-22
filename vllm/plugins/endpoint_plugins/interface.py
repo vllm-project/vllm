@@ -202,15 +202,14 @@ class EndpointPlugin(Protocol):
 class SupportsConfigureApp(Protocol):
     """Optional endpoint plugin post-middleware app configuration capability."""
 
-    def configure_app(self, app: FastAPI) -> FastAPI | None:
+    def configure_app(self, app: FastAPI) -> None:
         """Configure `app` in place after core middleware is installed.
 
         Intended for middleware or non-route app configuration. Must modify
-        `app` in place (returning `None` or the same `app` instance) and must
-        not add, remove, or modify routes (register routes in `attach_router`
-        instead). Middleware registered via `app.add_middleware()` wraps core
-        middleware (including CORS and `AuthenticationMiddleware`) and runs
-        before it on incoming requests.
+        `app` in place, return `None`, and not add, remove, or modify routes
+        (register routes in `attach_router` instead). Middleware registered
+        via `app.add_middleware()` wraps core middleware (including CORS and
+        `AuthenticationMiddleware`) and runs before it on incoming requests.
         """
         ...
 
@@ -294,38 +293,17 @@ def reconcile_endpoint_routes(
     return routes
 
 
-def _route_snapshot(
-    app: FastAPI,
-) -> list[tuple[object, ...]]:
-    snapshot: list[tuple[object, ...]] = []
-    for route in app.router.routes:
-        dependant = getattr(route, "dependant", None)
-        dependant_deps = tuple(
-            getattr(dep, "call", dep)
-            for dep in (getattr(dependant, "dependencies", None) or ())
+def _route_snapshot(app: FastAPI) -> list[tuple[object, ...]]:
+    return [
+        (
+            id(route),
+            getattr(route, "path", None),
+            frozenset(getattr(route, "methods", None) or ()),
+            getattr(route, "endpoint", None),
+            getattr(route, "app", None),
         )
-        snapshot.append(
-            (
-                id(route),
-                getattr(route, "path", None),
-                getattr(route, "path_regex", None),
-                frozenset(getattr(route, "methods", None) or ()),
-                getattr(route, "endpoint", None),
-                getattr(route, "app", None),
-                getattr(dependant, "call", None),
-                dependant_deps,
-                tuple(getattr(route, "dependencies", None) or ()),
-                getattr(route, "include_in_schema", None),
-                getattr(route, "status_code", None),
-                getattr(route, "response_model", None),
-                repr(getattr(route, "responses", None)),
-                repr(getattr(route, "openapi_extra", None)),
-                tuple(getattr(route, "tags", None) or ()),
-                getattr(route, "summary", None),
-                getattr(route, "name", None),
-            )
-        )
-    return snapshot
+        for route in app.router.routes
+    ]
 
 
 def attach_endpoint_plugins(
@@ -368,8 +346,8 @@ def configure_endpoint_plugins_app(app: FastAPI) -> None:
     attached endpoint plugins.
 
     `configure_app` is scoped to non-route app configuration (such as
-    middleware). Returning a different `FastAPI` instance raises `TypeError`
-    and mutating `app.router.routes` raises `RuntimeError`.
+    middleware). Returning a non-`None` value raises `TypeError` and mutating
+    `app.router.routes` raises `RuntimeError`.
     """
     for plugin in getattr(app.state, "endpoint_plugins", []):
         if not isinstance(plugin, SupportsConfigureApp):
@@ -379,13 +357,12 @@ def configure_endpoint_plugins_app(app: FastAPI) -> None:
             continue
         routes_before = _route_snapshot(app)
         configured = configure_app(app)
-        if configured is not None and configured is not app:
+        if configured is not None:
             if inspect.iscoroutine(configured):
                 configured.close()
             raise TypeError(
                 f"Endpoint plugin {plugin.name!r} configure_app() must "
-                "configure the FastAPI app in place rather than returning "
-                "a different instance."
+                "configure the FastAPI app in place and return None."
             )
         if _route_snapshot(app) != routes_before:
             raise RuntimeError(

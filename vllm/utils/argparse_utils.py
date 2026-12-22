@@ -678,22 +678,17 @@ class FlexibleArgumentParser(ArgumentParser):
 
         option_actions = (target_parser or self)._option_string_actions
         for key, value in config.items():
-            normalized_key = key.replace("_", "-")
             flag = "--" + key
-            action = option_actions.get(f"--{normalized_key}") or option_actions.get(
-                flag
-            )
             if isinstance(value, bool):
                 if value:
                     processed_args.append(flag)
-                else:
-                    no_key = f"--no-{normalized_key}"
-                    if no_key in option_actions:
-                        processed_args.append(no_key)
-                    elif (raw_no_key := f"--no-{key}") in option_actions:
-                        processed_args.append(raw_no_key)
+                elif (no_key := f"--no-{key}") in self._option_string_actions:
+                    processed_args.append(no_key)
             elif isinstance(value, list):
                 if value:
+                    action = option_actions.get(
+                        f"--{key.replace('_', '-')}"
+                    ) or option_actions.get(flag)
                     if (
                         isinstance(action, argparse._AppendAction)
                         and action.nargs is None

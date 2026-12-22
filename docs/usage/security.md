@@ -253,7 +253,7 @@ The following endpoints **do not require authentication** even when `--api-key` 
 
 **LoRA adapter endpoints (only when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`):**
 
-These SageMaker-compatible routes call the same handlers as the protected `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints, but `--api-key` does not cover them:
+These SageMaker-compatible routes call the same handlers as the protected `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints, but `--api-key` does not cover them (unless omitted via `--disable-endpoint-plugins sagemaker` or `all`):
 
 - `POST /adapters` - Load a LoRA adapter (can alter model behavior)
 - `DELETE /adapters/{adapter_name}` - Unload a LoRA adapter

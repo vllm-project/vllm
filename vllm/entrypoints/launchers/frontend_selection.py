@@ -162,7 +162,15 @@ def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | No
     if facts.supports_transcription:
         return "transcription-model"
     if any(name.startswith("SAGEMAKER_") for name in os.environ):
-        return "sagemaker"
+        from vllm.plugins.endpoint_plugins.interface import (
+            parse_disabled_builtin_endpoint_plugins,
+        )
+
+        disabled = parse_disabled_builtin_endpoint_plugins(
+            getattr(args, "disable_endpoint_plugins", None)
+        )
+        if "sagemaker" not in disabled and "all" not in disabled:
+            return "sagemaker"
     if plugins := _third_party_plugins(ENDPOINT_PLUGINS_GROUP):
         return f"endpoint-plugin: {', '.join(p.name for p in plugins)}"
     if plugins := _third_party_plugins(STAT_LOGGER_PLUGINS_GROUP):

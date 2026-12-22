@@ -33,8 +33,8 @@ class SageMakerEndpointPlugin:
         model_config = getattr(app.state, "model_config", None)
         attach_sagemaker_router(app, supported_tasks, model_config)
 
-    def configure_app(self, app: FastAPI) -> FastAPI:
-        return configure_sagemaker_middlewares(app)
+    def configure_app(self, app: FastAPI) -> None:
+        configure_sagemaker_middlewares(app)
 
     async def init_state(
         self, engine_client: EngineClient | None, state: State, args: Namespace

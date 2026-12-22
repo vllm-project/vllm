@@ -47,6 +47,7 @@ def basic_server_with_lora(request: pytest.FixtureRequest, smollm2_lora_files):
     ]
 
     envs = {
+        "VLLM_USE_RUST_FRONTEND": "0",
         "VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True",
         "SAGEMAKER_ENABLE_STATEFUL_SESSIONS": "True",
     }
