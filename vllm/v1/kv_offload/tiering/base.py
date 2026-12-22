@@ -5,7 +5,7 @@
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
@@ -80,7 +80,6 @@ class TieringOffloadingMetrics:
     PROMOTION_LATENCY = "vllm:kv_offload_tiering_promotion_latency_seconds"
     DEFERRED_RELEASE_CHUNKS = "vllm:kv_offload_tiering_deferred_release_chunks"
     DEFERRED_RELEASE_HOLD = "vllm:kv_offload_tiering_deferred_release_hold_seconds"
-    TIER_READY = "vllm:kv_offload_tiering_tier_ready"
 
 
 class TransferJob(ABC):
@@ -88,25 +87,11 @@ class TransferJob(ABC):
     tier.
     """
 
-    def __init__(
-        self,
-        job_id: JobId,
-        req_context: ReqContext,
-        is_promotion: bool,
-        positions: Mapping[OffloadKey, int],
-        source_tps: np.ndarray | None = None,
-    ):
+    def __init__(self, job_id: JobId, req_context: ReqContext, is_promotion: bool):
         self.job_id = job_id
         self.req_context = req_context
         self.is_promotion = is_promotion
-        # End-token positions may include extra keys or omit some job keys.
-        # Look up each of the job's keys with positions.get(key).
-        self.positions = positions
         self.submit_time = time.monotonic()
-        # Per-key source TP for the primary chunks (aligned with `keys`); 0
-        # means the local canonical layout. Only cross-TP canonical tiers
-        # populate it.
-        self.source_tps = source_tps
 
     @abstractmethod
     def materialize(self) -> bool:
