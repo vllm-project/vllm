@@ -353,11 +353,13 @@ def test_ergo_fused_ep_kernel_support():
 
 @torch.inference_mode()
 def _check_fused_ep(info, vc, cpu_group, activation):
-    from vllm.config import CUDAGraphMode
+    from vllm.config import CUDAGraphMode, LoggingConfig
     from vllm.distributed import get_ep_group
     from vllm.forward_context import set_forward_context
+    from vllm.logger import configure_logging
     from vllm.v1.worker.workspace import init_workspace_manager
 
+    configure_logging(LoggingConfig())
     init_workspace_manager(info.device)
     moe, experts = _load_moe(vc, info.device, info.rank)
     # Each rank sees a different slice. The reference routes all rows to the
@@ -401,7 +403,9 @@ def _check_fused_ep(info, vc, cpu_group, activation):
 @pytest.mark.skipif(not M.on_gfx950(), reason="gfx950 ROCm only")
 @multi_gpu_only(num_gpus=8)
 @pytest.mark.parametrize("activation", [None, "mxfp8"])
-def test_fused_ep_forward_matches_torch(tmp_path, aiter_moe, activation):
+def test_fused_ep_forward_matches_torch(
+    tmp_path, aiter_moe, caplog_mp_spawn, activation
+):
     """Replay DP8/EP8 decode and check both MoE outputs against float64."""
     from tests.kernels.moe.modular_kernel_tools.parallel_utils import (
         parallel_launch_with_config,
@@ -419,4 +423,8 @@ def test_fused_ep_forward_matches_torch(tmp_path, aiter_moe, activation):
         quantization_config={"moe": {"activation": activation}} if activation else None,
         compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"},
     ).create_engine_config()
-    parallel_launch_with_config(8, _check_fused_ep, vc, None, activation)
+    with caplog_mp_spawn("INFO") as logs:
+        parallel_launch_with_config(8, _check_fused_ep, vc, None, activation)
+    assert ("Ergo's flat router for fused EP decode" in logs.text) == (
+        activation == "mxfp8"
+    )

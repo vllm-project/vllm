@@ -48,6 +48,9 @@ from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
+from vllm.model_executor.layers.fused_moe.router.rocm_sigmoid_bias_flat_topk import (
+    sigmoid_bias_flat_topk,
+)
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -81,6 +84,9 @@ from .ops.moe import (
 from .ops.sequence_parallel import sp_reduce_scatter_fp32
 
 logger = init_logger(__name__)
+
+# Largest padded decode batch measured faster with the flat router on gfx950.
+FLAT_ROUTER_MAX_ROWS = 384
 
 
 def fused_ep_prefill_enabled(vllm_config: VllmConfig) -> bool:
@@ -513,6 +519,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             and moe_parallel.dp_size > 1
             and self._fused_ep_supported(vllm_config, config)
         )
+        self._use_flat_router = (
+            self._use_fused_ep
+            and ROUTES.on("ergo_flat_router")
+            and vllm_config.lora_config is None
+        )
         self._fused_ep: FusedEP | None = None
 
     def _fused_ep_supported(self, vllm_config: VllmConfig, config: ErgoConfig) -> bool:
@@ -628,6 +639,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             self._fused_ep = prepare_fused_ep(
                 self.experts.routed_experts, quant, self._fused_ep
             )
+            if self._use_flat_router:
+                # Compile both padding variants before graph capture.
+                logits = self.router_bias.new_zeros((1, self.router_bias.numel()))
+                for padding in (None, logits.new_zeros(1, dtype=torch.bool)):
+                    self._flat_routes(logits, padding)
         run_experts = ROUTES.on("moe_experts")
         run_fused_ep = self.use_fused_ep_prefill and ROUTES.on("moe_fused_ep")
         if not (run_experts or run_fused_ep):
@@ -722,8 +738,29 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         down = self.shared_down_proj
         return down.quant_method.apply(down, self.shared_act_fn(up))
 
+    def _flat_routes(
+        self, router_logits: torch.Tensor, padding: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows = router_logits.shape[0]
+        weights = router_logits.new_empty((rows, self.top_k), dtype=torch.float32)
+        ids = router_logits.new_empty((rows, self.top_k), dtype=torch.int32)
+        sigmoid_bias_flat_topk(
+            router_logits,
+            self.router_bias,
+            weights,
+            ids,
+            need_renorm=True,
+            routed_scaling_factor=self.routed_scaling_factor,
+            padding_mask=padding,
+        )
+        return weights, ids
+
     def _routing(
-        self, x: torch.Tensor, router_logits: torch.Tensor | None = None
+        self,
+        x: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
+        *,
+        rows_hint: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
         """(rows, MXFP8 scales or None for bf16 rows, top-k weights, top-k
         global expert ids) for the amd_kernels expert routes."""
@@ -740,12 +777,23 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 return r.codes, r.scales, r.topk_weights, r.topk_ids
             router_logits, _ = self.gate(x)
         router = self.experts.router
+        is_padding = get_moe_padding_mask(x.shape[0])
+        if (
+            rows_hint is not None
+            and rows_hint <= FLAT_ROUTER_MAX_ROWS
+            and self._use_flat_router
+            and router_logits.dtype == torch.float32
+            and router_logits.is_contiguous()
+            and getattr(router, "capture_fn", None) is None
+        ):
+            logger.info_once("Using Ergo's flat router for fused EP decode graphs.")
+            weights, ids = self._flat_routes(router_logits, is_padding)
+            return x, None, weights, ids
         topk_weights, topk_ids = router.select_experts(
             hidden_states=x,
             router_logits=router_logits,
             topk_indices_dtype=torch.int32,
         )
-        is_padding = get_moe_padding_mask(x.shape[0])
         if is_padding is not None and not router.masks_padding:
             topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
         return x, None, topk_weights, topk_ids
@@ -847,7 +895,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 logger.info_once(
                     "Using amd-kernels fused expert parallelism for Ergo decode."
                 )
-                rows, scales, weights, ids = self._routing(x)
+                rows, scales, weights, ids = self._routing(x, rows_hint=rows_hint)
                 ep = self._fused_ep
                 routed = ep.workspace(
                     rows.contiguous(),
