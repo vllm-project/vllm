@@ -86,16 +86,25 @@ def gdn_groups(layer_types: list[str], ple_layers: set[int]) -> list[list[int]]:
 GFX942_DEVICE = "AMD_Instinct_MI300X"
 
 
+def _device_name() -> str | None:
+    """GPU 0's name as vllm.platforms.rocm gives it (None: amdsmi cannot say)."""
+    from vllm.platforms import current_platform
+
+    try:
+        return current_platform.get_device_name(0)
+    except Exception:
+        return None
+
+
 def launch_arch() -> str | None:
     """The architecture GPU 0 runs the launches as: "gfx950", "gfx942" (an MI300X:
     the split plan with bf16 experts, see the README), or None (unsupported)."""
-    from vllm.platforms import current_platform
     from vllm.platforms.rocm import get_cdna_version
 
     cdna = get_cdna_version()
     if cdna == 4:
         return "gfx950"
-    if cdna == 3 and current_platform.get_device_name(0) == GFX942_DEVICE:
+    if cdna == 3 and _device_name() == GFX942_DEVICE:
         return "gfx942"
     return None
 
@@ -127,7 +136,7 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     else:
         if launch_arch() is None:
             arch = torch.cuda.get_device_properties(0).gcnArchName
-            name = current_platform.get_device_name(0)
+            name = _device_name() or "unknown device"
             reasons.append(f"GPU {arch} {name} (gfx950, or an MI300X, only)")
         cus = torch.cuda.get_device_properties(0).multi_processor_count
         if cus < BLOCKS:
@@ -137,10 +146,7 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     except ImportError:
         reasons.append("FlyDSL is not installed")
     else:
-        # FlyDSL compiles for an overridden architecture (FLYDSL_GPU_ARCH,
-        # HSA_OVERRIDE_GFX_VERSION) or the first GPU it finds: it must be GPU 0's.
-        # Asked only on a GPU the launches take: without a ROCm GPU to find,
-        # FlyDSL's detection raises instead of answering.
+        # FlyDSL's compile target (an override, or the GPU it finds) must be GPU 0's
         if current_platform.is_rocm() and (got := launch_arch()) is not None:
             from .mono.common.arch import target_arch
 

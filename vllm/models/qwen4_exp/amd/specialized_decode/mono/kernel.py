@@ -231,7 +231,7 @@ def build_qwen4_mono_kernel(key: MonoBuild):
     S_ACT = act_stride(KH)  # [S][2560 / KPH] activation rows
     # OP_KS: out_proj / o_proj K parts staged one after the other (og [S][4096 / OP_KS] bf16 in the LDS);
     # OG_BATCH: og polls per round (next to the out_proj weight vectors)
-    # (gfx942: two parts from 5 rows, [S][4096] bf16 rows past 4 do not fit its LDS)
+    # (gfx942: two parts from 5 rows; one part of [S][4096] bf16 rows fits its LDS up to 6)
     OP_1 = 4 if GFX942 else 8  # rows staged in one part
     OP_KS = 1 if NT <= OP_1 else 2
     S_OG = act_stride(GDN_VAL_DIM // OP_KS)
