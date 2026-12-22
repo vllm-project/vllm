@@ -1438,9 +1438,13 @@ def _layer_fast_q(layer, streams, pre, spec: _SpecQ, store: bool):
     return o[0], _pre_from_q(spec, o)
 
 
-def forward_backbone(model, streams: torch.Tensor) -> torch.Tensor:
+def forward_backbone(
+    model, streams: torch.Tensor, aux_hidden_states: list[torch.Tensor]
+) -> torch.Tensor:
     """resid_fast.forward_backbone with the folds."""
-    return _rf.forward_backbone(model, streams, _next_spec_q, _layer_fast_q)
+    return _rf.forward_backbone(
+        model, streams, aux_hidden_states, _next_spec_q, _layer_fast_q
+    )
 
 
 # ----------------------------------------------------------------------------- latent fc2 norm + quant

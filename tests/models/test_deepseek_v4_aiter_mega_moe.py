@@ -39,6 +39,7 @@ def _make_experts(
     swiglu_limit=None,
     fuse_shared_expert=False,
     num_logical_experts=None,
+    top_k=2,
 ):
     monkeypatch.setattr(
         mega_moe_module,
@@ -53,7 +54,7 @@ def _make_experts(
     return DeepseekV4AiterMegaMoEExperts(
         vllm_config,
         num_experts=num_experts,
-        top_k=2,
+        top_k=top_k,
         hidden_size=HIDDEN,
         intermediate_size=intermediate_size,
         swiglu_limit=swiglu_limit,
@@ -468,9 +469,14 @@ def _eplb_reference(ids, l2p, replica_count, num_unpadded, record, num_physical)
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="Requires ROCm")
+# top_k 3 and 6 pad the [BLOCK_M, TOPK_P2] tile like the DSpark draft and target
+# layers of DeepSeek-V4.1-Flash.
+@pytest.mark.parametrize("top_k", [2, 3, 6])
 @pytest.mark.parametrize("fuse_shared_expert", [False, True])
 @pytest.mark.parametrize("record", [False, True])
-def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, record):
+def test_eplb_place_experts_matches_reference(
+    monkeypatch, fuse_shared_expert, record, top_k
+):
     # 384 logical + 16 redundant experts over 8 ranks: 50 routed slots a rank.
     num_logical, num_physical, ep_size, ep_rank = 384, 400, 8, 3
     experts = _make_experts(
@@ -480,6 +486,7 @@ def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, r
         num_experts=num_physical,
         num_logical_experts=num_logical,
         fuse_shared_expert=fuse_shared_expert,
+        top_k=top_k,
     )
     # Logical 0..15 have a second replica in the redundant slots 384..399.
     replica_count = torch.ones(num_logical, dtype=torch.int64, device="cuda")
@@ -495,9 +502,9 @@ def test_eplb_place_experts_matches_reference(monkeypatch, fuse_shared_expert, r
         torch.tensor(num_unpadded, dtype=torch.int32, device="cuda")
     ]
 
-    ids = torch.randint(0, 16, (num_tokens, 2), device="cuda", dtype=torch.int32)
+    ids = torch.randint(0, 16, (num_tokens, top_k), device="cuda", dtype=torch.int32)
     ids[::5, 1] = -1
-    weights = torch.rand(num_tokens, 2, device="cuda")
+    weights = torch.rand(num_tokens, top_k, device="cuda")
     out_weights, out_ids = experts.place_experts(weights, ids)
 
     physical, expected_load = _eplb_reference(

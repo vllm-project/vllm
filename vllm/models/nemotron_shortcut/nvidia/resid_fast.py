@@ -1538,7 +1538,11 @@ def model_supported(model, vllm_config) -> str | None:
 
 
 def forward_backbone(
-    model, streams: torch.Tensor, next_spec=_next_spec, run_layer=_layer_fast
+    model,
+    streams: torch.Tensor,
+    aux_hidden_states: list[torch.Tensor],
+    next_spec=_next_spec,
+    run_layer=_layer_fast,
 ) -> torch.Tensor:
     """All blocks of `model` (a NemotronShortcutTextModel) plus the final
     readout norm."""
@@ -1547,12 +1551,16 @@ def forward_backbone(
     for i, layer in enumerate(layers):
         nxt = layers[i + 1] if i + 1 < len(layers) else None
         spec = next_spec(model, nxt)
+        capture = i + 1 in model.aux_hidden_state_layers
         prefetch = getattr(layer, "_expert_prefetch", None)
         if prefetch is not None:
             torch.ops.vllm.wait_prefetch(streams, prefetch[0])
-        streams, pre = run_layer(layer, streams, pre, spec, store=nxt is not None)
+        streams, pre = run_layer(
+            layer, streams, pre, spec, store=nxt is not None or capture
+        )
         if prefetch is not None:
-            # The last layer stores only the readout, not the residual streams.
             output = streams if nxt is not None else pre[0]
             torch.ops.vllm.start_prefetch(output, prefetch[1])
+        if capture:
+            aux_hidden_states.append(model._read_aux_hidden(streams))
     return pre[0]
