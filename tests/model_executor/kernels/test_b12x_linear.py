@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from vllm.model_executor.kernels.linear import (
-    _LINEAR_BACKEND_KERNEL_MAP,
     _POSSIBLE_FP8_BLOCK_KERNELS,
     _POSSIBLE_FP8_KERNELS,
     _POSSIBLE_MXFP4_KERNELS,
@@ -118,7 +117,7 @@ def test_b12x_backend_registration_priority_and_selection(
 ) -> None:
     import vllm.model_executor.kernels.linear as linear_mod
 
-    assert kernel_cls in _LINEAR_BACKEND_KERNEL_MAP["b12x"]
+    assert kernel_cls.backend == "b12x"
     names = [kernel.__name__ for kernel in kernels]
     assert names.index(before) < names.index(kernel_cls.__name__) < names.index(after)
 

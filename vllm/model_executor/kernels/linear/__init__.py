@@ -7,7 +7,6 @@ subpackages; add new kernels and selectors here too.
 """
 
 import dataclasses
-from collections.abc import Callable
 from typing import Any, TypeVar
 
 import torch
@@ -288,7 +287,6 @@ from vllm.model_executor.layers.quantization.utils.humming import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
-    check_activation_quant_fallback,
     kInt8DynamicTokenAsym,
     kInt8DynamicTokenSym,
     kInt8StaticTensorAsym,
@@ -303,6 +301,10 @@ from vllm.platforms import PlatformEnum, current_platform
 from vllm.scalar_type import scalar_types
 
 logger = init_logger(__name__)
+
+_KernelT = TypeVar("_KernelT", bound=LinearKernel)
+_LinearKernelT = TypeVar("_LinearKernelT", bound=LinearKernel)
+_KernelConfigT = TypeVar("_KernelConfigT", bound=MMLinearLayerConfig)
 
 
 def _get_linear_backend(*, quantization: str) -> str:
@@ -321,9 +323,9 @@ def _get_linear_backend(*, quantization: str) -> str:
 
 
 def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
-    can_implement, reason = is_supported_and_can_implement_kernel(kernel, config, None)
-    if not can_implement:
-        raise ValueError(f"Batch-invariant FP8: {reason}")
+    kernel_cls, failure_reasons = _first_usable_kernel([kernel], config)
+    if kernel_cls is None:
+        raise ValueError(f"Batch-invariant FP8: {failure_reasons[0]}")
     linear_backend = _get_linear_backend(quantization=quantization)
     if linear_backend not in ("auto", "triton"):
         logger.warning_once(
@@ -334,146 +336,13 @@ def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     return kernel
 
 
-# Kernel classes covered by each --linear-backend value.
-_LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
-    "b12x": {
-        B12xFp8BlockLinearKernel,
-        B12xMxFp4LinearKernel,
-        B12xMxfp8LinearKernel,
-        B12xNvFp4LinearKernel,
-        B12xNvFp4W4A16LinearKernel,
-        B12xTensorFp8LinearKernel,
-    },
-    "cutlass": {
-        CutlassInt8LinearKernel,
-        CutlassFp8LinearKernel,
-        CutlassFp8BlockLinearKernel,
-        CutlassW4A8LinearKernel,
-        CutlassNvFp4LinearKernel,
-    },
-    "flashinfer_cutlass": {
-        FlashInferFp8LinearKernel,
-        FlashInferFp8DeepGemmDynamicBlockLinearKernel,
-        FlashInferCutlassMxfp8LinearKernel,
-        FlashInferCutlassNvFp4LinearKernel,
-        FlashInferMxFp4LinearKernel,
-    },
-    "flashinfer_cutedsl": {
-        FlashInferCuteDslNvFp4LinearKernel,
-        FlashInferCuteDslNvFp4W4A16LinearKernel,
-        FlashInferCutedslMxfp8LinearKernel,
-    },
-    "flashinfer_trtllm": {
-        FlashInferTrtllmFp8BlockLinearKernel,
-        FlashInferTrtllmMxfp8LinearKernel,
-        FlashInferTrtllmNvFp4LinearKernel,
-    },
-    "flashinfer_cudnn": {
-        FlashInferCudnnNvFp4LinearKernel,
-    },
-    "flashinfer_b12x": {
-        FlashInferB12xNvFp4LinearKernel,
-    },
-    "humming": {
-        HummingFp8LinearKernel,
-        HummingInt8LinearKernel,
-        HummingLinearKernel,
-        HummingMxfp8LinearKernel,
-        HummingMxFp4LinearKernel,
-        HummingMxFp6LinearKernel,
-        HummingNvFp4LinearKernel,
-    },
-    "marlin": {
-        MarlinFp8LinearKernel,
-        MarlinLinearKernel,
-        MarlinMxfp8LinearKernel,
-        MarlinNvFp4LinearKernel,
-        MarlinMxFp4LinearKernel,
-    },
-    "triton": {
-        TritonInt8LinearKernel,
-        TritonFp8BlockLinearKernel,
-        TritonW4A16LinearKernel,
-    },
-    "deep_gemm": {
-        DeepGemmFp8BlockLinearKernel,
-        DeepGemmMxfp8BmmLinearKernel,
-    },
-    "torch": {
-        PerTensorTorchFp8LinearKernel,
-        ChannelWiseTorchFp8LinearKernel,
-        RowWiseTorchFp8LinearKernel,
-        BlockWiseTorchFp8LinearKernel,
-        TorchW8A16Fp8LinearKernel,
-        TorchInt4W4A16LinearKernel,
-        TorchMxFp4LinearKernel,
-        TorchMxFp8LinearKernel,
-        TorchNvFp4LinearKernel,
-    },
-    "aiter": {
-        AiterInt8LinearKernel,
-        AiterFp8BlockLinearKernel,
-        AiterPerTokenFp8LinearKernel,
-        AiterPreshuffledPerTokenFp8LinearKernel,
-        AiterTritonPerTensorFp8LinearKernel,
-        AiterFlyDSLMxfp8LinearKernel,
-        AiterTritonMxfp8LinearKernel,
-        AiterMxfp4LinearKernel,
-    },
-    "machete": {
-        MacheteLinearKernel,
-    },
-    "fbgemm": {
-        FbgemmNvFp4LinearKernel,
-    },
-    "conch": {
-        ConchLinearKernel,
-    },
-    "flydsl": {
-        Rdna4Mxfp4LinearKernel,
-    },
-    "emulation": {
-        EmulationMxfp8LinearKernel,
-        EmulationNvFp4LinearKernel,
-        EmulationMxfp6LinearKernel,
-        EmulationMxfp4LinearKernel,
-        Rdna4Mxfp4EmulationLinearKernel,
-    },
-    "xpu": {
-        XPUW8A8Fp8LinearKernel,
-        XPUFp8BlockLinearKernel,
-    },
-    "xpu_woq": {
-        XPUW8A16Fp8LinearKernel,
-        XPUFp8W8A16BlockLinearKernel,
-    },
-}
-
-
-def _filter_kernels_by_backend(
-    backend: str,
-    kernels: list[type],
-) -> list[type]:
-    """Prefer matching kernels, falling back to auto by layer type."""
-    backend_kernels = _LINEAR_BACKEND_KERNEL_MAP.get(backend, set())
-    filtered = [kernel for kernel in kernels if kernel in backend_kernels]
-    if not filtered:
-        logger.warning_once(
-            "--linear-backend=%s has no kernel for this linear layer type; "
-            "using automatic selection for that layer type.",
-            backend,
-        )
-        return kernels
-    return filtered
-
-
 def _resolve_backend_kernels(
-    kernels: list[type],
+    kernels: list[type[_LinearKernelT]],
     layer_desc: str,
     *,
     quantization: str,
     compute_capability: int | None = None,
-) -> list[type]:
+) -> list[type[_LinearKernelT]]:
     """Apply device priorities and --linear-backend filtering to a kernel list.
 
     When the requested backend has no kernel for this layer type, fall back
@@ -487,7 +356,7 @@ def _resolve_backend_kernels(
     linear_backend = _get_linear_backend(quantization=quantization)
     if linear_backend == "auto":
         return kernels
-    filtered = _filter_kernels_by_backend(linear_backend, kernels)
+    filtered = [kernel for kernel in kernels if kernel.backend == linear_backend]
     if not filtered:
         logger.warning_once(
             "--linear-backend=%s was requested, but no %s kernel exists for "
@@ -718,67 +587,27 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
     ],
 }
 
-_KernelT = TypeVar("_KernelT", bound=LinearKernel)
-_LinearKernelT = TypeVar("_LinearKernelT", bound=LinearKernel)
-_KernelConfigT = TypeVar("_KernelConfigT", bound=MMLinearLayerConfig)
-
-
-def _check_activation_fallback(
-    kernel: type[LinearKernel], activation_quant_key: QuantKey | None
-) -> str | None:
-    return check_activation_quant_fallback(
-        kernel.__name__,
-        activation_quant_key,
-        kernel.executed_activation_key(activation_quant_key),
-    )
-
-
-def _quant_scheme_check(
-    weight_key: QuantKey, activation_key: QuantKey | None
-) -> Callable[[type[_LinearKernelT]], str | None]:
-    def check(kernel_cls: type[_LinearKernelT]) -> str | None:
-        if kernel_cls._supports_quant_scheme(weight_key, activation_key):
-            return None
-        return f"quantization scheme {weight_key}x{activation_key} not supported"
-
-    return check
-
 
 def _first_usable_kernel(
     kernels: list[type[_LinearKernelT]],
     config: Any,
-    activation_quant_key: QuantKey | None,
-    extra_check: Callable[[type[_LinearKernelT]], str | None] | None = None,
+    weight_quant_key: QuantKey | None = None,
+    activation_quant_key: QuantKey | None = None,
+    compute_capability: int | None = None,
 ) -> tuple[type[_LinearKernelT] | None, list[str]]:
-    """The first kernel in priority order that is enabled, supported, implements
-    `config` and may run `activation_quant_key`, plus why earlier ones were skipped."""
+    """The first kernel in priority order that is enabled and supports the layer,
+    plus why earlier ones were skipped."""
     failure_reasons = []
     for kernel_cls in kernels:
         if kernel_cls.__name__ in envs.VLLM_DISABLED_KERNELS:
-            failure_reasons.append(
-                f" {kernel_cls.__name__} disabled by environment variable"
+            supported, reason = False, "disabled by environment variable"
+        else:
+            supported, reason = kernel_cls.is_supported_config(
+                config, weight_quant_key, activation_quant_key, compute_capability
             )
-            continue
-
-        is_supported, reason = kernel_cls.is_supported()
-        if not is_supported:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        if extra_check is not None and (reason := extra_check(kernel_cls)):
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        can_implement, reason = kernel_cls.can_implement(config)
-        if not can_implement:
-            failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
-            continue
-
-        if reason := _check_activation_fallback(kernel_cls, activation_quant_key):
-            failure_reasons.append(reason)
-            continue
-
-        return kernel_cls, failure_reasons
+        if supported:
+            return kernel_cls, failure_reasons
+        failure_reasons.append(f"{kernel_cls.__name__}: {reason}")
     return None, failure_reasons
 
 
@@ -786,31 +615,6 @@ def _int8_activation_quant_key(config: Int8LinearLayerConfig) -> QuantKey:
     if config.is_static_input_scheme:
         return kInt8StaticTensorSym if config.input_symmetric else kInt8StaticTensorAsym
     return kInt8DynamicTokenSym if config.input_symmetric else kInt8DynamicTokenAsym
-
-
-def is_supported_and_can_implement_kernel(
-    kernel: type[_KernelT], config: _KernelConfigT, compute_capability: int | None
-) -> tuple[bool, str]:
-    if kernel.__name__ in envs.VLLM_DISABLED_KERNELS:
-        return False, f" {kernel.__name__} is disabled by environment variable"
-
-    if compute_capability is None:
-        _cc = current_platform.get_device_capability()
-        if _cc is not None:
-            compute_capability = _cc[0] * 10 + _cc[1]
-
-    is_supported, failure_reason = kernel.is_supported(compute_capability)
-    if not is_supported:
-        return False, f"{kernel.__name__} {failure_reason}."
-
-    can_implement, failure_reason = kernel.can_implement(config)
-    if not can_implement:
-        return (
-            False,
-            f"{kernel.__name__} {failure_reason}.",
-        )
-
-    return True, ""
 
 
 def choose_scaled_mm_linear_kernel(
@@ -847,23 +651,25 @@ def choose_scaled_mm_linear_kernel(
         _KernelT: Chosen kernel.
 
     """
-    failure_reason_list = []
+    if compute_capability is None:
+        _cc = current_platform.get_device_capability()
+        if _cc is not None:
+            compute_capability = _cc.to_int()
 
     if force_kernel is not None:
-        can_implement, failure_reason = is_supported_and_can_implement_kernel(
-            force_kernel, config, compute_capability
+        kernel_cls, failure_reasons = _first_usable_kernel(
+            [force_kernel],
+            config,
+            activation_quant_key=activation_quant_key,
+            compute_capability=compute_capability,
         )
-        if can_implement:
-            failure_reason = (
-                _check_activation_fallback(force_kernel, activation_quant_key) or ""
-            )
-            if not failure_reason:
-                return force_kernel
+        if kernel_cls is not None:
+            return kernel_cls
 
         logger.info_once(
             "Tried to force %s, but the kernel couldn't be implemented: %s",
             force_kernel.__name__,
-            failure_reason,
+            failure_reasons[0],
             scope="global",
         )
 
@@ -877,20 +683,18 @@ def choose_scaled_mm_linear_kernel(
         compute_capability=compute_capability,
     )
 
-    for kernel in platform_kernels:
-        is_supported_and_can_implement, failure_reason = (
-            is_supported_and_can_implement_kernel(kernel, config, compute_capability)
-        )
-        if is_supported_and_can_implement:
-            fallback_reason = _check_activation_fallback(kernel, activation_quant_key)
-            if fallback_reason is None:
-                return kernel
-            failure_reason = fallback_reason
-        failure_reason_list.append(failure_reason)
+    kernel_cls, failure_reasons = _first_usable_kernel(
+        platform_kernels,
+        config,
+        activation_quant_key=activation_quant_key,
+        compute_capability=compute_capability,
+    )
+    if kernel_cls is not None:
+        return kernel_cls
 
     raise ValueError(
         "Failed to find a kernel that can implement the "
-        "FP8 or INT8 linear layer. Reasons: \n" + "\n".join(failure_reason_list)
+        "FP8 or INT8 linear layer. Reasons: \n" + "\n".join(failure_reasons)
     )
 
 
@@ -1111,26 +915,12 @@ def choose_mp_linear_kernel(
             platform_kernels, key=lambda k: not k.supports_batch_invariance()
         )
 
-    failure_reasons = []
-    for kernel in platform_kernels:
-        if kernel.__name__ in envs.VLLM_DISABLED_KERNELS:
-            failure_reasons.append(
-                f" {kernel.__name__} disabled by environment variable"
-            )
-            continue
-        is_supported, failure_reason = kernel.is_supported(compute_capability)
-        if not is_supported:
-            failure_reasons.append(f"{kernel.__name__} {failure_reason}")
-            continue
-
-        can_implement, failure_reason = kernel.can_implement(config)
-        if can_implement:
-            logger.debug_once("Using %s for mixed-precision linear", kernel.__name__)
-            return kernel
-        else:
-            failure_reasons.append(
-                f" {kernel.__name__} cannot implement due to: {failure_reason}"
-            )
+    kernel_cls, failure_reasons = _first_usable_kernel(
+        platform_kernels, config, compute_capability=compute_capability
+    )
+    if kernel_cls is not None:
+        logger.debug_once("Using %s for mixed-precision linear", kernel_cls.__name__)
+        return kernel_cls
 
     raise ValueError(
         "Failed to find a kernel that can implement the "
@@ -1189,10 +979,7 @@ def init_mxfp8_linear_kernel(
     )
 
     kernel_cls, failure_reasons = _first_usable_kernel(
-        possible,
-        config,
-        activation_quant_key,
-        _quant_scheme_check(kMxfp8Static, activation_quant_key),
+        possible, config, kMxfp8Static, activation_quant_key
     )
     if kernel_cls is not None:
         logger.debug_once("Using %s for MXFP8 GEMM", kernel_cls.__name__)
@@ -1283,10 +1070,7 @@ def init_mxfp4_linear_kernel(
         activation_override_is_set=_user_linear_activation_override_is_set(),
     )
     kernel_cls, failure_reasons = _first_usable_kernel(
-        possible,
-        config,
-        activation_quant_key,
-        _quant_scheme_check(kMxfp4Static, activation_quant_key),
+        possible, config, kMxfp4Static, activation_quant_key
     )
     if kernel_cls is not None:
         logger.debug_once("Using %s for MXFP4 GEMM", kernel_cls.__name__)
@@ -1315,23 +1099,15 @@ def init_mxfp6_linear_kernel(
         activation_quant_key=activation_quant_key,
     )
 
-    linear_backend = _get_linear_backend(quantization="mxfp6")
-
     platform = current_platform._enum
-    possible = list(_POSSIBLE_MXFP6_KERNELS.get(platform, []))
-
-    # Apply --linear-backend filtering when set.
-    if linear_backend != "auto":
-        filtered = _filter_kernels_by_backend(linear_backend, possible)
-        if not filtered:
-            raise ValueError(
-                f"--linear-backend={linear_backend} was requested but no "
-                f"'{linear_backend}' kernel exists for MXFP6 layers."
-            )
-        possible = filtered
+    possible = _resolve_backend_kernels(
+        _POSSIBLE_MXFP6_KERNELS.get(platform, []),
+        "MXFP6",
+        quantization="mxfp6",
+    )
 
     kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, activation_quant_key
+        possible, config, weight_quant_key, activation_quant_key
     )
     if kernel_cls is not None:
         logger.debug_once("Using %s for MXFP6 GEMM", kernel_cls.__name__)
@@ -1424,7 +1200,6 @@ def init_nvfp4_linear_kernel(
             f"quantization_config.linear.activation={activation_quant_key} "
             "is not supported on weight-only NVFP4 layers"
         )
-    scheme_check = _quant_scheme_check(kNvfp4Static, activation_quant_key)
 
     config = NvFp4LinearLayerConfig(
         act_dtype=act_dtype,
@@ -1499,7 +1274,7 @@ def init_nvfp4_linear_kernel(
         if use_a16 and force_kernel not in a16_kernels:
             raise ValueError(f"{force_kernel.__name__} does not support W4A16")
         kernel_cls, failure_reasons = _first_usable_kernel(
-            [force_kernel], config, activation_quant_key, scheme_check
+            [force_kernel], config, kNvfp4Static, activation_quant_key
         )
         if kernel_cls is None:
             raise ValueError(
@@ -1524,7 +1299,7 @@ def init_nvfp4_linear_kernel(
 
     kernel_cls: type[NvFp4LinearKernel] | None
     kernel_cls, failure_reasons = _first_usable_kernel(
-        filtered, config, activation_quant_key, scheme_check
+        filtered, config, kNvfp4Static, activation_quant_key
     )
     if (
         kernel_cls is None
@@ -1533,8 +1308,8 @@ def init_nvfp4_linear_kernel(
         and _first_usable_kernel(
             filtered,
             dataclasses.replace(config, partition_weight_shape=None),
+            kNvfp4Static,
             activation_quant_key,
-            scheme_check,
         )[0]
         is not None
     ):
