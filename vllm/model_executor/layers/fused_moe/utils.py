@@ -212,12 +212,12 @@ def count_expert_num_tokens(
     assert topk_ids.dtype.is_signed, "The kernel uses -1 to represent invalid topk_ids"
     # One block can write all bins directly, including for empty inputs.
     n = topk_ids.numel()
-    single = n <= 2048
+    single = n <= 4096
     expert_num_tokens = (torch.empty if single else torch.zeros)(
         num_local_experts, device=topk_ids.device, dtype=torch.int32
     )
 
-    block_size = 2048 if single else 256
+    block_size = 2048 if n <= 2048 else 4096 if single else 256
     grid = 1 if single else triton.cdiv(n, block_size)
     _count_expert_num_tokens[(grid,)](
         topk_ids,
