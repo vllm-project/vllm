@@ -103,8 +103,11 @@ async fn prepares_engine_inputs_like_python_processor() {
                     let values = (key == VISION_GRID_THW_KEY).then(|| {
                         let bytes = tensor.data.as_raw_view().unwrap();
                         bytes
-                            .chunks_exact(8)
-                            .map(|chunk| i64::from_ne_bytes(chunk.try_into().unwrap()))
+                            .as_chunks()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(i64::from_ne_bytes)
                             .collect::<Vec<_>>()
                     });
                     let summary = (&elem.field, tensor.dtype, tensor.shape.clone(), values);

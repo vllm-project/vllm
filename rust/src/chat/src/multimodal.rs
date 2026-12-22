@@ -3851,8 +3851,10 @@ mod tests {
                 .as_raw_view()
                 .unwrap()
                 .as_ref()
-                .chunks_exact(4)
-                .all(|bytes| (min..=max).contains(&f32::from_ne_bytes(bytes.try_into().unwrap())))
+                .as_chunks()
+                .0
+                .iter()
+                .all(|&bytes| (min..=max).contains(&f32::from_ne_bytes(bytes)))
         );
         let grid = &data["image_grid_thw"];
         assert!(matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu));

@@ -161,7 +161,7 @@ impl Hy4VLSpec {
             Some(ModelSpecificValue::IntTensor { data, shape })
                 if shape.len() == 2 && shape[1] == 3 && data.len() == shape[0] * 3 =>
             {
-                Ok(data.chunks_exact(3).map(|row| [row[0], row[1], row[2]]).collect())
+                Ok(data.as_chunks().0.to_vec())
             }
             _ => Err(ModelRegistryError::InvalidPreprocessedField {
                 field: key.to_string(),

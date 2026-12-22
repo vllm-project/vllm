@@ -590,8 +590,11 @@ mod tests {
             .data
             .as_raw_view()
             .unwrap()
-            .chunks_exact(8)
-            .map(|chunk| i64::from_ne_bytes(chunk.try_into().unwrap()))
+            .as_chunks()
+            .0
+            .iter()
+            .copied()
+            .map(i64::from_ne_bytes)
             .collect::<Vec<_>>();
         assert_eq!(indices, [0, 30, 60, 90]);
 

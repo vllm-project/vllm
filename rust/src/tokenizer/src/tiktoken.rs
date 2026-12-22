@@ -677,7 +677,7 @@ mod tests {
         for backend in backends {
             let ids = backend.encode("你!", false).unwrap();
             let bytes = ids.iter().map(|&id| backend.token_bytes(id).unwrap()).collect::<Vec<_>>();
-            assert_eq!(bytes, [[0xe4], [0xbd], [0xa0], [b'!']]);
+            assert_eq!(bytes, [[0xe4], [0xbd], [0xa0], *b"!"]);
             for (&id, bytes) in ids.iter().zip(&bytes) {
                 assert_eq!(
                     backend.decode(&[id], false).unwrap(),

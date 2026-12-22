@@ -66,7 +66,7 @@ impl Admission {
         // never exceed the limit together.
         let max_reqs = self.limits.max_num_queued_reqs;
         (counters.requests)
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |requests| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |requests| {
                 let requests = requests + n;
                 max_reqs.is_none_or(|max| requests <= max).then_some(requests)
             })

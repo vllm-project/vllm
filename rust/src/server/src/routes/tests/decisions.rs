@@ -9,7 +9,6 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use serde_json::json;
 use serial_test::serial;
-use tower::Service as _;
 
 use super::*;
 use crate::routes::decisions::NextTokenReads;
