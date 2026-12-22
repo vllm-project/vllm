@@ -19,7 +19,11 @@ import torch.nn as nn
 from torch.distributed import ReduceOp
 
 import vllm.envs as envs
+from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+from vllm.compilation.cuda_graph import CUDAGraphWrapper
+from vllm.compilation.wrapper import reset_compile_wrapper
 from vllm.config import (
+    CacheConfig,
     CUDAGraphMode,
     VllmConfig,
     set_current_vllm_config,
@@ -136,6 +140,7 @@ from vllm.v1.worker.extensible_kv_cache import (
     pad_kv_cache_segments,
     registers_kv_cache_memory,
 )
+from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
 from vllm.v1.worker.iteration_timing import (
     finish_iteration_timing,
     make_iteration_timer,
@@ -176,6 +181,16 @@ def _min_across_ranks(value: int) -> int:
     """Minimum of value over the world group: every rank of this engine and of
     those that run in lockstep with it (MoE data parallel, external launcher)."""
     return all_reduce_int(get_world_group().cpu_group, value)
+
+
+def _refuse_extensible_kv_cache(cache_config: CacheConfig) -> None:
+    # Warm-up shrinks an extensible KV cache to re-measure free memory, and only
+    # startup grows it back.
+    if cache_config.enable_extensible_kv_cache:
+        raise RuntimeError(
+            "Re-capturing CUDA graphs does not support the extensible KV cache; "
+            "start vLLM with --no-enable-extensible-kv-cache."
+        )
 
 
 def _num_workspace_lanes(vllm_config: VllmConfig) -> int:
@@ -1175,6 +1190,75 @@ class Worker(WorkerBase):
             # Capture profiled step costs with only a block or two committed,
             # so their KV reads hit L2; profile again against the final cache.
             self.model_runner.profile_adaptive_verification()
+
+    def release_cuda_graphs(self) -> None:
+        """Release captured CUDA graphs and reset compiled code.
+
+        A runtime change that invalidates captured graphs — a kernel swap, an
+        elastic-EP reshuffle — starts here; `recapture_cuda_graphs` re-records
+        them. Both raise `RuntimeError` while the extensible KV cache is on.
+        """
+        _refuse_extensible_kv_cache(self.cache_config)
+        runner = self.model_runner
+        manager = runner.cudagraph_manager
+        if manager is not None:
+            manager.release_graphs()
+        speculator = runner.speculator
+        for attr in vars(speculator).values() if speculator else ():
+            if isinstance(attr, CudaGraphManager):
+                attr.release_graphs()
+        # Clear every wrapper too: compiled modules that reset_compile_wrapper
+        # misses (e.g. a VLM's language_model) still hold piecewise graphs.
+        CUDAGraphWrapper.clear_all_graphs()
+        BreakableCUDAGraphWrapper.clear_all_graphs()
+
+        torch.compiler.reset()
+        with set_current_vllm_config(self.vllm_config):
+            reset_compile_wrapper(runner.get_model())
+            if draft_model := getattr(speculator, "model", None):
+                reset_compile_wrapper(draft_model)
+
+        gc.collect()
+        torch.accelerator.synchronize()
+        torch.accelerator.empty_cache()
+
+        # Libraries may keep capture-time tensors alive after their graphs are
+        # released (e.g. FlyDSL retains the last launch's DLPack arguments), so
+        # the old pool cannot be erased. Re-capturing into that pool trips the
+        # allocator's "use_count > 0" assert; capture into a fresh one instead.
+        platform_cls = type(current_platform)
+        if platform_cls._global_graph_pool is None:
+            return
+        new_pool = current_platform.graph_pool_handle()
+        platform_cls._global_graph_pool = new_pool
+        managers = [manager] + [
+            attr
+            for attr in (vars(speculator).values() if speculator else ())
+            if isinstance(attr, CudaGraphManager)
+        ]
+        for m in managers:
+            if m is not None and m.pool is not None:
+                m.pool = new_pool
+        for wrapper in (
+            *CUDAGraphWrapper._all_instances,
+            *BreakableCUDAGraphWrapper._all_instances,
+        ):
+            wrapper.graph_pool = new_pool
+
+    def recapture_cuda_graphs(self) -> None:
+        """Warm eagerly and re-capture the graphs a `release_cuda_graphs` dropped."""
+        _refuse_extensible_kv_cache(self.cache_config)
+        # Capture adds workspace per capture stream (e.g. Marlin's locks), then
+        # locks it again, as at startup.
+        current_workspace_manager().unlock()
+        with preserve_serving_state(self.model_runner):
+            self.model_runner._dummy_run(
+                self.model_runner.max_num_tokens,
+                is_profile=True,
+                skip_eplb=True,
+                randomize_inputs=self.randomize_dummy_inputs,
+            )
+            self.compile_or_warm_up_model()
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
