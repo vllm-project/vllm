@@ -386,13 +386,18 @@ def test_failed_store_is_dropped_and_still_completes():
     assert meta.failed_jobs == {11}
 
 
-def test_failed_load_fails_its_request():
+@pytest.mark.parametrize(
+    "manager_name", ["FullAttentionManager", "SinkFullAttentionManager"]
+)
+def test_failed_load_fails_its_request(manager_name: str):
     """A failed load leaves undefined KV in its destination blocks.
 
     The request is reported as finished, per the base contract, and as failed,
     which the scheduler handles for any number of KV cache groups.
     """
-    worker, _ = _make_worker(_kv_cache_config(1))
+    from vllm.v1.core import single_type_kv_cache_manager as managers
+
+    worker, _ = _make_worker(_kv_cache_config(1, getattr(managers, manager_name)))
     worker.start_kv_transfers(_load_metadata(12))
     worker.worker.get_finished.return_value = _failed(12)
 
@@ -1234,6 +1239,7 @@ def test_block_error_recovery_requires_one_full_attention_group():
         FullAttentionManager,
         MambaManager,
         RSWAManager,
+        SinkFullAttentionManager,
         SlidingWindowManager,
     )
 
@@ -1246,6 +1252,12 @@ def test_block_error_recovery_requires_one_full_attention_group():
 
     assert _supports_block_error_recovery(
         config(FullAttentionManager, FullAttentionManager.Params())
+    )
+    assert _supports_block_error_recovery(
+        config(
+            SinkFullAttentionManager,
+            SinkFullAttentionManager.Params(sink_len=32),
+        )
     )
     assert not _supports_block_error_recovery(
         config(SlidingWindowManager, SlidingWindowManager.Params(sliding_window=32))
