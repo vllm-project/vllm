@@ -10,6 +10,7 @@ use llm_multimodal::{
 };
 
 use super::MmModality;
+use super::plan::ImagePlannerFactory;
 
 /// Checkpoint lookups the model specs make, as `llm-multimodal` makes them
 /// for its own specs.
@@ -56,6 +57,8 @@ pub struct MultimodalRegistry {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, by checkpoint `model_type`.
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
+    /// Spec name → the factory of its image planner.
+    image_planners: HashMap<&'static str, ImagePlannerFactory>,
 }
 
 impl MultimodalRegistry {
@@ -89,6 +92,23 @@ impl MultimodalRegistry {
         (self.default_item_limits.entry(model_type.to_string()).or_default())
             .insert(modality, limit);
         self
+    }
+
+    /// Plan the images of models resolving to the spec named `spec_name` with
+    /// planners `factory` builds, which lets the frontend expand their
+    /// placeholders without decoding pixels.
+    pub(crate) fn register_image_planner(
+        &mut self,
+        spec_name: &'static str,
+        factory: ImagePlannerFactory,
+    ) -> &mut Self {
+        self.image_planners.insert(spec_name, factory);
+        self
+    }
+
+    /// The image planner factory of the spec named `spec_name`, if any.
+    pub(crate) fn image_planner(&self, spec_name: &str) -> Option<ImagePlannerFactory> {
+        self.image_planners.get(spec_name).copied()
     }
 
     /// Resolve the model processor spec for one loaded model: a registered
@@ -156,6 +176,12 @@ impl MultimodalRegistry {
             }
         }
         names
+    }
+
+    /// Names of every spec with a registered image planner.
+    #[cfg(test)]
+    pub(crate) fn image_planner_spec_names(&self) -> Vec<&'static str> {
+        self.image_planners.keys().copied().collect()
     }
 }
 

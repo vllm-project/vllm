@@ -8,11 +8,12 @@
 //! `llm-multimodal` registry. Once `llm-multimodal` supports a model, delete
 //! its entry in the same change that bumps the dependency.
 //!
-//! The default item limits hold vLLM's own per-model serving defaults, which
-//! stay here whichever crate provides the spec.
+//! The default item limits and image planners hold vLLM's own per-model
+//! serving facts, which stay here whichever crate provides the spec.
 
 use llm_multimodal::PreProcessorConfig;
 
+use super::plan::TokenCountPlanner;
 use super::{MmModality, MultimodalRegistry};
 
 mod hy_v4_vl;
@@ -20,8 +21,8 @@ mod inkling2;
 mod muse_spark;
 mod step3_vl;
 
-/// Register the built-in multimodal specs, model type aliases, and default
-/// item limits.
+/// Register the built-in multimodal specs, model type aliases, image planners,
+/// and default item limits.
 pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     // Specs for models that `llm-multimodal` does not have yet, one model per
     // submodule.
@@ -39,6 +40,29 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
         // Qwen2.5-VL ships Qwen2-VL's preprocessing unchanged; the vision
         // differences are model-side.
         .alias_model_type("qwen2_5_vl", "qwen2_vl");
+
+    // Image layouts that follow from the processor's token count per image
+    // size, verified against full preprocessing by the registry parity test.
+    for spec_name in [
+        "deepseek_v41",
+        "gemma4",
+        "glm53_flash",
+        "hy_v4_vl",
+        "inkling",
+        "inkling2",
+        "kimi_k25",
+        "llava",
+        "llava_next",
+        "minimax_m3",
+        "muse_spark",
+        "phi3_v",
+        "qwen3_omni",
+        "qwen3_vl",
+        "qwen_vl",
+    ] {
+        registry.register_image_planner(spec_name, TokenCountPlanner::height_width);
+    }
+    registry.register_image_planner("kimi_k3", TokenCountPlanner::width_height);
 
     // The video limit of Python's `Qwen3VLProcessingInfo`, for the model types
     // it serves.

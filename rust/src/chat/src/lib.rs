@@ -225,6 +225,7 @@ impl ChatRequestProcessor {
                     request,
                     rendered,
                     self.backend.multimodal_model_info(),
+                    self.max_model_len,
                 )
                 .await?;
                 Ok((prompt, None, raw_items))
