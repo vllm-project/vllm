@@ -56,9 +56,11 @@ from vllm.model_executor.utils import copy_weight_
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import hf_api, hf_fs
+from vllm.transformers_utils.utils import parse_safetensors_file_metadata
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.file_utils import atomic_writer as atomic_writer
 from vllm.utils.import_utils import PlaceholderModule
+from vllm.utils.mem_constants import GiB_bytes
 
 try:
     from runai_model_streamer import SafetensorsStreamer
@@ -1326,6 +1328,9 @@ def runai_safetensors_weights_iterator(
             yield name, tensor if owned else tensor.clone()
 
 
+_FASTSAFETENSORS_CHUNK_BYTES = 5 * GiB_bytes
+
+
 @contextmanager
 def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None]:
     # Single-rank loading needs no collectives. Other pipeline stages do not
@@ -1371,6 +1376,17 @@ def fastsafetensors_weights_iterator(
     nogds = world_size > 1
 
     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
+    # Tensors cannot be split, so a chunk must hold the largest one. Ranks must agree
+    # on the chunks they broadcast, so the size depends only on the checkpoint.
+    max_batch_bytes = max(
+        _FASTSAFETENSORS_CHUNK_BYTES,
+        *(
+            info["data_offsets"][1] - info["data_offsets"][0]
+            for path in hf_weights_files
+            for name, info in parse_safetensors_file_metadata(path).items()
+            if name != "__metadata__"
+        ),
+    )
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
 
     def _make_loader(nogds: bool) -> "ParallelLoader":
@@ -1381,6 +1397,7 @@ def fastsafetensors_weights_iterator(
             use_tqdm_on_load=tqdm_enabled,
             device=str(device),
             nogds=nogds,
+            max_batch_bytes=max_batch_bytes,
         )
 
     # GDS can fail either at construction or lazily inside the producer
