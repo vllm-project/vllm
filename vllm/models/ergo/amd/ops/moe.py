@@ -405,24 +405,35 @@ class AkrExperts:
             getattr(kernel, n, None) == getattr(RP, n) for n in layout
         )
 
+    def _wrap(self, tensors: dict[str, torch.Tensor]) -> Any:
+        """The route's weights on `tensors` (`ErgoMoE.routed_expert_tensors`),
+        which hold copies of their bytes: w2 stays in the layout it has."""
+        from amd_kernels.moe import relu2_norm_expert_weights
+
+        w = self.weights
+        layout = {"w2_rows": True} if getattr(w, "w2_rows", False) else {}
+        return relu2_norm_expert_weights(
+            tensors["w13"].view(torch.uint8).view(-1, *w.w1.shape[1:]),
+            tensors["w13s"],
+            tensors["w2"].view(torch.uint8).view(-1, *w.w2.shape[1:]),
+            tensors["w2s"],
+            self.top_k,
+            shuffled=True,
+            **layout,
+        )
+
+    def storage_moved(self, tensors: dict[str, torch.Tensor]) -> None:
+        """The rank's experts moved to `tensors`."""
+        self.weights, self.norm_scale = self._wrap(tensors), tensors["enorm"]
+
     def attach_ring(self, pool: Any, layer: int) -> None:
         """Run MoE layer `layer`'s experts on the ring placement of `pool`
         (`mono.ring.RingPool`), whose allocation backs the routed-expert
         tensors: the rank's experts, then its copy slots."""
-        from amd_kernels.moe import relu2_norm_expert_weights
-
         assert self.offset == pool.rank * pool.block, (self.offset, pool.rank)
-        ext, n = pool.ext[layer], pool.block + pool.slots
-        w = self.weights
-        self.ring_weights = relu2_norm_expert_weights(
-            ext["w13"].view(torch.uint8).view(n, *w.w1.shape[1:]),
-            ext["w13s"],
-            ext["w2"].view(torch.uint8).view(n, *w.w2.shape[1:]),
-            ext["w2s"],
-            self.top_k,
-            shuffled=True,
-        )
-        self.ring_norm = ext["enorm"].view(n, -1)
+        ext = pool.ext[layer]
+        self.ring_weights = self._wrap(ext)
+        self.ring_norm = ext["enorm"].view(pool.block + pool.slots, -1)
         self.ring, self.ring_layer = pool, layer
         self.ring_tables = _full_ring_tables(pool) if pool.static else pool.tables
 
