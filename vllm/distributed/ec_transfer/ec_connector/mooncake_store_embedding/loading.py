@@ -45,7 +45,7 @@ class _Read:
     releases: dict[str, Callable[[bool], None]] = field(default_factory=dict)
 
 
-class EncoderCacheAllocator:
+class StoreLoadReservation:
     """Reserve through the core manager; keep an I/O pin across cancellation."""
 
     def __init__(self, manager: EncoderCacheManager) -> None:

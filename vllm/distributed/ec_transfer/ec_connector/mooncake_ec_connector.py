@@ -116,9 +116,9 @@ class ECMooncakeConnector(ECConnectorBase):
         assert self._scheduler is not None
         self._scheduler.bind_encoder_cache_query(query)
 
-    def bind_encoder_cache_allocator(self, manager: Any) -> None:
+    def bind_store_load_reservation(self, manager: Any) -> None:
         assert self._scheduler is not None
-        self._scheduler.bind_encoder_cache_allocator(manager)
+        self._scheduler.bind_store_load_reservation(manager)
 
     def update_state_after_free(self, request: Request, index: int) -> None:
         assert self._scheduler is not None
