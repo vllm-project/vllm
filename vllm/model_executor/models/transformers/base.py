@@ -152,8 +152,7 @@ FULL_ATTENTION_UP_TO = {
     "chunked_attention": "attention_chunk_size",
     "indexed_attention": "index_topk",
 }
-"""Transformers `layer_types` -> the config field with the number of tokens up to which
-they are the same as full attention."""
+"""Layer type -> config field with the length up to which it equals full attention."""
 
 
 class PPMissingScalar(PPMissingLayer):

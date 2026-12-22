@@ -977,8 +977,7 @@ def test_attention_dispatch_is_required():
     ],
 )
 def test_unsupported_layer_type_is_rejected(layer_type: str, fields: dict[str, int]):
-    """Layer types vLLM would run as full attention are only accepted up to the
-    context length at which they are the same as full attention."""
+    """Such a layer is only accepted up to the length where it equals full attention."""
     model = MagicMock(
         text_config=SimpleNamespace(layer_types=[layer_type], **fields),
         attention_fusers={0: ("self_attn", MagicMock())},
