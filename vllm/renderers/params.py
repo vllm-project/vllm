@@ -8,7 +8,6 @@ import vllm.envs as envs
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
 from vllm.logger import init_logger
-from vllm.multimodal.media.connector import merge_media_io_kwargs
 from vllm.tokenizers import TokenizerLike
 from vllm.utils.import_utils import LazyLoader
 
@@ -28,6 +27,8 @@ _S = TypeVar("_S", list[int], "torch.Tensor")
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
+_UNSET_VALUES = (None, "auto")
+
 # Prompt keys whose entry i describes token i of the prompt, so they must be
 # reduced with the same slice as the prompt tokens themselves. Anything added
 # here is truncated by `TokenizeParams.apply_post_tokenization`.
@@ -40,30 +41,32 @@ _PARALLEL_TO_PROMPT_TOKENS = (
 )
 
 
-def merge_kwargs(
-    defaults: dict[str, Any] | None,
-    overrides: dict[str, Any] | None,
+def filter_unset_kwargs(
+    kwargs: dict[str, Any] | None,
     /,
     *,
-    unset_values: tuple[object, ...] = (None, "auto"),
-    keep_unset_without_default: bool = False,
+    unset_values: tuple[object, ...] = _UNSET_VALUES,
 ) -> dict[str, Any]:
-    """Merge overrides, optionally keeping unset values for keys without defaults."""
-    if defaults is None:
-        defaults = {}
-    if overrides is None:
-        overrides = {}
-
-    return defaults | {
+    return {
         key: value
-        for key, value in overrides.items()
-        if (keep_unset_without_default and key not in defaults)
-        or not any(
+        for key, value in (kwargs or {}).items()
+        if not any(
             value is unset
             or (isinstance(value, str) and isinstance(unset, str) and value == unset)
             for unset in unset_values
         )
     }
+
+
+def merge_kwargs(
+    defaults: dict[str, Any] | None,
+    overrides: dict[str, Any] | None,
+    /,
+    *,
+    unset_values: tuple[object, ...] = _UNSET_VALUES,
+) -> dict[str, Any]:
+    """Merge overrides into defaults, ignoring unset values in overrides only."""
+    return (defaults or {}) | filter_unset_kwargs(overrides, unset_values=unset_values)
 
 
 def map_reasoning_effort(
@@ -102,7 +105,7 @@ def recursively_merge_kwargs(
     overrides: dict[str, Any] | None,
     /,
     *,
-    unset_values: tuple[object, ...] = (None, "auto"),
+    unset_values: tuple[object, ...] = _UNSET_VALUES,
 ) -> dict[str, Any]:
     if defaults is None:
         defaults = {}
@@ -126,7 +129,7 @@ def recursively_merge_kwargs(
 
 
 @dataclass(frozen=True, slots=True)
-class ChatParams:
+class _BaseChatParams:
     """Configuration to control how to parse chat messages."""
 
     chat_template: str | None = None
@@ -134,9 +137,6 @@ class ChatParams:
 
     chat_template_content_format: "ChatTemplateContentFormatOption" = "auto"
     """The format of the chat template."""
-
-    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
-    """The kwargs to pass to the chat template."""
 
     media_io_kwargs: dict[str, dict[str, Any]] | None = None
     """Per-modality kwargs for media I/O (loading/decoding images, videos, etc.)."""
@@ -153,36 +153,24 @@ class ChatParams:
     response_format: Any | None = None
     """Request-level response format for renderers that need API metadata."""
 
+
+@dataclass(frozen=True, slots=True)
+class RawChatParams(_BaseChatParams):
+    """Request parameters before applying renderer defaults."""
+
+    chat_template_kwargs: dict[str, Any] | None = None
+    """Template kwargs supplied by the request."""
+
     reasoning_effort: str | None = None
     """Raw request-level reasoning effort, resolved before rendering."""
 
-    def with_defaults(
-        self,
-        default_chat_template_kwargs: dict[str, Any] | None = None,
-        default_media_io_kwargs: dict[str, dict[str, Any]] | None = None,
-        default_mm_processor_kwargs: dict[str, Any] | None = None,
-    ):
-        if (
-            not default_chat_template_kwargs
-            and not default_media_io_kwargs
-            and not default_mm_processor_kwargs
-        ):
-            return self
 
-        return replace(
-            self,
-            chat_template_kwargs=merge_kwargs(
-                default_chat_template_kwargs, self.chat_template_kwargs
-            ),
-            media_io_kwargs=merge_media_io_kwargs(
-                default_media_io_kwargs,
-                self.media_io_kwargs,
-            ),
-            mm_processor_kwargs=recursively_merge_kwargs(
-                default_mm_processor_kwargs,
-                self.mm_processor_kwargs,
-            ),
-        )
+@dataclass(frozen=True, slots=True)
+class ChatParams(_BaseChatParams):
+    """Effective chat parameters without injecting defaults into template kwargs."""
+
+    chat_template_kwargs: dict[str, Any] = field(default_factory=dict)
+    """The kwargs to pass to the chat template."""
 
     def get_apply_chat_template_kwargs(self) -> dict[str, Any]:
         """The arguments to pass to `tokenizer.apply_chat_template`."""
@@ -193,6 +181,14 @@ class ChatParams:
         )
         kwargs["return_dict"] = False
         return kwargs
+
+    @property
+    def add_generation_prompt(self) -> bool:
+        return bool(self.chat_template_kwargs.get("add_generation_prompt", True))
+
+    @property
+    def continue_final_message(self) -> bool:
+        return bool(self.chat_template_kwargs.get("continue_final_message", False))
 
 
 @dataclass(frozen=True, slots=True)
