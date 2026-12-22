@@ -552,8 +552,7 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             else kv_cache_spec.dtype
         )
         index_kpool = int(getattr(hf_config, "index_kpool", 1) or 1)
-        # Without pooling the buffer is exactly as wide as the longest selection, which
-        # is more than `index_topk` if the layers also attend a sliding window
+        # Without pooling, the buffer's width includes the layers' sliding window
         index_topk = (
             topk_indices_buffer.shape[1]
             if index_kpool == 1

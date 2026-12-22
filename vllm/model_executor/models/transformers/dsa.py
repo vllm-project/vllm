@@ -65,8 +65,7 @@ direct_register_custom_op(
 def append_window(
     topk_indices: torch.Tensor, out: torch.Tensor, k_cache_name: LayerNameType
 ) -> None:
-    """Write each token's row of `topk_indices` to `out`, followed by the keys in the
-    token's sliding window. -1 marks an unused slot."""
+    """Write each token's top-k and then its sliding window to `out` (-1: unused)."""
     attn_metadata = get_forward_context().attn_metadata
     if not isinstance(attn_metadata, dict):
         return  # Memory profiling run
@@ -95,16 +94,14 @@ class IndexerBackend(DeepseekV32IndexerBackend):
 
 
 class IndexerCache(KimiK3IndexerCache):
-    """Writes its keys at slots from the block table, so a packed KV cache can split a
-    larger block, which other layers may need, into the ones the kernels take."""
+    """Gets its slots from the block table, so packed larger blocks can be split."""
 
     def get_attn_backend(self) -> type[IndexerBackend]:
         return IndexerBackend
 
 
 class TopkBuffers:
-    """The top-k buffers a model's DSA layers share. Each indexer overwrites them for
-    its own layer and the ones after it."""
+    """Top-k buffers all DSA layers share. Each indexer overwrites the last one's."""
 
     def __init__(
         self,
@@ -170,8 +167,7 @@ class TopkSelector(nn.Module):
         self.scaling = selector.softmax_scale * selector.n_heads**-0.5
         self.window = buffers.window
         self.topk_indices_buffer = buffers.attention_input
-        # `IndexerCache` needs its KV cache group's slot mapping. PCP splits that over
-        # the ranks, and the group that HiSparse gives the keys has none.
+        # `IndexerCache` needs a slot mapping, which PCP splits and HiSparse lacks
         own_slots = (
             vllm_config.parallel_config.prefill_context_parallel_size == 1
             and vllm_config.attention_config.hisparse_config is None
@@ -213,9 +209,8 @@ class TopkSelector(nn.Module):
         )
         # Fold the per-head query scale into the head weights
         weights = weights.float() * query_scale.view(weights.shape) * self.scaling
-        # Keys are quantized as they are written to the indexer cache, by a kernel
-        # that misreads any other dtype than bf16. The first argument only provides
-        # the number of tokens and the device.
+        # The first argument only provides the number of tokens and the device. The
+        # kernel that caches the keys misreads any other dtype than bf16.
         topk_indices = self.sparse_attn_indexer(
             key, query_fp8.view(query.shape), key.bfloat16(), weights
         )
@@ -225,6 +220,5 @@ class TopkSelector(nn.Module):
                 self.topk_indices_buffer,
                 _encode_layer_name(self.sparse_attn_indexer.k_cache.prefix),
             )
-        # The attention layers read the buffer. No rows, because Transformers builds a
-        # `[num_tokens, num_tokens]` mask from the ones it gets.
+        # No rows, or Transformers would build a `[num_tokens, num_tokens]` mask
         return topk_indices.new_empty((1, 0, topk_indices.shape[1]))
