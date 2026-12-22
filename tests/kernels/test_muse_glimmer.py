@@ -8,6 +8,7 @@ import torch
 
 from vllm.models.muse_glimmer.common.kernels import (
     apply_packed_gate,
+    fused_sandwich_norm,
     fused_weightless_qk_norm_rope,
     scale_and_soft_cap,
 )
@@ -96,27 +97,27 @@ def test_scale_and_soft_cap_preserves_fp32_head():
     not current_platform.is_cuda_alike(), reason="requires CUDA or ROCm"
 )
 @pytest.mark.parametrize("rows", [0, 1, 33, 512])
-def test_muse_sandwich_norm_rounding(rows: int) -> None:
-    from vllm.models.muse_glimmer.common.kernels import (
-        fused_sandwich_norm,
-    )
-
+def test_muse_sandwich_norm(rows: int) -> None:
     def norm(t, weight, eps):
         t = t.float()
         scale = torch.rsqrt(t.square().mean(-1, keepdim=True) + eps)
-        return (t * scale * (1.0 + weight.float())).bfloat16()
+        return t * scale * (1.0 + weight.float())
 
-    torch.manual_seed(1064)
+    set_random_seed(1064)
     width = 6656
-    # Non-contiguous input and a zero row exercise strides and masking.
-    x, residual = torch.randn(
-        rows, width, 2, device="cuda", dtype=torch.bfloat16
-    ).unbind(-1)
-    x[:1].zero_()
-    post, pre = torch.randn(2, width, device="cuda", dtype=torch.bfloat16)
+    # Independent row strides and storage offsets, with a dense decode case.
+    pad = 7 if rows == 33 else 0
+    x = torch.randn(rows, width + pad, device="cuda", dtype=DTYPE)[:, :width]
+    residual = torch.randn(rows, width + 2 * pad, device="cuda", dtype=DTYPE)[
+        :, -width:
+    ]
+    if rows > 1:
+        x[0].zero_()
+    post, pre = torch.randn(2, width, device="cuda", dtype=DTYPE)
     actual, out = fused_sandwich_norm(x, residual, post, pre, 1e-8, 1e-5)
-    added = norm(x, post, 1e-8).float() + residual.float()
-    expected = norm(added.bfloat16(), pre, 1e-5)
-    for a, b in ((actual, expected), (out, added.bfloat16())):
+    added = norm(x, post, 1e-8) + residual.float()
+    expected = norm(added, pre, 1e-5)
+    for a, b in ((actual, expected.bfloat16()), (out, added.bfloat16())):
         assert a.shape == b.shape and a.dtype == b.dtype
+        assert a.is_contiguous()
         assert (a.float() - b.float()).norm() <= 0.001 * b.float().norm()

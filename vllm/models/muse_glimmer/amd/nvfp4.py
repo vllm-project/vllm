@@ -118,7 +118,7 @@ def _unpack(W, S, Y, size: tl.constexpr, T: tl.constexpr):
     tl.store(Y + dst, vals.reshape(T), dst < size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M"])
 def _gemm(
     X,
     W,
@@ -170,7 +170,7 @@ def _gemm(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["size"])
 def _reduce(T, Y, G, size, SK: tl.constexpr, B: tl.constexpr):
     j = tl.program_id(0) * B + tl.arange(0, B)
     acc = tl.full((B,), 0.0, tl.float32)

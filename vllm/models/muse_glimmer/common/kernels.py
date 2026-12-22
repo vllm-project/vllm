@@ -41,7 +41,7 @@ def apply_packed_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_tokens"])
 def _weightless_qk_norm_rope_kernel(
     qkv,
     positions,
@@ -134,7 +134,7 @@ def _bf16_soft_cap_table(
     return cap * torch.tanh((values * scale) / cap)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n"])
 def _soft_cap_kernel(x, table, out, n, BLOCK: tl.constexpr):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     values = tl.load(x + offsets, offsets < n, other=0)
@@ -173,6 +173,8 @@ def _sandwich_norm_kernel(
     Pre,
     Y,
     ResidualOut,
+    x_stride,
+    residual_stride,
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
     POST_EPS: tl.constexpr,
@@ -180,17 +182,16 @@ def _sandwich_norm_kernel(
 ):
     col = tl.arange(0, BLOCK)
     mask = col < WIDTH
-    idx = tl.program_id(0).to(tl.int64) * WIDTH + col
-    x = tl.load(X + idx, mask, other=0.0).to(tl.float32)
-    r = tl.load(Residual + idx, mask, other=0.0).to(tl.float32)
+    row = tl.program_id(0).to(tl.int64)
+    idx = row * WIDTH + col
+    x = tl.load(X + row * x_stride + col, mask, other=0.0).to(tl.float32)
+    r = tl.load(Residual + row * residual_stride + col, mask, other=0.0).to(tl.float32)
     post = tl.load(Post + col, mask, other=0.0).to(tl.float32) + 1.0
     pre = tl.load(Pre + col, mask, other=0.0).to(tl.float32) + 1.0
     scale = tl.rsqrt(tl.sum(x * x, 0) / WIDTH + POST_EPS)
-    # GemmaRMSNorm applies the weight in FP32, then rounds the result.
-    value = (x * scale * post).to(tl.bfloat16).to(tl.float32) + r
+    # Keep the sum in FP32 for the next norm. Both stores round to BF16.
+    value = x * scale * post + r
     tl.store(ResidualOut + idx, value, mask)
-    # Match the BF16 residual observed by the assistant and the next norm.
-    value = value.to(tl.bfloat16).to(tl.float32)
     scale = tl.rsqrt(tl.sum(value * value, 0) / WIDTH + PRE_EPS)
     tl.store(Y + idx, value * scale * pre, mask)
 
@@ -203,25 +204,27 @@ def fused_sandwich_norm(
     post_eps: float,
     pre_eps: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    width = x.size(-1)
+    rows, width = x.shape
     assert 0 < width <= 8192 and x.shape == residual.shape
-    assert post_weight.numel() == pre_weight.numel() == width
-    y = torch.empty_like(x, memory_format=torch.contiguous_format)
+    assert x.stride(-1) == residual.stride(-1) == 1
+    assert post_weight.shape == pre_weight.shape == (width,)
+    assert post_weight.stride(0) == pre_weight.stride(0) == 1
+    y = x.new_empty((rows, width))
     out = torch.empty_like(y)
-    rows = x.numel() // width
     if rows:
         _sandwich_norm_kernel[(rows,)](
-            x.contiguous(),
-            residual.contiguous(),
-            post_weight.contiguous(),
-            pre_weight.contiguous(),
+            x,
+            residual,
+            post_weight,
+            pre_weight,
             y,
             out,
+            x.stride(0),
+            residual.stride(0),
             width,
             triton.next_power_of_2(width),
             post_eps,
             pre_eps,
             num_warps=4,
-            enable_fp_fusion=False,
         )
     return y, out

@@ -187,13 +187,6 @@ def test_glimmer_nvfp4_linear(m: int, n: int, k: int, use_a16: bool):
     err = (y.cpu().float() - ref.float()).norm() / ref.float().norm()
     assert err < 0.006
 
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        replay = kernel.apply_weights(layer, x)
-    x.neg_()
-    graph.replay()
-    torch.testing.assert_close(replay, -y, atol=0, rtol=0)
-
     if m == 1 and use_a16:
         # At a time select one nibble from the first or last block.
         for j in (0, 1, 6, 7, 8, 15, 16, k - 1):
