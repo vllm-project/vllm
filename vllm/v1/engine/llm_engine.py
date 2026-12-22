@@ -36,7 +36,7 @@ from vllm.tracing import init_tracer
 from vllm.usage.usage_lib import UsageContext
 from vllm.v1.engine import EngineCoreRequest, PauseMode
 from vllm.v1.engine.core_client import EngineCoreClient
-from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.engine.input_processor import InputProcessor, extract_mm_hashes
 from vllm.v1.engine.output_processor import OutputProcessor
 from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.executor import Executor
@@ -303,19 +303,16 @@ class LLMEngine:
 
         # Surface validation errors synchronously before registering request state.
         lora_config = self.vllm_config.lora_config
-        if lora_config is not None and request.sampling_params is not None:
-            try:
+        try:
+            if lora_config is not None and request.sampling_params is not None:
                 lora_config.validate_prompt_logprobs(request.sampling_params)
-            except VLLMValidationError:
-                if request.mm_features:
-                    self.renderer.queue_mm_cache_invalidations(
-                        [f.mm_hash or f.identifier for f in request.mm_features]
-                    )
-                raise
-
-        if request.lora_request is not None:
-            self._register_lora(request.lora_request)
-        self.input_processor.assign_request_id(request)
+            if request.lora_request is not None:
+                self._register_lora(request.lora_request)
+            self.input_processor.assign_request_id(request)
+        except Exception:
+            if mm_hashes := extract_mm_hashes(request):
+                self.renderer.queue_mm_cache_invalidations(mm_hashes)
+            raise
 
         req_id = request.request_id
 

@@ -166,6 +166,137 @@ def test_rejected_mm_request_invalidates_sender_cache(monkeypatch):
     assert invalidated == ["a", "b", "c"]
 
 
+@pytest.mark.parametrize(
+    "case_id,params,kwargs",
+    [
+        ("unsupported_task", SamplingParams(), {"supported_tasks": ("embed",)}),
+        (
+            "thinking_budget_without_reasoner",
+            SamplingParams(thinking_token_budget=10),
+            {},
+        ),
+        ("dp_rank_out_of_range", SamplingParams(), {"data_parallel_rank": 1}),
+        (
+            "min_tokens_exceeds_remaining",
+            SamplingParams(max_tokens=None, min_tokens=300),
+            {},
+        ),
+        (
+            "routed_experts_out_of_bounds",
+            SamplingParams(routed_experts_prompt_start=9999),
+            {},
+        ),
+        ("prompt_logprob_start_oob", SamplingParams(prompt_logprob_start=1800), {}),
+    ],
+)
+def test_rejected_mm_request_invalidates_sender_cache_all_validations(
+    monkeypatch, case_id, params, kwargs
+):
+    """Any validation failure in InputProcessor.process_inputs after rendering
+    a multimodal EngineInput must invalidate the sender cache."""
+    config = EngineArgs(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_model_len=2048,
+    ).create_engine_config()
+    processor = InputProcessor(config)
+    invalidated: list[str] = []
+    monkeypatch.setattr(
+        processor.renderer, "queue_mm_cache_invalidations", invalidated.extend
+    )
+    prompt = mm_input(
+        prompt_token_ids=[0] * 1800,
+        mm_kwargs={"image": [None, None]},
+        mm_hashes={"image": ["img-1", "img-2"]},
+        mm_placeholders={
+            "image": [
+                PlaceholderRange(offset=0, length=576),
+                PlaceholderRange(offset=600, length=576),
+            ]
+        },
+    )
+    call_kwargs = {"supported_tasks": ("generate",), **kwargs}
+    with pytest.raises(VLLMValidationError):
+        processor.process_inputs(f"rejected-{case_id}", prompt, params, **call_kwargs)
+    assert invalidated == ["img-1", "img-2"]
+
+
+def test_async_llm_rejected_mm_request_invalidates_sender_cache():
+    """Pre-submission rejections in AsyncLLM.add_request (fast-prefill
+    prompt_logprobs check or admission control) must invalidate sender MM
+    cache entries for rendered multimodal inputs."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from vllm.exceptions import QueueOverflowError
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
+    from vllm.v1.engine import EngineCoreRequest
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    engine = object.__new__(AsyncLLM)
+    engine.output_handler = None
+    engine.observability_config = MagicMock(otlp_traces_endpoint=None)
+    engine.vllm_config = MagicMock()
+    engine.vllm_config.cache_config.kv_sharing_fast_prefill = True
+    engine.model_config = MagicMock()
+    engine.renderer = MagicMock()
+    invalidated: list[str] = []
+    engine.renderer.queue_mm_cache_invalidations.side_effect = invalidated.extend
+    engine.input_processor = MagicMock()
+    engine.output_processor = MagicMock()
+    engine.output_processor.has_request.return_value = False
+    engine.engine_core = MagicMock()
+    engine.engine_core.resources.engine_dead = False
+    engine._dp_lora_manager = MagicMock(ensure_loaded=AsyncMock())
+    engine.get_supported_tasks = AsyncMock(return_value=("generate",))
+    engine._run_output_handler = MagicMock()
+    engine.log_requests = False
+
+    prompt = mm_input(
+        prompt_token_ids=[1, 2, 3],
+        mm_kwargs={"image": [None]},
+        mm_hashes={"image": ["hash-fast-prefill"]},
+        mm_placeholders={"image": [PlaceholderRange(offset=0, length=2)]},
+    )
+
+    with pytest.raises(VLLMValidationError, match="kv-sharing-fast-prefill"):
+        asyncio.run(
+            engine.add_request(
+                "r-fast-prefill", prompt, SamplingParams(prompt_logprobs=1)
+            )
+        )
+    assert invalidated == ["hash-fast-prefill"]
+
+    engine.vllm_config.cache_config.kv_sharing_fast_prefill = False
+    engine.check_admission = MagicMock(side_effect=QueueOverflowError())
+
+    for n, mm_hash in ((1, "hash-admit-1"), (2, "hash-admit-2")):
+        invalidated.clear()
+        req = EngineCoreRequest(
+            request_id=f"r-admit-{n}",
+            external_req_id=f"r-admit-{n}",
+            prompt_token_ids=[1, 2, 3],
+            mm_features=[
+                MultiModalFeatureSpec(
+                    data=None,
+                    modality="image",
+                    identifier=mm_hash,
+                    mm_position=PlaceholderRange(offset=0, length=2),
+                    mm_hash=mm_hash,
+                )
+            ],
+            sampling_params=SamplingParams(n=n),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=None,
+            data_parallel_rank=None,
+        )
+        engine.input_processor.process_inputs.return_value = req
+        with pytest.raises(QueueOverflowError):
+            asyncio.run(engine.add_request(f"r-admit-{n}", prompt, SamplingParams(n=n)))
+        assert invalidated == [mm_hash]
+
+
 @pytest.mark.parametrize("offset", [-1, 0, 2, 3, 4, 2**127])
 def test_routed_experts_offset_validated_before_engine_submission(offset):
     """Reject invalid offsets even when routed-expert output is disabled."""

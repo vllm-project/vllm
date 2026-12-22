@@ -55,6 +55,60 @@ def test_step_invalidates_mm_processor_cache_misses():
 
 
 @pytest.mark.skip_global_cleanup
+def test_add_request_lora_collision_invalidates_mm_sender_cache():
+    """Rejecting a multimodal request in LLMEngine.add_request on a LoRA ID
+    collision must invalidate its sender MM cache hashes."""
+    from vllm.exceptions import VLLMValidationError
+    from vllm.lora.request import LoRARequest
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.v1.engine import EngineCoreRequest
+
+    engine = object.__new__(LLMEngine)
+    engine.vllm_config = MagicMock(lora_config=None)
+    engine.model_config = MagicMock()
+    engine._lora_adapters = {1: ("lora_a", "/path/a")}
+    engine.renderer = MagicMock()
+    invalidated: list[str] = []
+    engine.renderer.queue_mm_cache_invalidations.side_effect = invalidated.extend
+    engine.input_processor = MagicMock()
+    engine.output_processor = MagicMock()
+    engine.engine_core = MagicMock()
+    engine.get_supported_tasks = MagicMock(return_value=("generate",))
+
+    req = EngineCoreRequest(
+        request_id="req-lora-collision",
+        prompt_token_ids=[1, 2, 3],
+        mm_features=[
+            MultiModalFeatureSpec(
+                data=None,
+                modality="image",
+                identifier="hash-lora-collision",
+                mm_position=PlaceholderRange(offset=0, length=2),
+                mm_hash="hash-lora-collision",
+            )
+        ],
+        sampling_params=SamplingParams(),
+        pooling_params=None,
+        arrival_time=0.0,
+        lora_request=LoRARequest("lora_b", 1, "/path/b"),
+        cache_salt=None,
+        data_parallel_rank=None,
+    )
+    engine.input_processor.process_inputs.return_value = req
+
+    with pytest.raises(VLLMValidationError, match="lora_int_id 1 is already used"):
+        engine.add_request(
+            "req-lora-collision",
+            {"type": "token", "prompt_token_ids": [1, 2, 3]},
+            SamplingParams(),
+        )
+
+    assert invalidated == ["hash-lora-collision"]
+    engine.output_processor.add_request.assert_not_called()
+    engine.engine_core.add_request.assert_not_called()
+
+
+@pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize("model_executed", [True, False])
 def test_dp_step_runs_dummy_batch_when_no_forward(model_executed: bool):
     """Each DP rank must join one forward per step (in-process DP / external

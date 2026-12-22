@@ -72,7 +72,7 @@ from vllm.v1.engine.exceptions import (
     EngineSleepingError,
     EngineUnhealthyError,
 )
-from vllm.v1.engine.input_processor import InputProcessor
+from vllm.v1.engine.input_processor import InputProcessor, extract_mm_hashes
 from vllm.v1.engine.output_processor import (
     OutputProcessor,
     RequestOutputCollector,
@@ -477,6 +477,8 @@ class AsyncLLM(EngineClient):
             and not is_pooling
             and params.prompt_logprobs
         ):
+            if mm_hashes := extract_mm_hashes(prompt):
+                self.renderer.queue_mm_cache_invalidations(mm_hashes)
             raise VLLMValidationError(
                 "--kv-sharing-fast-prefill produces incorrect logprobs for "
                 "prompt tokens, please disable it when the requests need "
@@ -566,8 +568,13 @@ class AsyncLLM(EngineClient):
         if reasoning_parser_kwargs is not None:
             request.reasoning_parser_kwargs = reasoning_parser_kwargs
 
-        await self._dp_lora_manager.ensure_loaded(request.lora_request)
-        self.input_processor.assign_request_id(request)
+        try:
+            await self._dp_lora_manager.ensure_loaded(request.lora_request)
+            self.input_processor.assign_request_id(request)
+        except BaseException:
+            if mm_hashes := extract_mm_hashes(request):
+                self.renderer.queue_mm_cache_invalidations(mm_hashes)
+            raise
 
         # We start the output_handler on the first call to add_request() so
         # we can call __init__ before the event loop, which enables us
@@ -597,7 +604,12 @@ class AsyncLLM(EngineClient):
             child_request.sampling_params = child_params
             child_requests.append(child_request)
 
-        self.check_admission(parent_params.n, parent_request.request_id)
+        try:
+            self.check_admission(parent_params.n, parent_request.request_id)
+        except Exception:
+            if mm_hashes := extract_mm_hashes(request):
+                self.renderer.queue_mm_cache_invalidations(mm_hashes)
+            raise
         try:
             for idx, child_request in enumerate(child_requests):
                 self.output_processor.add_request(
@@ -624,7 +636,12 @@ class AsyncLLM(EngineClient):
         if parent_req is None and not self.output_processor.has_request(
             request.request_id
         ):
-            self.check_admission(request_id=request.request_id)
+            try:
+                self.check_admission(request_id=request.request_id)
+            except Exception:
+                if mm_hashes := extract_mm_hashes(request):
+                    self.renderer.queue_mm_cache_invalidations(mm_hashes)
+                raise
 
         # Register locally before the first await so concurrent tasks see this request.
         self.output_processor.add_request(request, prompt, parent_req, index, queue)
