@@ -77,12 +77,12 @@ steps:
     - tests/kernels/attention/test_triton_unified_attention.py
   commands:
     # XPU always runs the tensor-descriptor (USE_TD) path, so skip the three
-    # raw-pointer matrices (1584 of 1917 cases, ~29 of ~31 min of Triton JIT).
+    # raw-pointer matrices (1584 of 2003 cases, mostly Triton JIT time).
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
-      'cd tests &&
-      pytest -v -s kernels/attention/test_triton_unified_attention.py
-      -k "not test_triton_unified_attn or use_td or clamped_mm"'
+      'pytest -v -s tests/kernels/attention/test_triton_unified_attention.py
+      -k "not test_triton_unified_attn or use_td or clamped_mm
+      or sliding_window or window_aware"'
 
 - label: ":intel: (BMG) UVA Kernel Tests"
   key: uva-kernel-tests
