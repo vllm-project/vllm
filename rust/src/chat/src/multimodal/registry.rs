@@ -56,6 +56,9 @@ pub struct MultimodalRegistry {
     /// Per-prompt item cap for a modality `--limit-mm-per-prompt` gives no
     /// count, by checkpoint `model_type`.
     default_item_limits: HashMap<String, HashMap<MmModality, usize>>,
+    /// Config fields of the `(start, end)` tokens a video replacement takes the
+    /// place of together with the placeholder, by checkpoint `model_type`.
+    video_wrappers: HashMap<String, (String, String)>,
 }
 
 impl MultimodalRegistry {
@@ -88,6 +91,15 @@ impl MultimodalRegistry {
     ) -> &mut Self {
         (self.default_item_limits.entry(model_type.to_string()).or_default())
             .insert(modality, limit);
+        self
+    }
+
+    /// For a checkpoint whose config `model_type` is `model_type`, replace a
+    /// video placeholder together with the tokens the config fields `start` and
+    /// `end` name where they surround it, and alone elsewhere.
+    pub fn replace_video_wrapper(&mut self, model_type: &str, start: &str, end: &str) -> &mut Self {
+        self.video_wrappers
+            .insert(model_type.to_string(), (start.to_string(), end.to_string()));
         self
     }
 
@@ -137,6 +149,16 @@ impl MultimodalRegistry {
     ) -> Option<usize> {
         let model_type = metadata.config_model_type()?;
         self.default_item_limits.get(model_type)?.get(&modality).copied()
+    }
+
+    /// The `(start, end)` tokens a loaded model's video replacement takes the
+    /// place of together with the placeholder, if any.
+    pub(crate) fn video_wrapper(&self, metadata: &ModelMetadata<'_>) -> Option<(u32, u32)> {
+        let (start, end) = self.video_wrappers.get(metadata.config_model_type()?)?;
+        Some((
+            metadata.config_u32(&[start.as_str()])?,
+            metadata.config_u32(&[end.as_str()])?,
+        ))
     }
 }
 
