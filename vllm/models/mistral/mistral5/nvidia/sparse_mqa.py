@@ -6,14 +6,15 @@ The layer's DSA indexer writes, for every query token, the request-relative
 token positions to attend to into `layer.topk_indices_buffer`
 (`[tokens, topk]` int32, -1 padded). This backend stores
 each token's K and V as one `[K | V]` row of an ordinary paged cache and
-runs Triton sparse-MQA kernels (`sparse_mqa_triton`) on both SM90 and SM100:
+runs FlashMLA's sparse-MQA kernels on SM100 and Triton ones
+(`sparse_mqa_triton`) on SM90:
 scores use the K half of each selected row, and the output is the
 softmax-weighted sum of the V halves.
 
 With `kv_cache_dtype="fp8_ds_mla"` (for checkpoints trained with an FP8 KV
 cache, `dsa.fp8_kv_cache`), a row is 528 bytes of FP8 K and V with their
 per-128 power-of-two scales (see `sparse_mqa_fp8_cache`). Decodes run the
-Triton FP8 sparse MQA kernel, whose power-of-two scales keep its bf16
+FP8 sparse MQA kernel, whose power-of-two scales keep its bf16
 matmuls exact. Prefills with enough queries for their context dequantize it
 once into a bf16 workspace and run the bf16 kernel on it: their queries share
 most rows, so dequantizing per query would redo the same work many times.
