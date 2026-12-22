@@ -1335,6 +1335,41 @@ class TestTieringOffloadingManager:
             self.manager.commit_hits(more[:5], [16, 32, 48, 64, 80], other) is not None
         )
 
+    @pytest.mark.parametrize("req_id", [_CTX.req_id, "other"])
+    def test_plan_must_fit_the_queued_promotions_it_waits_on(
+        self, manager_setup, req_id
+    ):
+        """Residents need room beside the promotions, whichever request queued them."""
+        resident, secondary = to_keys(range(3)), to_keys(range(3, 6))
+        waiter = ReqContext(req_id=req_id)
+        self._start_request()
+        self._start_request(waiter)
+        self._write_primary(resident, _CTX)
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
+
+        # The primary has 5 slots.
+        assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX) is not None
+        plan = secondary + resident
+        assert self.manager.commit_hits(plan, positions_for(plan), waiter) is None
+        plan = secondary + resident[:2]
+        assert self.manager.commit_hits(plan, positions_for(plan), waiter) is not None
+
+    def test_unchanged_recommit_keeps_its_plan_when_room_shrinks(self, manager_setup):
+        """Guards against checking a retry again (passes without the fix): another
+        request's pins may be gone by the time the plan needs room."""
+        resident, secondary = to_keys(range(3)), to_keys(range(3, 6))
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(other)
+        self._write_primary(resident, other)
+        for key in secondary:
+            self.secondary_tier1.chunks[key] = True
+
+        assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX) is not None
+        assert self.manager.commit_hits(resident, [16, 32, 48], other) is not None
+        assert self.manager.commit_hits(secondary, [16, 32, 48], _CTX) is not None
+
     def test_shrinking_recommit_drops_the_promotions_of_dropped_keys(
         self, manager_setup
     ):
