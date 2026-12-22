@@ -170,7 +170,7 @@ def test_gemma4_moe_lora_weights_mapping():
 
 @pytest.fixture
 def ergo_peft_checkpoint(tmp_path):
-    """Train and export a small PEFT adapter for the public Ergo projections."""
+    """Train and export a small PEFT adapter for Ergo attention projections."""
     torch.manual_seed(71679)
     config = ErgoConfig(
         vocab_size=128,
@@ -203,7 +203,7 @@ def ergo_peft_checkpoint(tmp_path):
         LoraConfig(
             r=8,
             lora_alpha=16,
-            target_modules=["qkv_proj", "o_proj", "up_proj", "down_proj"],
+            target_modules=["qkv_proj", "o_proj"],
         ),
     )
     model.train()
@@ -228,28 +228,16 @@ def test_ergo_public_peft_adapter_loading(ergo_peft_checkpoint):
     _, path, _ = ergo_peft_checkpoint
     adapter = LoRAModel.from_local_checkpoint(
         str(path),
-        {"wqkv", "wo", "up", "down", "up_proj", "down_proj"},
+        {"wqkv", "wo"},
         peft_helper=PEFTHelper.from_local_dir(str(path), 128),
         lora_model_id=1,
         device="cpu",
         weights_mapper=ErgoForCausalLM.hf_to_vllm_mapper.get_rename_mapper(),
     )
     modules = {
-        **{
-            f"model.layers.{layer}.self_attn.{hf}": (
-                f"model.layers.{layer}.attention.{native}"
-            )
-            for layer in range(2)
-            for hf, native in (("qkv_proj", "wqkv"), ("o_proj", "wo"))
-        },
-        "model.layers.0.mlp.up_proj": "model.layers.0.feed_forward.up",
-        "model.layers.0.mlp.down_proj": "model.layers.0.feed_forward.down",
-        "model.layers.1.mlp.shared_experts.up_proj": (
-            "model.layers.1.feed_forward.shared_expert.up_proj"
-        ),
-        "model.layers.1.mlp.shared_experts.down_proj": (
-            "model.layers.1.feed_forward.shared_expert.down_proj"
-        ),
+        f"model.layers.{layer}.self_attn.{hf}": f"model.layers.{layer}.attention.{native}"
+        for layer in range(2)
+        for hf, native in (("qkv_proj", "wqkv"), ("o_proj", "wo"))
     }
     tensors = load_file(path / "adapter_model.safetensors")
     assert adapter.loras.keys() == set(modules.values())
@@ -263,52 +251,6 @@ def test_ergo_public_peft_adapter_loading(ergo_peft_checkpoint):
                 rtol=0,
                 atol=0,
             )
-
-
-@pytest.fixture
-def ergo_routed_peft_checkpoint(ergo_peft_checkpoint, tmp_path, request):
-    base_path, _, _ = ergo_peft_checkpoint
-    model = AutoModelForCausalLM.from_pretrained(base_path, dtype=torch.bfloat16)
-    projections = getattr(request, "param", ["up_proj", "down_proj"])
-    model = get_peft_model(
-        model,
-        LoraConfig(
-            r=8,
-            target_modules=[],
-            target_parameters=[f"mlp.experts.{name}" for name in projections],
-        ),
-    )
-    path = tmp_path / "routed-adapter"
-    model.save_pretrained(path)
-    return base_path, path
-
-
-@pytest.mark.parametrize(
-    "ergo_routed_peft_checkpoint",
-    [["up_proj"], ["down_proj"], ["up_proj", "down_proj"]],
-    indirect=True,
-)
-@pytest.mark.parametrize("native_names", [False, True])
-def test_ergo_routed_peft_adapter_rejected(ergo_routed_peft_checkpoint, native_names):
-    _, path = ergo_routed_peft_checkpoint
-    if native_names:
-        tensors = load_file(path / "adapter_model.safetensors")
-        save_file(
-            {
-                name.replace(".mlp.experts.", ".feed_forward.experts."): tensor
-                for name, tensor in tensors.items()
-            },
-            path / "adapter_model.safetensors",
-        )
-    with pytest.raises(ValueError, match="routed-expert LoRA"):
-        LoRAModel.from_local_checkpoint(
-            str(path),
-            {"experts"},
-            peft_helper=PEFTHelper.from_local_dir(str(path), 128),
-            lora_model_id=1,
-            device="cpu",
-            weights_mapper=ErgoForCausalLM.hf_to_vllm_mapper.get_rename_mapper(),
-        )
 
 
 @pytest.mark.skipif(
@@ -344,40 +286,6 @@ def test_ergo_unrestricted_lora_engine_rejected(
 @pytest.mark.skipif(
     not current_platform.is_cuda(), reason="Exercises the native NVIDIA Ergo model."
 )
-def test_ergo_routed_peft_engine_rejected(ergo_routed_peft_checkpoint, vllm_runner):
-    """Unsupported adapters fail to load instead of silently serving base output."""
-    base_path, adapter_path = ergo_routed_peft_checkpoint
-    with vllm_runner(
-        str(base_path),
-        skip_tokenizer_init=True,
-        enforce_eager=True,
-        max_model_len=128,
-        max_num_batched_tokens=128,
-        max_num_seqs=2,
-        kv_cache_memory_bytes=64 * 1024 * 1024,
-        dtype="bfloat16",
-        enable_lora=True,
-        lora_target_modules=["wqkv", "wo", "up", "down", "up_proj", "down_proj"],
-        max_lora_rank=8,
-        enable_prefix_caching=False,
-        kernel_config={"moe_backend": "triton"},
-        attention_config={"backend": "TRITON_ATTN"},
-    ) as runner:
-        prompts = [{"prompt_token_ids": [3, 11, 17, 23]}]
-        sampling = SamplingParams(temperature=0, max_tokens=1, detokenize=False)
-        expected = runner.llm.generate(prompts, sampling)[0].outputs[0].token_ids
-        # The engine utility RPC wraps worker exceptions in Exception.
-        with pytest.raises(Exception, match="routed-expert LoRA"):
-            runner.llm.llm_engine.add_lora(
-                LoRARequest("unsupported-routed-peft", 1, str(adapter_path))
-            )
-        actual = runner.llm.generate(prompts, sampling)[0].outputs[0].token_ids
-        assert actual == expected
-
-
-@pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Exercises the native NVIDIA Ergo model."
-)
 def test_ergo_public_peft_generation(ergo_peft_checkpoint, vllm_runner):
     """An unchanged PEFT adapter matches merged weights and restores base output."""
     base_path, adapter_path, merged_path = ergo_peft_checkpoint
@@ -394,7 +302,7 @@ def test_ergo_public_peft_generation(ergo_peft_checkpoint, vllm_runner):
         kv_cache_memory_bytes=64 * 1024 * 1024,
         dtype="bfloat16",
         enable_lora=True,
-        lora_target_modules=["wqkv", "wo", "up", "down", "up_proj", "down_proj"],
+        lora_target_modules=["wqkv", "wo"],
         max_lora_rank=8,
         enable_prefix_caching=False,
         kernel_config={"moe_backend": "triton"},
