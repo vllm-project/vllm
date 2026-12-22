@@ -50,7 +50,7 @@ from typing_extensions import TypeVar
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.forward_context import set_forward_context
-from vllm.inputs import ModalityData, MultiModalDataDict
+from vllm.inputs import ModalityData, MultiModalDataDict, MultiModalHashes
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.models.module_mapping import MultiModelKeys
@@ -73,6 +73,7 @@ from vllm.model_executor.models.qwen2_vl import (
     Qwen2VLProcessingInfo,
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import BaseMultiModalProcessorCache
 from vllm.multimodal.inputs import (
     ImageItem,
     MultiModalFeatureSpec,
@@ -94,9 +95,11 @@ from vllm.multimodal.processing import (
 from vllm.multimodal.processing.processor import (
     BaseMultiModalProcessor,
     HFMultiModalInputs,
+    MultiModalIsCached,
     MultiModalProcessingResult,
     MultiModalPromptUpdates,
     PlaceholderFeaturesInfo,
+    ProcessorInputs,
     PromptReplacement,
     PromptUpdate,
     PromptUpdateDetails,
@@ -706,6 +709,30 @@ _PASS_AUDIO_FROM_VIDEO_INDICES = Version(transformers.__version__) >= Version(
 class Qwen2_5OmniThinkerMultiModalProcessor(BaseMultiModalProcessor[_I]):
     def _get_hf_mm_text(self, mm_counts: Mapping[str, int]) -> str:
         return self.dummy_inputs.get_dummy_text(mm_counts)
+
+    def _get_mm_is_cached(
+        self,
+        cache: BaseMultiModalProcessorCache,
+        inputs: ProcessorInputs,
+        mm_hashes: MultiModalHashes,
+    ) -> MultiModalIsCached:
+        mm_is_cached = super()._get_mm_is_cached(cache, inputs, mm_hashes)
+        video_hits = mm_is_cached.get("video", [])
+        audio_hits = mm_is_cached.get("audio", [])
+        if not inputs.hf_processor_mm_kwargs.get("use_audio_in_video"):
+            return mm_is_cached
+        if not video_hits or len(audio_hits) < len(video_hits):
+            return mm_is_cached
+
+        # Each video is paired with its audio track, so both halves of a pair
+        # must be reprocessed if either of them misses.
+        paired_hits = [
+            video_hit and audio_hit
+            for video_hit, audio_hit in zip(video_hits, audio_hits)
+        ]
+        mm_is_cached["video"] = paired_hits
+        mm_is_cached["audio"] = paired_hits + audio_hits[len(video_hits) :]
+        return mm_is_cached
 
     def _get_hf_mm_inputs(
         self,
