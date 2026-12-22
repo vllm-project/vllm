@@ -60,4 +60,7 @@ docker manifest push vllm/vllm-openai-cpu:"$TAG_NAME_COMMIT"
 # Mirror the mutable tag to the vllm/vllm alias (registry-side copy, digest kept)
 docker buildx imagetools create -t vllm/vllm:nightly-cpu vllm/vllm-openai-cpu:"$TAG_NAME"
 
+timeout -k 30s 20m .buildkite/scripts/mirror-to-hf.sh vllm/vllm-openai-cpu "$TAG_NAME" ||
+  echo "WARNING: Hugging Face mirror failed for CPU nightly, continuing"
+
 echo "Pushed vllm/vllm-openai-cpu:$TAG_NAME, vllm/vllm-openai-cpu:$TAG_NAME_COMMIT and vllm/vllm:nightly-cpu"

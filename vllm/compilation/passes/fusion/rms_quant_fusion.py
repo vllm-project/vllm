@@ -37,8 +37,6 @@ from .matcher_utils import (
 
 logger = init_logger(__name__)
 FP8_DTYPE = current_platform.fp8_dtype()
-FP4_DTYPE = torch.uint8
-
 
 _RMS_NORM_OP = torch.ops.vllm_ir.rms_norm.default
 _FUSED_ADD_RMS_NORM_OP = torch.ops.vllm_ir.fused_add_rms_norm.default
@@ -152,8 +150,6 @@ def empty_i64(*args: Any, **kwargs: Any) -> torch.Tensor:
         *args, **kwargs, dtype=torch.int64, device=current_platform.device_type
     )
 
-
-RMS_ADD_OP = torch.ops._C.fused_add_rms_norm.default
 
 QUANT_OPS: dict[QuantKey, OpOverload] = {
     kFp8StaticTensorSym: torch.ops._C.static_scaled_fp8_quant.default,  # noqa: E501
