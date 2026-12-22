@@ -59,6 +59,7 @@ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
+    ReplicatedLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
@@ -480,7 +481,13 @@ class Qwen2_5OmniAudioEncoder(nn.Module):
             ]
         )
         self.ln_post = nn.LayerNorm(embed_dim)
-        self.proj = nn.Linear(embed_dim, config.output_dim)
+        self.proj = ReplicatedLinear(
+            embed_dim,
+            config.output_dim,
+            bias=True,
+            return_bias=False,
+            prefix=f"{prefix}.proj",
+        )
 
         head_dim = embed_dim // num_heads
         self.fp8_padded_hidden_size = get_fp8_padded_hidden_size(num_heads, head_dim)
