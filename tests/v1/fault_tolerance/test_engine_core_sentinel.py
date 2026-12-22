@@ -7,9 +7,17 @@ from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from tests.v1.core.test_prefix_caching import (
+    HISPARSE_BLOCK_SIZE,
+    make_hisparse_kv_cache_manager,
+    make_request,
+    sha256,
+)
 from vllm.distributed.kv_transfer.kv_connector.utils import KVConnectorOutput
+from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.fault_tolerance.engine_core_sentinel import EngineCoreSentinel
+from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.outputs import ModelRunnerOutput
 
 
@@ -98,4 +106,66 @@ def test_clear_contaminated_blocks_evicts_in_flight_range():
     sentinel._clear_contaminated_blocks()
 
     kv_cache_manager.get_block_ids.assert_called_once_with("req1")
-    kv_cache_manager.evict_blocks.assert_called_once_with({3, 5})
+    kv_cache_manager.evict_blocks_by_group.assert_called_once_with([{3}, {5}])
+
+
+def _hisparse_sentinel(manager, request, num_in_flight_tokens: int):
+    request.num_computed_tokens = request.num_tokens
+    request.num_in_flight_tokens = num_in_flight_tokens
+    sentinel, scheduler = _make_sentinel(deque())
+    scheduler.kv_cache_manager = manager
+    scheduler.running = [request]
+    return sentinel
+
+
+def _add_hisparse_request(manager, name: str, num_blocks: int):
+    """Allocate a request and publish its host blocks to the prefix cache."""
+    init_none_hash(sha256)
+    offset = 1000 * ord(name)
+    tokens = list(range(offset, offset + num_blocks * HISPARSE_BLOCK_SIZE))
+    request = make_request(name, tokens, HISPARSE_BLOCK_SIZE, sha256)
+    assert manager.allocate_slots(request, len(tokens)) is not None
+    coordinator = get_hisparse_coordinator(manager)
+    coordinator.advance_scheduled([(name, len(tokens))])
+    command = coordinator.build_transfer_command()
+    assert command is not None
+    counts = {transfer.transfer_id: 1 for transfer in command.page_transfers}
+    coordinator.update_transfers(counts, counts)
+    return request
+
+
+def test_clear_contaminated_blocks_evicts_hisparse_host_blocks_from_host_pool():
+    """HiSparse host block IDs index the host pool, not the GPU pool."""
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    host_pool = get_hisparse_coordinator(manager).host_manager.block_pool
+    gpu_pool = manager.block_pool
+    _add_hisparse_request(manager, "a", 4)
+    _add_hisparse_request(manager, "b", 4)
+    faulty = _add_hisparse_request(manager, "c", 4)
+    host_ids, indexer_ids = manager.get_block_ids("c")[:2]
+    # The host ID of c's last block is also the GPU ID of a block b caches.
+    assert host_ids[-1] in manager.get_block_ids("b")[1]
+    assert gpu_pool.blocks[host_ids[-1]].block_hash is not None
+
+    _hisparse_sentinel(manager, faulty, 16)._clear_contaminated_blocks()
+
+    assert gpu_pool.blocks[host_ids[-1]].block_hash is not None
+    assert gpu_pool.blocks[indexer_ids[-1]].block_hash is None
+    assert host_pool.blocks[host_ids[-1]].block_hash is None
+    assert all(host_pool.blocks[i].block_hash is not None for i in host_ids[:-1])
+
+
+def test_clear_contaminated_blocks_accepts_hisparse_host_ids_past_gpu_pool():
+    """A host block ID past the GPU pool size must not be looked up there."""
+    manager = make_hisparse_kv_cache_manager(16, 64, enable_caching=True)
+    host_pool = get_hisparse_coordinator(manager).host_manager.block_pool
+    # Freed host blocks stay cached, so the host pool hands out fresh IDs.
+    for name in "abcd":
+        manager.free(_add_hisparse_request(manager, name, 4))
+    faulty = _add_hisparse_request(manager, "e", 4)
+    host_ids = manager.get_block_ids("e")[0]
+    assert host_ids[-1] >= manager.block_pool.num_gpu_blocks
+
+    _hisparse_sentinel(manager, faulty, 16)._clear_contaminated_blocks()
+
+    assert host_pool.blocks[host_ids[-1]].block_hash is None
