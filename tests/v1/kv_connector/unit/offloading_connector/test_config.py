@@ -744,6 +744,8 @@ def test_dcp_scales_uniform_type_group_alongside_mamba(spec_kind, expected):
         ),
         (make_kv_cache_group(["layer"], _MAMBA_SPEC), 1),
         (_swa_group(["layer"], _full_attention_spec()), 8),
+        (_swa_group(["layer"], _full_attention_spec(), sliding_window=129), 8),
+        (_swa_group(["layer"], _full_attention_spec(), sliding_window=1), 1),
         (
             make_kv_cache_group_from_specs(
                 {
@@ -807,6 +809,19 @@ def test_preserves_data_parallel_config():
     assert offloading_config.parallel.data_parallel_index == 2
     assert offloading_config.parallel.data_parallel_size == 4
     assert offloading_config.parallel.data_parallel_rank_local == 1
+
+
+def test_external_launcher_names_offloading_region_per_dp_engine():
+    config = _make_vllm_config()
+    assert config.kv_transfer_config is not None
+    config.kv_transfer_config.engine_id = "base-engine"
+    config.parallel_config.distributed_executor_backend = "external_launcher"
+    config.parallel_config.data_parallel_index = 1
+    config.parallel_config.data_parallel_size = 2
+
+    offloading_config = build_offloading_config(config, _make_kv_cache_config())
+
+    assert offloading_config.engine_id == "base-engine_dp1"
 
 
 def test_resolves_heterogeneous_hybrid_block_sizes():

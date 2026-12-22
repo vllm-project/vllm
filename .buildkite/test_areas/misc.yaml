@@ -953,6 +953,7 @@ steps:
   - tests/parser
   - tests/transformers_utils
   - tests/config
+  - tests/config_utils.py
   - tests/device_allocator
   device: cpu-small
   working_dir: "/vllm-workspace/"
@@ -1231,7 +1232,8 @@ steps:
   num_devices: 1
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - tests/v1/spec_decode/test_acceptance_length.py
   commands:
     - export VLLM_ALLOW_INSECURE_SERIALIZATION=1
@@ -1250,7 +1252,8 @@ steps:
       - image-build-amd
       working_dir: "/vllm-workspace/"
       source_file_dependencies:
-      - vllm/v1/spec_decode/
+      - vllm/v1/metrics/spec_decode.py
+      - vllm/config/speculative.py
       - tests/v1/spec_decode/test_acceptance_length.py
       - vllm/platforms/rocm.py
       commands:
