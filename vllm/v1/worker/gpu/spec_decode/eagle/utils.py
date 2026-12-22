@@ -90,8 +90,7 @@ def get_target_lm_head(target_model: nn.Module, target_language_model: nn.Module
 
 
 def _is_rebased(embed: nn.Module | None) -> bool:
-    """Whether the Transformers backend rebased this `nn.Embedding` subclass on
-    `VocabParallelEmbedding`, keeping a `forward` which may scale or normalize."""
+    """Whether this is a Transformers embedding rebased on `VocabParallelEmbedding`."""
     return isinstance(embed, VocabParallelEmbedding) and isinstance(embed, nn.Embedding)
 
 
@@ -100,11 +99,8 @@ def share_embedding_table(
 ) -> nn.Module:
     """The embedding to share with a drafter.
 
-    A rebased embedding may scale (Gemma 4) or normalize (Muse Glimmer) its rows. Their
-    native versions do that outside of `embed_tokens`, so native drafters expect a plain
-    lookup. A drafter on the Transformers backend shares the module itself: Inkling's
-    MTP layers need the normalized rows (see `backbone_embed_norm` in the native one).
-    """
+    A rebased one may scale or normalize its rows. A drafter on the Transformers backend
+    needs that, a native one gets the raw rows, as from a native target."""
     if not _is_rebased(target_embed) or _is_rebased(draft_embed):
         return target_embed
 

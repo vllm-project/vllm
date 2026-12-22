@@ -716,8 +716,7 @@ def test_replace_is_idempotent(tp_init):
     ],
 )
 def test_native_draft_shares_only_the_embedding_table(tp_init, embed_cls, kwargs):
-    """A native draft shares the target's table, but not its scale or norm. It can
-    update that table, and a draft on the backend shares the whole module."""
+    """A native draft shares the target's table, but not its scale or norm."""
     from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
 
     target, draft = nn.Module(), nn.Module()
