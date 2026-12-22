@@ -36,6 +36,21 @@ selection and weight-only fallback. An explicit
 `--quantization-config.linear.activation` override takes precedence over the
 checkpoint's activation format.
 
+## MXFP4 linear layers on gfx1151
+
+With BF16 model dtype and AITER's FlyDSL MXFP4 W4A16 kernel installed, vLLM
+repacks the weights once at load time and fuses MXFP4 weight dequantization with
+BF16 GEMM. This backend is available with `VLLM_ROCM_USE_AITER=1` or
+`--kernel-config '{"linear_backend_per_quant":{"mxfp4":"aiter"}}'`.
+
+An AITER installation built and run with `AITER_TRITON_ONLY=1` can use this
+kernel. Install the FlyDSL version pinned by that AITER checkout separately.
+
+For checkpoints with dynamic MXFP4 activations, vLLM still quantizes and
+dequantizes activations before the GEMM. For weight-only inference, set
+`--quantization-config.linear.activation null` to override the checkpoint's
+activation format.
+
 ## Quantization Process
 
 After installing Quark, we will use an example to illustrate how to use Quark.
