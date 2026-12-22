@@ -149,6 +149,9 @@ impl<Entry: MmCacheEntry> MmProcessorShmCache<Entry> {
     /// Clear the cache (used by /reset_mm_cache).
     pub fn clear(&self) {
         self.inner.lock().clear();
+        if let Some(metrics) = self.metrics.get() {
+            metrics.reset_recent();
+        }
     }
 
     /// Number of cached multimodal items.
