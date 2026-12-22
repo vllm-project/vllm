@@ -474,6 +474,7 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - tests/kernels/
+  - tests/models/muse_glimmer/test_decoder.py
   - tests/models/muse_glimmer/test_decoder_kernels.py
   - tests/single_rank_group.py
   working_dir: "/vllm-workspace/"
@@ -481,6 +482,7 @@ steps:
     - >-
         pytest -v -s
         tests/kernels/
+        tests/models/muse_glimmer/test_decoder.py
         tests/models/muse_glimmer/test_decoder_kernels.py
         --ignore=tests/kernels/attention
         --ignore=tests/kernels/core
