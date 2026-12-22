@@ -996,7 +996,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_context = req_status.make_req_context(probe.load_tier_filter)
         pending = bridge_pending
         for group_config in self.config.kv_group_configs:
-            key = req_status.register_boundary_key(group_config.group_idx, boundary)
+            key = req_status.boundary_key(group_config.group_idx, boundary)
             # The offload manager can report HIT as soon as the source chunk
             # is ready, while its earlier GPU load is still in flight.  Do
             # not schedule the same partial-tail transfer twice.
@@ -1470,9 +1470,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if partial_tail_boundary is not None:
             positions.append(partial_tail_boundary)
             keys.append(
-                req_status.register_boundary_key(
-                    group_config.group_idx, partial_tail_boundary
-                )
+                req_status.boundary_key(group_config.group_idx, partial_tail_boundary)
             )
         return _LoadKeys(keys, positions)
 

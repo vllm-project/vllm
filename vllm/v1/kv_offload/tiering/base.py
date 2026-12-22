@@ -5,7 +5,7 @@
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
@@ -499,6 +499,25 @@ class SecondaryTierManager(ABC):
 
         """
         return SecondaryTierRequestContext()
+
+    def on_request_keys(
+        self,
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
+        req_context: ReqContext,
+    ) -> None:
+        """Called with the request's keys that the connector asks to load or
+        store, including keys that no job of this tier transfers.
+
+        A key can be reported more than once.
+
+        Args:
+            keys: Keys of the request.
+            positions: Each key's end-token position.
+            req_context: Per-request context.
+
+        """
+        return
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         """Called when a request has finished.

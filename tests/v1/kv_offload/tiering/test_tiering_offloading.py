@@ -1303,6 +1303,47 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert count_hits(self.manager, keys[:5]) == 5
 
+    def test_tiers_get_every_offered_and_committed_key(
+        self, manager_setup, monkeypatch
+    ):
+        """Tiers get a request's keys before they are polled, including keys that
+        are already stored or do not fit."""
+        calls: list[object] = []
+        monkeypatch.setattr(
+            self.secondary_tier2,
+            "on_request_keys",
+            lambda keys, positions, ctx: calls.append(
+                (list(keys), list(positions), ctx.req_id)
+            ),
+        )
+        get_finished_jobs = self.secondary_tier2.get_finished_jobs
+
+        def poll():
+            calls.append("poll")
+            return get_finished_jobs()
+
+        monkeypatch.setattr(self.secondary_tier2, "get_finished_jobs", poll)
+        self._start_request()
+        trigger = StoreTrigger.ON_COMPUTE
+        stored = to_keys(range(2))
+        self.manager.prepare_store(stored, [16, 32], _CTX, trigger=trigger)
+        self.manager.complete_store(
+            stored, [16, 32], _CTX, trigger=trigger, success=True
+        )
+        self._simulate_on_schedule_end()
+
+        offered = to_keys(range(8))
+        positions = positions_for(offered)
+        calls.clear()
+        output = self.manager.prepare_store(offered, positions, _CTX, trigger=trigger)
+        assert output is not None and output.keys_to_retry == offered[5:]
+        assert calls[:2] == [(offered, list(positions), _CTX.req_id), "poll"]
+
+        self._simulate_on_schedule_end()
+        calls.clear()
+        assert self.manager.commit_hits(stored, [16, 32], _CTX) is not None
+        assert calls[:2] == [(stored, [16, 32], _CTX.req_id), "poll"]
+
     def test_promotions_share_the_primary_space_across_requests(self, manager_setup):
         """A promotion queued for one request holds its room until it claims a
         slot, so another request's commit cannot count the same room."""

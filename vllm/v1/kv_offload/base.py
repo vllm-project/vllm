@@ -122,24 +122,6 @@ class ReqContext:
     num_prompt_tokens: int | None = None
     # Number of prompt and output tokens, excluding speculative tokens.
     num_tokens: int | None = None
-    # End-token position for each key in this request, for managers that need
-    # the request's whole prefix rather than the keys of one call.
-    _offload_key_positions: dict[OffloadKey, int] = field(
-        default_factory=dict, repr=False, compare=False, kw_only=True
-    )
-
-    def get_offload_key_position(self, key: OffloadKey) -> int | None:
-        return self._offload_key_positions.get(key)
-
-    def get_prefix_keys(self, end_token: int | None) -> Sequence[OffloadKey]:
-        """Return the request's chunk keys ending at or before end_token, in order."""
-        positions = self._offload_key_positions
-        keys = (
-            key
-            for key, position in positions.items()
-            if end_token is None or position <= end_token
-        )
-        return sorted(keys, key=positions.__getitem__)
 
 
 class LookupResult(Enum):
