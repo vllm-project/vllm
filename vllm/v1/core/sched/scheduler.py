@@ -10,6 +10,7 @@ from typing import Any
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
+from vllm.config.speculative import build_dynamic_sd_schedule_lookup
 from vllm.distributed.aux_output_connector.connector import (
     create_aux_output_scheduler_connector,
 )
@@ -39,7 +40,6 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
-from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -82,6 +82,7 @@ from vllm.v1.metrics.iteration_workload import (
     make_scheduled_workload,
 )
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
+from vllm.v1.metrics.spec_decode import SpecDecodingStats
 from vllm.v1.metrics.stats import (
     KV_FETCH_COMPLETED_WAITING,
     KV_FETCH_IN_PROGRESS,
@@ -93,13 +94,14 @@ from vllm.v1.metrics.stats import (
 )
 from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
-from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
-from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.token_buffer import extend_from_slice
 from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
+
+# Reports per prefill; the spacing is fixed by the work left at the first one.
+PREFILL_PROGRESS_UPDATES_PER_REQUEST = 32
 
 
 class Scheduler(SchedulerInterface):
@@ -293,6 +295,9 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
+        # Blocks each KV cache group loads synchronously for a request, until
+        # the output of the step that loaded them is processed.
+        self._sync_kv_load_blocks: dict[str, tuple[list[int], ...]] = {}
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -403,16 +408,11 @@ class Scheduler(SchedulerInterface):
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
         )
-        # Mamba managers already account for their speculative state blocks.
-        num_spec_decode_tokens = (
+        # Slots the first decode step adds past a request's full sequence.
+        self._decode_step_tokens = (
             1 + self.num_spec_tokens + self.num_lookahead_tokens
             if self.num_spec_tokens
             else 0
-        )
-        self._spec_decode_step_blocks = sum(
-            cdiv(num_spec_decode_tokens, manager.block_size)
-            for manager in self.kv_cache_manager.coordinator.single_type_managers
-            if not isinstance(manager, MambaManager)
         )
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
@@ -467,14 +467,17 @@ class Scheduler(SchedulerInterface):
         self.need_mamba_block_aligned_split = (
             self.has_mamba_layers and self.cache_config.enable_prefix_caching
         )
-        self.pp_microbatch_cap = PPMicrobatchCap.create(
-            self, self.parallel_config.pipeline_parallel_size
-        )
         mamba_params = [
             group.manager_config.params
             for group in kv_cache_config.kv_cache_groups
             if isinstance(group.manager_config.params, MambaManager.Params)
         ]
+        self.prefill_chunk_alignment = max(
+            (p.prefill_chunk_alignment for p in mamba_params), default=1
+        )
+        self.pp_microbatch_cap = PPMicrobatchCap.create(
+            self, self.parallel_config.pipeline_parallel_size
+        )
         self.mamba_has_prefill_checkpoint_blocks = bool(mamba_params) and all(
             p.num_prefill_checkpoint_blocks > 0 for p in mamba_params
         )
@@ -494,8 +497,10 @@ class Scheduler(SchedulerInterface):
         self.mamba_partial_cache_hit = (
             self.need_mamba_block_aligned_split
             and self.hash_block_size < self.block_size
-            and self.kv_cache_manager.coordinator.enable_partial_hash_hits
+            and self.kv_cache_manager.enable_partial_hash_hits
         )
+        if self.prefill_chunk_alignment > 1:
+            self._validate_prefill_chunk_alignment()
         # Only split at shared-prefix junctions the manager can publish.
         self.mamba_shared_prefix_checkpoint = (
             self.mamba_partial_cache_hit
@@ -531,6 +536,9 @@ class Scheduler(SchedulerInterface):
         # Parked async KV loads can number thousands, so theirs are cached until
         # they are scheduled; prefill chunks are few and summed on demand.
         self._inflight_prefills: set[Request] = set()
+        # Pending reports by request id, as (client index, remaining prefill
+        # tokens); a newer report replaces an older one.
+        self._pending_prefill_progress: dict[str, tuple[int, int]] = {}
         self._parked_reservations: dict[Request, int] = {}
         self._parked_reserved_blocks = 0
 
@@ -597,6 +605,46 @@ class Scheduler(SchedulerInterface):
         return max(
             1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
         )
+
+    def _validate_prefill_chunk_alignment(self) -> None:
+        """Reject configs under which an aligned prefill could never advance."""
+        alignment = self.prefill_chunk_alignment
+        config = self.scheduler_config
+        # Beside a decode per other request, one aligned chunk plus the token
+        # that `_clip_prefill_chunk_end` keeps with it must fit.
+        min_budget = alignment + self.max_num_running_reqs
+        if self.max_num_scheduled_tokens < min_budget:
+            raise ValueError(
+                f"Prefill chunks aligned to {alignment} tokens need "
+                f"max_num_batched_tokens >= {min_budget} with "
+                f"max_num_seqs={self.max_num_running_reqs}."
+            )
+        if 0 < config.long_prefill_token_threshold <= alignment:
+            raise ValueError(
+                "long_prefill_token_threshold must be above the prefill chunk "
+                f"alignment ({alignment})."
+            )
+        if config.disable_chunked_mm_input:
+            raise ValueError(
+                "disable_chunked_mm_input is not supported with a prefill chunk "
+                "alignment."
+            )
+        if self.need_mamba_block_aligned_split:
+            cache_grid = (
+                self.hash_block_size
+                if self.mamba_partial_cache_hit
+                else self.block_size
+            )
+            # Without internal checkpoints a chunk could have to stop one token
+            # before the prompt's end.
+            if (
+                cache_grid % alignment != 0
+                or not self.mamba_has_prefill_checkpoint_blocks
+            ):
+                raise ValueError(
+                    f"Prefix caching every {cache_grid} tokens does not fit the "
+                    f"prefill chunk alignment ({alignment})."
+                )
 
     def _mamba_block_aligned_split(
         self,
@@ -724,14 +772,14 @@ class Scheduler(SchedulerInterface):
         )
         return blocks, num_local, shared_prefix_boundary, False
 
-    def _reserve_prefill_lookahead(
+    def _clip_prefill_chunk_end(
         self,
         request: Request,
         num_computed_tokens: int,
         num_new_tokens: int,
     ) -> int:
         """Never end a prefill chunk within num_prefill_lookahead of the
-        prefill end.
+        prefill end, nor off prefill_chunk_alignment.
 
         At a chunked-prefill boundary, the multi-module MTP drafter consumes
         the next num_prefill_lookahead known prefill tokens as draft inputs. A
@@ -739,10 +787,19 @@ class Scheduler(SchedulerInterface):
         sampled drafts, permanently polluting the trailing modules' KV caches.
         Either finish the prefill or leave at least num_prefill_lookahead for
         the next chunk. No-op for eagle-family drafters (lookahead 1).
+
+        Under an alignment, the last chunk also keeps at least two tokens: a
+        one-token chunk runs as a decode, on other kernels than a prefill.
         """
         remaining = request.num_tokens - num_computed_tokens - num_new_tokens
         if 0 < remaining < self.num_prefill_lookahead:
             num_new_tokens -= self.num_prefill_lookahead - remaining
+        if remaining > 0 and self.prefill_chunk_alignment > 1:
+            end = num_computed_tokens + num_new_tokens
+            end -= end % self.prefill_chunk_alignment
+            if end == request.num_tokens - 1:
+                end -= self.prefill_chunk_alignment
+            num_new_tokens = end - num_computed_tokens
         return max(num_new_tokens, 0)
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
@@ -884,8 +941,10 @@ class Scheduler(SchedulerInterface):
                 [] if self.is_mm_encoder_only else None
             )
             evictions: list[tuple[str, int]] = []
-            new_encoder_compute_budget = encoder_compute_budget
+            encoder_compute_cost = 0
+            new_cache_hits: list[int] | None = None
             if request.has_encoder_inputs:
+                new_cache_hits = []
                 (
                     encoder_inputs_to_schedule,
                     num_new_tokens,
@@ -900,15 +959,19 @@ class Scheduler(SchedulerInterface):
                     encoder_compute_budget,
                     shift_computed_tokens=self.num_prefill_lookahead,
                     publication_inputs=publication_inputs,
+                    new_cache_hits=new_cache_hits,
+                )
+                encoder_compute_cost = (
+                    encoder_compute_budget - new_encoder_compute_budget
                 )
 
-            # Multi-module MTP: avoid ending a prefill chunk within
-            # num_prefill_lookahead of the prefill end.
-            num_new_tokens = self._reserve_prefill_lookahead(
+            num_new_tokens = self._clip_prefill_chunk_end(
                 request, request.num_computed_tokens, num_new_tokens
             )
 
             if num_new_tokens == 0:
+                for input_id in new_cache_hits or ():
+                    self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # The request cannot be scheduled because one of the following
                 # reasons:
                 # 1. No new tokens to schedule. This may happen when
@@ -995,6 +1058,9 @@ class Scheduler(SchedulerInterface):
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+                            self.kv_cache_manager.evict_uncomputed_blocks(
+                                preempted_req_id, preempted_req.num_computed_tokens
+                            )
                             if preempted_encoder_inputs:
                                 del scheduled_encoder_inputs[preempted_req_id]
                                 # Restore encoder compute budget if the preempted
@@ -1032,6 +1098,9 @@ class Scheduler(SchedulerInterface):
                     # it was removed from `self.running`, so `req_index`
                     # already points at the next one.
                     continue
+                if request.status == RequestStatus.RUNNING:
+                    for input_id in new_cache_hits or ():
+                        self.encoder_cache_manager.free_encoder_input(request, input_id)
                 # Cannot schedule this request.
                 break
 
@@ -1078,7 +1147,7 @@ class Scheduler(SchedulerInterface):
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 if iteration_details is not None:
                     num_scheduled_encoder_inputs += len(encoder_inputs_to_schedule)
-                encoder_compute_budget = new_encoder_compute_budget
+                encoder_compute_budget -= encoder_compute_cost
             if encoder_inputs_to_schedule or external_load_encoder_input:
                 self._allocate_encoder_inputs(
                     request,
@@ -1100,6 +1169,18 @@ class Scheduler(SchedulerInterface):
                 if req.lora_request and req.lora_request.lora_int_id > 0
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
+
+        max_loras = self.lora_config.max_loras if self.lora_config else 0
+
+        def waiting_lora_blocked(request: Request) -> bool:
+            return (
+                request.lora_request is not None
+                and len(scheduled_loras) == max_loras
+                and request.lora_request.lora_int_id not in scheduled_loras
+            )
+
+        if self.lora_config and self.ec_connector is not None:
+            self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
 
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
@@ -1168,6 +1249,15 @@ class Scheduler(SchedulerInterface):
                     skip_request(request_queue)
                     continue
 
+                if (
+                    request_queue is self.kv_holding_waiting
+                    and not self._holds_kv_blocks(request)
+                ):
+                    # Its async KV load failed with no valid prefix, so
+                    # _update_waiting_for_remote_kv freed its blocks.
+                    self.waiting.prepend_request(request_queue.pop_request())
+                    continue
+
                 if request.num_stale_output_tokens and not request.drop_stale_output:
                     # Deliverable stale output still in flight: resuming now
                     # could resample a position that output later delivers.
@@ -1176,14 +1266,7 @@ class Scheduler(SchedulerInterface):
                     continue
 
                 # Check that adding the request still respects the max_loras constraint.
-                if (
-                    self.lora_config
-                    and request.lora_request
-                    and (
-                        len(scheduled_loras) == self.lora_config.max_loras
-                        and request.lora_request.lora_int_id not in scheduled_loras
-                    )
-                ):
+                if self.lora_config and waiting_lora_blocked(request):
                     # Scheduling would exceed max_loras, skip.
                     skip_request(request_queue)
                     continue
@@ -1206,6 +1289,12 @@ class Scheduler(SchedulerInterface):
                         if self.aux_output_connector is not None
                         else None
                     )
+                    if self.prefill_chunk_alignment > 1:
+                        # No one-token last chunk, as in _clip_prefill_chunk_end.
+                        max_cache_hit_length = request.get_max_cache_hit_length(
+                            max_cache_hit_length
+                        )
+                        max_cache_hit_length = max(0, max_cache_hit_length - 1)
                     (
                         new_computed_blocks,
                         num_new_local_computed_tokens,
@@ -1230,6 +1319,10 @@ class Scheduler(SchedulerInterface):
                         if request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
 
+                        if self.ec_connector is not None and request.mm_features:
+                            self.ec_connector.set_waiting_kv_lookup_blocked(
+                                request, ext_tokens is None
+                            )
                         if ext_tokens is None:
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
@@ -1238,7 +1331,10 @@ class Scheduler(SchedulerInterface):
                             continue
 
                         if self.prefix_replay_tokens and not (
-                            ext_tokens and self._load_restores_replay_window(request)
+                            ext_tokens
+                            and self._load_restores_replay_window(
+                                request, block_aligned_local + ext_tokens
+                            )
                         ):
                             # DSV41 SWA bounded replay recomputes the hit's last
                             # window, from the block holding its first
@@ -1311,7 +1407,9 @@ class Scheduler(SchedulerInterface):
                     # nothing.
                     window_loaded = bool(
                         num_external_computed_tokens
-                    ) and self._load_restores_replay_window(request)
+                    ) and self._load_restores_replay_window(
+                        request, num_computed_tokens
+                    )
                     if (
                         not window_loaded
                         and 0 < num_computed_tokens <= self.prefix_replay_tokens
@@ -1502,9 +1600,7 @@ class Scheduler(SchedulerInterface):
                             publication_inputs=publication_inputs,
                         )
 
-                    # Multi-module MTP: avoid ending a prefill chunk within
-                    # num_prefill_lookahead of the prefill end.
-                    num_new_tokens = self._reserve_prefill_lookahead(
+                    num_new_tokens = self._clip_prefill_chunk_end(
                         request, num_computed_tokens, num_new_tokens
                     )
 
@@ -1555,16 +1651,18 @@ class Scheduler(SchedulerInterface):
                         for i in encoder_inputs_to_schedule
                     )
 
+                # Sharing blocks another request would recycle raises its
+                # remaining blocks.
+                num_recyclable_hit_blocks = (
+                    self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
+                )
                 reserved_blocks = 0
                 if load_kv_async:
-                    # An async load holds its blocks for the whole transfer with
-                    # no forward progress and isn't preemptible here. Admit it
-                    # only if it fits in (free - other in-flight reservations)
-                    # plus its own spec decode step blocks, to avoid deadlock and
-                    # predictable preemptions.
+                    # An async load can't be preempted, so its full sequence
+                    # must fit beside the other in-flight prefills' reservations.
                     reserved_blocks = (
                         self._inflight_prefill_reserved_blocks()
-                        + self._spec_decode_step_blocks
+                        + num_recyclable_hit_blocks
                     )
 
                 # Replayed tokens are already counted in the adopted hit; a
@@ -1579,14 +1677,18 @@ class Scheduler(SchedulerInterface):
                     num_external_computed_tokens=num_external_computed_tokens,
                     delay_cache_blocks=load_kv_async,
                     skip_zeroing_group_ids=(
-                        self.connector.get_loaded_kv_cache_group_ids(request)
+                        self.connector.get_loaded_kv_cache_group_ids_for_prefix(
+                            request, num_computed_tokens
+                        )
                         if load_kv_async and self.connector is not None
                         else ()
                     ),
                     num_encoder_tokens=num_encoder_tokens,
-                    full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                    full_sequence_must_fit=self.scheduler_reserve_full_isl
+                    or load_kv_async,
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
+                    num_decode_step_tokens=self._decode_step_tokens,
                 )
 
                 if new_blocks is None:
@@ -1598,6 +1700,10 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
                     break
+
+                if num_recyclable_hit_blocks:
+                    for parked in self._parked_reservations:
+                        self._reserve_parked(parked)
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -1689,6 +1795,11 @@ class Scheduler(SchedulerInterface):
                 if num_external_computed_tokens > 0:
                     # load_kv_async is False here
                     has_sync_kv_loads = True
+                    self._sync_kv_load_blocks[request.request_id] = (
+                        self.kv_cache_manager.get_block_ids_from_token(
+                            request.request_id, num_new_local_computed_tokens
+                        )
+                    )
                 if self.collect_stats:
                     request.record_event(
                         EngineCoreEventType.SCHEDULED, scheduled_timestamp
@@ -1797,9 +1908,12 @@ class Scheduler(SchedulerInterface):
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
-                req_to_new_blocks[req.request_id].get_block_ids(),
+                req_to_new_blocks[req.request_id].get_block_ids(packed=True),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                # Recomputing a failed KV load can roll a request back below them.
+                strip_computed_prompt_embeds=self.connector is None
+                or not self.recompute_kv_load_failures,
             )
             for req in scheduled_new_reqs
         ]
@@ -2010,6 +2124,18 @@ class Scheduler(SchedulerInterface):
         request.num_output_placeholders = 0
         request.num_output_placeholder_steps = 0
         request.num_preemptions += 1
+        # Report the requeued work now, before the request runs again.
+        if (
+            self.scheduler_config.enable_prefill_progress
+            and request.prefill_progress_report_interval > 0
+            and request.num_output_tokens == 0
+        ):
+            request.prefill_remaining_token_num = None
+            request.prefill_progress_report_interval = 0
+            self._pending_prefill_progress[request.request_id] = (
+                request.client_index,
+                request.num_tokens,
+            )
         if self.collect_stats:
             self._num_preempted_reqs += 1
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
@@ -2269,6 +2395,7 @@ class Scheduler(SchedulerInterface):
         shift_computed_tokens: int,
         *,
         publication_inputs: list[int] | None = None,
+        new_cache_hits: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int], list[tuple[str, int]]]:
         with self.encoder_cache_manager.plan_evictions() as evictions:
             inputs = self._try_schedule_encoder_inputs(
@@ -2279,6 +2406,7 @@ class Scheduler(SchedulerInterface):
                 shift_computed_tokens=shift_computed_tokens,
                 pending_evictions=evictions,
                 publication_inputs=publication_inputs,
+                new_cache_hits=new_cache_hits,
             )
         return (*inputs, evictions)
 
@@ -2292,6 +2420,7 @@ class Scheduler(SchedulerInterface):
         *,
         pending_evictions: list[tuple[str, int]] | None = None,
         publication_inputs: list[int] | None = None,
+        new_cache_hits: list[int] | None = None,
     ) -> tuple[list[int], int, int, list[int], list[int]]:
         """Determine which encoder inputs need to be scheduled in the current step,
         and update `num_new_tokens` and encoder token budget accordingly.
@@ -2432,7 +2561,13 @@ class Scheduler(SchedulerInterface):
                 ):
                     return [], 0, encoder_compute_budget, [], []
 
+                already_referenced = (
+                    new_cache_hits is None
+                    or i in self.encoder_cache_manager.get_cached_input_ids(request)
+                )
                 if self.encoder_cache_manager.check_and_update_cache(request, i):
+                    if new_cache_hits is not None and not already_referenced:
+                        new_cache_hits.append(i)
                     # The encoder input is already computed and cached from a
                     # previous step.
                     continue
@@ -2549,6 +2684,31 @@ class Scheduler(SchedulerInterface):
         )
         return GrammarOutput(structured_output_request_ids, bitmask)
 
+    def _report_prefill_progress(self, request: Request) -> int | None:
+        """This step's report, or None when it is not due yet."""
+        if request.prefill_progress_report_interval == 0:
+            # Fixed interval from the total prompt length; a coarse report is
+            # enough for routing.
+            request.prefill_progress_report_interval = max(
+                1,
+                -(-request.num_tokens // PREFILL_PROGRESS_UPDATES_PER_REQUEST),
+            )
+        computed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        remaining = max(0, request.num_tokens - computed)
+        if remaining <= 0:
+            # Zero is a state change, never throttled. Keep the interval so a
+            # later preemption still knows this request was reporting.
+            request.prefill_remaining_token_num = None
+            return 0
+        last = request.prefill_remaining_token_num
+        if (
+            last is not None
+            and 0 <= last - remaining < request.prefill_progress_report_interval
+        ):
+            return None
+        request.prefill_remaining_token_num = remaining
+        return remaining
+
     def update_from_output(
         self,
         scheduler_output: SchedulerOutput,
@@ -2599,6 +2759,10 @@ class Scheduler(SchedulerInterface):
         logprob_rows: dict[int, list[tuple[int, int, int]]] = defaultdict(list)
         # Updates dropped on arrival precede outputs of any later update.
         self._emit_dropped_streaming_updates(outputs)
+        enable_prefill_progress = self.scheduler_config.enable_prefill_progress
+        pending_progress = self._pending_prefill_progress
+        self._pending_prefill_progress = {}
+
         spec_decoding_stats: SpecDecodingStats | None = None
 
         failed_kv_load_req_ids: set[str] = set()
@@ -2609,15 +2773,23 @@ class Scheduler(SchedulerInterface):
             failed_kv_load_req_ids.update(
                 self._handle_failed_recving(kv_connector_output.failed_recving)
             )
+        if kv_connector_output and kv_connector_output.failed_sync_recving:
+            failed_kv_load_req_ids.update(
+                self._handle_failed_sync_recving(
+                    kv_connector_output.failed_sync_recving
+                )
+            )
+        if self.connector is not None and self._sync_kv_load_blocks:
+            for req_id in [
+                r for r in self._sync_kv_load_blocks if r in num_scheduled_tokens
+            ]:
+                del self._sync_kv_load_blocks[req_id]
         if kv_connector_output and kv_connector_output.invalid_block_ids:
             # These blocks contain externally computed tokens that failed to
             # load. Identify affected requests and adjust their computed token
             # count to trigger recomputation of the invalid blocks.
             failed_kv_load_req_ids.update(
-                self._handle_invalid_blocks(
-                    kv_connector_output.invalid_block_ids,
-                    num_scheduled_tokens,
-                )
+                self._handle_invalid_blocks(kv_connector_output.invalid_block_ids)
             )
         if kv_connector_output and kv_connector_output.mrope_position_deltas:
             # Record before the loop below can finish (and free) a request.
@@ -2646,6 +2818,18 @@ class Scheduler(SchedulerInterface):
                     output_is_stale = True
                     request.num_stale_output_tokens -= num_tokens_scheduled
                     assert request.num_stale_output_tokens >= 0
+                # In-flight is settled, so this step's tokens count as done.
+                if (
+                    enable_prefill_progress
+                    and request.num_output_tokens == 0
+                    and not request.is_finished()
+                ):
+                    progress = self._report_prefill_progress(request)
+                    if progress is not None:
+                        pending_progress[request.request_id] = (
+                            request.client_index,
+                            progress,
+                        )
             if failed_kv_load_req_ids and req_id in failed_kv_load_req_ids:
                 # skip failed or rescheduled requests from KV load failure
                 continue
@@ -2824,6 +3008,10 @@ class Scheduler(SchedulerInterface):
                 if finished:
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
                     aux_objects = request.aux_objects
+                    if request.prefill_remaining_token_num is not None:
+                        request.prefill_remaining_token_num = None
+                        # Ride on the terminal output when there is one.
+                        pending_progress[req_id] = (request.client_index, 0)
                     if (
                         prefill_stats is not None
                         and kv_transfer_params is not None
@@ -2863,9 +3051,14 @@ class Scheduler(SchedulerInterface):
                         (len(client_outputs), req_index, num_logprob_positions)
                     )
                 # Add EngineCoreOutput for this Request.
+                # Skip the lookup when nothing is pending, e.g. when disabled.
+                attached = (
+                    pending_progress.pop(req_id, None) if pending_progress else None
+                )
                 client_outputs.append(
                     EngineCoreOutput(
                         request_id=req_id,
+                        remaining_prefill_tokens=attached[1] if attached else None,
                         new_token_ids=new_token_ids,
                         finish_reason=finish_reason,
                         new_sampling_mask=new_sampling_mask,
@@ -2936,9 +3129,11 @@ class Scheduler(SchedulerInterface):
                     )
                 )
 
-        # KV Connector: update state for finished KV Transfers.
-        if kv_connector_output:
-            self._update_from_kv_xfer_finished(kv_connector_output)
+        # Drain scheduler-side KV completions when TP=1 returns None on 0-token steps.
+        if self.connector is not None:
+            self._update_from_kv_xfer_finished(
+                kv_connector_output or KVConnectorOutput()
+            )
 
         # EC Connector: update state from worker-side EC connector output.
         if self.ec_connector is not None and ec_connector_output:
@@ -2997,6 +3192,16 @@ class Scheduler(SchedulerInterface):
 
         # Updates dropped at turn end follow the turn's final output.
         self._emit_dropped_streaming_updates(outputs)
+        for request_id, (client_index, update) in pending_progress.items():
+            if request_id not in self.requests:
+                continue
+            outputs[client_index].append(
+                EngineCoreOutput(
+                    request_id=request_id,
+                    new_token_ids=[],
+                    remaining_prefill_tokens=update,
+                )
+            )
 
         # A batch may complete after its encoder cache entries were reset.
         ec_events = (
@@ -3239,36 +3444,26 @@ class Scheduler(SchedulerInterface):
         scheduled_encoder_inputs: dict[str, list[int]],
     ) -> dict[str, dict[int, MultiModalKwargsItem | None]]:
         # Installations (including resume/streaming) replace worker features.
-        # SHM descriptors follow the processor cache's separate ACK protocol;
-        # EngineCore cannot replay their resolved tensors.
+        # SHM descriptors and their aliases retain their worker-side payload;
+        # EngineCore cannot replay the resolved tensors.
         for new_request in new_requests:
             if not new_request.mm_features:
                 continue
             self._pending_encoder_input_ids[new_request.req_id] = {
                 i
                 for i, feature in enumerate(new_request.mm_features)
-                if feature.data is not None and "address" not in feature.data
+                if feature.data is not None
+                and "address" not in feature.data
+                and feature.shm_encoder_input_source is None
             }
 
         updates: dict[str, dict[int, MultiModalKwargsItem | None]] = {}
         for req_id in scheduled:
             request = self.requests[req_id]
             pending = self._pending_encoder_input_ids.get(req_id)
-            if pending is None:
+            if not pending:
                 continue
             encoding = scheduled_encoder_inputs.get(req_id, ())
-            if not pending and not encoding:
-                continue
-            for input_id in encoding:
-                data = request.mm_features[input_id].data
-                if (
-                    input_id not in pending
-                    and data is not None
-                    and "address" not in data
-                ):
-                    # A running request may rewind without being reinstalled.
-                    updates.setdefault(req_id, {})[input_id] = data
-                    pending.add(input_id)
 
             # schedule() advances progress before execution. Exclude in-flight
             # prefill and speculative placeholders to obtain confirmed progress.
@@ -3589,9 +3784,9 @@ class Scheduler(SchedulerInterface):
         that writes them may still be in flight.
         """
         if not self.defer_block_free or fence_seq <= self.processed_step_seq:
-            self.kv_cache_manager.block_pool.free_blocks(blocks)
+            self.kv_cache_manager.free_blocks(blocks)
             return
-        self.deferred_frees.append((fence_seq, blocks[::-1]))
+        self.deferred_frees.append((fence_seq, blocks))
 
     def _drain_deferred_frees(self):
         """Return deferred blocks whose fence step has completed.
@@ -3605,8 +3800,7 @@ class Scheduler(SchedulerInterface):
             if fence > self.processed_step_seq:
                 break
             _, blocks = self.deferred_frees.popleft()
-            # Free in reverse order so that the tail blocks are evicted first.
-            self.kv_cache_manager.block_pool.free_blocks(reversed(blocks))
+            self.kv_cache_manager.free_blocks(blocks)
 
     def _drain_deferred_loads(self) -> None:
         """Start deferred async loads whose fence step has completed."""
@@ -3897,6 +4091,12 @@ class Scheduler(SchedulerInterface):
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
+        if request.status not in (
+            RequestStatus.FINISHED_ABORTED,
+            RequestStatus.FINISHED_ERROR,
+        ):
+            self.kv_cache_manager.cache_retained_blocks(request)
+
         block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
             request_id=request.request_id,
             num_computed_tokens=request.num_computed_tokens,
@@ -3933,21 +4133,8 @@ class Scheduler(SchedulerInterface):
 
     def _request_remaining_blocks(self, request: Request) -> int:
         """Blocks `request` still needs to hold its full sequence and be promoted."""
-        full_num_tokens = min(request.num_tokens, self.max_model_len)
-        num_tokens = full_num_tokens
-        if self.num_spec_tokens:
-            num_tokens += 1 + self.num_spec_tokens + self.num_lookahead_tokens
-        return self.kv_cache_manager.coordinator.get_num_blocks_to_allocate(
-            request_id=request.request_id,
-            num_tokens=num_tokens,
-            new_computed_blocks=self.kv_cache_manager.empty_kv_cache_blocks.blocks,
-            num_encoder_tokens=0,
-            total_computed_tokens=request.num_computed_tokens,
-            num_local_computed_tokens=request.num_computed_tokens,
-            num_tokens_main_model=full_num_tokens,
-            apply_admission_cap=True,
-            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
-            num_prompt_tokens=request.num_prompt_tokens,
+        return self.kv_cache_manager.get_request_remaining_blocks(
+            request, num_extra_tokens=self._decode_step_tokens
         )
 
     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
@@ -3968,7 +4155,7 @@ class Scheduler(SchedulerInterface):
 
     def _reserve_parked(self, request: Request) -> None:
         """Cache a parked async KV load's reservation. Set when parked and refreshed
-        at promotion, the only points where the load's held blocks change."""
+        when its held blocks change: at promotion, or when shared by a prefix hit."""
         if self.kv_cache_config.hisparse_host_num_blocks is not None:
             # HiSparse's depends on free host blocks, so it is summed on demand.
             self._inflight_prefills.add(request)
@@ -3981,14 +4168,17 @@ class Scheduler(SchedulerInterface):
     def _unreserve_parked(self, request: Request) -> None:
         self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
 
-    def _load_restores_replay_window(self, request: Request) -> bool:
+    def _load_restores_replay_window(self, request: Request, end_token: int) -> bool:
         """Whether the KV connector's load for `request` restores every DSV41
         SWA bounded-replay group, as a P/D transfer of the request's own blocks
         does; a prefix-cache store holds no window."""
         assert self.connector is not None
+        loaded_groups = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
+            request, end_token
+        )
         return bool(self.prefix_replay_group_ids) and set(
             self.prefix_replay_group_ids
-        ).issubset(self.connector.get_loaded_kv_cache_group_ids(request))
+        ).issubset(loaded_groups)
 
     def _mark_prefix_replay(
         self, request: Request, num_hit_tokens: int, window_loaded: bool
@@ -4054,7 +4244,7 @@ class Scheduler(SchedulerInterface):
             request,
             request.num_computed_tokens,
             window_loaded=not load_failed
-            and self._load_restores_replay_window(request),
+            and self._load_restores_replay_window(request, request.num_computed_tokens),
         )
         if num_replay_tokens > 0:
             request.num_computed_tokens -= num_replay_tokens
@@ -4148,20 +4338,19 @@ class Scheduler(SchedulerInterface):
         self,
         requests: Iterable[Request],
         invalid_block_ids: set[int],
-        num_scheduled_tokens: dict[str, int],
         evict_blocks: bool = True,
     ) -> tuple[set[str], int, set[int]]:
         """Identify and update requests affected by invalid KV cache blocks.
 
-        This method scans the given requests, detects those with invalid blocks
-        and adjusts their `num_computed_tokens` to the longest valid prefix.
-        For observability, it also accumulates the total number of tokens that
-        will need to be recomputed across all affected requests.
+        Scans `requests` for blocks in `invalid_block_ids`. For async requests
+        (`evict_blocks=False`, still waiting on remote KV), truncates
+        `num_computed_tokens` to the longest valid prefix. For running sync
+        requests (`evict_blocks=True`), collects invalid and downstream blocks
+        for eviction so `_handle_invalid_blocks` can evict and preempt them.
 
         Args:
             requests: The set of requests to scan for invalid blocks.
             invalid_block_ids: IDs of invalid blocks.
-            num_scheduled_tokens: req_id -> number of scheduled tokens.
             evict_blocks: Whether to collect blocks for eviction (False for
                 async requests which aren't cached yet).
 
@@ -4178,23 +4367,16 @@ class Scheduler(SchedulerInterface):
         affected_req_ids: set[str] = set()
         total_affected_tokens = 0
         blocks_to_evict: set[int] = set()
-        # If a block is invalid and shared by multiple requests in the batch,
-        # these requests must be rescheduled, but only the first will recompute
-        # it. This set tracks blocks already marked for recomputation.
-        marked_invalid_block_ids: set[int] = set()
         for request in requests:
-            is_affected = False
-            marked_invalid_block = False
             req_id = request.request_id
             # One block-id list per KV cache group; single-group layouts are
             # enforced by _handle_invalid_blocks.
             (req_block_ids,) = self.kv_cache_manager.get_block_ids(req_id)
-            # We iterate only over blocks that may contain externally computed
-            # tokens
-            req_num_computed_tokens = (
-                request.num_computed_tokens - num_scheduled_tokens.get(req_id, 0)
+            # Scan only blocks that may hold loaded KV: in-flight steps compute
+            # their tokens rather than load them.
+            req_num_computed_tokens = request.num_computed_tokens - (
+                request.num_in_flight_tokens - request.num_stale_output_tokens
             )
-
             req_num_computed_blocks = (
                 req_num_computed_tokens + self.block_size - 1
             ) // self.block_size
@@ -4202,50 +4384,16 @@ class Scheduler(SchedulerInterface):
                 if block_id not in invalid_block_ids:
                     continue
 
-                is_affected = True
-
-                if block_id in marked_invalid_block_ids:
-                    # This invalid block is shared with a previous request
-                    # and was already marked for recomputation.
-                    # This means this request can still consider this block
-                    # as computed when rescheduled.
-                    # Currently this only applies to sync loading; Async
-                    # loading does not yet support block sharing
-                    continue
-
-                marked_invalid_block_ids.add(block_id)
-
-                if marked_invalid_block:
-                    # This request has already marked an invalid block for
-                    # recomputation and updated its num_computed_tokens.
-                    continue
-
-                marked_invalid_block = True
-                # Truncate the computed tokens at the first failed block
-                request.num_computed_tokens = idx * self.block_size
-                num_affected_tokens = (
-                    req_num_computed_tokens - request.num_computed_tokens
-                )
-                total_affected_tokens += num_affected_tokens
-
-                # collect invalid block and all downstream dependent blocks
+                valid_prefix_tokens = idx * self.block_size
+                total_affected_tokens += req_num_computed_tokens - valid_prefix_tokens
+                affected_req_ids.add(req_id)
                 if evict_blocks:
+                    # Collect the invalid block and all downstream dependent blocks.
                     blocks_to_evict.update(req_block_ids[idx:])
-
-            if is_affected:
-                if not marked_invalid_block:
-                    # All invalid blocks of this request are shared with
-                    # previous requests and will be recomputed by them.
-                    # Revert to considering only cached tokens as computed.
-                    # Currently this only applies to sync loading; Async
-                    # loading does not yet support block sharing
-                    total_affected_tokens += (
-                        request.num_computed_tokens - req_num_computed_tokens
-                    )
-                    request.num_computed_tokens = req_num_computed_tokens
-
-                affected_req_ids.add(request.request_id)
-                self._refresh_queued_workload(request)
+                else:
+                    request.num_computed_tokens = valid_prefix_tokens
+                    self._refresh_queued_workload(request)
+                break
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
 
@@ -4263,11 +4411,120 @@ class Scheduler(SchedulerInterface):
                     request.num_computed_tokens = 0
                     self._refresh_queued_workload(request)
                     self.failed_recving_kv_req_ids.add(req_id)
+                    request.has_failed_kv_load = True
         return set() if self.recompute_kv_load_failures else affected_req_ids
 
-    def _handle_invalid_blocks(
-        self, invalid_block_ids: set[int], num_scheduled_tokens: dict[str, int]
-    ) -> set[str]:
+    def _handle_failed_sync_recving(self, failed_req_ids: set[str]) -> set[str]:
+        """Recover requests whose synchronous KV load failed.
+
+        The step's forward already ran on incomplete KV, so every block the
+        load wrote is bad, in every KV cache group. Those blocks are evicted
+        from the prefix cache, whatever the request's state now, together with
+        the blocks any request holds from them on, and requests that already
+        share them are handled too. Under the recompute policy the requests
+        are preempted and recomputed from scratch, as recurrent state cannot
+        resume from a partial prefix; otherwise they fail.
+
+        Returns:
+            IDs of affected requests whose output this step must be skipped.
+
+        """
+        bad_block_ids: list[set[int]] = [
+            set() for _ in self.kv_cache_config.kv_cache_groups
+        ]
+        failed: dict[str, Request] = {}
+        for req_id in failed_req_ids:
+            block_ids = self._sync_kv_load_blocks.get(req_id)
+            if block_ids is None:
+                logger.warning(
+                    "Ignoring a synchronous KV load failure for request %s, "
+                    "which did not load synchronously in this step.",
+                    req_id,
+                )
+                continue
+            for group_bad, ids in zip(bad_block_ids, block_ids):
+                group_bad.update(ids)
+            request = self.requests.get(req_id)
+            if request is not None and not request.is_finished():
+                failed[req_id] = request
+
+        affected = {
+            req_id
+            for req_id, request in failed.items()
+            if request.status == RequestStatus.RUNNING
+            # A request restarted since this load holds new blocks.
+            and not request.has_failed_kv_load
+        }
+        # Preempted, or restarted and resumed, before this output arrived.
+        preempted_early = set(failed) - affected
+        async_affected: set[str] = set()
+        blocks_to_evict = [set(ids) for ids in bad_block_ids]
+        for request in self.requests.values():
+            if request.status not in (
+                RequestStatus.RUNNING,
+                RequestStatus.WAITING_FOR_REMOTE_KVS,
+            ):
+                continue
+            # Everything a request holds from its first bad block on was
+            # computed over incomplete KV, including blocks of later steps.
+            block_ids = self.kv_cache_manager.get_block_ids_from_first_of(
+                request.request_id, bad_block_ids
+            )
+            if block_ids is None:
+                continue
+            for group_evict, ids in zip(blocks_to_evict, block_ids):
+                group_evict.update(ids)
+            if request.status == RequestStatus.RUNNING:
+                affected.add(request.request_id)
+            elif request.request_id not in failed:
+                async_affected.add(request.request_id)
+
+        self.kv_cache_manager.evict_blocks_by_group(blocks_to_evict)
+        failed_async = self._handle_failed_recving(async_affected)
+
+        if not self.recompute_kv_load_failures:
+            to_fail = affected | preempted_early | failed_async
+            if to_fail:
+                logger.error(
+                    "Failing %d request(s) due to synchronous KV load failure "
+                    "(failure_policy=fail). Request IDs: %s",
+                    len(to_fail),
+                    to_fail,
+                )
+            return to_fail
+
+        for req_id in preempted_early:
+            # Its in-flight output came from the bad forward.
+            failed[req_id].drop_stale_output = True
+            failed[req_id].has_failed_kv_load = True
+        self._restart_after_failed_sync_load(affected)
+        if affected or preempted_early or async_affected:
+            logger.warning(
+                "Recovered from synchronous KV load failure: %d request(s) "
+                "preempted for recompute, %d waiting request(s) rescheduled.",
+                len(affected) + len(preempted_early),
+                len(async_affected),
+            )
+        return affected
+
+    def _restart_after_failed_sync_load(self, req_ids: set[str]) -> None:
+        """Preempt the running requests in `req_ids`, which consumed KV that
+        a synchronous load failed to deliver.
+
+        A running request cannot be rewound in place: the model runner keeps
+        its own progress for it and later steps may already be in flight.
+        Preemption drops both, and the request recomputes from its valid
+        cached prefix rather than loading again.
+        """
+        timestamp = time.monotonic()
+        restarted = [r for r in self.running if r.request_id in req_ids]
+        self.running = remove_all(self.running, set(restarted))
+        # Preempt in reverse order so the requests resume in FIFO order.
+        for request in reversed(restarted):
+            request.has_failed_kv_load = True
+            self._preempt_request(request, timestamp, drop_stale_output=True)
+
+    def _handle_invalid_blocks(self, invalid_block_ids: set[int]) -> set[str]:
         """Handle requests affected by invalid KV cache blocks.
 
         Returns:
@@ -4282,7 +4539,8 @@ class Scheduler(SchedulerInterface):
                 "(invalid_block_ids) which is not supported for models "
                 "with multiple KV cache groups. "
                 "Connectors must report failed requests via "
-                "KVConnectorTransferResults.failed_recving instead."
+                "KVConnectorTransferResults.failed_recving (asynchronous "
+                "loads) or failed_sync_recving (synchronous loads) instead."
             )
 
         should_fail = not self.recompute_kv_load_failures
@@ -4295,10 +4553,7 @@ class Scheduler(SchedulerInterface):
         )
         async_failed_req_ids, num_failed_tokens, _ = (
             self._update_requests_with_invalid_blocks(
-                async_load_reqs,
-                invalid_block_ids,
-                num_scheduled_tokens,
-                evict_blocks=False,
+                async_load_reqs, invalid_block_ids, evict_blocks=False
             )
         )
 
@@ -4308,7 +4563,7 @@ class Scheduler(SchedulerInterface):
         # handle sync loads (may be cached, collect blocks for eviction)
         sync_failed_req_ids, num_failed_tokens, sync_blocks_to_evict = (
             self._update_requests_with_invalid_blocks(
-                self.running, invalid_block_ids, num_scheduled_tokens, evict_blocks=True
+                self.running, invalid_block_ids, evict_blocks=True
             )
         )
 
@@ -4318,10 +4573,9 @@ class Scheduler(SchedulerInterface):
         if not total_failed_requests:
             return set()
 
-        # evict invalid blocks and downstream dependent blocks from cache
-        # only when not using recompute policy (where blocks will be recomputed
-        # and reused by other requests sharing them)
-        if sync_blocks_to_evict and not self.recompute_kv_load_failures:
+        # Evict invalid blocks and downstream dependent blocks from the prefix cache
+        # before failing or preempting so no request can hit stale KV.
+        if sync_blocks_to_evict:
             self.kv_cache_manager.evict_blocks(sync_blocks_to_evict)
 
         if should_fail:
@@ -4344,5 +4598,8 @@ class Scheduler(SchedulerInterface):
 
         # Mark async requests with KV load failures for retry once loading completes
         self.failed_recving_kv_req_ids |= async_failed_req_ids
+        for req_id in async_failed_req_ids | sync_failed_req_ids:
+            self.requests[req_id].has_failed_kv_load = True
+        self._restart_after_failed_sync_load(sync_failed_req_ids)
         # Return sync affected IDs to skip in update_from_output
         return sync_failed_req_ids

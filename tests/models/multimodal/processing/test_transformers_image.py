@@ -11,6 +11,7 @@ from vllm.assets.image import ImageAsset
 from vllm.config import ModelConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
+from vllm.renderers.chat_utils import MultiModalItemTracker
 
 
 @pytest.mark.parametrize("model_id", ["llava-hf/llava-onevision-qwen2-0.5b-ov-hf"])
@@ -334,3 +335,25 @@ def test_nested_image_fields_split_per_image():
         assert isinstance(pixel_values, torch.Tensor)
         assert isinstance(num_image_patches, torch.Tensor)
         assert pixel_values.shape[1] == int(num_image_patches)
+
+
+@pytest.mark.parametrize(
+    ("model_id", "modality", "placeholder"),
+    [
+        ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", "image", "<image>"),
+        ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", "image_embeds", "<image>"),
+        (
+            "Qwen/Qwen3-VL-2B-Instruct",
+            "video",
+            "<|vision_start|><|video_pad|><|vision_end|>",
+        ),
+        ("ibm-granite/granite-speech-3.3-2b", "audio", "<|audio|>"),
+    ],
+)
+def test_placeholder_str(model_id, modality, placeholder):
+    """With string content, the chat frontend writes this placeholder into the
+    prompt text, so the prompt replacement must find it there."""
+    tracker = MultiModalItemTracker(
+        ModelConfig(model=model_id, model_impl="transformers", enable_mm_embeds=True)
+    )
+    assert tracker.add(modality, (None, None)) == placeholder
