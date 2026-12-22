@@ -254,7 +254,7 @@ class ModelOptBlockQuantMoEMethod(FusedMoEMethodBase):
         )
 
 
-ModelOptBlockQuantMoEMethod.weight_loader.__dict__["supports_moe_loading"] = True
+ModelOptBlockQuantMoEMethod.weight_loader.supports_moe_loading = True  # type: ignore[attr-defined]
 
 
 @register_weight_loader_v2_supported_method

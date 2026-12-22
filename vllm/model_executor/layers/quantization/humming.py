@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Callable
 from math import gcd
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any
 
 import regex as re
 import torch
@@ -604,12 +604,6 @@ class HummingLinearMethod(LinearMethodBase):
         return self.humming(x, skip_bias_add=bias is None)
 
 
-class _HummingSublayerConfig(TypedDict):
-    shape_n: int
-    shape_k: int
-    tensors_attrs: dict[str, dict[str, Any]]
-
-
 class HummingMoEMethod(FusedMoEMethodBase):
     def __init__(
         self, quant_config: HummingLayerQuantizationConfig, moe: "FusedMoEConfig"
@@ -732,7 +726,7 @@ class HummingMoEMethod(FusedMoEMethodBase):
         # (e.g., weight, weight_scale, etc.).
         # The weight names of sublayer start with the prefix "{sublayer_name}_"
         w13_output_size = intermediate_size_per_partition * self.moe.w13_num_shards
-        sublayer_configs: dict[str, _HummingSublayerConfig] = {
+        sublayer_configs: dict[str, dict[str, Any]] = {
             "w13": {
                 "shape_n": w13_output_size,
                 "shape_k": hidden_size,

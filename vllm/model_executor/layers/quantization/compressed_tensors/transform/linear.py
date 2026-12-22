@@ -82,7 +82,8 @@ class CompressedTensorsLinearTransformMethod(LinearMethodBase):
         layer.requires_unquantized_input = bool(self.input_tfms)
 
         # get weight loader for transforms
-        weight_loader = extra_weight_attrs.get("weight_loader")
+        weight_loader = extra_weight_attrs["weight_loader"]
+
         # HACK: UnquantizedLinearMethod does not support weight loader v2, but
         # transforms (specifically SharedWeightParameter) requires
         # weight loader v2. Until UnquantizedLinearMethod supports v2, we must
@@ -112,9 +113,6 @@ class CompressedTensorsLinearTransformMethod(LinearMethodBase):
             location = list(self.input_tfms.values())[0].args.location
             transform_name = f"{scheme_name}_{location}"
 
-            assert callable(weight_loader), (
-                "transforms require a callable weight_loader"
-            )
             transform = HadamardTransform(
                 self.input_tfms,
                 layer,
@@ -130,9 +128,6 @@ class CompressedTensorsLinearTransformMethod(LinearMethodBase):
             location = list(self.output_tfms.values())[0].args.location
             transform_name = f"{scheme_name}_{location}"
 
-            assert callable(weight_loader), (
-                "transforms require a callable weight_loader"
-            )
             transform = HadamardTransform(
                 self.output_tfms,
                 layer,
