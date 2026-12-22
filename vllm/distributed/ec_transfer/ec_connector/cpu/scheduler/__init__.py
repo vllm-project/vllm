@@ -294,10 +294,18 @@ class ECCPUScheduler:
             self._transport = ZmqClientTransport()
 
     def has_cache_item(self, identifier: str) -> bool:
+        return self.lookup_cache_item(identifier) is True
+
+    def lookup_cache_item(self, identifier: str) -> bool | None:
         if not self._is_consumer:
             return False
         entry = self._cache.get(identifier)
-        return entry is not None and entry.ready
+        if entry is None or entry.stale:
+            return False
+        # Only local offload can rely on our own save completion report.
+        if not entry.ready and self._is_producer and not self._nixl_enabled:
+            return None
+        return entry.ready
 
     def get_cache_publication_rows(
         self, request: "Request", input_id: int
@@ -445,7 +453,7 @@ class ECCPUScheduler:
                 self._republish_candidates[request] = candidates
 
         if not self._nixl_enabled:
-            return True  # CPU offload never blocks.
+            return True  # Local saves are checked per input during scheduling.
         first = self._first_in_batch
         self._first_in_batch = False
         if not self._is_consumer:

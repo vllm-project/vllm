@@ -2609,17 +2609,18 @@ class Scheduler(SchedulerInterface):
             load_from_connector = (
                 not needs_readmission
                 and self.ec_connector is not None
-                and self.ec_connector.has_cache_item(item_identifier)
+                and self.ec_connector.lookup_cache_item(item_identifier)
             )
             # External loads need cache space but consume no encoder compute.
-            if needs_readmission or not self.encoder_cache_manager.can_allocate(
+            defer = needs_readmission or load_from_connector is None
+            if defer or not self.encoder_cache_manager.can_allocate(
                 request,
                 i,
                 num_encoder_embeds if load_from_connector else encoder_compute_budget,
                 num_embeds_to_schedule,
                 pending_evictions=pending_evictions,
             ):
-                # The encoder cache is full or the encoder budget is exhausted.
+                # The input is pending or there is insufficient cache or compute.
                 # NOTE(woosuk): We assume that the encoder input tokens should
                 # be processed altogether, as the encoder usually uses
                 # bidirectional attention.

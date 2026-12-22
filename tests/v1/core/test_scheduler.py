@@ -10177,6 +10177,49 @@ def _make_eccpu_scheduler(ec_role, cpu_blocks, **scheduler_kwargs):
     return scheduler, connector
 
 
+@pytest.mark.parametrize("reset", [False, True])
+def test_ec_cpu_pending_save_defers_encoder_input(reset: bool) -> None:
+    """A GPU miss can reuse a pending CPU save unless the cache is reset."""
+    scheduler, connector = _make_eccpu_scheduler("ec_both", cpu_blocks=1)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=4, length=1)]],
+    )
+    try:
+        # A previous step dispatched a save. No GPU copy remains.
+        connector.update_state_after_alloc(request, 0)
+        save = connector.build_connector_meta(SchedulerOutput.make_empty())
+        assert "image" in save.saves
+
+        scheduler.add_request(request)
+        prefix = scheduler.schedule()
+        assert prefix.num_scheduled_tokens == {request.request_id: 4}
+        assert not prefix.scheduled_encoder_inputs
+        assert isinstance(prefix.ec_connector_metadata, ECCPUConnectorMetadata)
+        assert not prefix.ec_connector_metadata.loads
+        assert not scheduler.schedule().num_scheduled_tokens
+
+        if reset:
+            connector.reset()
+        else:
+            _complete_ec_saves(connector, "image")
+
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens == {request.request_id: 4}
+        meta = output.ec_connector_metadata
+        assert isinstance(meta, ECCPUConnectorMetadata)
+        if reset:
+            assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+            assert not meta.loads
+        else:
+            assert not output.scheduled_encoder_inputs
+            assert meta.loads["image"][1] == save.saves["image"]
+    finally:
+        scheduler.shutdown()
+
+
 @pytest.mark.parametrize("ec_role", ["ec_producer", "ec_both"])
 def test_ec_producer_republishes_runner_hit_after_cpu_eviction(ec_role):
     """A runner hit reserves a new CPU save without encoding or loading again."""

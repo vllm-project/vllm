@@ -300,6 +300,10 @@ class ECConnectorBase(ABC):
         """
         pass
 
+    def lookup_cache_item(self, identifier: str) -> bool | None:
+        """Return True for a hit, False for a miss, or None to retry next step."""
+        return self.has_cache_item(identifier)
+
     def get_cache_publication_rows(
         self, request: "Request", input_id: int
     ) -> int | None:
