@@ -15,6 +15,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.layers.quantization.input_quant_fp8 import QuantFP8
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
+    get_fp8_min_max,
     scaled_quantize,
 )
 from vllm.platforms import current_platform
@@ -166,7 +167,7 @@ def test_quantfp8_per_tensor_ignores_padding_rows(default_vllm_config, backend) 
         # The mask describes other rows than these, so it must not hide them.
         _, unmasked_scale = forward(x[3:6])
 
-    expected = pytest.approx(1 / torch.finfo(FP8_DTYPE).max)
+    expected = pytest.approx(1 / get_fp8_min_max()[1])
     assert scale.item() == expected
     assert unmasked_scale.item() == expected
 
