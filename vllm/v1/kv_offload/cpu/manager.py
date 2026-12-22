@@ -793,7 +793,6 @@ class CPUOffloadingManager(OffloadingManager):
         # flushes in-flight load job IDs to the workers before any new stores
         # can begin, preventing a cross-direction data race on reused offload chunk IDs.
         self._policy.clear()
-        self._chunk_source_tps = [0] * self._num_chunks
         self._request_accesses = {
             req_id: _RequestCacheAccess(
                 stored_chunks={} if state.stored_chunks is not None else None,
@@ -803,6 +802,7 @@ class CPUOffloadingManager(OffloadingManager):
             if state.counted_keys or state.stored_chunks is not None
         }
         self._finished_req_ids.clear()
+        self._chunk_source_tps = [0] * self._num_chunks
         self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
