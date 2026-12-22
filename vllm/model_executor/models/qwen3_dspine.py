@@ -80,14 +80,11 @@ class AdjacentCausalInjection(nn.Module):
         )
 
     @staticmethod
-    def rms(states: torch.Tensor) -> torch.Tensor:
-        return (
-            states.float()
-            .square()
-            .mean(-1, keepdim=True)
-            .clamp_min(torch.finfo(torch.float32).tiny)
-            .sqrt()
-        )
+    def rms(
+        states: torch.Tensor, min_variance: float = torch.finfo(torch.float32).tiny
+    ) -> torch.Tensor:
+        variance = states.float().square().mean(-1, keepdim=True)
+        return variance.clamp_min(min_variance).sqrt()
 
     def project(self, layer_idx: int, hidden_states: torch.Tensor) -> torch.Tensor:
         normalized = hidden_states.float() / (self.rms(hidden_states) + self.eps)
@@ -149,6 +146,13 @@ class AdjacentCausalInjection(nn.Module):
         )
 
 
+def _candidate_logits(
+    states: torch.Tensor, weight: torch.Tensor, ids: torch.Tensor
+) -> torch.Tensor:
+    """Score each receiver against its candidate vocabulary rows in FP32."""
+    return torch.einsum("...kh,...jh->...kj", states.float(), weight[ids].float())
+
+
 def _score_transitions(
     injection: AdjacentCausalInjection,
     norm: nn.Module,
@@ -180,7 +184,6 @@ def _score_transitions(
             shard.added_vocab_start_index,
             shard.added_vocab_end_index,
         )
-    successor_weights = lm_head.weight[local_ids].float()
     exact_features = transfer_codebook[predecessor_ids].float() * math.sqrt(
         injection.transfer_dim
     )
@@ -196,7 +199,7 @@ def _score_transitions(
         / (refined.square().mean(-1, keepdim=True) + norm.variance_epsilon).sqrt()
         * norm.weight.float()
     )
-    scores = torch.einsum("bnkh,bnjh->bnkj", normalized, successor_weights)
+    scores = _candidate_logits(normalized, lm_head.weight, local_ids)
     if lm_head.tp_size > 1:
         scores.masked_fill_(nonlocal_mask.unsqueeze(-2), 0)
         scores = tensor_model_parallel_all_reduce(scores)

@@ -9,6 +9,10 @@ from transformers import Qwen3Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
+from vllm.model_executor.models.qwen3_dspine import (
+    AdjacentCausalInjection,
+    _candidate_logits,
+)
 from vllm.model_executor.models.qwen4_dspine2 import (
     Qwen4DSpine2DraftModel,
     _DraftWeights,
@@ -359,15 +363,54 @@ def test_normalize_qsa_positions_long_history_appends_tail_window():
     assert (pos >= 0).all()
 
 
-def test_fast_vocab_topk_tile_shortlist_is_deterministic():
-    model = object.__new__(Qwen4DSpine2DraftModel)
-    logits = torch.zeros((1, 2048), dtype=torch.bfloat16)
-    logits[0, [10, 1024 + 7, 2047]] = torch.tensor(
-        [10.0, 9.0, 8.0], dtype=torch.bfloat16
+@pytest.mark.parametrize("steps,receivers", [(15, 16), (1, 1)])
+def test_dspine_candidate_logits(steps, receivers):
+    rng = torch.Generator().manual_seed(17)
+    head = torch.randn(32, 64, generator=rng, dtype=torch.bfloat16)
+    states = torch.randn(2, steps, receivers, 64, generator=rng)
+    ids = torch.randint(32, (2, steps, 16), generator=rng)
+    if steps == 1:
+        states, ids = states[:, 0].bfloat16(), ids[:, 0]
+        expected = torch.einsum("bkh,bjh->bkj", states.float(), head[ids].float())
+    else:
+        expected = torch.einsum("bnkh,bnjh->bnkj", states, head[ids].float())
+    torch.testing.assert_close(
+        _candidate_logits(states, head, ids), expected, rtol=0, atol=0
     )
-    ids = model._fast_vocab_topk(logits, 3)
-    assert ids.shape == (1, 3)
-    assert ids[0, 0].item() in {10, 1024 + 7, 2047}
+
+
+def test_dspine_rms_preserves_checkpoint_floors():
+    x = torch.zeros(1, 8, dtype=torch.bfloat16)
+    for floor in (torch.finfo(torch.float32).tiny, 1e-30, 1e-6):
+        kwargs = (
+            {} if floor == torch.finfo(torch.float32).tiny else {"min_variance": floor}
+        )
+        rms = AdjacentCausalInjection.rms(x, **kwargs)
+        torch.testing.assert_close(rms, torch.tensor([[floor]]).sqrt(), rtol=0, atol=0)
+
+
+def test_fast_vocab_topk_interleaved_tiles_and_ties():
+    # With two tiles the first receives tokens 0..3, 8..11, etc.
+    # Seven tied winners compete for six slots. The other tile supplies
+    # the last candidate, even though its score is strictly lower.
+    logits = torch.zeros(17, 2045, dtype=torch.bfloat16)
+    logits[:, [0, 1, 2, 3, 8, 9, 10]] = 2
+    logits[:, 2044] = 1
+    ids = Qwen4DSpine2DraftModel._fast_vocab_topk(logits, 7)
+    expected = torch.tensor([0, 1, 2, 3, 8, 9, 2044], dtype=torch.int32)
+    torch.testing.assert_close(ids.sort().values, expected.expand(17, -1))
+
+
+def test_fast_vocab_topk_b8_limits_each_tile_to_eight():
+    logits = torch.zeros(1, 248320, dtype=torch.bfloat16)
+    first_tile = torch.arange(9) * (243 * 4)
+    logits[0, first_tile] = 2
+    logits[0, -1] = 1
+    ids = Qwen4DSpine2DraftModel._fast_vocab_topk(logits, 1024)
+    assert ids.shape == (1, 1024)
+    assert (ids >= 0).all() and (ids < logits.size(1)).all()
+    torch.testing.assert_close(ids[0, :8].sort().values.long(), first_tile[:8])
+    assert ids[0, 8] == logits.size(1) - 1
 
 
 def test_full_vocab_weight_reconstructs_tp2_shards():

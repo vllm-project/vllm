@@ -18,6 +18,10 @@ from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
 from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.models.qwen3_dflash2 import _grouped_conv
+from vllm.model_executor.models.qwen3_dspine import (
+    AdjacentCausalInjection,
+    _candidate_logits,
+)
 from vllm.model_executor.models.utils import WeightsMapper
 from vllm.v1.worker.gpu.spec_decode.dspine.config import (
     DSpine2SpeculatorConfig,
@@ -624,35 +628,24 @@ class Qwen4DSpine2DraftModel(nn.Module):
         sender = hq_n.reshape(n_snd, hidden)
         h_q = sender + _mlp(sender, hv["w_read_gd"], hv["read_up_w"])
 
-        logits_core = F.linear(h_q, self.lm_head_core)
-        c_logits = F.linear(h_q, hv["router_w"])
-        top_c = c_logits.topk(2, dim=-1).indices
-        dyn_ids = self.cluster_token_ids[top_c].reshape(n_snd, 512)
-        dyn_nov = self.cluster_is_novel[top_c].reshape(n_snd, 512)
-        safe_ids = dyn_ids.clamp_min(0).long()
-        lm_dyn = self.lm_head_w[safe_ids]  # [n_snd, 512, H]
-        logits_dyn = torch.einsum("nh,nkh->nk", h_q.float(), lm_dyn.float())
-        logits_dyn = logits_dyn.masked_fill(~dyn_nov, -1.0e9)
+        core = F.linear(h_q, self.lm_head_core)
+        clusters = F.linear(h_q, hv["router_w"]).topk(2).indices
+        ids = self.cluster_token_ids[clusters].flatten(1).clamp_min(0).long()
+        novel = self.cluster_is_novel[clusters].flatten(1)
+        dynamic = _candidate_logits(h_q[:, None], self.lm_head_w, ids).squeeze(1)
+        dynamic.masked_fill_(~novel, -1.0e9)
 
-        beta = hv["beta"]
-        all_logits = torch.cat((logits_core.float() * beta, logits_dyn * beta), dim=-1)
-        probs = torch.softmax(all_logits, dim=-1)
-        p_core = probs[:, :8192].to(torch.bfloat16)
-        p_dyn = probs[:, 8192:].to(torch.bfloat16)
-        e_pred = torch.matmul(p_core.float(), self.emb_core.float())
-        dyn_emb = self.embed_w[safe_ids]  # [n_snd, 512, H]
-        e_pred += torch.einsum("nk,nkh->nh", p_dyn.float(), dyn_emb.float())
+        logits = torch.cat((core.float(), dynamic), dim=-1) * hv["beta"]
+        probs = logits.softmax(-1).bfloat16().float()
+        p_core, p_dyn = probs.split((core.size(-1), ids.size(-1)), dim=-1)
+        pred = p_core @ self.emb_core.float()
+        pred += torch.einsum("nk,nkh->nh", p_dyn, self.embed_w[ids].float())
         e_in = torch.cat(
-            (raw_e_a[:, None, :], e_pred.view(c, snd, hidden).to(torch.bfloat16)),
-            dim=1,
+            (raw_e_a[:, None], pred.view(c, snd, hidden).bfloat16()), dim=1
         )
 
-        en_all = F.linear(
-            _rmsnorm(e_in, hv["emb_norm_w"], self.eps), hv["w_en_all"]
-        ).view(c, bsz, -1)
-        hn_all = F.linear(
-            _rmsnorm(h, hv["state_norm_w"], self.eps), hv["w_hn_all"]
-        ).view(c, bsz, -1)
+        en_all = F.linear(_rmsnorm(e_in, hv["emb_norm_w"], self.eps), hv["w_en_all"])
+        hn_all = F.linear(_rmsnorm(h, hv["state_norm_w"], self.eps), hv["w_hn_all"])
 
         q, gate_q, context = hn_all.float().chunk(3, dim=-1)
         k, v, adjacent, gate_e, steer = en_all.chunk(5, dim=-1)
@@ -685,9 +678,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         u_mod = (u_next * (1.0 + context.tanh())).bfloat16()
         steer_in = torch.cat((steer, u_next.bfloat16()), dim=-1)
         wproj = F.linear(u_mod, hv["write_proj"])
-        rms = torch.sqrt(
-            h.float().square().mean(dim=-1, keepdim=True).clamp_min(1.0e-30)
-        )
+        rms = AdjacentCausalInjection.rms(h, min_variance=1e-30)
         h_wb = (h.float() + rms * hv["write_scale"] * wproj.float()).to(torch.bfloat16)
         q_steer = F.linear(steer_in, hv["steer_out"])
         return h_wb, e_in, u_next, q_steer
@@ -743,7 +734,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
             .contiguous()
         )
 
-        anc_rms = torch.sqrt(raw_e_a.float().square().mean(dim=-1).clamp_min(1.0e-6))
+        anc_rms = AdjacentCausalInjection.rms(raw_e_a, min_variance=1e-6)
         taps6 = torch.cat((aux_prev, h_prev[:, None]), dim=1)
         taps6 = taps6 * valid_prev[:, None, None]
         base_ctx = F.linear(taps6.reshape(c, 6 * hidden), self.ctx_proj_w)
@@ -759,7 +750,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         slots = torch.where(
             valid_prev[:, None, None], slot_emb + tail_delta.float(), slot_emb
         )
-        tail = (anc_rms[:, None, None] * slots).bfloat16()
+        tail = (anc_rms[:, None] * slots).bfloat16()
         h = torch.cat((anchor[:, None], tail), dim=1)
 
         q_steer = u_spine = e_in_last = None
@@ -857,21 +848,13 @@ class Qwen4DSpine2DraftModel(nn.Module):
         v_tail = torch.empty_like(k_tail)
         # The b8 checkpoint always runs four QSP hops before the tail.
         assert e_in_last is not None and u_spine is not None
+        spine = _rmsnorm(u_spine.bfloat16(), self.spine_norm_w, eps)
         for s in range(bsz):
-            hs = h_raw[:, s]
-            e = F.embedding(cur_tok, self.embed_w).float()
-            w = self.lm_head_w[cur_tok].float()
-            diff = (e - e_in_last[:, s].float()).bfloat16().float()
-            u = u_spine[:, s].bfloat16().float()
-            innov = torch.cat(
-                (
-                    _rmsnorm(diff, self.innov_norm_w, eps),
-                    _rmsnorm(u, self.spine_norm_w, eps),
-                ),
-                dim=-1,
-            ).bfloat16()
+            e, w = self.embed_w[cur_tok], self.lm_head_w[cur_tok]
+            diff = _rmsnorm(e - e_in_last[:, s], self.innov_norm_w, eps)
+            innov = torch.cat((diff, spine[:, s]), dim=-1)
             in_lat = F.silu(F.linear(innov, self.innov_down_w).float()).bfloat16()
-            h_base = hs + F.linear(in_lat, self.innov_up_w)
+            h_base = h_raw[:, s] + F.linear(in_lat, self.innov_up_w)
             cat = torch.cat(
                 (
                     _rmsnorm(h_base, self.tail_hn_w, eps),
@@ -879,7 +862,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
                     _rmsnorm(w, self.tail_ln_w, eps),
                 ),
                 dim=-1,
-            ).bfloat16()
+            )
 
             m = h_base + _mlp(cat, self.tail_w_gu, self.tail_down_w)
             mn = _rmsnorm(m, self.tail_pfx_norm_w, eps)
@@ -896,46 +879,34 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 .flatten(1)
                 .bfloat16()
             )
-            pfx_delta = F.linear(ao_t, self.tail_pfx_o_w)
-            x = (m + pfx_delta).to(torch.bfloat16)
+            x = m + F.linear(ao_t, self.tail_pfx_o_w)
             cids = p1_cand_ids[:, s].long()
-            cand_w = self.lm_head_w[cids]  # [c, K, H]
-            cand_logits = torch.einsum("ch,ckh->ck", x.float(), cand_w.float())
-            best = cand_logits.argmax(dim=-1)
-            cur_tok = cids.gather(1, best[:, None]).squeeze(1)
+            scores = _candidate_logits(x[:, None], self.lm_head_w, cids)
+            cur_tok = cids.gather(1, scores.argmax(-1)).squeeze(1)
             out_toks[:, s] = cur_tok
 
         return out_toks, p1_cand_ids
 
-    def _fast_vocab_topk(self, logits: torch.Tensor, k_cand: int) -> torch.Tensor:
-        """Reproduce the reference two-stage per-tile top-k shortlist."""
-        n_rows, vocab = logits.shape
+    @staticmethod
+    def _fast_vocab_topk(logits: torch.Tensor, k_cand: int) -> torch.Tensor:
+        """Tencent's interleaved shortlist, with stable ties inside each tile."""
+        rows, vocab = logits.shape
         tile = 1024
-        n_tiles = (vocab + tile - 1) // tile
-        top_t = 8 if k_cand <= 1024 else 12
-        if k_cand > n_tiles * top_t or top_t > tile:
-            return logits.topk(k_cand, dim=-1).indices.to(torch.int32).contiguous()
-        # The checkpoint maps tile lanes as ((j // 4) * n_tiles + t) * 4 + j % 4.
-        lane = torch.arange(tile, device=logits.device)
-        tile_ids = (
-            (lane // 4) * n_tiles + torch.arange(n_tiles, device=logits.device)[:, None]
-        ) * 4 + (lane % 4)[None, :]
-        tile_ids = tile_ids.reshape(-1)
-        valid = tile_ids < vocab
-        safe_ids = tile_ids.clamp_max(vocab - 1)
-        out = torch.empty((n_rows, k_cand), device=logits.device, dtype=torch.int32)
-        chunk = 16
-        for start in range(0, n_rows, chunk):
-            end = min(start + chunk, n_rows)
-            gathered = logits[start:end].float()[:, safe_ids]
-            gathered = gathered.masked_fill(~valid[None], -float("inf"))
-            gathered = gathered.view(end - start, n_tiles, tile)
-            vals, locs = torch.sort(gathered, dim=-1, descending=True, stable=True)
-            vals = vals[..., :top_t]
-            locs = locs[..., :top_t]
-            ids = tile_ids.view(n_tiles, tile)[None].expand(end - start, -1, -1)
-            ids = ids.gather(-1, locs).reshape(end - start, n_tiles * top_t)
-            vals = vals.reshape(end - start, n_tiles * top_t)
-            _, rel = torch.topk(vals, k_cand, dim=-1)
-            out[start:end] = ids.gather(1, rel).to(torch.int32)
+        tiles = (vocab + tile - 1) // tile
+        keep = 6 if k_cand <= 512 else 8 if k_cand <= 1024 else 12
+        if k_cand > tiles * keep:
+            return logits.topk(k_cand).indices.int()
+
+        out = logits.new_empty((rows, k_cand), dtype=torch.int32)
+        for chunk, result in zip(logits.split(16), out.split(16)):
+            # Distribute groups of four adjacent tokens across tiles.
+            padded = F.pad(chunk.float(), (0, tiles * tile - vocab), value=-torch.inf)
+            blocks = (
+                padded.unflatten(1, (tile // 4, tiles, 4)).transpose(1, 2).flatten(2)
+            )
+            values, lanes = blocks.sort(dim=-1, descending=True, stable=True)
+            selected = values[..., :keep].flatten(1).topk(k_cand).indices
+            lane = lanes[..., :keep].flatten(1).gather(1, selected)
+            ids = (lane // 4 * tiles + selected // keep) * 4 + lane % 4
+            result.copy_(ids)
         return out
