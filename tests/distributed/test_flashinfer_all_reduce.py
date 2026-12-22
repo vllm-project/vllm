@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -52,9 +53,6 @@ def _fake_tensor(shape, dtype) -> SimpleNamespace:
 def test_should_use_requires_16_byte_row_width(monkeypatch, shape, dtype, expected):
     comm = _uninitialized_comm()
     monkeypatch.setattr(
-        fi_ar.FlashInferAllReduce, "_ensure_workspace", lambda *_, **__: True
-    )
-    monkeypatch.setattr(
         fi_ar,
         "get_fi_ar_workspace",
         lambda **_: SimpleNamespace(is_buffer_size_sufficient=lambda **__: True),
@@ -69,7 +67,6 @@ def test_narrow_row_does_not_allocate_a_workspace(monkeypatch):
     def _fail(*_, **__):
         raise AssertionError("workspace must not be created for a rejected shape")
 
-    monkeypatch.setattr(fi_ar.FlashInferAllReduce, "_ensure_workspace", _fail)
     monkeypatch.setattr(fi_ar, "get_fi_ar_workspace", _fail)
 
     comm = _uninitialized_comm()
@@ -96,3 +93,35 @@ def test_token_bound_follows_row_width(monkeypatch):
         x = _fake_tensor((rows, hidden_dim), torch.bfloat16)
         assert comm.should_use_fi_ar(x) is expected
     assert set(requested_bytes) == {comm.max_workspace_size}
+
+
+def test_one_workspace_per_row_size(monkeypatch):
+    workspaces = []
+
+    def create_workspace(*_):
+        workspaces.append(
+            Mock(backend="mnnvl", is_buffer_size_sufficient=lambda **_: True)
+        )
+        return workspaces[-1]
+
+    monkeypatch.setattr(fi_ar, "_fi_ar_workspaces", {})
+    monkeypatch.setattr(fi_ar, "_resolve_fi_ar_backend", lambda _: ("mnnvl", True))
+    monkeypatch.setattr(fi_ar, "_get_tuned_standalone_max_size", lambda *_: None)
+    monkeypatch.setattr(fi_ar, "_create_workspace", create_workspace)
+
+    comm = _uninitialized_comm()
+    for shape, dtype, expected, created in [
+        # A batch above the size cutoff, as in memory profiling, creates it too.
+        ((4097, 1024), torch.bfloat16, False, 1),
+        ((16, 1024), torch.bfloat16, True, 1),
+        ((1, 512), torch.float32, True, 1),
+        ((16, 512), torch.bfloat16, True, 2),
+        ((16, 1024), torch.float32, True, 3),
+    ]:
+        assert comm.should_use_fi_ar(_fake_tensor(shape, dtype)) is expected
+        assert len(workspaces) == created
+
+    fi_ar.destroy_fi_ar_workspace()
+    for workspace in workspaces:
+        workspace.destroy.assert_called_once_with()
+    assert not fi_ar._fi_ar_workspaces
