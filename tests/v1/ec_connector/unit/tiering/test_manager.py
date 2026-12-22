@@ -184,6 +184,7 @@ def test_scheduler_admission_publishes_completion_and_preserves_h2d_pin(
     scheduler._dtype = SimpleNamespace(itemsize=4)
     scheduler._pending_loads = {}
     scheduler._pending_saves = {}
+    scheduler._fallback_inputs = {}
     scheduler._load_acks = {}
     scheduler._next_transfer_id = 0
     scheduler._expected_load_reports = load_reports

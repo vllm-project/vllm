@@ -29,11 +29,6 @@ class _ChatServingKwargs(TypedDict):
     online_renderer: "OnlineRenderer"
     request_logger: RequestLogger | None
     return_tokens_as_token_ids: bool
-    enable_auto_tools: bool
-    exclude_tools_when_tool_choice_none: bool
-    tool_parser: str | None
-    tool_strict_level: str | None
-    reasoning_parser: str
     enable_prompt_tokens_details: bool
     enable_force_include_usage: bool
     enable_log_outputs: bool
@@ -127,11 +122,7 @@ async def init_generate_state(
             state.online_renderer,
             request_logger=request_logger,
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
-            enable_auto_tools=args.enable_auto_tool_choice,
-            tool_parser=args.tool_call_parser,
-            tool_strict_level=args.tool_strict_level,
             tool_server=state.tool_server,
-            reasoning_parser=args.structured_outputs_config.reasoning_parser,
             enable_prompt_tokens_details=args.enable_prompt_tokens_details,
             enable_force_include_usage=args.enable_force_include_usage,
             enable_per_request_metrics=args.enable_per_request_metrics,
@@ -147,13 +138,6 @@ async def init_generate_state(
         "online_renderer": state.online_renderer,
         "request_logger": request_logger,
         "return_tokens_as_token_ids": args.return_tokens_as_token_ids,
-        "enable_auto_tools": args.enable_auto_tool_choice,
-        "exclude_tools_when_tool_choice_none": (
-            args.exclude_tools_when_tool_choice_none
-        ),
-        "tool_parser": args.tool_call_parser,
-        "tool_strict_level": args.tool_strict_level,
-        "reasoning_parser": args.structured_outputs_config.reasoning_parser,
         "enable_prompt_tokens_details": args.enable_prompt_tokens_details,
         "enable_force_include_usage": args.enable_force_include_usage,
         "enable_log_outputs": args.enable_log_outputs,
@@ -192,10 +176,6 @@ async def init_generate_state(
             online_renderer=state.online_renderer,
             request_logger=request_logger,
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
-            enable_auto_tools=args.enable_auto_tool_choice,
-            tool_parser=args.tool_call_parser,
-            tool_strict_level=args.tool_strict_level,
-            reasoning_parser=args.structured_outputs_config.reasoning_parser,
             enable_prompt_tokens_details=args.enable_prompt_tokens_details,
             enable_force_include_usage=args.enable_force_include_usage,
             enable_log_outputs=args.enable_log_outputs,
@@ -214,10 +194,6 @@ async def init_generate_state(
             online_renderer=state.online_renderer,
             request_logger=request_logger,
             return_tokens_as_token_ids=args.return_tokens_as_token_ids,
-            enable_auto_tools=args.enable_auto_tool_choice,
-            tool_parser=args.tool_call_parser,
-            tool_strict_level=args.tool_strict_level,
-            reasoning_parser=args.structured_outputs_config.reasoning_parser,
             enable_prompt_tokens_details=args.enable_prompt_tokens_details,
             enable_force_include_usage=args.enable_force_include_usage,
             enable_log_outputs=args.enable_log_outputs,

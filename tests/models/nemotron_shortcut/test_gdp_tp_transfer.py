@@ -1,0 +1,147 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""A GDP layer declares the parts of its conv state, so KV transfer between
+prefill and decode engines of different TP sizes hands each decode rank its own
+channels of every part."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import torch
+
+from tests.v1.kv_connector.unit.utils import transfer_kv
+from vllm.distributed import parallel_state
+from vllm.model_executor.layers.mamba import mamba_utils
+from vllm.model_executor.layers.mamba.abstract import MambaBase
+from vllm.models.nemotron_shortcut.nvidia.gdp import (
+    NemotronShortcutGDPMixer,
+    gdp_state_shape,
+)
+from vllm.v1.kv_cache_interface import MambaSpec
+
+pytestmark = pytest.mark.cpu_test
+
+NUM_BLOCKS, BLOCK_SIZE, CONV_KERNEL = 3, 4, 4
+NUM_HEADS, VALUE_HEAD, KEY_HEAD = 8, 4, 8
+# Growing, shrinking and equal TP cover the slicing.
+TP_PAIRS = [(2, 4), (4, 2), (2, 2)]
+
+
+def _layer_spec(
+    num_householder: int,
+    tp_size: int,
+    conv_layout: str,
+    num_spec: int,
+) -> MambaSpec:
+    """The spec of a GDP layer on a rank of `tp_size`, from the layer's own
+    `get_kv_cache_spec` over the page its state shapes give."""
+    layer = MagicMock(spec=NemotronShortcutGDPMixer)
+    layer.config = SimpleNamespace(gdp_num_groups=NUM_HEADS, gdp_num_heads=NUM_HEADS)
+    layer.key_head_dim, layer.head_dim = KEY_HEAD, VALUE_HEAD
+    layer.num_householder = num_householder
+    tp_group = MagicMock(world_size=tp_size, rank_in_group=0)
+    with (
+        patch.object(parallel_state, "_TP", tp_group),
+        patch.object(mamba_utils, "get_conv_state_layout", return_value=conv_layout),
+    ):
+        shapes = gdp_state_shape(
+            tp_size,
+            NUM_HEADS,
+            NUM_HEADS,
+            KEY_HEAD,
+            VALUE_HEAD,
+            CONV_KERNEL,
+            num_householder,
+            num_spec,
+        )
+        dtypes = (torch.float16, torch.float32)
+        page = MambaSpec(block_size=BLOCK_SIZE, shapes=shapes, dtypes=dtypes)
+        with patch.object(MambaBase, "get_kv_cache_spec", return_value=page):
+            return NemotronShortcutGDPMixer.get_kv_cache_spec(layer, None)
+
+
+def _rank_page(
+    conv: list[torch.Tensor],
+    temporal: torch.Tensor,
+    tp_size: int,
+    rank: int,
+    conv_layout: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A rank's (raw bytes, `[blocks, 1, 1, page]` int8 view): its heads of
+    every conv part, in part order (one state at a time for SD), then its
+    heads of the temporal state."""
+
+    def shard(state: torch.Tensor) -> torch.Tensor:
+        rows = state.shape[1] // tp_size
+        return state[:, rank * rows : (rank + 1) * rows]
+
+    local_conv = torch.cat([shard(part) for part in conv], dim=1)
+    if conv_layout == "SD":
+        local_conv = local_conv.transpose(1, 2)
+    raw = torch.cat(
+        [
+            local_conv.flatten(1).view(torch.uint8),
+            shard(temporal).flatten(1).view(torch.uint8),
+        ],
+        dim=1,
+    ).flatten()
+    return raw, raw.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1)
+
+
+@pytest.mark.parametrize("p_tp,d_tp", TP_PAIRS)
+@pytest.mark.parametrize("num_householder", [1, 3])
+@pytest.mark.parametrize("conv_layout", ["DS", "SD"])
+def test_decode_ranks_get_their_channels(p_tp, d_tp, num_householder, conv_layout):
+    """Prefill ranks of another TP size give each decode rank exactly the
+    channels of every conv part (V per householder, K per householder, Q) and
+    the temporal heads it would have written itself."""
+    num_spec = 2
+    state_len = CONV_KERNEL - 1 + num_spec
+    values = iter(range(1, 1 << 24))
+
+    def state(*shape: int, dtype: torch.dtype) -> torch.Tensor:
+        data = [next(values) % 1000 for _ in range(torch.Size(shape).numel())]
+        return torch.tensor(data, dtype=dtype).view(shape)
+
+    # [V_1..V_n, K_1..K_n, Q]: the order of the layer's conv input.
+    channels = (
+        [NUM_HEADS * VALUE_HEAD] * num_householder
+        + [NUM_HEADS * KEY_HEAD] * num_householder
+        + [NUM_HEADS * KEY_HEAD]
+    )
+    conv = [state(NUM_BLOCKS, c, state_len, dtype=torch.float16) for c in channels]
+    temporal = state(NUM_BLOCKS, NUM_HEADS, VALUE_HEAD, KEY_HEAD, dtype=torch.float32)
+
+    p_spec = _layer_spec(num_householder, p_tp, conv_layout, num_spec)
+    p_pages = [_rank_page(conv, temporal, p_tp, r, conv_layout) for r in range(p_tp)]
+    d_spec = _layer_spec(num_householder, d_tp, conv_layout, num_spec)
+    for d_rank in range(d_tp):
+        expected, _ = _rank_page(conv, temporal, d_tp, d_rank, conv_layout)
+        zeros = torch.zeros_like(expected)
+        d_page = (zeros, zeros.view(torch.int8).view(NUM_BLOCKS, 1, 1, -1))
+        transfer_kv(p_spec, p_pages, p_tp, d_spec, d_page, d_tp, d_rank)
+        assert torch.equal(d_page[0], expected)
+
+
+@pytest.mark.parametrize("conv_layout", ["SD", "DS"])
+def test_declaring_the_parts_does_not_move_the_layers_states(conv_layout):
+    """The layer binds its states from the same page whether or not it declares
+    their parts: every state keeps its address, shape and dtype."""
+    declared = _layer_spec(3, 2, conv_layout, 1)
+    undeclared = replace(declared, component_specs=())
+    assert declared.page_size_bytes == undeclared.page_size_bytes
+    page = torch.arange(NUM_BLOCKS * declared.page_size_bytes, dtype=torch.int64)
+    page = page.to(torch.uint8).view(NUM_BLOCKS, 1, 1, -1)
+    for with_parts, without in zip(
+        declared.split_states(page), undeclared.split_states(page), strict=True
+    ):
+        assert with_parts.shape == without.shape
+        assert with_parts.dtype == without.dtype
+        assert with_parts.data_ptr() == without.data_ptr()
+        assert with_parts.stride() == without.stride()
+        assert torch.equal(
+            with_parts.contiguous().view(torch.uint8),
+            without.contiguous().view(torch.uint8),
+        )
