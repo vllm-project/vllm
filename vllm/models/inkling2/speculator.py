@@ -165,13 +165,15 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):  # unref: ignore[unused-class]
         """The recurrent Markov steps for a block of requests, writing the
         drafts to `out_tokens`. `base_logits` are TP-local vocab shards, or
         full-vocab rows with `full_vocab`."""
+        # The ROCm draft model has no full-vocab fold (its loop is never sharded).
+        kwargs = {"full_vocab": True} if full_vocab else {}
         context = self.model.model.markov_head.context(hidden, f_rnn)
         state = hidden.new_zeros(f_rnn.shape[0], self.model.config.markov_rank)
         for i in range(self.num_speculative_steps):
-            state, bias = self.model.markov_step(state, prev, context[i], full_vocab)
+            state, bias = self.model.markov_step(state, prev, context[i], **kwargs)
             if self.draft_logits is None:
                 prev = self.model.markov_argmax(base_logits[:, i], bias)
             else:
-                logits = self.model.markov_logits(base_logits[:, i], bias, full_vocab)
+                logits = self.model.markov_logits(base_logits[:, i], bias, **kwargs)
                 prev = self._sample_logits(logits, idx_map[:, i], sample_pos[:, i], i)
             out_tokens[:, i] = prev
