@@ -2263,44 +2263,40 @@ def _step(scheduler: Scheduler) -> dict[str, int]:
     return output.num_scheduled_tokens
 
 
-def test_no_mm_input_chunking_item_not_starved_by_decodes():
-    """A multimodal item that cannot be split must not wait for as long as the
-    decodes leave less budget than its length: the step after it got nothing,
-    it is scheduled before them, and only the item."""
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+@pytest.mark.parametrize("throttle", [False, True])
+def test_no_mm_input_chunking_item_goes_before_later_decodes(policy, throttle):
+    """Requests that start after a multimodal item that cannot be split must not
+    decode before it: with new ones arriving, they could leave less budget than
+    its length forever. A step that defers prefills still defers it."""
     scheduler = create_scheduler(
         max_num_batched_tokens=600,
         max_num_seqs=64,
         disable_chunked_mm_input=True,
         max_model_len=2048,
+        scheduling_policy=policy,
     )
     scheduler.max_num_encoder_input_tokens = 2048
     scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=2048)
-
     image = create_requests(
         num_requests=1,
-        num_tokens=16 + 576 + 8,
-        mm_positions=[[PlaceholderRange(offset=16, length=576)]],
+        num_tokens=100 + 576 + 8,
+        mm_positions=[[PlaceholderRange(offset=100, length=576)]],
         req_ids=["image"],
     )[0]
-
-    for request in create_requests(num_requests=40, num_tokens=4, max_tokens=100):
-        scheduler.add_request(request)
-    _step(scheduler)
-
     scheduler.add_request(image)
-    # The text before the image; the 40 decodes leave too little for the image.
-    assert _step(scheduler)["image"] == 16
-    assert "image" not in _step(scheduler)
-
+    for request in create_requests(num_requests=40, num_tokens=4):
+        scheduler.add_request(request)
+    # The text before the image, and the 40 prompts in the budget it leaves.
     scheduled = _step(scheduler)
-    assert scheduled["image"] == 576
-    # 24 decodes share the budget left.
-    assert len(scheduled) == 25
+    assert len(scheduled) == 41 and scheduled["image"] == 100
 
-    # The text after the image waits behind the decodes again.
-    scheduled = _step(scheduler)
-    assert scheduled["image"] == 8
-    assert len(scheduled) == 41
+    scheduled = scheduler.schedule(throttle_prefills=throttle).num_scheduled_tokens
+    if throttle:
+        assert len(scheduled) == 40 and "image" not in scheduled
+    else:
+        # The rest of the image prompt, and 16 decodes in the budget it leaves.
+        assert len(scheduled) == 17 and scheduled["image"] == 576 + 8
 
 
 @pytest.mark.parametrize("enable_prefix_caching", [True, False])
