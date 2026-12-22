@@ -107,7 +107,6 @@ class KVCacheCoordinator(ABC):
     """Coordinate the KV cache of different KV cache groups."""
 
     enable_partial_hash_hits = False
-    _decode_windows: frozenset[int] = frozenset()
 
     def __init__(
         self,
@@ -130,7 +129,6 @@ class KVCacheCoordinator(ABC):
             for g in kv_cache_config.kv_cache_groups
         )
         self.scheduler_block_size = scheduler_block_size
-        self._max_in_flight_tokens = max_in_flight_tokens
 
         # 0 = keep only semantic boundaries (replay / shared-prefix); None = dense.
         # Positive intervals apply only to sliding-window attention and must be a
@@ -507,25 +505,10 @@ class KVCacheCoordinator(ABC):
                 manager types ignore it.
 
         """
-        boundary = processed_computed_tokens
-        if self._decode_windows and num_prompt_tokens is not None:
-            aligned = round_down(processed_computed_tokens, self.scheduler_block_size)
-            # If the next token reaches a new boundary, the old window
-            # is no longer needed for normal completion. An aborted step
-            # retains the original best-effort behavior.
-            if (
-                aligned > num_prompt_tokens
-                and processed_computed_tokens + 1 < aligned + self.scheduler_block_size
-            ):
-                boundary = aligned
         for manager in self.single_type_managers:
-            processed = processed_computed_tokens
-            if (
-                self._decode_windows
-                and manager.kv_cache_group_id in self._decode_windows
-            ):
-                processed = boundary
-            manager.remove_skipped_blocks(request_id, processed, num_prompt_tokens)
+            manager.remove_skipped_blocks(
+                request_id, processed_computed_tokens, num_prompt_tokens
+            )
 
     def get_blocks(self, request_id: str) -> tuple[list[KVCacheBlock], ...]:
         """Get the blocks for the request."""

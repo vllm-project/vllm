@@ -87,16 +87,6 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             pending_group_ids=pending_group_ids,
             tail_groups=tail_groups,
         )
-        # Keep the left edge of the last aligned window until the next
-        # boundary. For block-aligned in-flight budgets this fits the existing
-        # SWA reservation (whole window + in-flight blocks + one partial block).
-        bs = self.scheduler_block_size
-        if self.retention_interval == 0 and self._max_in_flight_tokens % bs == 0:
-            self._decode_windows = frozenset(
-                gid
-                for gid, reach in self.layout.window_reach.items()
-                if reach and self.group_block_sizes[gid] == bs
-            )
         if self.layout.composable:
             for gid, reach in self.layout.window_reach.items():
                 self.single_type_managers[gid].snapshot_window_reach = reach

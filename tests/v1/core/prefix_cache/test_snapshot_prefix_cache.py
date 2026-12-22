@@ -315,17 +315,6 @@ def test_window_layout_keeps_the_decode_crossed_window(layout: str):
     assert _hit(scheduler, prompt + [7] * 60 + list(range(1000, 1030))) == 96
 
 
-@pytest.mark.parametrize("layout", ["swa", "mamba", "swa+mamba", "sparse-swa"])
-@pytest.mark.parametrize("processed", [95, 96, 97, 127, 128, 129])
-def test_reuse_window_before_and_after_a_decode_boundary(layout: str, processed: int):
-    scheduler = _scheduler(LAYOUTS[layout](), num_blocks=400)
-    prompt = list(range(40))
-    outputs = processed - len(prompt) + 1
-    _run(scheduler, _request(prompt, max_tokens=outputs))
-    continuation = prompt + [7] * outputs + list(range(1000, 1030))
-    assert _hit(scheduler, continuation) == processed // BS * BS
-
-
 def _pop_uncached(scheduler: Scheduler) -> list:
     """Hand out every uncached free block, so the next pop needs a victim."""
     pool = scheduler.kv_cache_manager.block_pool
