@@ -1627,8 +1627,7 @@ def test_joining_into_a_quantized_module_is_rejected():
 
 
 def _experts_stub(converter: WeightConverter, **kwargs) -> _LoadPathStub:
-    """4 fused `mlp.experts` of hidden size 32 and intermediate size 64, loading with
-    `converter`."""
+    """A stub with 4 fused experts (hidden size 32, intermediate size 64)."""
     model = nn.Module()
     model.mlp = nn.Module()
     model.mlp.experts = FusedMoEFactory(
@@ -1662,9 +1661,7 @@ _CHECK_DIMS_CASES = {
 def test_convert_weights_transposes_fused_experts(
     proj, shape, experts_transposed, loads_transposed, dist_init, default_vllm_config
 ):
-    """Qwen3-VL-MoE's `Transpose(check_dims=True)` transposes fused experts unless
-    they are already in Transformers' layout, sized from vLLM's experts, also into
-    experts that vLLM loads transposed."""
+    """Qwen3-VL-MoE's `check_dims` skips experts already in Transformers' layout."""
     name = f"mlp.experts.{proj}"
     check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
     stub = _experts_stub(
@@ -1689,9 +1686,7 @@ def test_convert_weights_transposes_fused_experts(
 def test_convert_weights_into_quantized_experts(
     shape, kept, dist_init, default_vllm_config
 ):
-    """Converting into quantized fused experts is rejected like converting into other
-    quantized layers, unless the converter leaves the tensor as it is (Qwen3-VL-MoE's
-    `check_dims` on experts already in Transformers' layout)."""
+    """Converting into quantized experts fails, unless the tensor stays as it is."""
     name = "mlp.experts.gate_up_proj"
     check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
     convert = _experts_stub(
@@ -1708,8 +1703,7 @@ def test_convert_weights_into_quantized_experts(
 
 
 def test_convert_weights_skips_transpose_before_transformers_5_21(monkeypatch):
-    """Before Transformers 5.21, converter patterns also match longer names (e.g. a
-    quantized `gate_up_proj_scale_inv`), so `Transpose` converters are skipped."""
+    """Before 5.21, converter patterns match more names than `Transpose` can size."""
     monkeypatch.setattr(transformers, "__version__", "5.20.2")
     model = nn.Module()
     model.gate = nn.Linear(8, 4, bias=False)
