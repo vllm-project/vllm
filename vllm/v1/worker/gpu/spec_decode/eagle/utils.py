@@ -26,11 +26,14 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
     if draft is None or target is None:
         return False
     # A quantized layer registers packed weights (`weight_packed`, `qweight`,
-    # ...) instead of `weight`, so the two copies cannot be compared. Keep the
-    # draft's own copy rather than assuming it matches the target.
+    # ...) instead of `weight`, or stores it in 8 bits or fewer, so the two
+    # copies cannot be compared. Keep the draft's own copy rather than assuming
+    # it matches the target.
     w = getattr(draft, "weight", None)
     target_w = getattr(target, "weight", None)
     if not isinstance(w, torch.Tensor) or not isinstance(target_w, torch.Tensor):
+        return False
+    if w.element_size() < 2 or target_w.element_size() < 2:
         return False
     # torch.equal on GPU allocates a bool mask the size of the input.
     # Use the faster GPU path when there is plenty of headroom;
