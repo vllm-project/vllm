@@ -41,7 +41,7 @@ from tests.v1.kv_connector.unit.utils import (
     gdn_spec,
 )
 from vllm.distributed import mooncake_store
-from vllm.distributed.kv_events import KVEventAggregator
+from vllm.distributed.kv_events import MEDIUM_CPU, KVEventAggregator
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
     transfer_engine_registry,
@@ -272,6 +272,7 @@ def _make_store_sending_thread(
     kv_role: str = "kv_producer",
     enable_kv_event: bool = False,
     record_operation: Callable[..., None] | None = None,
+    event_groups: list[mooncake_store_worker._StoreEventGroup] | None = None,
 ) -> mooncake_store_worker.KVCacheStoreSendingThread:
     if coord is None:
         coord = _default_send_coord()
@@ -292,6 +293,7 @@ def _make_store_sending_thread(
         enable_group_semantics=enable_group_semantics,
         supports_group_ids=supports_group_ids,
         record_operation=record_operation,
+        event_groups=event_groups,
     )
     thread.request_queue = _TestRequestQueue(track_tasks=True)
     return thread
@@ -1266,6 +1268,8 @@ def _make_partial_tail_send_thread(
     replicate_config=None,
     enable_group_semantics=False,
     supports_group_ids=False,
+    enable_kv_event=False,
+    event_groups=None,
 ):
     coord = SimpleNamespace(
         enable_partial_hash_hits=True,
@@ -1291,6 +1295,8 @@ def _make_partial_tail_send_thread(
         replicate_config=replicate_config,
         enable_group_semantics=enable_group_semantics,
         supports_group_ids=supports_group_ids,
+        enable_kv_event=enable_kv_event,
+        event_groups=event_groups,
     )
 
 
@@ -1609,6 +1615,248 @@ def test_partial_tail_offload_honors_active_pressure_gate():
 
     store.batch_is_exist.assert_not_called()
     store.batch_put_from_multi_buffers.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("boundary", "block_hash", "parent_hash", "block_size"),
+    [
+        (32, b"a7", b"a3", 16),
+        (12, b"a2", None, 12),
+    ],
+)
+def test_boundary_handoff_emits_block_stored(
+    boundary, block_hash, parent_hash, block_size
+):
+    store = MagicMock()
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *_: [256] * len(keys)
+    thread = _make_partial_tail_send_thread(
+        store,
+        enable_kv_event=True,
+        event_groups=[
+            mooncake_store_worker._StoreEventGroup(0, "full_attention"),
+            mooncake_store_worker._StoreEventGroup(2, "mamba"),
+        ],
+    )
+    hashes = [f"a{index}".encode() for index in range((boundary + 3) // 4)]
+    token_ids_start = boundary - block_size
+    req = ReqMeta(
+        req_id="req-a",
+        token_len_chunk=0,
+        block_ids=([], [1]),
+        block_hashes=_hashes(*hashes),
+        can_save=True,
+        boundary_puts=[BoundaryPut(1, 7, boundary)],
+        token_ids=list(range(token_ids_start, boundary)),
+        token_ids_start=token_ids_start,
+    )
+
+    assert thread._maybe_offload_boundary_states(req)
+
+    [event] = thread.get_kv_events()
+    assert event.block_hashes == [maybe_convert_block_hash(BlockHash(block_hash))]
+    assert event.parent_block_hash == (
+        maybe_convert_block_hash(BlockHash(parent_hash))
+        if parent_hash is not None
+        else None
+    )
+    assert event.block_size == block_size
+    assert event.token_ids == list(range(token_ids_start, boundary))
+    assert event.group_idx == 2
+    assert event.kv_cache_spec_kind == "mamba"
+    assert event.medium == MEDIUM_CPU
+
+
+def test_boundary_handoff_skips_existing_and_failed_blocks():
+    store = MagicMock()
+    thread = _make_partial_tail_send_thread(
+        store,
+        enable_kv_event=True,
+        event_groups=[
+            mooncake_store_worker._StoreEventGroup(0, "full_attention"),
+            mooncake_store_worker._StoreEventGroup(1, "mamba"),
+        ],
+    )
+    req = ReqMeta(
+        req_id="req-a",
+        token_len_chunk=0,
+        block_ids=([], [1]),
+        block_hashes=_hashes(*[f"a{i}".encode() for i in range(8)]),
+        can_save=True,
+        boundary_puts=[BoundaryPut(1, 7, 16), BoundaryPut(1, 8, 32)],
+        token_ids=list(range(32)),
+        token_ids_start=0,
+    )
+
+    store.batch_is_exist.return_value = [1, 1]
+    assert thread._maybe_offload_boundary_states(req)
+    store.batch_put_from_multi_buffers.assert_not_called()
+    assert thread.get_kv_events() == []
+
+    store.batch_is_exist.return_value = [0, 0]
+    store.batch_put_from_multi_buffers.return_value = [256, -1]
+    assert not thread._maybe_offload_boundary_states(req)
+
+    [event] = thread.get_kv_events()
+    assert event.block_hashes == [maybe_convert_block_hash(BlockHash(b"a3"))]
+    assert event.block_size == 16
+
+
+def test_boundary_and_positional_save_emit_one_event_per_block():
+    store = MagicMock()
+    store.batch_is_exist.side_effect = lambda keys: [0] * len(keys)
+    store.batch_put_from_multi_buffers.side_effect = lambda keys, *_: [256] * len(keys)
+    coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        [
+            make_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=4,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+            )
+        ],
+        scheduler_block_size=16,
+        hash_block_size=4,
+    )
+    db = _rank_local_db(
+        KeyMetadata("test-model", 0, 0, 0, (0, 2), group_id=0),
+        chunk_size=4,
+        hash_block_size=4,
+    )
+    thread = _make_store_sending_thread(
+        store,
+        coord=coord,
+        token_databases=[db],
+        block_size=16,
+        enable_kv_event=True,
+        event_groups=[mooncake_store_worker._StoreEventGroup(0, "full_attention")],
+    )
+
+    _run_store_req(
+        thread,
+        ReqMeta(
+            req_id="req-a",
+            token_len_chunk=16,
+            block_ids=([1, 2, 3, 4],),
+            block_hashes=_hashes(b"a0", b"a1", b"a2", b"a3"),
+            can_save=True,
+            boundary_puts=[BoundaryPut(0, 4, 16)],
+            token_ids=list(range(16)),
+            token_ids_start=0,
+        ),
+    )
+
+    events = thread.get_kv_events()
+    assert [(event.group_idx, event.block_size) for event in events] == [(0, 4)] * 4
+    assert [event.block_hashes[0] for event in events] == [
+        maybe_convert_block_hash(BlockHash(block_hash))
+        for block_hash in (b"a3", b"a0", b"a1", b"a2")
+    ]
+
+
+def test_event_groups_and_replication_factors_use_core_group_ids():
+    worker = _make_bare_worker()
+    full = make_kv_cache_group(
+        ["full"],
+        AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None),
+    )
+    ring = make_kv_cache_group(
+        ["ring"],
+        circular_buffer_layer(
+            block_size=16, num_kv_heads=8, head_size=64, dtype=torch.float32
+        ),
+    )
+    swa = make_kv_cache_group(
+        ["swa"],
+        sliding_window_layer(
+            block_size=16,
+            num_kv_heads=8,
+            head_size=64,
+            dtype=torch.float32,
+            sliding_window=8,
+        ),
+    )
+    worker._kv_cache_config = as_single_stage(
+        KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=worker._kv_cache_config.kv_cache_tensors,
+            kv_cache_groups=[full, ring, swa],
+        )
+    )
+    worker._kv_cache_groups = [full, swa]
+    worker._group_tp_replication_factors = (2, 1)
+
+    assert worker._kv_cache_config.prefix_cacheable_group_ids == (0, 2)
+    assert worker._event_groups == (
+        mooncake_store_worker._StoreEventGroup(0, "full_attention", None),
+        mooncake_store_worker._StoreEventGroup(2, "sliding_window", 8),
+    )
+    assert worker.group_tp_replication_factors == {0: 2, 2: 1}
+
+
+def test_event_groups_use_global_specs_when_pp_stage_omits_group_layers():
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    worker = _make_bare_worker()
+    mla = make_kv_cache_group(
+        ["mla_l0"],
+        MLAAttentionSpec(
+            block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32
+        ),
+    )
+    swa_mla = make_kv_cache_group(
+        ["sw_mla_l0"],
+        SlidingWindowManager.layer_config(
+            MLAAttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float32
+            ),
+            sliding_window=8,
+        ),
+    )
+    other_stage_layer = make_kv_cache_group(
+        ["other_l0"],
+        AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=torch.float32),
+    )
+    global_groups = (mla, swa_mla, other_stage_layer)
+    stage_groups = [
+        mla.for_layers(frozenset()),
+        swa_mla.for_layers(frozenset()),
+        other_stage_layer,
+    ]
+    worker._kv_cache_config = as_pipeline_stage(
+        KVCacheConfig(
+            num_blocks=10,
+            kv_cache_tensors=worker._kv_cache_config.kv_cache_tensors,
+            kv_cache_groups=stage_groups,
+        ),
+        global_groups=global_groups,
+        stage_layers=(("mla_l0", "sw_mla_l0"), ("other_l0",)),
+    )
+    worker._kv_cache_groups = stage_groups
+
+    assert worker._event_groups == (
+        mooncake_store_worker._StoreEventGroup(0, "mla_attention", None),
+        mooncake_store_worker._StoreEventGroup(1, "sliding_window_mla", 8),
+        mooncake_store_worker._StoreEventGroup(2, "full_attention", None),
+    )
+
+
+def test_update_retry_token_ids_trims_to_saved_offset():
+    thread = _make_store_sending_thread(MagicMock())
+    req = _make_store_req("req-a", [b"a0", b"a1"])
+    req.store_job_id = 1
+    thread.add_request(req)
+    thread._record_saved_offset(req, 32)
+
+    thread._update_retry_token_ids(req, False, 0, list(range(64)))
+    assert thread._get_retry_token_ids(req) == (32, list(range(32, 64)))
+
+    thread._update_retry_token_ids(req, False, 0, list(range(16)))
+    assert thread._get_retry_token_ids(req) is None
 
 
 def test_partial_tail_put_failure_activates_pressure_gate():
@@ -4454,11 +4702,14 @@ def test_store_sending_thread_waits_for_hybrid_checkpoint_and_retries(
     assert any("@group:1" in key for key in stored_keys)
     assert thread._saved_offset["r0"] == 8
     assert thread._retry_token_ids["r0"] == (8, list(range(8, 16)))
-    if failure == "partial":
-        events = thread.update_kv_event.call_args.args[0]
-        assert [event.token_ids for event in events] == [list(range(8, 12))]
-    else:
-        thread.update_kv_event.assert_not_called()
+    all_events = [
+        event
+        for call in thread.update_kv_event.call_args_list
+        for event in call.args[0]
+    ]
+    assert [e.token_ids for e in all_events if e.group_idx == 1] == [list(range(8, 16))]
+    expected = [list(range(8, 12))] if failure == "partial" else []
+    assert [e.token_ids for e in all_events if e.group_idx == 0] == expected
 
     fail_put = False
     store.batch_put_from_multi_buffers.reset_mock()
@@ -4482,7 +4733,11 @@ def test_store_sending_thread_waits_for_hybrid_checkpoint_and_retries(
     assert all("@group:0" in key for key in keys)
     assert thread._saved_offset["r0"] == 24
     assert "r0" not in thread._retry_token_ids
-    events = thread.update_kv_event.call_args.args[0]
+    events = [
+        event
+        for event in thread.update_kv_event.call_args.args[0]
+        if event.group_idx == 0
+    ]
     assert [event.token_ids for event in events] == [
         list(range(start, start + 4)) for start in range(retry_start, 24, 4)
     ]
@@ -7269,7 +7524,7 @@ def test_hybrid_mla_disagg_keys_and_put_ownership(
                 hashes,
                 boundary_puts=[BoundaryPut(g, 1, token_len) for g in range(2)],
             )
-            for key, _, _, metadata in sender._boundary_puts(req):
+            for key, _, _, metadata, _ in sender._boundary_puts(req):
                 boundary[metadata.group_id].update([key])
             rank.store.batch_is_exist.side_effect = lambda candidates: (
                 [1] * len(candidates)
