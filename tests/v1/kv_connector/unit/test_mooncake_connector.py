@@ -1263,6 +1263,38 @@ def test_scheduler_omits_bootstrap_addr_when_explicitly_disabled(monkeypatch):
     assert "remote_worker_addrs" in params
 
 
+def test_scheduler_bootstrap_addr_uses_producer_host_for_local_engines(monkeypatch):
+    monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "8998")
+    config = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
+    monkeypatch.setattr(
+        type(config.parallel_config),
+        "local_engines_only",
+        property(lambda _self: True),
+    )
+    connector = create_scheduler(config).get_kv_connector()
+    assert isinstance(connector, MooncakeConnector)
+    scheduler = connector.connector_scheduler
+    assert scheduler is not None
+    connector.set_xfer_handshake_metadata_pp_aware(
+        {(0, 0): MooncakeHandshakeMetadata(worker_addr="tcp://10.0.0.7:41001")}
+    )
+    request = create_request(request_id=14, do_remote_decode=True)
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    _, params = scheduler.request_finished(request, block_ids=([1],))
+    assert params is not None
+    assert params["remote_bootstrap_addr"] == "http://10.0.0.7:8998"
+
+
+def test_scheduler_rejects_malformed_external_bootstrap_addr():
+    config = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"bootstrap_server_address": "malformed"},
+    )
+    with pytest.raises(ValueError, match="Invalid bootstrap_server_address"):
+        create_scheduler(config)
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -1289,6 +1321,7 @@ def test_scheduler_omits_bootstrap_addr_when_explicitly_disabled(monkeypatch):
         ({"0": {"0": "tcp://host"}}, None),
         ({"0": {"0": "tcp://host:0"}}, None),
         ({"0": {"0": "tcp://" + "a" * 600 + ":41001"}}, None),
+        ({"١": {"0": "tcp://10.0.0.1:41001"}}, None),
     ],
 )
 def test_parse_remote_worker_addrs(raw, expected):
@@ -1396,9 +1429,24 @@ def test_bootstrap_port_zero_disables_bootstrap_and_reports_handshake(monkeypatc
 
     # Explicit bootstrap_server_address remains enabled even when port env is 0.
     explicit_cfg = _make_bootstrap_vllm_config(bootstrap_server_address="10.0.0.5:8999")
-    assert get_mooncake_bootstrap_addr(explicit_cfg.parallel_config) == (
+    assert get_mooncake_bootstrap_addr(
+        explicit_cfg.parallel_config,
+        external_address="10.0.0.5:8999",
+    ) == (
         "10.0.0.5",
         8999,
+    )
+    explicit_sched_cfg = create_vllm_config(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_producer",
+        kv_connector_extra_config={"bootstrap_server_address": "10.0.0.5:8999"},
+    )
+    explicit_connector = create_scheduler(explicit_sched_cfg).get_kv_connector()
+    assert isinstance(explicit_connector, MooncakeConnector)
+    assert explicit_connector.connector_scheduler is not None
+    assert (
+        explicit_connector.connector_scheduler._remote_bootstrap_addr()
+        == "http://10.0.0.5:8999"
     )
 
     # Layerwise producer fails fast when bootstrap is disabled.
@@ -4497,7 +4545,10 @@ def test_config_rejects_unsupported_rdma_with_vmm(monkeypatch):
 
 def test_bootstrap_owner_shutdown_uses_local_resources(monkeypatch):
     config = _make_worker_vllm_config("kv_producer")
-    monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "0")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        bootstrap_port = probe.getsockname()[1]
+    monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", str(bootstrap_port))
     with _config_worker(config, launch_bootstrap=True) as (worker, mocks):
         port = worker.bootstrap_server.port
         assert port > 0

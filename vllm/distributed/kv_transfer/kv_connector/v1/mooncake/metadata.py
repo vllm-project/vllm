@@ -84,7 +84,7 @@ def _parse_rank(raw: Any) -> int | None:
         return None
     if isinstance(raw, int):
         rank = raw
-    elif isinstance(raw, str) and raw.isdecimal():
+    elif isinstance(raw, str) and raw.isascii() and raw.isdigit():
         rank = int(raw)
     else:
         return None

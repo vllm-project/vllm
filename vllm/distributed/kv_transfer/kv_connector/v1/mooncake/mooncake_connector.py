@@ -121,7 +121,12 @@ from vllm.forward_context import ForwardContext
 from vllm.logger import init_logger
 from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
-from vllm.utils.network_utils import get_ip, make_zmq_path, make_zmq_socket
+from vllm.utils.network_utils import (
+    get_ip,
+    make_zmq_path,
+    make_zmq_socket,
+    split_zmq_path,
+)
 from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -1162,6 +1167,22 @@ class MooncakeConnectorScheduler:
         )
         logger.info("Initializing Mooncake Transfer Engine Scheduler %s", engine_id)
 
+        external_bootstrap_addr = (
+            vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+                "bootstrap_server_address"
+            )
+        )
+        if external_bootstrap_addr is not None:
+            try:
+                get_mooncake_bootstrap_addr(
+                    vllm_config.parallel_config,
+                    external_address=external_bootstrap_addr,
+                )
+            except (AttributeError, IndexError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "Invalid bootstrap_server_address, expected host:port"
+                ) from exc
+
         self._is_hma_required = (
             not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
             and any(
@@ -1421,7 +1442,30 @@ class MooncakeConnectorScheduler:
                 self.vllm_config.parallel_config,
                 embedded_port=embedded_port,
             )
+            if self.vllm_config.parallel_config.local_engines_only:
+                host = self._bootstrap_broadcast_host()
         return make_zmq_path("http", host, port)
+
+    def _bootstrap_broadcast_host(self) -> str:
+        """Choose a producer-reachable host for a bootstrap URL."""
+        for tp_rank in sorted(self._worker_addrs, key=int):
+            for pp_rank in sorted(self._worker_addrs[tp_rank], key=int):
+                try:
+                    scheme, host, _ = split_zmq_path(
+                        self._worker_addrs[tp_rank][pp_rank]
+                    )
+                except ValueError:
+                    continue
+                if scheme == "tcp" and host not in (
+                    "",
+                    "*",
+                    "0.0.0.0",
+                    "::",
+                    "127.0.0.1",
+                    "::1",
+                ):
+                    return host
+        return get_ip()
 
     def _resolve_transfer_id(self, request: "Request") -> TransferId | None:
         params = request.kv_transfer_params
@@ -4622,6 +4666,8 @@ def should_launch_bootstrap_server(
     parallel_config: ParallelConfig, *, external_address: str | None = None
 ) -> bool:
     if external_address is not None:
+        return False
+    if envs.VLLM_MOONCAKE_BOOTSTRAP_PORT <= 0:
         return False
     # Only the TP=0, PP=0, PCP=0 worker of the designated engine should launch it.
     if get_tensor_model_parallel_rank() != 0:
