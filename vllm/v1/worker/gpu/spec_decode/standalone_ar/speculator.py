@@ -194,6 +194,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         num_tokens_across_dp: torch.Tensor | None,
         cudagraph_runtime_mode: CUDAGraphMode,
         mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        skip_sample: bool = False,
     ) -> None:
         assert self.prefill_cudagraph_manager is not None
         hidden_states = self._run_model(
@@ -205,6 +206,8 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
             cudagraph_runtime_mode,
             self.prefill_cudagraph_manager,
         )
+        if skip_sample:
+            return
         self._sample_prefill_drafts(hidden_states, self.expanded_positions, num_reqs)
 
     def _prepare_decode_inputs(
@@ -353,7 +356,10 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                 None,
                 num_tokens_across_dp,
             )
-            self._sample_prefill_drafts(hidden_states, input_batch.positions, num_reqs)
+            if num_speculative_tokens != 0:
+                self._sample_prefill_drafts(
+                    hidden_states, input_batch.positions, num_reqs
+                )
         else:
             total_expanded = prepare_prefill_inputs(
                 input_buffers=self.input_buffers,
@@ -430,6 +436,7 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
                     prefill_slot_maps_by_layer,
                     num_tokens_across_dp,
                     prefill_batch_desc.cg_mode,
+                    skip_sample=num_speculative_tokens == 0,
                 )
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:
