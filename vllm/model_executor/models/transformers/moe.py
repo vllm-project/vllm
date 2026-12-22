@@ -199,8 +199,7 @@ def _fusable_shared_expert(
 
 
 def experts_width(experts: nn.Module, hidden_size: int) -> int:
-    """Width the Transformers `experts` run in, which a latent MoE has narrower than
-    the model's `hidden_size`."""
+    """Width the `experts` run in, narrower than `hidden_size` in a latent MoE."""
     if isinstance(experts, nn.ModuleList):
         down_proj = getattr_iter(experts[0], ("down_proj", "w2"), None)
         return getattr(down_proj, "out_features", hidden_size)
