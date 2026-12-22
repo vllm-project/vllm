@@ -1479,16 +1479,22 @@ class Worker(WorkerBase):
 
     def _set_draft_weight_update_target(self) -> None:
         assert self.weight_transfer_engine is not None
-        draft_model = self.get_resident_draft_model()
+
+        draft_model = self.get_draft_model()
         if draft_model is None:
             raise RuntimeError(
-                "Draft model weight update requested, but no resident draft model "
-                "is configured."
+                "Draft model weight update requested, but no draft model is configured."
             )
-        assert self.speculative_config is not None
-        assert self.speculative_config.draft_model_config is not None
+
+        speculative_config = self.speculative_config
+        if speculative_config is None or speculative_config.draft_model_config is None:
+            raise RuntimeError(
+                "Draft model weight update requested, but no draft model "
+                "config is configured."
+            )
+
         self.weight_transfer_engine.set_weight_update_target(
-            draft_model, self.speculative_config.draft_model_config
+            draft_model, speculative_config.draft_model_config
         )
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:

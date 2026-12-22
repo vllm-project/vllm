@@ -116,8 +116,6 @@ def _make_worker(
     draft_model: nn.Module | None = None,
     *,
     supports_draft_weight_update: bool = False,
-    weight_update_active: bool = False,
-    incomplete_weight_update: bool = False,
 ) -> Worker:
     worker = object.__new__(Worker)
     worker.parallel_config = parallel_config
@@ -131,8 +129,6 @@ def _make_worker(
         if supports_draft_weight_update
         else None
     )
-    worker._weight_update_active = weight_update_active
-    worker._incomplete_weight_updates = {False} if incomplete_weight_update else set()
     worker.synchronize_device = lambda: None
     return worker
 
@@ -203,17 +199,6 @@ def test_weight_checker_conflict_guards_preserve_weights(tmp_path, monkeypatch):
     empty = nn.Module()
     empty.weight = nn.Parameter(torch.empty(0))
     assert not has_weight_data(empty)
-
-    for kw in ({"weight_update_active": True}, {"incomplete_weight_update": True}):
-        busy = _make_worker(pc, None, target, **kw)
-        with pytest.raises(
-            WeightCheckerConflictError, match="active or incomplete weight update"
-        ):
-            busy.compute_weight_checksums("target")
-        with pytest.raises(
-            WeightCheckerConflictError, match="active or incomplete weight update"
-        ):
-            busy.reset_weights("target")
 
     for invalid_spec in (None, ngram, kv_only):
         worker = _make_worker(

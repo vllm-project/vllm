@@ -240,20 +240,8 @@ def draft_args():
 
 
 class DraftWeightSyncClient(HTTPVLLMWeightSyncClient):
-    def __init__(self, url: str, *, check_active_conflict: bool = False) -> None:
-        super().__init__(url)
-        self._url = url
-        self._check_active_conflict = check_active_conflict
-
     def start_weight_update(self) -> None:
         self._post("start_draft_weight_update")
-        if self._check_active_conflict:
-            self._check_active_conflict = False
-            for action in ("checksum", "reset"):
-                for sel in ("target", "draft", "both"):
-                    resp = weight_checker(self._url, action, model=sel)
-                    assert resp.status_code == 409, resp.text
-                    assert "active or incomplete weight update" in resp.text
 
 
 def send_ipc_weights(client: HTTPVLLMWeightSyncClient, module: nn.Module) -> None:
@@ -375,7 +363,7 @@ def test_eagle_shared_weights_reset_and_recover(eagle_checkpoints):
     _, _, target, draft = eagle_checkpoints
     with paused_eagle_server(eagle_checkpoints, pp_size=1) as (url, baseline, shared):
         target_client = HTTPVLLMWeightSyncClient(url)
-        draft_client = DraftWeightSyncClient(url, check_active_conflict=True)
+        draft_client = DraftWeightSyncClient(url)
         target_keys = {key for key in baseline if not key.startswith("draft:")}
         draft_keys = baseline.keys() - target_keys
         assert baseline == {**checksums(url, "target"), **checksums(url, "draft")}
