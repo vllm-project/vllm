@@ -278,7 +278,9 @@ def test_scoring_uses_default_chat_template_kwargs_unless_overridden(
     "instruction, kwargs, expected",
     [
         (None, None, "default"),
+        (None, {"instruction": None}, "default"),
         (None, {"instruction": "nested"}, "nested"),
+        ("", {"instruction": "nested"}, ""),
         ("auto", {"instruction": "nested"}, "auto"),
     ],
 )
@@ -307,7 +309,12 @@ def test_jina_ranking_instruction(
     (params,) = processor.get_request_factory_online(ctx)
     prompt = cast(EncodeCMPLRenderParams, params)["prompts"]
     assert isinstance(prompt, dict) and "prompt" in prompt
-    assert f"<instruct>\n{expected}\n</instruct>" in prompt["prompt"]
+    text = prompt["prompt"]
+    assert isinstance(text, str)
+    if expected:
+        assert f"<instruct>\n{expected}\n</instruct>" in text
+    else:
+        assert "<instruct>" not in text
 
 
 @pytest.mark.parametrize(
@@ -499,7 +506,9 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
         tmp_path
     )
     scoring_tokenizer.chat_template = (
-        _BLOCK_TEMPLATE + "{% if add_generation_prompt %}assistant:{% endif %}"
+        "{{ instruction }}:"
+        + _BLOCK_TEMPLATE
+        + "{% if add_generation_prompt %}assistant:{% endif %}"
     )
     scoring_tokenizer.save_pretrained(tmp_path)
     for filename, data in {
@@ -510,7 +519,9 @@ def multimodal_reranker_processor(tmp_path, request, scoring_tokenizer):
         "sentence_bert_config.json": {
             "transformer_task": "sequence-classification",
             "modality_config": {"message": {"format": "flat"}},
-            "processing_kwargs": {"chat_template": {"add_generation_prompt": True}},
+            "processing_kwargs": {
+                "chat_template": {"add_generation_prompt": True, "instruction": "saved"}
+            },
         },
     }.items():
         (tmp_path / filename).write_text(json.dumps(data))
@@ -668,11 +679,27 @@ def test_scoring_generation_prompt_precedence(multimodal_reranker_processor):
     prompt, _ = processor.get_score_prompt(
         "a", "bc", {}, chat_template_kwargs={"add_generation_prompt": None}
     )
-    assert prompt == "query:adocument:bc"
+    assert prompt == "saved:query:adocument:bc"
     prompt, _ = processor.get_score_prompt(
         "a", "bc", {}, chat_template_kwargs={"add_generation_prompt": True}
     )
-    assert prompt == "query:adocument:bcassistant:"
+    assert prompt == "saved:query:adocument:bcassistant:"
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [(None, "auto"), ({"instruction": None}, "auto"), ({"instruction": "a"}, "a")],
+)
+def test_scoring_instruction_precedence(
+    multimodal_reranker_processor, kwargs, expected
+):
+    processor = multimodal_reranker_processor
+    processor.chat_template_config.default_chat_template_kwargs = {
+        "instruction": "auto",
+        "add_generation_prompt": "auto",
+    }
+    prompt, _ = processor.get_score_prompt("a", "bc", {}, chat_template_kwargs=kwargs)
+    assert prompt == f"{expected}:query:adocument:bcassistant:"
 
 
 def test_scoring_detects_structured_content_with_saved_template(
@@ -683,7 +710,7 @@ def test_scoring_detects_structured_content_with_saved_template(
     prompt, _ = processor.get_score_prompt(
         "a", "bc", {}, chat_template_content_format="auto"
     )
-    assert prompt == "query:adocument:bcassistant:"
+    assert prompt == "saved:query:adocument:bcassistant:"
 
     document = "bc"
     max_chars = 2 * processor.model_config.max_model_len

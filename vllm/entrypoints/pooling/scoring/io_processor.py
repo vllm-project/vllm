@@ -122,6 +122,14 @@ class ScoringIOProcessor(PoolingIOProcessor):
     def create_pooling_params(self, request):
         return request.to_pooling_params(self.pooling_task)
 
+    def _resolve_instruction(self, kwargs: dict[str, Any] | None) -> str | None:
+        # Only None inherits the default. Empty strings and "auto" are literal.
+        instruction = (kwargs or {}).get("instruction")
+        if instruction is not None:
+            return instruction
+        defaults = self.chat_template_config.default_chat_template_kwargs or {}
+        return defaults.get("instruction")
+
     def _validate_text_length(self, num_chars: int, role: str) -> None:
         # Allow room for a query and document before token truncation.
         max_chars = (
@@ -837,8 +845,7 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 ),
                 template_config=template_config,
             )
-            # Instructions are free text, including the literal "auto".
-            instruction = (chat_template_kwargs or {}).get("instruction")
+            instruction = self._resolve_instruction(chat_template_kwargs)
             chat_template_kwargs = chat_params.chat_template_kwargs
             if instruction is not None:
                 chat_template_kwargs["instruction"] = instruction
@@ -1097,11 +1104,7 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
         queries = self.ensure_str(scoring_data.data_1)
         docs = self.ensure_str(scoring_data.data_2)
 
-        # `instruction` is free text. A literal "auto" must not fall back to
-        # the server default as it would with `merge_kwargs`.
-        defaults = self.chat_template_config.default_chat_template_kwargs or {}
-        request_kwargs = request.chat_template_kwargs or {}
-        instruction = request_kwargs.get("instruction", defaults.get("instruction"))
+        instruction = self._resolve_instruction(request.chat_template_kwargs)
 
         if len(queries) == 1:
             prompts = [
@@ -1142,9 +1145,8 @@ class JinaRankingIOProcessor(LateInteractionIOProcessor, JinaRankingIOProcessorM
             )
 
         extra_kwargs = ctx.pooling_params.extra_kwargs or {}
-        chat_template_kwargs = extra_kwargs.get("chat_template_kwargs")
-        instruction = (
-            chat_template_kwargs.get("instruction") if chat_template_kwargs else None
+        instruction = self._resolve_instruction(
+            extra_kwargs.get("chat_template_kwargs")
         )
 
         queries = self.ensure_str(scoring_data.data_1)
