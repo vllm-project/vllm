@@ -200,6 +200,22 @@ class _HfExamplesInfo:
                 pytest.skip(msg)
 
 
+# One block of each kind: GDP with a dense, no, or MoE FFN, and sparse MQA.
+_MISTRAL5_OVERRIDES = {
+    "text_config": {
+        "num_hidden_layers": 4,
+        "hybrid_layer_pattern": "M-M*EME",
+        "layer_types": [
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+            "linear_attention",
+        ],
+        "ffn_layer_types": ["dense", "none", "moe", "moe"],
+        "index_topk_pattern": ["D", "D", "F", "D"],
+    },
+}
+
 _TEXT_GENERATION_EXAMPLE_MODELS = {
     # [Decoder-only]
     "AfmoeForCausalLM": _HfExamplesInfo("arcee-ai/Trinity-Nano-Preview"),
@@ -468,6 +484,11 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     "MistralLarge4ForCausalLM": _HfExamplesInfo(
         "mistralai/Mistral-Large-4-1T-A52B", is_available_online=False
     ),
+    "Mistral5ForCausalLM": _HfExamplesInfo(
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        # Published checkpoints resolve to Mistral5ForConditionalGeneration.
+        is_available_online=False,
+    ),
     "MixtralForCausalLM": _HfExamplesInfo(
         "mistralai/Mixtral-8x7B-Instruct-v0.1",
         {
@@ -477,6 +498,11 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "ModernBertDecoderForCausalLM": _HfExamplesInfo("jhu-clsp/ettin-decoder-17m"),
     "NemotronForCausalLM": _HfExamplesInfo("nvidia/Minitron-8B-Base"),
+    "NemotronForDecision": _HfExamplesInfo(
+        "",
+        min_transformers_version="5.23.0",
+        is_available_online=False,
+    ),
     "NemotronHForCausalLM": _HfExamplesInfo("nvidia/Nemotron-H-8B-Base-8K"),
     "NemotronHPuzzleForCausalLM": _HfExamplesInfo(
         "",
@@ -627,10 +653,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"model_type": "deepseek_v3", "auto_map": None},
     ),
-    "EmbeddingGemma2Model": _HfExamplesInfo(
-        "google/embeddinggemma-2",
-        is_available_online=False,
-    ),
+    "EmbeddingGemma2Model": _HfExamplesInfo("google/embeddinggemma-2"),
     "Gemma2Model": _HfExamplesInfo("BAAI/bge-multilingual-gemma2"),
     "Gemma3TextModel": _HfExamplesInfo("google/embeddinggemma-300m"),
     "GteModel": _HfExamplesInfo("Snowflake/snowflake-arctic-embed-m-v2.0"),
@@ -639,6 +662,7 @@ _EMBEDDING_EXAMPLE_MODELS = {
         trust_remote_code=True,
         hf_overrides={"architectures": ["GteNewModel"]},
     ),
+    "JinaEmbeddingsV3Model": _HfExamplesInfo("jinaai/jina-embeddings-v3-hf"),
     "Lfm2BidirectionalModel": _HfExamplesInfo(
         "LiquidAI/LFM2.5-Embedding-350M",
     ),
@@ -658,15 +682,24 @@ _EMBEDDING_EXAMPLE_MODELS = {
     "XLMRobertaModel": _HfExamplesInfo("vllm/multilingual-e5-small"),
     # [Multimodal]
     "CLIPModel": _HfExamplesInfo("openai/clip-vit-base-patch32"),
+    "KananaVDecideModel": _HfExamplesInfo(
+        "kakaocorp/kanana-2-v-decide-3b-2611",
+        revision="12820d654ed9789a0f7f48daeee1703c3483c464",
+        trust_remote_code=True,
+    ),
     "LlamaNemotronVLModel": _HfExamplesInfo(
         "nvidia/llama-nemotron-embed-vl-1b-v2", trust_remote_code=True
     ),
     "LlavaNextForConditionalGeneration": _HfExamplesInfo("vllm/e5-v"),
+    "MistralContrastiveModel": _HfExamplesInfo(
+        "mistralai/Mistral-Multimodal-Embed-1B", dtype="bfloat16"
+    ),
     "Phi3VForCausalLM": _HfExamplesInfo(
         "TIGER-Lab/VLM2Vec-Full", trust_remote_code=True
     ),
     "Qwen2VLForConditionalGeneration": _HfExamplesInfo("vllm/dse-qwen2-2b-mrl-v1"),
     "SiglipModel": _HfExamplesInfo("google/siglip-base-patch16-224"),
+    "Siglip2Model": _HfExamplesInfo("google/siglip2-base-patch16-naflex"),
     "Terratorch": _HfExamplesInfo(
         "ibm-nasa-geospatial/Prithvi-EO-2.0-300M-TL-Sen1Floods11",
         dtype="float16",
@@ -705,6 +738,7 @@ _LATE_INTERACTION_EXAMPLE_MODELS = {
     "ColQwen3": _HfExamplesInfo("TomoroAI/tomoro-colqwen3-embed-4b"),
     "OpsColQwen3Model": _HfExamplesInfo("OpenSearch-AI/Ops-Colqwen3-4B"),
     "ColQwen3_5": _HfExamplesInfo("vllm/colqwen3.5-4.5B-v3", max_model_len=4096),
+    "OmniEVIEBackbone": _HfExamplesInfo("tencent/OmniEVIE-4B", max_model_len=4096),
     "Qwen3VLNemotronEmbedModel": _HfExamplesInfo(
         "nvidia/nemotron-colembed-vl-4b-v2",
     ),
@@ -938,9 +972,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         is_available_online=False,
     ),
     "GraniteDoclingForConditionalGeneration": _HfExamplesInfo(
-        "ibm-granite/granite-for-docling-2b",
+        "ibm-granite/granite-docling-v2-500m",
+        extras={"2b": "ibm-granite/granite-docling-v2-2b"},
         min_transformers_version="5.23.0",
-        is_available_online=False,
     ),
     "GraniteVision": _HfExamplesInfo("ibm-granite/granite-vision-3.3-2b"),
     "GraniteSpeechForConditionalGeneration": _HfExamplesInfo(
@@ -1185,6 +1219,13 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
         extras={"fp8": "nm-testing/Mistral-Small-3.1-24B-Instruct-2503-FP8-dynamic"},
     ),
+    "Mistral5ForConditionalGeneration": _HfExamplesInfo(
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        tokenizer_mode="mistral",
+        max_model_len=4096,
+        use_original_num_layers=True,
+        hf_overrides=_MISTRAL5_OVERRIDES,
+    ),
     "MolmoForCausalLM": _HfExamplesInfo(
         "allenai/Molmo-7B-D-0924",
         max_transformers_version="4.48",
@@ -1220,6 +1261,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
         trust_remote_code=True,
         # required by current PrefixLM implementation
         max_num_batched_tokens=31872,
+    ),
+    "Molmo3ForConditionalGeneration": _HfExamplesInfo(
+        "allenai/Molmo3-4B",
+        # required by current PrefixLM implementation
+        max_num_batched_tokens=16384,
     ),
     "MuseGlimmerForConditionalGeneration": _HfExamplesInfo(
         "meta-models/Muse-Glimmer-30B",
@@ -1301,16 +1347,16 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "OpenVLAForActionPrediction": _HfExamplesInfo("openvla/openvla-7b"),
     "Ovis": _HfExamplesInfo(
-        "AIDC-AI/Ovis2-1B",
+        "ATH-MaaS/Ovis2-1B",
         max_transformers_version="4.53",
         transformers_version_reason={"hf": "HF model is not compatible"},
         extras={
-            "1.6-llama": "AIDC-AI/Ovis1.6-Llama3.2-3B",
-            "1.6-gemma": "AIDC-AI/Ovis1.6-Gemma2-9B",
+            "1.6-llama": "ATH-MaaS/Ovis1.6-Llama3.2-3B",
+            "1.6-gemma": "ATH-MaaS/Ovis1.6-Gemma2-9B",
         },
     ),
     "Ovis2_5": _HfExamplesInfo(
-        "AIDC-AI/Ovis2.5-2B",
+        "ATH-MaaS/Ovis2.5-2B",
         trust_remote_code=True,
         max_transformers_version="4.57",
         transformers_version_reason={
@@ -1318,11 +1364,9 @@ _MULTIMODAL_EXAMPLE_MODELS = {
             "in Transformers v5."
         },
     ),
-    "Ovis2_6ForCausalLM": _HfExamplesInfo(
-        "AIDC-AI/Ovis2.6-2B", is_available_online=False, trust_remote_code=True
-    ),
+    "Ovis2_6ForCausalLM": _HfExamplesInfo("ATH-MaaS/OvisOCR", trust_remote_code=True),
     "Ovis2_6_MoeForCausalLM": _HfExamplesInfo(
-        "AIDC-AI/Ovis2.6-30B-A3B", trust_remote_code=True
+        "ATH-MaaS/Ovis2.6-30B-A3B", trust_remote_code=True
     ),
     "PaddleOCRVLForConditionalGeneration": _HfExamplesInfo("PaddlePaddle/PaddleOCR-VL"),
     "PaliGemmaForConditionalGeneration": _HfExamplesInfo(
@@ -1406,6 +1450,11 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     ),
     "ClefOmniForJointSchema": _HfExamplesInfo(
         "Cloudflare/clef-omni",
+        max_model_len=4096,
+    ),
+    "Clef2ForJointSchema": _HfExamplesInfo(
+        "Cloudflare/clef-2",
+        trust_remote_code=True,
         max_model_len=4096,
     ),
     "Qwen3ASRForConditionalGeneration": _HfExamplesInfo(
@@ -1508,6 +1557,10 @@ _MULTIMODAL_EXAMPLE_MODELS = {
     "HybridAsrForConditionalGeneration": _HfExamplesInfo(
         "AI71ai/Sirocco-ASR-v1",
     ),
+    "CohereAsrV2ForConditionalGeneration": _HfExamplesInfo(
+        "CohereLabs/cohere-transcribe-2.0-nano-vllm",
+        is_available_online=False,
+    ),
     "NemotronParseForConditionalGeneration": _HfExamplesInfo(
         "nvidia/NVIDIA-Nemotron-Parse-v1.2",
         extras={"2.0": "nvidia/NVIDIA-Nemotron-Parse-2.0"},
@@ -1606,6 +1659,14 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         max_num_seqs=16,  # XPress sizes a [max_num_seqs * block, vocab] scratch
     ),
     # [DSpark]
+    "CohereDSparkModel": _HfExamplesInfo(
+        "CohereLabs/North-Mini-Code-1.0-fp8",
+        speculative_model="CohereLabs/North-Mini-Code-1.0-dspark",
+        speculative_method="dspark",
+        num_speculative_tokens=3,
+        max_model_len=1024,
+        use_original_num_layers=True,  # Keep the target layers tapped by the draft.
+    ),
     "DSparkDraftModel": _HfExamplesInfo(
         "deepseek-ai/DeepSeek-V4-Pro-DSpark",
         speculative_model="deepseek-ai/DeepSeek-V4-Pro-DSpark",  # draft in mtp.*
@@ -1651,6 +1712,14 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         speculative_model="mistralai/Mistral-Large-4-1T-A52B",  # mtp_dspark.*
         is_available_online=False,
         use_original_num_layers=True,  # DSpark has >1 draft block
+    ),
+    "Mistral5MTP": _HfExamplesInfo(
+        "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        speculative_model="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        tokenizer_mode="mistral",
+        max_model_len=4096,
+        use_original_num_layers=True,
+        hf_overrides=_MISTRAL5_OVERRIDES,
     ),
     "Qwen3DSparkModel": _HfExamplesInfo(
         "Qwen/Qwen3-8B",

@@ -24,7 +24,6 @@ use futures::{Stream, StreamExt as _, stream};
 use serde::ser::Error as _;
 use serde::{Serialize, Serializer};
 use serde_json_fmt::JsonFormat as JsonFmt;
-use serial_test::file_serial;
 use vllm_chat::{
     AssistantContentBlock, AssistantMessage, AssistantMessageExt as _, AssistantToolCall,
     ChatEvent, ChatMessage, ChatRequest, ChatRole, ChatTool, ChatToolChoice, FinishReason,
@@ -66,8 +65,8 @@ struct RoundtripCase {
     /// every case runs the variants without one. The variants answered with
     /// content need a template that renders a final turn without tool calls
     /// back to its completion (some templates drop its reasoning or its stop
-    /// suffix); the variant answered with calls needs a tool grammar, which
-    /// holds the calls next to the schema.
+    /// suffix); the `auto` variants need a tool grammar, which holds the calls
+    /// next to the schema (without one the request is refused).
     with_schema: &'static [ToolCallMixVariant],
 }
 
@@ -284,12 +283,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The MiniMax M3 tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The MiniMax M3 tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -345,12 +341,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Toggleable { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The GLM-4.5 tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The GLM-4.5 tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -392,7 +385,10 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: true,
-            with_schema: &[ToolCallMixVariant::AutoSchemaCalls],
+            // The Gemma 4 parser builds no tool grammar, so `auto` with a
+            // schema is refused, and a final turn without tool calls does not
+            // render back to its completion (no `<|tool_response>` suffix).
+            with_schema: &[],
         }
     }
 
@@ -454,12 +450,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::DisableReasoning { default: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so the schema excludes the
-            // calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The Muse parser builds no tool grammar, so `auto` with a schema
+            // is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -469,19 +462,16 @@ impl RoundtripCase {
         Self {
             model_id: "meta-models/Muse-Glimmer-30B",
             assistant_stop_suffix: "<|eot|>",
-            tool_call_parser: ParserSelection::Explicit("muse".to_owned()),
-            reasoning_parser: ParserSelection::Explicit("muse".to_owned()),
+            tool_call_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
+            reasoning_parser: ParserSelection::Explicit("muse_glimmer".to_owned()),
             // The template has no thinking switch; `reasoning_strength` only
             // tunes the hint.
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Muse parser builds no tool grammar, so the schema excludes the
-            // calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The Muse parser builds no tool grammar, so `auto` with a schema
+            // is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -503,6 +493,25 @@ impl RoundtripCase {
         }
     }
 
+    /// HY4's compact tool-call markers, with the suffix discovered from the
+    /// tokenizer as for HY3.
+    fn hy_v4() -> Self {
+        Self {
+            model_id: "tencent/Hy4",
+            assistant_stop_suffix: "<｜hy_end:opensource｜>",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::ReasoningEffort {
+                default: true,
+                enabled: "high",
+                disabled: "no_think",
+            },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            with_schema: ToolCallMixVariant::WITH_SCHEMA,
+        }
+    }
+
     /// SeedOSS with `<seed:think>` / `</seed:think>` reasoning tags.
     fn seed_oss() -> Self {
         Self {
@@ -513,12 +522,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The Seed-OSS tool parser builds no tool grammar, so the schema
-            // excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The Seed-OSS tool parser builds no tool grammar, so `auto` with a
+            // schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -589,7 +595,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Compact,
             sort_json_keys: true,
-            with_schema: ToolCallMixVariant::WITH_SCHEMA,
+            // Inkling builds no tool grammar and frames no answer, so `auto`
+            // with a schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 
@@ -620,12 +628,9 @@ impl RoundtripCase {
             thinking_behavior: ThinkingBehavior::Always { value: true },
             json_style: JsonStyle::Spaced,
             sort_json_keys: false,
-            // The v11+ Mistral tool parser builds no tool grammar, so the
-            // schema excludes the calls.
-            with_schema: &[
-                ToolCallMixVariant::NoneSchema,
-                ToolCallMixVariant::AutoSchemaContent,
-            ],
+            // The v11+ Mistral tool parser builds no tool grammar, so `auto`
+            // with a schema is refused.
+            with_schema: &[ToolCallMixVariant::NoneSchema],
         }
     }
 }
@@ -635,7 +640,6 @@ macro_rules! roundtrip_tests {
         paste::paste! {
             $(
                 #[tokio::test]
-                #[file_serial([<hf_ $case>])]
                 $(#[$case_attr])*
                 async fn [<roundtrip_ $case>]() -> Result<()> {
                     let case = RoundtripCase::$case();
@@ -674,6 +678,7 @@ roundtrip_tests! {
     // HY3's final plain-assistant history omits EOS; tool-call history keeps it
     // and exercises both stages of the tokenizer-derived unified parser.
     hy_v3 => [tool_call_mix],
+    hy_v4 => [reasoning_and_content, tool_call_mix],
     muse_spark => [reasoning_and_content, tool_call_mix],
     muse_glimmer => [reasoning_and_content], // Glimmer drops content on tool-call turns in history
     gpt_oss => [tool_call_mix], // Harmony strips reasoning in history if there's no tool call
@@ -1188,6 +1193,7 @@ fn decoded_completion_stream(
                     spec_decode_metrics: None,
                     weight_versions: None,
                     routed_experts: None,
+                    aux_objects: None,
                     timestamps: Default::default(),
                 })),
             }
@@ -1203,6 +1209,7 @@ fn decoded_completion_stream(
                 spec_decode_metrics: None,
                 weight_versions: None,
                 routed_experts: None,
+                aux_objects: None,
                 timestamps: Default::default(),
             });
             events.push(DecodedTextEvent::TextDelta {

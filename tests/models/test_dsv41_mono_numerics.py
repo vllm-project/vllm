@@ -18,9 +18,12 @@ runs one MoE layer's large-step block (`largestep.moe.LargeStepHook.forward`)
 against `DeepseekV4MoE.forward` at 48, 144 and 256 rows. The real model's
 numerics on gfx942 are checked by `test_dsv41_mono_layers.py`."""
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
+from dataclasses import replace
 
 import pytest
 import ray
@@ -43,8 +46,60 @@ PLAIN_ROW = 512  # a plain fp8 KV row (--kv-cache-dtype fp8_e4m3)
 # the plain cache's per-tensor scales: not 1, so a scale applied twice, or not at
 # all, shows (vLLM's default scales are 1)
 KV_SCALE, Q_SCALE = 0.5, 0.25
-REPLAYS = 300
+REPLAYS = int(os.environ.get("DSV41_MONO_REPLAYS", "300"))
+# The largest delay of a rank, in torch.cuda._sleep cycles.
+MAX_SKEW_CYCLES = 200_000
+# bounds on the layer parts the whole-layer bounds cannot see (`_check_layers`),
+# 1.2-1.5x the largest error on MI355X
+ATTN_SHARE = 0.045  # the attention's share of the residual, against bf16 dots
+ATTN_SHARE_PLAIN = 0.065  # over plain fp8 rows, which round q and P to e4m3
+SHARED_ONLY = 0.02  # the shared expert alone
 HC = 4
+DRAFT_ROUTING = (128, 3)  # a DSpark draft layer's routed experts and picks
+# `test_mono_fast_build_matches_main_942`'s steps, as (requests, tokens a
+# request, compress ratio): one and two rows, the widest step of one token tile
+# in every ratio and the first step past it, full tiles and a row more, both
+# sides of 24 rows, the widest step. Each runs on this many inputs.
+EXACT_STEPS = (
+    (1, 1, 2), (2, 1, 2), (1, 6, 0), (1, 6, 1), (1, 6, 2), (7, 1, 2), (2, 6, 2),
+    (13, 1, 2), (4, 6, 2), (5, 5, 2), (7, 6, 2),
+)  # fmt: skip
+EXACT_INPUTS = int(os.environ.get("DSV41_MONO_EXACT_INPUTS", "4"))
+# More steps of that test, on key lists that the indexer's selection ops wrote
+# (`_key_lists`), as (compress ratio, requests, tokens a request, each
+# request's context, the ops). Row t of a request at context c sees
+# (c + t + 1) // ratio compressed entries. The contexts put rows on both
+# sides of the two sizes where the ops change what they write: 512 entries
+# (a shorter row lists all of its entries in index order, a longer one its
+# top 512) and 2048 candidate blocks of 8 (a longer row's candidates are a
+# choice). "dense": the decode top-512 of a row of logits, as layers 2, 8, 14
+# and 20 run it. "cand": layer 20's candidate blocks, then the top 512 among
+# them, as layers 24 to 36 run it. The step widths are ones `EXACT_STEPS` has.
+EXACT_KEY_STEPS = (
+    (1, 1, 6, (200,), "dense"), (1, 1, 6, (200,), "cand"),
+    (1, 1, 6, (507,), "dense"), (1, 1, 6, (507,), "cand"),
+    (1, 1, 6, (560,), "dense"), (1, 1, 6, (560,), "cand"),
+    (1, 1, 6, (16379,), "dense"), (1, 1, 6, (16379,), "cand"),
+    (1, 1, 6, (16400,), "cand"),
+    (1, 1, 6, (20000,), "dense"), (1, 1, 6, (20000,), "cand"),
+    (1, 1, 6, (60000,), "cand"),
+    (2, 1, 6, (600,), "dense"), (2, 1, 6, (1021,), "dense"),
+    (2, 1, 6, (32765,), "dense"), (2, 1, 6, (60000,), "dense"),
+    (2, 2, 6, (1021, 32765), "dense"),
+    (2, 7, 6, (600, 1021, 4000, 32765, 33000, 50000, 60000), "dense"),
+)  # fmt: skip
+# the indexer's candidate blocks of the model: 2048 blocks of 8 entries
+CAND_BLOCKS, CAND_BLOCK = 2048, 8
+# Scratch regions that test compares too: values before a rounding that the
+# layer's outputs hide. The wqkv GEMV's partial sums, the attention's partials
+# with their statistics and its output, the layer input, the seam's mix
+# partials, the picks and their weights, the norms' two MXFP8 codings, the
+# shared expert's mid values and the routed experts'. (The router's logit
+# partial sums and the routed mid values' codes: `_replay_942`.)
+EXACT_REGIONS = (
+    "qkvp", "part", "pstat", "xo", "xos", "lin", "pmix", "route", "x8", "x8s",
+    "x8r", "x8rs", "smq", "smc", "smid", "mid",
+)  # fmt: skip
 
 
 def _on_cdna4() -> bool:
@@ -61,6 +116,31 @@ def _on_gfx942() -> bool:
     from vllm.platforms.rocm import on_gfx942
 
     return on_gfx942()
+
+
+def _replay_skewed(steps, rank: int, tp: int) -> None:
+    """Replays `steps` in one CUDA graph, every replay bit for bit the first
+    run. The ranks reach the hand-offs out of step: inside the graph each rank
+    is late into each step by its own amount, in another rank order each step,
+    and before each replay every rank sleeps a random time."""
+    outs = [t for step in steps for t in step()]
+    torch.accelerator.synchronize()
+    ref = [t.clone() for t in outs]
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        for j, step in enumerate(steps):
+            torch.cuda._sleep((rank + j) % tp * MAX_SKEW_CYCLES // tp)
+            step()
+    gen = torch.Generator().manual_seed(rank)
+    for i in range(REPLAYS):
+        torch.cuda._sleep(int(torch.randint(MAX_SKEW_CYCLES, (), generator=gen)))
+        graph.replay()
+        if i % 50 == 49 or i == REPLAYS - 1:
+            torch.accelerator.synchronize()
+            bad = [
+                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
+            ]
+            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
 
 
 def _cos(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -154,16 +234,21 @@ def _decode_step(
     seed: int,
     fnuz: bool = False,
     plain: bool = False,
+    ctx=None,
+    lists=None,
 ):
     """R requests x T tokens past random contexts: the step's metadata as
     vLLM's builders lay it out, its window rows and (ratio > 0) the compressed
     cache filled, a random top-512 a token. `fnuz`: the window records in
     FNUZ, as on gfx942. The compressed records stay OCP, as vLLM's Triton
     compressor writes them on gfx942 too. `plain`: both caches of plain fp8
-    rows."""
+    rows. `ctx`: the requests' contexts. `lists`: the tokens' key lists
+    ([R * T, 512] int32, -1 past a short row's entries)."""
     g = torch.Generator().manual_seed(seed)
     dev = kv_norm.device
-    ctx = [int(c) for c in torch.randint(2000, 40000, (R,), generator=g)]
+    if ctx is None:
+        ctx = [int(c) for c in torch.randint(2000, 40000, (R,), generator=g)]
+    assert len(ctx) == R
     M = R * T
     spans = [
         (max(0, c - WINDOW - T) // SWA_BLOCK, (c + T - 1) // SWA_BLOCK) for c in ctx
@@ -232,7 +317,14 @@ def _decode_step(
         for i in range(M):
             cand = (pos[i] + 1) // ratio
             n = min(cand, TOPK)
-            topk[i, :n] = torch.randperm(cand, generator=g)[:n].to(torch.int32)
+            if lists is None:
+                topk[i, :n] = torch.randperm(cand, generator=g)[:n].to(torch.int32)
+                continue
+            # every entry of a short row, 512 different ones of a longer row
+            keys = lists[i, :n].to(torch.int32)
+            assert int(keys.min()) >= 0 and int(keys.max()) < cand, (i, cand)
+            assert keys.unique().numel() == n and bool((lists[i, n:] == -1).all()), i
+            topk[i, :n] = keys
         step.update(
             topk=topk.to(dev),
             comp_cache=comp,
@@ -296,6 +388,38 @@ def _random_moe(moe, gd, gr, inter: int) -> None:
         w2[..., inter // 2 :] = 0
     for t in (moe.gate.weight, moe.gate.e_score_correction_bias):
         t.data.copy_(torch.randn(t.shape, generator=gr, device=gr.device) * 0.02)
+
+
+def _draft_moe_942(inter: int, gd, gr) -> dict:
+    """A DSpark draft layer's routed experts on gfx942 (DRAFT_ROUTING), as
+    fields of `MonoLayerWeights`: this rank's shards (`gd`) of random MXFP4
+    experts as the plain copies (`weights942.moe_copies`), and the replicated
+    router from `gr`, seeded alike on every rank."""
+    from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
+
+    e, u8 = DRAFT_ROUTING[0], torch.uint8
+    padded = -(-inter // 128) * 128  # the loader's layout: zeros past `inter`
+
+    def ri(lo, hi, *shape):
+        return torch.randint(lo, hi, shape, generator=gd, device=gd.device, dtype=u8)
+
+    w13, w2 = ri(0, 256, e, 2 * padded, HIDDEN // 2), ri(0, 256, e, HIDDEN, padded // 2)
+    for half in (0, padded):
+        w13[:, half + inter : half + padded] = 0
+    w2[..., inter // 2 :] = 0
+    w13, w13_s, w2, w2_s = moe_copies(
+        w13,
+        ri(118, 122, e, 2 * padded, HIDDEN // 32),
+        w2,
+        ri(118, 122, e, HIDDEN, padded // 32),
+        inter,
+    )
+    gate = torch.randn(e, HIDDEN, generator=gr, device=gr.device) * 0.02
+    bias = torch.randn(e, generator=gr, device=gr.device) * 0.02
+    return dict(
+        gate_w=gate.to(torch.bfloat16), bias=bias, w13=w13, w13_s=w13_s, w2=w2,
+        w2_s=w2_s,
+    )  # fmt: skip
 
 
 # ---------------------------------------------------------------- the worker
@@ -565,31 +689,40 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         swa_ref = s["swa_cache"].clone()
         # the step's rows are new: the reference's insert changed the cache
         assert not torch.equal(swa_pre.view(torch.uint8), swa_ref.view(torch.uint8))
-        attn = torch.empty(M, H, HEAD_DIM, dtype=bf, device=device)
-        if plain_fp8_kv:
-            # as vLLM's plain path calls it (``deepseek_v4.amd.rocm``)
-            comp = s["comp_cache"]
-            rocm_aiter_ops.triton_sparse_mla_fwd(
-                q_roped, s["swa_cache"].view(f8), attn, HEAD_DIM**-0.5, swa_ptr,
-                swa_ind, kv_lora_rank=HEAD_DIM, qk_rope_head_dim=0,
-                q_scale=scales["q_scale"], kv_scale=scales["kv_scale"],
-                attn_sink=sink, extra_kv_buffer=None if comp is None else comp.view(f8),
-                extra_kv_indptr=top_ptr, extra_kv_indices=top_ind,
-                has_invalid=False, dot_precision="fp8",
-            )  # fmt: skip
-        else:
-            rocm_aiter_ops.triton_sparse_mla_fwd(
-                q_roped, s["swa_cache"], attn, HEAD_DIM**-0.5, swa_ptr, swa_ind,
-                attn_sink=sink, extra_kv_buffer=s["comp_cache"],
-                extra_kv_indptr=top_ptr, extra_kv_indices=top_ind,
-            )  # fmt: skip
-        a8 = torch.empty(M, H * HEAD_DIM, dtype=torch.float8_e4m3fn, device=device)
-        a_s = torch.empty(M, H * HEAD_DIM // 32, dtype=torch.uint8, device=device)
-        rocm_inverse_rope_mxfp8_rows(attn, s["positions"], cos_sin, ROPE, a8, a_s)
-        z = torch.ops.vllm.rocm_dsv41_mxfp8_wo_a_bmm(a8, a_s, wo_a, wo_a_s, G, O_RANK)
-        z8, zs = mxfp8_e4m3_quantize(z)
-        part = rocm_mxfp8_block32_gemm(z8, zs, wo_b, wo_b_s, bf).contiguous()
+        # this rank's wo_b output of vLLM's attention and, over plain rows, of
+        # the same with bf16 dots: the reference of the attention's share below
+        parts = []
+        for dots in ("fp8", "bf16") if plain_fp8_kv else (None,):
+            attn = torch.empty(M, H, HEAD_DIM, dtype=bf, device=device)
+            if plain_fp8_kv:
+                # as vLLM's plain path calls it (``deepseek_v4.amd.rocm``)
+                comp = s["comp_cache"]
+                rocm_aiter_ops.triton_sparse_mla_fwd(
+                    q_roped, s["swa_cache"].view(f8), attn, HEAD_DIM**-0.5, swa_ptr,
+                    swa_ind, kv_lora_rank=HEAD_DIM, qk_rope_head_dim=0,
+                    q_scale=scales["q_scale"], kv_scale=scales["kv_scale"],
+                    attn_sink=sink,
+                    extra_kv_buffer=None if comp is None else comp.view(f8),
+                    extra_kv_indptr=top_ptr, extra_kv_indices=top_ind,
+                    has_invalid=False, dot_precision=dots,
+                )  # fmt: skip
+            else:
+                rocm_aiter_ops.triton_sparse_mla_fwd(
+                    q_roped, s["swa_cache"], attn, HEAD_DIM**-0.5, swa_ptr, swa_ind,
+                    attn_sink=sink, extra_kv_buffer=s["comp_cache"],
+                    extra_kv_indptr=top_ptr, extra_kv_indices=top_ind,
+                )  # fmt: skip
+            a8 = torch.empty(M, H * HEAD_DIM, dtype=torch.float8_e4m3fn, device=device)
+            a_s = torch.empty(M, H * HEAD_DIM // 32, dtype=torch.uint8, device=device)
+            rocm_inverse_rope_mxfp8_rows(attn, s["positions"], cos_sin, ROPE, a8, a_s)
+            z = torch.ops.vllm.rocm_dsv41_mxfp8_wo_a_bmm(
+                a8, a_s, wo_a, wo_a_s, G, O_RANK
+            )
+            z8, zs = mxfp8_e4m3_quantize(z)
+            parts.append(rocm_mxfp8_block32_gemm(z8, zs, wo_b, wo_b_s, bf).contiguous())
+        part = parts[0]
         a = tensor_model_parallel_all_reduce(part.clone())
+        a_hi = tensor_model_parallel_all_reduce(parts[1].clone()) if plain_fp8_kv else a
         res2, post2, comb2, xf, ffn_pre = seam("ffn", res, a, post, comb, attn_pre)
         out = moe_out(xf)
 
@@ -613,8 +746,12 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
                 comp_block_table=s["comp_block_table"],
             )  # fmt: skip
             b = r.build(M, ratio)
-            off = scratch_layout(M, tp, tuned=b.tuned, front=b.tuned_front)["normed"][0]
-            normed = r.scratch(M, b.tuned, b.tuned_front)[off : off + M * HIDDEN * 2]
+            off = scratch_layout(
+                M, tp, ug_groups=b.ug_groups, tuned=b.tuned, front=b.tuned_front
+            )["normed"][0]
+            normed = r.scratch(M, b.tuned, b.tuned_front, b.ug_groups)[
+                off : off + M * HIDDEN * 2
+            ]
             mid = (r.res_mid, r.post_a, r.comb_a, r.pre_a)
             res_of[r] = [t.clone() for t in (*o, normed, *(t[:M] for t in mid))]
             swa_of[r] = s["swa_cache"].clone()
@@ -636,6 +773,12 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
                 got[:M].view_as(want), want, rtol=1e-4, atol=1e-5
             )
         same_in = moe_out(normed)
+        # the attention's own share of the residual, against bf16 dots: its
+        # errors hide in the bounds below
+        r0 = seam("ffn", res, torch.zeros_like(a), post, comb, attn_pre)[0].float()
+        res_hi = seam("ffn", res, a_hi, post, comb, attn_pre)[0].float()
+        share = _rel(o[1].float() - r0, res_hi - r0)
+        assert share < (ATTN_SHARE_PLAIN if plain_fp8_kv else ATTN_SHARE), (tag, share)
         # relative errors about 3x what the kernels show (0.3-0.5%). Over plain
         # rows the kernels and vLLM's fp8 dots each round q and P to e4m3 and
         # are 0.6-0.7% apart. A window-only layer (ratio 0) attends 128 keys
@@ -668,7 +811,7 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         )
         for r in runs:
             f = r.ffn(mw, part, res, post, comb, attn_pre)
-            normed = r.scratch(M)[off : off + M * HIDDEN * 2]
+            normed = r.scratch(M, ug_groups=2)[off : off + M * HIDDEN * 2]
             ffn_of[r] = [t.clone() for t in (*f, normed)]
         if generic in ffn_of:
             assert all(map(torch.equal, ffn_of[runner], ffn_of[generic])), tag
@@ -677,6 +820,22 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         torch.testing.assert_close(normed, xf, rtol=2**-7, atol=1e-6)
         # TODO: back to 0.9999 / 0.015 with the one above (ROCm/aiter#6548)
         assert _cos(f[0], out) > 0.9998 and _rel(f[0], out) < 0.02, tag
+        # the shared expert alone (routed down-projection scales at 2^-37 on
+        # both paths): its errors hide in the 2% bound above
+        routed_scales = [
+            t
+            for name, t in moe.experts.named_parameters()
+            if "w2" in name and "scale" in name
+        ]
+        saved_scales = [t.data.clone() for t in routed_scales]
+        for t in routed_scales:
+            t.data.view(torch.uint8).fill_(127 - 37)
+        shared_only = _rel(
+            runner.ffn(mw, part, res, post, comb, attn_pre)[0], moe_out(xf)
+        )
+        for t, saved in zip(routed_scales, saved_scales):
+            t.data.copy_(saved)
+        assert shared_only < SHARED_ONLY, (tag, shared_only)
         torch.accelerator.synchronize()
 
         whole, ffn = runner._outs(M, res0), runner._outs(M, res)
@@ -699,23 +858,8 @@ def _check_layers(rank: int, tp: int, device, plain_fp8_kv: bool = False) -> Non
         steps.append(step)
         gate_bias.data.copy_(saved_bias)
 
-    # ---- the hand-off protocol under back-to-back launches: both step widths
-    # alternating in one graph, every replay bit for bit the first's
-    outs = [t for step in steps for t in step()]
-    torch.accelerator.synchronize()
-    ref = [t.clone() for t in outs]
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for step in steps:
-            step()
-    for i in range(REPLAYS):
-        graph.replay()
-        if i % 50 == 49 or i == REPLAYS - 1:
-            torch.accelerator.synchronize()
-            bad = [
-                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
-            ]
-            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
+    # ---- the hand-off protocol: both step widths alternating in one graph
+    _replay_skewed(steps, rank, tp)
 
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
@@ -734,7 +878,10 @@ def test_mono_decode_layer_matches_vllm(
 
 @pytest.mark.skipif(not _on_cdna4(), reason="the mono kernels target CDNA4")
 @pytest.mark.skipif(not shutil.which("llvm-objdump"), reason="needs llvm-objdump")
-def test_mono_decode_k2_tp4_no_scratch(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("plain_fp8_kv", [False, True])
+def test_mono_decode_k2_tp4_no_scratch(
+    monkeypatch: pytest.MonkeyPatch, plain_fp8_kv: bool
+):
     """TP4 K2 at 14 rows, where the MoE push's peer bases spilled: no scratch."""
     flyc = pytest.importorskip("flydsl.compiler")
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, build_mono_k2
@@ -742,7 +889,7 @@ def test_mono_decode_k2_tp4_no_scratch(monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setenv("COMPILE_ONLY", "1")
     monkeypatch.setenv("FLYDSL_RUNTIME_ENABLE_CACHE", "0")
-    k2 = build_mono_k2(MonoBuild(14, 4, 2))
+    k2 = build_mono_k2(MonoBuild(14, 4, 2, plain_fp8_kv=plain_fp8_kv))
     flyc.compile(k2, *[0] * (k2.func.__code__.co_argcount - 1))
     elf = code_object(k2._last_compiled[1]._ir_text)
     isa = subprocess.check_output(["llvm-objdump", "-d", "-"], input=elf)
@@ -752,11 +899,22 @@ def test_mono_decode_k2_tp4_no_scratch(monkeypatch: pytest.MonkeyPatch):
 # ---------------------------------------------------------------- gfx942
 
 
-@ray.remote(num_gpus=1, max_calls=1)
-def _mono_replay_942(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+def _worker_942(monkeypatch, tp_size, pp_size, rank, port, digests=None):
+    """`_replay_942` on one rank. `digests`: "fast" or "main", its other mode
+    (`test_mono_fast_build_matches_main_942`) with this GPU's build or with
+    the 256-CTA kernels main compiles."""
     from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.models.deepseek_v41.amd.mono.common import plan
     from vllm.v1.worker.workspace import init_workspace_manager
 
+    if digests == "main":
+        # The mono package asks for its grid in one place, whose answer it
+        # keeps. Take the answer it gives under VLLM_BATCH_INVARIANT (the
+        # 256-CTA kernels), without the flag's effect on vLLM's own MoE.
+        with monkeypatch.context() as m:
+            m.setenv("VLLM_BATCH_INVARIANT", "1")
+            plan.one_cta_a_cu.cache_clear()
+            assert not plan.one_cta_a_cu(tp_size)
     with monkeypatch.context() as m:
         m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
         m.setenv("VLLM_ROCM_USE_AITER", "1")
@@ -764,19 +922,119 @@ def _mono_replay_942(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
         rocm_aiter_ops.refresh_env_variables()
         device = torch.device(f"cuda:{rank}")
         torch.accelerator.set_device_index(device)
-        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        init_test_distributed_environment(tp_size, pp_size, rank, port)
         ensure_model_parallel_initialized(tp_size, pp_size)
         init_workspace_manager(device)
-        _replay_942(rank, tp_size, device)
+        if digests is not None:
+            digests = os.path.join(os.environ["DSV41_MONO_EXACT_DIR"], digests)
+        _replay_942(rank, tp_size, device, digests)
 
 
-def _replay_942(rank: int, tp: int, device) -> None:
+@ray.remote(num_gpus=1, max_calls=1)
+def _mono_replay_942(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    _worker_942(monkeypatch, tp_size, pp_size, rank, distributed_init_port)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _mono_exact_942_fast(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    _worker_942(monkeypatch, tp_size, pp_size, rank, distributed_init_port, "fast")
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _mono_exact_942_main(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    _worker_942(monkeypatch, tp_size, pp_size, rank, distributed_init_port, "main")
+
+
+def _key_lists(path: str, device) -> None:
+    """The key lists of `EXACT_KEY_STEPS`, one [rows, 512] int32 a step, to
+    `path`: what the indexer's gfx942 selection ops write for rows of random
+    logits with the steps' entry counts (`amd/ops/topk.py`)."""
+    from vllm.models.deepseek_v41.amd.ops import topk
+
+    ext = topk._load()
+    width = 1 << 16
+    gen = torch.Generator(device=device).manual_seed(777)
+    lists = []
+    for ratio, R, T, ctx, ops in EXACT_KEY_STEPS:
+        ends = [(c + t + 1) // ratio for c in ctx for t in range(T)]
+        M = R * T
+        assert max(ends) <= width
+        seq = torch.tensor(ends, dtype=torch.int32, device=device)
+        own = torch.randn(M, width, device=device, generator=gen) * 4.0
+        got = torch.full((M, TOPK), -7, dtype=torch.int32, device=device)
+        if ops == "dense":
+            topk.top_k_per_row_decode_512(own, T, seq.view(M, 1), got)
+        else:
+            # layer 20's blocks from its own logits; then a later layer's
+            # logits of those blocks' entries as a compact row, and its top 512
+            cand = torch.full((M, CAND_BLOCKS), -7, dtype=torch.int32, device=device)
+            l20 = torch.randn(M, width, device=device, generator=gen) * 4.0
+            ext.candidate_blocks(l20, seq, 1, CAND_BLOCK, cand)
+            cols = cand.long()[:, :, None] * CAND_BLOCK + torch.arange(
+                CAND_BLOCK, device=device
+            )
+            live = (cand.long()[:, :, None] >= 0) & (cols < seq.long()[:, None, None])
+            cols, live = cols.reshape(M, -1), live.reshape(M, -1)
+            logits = own.gather(1, cols.clamp(0, width - 1))
+            logits = torch.where(live, logits, -torch.inf).contiguous()
+            ids = torch.where(live, cols, -1).to(torch.int32).contiguous()
+            ext.compact_top_k_512_regs(logits, ids, seq.view(M, 1), T, got)
+        torch.accelerator.synchronize()
+        lists.append(got.cpu())
+    torch.save(lists, path)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _mono_exact_942_lists(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        _key_lists(os.path.join(os.environ["DSV41_MONO_EXACT_DIR"], "lists.pt"), device)
+
+
+def _digest(t: torch.Tensor) -> str:
+    t = t.detach().cpu()
+    if t.dtype == torch.bfloat16:  # which numpy does not have
+        t = t.contiguous().view(torch.int16)
+    return hashlib.sha256(t.numpy().tobytes()).hexdigest()
+
+
+def _scratch_942(runner, b) -> dict:
+    """The regions of the runner's scratch for a whole layer's build `b`, by
+    name (`layer.scratch_layout`), as int32 words."""
+    from vllm.models.deepseek_v41.amd.mono.layer import _layout
+
+    buf = runner.scratch(b.tokens, b.tuned, b.tuned_front)
+    return {
+        name: buf[o : o + n // 4 * 4].view(torch.int32)
+        for name, (o, n) in _layout(b).items()
+    }
+
+
+def _routed_experts(regions: dict, M: int) -> int:
+    """How many experts a step of M rows routed to: the expert ids of route
+    copy 0 (`moe.stage_route`: a token's ids, then its weights, as mailbox
+    pairs)."""
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import TOPK as PICKS
+
+    ids = regions["route"][0::2][: M * 2 * PICKS].view(M, 2 * PICKS)[:, :PICKS]
+    return int(ids.unique().numel())
+
+
+def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
     """The composed gfx942 runner at TP4 or TP8 on the copies of the weights
     that the model makes at load. The steps have 6 rows (one GEMV pass), 8 rows (two
     passes, the second one padded) and 42 rows (seven passes, the most that
     the gfx942 kernels take). The padded pass must leave the real rows alone,
     and the steps alternating in one CUDA graph must give the first run's
-    outputs bit for bit at every replay."""
+    outputs bit for bit at every replay.
+
+    `digests`: a directory. The steps of `EXACT_STEPS` instead, each on
+    `EXACT_INPUTS` inputs, and into the directory a digest of every output of
+    every launch (a layer with compressed keys once more as an index source,
+    with what K1 hands the top-k selection), of the window cache after it and
+    of the scratch regions of `EXACT_REGIONS`."""
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import get_tp_group
     from vllm.engine.arg_utils import EngineArgs
@@ -789,7 +1047,11 @@ def _replay_942(rank: int, tp: int, device) -> None:
         DSV41MonoLayer,
         MonoLayerWeights,
     )
-    from vllm.models.deepseek_v41.amd.mono.weights942 import linear_copy
+    from vllm.models.deepseek_v41.amd.mono.weights942 import (
+        folded,
+        linear_copy,
+        moe_copies,
+    )
     from vllm.models.deepseek_v41.common.rope import build_deepseek_v4_rope
     from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -820,12 +1082,24 @@ def _replay_942(rank: int, tp: int, device) -> None:
     mono_decode._capture_plain_experts(e)
     for lin in (sh.gate_up_proj, sh.down_proj):
         mono_decode._copy_linear_at_load(lin)
+    inter = mono_decode._routed_inter_942()
     _random_moe(
         moe,
         torch.Generator(device=device).manual_seed(2001 + rank),
         torch.Generator(device=device).manual_seed(2000),
-        inter=mono_decode._routed_inter_942(),
+        inter=inter,
     )
+    # A layer of the FFN launch keeps the plain copy of w13 where a whole
+    # layer's is folded (`mono_decode._copy_942_at_load`).
+    ffn_w13 = None
+    if folded(inter):
+        ffn_w13 = moe_copies(
+            e.w13_weight.data,
+            mono_decode._scale_bytes(e.w13_weight_scale.data),
+            e.w2_weight.data,
+            mono_decode._scale_bytes(e.w2_weight_scale.data),
+            inter,
+        )[:2]
     process_weights_after_loading(moe, vc.model_config, device)
 
     def f32(*shape, s=1.0, gen=g):
@@ -856,14 +1130,14 @@ def _replay_942(rank: int, tp: int, device) -> None:
     wo_b = attn_copy(HIDDEN, G * O_RANK, gs)
     q_norm, kv_norm = (1 + f32(Q_RANK, s=0.1)).to(bf), (1 + f32(HEAD_DIM, s=0.1)).to(bf)
     sink = f32(H, gen=gs)
-    w13, w13_s, w2, w2_s = e.mono942
+    w13, w13_s, w2, w2_s, *bases = e.mono942  # bases: of a folded w13
     (sgu, sgu_s), (sw2, sw2_s) = sh.gate_up_proj.mono942, sh.down_proj.mono942
     runner = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device)
 
-    def inputs(M: int):
+    def inputs(M: int, seed: int = 11):
         """The layer's inputs at the attention seam, the same on every rank:
         x, residual, post mix, res mix, pre mix."""
-        gi = torch.Generator().manual_seed(11)
+        gi = torch.Generator().manual_seed(seed)
         res = torch.randn(M, HC, HIDDEN, generator=gi)
         res = (res * torch.rsqrt(res.pow(2).mean(-1, keepdim=True))).to(bf).to(device)
         x = (torch.randn(M, HIDDEN, generator=gi) * 0.5).to(bf).to(device)
@@ -875,21 +1149,41 @@ def _replay_942(rank: int, tp: int, device) -> None:
         pre = (torch.sigmoid(torch.randn(M, HC, generator=gi)) + 1e-6).to(device)
         return x, res, post, comb.to(device), pre
 
-    def launch(mw, s, ins, part, whole=None, ffn=None):
-        """The whole layer (K1 + K2) and the FFN launch of one step. The FFN
-        launch takes the step's inputs as its attention seam's outputs."""
+    def launch(
+        ws, s, ins, part, bufs=(None, None, None), whole=True, ffn=True, select=None
+    ):
+        """One step's launches as the model orders them: (`whole`) the whole
+        layer (K1 + K2; `select`: as an index source), then (`ffn`) the FFN
+        launch of that layer and of a DSpark draft layer (`ws`: the three
+        layers' weights). The FFN launches take the step's inputs as their
+        attention seam's outputs."""
+        mw, fw, dw = ws
         x, res, post, comb, pre = ins
-        whole = runner.forward(
-            mw, x, res, post, comb, pre, s["positions"], s["slot_mapping"],
-            s["swa_cache"], s["swa_indices"], s["swa_lens"], s["token_to_req"],
-            topk_indices=s["topk"], comp_cache=s["comp_cache"],
-            comp_block_table=s["comp_block_table"], outs=whole,
-        )  # fmt: skip
-        ffn = runner.ffn(mw, part, res, post, comb, pre, outs=ffn)
-        return [*whole, *ffn]
+        outs = []
+        if whole:
+            outs += runner.forward(
+                mw, x, res, post, comb, pre, s["positions"], s["slot_mapping"],
+                s["swa_cache"], s["swa_indices"], s["swa_lens"], s["token_to_req"],
+                topk_indices=s["topk"], comp_cache=s["comp_cache"],
+                comp_block_table=s["comp_block_table"], outs=bufs[0], select=select,
+            )  # fmt: skip
+        if ffn:
+            outs += runner.ffn(fw, part, res, post, comb, pre, outs=bufs[1])
+            outs += runner.ffn(
+                dw, part, res, post, comb, pre, outs=bufs[2], topk=DRAFT_ROUTING[1]
+            )
+        return outs
 
-    steps = []  # each case's launches, on fixed buffers, for the replay stress
-    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 7, 6)):
+    draft_moe = _draft_moe_942(
+        inter,
+        torch.Generator(device=device).manual_seed(3001 + rank),
+        torch.Generator(device=device).manual_seed(3000),
+    )
+
+    def layers(ratio: int, R: int, T: int, ctx=None, lists=None):
+        """A decode step of R requests x T tokens, and the weights of the
+        three layers `launch` runs on it. `ctx`, `lists`: the requests'
+        contexts and the tokens' key lists (`_decode_step`)."""
         with set_current_vllm_config(VllmConfig()):
             rope = build_deepseek_v4_rope(
                 cfg, head_dim=HEAD_DIM, rope_head_dim=ROPE,
@@ -897,8 +1191,10 @@ def _replay_942(rank: int, tp: int, device) -> None:
                 compress_ratio=ratio,
             )  # fmt: skip
         cos_sin = rope.cos_sin_cache.to(device=device, dtype=torch.float32)
-        s = _decode_step(ratio, R, T, kv_norm, cos_sin, seed=7 + ratio, fnuz=True)
-        M = s["M"]
+        s = _decode_step(
+            ratio, R, T, kv_norm, cos_sin, seed=7 + ratio, fnuz=True,
+            ctx=ctx, lists=lists,
+        )  # fmt: skip
         attn = AttnWeights(
             layer_id=21, wqkv=wqkv[0], wqkv_scale=wqkv[1], q_norm=q_norm,
             kv_norm=kv_norm, wq_b=wq_b[0], wq_b_scale=wq_b[1], wo_a=wo_a[0],
@@ -914,14 +1210,112 @@ def _replay_942(rank: int, tp: int, device) -> None:
             hc_ffn_base=seams["ffn"]["base"], ffn_norm=seams["ffn"]["norm"],
             gate_w=moe.gate.weight, bias=moe.gate.e_score_correction_bias,
             w13=w13, w13_s=w13_s, w2=w2, w2_s=w2_s, sgu=sgu, sgu_s=sgu_s,
-            sw2=sw2, sw2_s=sw2_s,
+            sw2=sw2, sw2_s=sw2_s, w13_bases=bases[0] if bases else None,
         )  # fmt: skip
         mw.check_942(tp, moe.n_routed_experts)
+        # the layer as the FFN launch's: vLLM's attention, the plain w13
+        fw = replace(mw, attn=None)
+        if ffn_w13 is not None:
+            fw = replace(fw, w13=ffn_w13[0], w13_s=ffn_w13[1], w13_bases=None)
+        fw.check_942(tp, moe.n_routed_experts)
+        # a DSpark draft layer, which takes only the FFN launch on gfx942
+        dw = replace(fw, **draft_moe)
+        dw.check_942(tp, DRAFT_ROUTING[0])
+        return s, (mw, fw, dw)
+
+    if digests is not None:
+        from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild, _k2_sq
+
+        found, zero, experts = {}, {}, 0
+        key_lists = torch.load(os.path.join(os.path.dirname(digests), "lists.pt"))
+        steps = [(ratio, R, T, None, None, "") for R, T, ratio in EXACT_STEPS]
+        steps += [
+            (ratio, R, T, ctx, lists, f", {ops} keys at {list(ctx)}")
+            for (ratio, R, T, ctx, ops), lists in zip(EXACT_KEY_STEPS, key_lists)
+        ]
+        for ratio, R, T, ctx, lists, keys in steps:
+            s, ws = layers(ratio, R, T, ctx, lists)
+            M = s["M"]
+            b = MonoBuild(M, tp, ratio, ug_groups=runner.ug_of(M))
+            for i in range(EXACT_INPUTS):
+                ins = inputs(M, seed=100 + i)
+                part = (torch.randn(M, HIDDEN, generator=gs) * 0.1).to(bf).to(device)
+                step = f"{M} rows, ratio {ratio}{keys}, inputs {i}"
+                # the whole layer as in service, on whatever the scratch
+                # holds; then once more on a cleared scratch, for what the
+                # step itself leaves there (the FFN launches of main's
+                # kernels write the same scratch)
+                whole = launch(ws, s, ins, part, ffn=False)
+                torch.accelerator.synchronize()
+                scratch = _scratch_942(runner, b)
+                for w in scratch.values():
+                    w.zero_()
+                again = launch(ws, s, ins, part, ffn=False)
+                torch.accelerator.synchronize()
+                assert all(torch.equal(x, y) for x, y in zip(whole, again)), step
+                vals = {f"whole layer {j}": t for j, t in enumerate(whole)}
+                vals |= {name: scratch[name] for name in EXACT_REGIONS}
+                # the router's logit partial sums: the sq seam's router has a
+                # region of its own
+                vals["router logits"] = scratch["rlogit" if _k2_sq(b) else "logit"]
+                # the routed mid values' codes: the fast build keeps a code
+                # as the f32 2^(code - 120), a positive power of two; a word
+                # no group wrote is 0
+                mids = scratch["mids"]
+                if b.fast:
+                    assert bool((mids >= 0).all()), step
+                    assert not bool((mids & 0x7FFFFF).any()), step
+                    mids = torch.where(mids != 0, (mids >> 23) - 7, mids)
+                vals["mids"] = mids
+                # (now: the launches below write the scratch again)
+                found[step] = {name: _digest(t) for name, t in vals.items()}
+                zero[step] = [name for name, t in vals.items() if not bool(t.any())]
+                if (M, ratio) == (6, 2) and ctx is None:
+                    experts = max(experts, _routed_experts(scratch, M))
+                # the FFN launches do not read the keys: once a step width
+                vals, outs = {}, []
+                if ctx is None:
+                    outs = launch(ws, s, ins, part, whole=False)
+                    vals = {f"FFN launches {j}": t for j, t in enumerate(outs)}
+                if ratio:
+                    # once more as an index source: K1 also hands its normed
+                    # input and qr to the top-k selection (the top-k stays),
+                    # and the keys are listed by a launch of their own
+                    seen: list = []
+                    index = launch(
+                        ws, s, ins, part, ffn=False,
+                        select=lambda normed, qr, qx=None, seen=seen: seen.extend(
+                            (normed.clone(), qr.clone())
+                        ),
+                    )  # fmt: skip
+                    outs += index + seen
+                    vals |= {f"index source {j}": t for j, t in enumerate(index + seen)}
+                torch.accelerator.synchronize()
+                assert all(bool(t.isfinite().all()) for t in (*whole, *outs)), step
+                vals["window cache"] = s["swa_cache"]
+                found[step] |= {name: _digest(t) for name, t in vals.items()}
+                zero[step] += [name for name, t in vals.items() if not bool(t.any())]
+        # what tells the fast build's pass from main's kernels'
+        b = MonoBuild(6, tp, 2)
+        report = dict(
+            build=[b.ctas, b.fast, bool(bases)],
+            experts=experts,
+            steps=found,
+            zero={step: names for step, names in zero.items() if names},
+        )
+        with open(os.path.join(digests, f"rank{rank}.json"), "w") as f:
+            json.dump(report, f)
+        return
+
+    steps = []  # each case's launches, on fixed buffers, for the replay stress
+    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 7, 6)):
+        s, ws = layers(ratio, R, T)
+        M = s["M"]
         ins = inputs(M)
-        # this rank's unreduced wo_b output, for the FFN launch
+        # this rank's unreduced wo_b output, for the FFN launches
         part = (torch.randn(M, HIDDEN, generator=gs) * 0.1).to(bf).to(device)
-        whole, ffn = runner._outs(M, ins[1]), runner._outs(M, ins[1])
-        outs = launch(mw, s, ins, part, whole, ffn)
+        bufs = tuple(runner._outs(M, ins[1]) for _ in ws)
+        outs = launch(ws, s, ins, part, bufs)
         tag = f"ratio {ratio}, {R} x {T}"
         # (output, rows) of every output with a value that is not finite
         nonfinite = [
@@ -938,7 +1332,7 @@ def _replay_942(rank: int, tp: int, device) -> None:
             # 2 rows.
             for a, b in ((0, 6), (6, 8)):
                 cut = [t[a:b].contiguous() for t in (*ins, part)]
-                alone = launch(mw, _rows(s, a, b), cut[:5], cut[5])
+                alone = launch(ws, _rows(s, a, b), cut[:5], cut[5])
                 for i, (t, want) in enumerate(zip(outs, alone)):
                     assert torch.equal(t[a:b], want), (
                         f"{tag}: output {i} of rows {a} .. {b - 1} differs from "
@@ -947,32 +1341,22 @@ def _replay_942(rank: int, tp: int, device) -> None:
                     )
 
         steps.append(
-            lambda mw=mw, s=s, ins=ins, part=part, whole=whole, ffn=ffn: launch(
-                mw, s, ins, part, whole, ffn
+            lambda ws=ws, s=s, ins=ins, part=part, bufs=bufs: launch(
+                ws, s, ins, part, bufs
             )
         )
 
-    # the hand-off protocol under back-to-back launches: the three step widths
-    # alternating in one graph, every replay bit for bit the first's
-    outs = [t for step in steps for t in step()]
-    torch.accelerator.synchronize()
-    ref = [t.clone() for t in outs]
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        for step in steps:
-            step()
-    for i in range(REPLAYS):
-        graph.replay()
-        if i % 50 == 49 or i == REPLAYS - 1:
-            torch.accelerator.synchronize()
-            bad = [
-                j for j, (t, r) in enumerate(zip(outs, ref)) if not torch.equal(t, r)
-            ]
-            assert not bad, f"replay {i}: outputs {bad} differ from the first run"
+    # the hand-off protocol: the three step widths alternating in one graph,
+    # each a K2 and two FFN launches on one peer buffer (a fast build's K2
+    # keeps its RS and AG regions past the halves, `layer.peer_alloc_bytes`)
+    _replay_skewed(steps, rank, tp)
 
 
 @pytest.mark.skipif(not _on_gfx942(), reason="the gfx942 mono kernels")
 @pytest.mark.parametrize("tp", [4, 8])
+# A hand-off that misses a wait hangs. The thread method ends the run with the
+# test named; the signal method cannot interrupt the Ray ranks.
+@pytest.mark.timeout(600, method="thread")
 def test_mono_decode_942_replays(monkeypatch: pytest.MonkeyPatch, tp: int):
     # The gfx942 kernels build for TP4 and TP8. At TP8 a rank has 8 heads,
     # one padded 16-wide head tile, and a 288-wide routed intermediate, whose
@@ -981,6 +1365,84 @@ def test_mono_decode_942_replays(monkeypatch: pytest.MonkeyPatch, tp: int):
         pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
     multi_process_parallel(monkeypatch, tp, 1, _mono_replay_942)
+
+
+@pytest.mark.skipif(not _on_gfx942(), reason="the gfx942 mono kernels")
+@pytest.mark.timeout(3600, method="thread")
+def test_mono_fast_build_matches_main_942(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    """gfx942's fast build (TP8 on an MI300X) gives main's values bit for
+    bit: every output of the whole layer and of the FFN
+    launches beside it, the window cache after the step and the values the
+    step leaves in the scratch before its roundings (`EXACT_REGIONS`), at the
+    step widths of `EXACT_STEPS` on every rank, against the same tree's
+    256-CTA kernels (the ones it compiles under VLLM_BATCH_INVARIANT, which
+    are main's). One of the 6-row steps routes to at least 32 experts.
+
+    The steps of `EXACT_STEPS` take random key lists of 512 keys a row. The
+    steps of `EXACT_KEY_STEPS` take lists that the indexer's selection ops
+    wrote: rows of fewer than 512 entries, of exactly 512 and a few more, and
+    rows on both sides of 2048 candidate blocks. One task on one GPU writes
+    those lists once, before the two passes, and every rank of both passes
+    reads that file. The ops write the same keys in an order that can change
+    from one call to the next (past 512 candidates in a prefill row, past 2048
+    candidate blocks in a decode row), and the attention sums a row's keys in
+    chunks in list order, rounding each chunk to bf16: the same keys in
+    another order do not give the same bits, in main's kernels either. Lists
+    that each rank selected for itself would differ between the two passes
+    for that reason alone.
+
+    What this is not: the caches hold records that the test wrote, not ones
+    of vLLM's prefill or compressor, and the lists are the ops' choices on
+    random logits, not a model's. It holds the two builds equal on the forms
+    of list the ops write, not the served model end to end."""
+    from vllm.models.deepseek_v41.amd.mono.common import arch, plan
+
+    if torch.accelerator.device_count() < 8:
+        pytest.skip("needs 8 GPUs")
+    pytest.importorskip("flydsl")
+    if arch.k2_ctas(8) != plan.FAST_CTAS:
+        pytest.skip("this GPU takes the 256-CTA kernels: nothing to compare")
+    monkeypatch.setenv("DSV41_MONO_EXACT_DIR", str(tmp_path))
+    multi_process_parallel(monkeypatch, 1, 1, _mono_exact_942_lists)
+    for kind, worker in (
+        ("fast", _mono_exact_942_fast),
+        ("main", _mono_exact_942_main),
+    ):
+        (tmp_path / kind).mkdir()
+        multi_process_parallel(monkeypatch, 8, 1, worker)
+    for rank in range(8):
+        fast, main = (
+            json.loads((tmp_path / kind / f"rank{rank}.json").read_text())
+            for kind in ("fast", "main")
+        )
+        # [K2's CTAs, `MonoBuild.fast`, the whole layer's w13 folded]
+        assert fast["build"] == [plan.FAST_CTAS, True, True], fast["build"]
+        assert main["build"] == [plan.BLOCKS, False, False], main["build"]
+        assert fast["steps"].keys() == main["steps"].keys() and fast["steps"]
+        differ = [
+            (step, name)
+            for step, found in fast["steps"].items()
+            for name in found.keys() | main["steps"][step].keys()
+            if found.get(name) != main["steps"][step].get(name)
+        ]
+        assert not differ, (
+            f"rank {rank}: (step, value) where the fast build differs from "
+            f"main's kernels: {sorted(differ)[:24]} ({len(differ)} in all)"
+        )
+        assert fast["experts"] == main["experts"] >= 32, (
+            fast["experts"],
+            main["experts"],
+        )
+        # equal digests of values that are all zero would hold nothing
+        for kind, report in (("fast", fast), ("main", main)):
+            names = sorted(
+                {name for found in report["zero"].values() for name in found}
+            )
+            assert not names, (
+                f"rank {rank}, {kind} pass: compared values that are all zero: "
+                f"{names} at {sorted(report['zero'])[:6]} "
+                f"({len(report['zero'])} steps in all)"
+            )
 
 
 # ------------------------------------------------- gfx942 large-step MoE block
@@ -1189,3 +1651,207 @@ def test_largestep_hook_matches_moe(
 
     monkeypatch.setenv(LS_CASE, f"{rows},{int(image)}")
     multi_process_parallel(monkeypatch, tp, 1, _largestep_hook)
+
+
+# ------------------------------------ DSpark probabilistic Markov head, sharded
+
+MK_VOCAB, MK_RANK, MK_STEPS, MK_REQS = 129280, 256, 5, 16
+# (rows, temperatures cycled over the rows); the row counts change between
+# launches of one head, so lanes a launch leaves unwritten are exercised
+MK_CASES = [
+    (1, (1.0,)),
+    (5, (0.0, 0.7, 1.0, 1.3, 0.25)),
+    (3, (0.0,)),
+    (8, (1.0, 0.0, 0.6, 1.0, 2.0, 0.9, 1.0, 0.0)),
+    (2, (0.8, 1.0)),
+]
+MK_REPEATS = int(os.environ.get("DSV41_MARKOV_REPEATS", "3"))
+
+
+def _markov_inputs(rows: int, temps, g, device):
+    """One draft step's inputs, the same on every rank (one generator)."""
+    n = rows * MK_STEPS
+    base = (torch.randn(n, MK_VOCAB, generator=g, device=device) * 2).bfloat16()
+    req = torch.randperm(MK_REQS, generator=g, device=device)[:rows]
+    idx_map = req[:, None].repeat(1, MK_STEPS).contiguous()
+    pos = torch.randint(1, 1 << 20, (rows, 1), generator=g, device=device)
+    sample_pos = (pos + torch.arange(MK_STEPS, device=device)).contiguous()
+    temperature = torch.zeros(MK_REQS, dtype=torch.float32, device=device)
+    temperature[req] = torch.tensor(
+        [temps[i % len(temps)] for i in range(rows)], device=device
+    )
+    seeds = torch.randint(-(1 << 62), 1 << 62, (MK_REQS,), generator=g, device=device)
+    input_ids = torch.randint(MK_VOCAB, (64,), generator=g, device=device)
+    anchor = torch.randperm(64, generator=g, device=device)[:rows].contiguous()
+    return base, idx_map, sample_pos, temperature, seeds, input_ids, anchor
+
+
+def _fused_markov_reference(w1, w2, base, idx_map, sample_pos, temperature,
+                            seeds, input_ids, anchor, rows):  # fmt: skip
+    """fused_markov's kernels over the full vocabulary: (tokens, cache)."""
+    from vllm.models.deepseek_v41.amd.ops import fused_markov as fm
+    from vllm.triton_utils import triton
+
+    device = base.device
+    tokens = torch.full((MK_REQS, MK_STEPS + 1), -7, dtype=torch.int64, device=device)
+    cache = torch.full(
+        (MK_REQS, MK_STEPS, MK_VOCAB), -3.0, dtype=torch.bfloat16, device=device
+    )
+    bufs = fm._scratch(device, MK_VOCAB, False)
+    nb = triton.cdiv(MK_VOCAB, fm.BLOCK)
+    logits = base.view(rows, MK_STEPS, MK_VOCAB)
+    for step in range(MK_STEPS):
+        prev_max, prev_arg = bufs[(step + 1) % 2]
+        out_max, out_arg = bufs[step % 2]
+        fm._markov_step_kernel[(nb,)](
+            prev_max, prev_arg, input_ids, anchor, tokens, tokens.stride(0), w1,
+            w2, logits[:, step], logits.stride(0), cache, cache.stride(0),
+            cache.stride(1), idx_map, idx_map.stride(0), sample_pos,
+            sample_pos.stride(0), temperature, seeds, out_max, out_arg,
+            MK_VOCAB, nb, STEP=step, ROWS=rows, RANK=MK_RANK, BLOCK=fm.BLOCK,
+            K_CHUNK=fm.K_CHUNK, BLOCKS_POW2=triton.next_power_of_2(nb),
+            USE_FP64=False, num_warps=fm.NUM_WARPS,
+        )  # fmt: skip
+    last_max, last_arg = bufs[(MK_STEPS - 1) % 2]
+    fm._markov_last_kernel[(rows,)](
+        last_max, last_arg, tokens, tokens.stride(0), nb, STEP=MK_STEPS - 1,
+        BLOCKS_POW2=triton.next_power_of_2(nb),
+    )  # fmt: skip
+    return tokens, cache
+
+
+def _check_sampled_markov(rank: int, tp: int, device) -> None:
+    """The sharded probabilistic head against fused_markov on the same inputs:
+    the same draft tokens and the same draft logits cache, bit for bit, at
+    temperature 0 (greedy rows) and above; in eager launches and in CUDA graph
+    replays with skewed ranks; and a rank that never arrives makes the others
+    time out into the sticky error word, not hang."""
+    from vllm.distributed import get_tp_group
+    from vllm.models.deepseek_v41.amd.mono import draft_head as greedy
+    from vllm.models.deepseek_v41.amd.mono import draft_head_sampled as dhs
+
+    group = get_tp_group().cpu_group
+    per = MK_VOCAB // tp
+    shards = [(p * per, per) for p in range(tp)]
+    vstart, nvalid = shards[rank]
+    g = torch.Generator(device=device).manual_seed(1234)
+    w1 = (torch.randn(MK_VOCAB, MK_RANK, generator=g, device=device) * 0.1).bfloat16()
+    w2 = (torch.randn(MK_VOCAB, MK_RANK, generator=g, device=device) * 0.1).bfloat16()
+    head = dhs.ShardedSampledMarkovHead(
+        group, rank, tp, device, shards, MK_VOCAB, MK_STEPS
+    )
+    ghead = greedy.ShardedMarkovHead(group, rank, tp, device, vstart, nvalid, MK_STEPS)
+    greedy_rows = greedy_same = 0
+    for rep in range(MK_REPEATS):
+        for rows, temps in MK_CASES:
+            ins = _markov_inputs(rows, temps, g, device)
+            base, idx_map, sample_pos, temperature, seeds, input_ids, anchor = ins
+            ref_tokens, ref_cache = _fused_markov_reference(w1, w2, *ins, rows)
+            tokens = torch.full_like(ref_tokens, -7)
+            cache = torch.full_like(ref_cache, -3.0)
+            # the shard as a view of the full rows (stride = vocabulary)
+            local = base[:, vstart : vstart + nvalid]
+            # ranks out of step, a different one late each launch
+            torch.cuda._sleep((rank + rows + rep) % tp * MAX_SKEW_CYCLES // tp)
+            head.launch(
+                local, w1, w2, input_ids, anchor, tokens, cache, idx_map,
+                sample_pos, temperature, seeds, rows,
+            )  # fmt: skip
+            torch.accelerator.synchronize()
+            case = f"TP{tp} rank {rank} rep {rep} rows {rows}"
+            assert int(head.state[dhs.ERR]) == 0, case
+            assert torch.equal(
+                tokens[:rows, :MK_STEPS], ref_tokens[:rows, :MK_STEPS]
+            ), (
+                f"{case}: tokens {tokens[:rows, :MK_STEPS].tolist()} != "
+                f"{ref_tokens[:rows, :MK_STEPS].tolist()}"
+            )
+            req = idx_map[:, 0]
+            got, want = cache[req], ref_cache[req]
+            bad = (got.view(torch.int16) != want.view(torch.int16)).sum().item()
+            assert bad == 0, f"{case}: {bad} draft logits differ"
+            # untouched requests keep their fill
+            others = torch.ones(MK_REQS, dtype=torch.bool, device=device)
+            others[req] = False
+            assert bool((cache[others] == -3.0).all()), case
+            # temperature-0 rows: #72023's greedy sharded head on the same rows
+            cold = (temperature[req] == 0).nonzero().flatten()
+            if len(cold):
+                gtok = torch.full_like(ref_tokens, -7)
+                ghead.launch(
+                    base.view(rows * MK_STEPS, MK_VOCAB)[:, vstart : vstart + nvalid]
+                    .contiguous(), w1, w2, input_ids, anchor, gtok, rows,
+                )  # fmt: skip
+                torch.accelerator.synchronize()
+                # a greedy row follows its own tokens only while they agree
+                for r in cold.tolist():
+                    greedy_rows += 1
+                    greedy_same += int(
+                        torch.equal(gtok[r, :MK_STEPS], tokens[r, :MK_STEPS])
+                    )
+    print(
+        f"TP{tp} rank {rank}: temperature-0 rows equal to the greedy sharded "
+        f"head: {greedy_same} of {greedy_rows}"
+    )
+
+    # CUDA graph replays, ranks skewed: every replay equals fused_markov
+    rows, temps = MK_CASES[3]
+    ins = _markov_inputs(rows, temps, g, device)
+    base, idx_map, sample_pos, temperature, seeds, input_ids, anchor = ins
+    ref_tokens, ref_cache = _fused_markov_reference(w1, w2, *ins, rows)
+    tokens = torch.full_like(ref_tokens, -7)
+    cache = torch.full_like(ref_cache, -3.0)
+    local = base[:, vstart : vstart + nvalid]
+
+    def step():
+        head.launch(
+            local, w1, w2, input_ids, anchor, tokens, cache, idx_map,
+            sample_pos, temperature, seeds, rows,
+        )  # fmt: skip
+        return [tokens, cache]
+
+    _replay_skewed([step], rank, tp)
+    assert torch.equal(tokens[:rows, :MK_STEPS], ref_tokens[:rows, :MK_STEPS])
+    req = idx_map[:, 0]
+    assert torch.equal(cache[req].view(torch.int16), ref_cache[req].view(torch.int16))
+    assert int(head.state[dhs.ERR]) == 0
+
+    # rank 0 never launches: the others' waits run out into the error word
+    quick = dhs.ShardedSampledMarkovHead(
+        group, rank, tp, device, shards, MK_VOCAB, MK_STEPS, max_polls=2000
+    )
+    if rank != 0:
+        for _ in range(2):  # the second launch does not wait at all
+            quick.launch(
+                local, w1, w2, input_ids, anchor, tokens, cache, idx_map,
+                sample_pos, temperature, seeds, rows, check=False,
+            )  # fmt: skip
+        torch.accelerator.synchronize()
+        err = int(quick.state[dhs.ERR])
+        assert err & dhs.ERR_MAILBOX, f"rank {rank}: error word {err}"
+        assert bool((tokens[:rows, :MK_STEPS] < MK_VOCAB).all())
+    from vllm.models.deepseek_v41.amd.mono.common.peer_memory import tp_agree
+
+    tp_agree(True, group)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _sampled_markov(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        device = torch.device(f"cuda:{rank}")
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, distributed_init_port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        _check_sampled_markov(rank, tp_size, device)
+
+
+@pytest.mark.skipif(not _on_cdna4(), reason="the sharded Markov head targets CDNA4")
+@pytest.mark.parametrize("tp", [2, 4, 8])
+@pytest.mark.timeout(900, method="thread")
+def test_sampled_markov_head_matches_fused_markov(
+    monkeypatch: pytest.MonkeyPatch, tp: int
+):
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
+    multi_process_parallel(monkeypatch, tp, 1, _sampled_markov)
