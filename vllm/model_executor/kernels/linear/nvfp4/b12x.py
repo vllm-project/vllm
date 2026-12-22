@@ -58,6 +58,8 @@ def _apply_b12x_nvfp4_linear(
 class B12xNvFp4LinearKernel(NvFp4LinearKernel):
     """ModelOpt NVFP4 linear through the native B12X SM120 dense GEMM."""
 
+    backend = "b12x"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -146,6 +148,8 @@ class B12xNvFp4LinearKernel(NvFp4LinearKernel):
 
 class B12xNvFp4W4A16LinearKernel(B12xNvFp4LinearKernel):
     """BF16 x NVFP4 GEMM without activation quantization."""
+
+    backend = "b12x"
 
     @classmethod
     def can_implement(cls, config: NvFp4LinearLayerConfig) -> tuple[bool, str | None]:
