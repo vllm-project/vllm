@@ -10,12 +10,19 @@ from utils import requires_mx, skip_if_not_cuda
 
 from vllm.model_executor.kernels.linear import (
     AiterMxfp4LinearKernel,
+    HummingMxFp6LinearKernel,
     HummingMxfp8LinearKernel,
+    LinearLayerSpec,
     MxFp4LinearLayerConfig,
+    init_linear_kernel,
 )
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMxFp8Config
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp4Dynamic,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+)
 from vllm.utils.import_utils import has_humming
 from vllm.utils.torch_utils import set_default_torch_dtype, set_random_seed
 
@@ -207,3 +214,33 @@ def test_humming_mxfp8_linear_is_batch_invariant(
         f"Humming MXFP8 linear depends on the row count (N={n}, K={k}):\n  "
         + "\n  ".join(failures)
     )
+
+
+@skip_if_not_cuda
+@pytest.mark.skipif(not has_humming(), reason="requires Humming")
+@pytest.mark.parametrize("weight_key", [kMxfp6E2M3Static, kMxfp6E3M2Static])
+def test_humming_mxfp6_linear_is_batch_invariant(default_vllm_config, weight_key):
+    n, k = 1536, 1024
+    default_vllm_config.kernel_config.linear_backend = "humming"
+    set_random_seed(SEED)
+    with set_default_torch_dtype(torch.bfloat16):
+        kernel = init_linear_kernel(weight_key, None, LinearLayerSpec((n, k)))
+    assert type(kernel) is HummingMxFp6LinearKernel
+    layer = torch.nn.Module()
+    weight = torch.randint(0, 256, (n, k * 6 // 8), dtype=torch.uint8, device="cuda")
+    layer.weight = Parameter(weight, requires_grad=False)
+    _, weight_scale = _mxfp4_weights(n, k)
+    layer.weight_scale = Parameter(weight_scale, requires_grad=False)
+    layer.input_size_per_partition, layer.output_partition_sizes = k, [n]
+    layer.has_bias = False
+    layer.params_dtype = torch.bfloat16
+    kernel.process_weights_after_loading(layer)
+    x = torch.randn(max(MXFP8_TOKEN_COUNTS), k, device="cuda", dtype=torch.bfloat16)
+
+    probes = {
+        num_tokens: _probe(kernel.apply_weights(layer, x[:num_tokens]))
+        for num_tokens in MXFP8_TOKEN_COUNTS
+    }
+
+    failures = _variant_rows(probes)
+    assert not failures, "\n  ".join(failures)

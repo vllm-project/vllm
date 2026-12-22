@@ -64,6 +64,10 @@ class HummingMxFp6LinearKernel(MxFp6LinearKernel):
             activation_quant_key,
         )
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight_dtype = "float6e3m2"
         if self.config.weight_quant_key == kMxfp6E2M3Static:
