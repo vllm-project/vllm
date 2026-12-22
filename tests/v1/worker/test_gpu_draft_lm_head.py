@@ -33,7 +33,7 @@ requires_nvfp4 = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="nvfp4 needs a CUDA W4A16 kernel"
 )
 NVFP4 = pytest.param("nvfp4_weight_only", marks=requires_nvfp4)
-# The FP8 W8A16 kernel table has no ROCm entries yet.
+# ROCm's FP8 W8A16 kernel dequantizes, which weight-only PTPC rejects.
 requires_cuda_w8a16 = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="FP8 W8A16 needs a CUDA kernel"
 )
@@ -69,7 +69,7 @@ def _tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
     ("quantization", "max_rel_err", "min_top1"),
     [
         ("fp8_per_channel", 0.05, 0.9),
-        # What GPUs without FP8 GEMMs (SM80/SM86) can run.
+        # Weight-only (W8A16).
         pytest.param(FP8_WEIGHT_ONLY, 0.05, 0.9, marks=requires_cuda_w8a16),
         pytest.param("nvfp4_weight_only", 0.15, 0.75, marks=requires_nvfp4),
         # Mixed-precision kernels, which need the copy's weight layout.
