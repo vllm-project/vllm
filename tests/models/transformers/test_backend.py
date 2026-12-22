@@ -969,27 +969,22 @@ def test_attention_dispatch_is_required():
 
 
 @pytest.mark.parametrize(
-    ("layer_type", "fields"),
-    [
-        ("indexed_attention", {"index_topk": 64}),
-        ("chunked_attention", {"attention_chunk_size": 64}),
-        ("hybrid", {}),
-    ],
+    ("layer_type", "limit"),
+    [("indexed_attention", 32), ("chunked_attention", 64), ("hybrid", 0)],
 )
-def test_unsupported_layer_type_is_rejected(layer_type: str, fields: dict[str, int]):
+def test_unsupported_layer_type_is_rejected(layer_type: str, limit: int):
     """Such a layer is only accepted up to the length where it equals full attention."""
-    model = MagicMock(
-        text_config=SimpleNamespace(layer_types=[layer_type], **fields),
-        attention_fusers={0: ("self_attn", MagicMock())},
-        _pp_indices=lambda: (0, 1),
+    model = MagicMock(attention_fusers={0: ("self_attn", MagicMock())})
+    model._pp_indices.return_value = (0, 1)
+    model.text_config = SimpleNamespace(
+        layer_types=[layer_type], index_topk=32, attention_chunk_size=64
     )
-    model.model_config.max_model_len = 65
-    hint = ".*--max-model-len 64" if fields else ""
-    with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`{hint}"):
-        Base._create_attention_instances(model)
+    model.model_config.max_model_len = limit
+    Base._create_attention_instances(model)
 
-    if fields:
-        model.model_config.max_model_len = 64
+    model.model_config.max_model_len += 1
+    hint = f"--max-model-len {limit}" if limit else "support.$"
+    with pytest.raises(ValueError, match=f"Layer 0 uses `{layer_type}`.*{hint}"):
         Base._create_attention_instances(model)
 
 
