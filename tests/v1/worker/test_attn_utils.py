@@ -21,6 +21,7 @@ import vllm.v1.hisparse.runtime as hisparse_runtime_module
 from tests.v1.attention.utils import (
     BatchSpec,
     create_common_attn_metadata,
+    create_vllm_config,
     dense_kv_cache_views,
 )
 from tests.v1.core.utils import (
@@ -29,7 +30,7 @@ from tests.v1.core.utils import (
     new_kv_cache_group,
     new_kv_cache_spec,
 )
-from vllm.config import ModelConfig, VllmConfig
+from vllm.config import ModelConfig, ParallelConfig, VllmConfig
 from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
@@ -408,7 +409,9 @@ def test_no_attn_metadata_layers_keep_their_layout_without_builders(monkeypatch)
         model_config=SimpleNamespace(max_model_len=1024),
         scheduler_config=SimpleNamespace(max_num_seqs=2),
         parallel_config=SimpleNamespace(
-            use_ubatching=False, decode_context_parallel_size=1
+            use_ubatching=False,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
         ),
     )
 
@@ -743,11 +746,11 @@ def test_fast_prefill_skips_lora_batches():
 
 class _FakeSharedHostRegion:
     def __init__(self) -> None:
-        self.cleanup_calls = 0
+        self.abort_calls = 0
         self.base_tensor = torch.empty(1, dtype=torch.int8)
 
-    def cleanup(self) -> None:
-        self.cleanup_calls += 1
+    def abort_startup_cleanup(self) -> None:
+        self.abort_calls += 1
 
 
 @pytest.mark.skipif(not _has_hisparse_ops(), reason="HiSparse CUDA ops not compiled")
@@ -817,10 +820,9 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
     )
     region = _FakeSharedHostRegion()
     registered = torch.empty(4096, dtype=torch.int8)
-    cudart = MagicMock()
-    cudart.cudaHostUnregister.return_value = 0
+    unregister = MagicMock(return_value=0)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
-    monkeypatch.setattr(host_memory, "_cudart", lambda: cudart)
+    monkeypatch.setattr(host_memory, "unregister_host_range", unregister)
     vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(
             get_resolved_kv_cache_layout=lambda: KVCacheLayout.BLHNC
@@ -864,8 +866,8 @@ def test_init_hisparse_rolls_back_host_pool(monkeypatch, failure_phase, shared):
             {},
             SimpleNamespace(),
         )
-    assert region.cleanup_calls == int(shared)
-    cudart.cudaHostUnregister.assert_called_once_with(registered.data_ptr())
+    assert region.abort_calls == int(shared)
+    unregister.assert_called_once_with(registered.data_ptr())
     assert attn_utils_module.get_hisparse_host_pool(vllm_config, None) is not pools[0]
     hisparse_runtime_module.drop_hisparse_host_pool(vllm_config)
 
@@ -1283,6 +1285,7 @@ def test_bind_hisparse_full_kv_preserves_token_head_and_kv_rows():
     # Exercise the real bind methods on CPU without starting GPU streams.
     runtime = object.__new__(HiSparseRuntime)
     runtime.row_width = 8
+    runtime.rows_per_unit = 1
     runtime.kv_dtype = torch.bfloat16
     runtime.backend = CUDAHiSparseBackend()
     runtime.is_group_leader = True
@@ -1329,7 +1332,10 @@ class _TableBuilder:
 _VLLM_CONFIG = SimpleNamespace(
     model_config=SimpleNamespace(max_model_len=8192),
     scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
-    parallel_config=SimpleNamespace(decode_context_parallel_size=1),
+    parallel_config=SimpleNamespace(
+        decode_context_parallel_size=1,
+        prefill_context_parallel_size=1,
+    ),
 )
 
 
@@ -1399,6 +1405,41 @@ def test_split_group_maps_manager_block_table():
     metadata.block_table_tensor = torch.tensor([[0, 2]], dtype=torch.int32)
     table = group.build_metadata(metadata)
     assert table.tolist() == [[0, 1, 2, 3, 8, 9, 10, 11]]
+
+
+@pytest.mark.parametrize(("pcp_size", "expected_rows"), [(1, 4), (2, 8), (4, 8)])
+def test_kernel_block_table_sized_for_pcp_local_rows(
+    tmp_path, pcp_size: int, expected_rows: int
+):
+    """Each prefill can occupy up to two rows per PCP rank."""
+    from transformers import DeepseekV3Config
+
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+
+    DeepseekV3Config(architectures=["DeepseekV3ForCausalLM"]).save_pretrained(tmp_path)
+    vllm_config = create_vllm_config(
+        model_name=str(tmp_path), max_model_len=2048, max_num_seqs=4
+    )
+    vllm_config.parallel_config = ParallelConfig(
+        prefill_context_parallel_size=pcp_size, distributed_executor_backend="mp"
+    )
+    spec = AttentionSpec(
+        block_size=1024, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    group = AttentionGroup(TritonAttentionBackend, ["layer.0"], spec, 0)
+    group.create_metadata_builders(
+        vllm_config,
+        torch.device("cpu"),
+        kernel_block_size=256,
+        kv_cache_group=_kv_cache_group(group),
+    )
+    assert group.kernel_block_table is not None
+    assert group.kernel_block_table.shape[1] == expected_rows
+
+    blocks = torch.arange(expected_rows * 2, dtype=torch.int32).view(-1, 2)
+    table = group.map_to_kernel_block_table(blocks)
+    expected = torch.arange(expected_rows * 8, dtype=torch.int32).view(-1, 8)
+    torch.testing.assert_close(table, expected)
 
 
 class _DraftAwareBackend:

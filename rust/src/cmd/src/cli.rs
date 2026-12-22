@@ -68,7 +68,7 @@ use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
 #[command(
     name = "vllm-rs",
     about = "Rust frontend and managed-engine CLI for vLLM.",
-    version = vllm_build_info::VERSION
+    version = vllm_build_info::version()
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -820,11 +820,10 @@ pub struct SharedRuntimeArgs {
     pub disable_request_id_randomization: bool,
 
     /// Keep the API server running after the engine becomes permanently
-    /// unhealthy. Like Python, it is set only through
-    /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`.
+    /// unhealthy. Replaces the deprecated
+    /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         action = ArgAction::Set,
         value_parser = parse_int_flag,
@@ -1732,13 +1731,17 @@ impl ServeArgs {
     /// resolve `--max-model-len`, the frontend parses it itself, so `auto` is
     /// rejected.
     pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
-        self.managed_engine
-            .max_model_len
-            .as_deref()
+        let max_model_len = self.managed_engine.max_model_len.as_deref();
+        max_model_len
             .and_then(parse_human_readable_int)
             .and_then(|n| u32::try_from(n).ok())
             .and_then(NonZeroU32::new)
-            .context("remote --max-model-len must be a positive token count")
+            .with_context(|| {
+                format!(
+                    "remote --max-model-len must be a positive token count, got `{}`",
+                    max_model_len.unwrap_or_default()
+                )
+            })
     }
 
     pub(super) fn to_engine_core_config(
