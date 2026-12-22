@@ -990,6 +990,19 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                 vllm_config
             )
         _set_deepseek_indexer_logits_dtype(vllm_config)
+        # V4.1 on SM80 writes only the MXFP4 index cache; record it in the
+        # configuration, which the KV identity digests.
+        if (
+            attention_config.indexer_kv_dtype == "auto"
+            and vllm_config.model_config.hf_config.model_type == "deepseek_v41"
+            and current_platform.is_cuda()
+        ):
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import (
+                is_ampere,
+            )
+
+            if is_ampere():
+                attention_config.indexer_kv_dtype = "mxfp4"
 
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
