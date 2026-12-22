@@ -6,8 +6,8 @@ own V4 writer (`quantize_and_insert_k_cache`):
 * the reference decoder reads those records back within E4M3 rounding, the
   BF16 dims exactly;
 * the CuTe DSL kernel matches the reference over them;
-* on SM90, it matches FlashMLA's decode on the same caches, with the queries
-  padded to 64 heads as the stock layer pads them.
+* on SM90, it matches 64-head FlashMLA on the same caches;
+* unpadded 8/16/32-head FlashMLA decode matches the reference on SM90.
 
 The writer converts to FP8 in Triton, so SM89 or newer runs the first two.
 """
@@ -97,12 +97,12 @@ def test_sparse_mla_stock_records(tokens):
     assert (got.float() - want.float()).abs().max() < 2e-2 * want.float().abs().max()
 
 
-@pytest.mark.skipif(
+requires_sm90 = pytest.mark.skipif(
     not current_platform.is_device_capability(90), reason="FlashMLA's SM90 decode"
 )
-@pytest.mark.parametrize("tokens", [6, 48, 192])
-def test_sparse_mla_matches_flashmla(tokens):
-    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import sparse_mla
+
+
+def _flashmla_decode(q, caches, sink):
     from vllm.v1.attention.ops.flashmla import (
         flash_mla_with_kvcache,
         get_mla_metadata,
@@ -111,18 +111,10 @@ def test_sparse_mla_matches_flashmla(tokens):
 
     if not is_flashmla_sparse_supported()[0]:
         pytest.skip("FlashMLA sparse decode is not built")
-    torch.manual_seed(0)
-    heads, padded = 8, 64
-    q, swa, swa_indices, swa_lens, compressed, compressed_indices, compressed_lens = (
-        _inputs(tokens, heads)
-    )
-    q_padded = torch.zeros(tokens, padded, 512, dtype=q.dtype, device=DEVICE)
-    q_padded[:, :heads] = q
-    sink = torch.full((padded,), float("-inf"), device=DEVICE)
-    sink[:heads] = torch.randn(heads, device=DEVICE)
-    want = torch.empty_like(q_padded)
+    swa, swa_indices, swa_lens, compressed, compressed_indices, compressed_lens = caches
+    out = torch.full_like(q, float("nan"))
     flash_mla_with_kvcache(
-        q=q_padded.unsqueeze(1),
+        q=q.unsqueeze(1),
         k_cache=swa.unsqueeze(-2),
         block_table=None,
         head_dim_v=512,
@@ -136,17 +128,43 @@ def test_sparse_mla_matches_flashmla(tokens):
         extra_k_cache=compressed.unsqueeze(-2),
         extra_indices_in_kvcache=compressed_indices.unsqueeze(1),
         extra_topk_length=compressed_lens,
-        out=want.unsqueeze(1),
+        out=out.unsqueeze(1),
     )
+    return out
+
+
+@requires_sm90
+@pytest.mark.parametrize("heads", [8, 16, 32])
+@pytest.mark.parametrize("tokens", [1, 48, 192])
+def test_flashmla_unpadded_decode(tokens, heads):
+    torch.manual_seed(0)
+    q, *caches = _inputs(tokens, heads)
+    sink = torch.randn(heads, device=DEVICE)
+    got = _flashmla_decode(q, caches, sink)
+    want = reference.sparse_mla(
+        q, *caches, sink, 512**-0.5, None, None, v4_records=True
+    )
+    error = torch.linalg.vector_norm(got.float() - want.float())
+    assert error < 1e-3 * torch.linalg.vector_norm(want.float())
+
+
+@requires_sm90
+@pytest.mark.parametrize("tokens", [6, 48, 192])
+def test_sparse_mla_matches_flashmla(tokens):
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import sparse_mla
+
+    torch.manual_seed(0)
+    heads, padded = 8, 64
+    q, *caches = _inputs(tokens, heads)
+    q_padded = torch.zeros(tokens, padded, 512, dtype=q.dtype, device=DEVICE)
+    q_padded[:, :heads] = q
+    sink = torch.full((padded,), float("-inf"), device=DEVICE)
+    sink[:heads] = torch.randn(heads, device=DEVICE)
+    want = _flashmla_decode(q_padded, caches, sink)
     got = torch.full_like(q_padded, float("nan"))
     sparse_mla.sparse_mla(
         q_padded[:, :heads],
-        swa,
-        swa_indices,
-        swa_lens,
-        compressed,
-        compressed_indices,
-        compressed_lens,
+        *caches,
         sink[:heads],
         512**-0.5,
         None,
