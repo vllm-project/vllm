@@ -152,6 +152,7 @@ def make_job(
     keys: list[OffloadKey],
     chunk_ids: list[int] | None = None,
     req_context: ReqContext = _CTX,
+    positions: dict[OffloadKey, int] | None = None,
 ) -> TransferJob:
     if chunk_ids is None:
         chunk_ids = list(range(len(keys)))
@@ -161,6 +162,7 @@ def make_job(
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
         is_promotion=False,
         req_context=req_context,
+        positions=positions,
     )
 
 
@@ -535,7 +537,7 @@ class TestMockObjTierBasic:
             keys=[],
             req_context=_CTX,
             is_promotion=True,
-            alloc_fn=lambda keys, ctx: ([], np.empty(0, dtype=np.int32)),
+            alloc_fn=lambda keys, _positions, ctx: ([], np.empty(0, dtype=np.int32)),
         )
         register_memory = MagicMock(wraps=self.agent.register_memory)
         self.agent.register_memory = register_memory
@@ -847,13 +849,13 @@ class TestMockObjTierFailures:
             new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
         )
         manager.on_new_request(_CTX)
-        assert manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert manager.prepare_store(keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE)
         manager.on_schedule_end(schedule_context)
 
         with patch.object(
             agent, "transfer", side_effect=RuntimeError("transfer failed")
         ):
-            manager.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            manager.complete_store(keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE)
 
         block = manager.primary_tier._policy.get(keys[0])
         assert block is not None
@@ -875,13 +877,13 @@ class TestMockObjTierFailures:
         primary_tier = manager.primary_tier
         keys = [key(1)]
         primary_result = primary_tier.prepare_store(
-            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert primary_result is not None
         primary_tier.complete_store(
-            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
+            keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
-        job = manager._claim(keys, _CTX, 0).job
+        job = manager._claim(keys, {}, _CTX, 0).job
         assert job is not None
         obj_tier.submit_store(job)
 
@@ -946,10 +948,9 @@ class TestObjTierKVEvents:
     def test_successful_store_emits_stored_event(self):
         """A completed store transfer emits one stored event with the job's keys."""
         keys = [key(1), key(2)]
-        ctx = ReqContext(
-            req_id="obj-writer", _offload_key_positions={keys[0]: 16, keys[1]: 32}
-        )
-        self.tier.submit_store(make_job(1, keys, [0, 1], req_context=ctx))
+        ctx = ReqContext(req_id="obj-writer")
+        positions = {keys[0]: 16, keys[1]: 32}
+        self.tier.submit_store(make_job(1, keys, [0, 1], ctx, positions))
         assert all(r.success for r in drain(self.tier))
 
         events = list(self.tier.take_events())
