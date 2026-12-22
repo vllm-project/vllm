@@ -53,7 +53,6 @@ from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr import math as fmath
 from flydsl.expr.typing import T
 
-from vllm.models.deepseek_v41.amd.mono.attention.plan import wide_tiles
 from vllm.models.deepseek_v41.amd.mono.common.arch import GFX942
 from vllm.models.deepseek_v41.amd.mono.common.gfx942 import (
     FOLD_MANT,
@@ -116,6 +115,7 @@ from vllm.models.deepseek_v41.amd.mono.common.plan import (
     WAVES,
     first_task,
     pair_layout,
+    wide_tiles,
 )
 from vllm.models.deepseek_v41.amd.mono.common.sync import (
     dense_poll,
@@ -3796,11 +3796,11 @@ def _down_ug_flag(c, ucs, f, per_slot):
 
 def down_tiles(s, rs):
     """The token tiles of the down stage's shared rows and its combine
-    (`down_shared`, `down_combine`): in gfx942's fast build the attention's
-    wide ones (`plan.wide_tiles`). Their LDS rows are short (the shared
-    intermediate's K = sh_inter, a token's 16 sums), and a token's sums are
-    the same in any tile and column."""
-    return wide_tiles(s) if rs.fast else token_tiles(s)
+    (`down_shared`, `down_combine`): in gfx942's fast build wide ones
+    (`plan.wide_tiles`), as the attention's wqkv and wo_b take. Their LDS rows
+    are short (the shared intermediate's K = sh_inter, a token's 16 sums), and
+    a token's sums are the same in any tile and column."""
+    return wide_tiles(s, TILE) if rs.fast else token_tiles(s)
 
 
 @traced

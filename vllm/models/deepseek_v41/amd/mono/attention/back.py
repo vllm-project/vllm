@@ -37,6 +37,7 @@ from flydsl.expr.typing import T, as_ir_value
 
 from ..common.arch import GFX942
 from ..common.gfx942 import bf16_hi_pair, fp8x2_f32, ocp_to_fnuz
+from ..common.plan import wide_tiles
 from .device import (
     BLOCKS,
     CM_DEV,
@@ -99,6 +100,7 @@ from .plan import (
     PLAIN_ROW,
     ROPE,
     ROWS,
+    TILE,
     WINDOW,
     WOA_ROWS,
     WOA_ROWS_FAST,
@@ -112,7 +114,6 @@ from .plan import (
     on_copy,
     tile_rows,
     token_tiles,
-    wide_tiles,
 )
 
 _STREAM = fx.Stream(None)
@@ -2318,7 +2319,7 @@ def run_back_fast(c, key, bid):
     tiles = token_tiles(s)
     # wo_b takes a wide tile: its rows (K a quarter of wo_a's) fit the LDS of
     # a wo_a tile (`back_lds_members`)
-    wob_tiles = wide_tiles(s)
+    wob_tiles = wide_tiles(s, TILE)
     wide, rows = wob_tiles[0][1], tile_rows(s)
     assert wide * lds_row(o_rows // 4) <= rows * lds_row(group_k // 4)
     assert wide * lds_row(o_rows // 32) <= rows * lds_row(group_k // 32)

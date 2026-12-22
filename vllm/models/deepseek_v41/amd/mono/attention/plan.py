@@ -27,11 +27,6 @@ ROWS = 16  # GEMV rows a task
 # tokens, as the seam and MoE stages do (``stages.gemv.TILE``), so that K1's x
 # tiles and K2's wo_a and wo_b tiles stay within its 64 KB of LDS.
 TILE = 6 if GFX942 else 16
-# The tokens of a pass whose K is short enough for that many x rows to fit
-# the LDS (``wide_tiles``): two tiles, at most an MFMA's N
-WIDE_TILE = min(2 * TILE, 16)
-# ... and the widest step whose passes are wide: three tiles
-WIDE_STEP = 3 * TILE
 HEAD_TILE = 16  # heads an attention MFMA takes
 WOA_ROWS = 32  # a wo_a task's rows: one MX group of its output
 MAX_TOKENS = 48
@@ -172,14 +167,6 @@ def token_tiles(s):
 
 def tile_rows(s):
     return min(s, TILE)
-
-
-def wide_tiles(s):
-    """`token_tiles`, but a step of up to `WIDE_STEP` tokens in tiles of
-    `WIDE_TILE`. A token's sums are the same in any tile and column."""
-    if s > WIDE_STEP:
-        return token_tiles(s)
-    return [(t0, min(WIDE_TILE, s - t0)) for t0 in range(0, s, WIDE_TILE)]
 
 
 def pair_layout(items, start=0, align=256):

@@ -36,6 +36,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
+from ..common.plan import wide_tiles
 from .device import (
     BLOCKS,
     CM_DEV,
@@ -103,7 +104,6 @@ from .plan import (
     on_copy,
     tile_rows,
     token_tiles,
-    wide_tiles,
 )
 
 _STREAM = fx.Stream(None)
@@ -940,7 +940,7 @@ def front_lds(s: int, d: Dims, q_words: int = 0, tuned: bool = False):
     least that many words (`stage_q_k1`'s row of q). `tuned`: wqkv's x rows
     of a wide tile (`run_front`)."""
     rows = tile_rows(s)
-    xrows = wide_tiles(s)[0][1] if tuned else rows
+    xrows = wide_tiles(s, TILE)[0][1] if tuned else rows
     wqb_per_cta = d.wqb_tasks // BLOCKS
 
     @fx.struct
@@ -1139,7 +1139,7 @@ def run_front(
         # the wq_b weights go out past its part: loads complete in issue
         # order, so the rows' or the wqkv weights' wait would also take them.
         # The part takes wide tiles (`front_lds` holds one's rows of a K half)
-        xtiles = wide_tiles(s)
+        xtiles = wide_tiles(s, TILE)
         if has_wqkv:
             xcopy = flag_copy(c, bid, flag_stride(xq_units))
             await_flags(
