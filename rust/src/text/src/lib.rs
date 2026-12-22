@@ -50,6 +50,22 @@ trait_set! {
     pub trait TextOutputStream = Stream<Item = Result<DecodedTextEvent>> + Send + 'static;
 }
 
+/// The visible prompt text and any tokenizer-added positions omitted from it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PromptEcho {
+    pub text: String,
+    pub special_tokens_mask: Vec<bool>,
+}
+
+impl From<&str> for PromptEcho {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Text request preparation shared by inference and render-only frontends.
 pub struct TextRequestProcessor {
     /// Tokenizer/model metadata backend responsible for prompt encode/decode
@@ -116,26 +132,72 @@ impl TextRequestProcessor {
         add_special_tokens: bool,
         prompt_truncation: Option<PromptTruncation>,
     ) -> Result<Vec<u32>> {
-        let tokenizer = self.backend.tokenizer();
-        let (mut prompt_token_ids, special_tokens_mask) = match prompt {
-            // Truncation keeps the special tokens the tokenizer adds.
-            Prompt::Text(text) if add_special_tokens && prompt_truncation.is_some() => {
-                let encoding = tokenizer.encode_with_special_tokens_mask(&text)?;
-                (encoding.token_ids, Some(encoding.special_tokens_mask))
+        match (prompt, prompt_truncation) {
+            (Prompt::Text(text), Some(truncation)) => {
+                let (ids, _) = self.truncate_text(&text, add_special_tokens, truncation)?;
+                Ok(ids)
             }
-            Prompt::Text(text) => (tokenizer.encode(&text, add_special_tokens)?, None),
+            (Prompt::Text(text), None) => Ok(self.tokenizer().encode(&text, add_special_tokens)?),
             // Pre-tokenized prompts are the main completions-side escape hatch that lets benchmark
             // and infra workloads bypass chat rendering and tokenizer overhead entirely.
-            Prompt::TokenIds(token_ids) => (token_ids, None),
-        };
-        if let Some(prompt_truncation) = prompt_truncation {
-            prompt_truncation.apply(
-                &mut prompt_token_ids,
-                special_tokens_mask.as_deref(),
-                self.max_model_len,
-            )?;
+            (Prompt::TokenIds(mut ids), truncation) => {
+                if let Some(truncation) = truncation {
+                    truncation.apply(&mut ids, None, self.max_model_len)?;
+                }
+                Ok(ids)
+            }
         }
-        Ok(prompt_token_ids)
+    }
+
+    /// Return the retained IDs and, only when text was cut, the mask for rebuilding it.
+    fn truncate_text(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+        truncation: PromptTruncation,
+    ) -> Result<(Vec<u32>, Option<Vec<bool>>)> {
+        let tokenizer = self.tokenizer();
+        let (mut ids, mut mask) = if add_special_tokens {
+            let encoding = tokenizer.encode_with_special_tokens_mask(text)?;
+            (encoding.token_ids, Some(encoding.special_tokens_mask))
+        } else {
+            (tokenizer.encode(text, false)?, None)
+        };
+        let original_len = ids.len();
+        truncation.apply(&mut ids, mask.as_mut(), self.max_model_len)?;
+        let truncated = ids.len() < original_len;
+        Ok((ids, truncated.then(|| mask.unwrap_or_default())))
+    }
+
+    /// Echo the original spelling if it fits, otherwise decode just the retained text.
+    pub fn tokenize_for_echo(
+        &self,
+        text: &str,
+        add_special_tokens: bool,
+        truncation: PromptTruncation,
+    ) -> Result<(Vec<u32>, PromptEcho)> {
+        let (ids, mask) = self.truncate_text(text, add_special_tokens, truncation)?;
+        let Some(mask) = mask else {
+            return Ok((ids, text.into()));
+        };
+        let tokenizer = self.tokenizer();
+        let echo = if mask.contains(&true) {
+            let visible: Vec<_> = ids
+                .iter()
+                .zip(&mask)
+                .filter_map(|(&id, &added)| (!added).then_some(id))
+                .collect();
+            PromptEcho {
+                text: tokenizer.decode(&visible, false)?,
+                special_tokens_mask: mask,
+            }
+        } else {
+            PromptEcho {
+                text: tokenizer.decode(&ids, false)?,
+                ..Default::default()
+            }
+        };
+        Ok((ids, echo))
     }
 
     /// Tokenize and truncate the prompt in place, so that later preparation
