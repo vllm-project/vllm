@@ -173,7 +173,7 @@ def test_hisparse_worker_get_kv_connector_stats_reads_completed_snapshot(monkeyp
         stats_row_bytes=16,
         copy_stream=MagicMock(),
     )
-    worker.leader_runtimes = [SimpleNamespace(index_group=group)]  # type: ignore[list-item]  # runtime stand-in
+    worker.leader_runtimes = [SimpleNamespace(index_group=group, rows_per_unit=1)]  # type: ignore[list-item]  # runtime stand-in
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.accelerator, "current_stream", lambda: compute_stream)
 
@@ -519,7 +519,7 @@ def test_shared_host_pool_tracks_successful_registrations(
         parallel_config=SimpleNamespace(data_parallel_index=0, local_world_size=1),
     )
     context = (
-        pytest.raises(RuntimeError, match="cudaHostRegister failed")
+        pytest.raises(RuntimeError, match="Host memory registration failed")
         if fail_registration
         else nullcontext()
     )
