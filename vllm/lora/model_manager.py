@@ -911,8 +911,18 @@ class LoRAModelManager:
                 )
             replacement_loras: list[LoRALayerWeights | None] = []
             has_replacement = False
+            target_modules = self.lora_config.target_modules
+            # Selecting the packed parent enables every slice. Selecting
+            # a dense child enables only that slice, without changing its index.
+            filter_slices = not module_name.endswith(".experts") and (
+                not is_in_target_modules(module_name, target_modules)
+            )
             for r in new_module_names:
-                lora = self._get_lora_layer_weights(lora_model, r)
+                lora = (
+                    None
+                    if filter_slices and not is_in_target_modules(r, target_modules)
+                    else self._get_lora_layer_weights(lora_model, r)
+                )
                 replacement_loras.append(lora)
                 if lora:
                     has_replacement = True

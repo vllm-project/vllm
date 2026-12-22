@@ -1388,6 +1388,45 @@ def test_packed_loras(default_vllm_config, dist_init, dummy_model_gate_up, devic
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize(
+    "targets,expected",
+    [
+        (["gate_proj"], (True, False)),
+        (["up_proj"], (False, True)),
+        (["gate_up_proj"], (True, True)),
+        (None, (True, True)),
+    ],
+)
+def test_packed_lora_target_modules_select_slices(
+    default_vllm_config, dist_init, dummy_model_gate_up, device, targets, expected
+):
+    model = dummy_model_gate_up
+    adapter = create_packed_lora(
+        1, model, "gate_up_proj", ["gate_proj", "up_proj"], device
+    )
+    manager = LoRAModelManager(
+        model,
+        2,
+        2,
+        2,
+        LoRAConfig(
+            max_lora_rank=8,
+            max_cpu_loras=2,
+            max_loras=2,
+            lora_dtype=DEFAULT_DTYPE,
+            target_modules=targets,
+        ),
+        device=device,
+        vllm_config=default_vllm_config,
+    )
+    assert manager.add_adapter(adapter)
+    packed = adapter.get_lora("gate_up_proj")
+    assert isinstance(packed, PackedLoRALayerWeights)
+    assert tuple(weight is not None for weight in packed.lora_a) == expected
+    assert tuple(weight is not None for weight in packed.lora_b) == expected
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_packed_loras_layer_override(
     default_vllm_config, dist_init, dummy_model_gate_up, device
 ):
