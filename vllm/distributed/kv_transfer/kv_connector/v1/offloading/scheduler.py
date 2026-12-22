@@ -447,6 +447,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # drains them; open ones are keyed by their own request id.
         self._pending_prefetch_hints: list[tuple[bytes, ...]] = []
         self._prefetch_hints: dict[str, PrefetchHint] = {}
+        self._retry_prefetch_hints: dict[str, PrefetchHint] = {}
         self._prefetch_seq = 0  # Unique per hint: see PREFETCH_REQ_ID.
 
         # block_id -> pending store job_ids. Used to track jobs that need
@@ -2646,6 +2647,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             bool(self._job_statuses)
             or bool(self._reset_fence)
             or bool(self._pending_prefetch_hints)
+            or bool(self._retry_prefetch_hints)
             or bool(self._prefetch_hints)
             or self._manager_results.pending
         )
@@ -2827,10 +2829,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         self._settle_prefetch_hints()
         hints, self._pending_prefetch_hints = self._pending_prefetch_hints, []
-        if not hints or not self._offloading_enabled:
+        if not self._offloading_enabled:
             return
         for hashes in hints:
             self._start_prefetch_hint(hashes)
+        for hint_id, hint in list(self._retry_prefetch_hints.items()):
+            if self._try_prefetch_hint(hint):
+                del self._retry_prefetch_hints[hint_id]
 
     def _settle_prefetch_hints(self) -> None:
         """Finish a hint whose outcome is known: every key readable, or one gone.
@@ -2869,39 +2874,54 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._prefetch_seq += 1
         req_context = ReqContext(req_id=f"{PREFETCH_REQ_ID}-{self._prefetch_seq}")
         self.manager.on_new_request(req_context)
-        hint = None
-        try:
-            plan = self._servable_prefix(plan, req_context)
-            if plan is not None:
-                committed = self.manager.commit_hits(*plan.commits(), req_context)
-                if committed is None:
-                    logger.debug("Prefetch declined: the manager will not commit")
-                elif not committed.readable:
-                    hint = PrefetchHint(plan=plan, req_context=req_context)
-        finally:
-            if hint is None:
-                self.manager.on_request_finished(req_context)
-        if hint is not None:
-            self._prefetch_hints[req_context.req_id] = hint
+        hint = PrefetchHint(plan=plan, req_context=req_context)
+        if not self._try_prefetch_hint(hint):
+            self._retry_prefetch_hints[req_context.req_id] = hint
+
+    def _try_prefetch_hint(self, hint: PrefetchHint) -> bool:
+        """Commit the part of `hint` the tiers can serve; False while looking up.
+
+        A hint whose lookups have not converged keeps its context open and is
+        tried again on the next step, so a secondary tier that answers
+        asynchronously does not decline the hint before it has answered.
+        """
+        req_context = hint.req_context
+        plan, converged = self._servable_prefix(hint.plan, req_context)
+        if not converged:
+            return False
+        committed = None
+        if plan is not None:
+            committed = self.manager.commit_hits(*plan.commits(), req_context)
+            if committed is None:
+                logger.debug("Prefetch declined: the manager will not commit")
+        if committed is None or committed.readable:
+            self.manager.on_request_finished(req_context)
+        else:
+            self._prefetch_hints[req_context.req_id] = PrefetchHint(plan, req_context)
+        return True
 
     def _servable_prefix(
         self, plan: PrefetchPlan, req_context: ReqContext
-    ) -> PrefetchPlan | None:
+    ) -> tuple[PrefetchPlan | None, bool]:
         """The leading chunks of `plan` every group can serve now.
 
         A hint may name a longer prefix than the tiers hold; the part they have
-        is committed, rather than declining the hint whole.
+        is committed, rather than declining the hint whole. A RETRY leaves the
+        answer unknown: the second value is False and the hint is tried again
+        on a later step instead of committing a prefix that may be too short.
         """
         num_hashes = plan.num_hashes
         for group_idx, keys in plan.keys_by_group.items():
             stride = plan.hashes_per_chunk[group_idx]
             for chunk, key in enumerate(keys):
                 result = self.manager.lookup(key, req_context)
+                if result is LookupResult.RETRY:
+                    return None, False
                 if result in (LookupResult.HIT, LookupResult.HIT_PENDING):
                     continue
                 num_hashes = min(num_hashes, chunk * stride)
                 break
-        return truncate_plan(plan, num_hashes)
+        return truncate_plan(plan, num_hashes), True
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None
@@ -3067,9 +3087,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self.manager.reset_cache()
         # A reset settles the manager's plans but leaves its request states;
         # close the hints whose promotions the reset just dropped.
-        for hint in self._prefetch_hints.values():
+        for hint in list(self._prefetch_hints.values()) + list(
+            self._retry_prefetch_hints.values()
+        ):
             self.manager.on_request_finished(hint.req_context)
         self._prefetch_hints.clear()
+        self._retry_prefetch_hints.clear()
 
         for req_id, status in self._req_status.items():
             status.transfer_jobs.clear()
