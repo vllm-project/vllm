@@ -794,6 +794,21 @@ steps:
   commands:
   - pytest -v -s tests/models/nemotron_shortcut/
 
+- label: ":nvidia: (H100) Nemotron Shortcut BF16 Expert Graph Replay"
+  key: nemotron-shortcut-bf16-expert-graph-replay-h100
+  timeout_in_minutes: 20
+  device: h100
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/models/nemotron_shortcut/nvidia/moe/kernels.py
+  - vllm/model_executor/layers/fused_moe/moe_align_block_size.py
+  - tests/models/nemotron_shortcut/moe/test_kernels.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - >-
+    pytest -v -s
+    tests/models/nemotron_shortcut/moe/test_kernels.py::test_bf16_experts_preserve_route_order_on_graph_replay
+
 - label: ":computer: (CPU) Basic Models Other"
   key: basic-models-test-other-cpu
   automatic_shard: true
