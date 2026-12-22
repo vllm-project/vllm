@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-//! CLI argument definitions for the `vllm-rs` binary.
+//! CLI argument definitions for the serving commands of `vllm-rs`.
 //!
 //! Python vLLM references:
 //! - Engine args: <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/engine/arg_utils.py#L657-L1311>
@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use clap::builder::TypedValueParser as _;
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, Subcommand};
 use educe::Educe;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -42,9 +42,7 @@ use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_managed_engine::ManagedEngineConfig;
-use vllm_managed_engine::cli::{
-    ManagedEngineArgs, parse_human_readable_int, repartition_managed_engine_args,
-};
+use vllm_managed_engine::cli::{ManagedEngineArgs, parse_human_readable_int};
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
@@ -69,19 +67,25 @@ use crate::frontend::cli::model::ModelArgs;
 use crate::frontend::cli::ssl::SslArgs;
 use crate::frontend::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
 
-/// Top-level parser for the `vllm-rs` binary.
-#[derive(Debug, Parser)]
-#[command(
-    name = "vllm-rs",
-    about = "Rust frontend and managed-engine CLI for vLLM.",
-    version = vllm_build_info::version()
+/// The serving commands of `vllm-rs`.
+#[derive(Debug, Subcommand)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "parsed once per process, so boxing the arguments would only burden callers"
 )]
-pub struct Cli {
-    #[command(subcommand)]
-    pub command: Command,
+pub enum FrontendCommand {
+    /// Run the Rust OpenAI frontend as a Python-supervised worker.
+    Frontend(FrontendArgs),
+    /// Launch a managed Python headless engine, then run the Rust OpenAI
+    /// frontend.
+    Serve(ServeArgs),
+    /// Run engine-free request rendering and preprocessing.
+    // `--help` lists it after `bench`, which follows this group.
+    #[command(display_order = 4)]
+    Render(RenderArgs),
 }
 
-impl Cli {
+impl FrontendCommand {
     /// The level of the Rust frontend's own logs for this command.
     pub fn log_level(&self) -> LogLevel {
         self.logging().map_or_else(LogLevel::from_env, LoggingArgs::effective_log_level)
@@ -93,70 +97,34 @@ impl Cli {
     }
 
     fn logging(&self) -> Option<&LoggingArgs> {
-        match &self.command {
-            Command::Serve(args) => Some(&args.logging),
-            Command::Frontend(args) => Some(&args.logging),
-            _ => None,
+        match self {
+            Self::Serve(args) => Some(&args.logging),
+            Self::Frontend(args) => Some(&args.logging),
+            Self::Render(_) => None,
         }
     }
 
-    pub fn parse() -> Self {
-        Self::try_parse_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    /// Under `serve --debug-cli`, print how the command line was split between
+    /// this process and Python, and exit.
+    pub fn debug_cli(&self, original_args: &[OsString], repartitioned_args: &[OsString]) {
+        if let Self::Serve(serve) = self
+            && serve.debug_cli
+        {
+            println!(
+                "Original CLI args: {}\n",
+                original_args.join(OsStr::new(" ")).display()
+            );
+            println!(
+                "Repartitioned CLI args: {}\n",
+                repartitioned_args.join(OsStr::new(" ")).display()
+            );
+            println!(
+                "Passthrough Python args: {}",
+                serve.managed_engine.python_args.join(" ")
+            );
+            std::process::exit(0);
+        }
     }
-
-    pub fn try_parse_from<I, T>(itr: I) -> Result<Self, clap::Error>
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<OsString>,
-    {
-        let args: Vec<OsString> = itr.into_iter().map(Into::into).collect();
-        let repartitioned_args = repartition_managed_engine_args::<Self>(&args, Some("serve"))?;
-        <Self as Parser>::try_parse_from(&repartitioned_args).inspect(|cli| {
-            if let Command::Serve(serve) = &cli.command
-                && serve.debug_cli
-            {
-                println!(
-                    "Original CLI args: {}\n",
-                    args.join(OsStr::new(" ")).display()
-                );
-                println!(
-                    "Repartitioned CLI args: {}\n",
-                    repartitioned_args.join(OsStr::new(" ")).display()
-                );
-                println!(
-                    "Passthrough Python args: {}",
-                    serve.managed_engine.python_args.join(" ")
-                );
-                std::process::exit(0);
-            }
-        })
-    }
-}
-
-/// Supported top-level CLI commands.
-#[derive(Debug, Subcommand)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "parsed once per process, so boxing the arguments would only burden callers"
-)]
-pub enum Command {
-    /// Run the Rust OpenAI frontend as a Python-supervised worker.
-    Frontend(FrontendArgs),
-    /// Launch a managed Python headless engine, then run the Rust OpenAI
-    /// frontend.
-    Serve(ServeArgs),
-    /// Run vLLM benchmarks.
-    #[command(subcommand)]
-    Bench(BenchCommand),
-    /// Run engine-free request rendering and preprocessing.
-    Render(RenderArgs),
-}
-
-/// Supported benchmark commands.
-#[derive(Debug, Subcommand)]
-pub enum BenchCommand {
-    /// Benchmark online serving throughput.
-    Serve(vllm_bench::BenchServeArgs),
 }
 
 /// Arguments for the engine-free text renderer.

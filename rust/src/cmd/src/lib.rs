@@ -9,6 +9,8 @@
 //! server flags of `vllm-rs serve`, and converts them with
 //! [`ServerArgs::server_config`]. See `examples/provided_llm.rs`.
 
+mod bench;
+mod command;
 mod frontend;
 mod process;
 
@@ -16,13 +18,12 @@ use std::env;
 use std::ffi::OsStr;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
 use thiserror_ext::AsReport as _;
 use tracing::error;
 use vllm_tracing::LogLevel;
 
-use crate::frontend::cli::{BenchCommand, Cli, Command};
-pub use crate::frontend::cli::{ListenerArgs, ServerArgs, StructuredOutputsConfig};
+use crate::command::{Cli, Command};
+pub use crate::frontend::{ListenerArgs, ServerArgs, StructuredOutputsConfig};
 pub use crate::process::{build_runtime, raise_nofile_limit, shutdown_signal};
 
 /// Run the `vllm-rs` command line of this process.
@@ -38,35 +39,16 @@ pub fn run() -> ExitCode {
         let _guard = vllm_tracing::set_default_tracing(process_label, LogLevel::from_env());
         Cli::parse()
     };
-    vllm_tracing::init_tracing(process_label, cli.log_level(), cli.log_formatter());
-    if matches!(
-        cli.command,
-        Command::Frontend(_) | Command::Serve(_) | Command::Render(_)
-    ) {
-        raise_nofile_limit();
-    }
 
-    let result = build_runtime()
-        .context("failed to build Tokio runtime")
-        .and_then(|runtime| runtime.block_on(async_main(cli)));
-
+    let result = match cli.command {
+        Command::Frontend(command) => command.run(process_label),
+        Command::Bench(command) => command.run(),
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             error!("process failed with error: {:#?}", error.as_report());
             ExitCode::FAILURE
         }
-    }
-}
-
-async fn async_main(cli: Cli) -> Result<()> {
-    match cli.command {
-        Command::Frontend(args) => frontend::run_frontend(args).await,
-        Command::Bench(BenchCommand::Serve(bench_args)) => {
-            vllm_bench::prepare_process();
-            vllm_bench::run(bench_args).await
-        }
-        Command::Serve(args) => frontend::run_serve(args).await,
-        Command::Render(args) => frontend::run_render(args).await,
     }
 }

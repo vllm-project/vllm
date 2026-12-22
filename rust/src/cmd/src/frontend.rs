@@ -3,7 +3,7 @@
 
 //! The serving commands of `vllm-rs`: `frontend`, `serve` and `render`.
 
-pub(crate) mod cli;
+mod cli;
 mod dry_run;
 
 use std::process::ExitStatus;
@@ -22,7 +22,8 @@ use vllm_server::{LlmSource, Server};
 use self::cli::{
     ArgsJsonError, FrontendArgs, RenderArgs, ServeArgs, frontend_ipc_handshake_address,
 };
-use crate::process::shutdown_signal;
+pub use self::cli::{FrontendCommand, ListenerArgs, ServerArgs, StructuredOutputsConfig};
+use crate::process::{execute, raise_nofile_limit, shutdown_signal};
 
 /// Reason that caused a managed `serve` session to stop.
 #[derive(Debug)]
@@ -40,9 +41,23 @@ pub(crate) fn model_registry() -> ModelRegistry {
     registry
 }
 
+impl FrontendCommand {
+    /// Run this process's command: set up its logging and open-file limit, then
+    /// run it on a new runtime.
+    pub fn run(self, process_label: &str) -> Result<()> {
+        vllm_tracing::init_tracing(process_label, self.log_level(), self.log_formatter());
+        raise_nofile_limit();
+        match self {
+            Self::Frontend(args) => execute(run_frontend(args)),
+            Self::Serve(args) => execute(run_serve(args)),
+            Self::Render(args) => execute(run_render(args)),
+        }
+    }
+}
+
 /// Run the frontend as a Python-supervised worker, or only its startup checks
 /// under `--dry-run`.
-pub async fn run_frontend(args: FrontendArgs) -> Result<()> {
+async fn run_frontend(args: FrontendArgs) -> Result<()> {
     if args.dry_run {
         let outcome = match args.into_config() {
             Ok(config) => config
@@ -62,7 +77,7 @@ pub async fn run_frontend(args: FrontendArgs) -> Result<()> {
 
 /// Launch the managed Python engine, unless generation runs elsewhere, and
 /// serve the frontend over it.
-pub async fn run_serve(args: ServeArgs) -> Result<()> {
+async fn run_serve(args: ServeArgs) -> Result<()> {
     args.check_mm_shm_cache_support().map_err(anyhow::Error::msg)?;
     let registry = model_registry();
     let server_config = args.to_server_config();
@@ -206,6 +221,6 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
 }
 
 /// Serve engine-free request rendering.
-pub async fn run_render(args: RenderArgs) -> Result<()> {
+async fn run_render(args: RenderArgs) -> Result<()> {
     vllm_server::serve_render(args.into_config(), model_registry(), shutdown_signal()).await
 }
