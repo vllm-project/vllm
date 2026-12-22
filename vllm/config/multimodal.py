@@ -338,16 +338,24 @@ def _default_media_fetch_timeout(modality: str, default: int) -> int:
 class MediaFetchTimeoutConfig:
     """Per-modality HTTP fetch timeouts in seconds."""
 
-    image: int = Field(default_factory=lambda: _default_media_fetch_timeout("image", 5))
-    """Timeout for fetching images. Defaults to 5 seconds."""
+    image: int = Field(
+        default_factory=lambda: _default_media_fetch_timeout("image", 5),
+        gt=0,
+        validate_default=True,
+    )
+    """Positive timeout for fetching images. Defaults to 5 seconds."""
     audio: int = Field(
-        default_factory=lambda: _default_media_fetch_timeout("audio", 10)
+        default_factory=lambda: _default_media_fetch_timeout("audio", 10),
+        gt=0,
+        validate_default=True,
     )
-    """Timeout for fetching audio. Defaults to 10 seconds."""
+    """Positive timeout for fetching audio. Defaults to 10 seconds."""
     video: int = Field(
-        default_factory=lambda: _default_media_fetch_timeout("video", 30)
+        default_factory=lambda: _default_media_fetch_timeout("video", 30),
+        gt=0,
+        validate_default=True,
     )
-    """Timeout for fetching video. Defaults to 30 seconds."""
+    """Positive timeout for fetching video. Defaults to 30 seconds."""
 
 
 @config

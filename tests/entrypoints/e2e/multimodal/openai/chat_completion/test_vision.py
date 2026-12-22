@@ -32,6 +32,24 @@ IMAGE_BUDGET_TEST_LIMIT = 6 * IMAGE_BUDGET_TEST_SIDE**2
 
 
 @pytest.mark.skip_rust_frontend("media-fetch-timeout is not implemented")
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--media-fetch-timeout", '{"image": 0}'],
+        ["--media-fetch-timeout.video", "-1"],
+    ],
+)
+def test_media_fetch_timeout_cli_rejects_nonpositive(args, capsys):
+    with (
+        pytest.raises(SystemExit) as exc_info,
+        RemoteOpenAIServer("Qwen/Qwen2-VL-2B-Instruct", args),
+    ):
+        pytest.fail("Server started with a nonpositive media fetch timeout")
+    assert exc_info.value.code == 2
+    assert "Input should be greater than 0" in capsys.readouterr().err
+
+
+@pytest.mark.skip_rust_frontend("media-fetch-timeout is not implemented")
 @pytest.mark.parametrize("legacy_timeout", ["60", "invalid"])
 def test_media_fetch_timeout_cli(legacy_timeout):
     """CLI policy overrides the env, and a timed-out image does not poison serving."""

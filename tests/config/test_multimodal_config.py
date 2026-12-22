@@ -26,6 +26,7 @@ from vllm.v1.attention.backends.registry import AttentionBackendEnum
     ("overrides", "legacy", "expected"),
     [
         ({}, None, (5, 10, 30)),
+        ({}, "1", (1, 1, 1)),
         ({}, "7", (7, 7, 7)),
         ({"image": 11}, "7", (11, 7, 7)),
         ({"image": 11, "audio": 12, "video": 13}, "invalid", (11, 12, 13)),
@@ -55,6 +56,23 @@ def test_media_fetch_timeout_precedence(monkeypatch, overrides, legacy, expected
 def test_media_fetch_timeout_rejects_unknown_modality():
     with pytest.raises(ValueError, match="unexpected"):
         MultiModalConfig(media_fetch_timeout={"imag": 10})
+
+
+@pytest.mark.parametrize("modality", ["image", "audio", "video"])
+@pytest.mark.parametrize("timeout", [0, -1])
+@pytest.mark.parametrize("source", ["config", "env"])
+def test_media_fetch_timeout_rejects_nonpositive(
+    monkeypatch, modality, timeout, source
+):
+    overrides = {"image": 1, "audio": 1, "video": 1}
+    if source == "env":
+        monkeypatch.setenv(f"VLLM_{modality.upper()}_FETCH_TIMEOUT", str(timeout))
+        del overrides[modality]
+    else:
+        overrides[modality] = timeout
+
+    with pytest.raises(ValueError, match="Input should be greater than 0"):
+        MultiModalConfig(media_fetch_timeout=overrides)
 
 
 def test_media_fetch_timeout_precedence_after_env_cache(monkeypatch):

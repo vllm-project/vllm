@@ -820,6 +820,8 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
     ```
 
     The defaults for images, audio and video are 5, 10 and 30 seconds.
+    All three timeouts must be positive integers; zero or negative values,
+    including legacy environment fallbacks, are rejected at startup.
     In Python, pass `media_fetch_timeout={"image": 10}` to `LLM`.
     Omitted modalities retain their defaults or legacy environment values.
     Explicit configuration takes precedence over `VLLM_IMAGE_FETCH_TIMEOUT`,
