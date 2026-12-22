@@ -1,0 +1,14 @@
+{
+  "tools": [
+    {
+      "function": {
+        "name": "lookup",
+        "description": "Look up 東京",
+        "parameters": {"type": "object"}
+      }
+    }
+  ],
+  "messages": [
+    {"role": "user", "content": "hello"}
+  ]
+}
