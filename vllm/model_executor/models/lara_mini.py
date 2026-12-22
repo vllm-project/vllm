@@ -48,6 +48,7 @@ from .interfaces import (
     SupportsLoRA,
     SupportsPP,
 )
+from .qwen3_5 import Qwen3_5Model
 from .qwen3_moe import Qwen3MoeMLP as LaraMiniMLP
 from .utils import (
     AutoWeightsLoader,
@@ -311,15 +312,8 @@ class LaraMiniForCausalLM(
     }
     is_3d_moe_weight: ClassVar[bool] = True
 
-    hf_to_vllm_mapper = WeightsMapper(
-        orig_to_new_substr={".linear_attn.out_norm.": ".linear_attn.norm."},
-        orig_to_new_stacked={
-            ".q_proj": (".qkv_proj", "q"),
-            ".k_proj": (".qkv_proj", "k"),
-            ".v_proj": (".qkv_proj", "v"),
-            ".shared_expert.gate_proj": (".shared_expert.gate_up_proj", 0),
-            ".shared_expert.up_proj": (".shared_expert.gate_up_proj", 1),
-        },
+    hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | WeightsMapper(
+        orig_to_new_substr={".linear_attn.out_norm.": ".linear_attn.norm."}
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -420,16 +414,24 @@ class LaraMiniForCausalLM(
     def _split_gdn_in_proj(
         self, weights: Iterable[tuple[str, torch.Tensor]]
     ) -> Iterable[tuple[str, torch.Tensor]]:
-        """Split the fused GDN `in_proj` rows `[q | k | v | z | b | a]` into the
-        `in_proj_qkvz` and `in_proj_ba` parameters."""
-        ba_size = 2 * self.config.linear_num_value_heads
+        """Split the fused GDN `in_proj` rows `[q | k | v | z | b | a]` into
+        Qwen3.5's checkpoint names."""
+        config = self.config
+        key_dim = config.linear_num_key_heads * config.linear_key_head_dim
+        value_dim = config.linear_num_value_heads * config.linear_value_head_dim
+        row_counts = {
+            "in_proj_qkv": 2 * key_dim + value_dim,
+            "in_proj_z": value_dim,
+            "in_proj_b": config.linear_num_value_heads,
+            "in_proj_a": config.linear_num_value_heads,
+        }
         for name, weight in weights:
-            if name.endswith(".linear_attn.in_proj.weight"):
-                qkvz, ba = weight.split([weight.shape[0] - ba_size, ba_size])
-                yield name.replace(".in_proj.", ".in_proj_qkvz."), qkvz
-                yield name.replace(".in_proj.", ".in_proj_ba."), ba
-            else:
+            if not name.endswith(".linear_attn.in_proj.weight"):
                 yield name, weight
+                continue
+            parts = weight.split(list(row_counts.values()))
+            for part_name, part in zip(row_counts, parts):
+                yield name.replace(".in_proj.", f".{part_name}."), part
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         return AutoWeightsLoader(self).load_weights(
