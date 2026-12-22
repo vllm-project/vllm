@@ -48,7 +48,6 @@ from .cute_ops import (
     metadata_size,
 )
 from .providers import (
-    BATCHES,
     HIDDEN,
     NUM_EXPERTS,
     POOLED,
@@ -634,9 +633,14 @@ class FlashInferOps:
         self.tp_tactic: tuple[int, int] | None = None
 
     def build(
-        self, group, layers: tuple[nn.Module, ...], use_expert_tp: bool = False
+        self,
+        group,
+        layers: tuple[nn.Module, ...],
+        rows: int,
+        use_expert_tp: bool = False,
     ) -> None:
         """`layers`: the stock decoder layers (layer_idx, feed_forward).
+        `rows`: the decode batch (tokens) the build probes and warms up.
 
         With `use_expert_tp` (collective over the TP group, which must equal the
         stock layers' EP group), every NVFP4 layer runs on TP experts resharded
@@ -649,6 +653,7 @@ class FlashInferOps:
             MuseSparkTrtLlmNvFp4Experts,
         )
 
+        self.rows = rows
         tp = tp_coordinator(group)
         for layer in layers:
             experts, routed = stock_experts(layer.feed_forward)
@@ -683,7 +688,7 @@ class FlashInferOps:
             if tp.world_size in ALL_REDUCE_TPS:
                 self.all_reduce_wrapper = wrapper
                 x = torch.zeros(
-                    (BATCHES[0], HIDDEN),
+                    (rows, HIDDEN),
                     dtype=torch.bfloat16,
                     device=communicator.device,
                 )
@@ -736,7 +741,7 @@ class FlashInferOps:
         for it, so the public op runs)."""
         args = self.nvfp4[min(self.tp_experts)]
         num_local = args["local_num_experts"]
-        tactic = tactic_key(self.tp_tactic or -1, BATCHES[0], num_local)
+        tactic = tactic_key(self.tp_tactic or -1, self.rows, num_local)
         probes = self.probe_rel_l2.values()
         pinned = (
             "the op's default: no preferred tactic valid on every rank"
@@ -757,7 +762,7 @@ class FlashInferOps:
             min(probes),
             max(probes),
             tactic if tactic in self.prepared else None,
-            BATCHES[0],
+            self.rows,
             pinned,
             seconds,
         )
@@ -772,7 +777,7 @@ class FlashInferOps:
         rank serves some."""
         from vllm import _custom_ops as ops
 
-        b = BATCHES[0]
+        b = self.rows
         g = torch.Generator(device=device).manual_seed(20261023)
         x = torch.randn((b, POOLED), generator=g, device=device)
         a, a_sf = ops.scaled_fp4_quant(
@@ -891,8 +896,8 @@ class FlashInferOps:
         return layer in self.tp_experts
 
     def warm_up(self) -> None:
-        """One call of each bound op at b = 8 on its first layer."""
-        b = BATCHES[0]
+        """One call of each bound op at the decode batch on its first layer."""
+        b = self.rows
         if self.nvfp4:
             layer = min(self.nvfp4)
             device = self.nvfp4[layer]["gemm1_weights"].device
@@ -1107,10 +1112,10 @@ class FlashInferOps:
 
 
 def build(
-    group, layers: tuple[nn.Module, ...], use_expert_tp: bool = False
+    group, layers: tuple[nn.Module, ...], rows: int, use_expert_tp: bool = False
 ) -> FlashInferOps:
     """The routed expert ops for `layers` (the stock decoder layers), built
-    and warmed up."""
+    and warmed up at `rows` tokens."""
     ops = FlashInferOps()
-    ops.build(group, layers, use_expert_tp=use_expert_tp)
+    ops.build(group, layers, rows, use_expert_tp=use_expert_tp)
     return ops
