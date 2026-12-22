@@ -259,9 +259,6 @@ def build_offloading_config(
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         )
-    replicated_layout = worker_kv_bytes_per_block > 0 and use_replicated_offload_layout(
-        vllm_config, kv_tp_replicas
-    )
 
     canonical_layout = bool(extra_config.get("canonical_layout", False))
 
@@ -335,6 +332,11 @@ def build_offloading_config(
                 parallel_config.world_size == 1
                 or _shared_region_layout_supported(vllm_config)
             )
+        )
+    else:
+        replicated_layout = (
+            worker_kv_bytes_per_block > 0
+            and use_replicated_offload_layout(vllm_config, kv_tp_replicas)
         )
 
     kv_events_config = vllm_config.kv_events_config
