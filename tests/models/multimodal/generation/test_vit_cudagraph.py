@@ -716,42 +716,6 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
 }
 
 
-@pytest.mark.core_model
-def test_molmo2_encoder_cudagraph_budgets(dist_init):
-    import torch
-
-    from vllm.config import ModelConfig, VllmConfig
-    from vllm.model_executor.model_loader.utils import initialize_model
-    from vllm.model_executor.models.molmo2 import Molmo2ForConditionalGeneration
-
-    config = VllmConfig(
-        model_config=ModelConfig(
-            MODEL_CONFIGS["molmo2"].model, trust_remote_code=True, max_model_len=4096
-        )
-    )
-    with torch.device("meta"):
-        model = initialize_model(config)
-    assert isinstance(model, Molmo2ForConditionalGeneration)
-
-    def capacity(budget, batch_size=64):
-        inputs = model.prepare_encoder_cudagraph_capture_inputs(
-            budget, batch_size, 0, torch.device("meta"), torch.bfloat16
-        )
-        return inputs.values["pixel_values"].shape[0]
-
-    # The smallest image has an overview and one tile. The densest
-    # layout packs an overview and eight tiles into 1189 tokens.
-    minimum, _ = model.get_encoder_cudagraph_budget_range(config)
-    assert minimum == 410
-    assert capacity(minimum) == capacity(512) == 2
-    assert capacity(768) == 5
-    assert capacity(1024) == 7
-    assert capacity(1189) == 9
-    # Two 2x2 images need ten crops at exactly 2 * 752 tokens.
-    assert capacity(1504, batch_size=2) == 10
-    assert capacity(4096, batch_size=1) == 9
-
-
 def get_compilation_config(config: VitCudagraphTestConfig):
     return {
         "cudagraph_mm_encoder": True,
@@ -2204,3 +2168,39 @@ def test_eagle2_5_vl_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.mlp1[1].to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.core_model
+def test_molmo2_encoder_cudagraph_budgets(dist_init):
+    import torch
+
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.model_executor.model_loader.utils import initialize_model
+    from vllm.model_executor.models.molmo2 import Molmo2ForConditionalGeneration
+
+    config = VllmConfig(
+        model_config=ModelConfig(
+            MODEL_CONFIGS["molmo2"].model, trust_remote_code=True, max_model_len=4096
+        )
+    )
+    with torch.device("meta"):
+        model = initialize_model(config)
+    assert isinstance(model, Molmo2ForConditionalGeneration)
+
+    def capacity(budget, batch_size=64):
+        inputs = model.prepare_encoder_cudagraph_capture_inputs(
+            budget, batch_size, 0, torch.device("meta"), torch.bfloat16
+        )
+        return inputs.values["pixel_values"].shape[0]
+
+    # The smallest image has an overview and one tile. The densest
+    # layout packs an overview and eight tiles into 1189 tokens.
+    minimum, _ = model.get_encoder_cudagraph_budget_range(config)
+    assert minimum == 410
+    assert capacity(minimum) == capacity(512) == 2
+    assert capacity(768) == 5
+    assert capacity(1024) == 7
+    assert capacity(1189) == 9
+    # Two 2x2 images need ten crops at exactly 2 * 752 tokens.
+    assert capacity(1504, batch_size=2) == 10
+    assert capacity(4096, batch_size=1) == 9
