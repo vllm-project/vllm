@@ -1300,7 +1300,7 @@ class TieringOffloadingManager(OffloadingManager):
         """Whether the request may promote every one of `keys` and the primary
         tier fits them besides the promotions yet to claim a slot. Evictable
         `residents` count too: the claim pins them before it allocates."""
-        if state.req_context.req_id in self._promotion_failed_requests:
+        if keys and state.req_context.req_id in self._promotion_failed_requests:
             return False
         if any(self._promotion_cannot_hit(key) for key in keys):
             return False

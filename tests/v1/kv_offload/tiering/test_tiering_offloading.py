@@ -2881,6 +2881,35 @@ class TestTieringOffloadingManager:
             resident: CacheHitSource.HOST
         }
 
+    def test_failed_request_can_wait_on_a_shared_promotion(self, manager_setup):
+        """A failed request can still use a promotion another request started."""
+        key = to_keys([0])[0]
+        residents = to_keys(range(1, 6))
+        reader = ReqContext(req_id="reader")
+        other = ReqContext(req_id="other")
+        self._start_request()
+        self._start_request(reader)
+        self._start_request(other)
+        self._write_primary(residents, reader)
+        self.secondary_tier1.chunks[key] = True
+
+        # A concurrent load takes all five slots before the promotion claims one.
+        self._commit_promotion([key])
+        positions = positions_for(residents)
+        assert self.manager.commit_hits(residents, positions, reader) is not None
+        self.manager.prepare_load(residents, positions, reader)
+        self._simulate_on_schedule_end()
+        self.manager.complete_load(residents, reader)
+        assert self.manager.lookup(key, _CTX) is LookupResult.MISS
+
+        self._commit_promotion([key], other)
+        assert self.manager.lookup(key, _CTX) is LookupResult.HIT_PENDING
+        pending = self.manager.commit_hits([key], [16], _CTX)
+        assert pending is not None and not pending.readable
+        self._simulate_on_schedule_end()
+        ready = self.manager.commit_hits([key], [16], _CTX)
+        assert ready is not None and ready.readable
+
     def test_commit_promotes_all_or_nothing(self, manager_setup):
         """When the primary tier cannot fit every promotion a commit needs,
         the commit is refused whole: nothing is queued and nothing is pinned,
