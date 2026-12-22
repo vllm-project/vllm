@@ -288,15 +288,8 @@ class SnapshotLayout:
             for gid, group in state_groups.items()
         }
         self.composable = self.hybrid and not self.pending_group_ids
-        # Count nodes in (start, end] intervals of 32 possible checkpoints.
-        self.window_stride = 32 * self.alignment
-        # Two recovery points sharing a window block must be this close.
         # A zero reach does not imply a bounded window.
-        self.window_span = (
-            max(reach + self.block_sizes[g] for g, reach in self.window_reach.items())
-            if self.composable and all(self.window_reach.values())
-            else None
-        )
+        self.bounded_windows = self.composable and all(self.window_reach.values())
 
     def can_resume_with_remote_state(
         self, position: int, group_hits: Sequence[int]
@@ -342,9 +335,6 @@ class SnapshotLayout:
         position: int,
         tables: Sequence[list[KVCacheBlock]],
         states: Mapping[int, KVCacheBlock] | None = None,
-        *,
-        window_counts: Mapping[int, int] | None = None,
-        indexed_through: int | None = None,
     ) -> tuple[list[KVCacheBlock] | None, int]:
         """Return the window or the next position worth trying. Probe the edge
         that rules out the most windows."""
@@ -370,28 +360,7 @@ class SnapshotLayout:
                     block = None
                 if block is None:
                     reach = self.window_reach[gid]
-                    if not reach:
-                        return None, 0
-                    # Inspect one empty interval at a time. Stop at a local
-                    # key or the first block a later window could cover.
-                    stride = self.window_stride
-                    bucket = i * bs // stride
-                    while i + 1 < len(table):
-                        if (
-                            indexed_through is not None
-                            and (i + 1) * bs >= indexed_through
-                        ):
-                            stop = len(table)
-                        elif window_counts is not None and bucket not in window_counts:
-                            bucket += 1
-                            stop = min(len(table), (bucket * stride - reach) // bs)
-                        else:
-                            break
-                        for j in range(i + 1, stop):
-                            if table[j].block_hash is not None:
-                                return None, j * bs + reach
-                            i = j
-                    return None, (i + 1) * bs + reach
+                    return None, (i + 1) * bs + reach if reach else 0
                 window.append(block)
             window.reverse()
             if window is not out:

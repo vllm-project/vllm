@@ -87,12 +87,9 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             pending_group_ids=pending_group_ids,
             tail_groups=tail_groups,
         )
-        if self.layout.composable:
-            for gid, reach in self.layout.window_reach.items():
-                self.single_type_managers[gid].snapshot_window_reach = reach
         self.snapshot_cache = SnapshotCache(self.layout)
-        # Previously checked window positions, valid until a sibling adds a window.
-        self._checked_windows: dict[str, tuple[int, int]] = {}
+        # How far each running request has looked for windows.
+        self._checked_windows: dict[str, int] = {}
         self.block_pool.prefix_cache = self.snapshot_cache
 
     def match(
@@ -139,7 +136,6 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         tables: Sequence[list[KVCacheBlock]] | None = None,
         *,
         final_length: int | None = None,
-        window_gap: tuple[int, int] | None = None,
     ) -> None:
         """Commit complete recovery points from a load, prefill or decode."""
         cache = self.snapshot_cache
@@ -157,21 +153,11 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                 for gid in layout.kv_group_ids
             )
             if layout.composable:
-                previous = self._checked_windows.pop(rid, None)
-                # On free, retained windows can appear behind the cursor.
+                checked = self._checked_windows.pop(rid, 0)
+                # On free, retained or borrowed windows can appear behind it.
                 if final_length is None:
-                    if previous is not None and previous[0] == cache.window_version:
-                        start = max(
-                            start, round_down(min(previous[1], end), layout.alignment)
-                        )
-                    self._checked_windows[rid] = (cache.window_version, end)
-                    # Skip a local gap only where no indexed window can fill it.
-                    if window_gap and start == window_gap[0]:
-                        stop = window_gap[1]
-                        if cache.max_position > start:
-                            stop = min(stop, cache.first_window_start)
-                        if stop > start:
-                            start = round_down(stop, layout.alignment)
+                    start = max(start, round_down(min(checked, end), layout.alignment))
+                    self._checked_windows[rid] = end
             positions = range(start + layout.alignment, end + 1, layout.alignment)
 
         if tables is None:
@@ -192,8 +178,6 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
                     p,
                     tables,
                     checkpoints[p] if checkpoints else None,
-                    window_counts=cache.window_counts if layout.composable else None,
-                    indexed_through=cache.max_position,
                 )
                 if state is None:
                     if next_position > p + layout.alignment:
@@ -240,23 +224,17 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
         prompt_boundaries: tuple[int, int],
     ) -> None:
         rid = request.request_id
-        if self.layout.composable and not self.enable_partial_hash_hits:
+        if (
+            not self.enable_partial_hash_hits
+            and self._checked_windows.get(rid) == num_cacheable_tokens
+        ):
             # No group can publish another full block before the next
-            # scheduler boundary. A sibling can still supply a missing window.
-            checked = self._checked_windows.get(rid)
-            if checked is not None:
-                version, end = checked
-                cache = self.snapshot_cache
-                if end == num_cacheable_tokens and not cache.windows_changed(
-                    version, rid, end
-                ):
-                    if version != cache.window_version:
-                        self._checked_windows[rid] = (cache.window_version, end)
-                    return
-        gap = super()._publish_blocks(request, num_cacheable_tokens, prompt_boundaries)
+            # scheduler boundary.
+            return
+        super()._publish_blocks(request, num_cacheable_tokens, prompt_boundaries)
         if self.layout.pending_group_ids and rid not in self._checkpoints:
             return
-        self._commit_snapshots(request, window_gap=gap)
+        self._commit_snapshots(request)
 
     def _cache_windows_on_free(
         self, request: Request, tables: Sequence[list[KVCacheBlock]], boundary: int
@@ -344,7 +322,7 @@ class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
             sparse_prompt_end=(
                 request.num_prompt_tokens
                 if self.retention_interval == 0
-                and self.layout.window_span is not None
+                and self.layout.bounded_windows
                 and not cache.sub_block
                 and not self.layout.tail_groups
                 and not self.block_pool.num_hash_lookahead_tokens

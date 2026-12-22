@@ -1244,38 +1244,6 @@ def test_sparse_prefill_can_borrow_an_earlier_sibling_window():
     check_cache(_cache(scheduler), quiescent=True)
 
 
-def test_window_gap_skips_only_unindexed_blocks():
-    scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=512)
-    cache = _cache(scheduler)
-    version = cache.window_version
-    end = 2 * cache.layout.window_stride
-    tokens = list(range(end + 5 * BS))
-    a = _request([1] * (end + 1))
-    _run(scheduler, a, _request(tokens[: end + 1]))
-    assert not cache.windows_changed(version, "other", BS)
-    assert cache.windows_changed(version, "other", end - BS)
-
-    # Evicting one branch must not hide the other window at the same depth.
-    first = cache.nodes[cache.layout.key(a.block_hashes, end)]
-    assert first.state
-    scheduler.kv_cache_manager.evict_blocks({first.state[0].block_id})
-    tables = [[], [cache.pool.null_block] * (len(tokens) // BS)]
-    hashes = _request(tokens).block_hashes
-
-    def probe(position):
-        return cache.layout.window_at(
-            hashes,
-            position,
-            tables,
-            window_counts=cache.window_counts,
-            indexed_through=cache.max_position,
-        )
-
-    assert BS < probe(BS)[1] <= end
-    assert probe(end)[0] is not None
-    assert probe(end + BS)[1] > len(tokens)
-
-
 @pytest.mark.parametrize("lazy", [False, True])
 def test_cpu_offload_restores_snapshot(lazy):
     from tests.v1.simple_kv_offload.test_scheduler import simulate_store_completion

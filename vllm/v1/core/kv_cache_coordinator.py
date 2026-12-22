@@ -378,22 +378,16 @@ class KVCacheCoordinator(ABC):
         request: Request,
         num_cacheable_tokens: int,
         prompt_boundaries: tuple[int, int],
-    ) -> tuple[int, int] | None:
-        """Publish group hashes and return a gap from any required window."""
-        gap = None
+    ) -> None:
         for manager in self.single_type_managers:
             if not manager.enable_caching:
                 continue
-            skipped = manager.cache_blocks(
+            manager.cache_blocks(
                 request,
                 num_cacheable_tokens,
                 retention_interval=self.retention_interval,
                 replay_boundaries=prompt_boundaries,
             )
-            # A single missing group rules out a complete local window.
-            if skipped is not None:
-                gap = skipped
-        return gap
 
     def emit_cached_block_events(
         self,
