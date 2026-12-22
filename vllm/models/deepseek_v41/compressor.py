@@ -187,14 +187,10 @@ class CompressorMetadataBuilder(AttentionMetadataBuilder):
         speculative decoding, retain a full ring so rejected tokens can roll back.
         """
         num_tokens = metadata.slot_mapping.numel()
-        # The eager batch's segment bound is shared by all ranks.
+        num_rows = min(num_tokens, 2 * self.vllm_config.scheduler_config.max_num_seqs)
         if pcp_max_num_segments is not None:
-            num_rows = max(1, pcp_max_num_segments)
-            assert num_reqs <= num_rows <= num_tokens
-        else:
-            num_rows = min(
-                num_tokens, 2 * self.vllm_config.scheduler_config.max_num_seqs
-            )
+            assert num_reqs <= pcp_max_num_segments <= num_rows
+            num_rows = pcp_max_num_segments
         num_reqs = min(num_reqs, num_rows)
         query_start_loc = metadata.query_start_loc.long()
         starts = query_start_loc[:num_reqs].clamp(max=num_tokens - 1)
