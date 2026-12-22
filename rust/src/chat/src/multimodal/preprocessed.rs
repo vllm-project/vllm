@@ -208,6 +208,7 @@ fn same_batching(left: &MmField, right: &MmField) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::BTreeMap;
 
     use vllm_engine_core_client::protocol::multimodal::{
@@ -336,8 +337,9 @@ mod tests {
         ];
         for (case, mut features) in cases {
             let error = validate_features(&mut features, 4).unwrap_err();
-            assert!(
-                matches!(error, Error::InvalidPreprocessedMultimodal { .. }),
+            assert_matches!(
+                error,
+                Error::InvalidPreprocessedMultimodal { .. },
                 "{case}: {error:?}"
             );
         }

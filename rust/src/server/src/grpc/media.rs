@@ -433,6 +433,7 @@ fn has_url_authority_prefix(body: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::BTreeMap;
 
     use super::super::convert::json_to_proto_struct;
@@ -629,10 +630,10 @@ mod tests {
         let RawMedia::Unexpanded(parts) = from_proto(vec![media], None).unwrap().raw else {
             panic!("a raw data URI should be unexpanded");
         };
-        assert!(matches!(
+        assert_matches!(
             parts.as_slice(),
             [MediaContentPart::ImageUrl { url, .. }] if **url == uri
-        ));
+        );
     }
 
     fn video(source: pb::media_item::Source) -> pb::MediaItem {

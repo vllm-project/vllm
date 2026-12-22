@@ -814,6 +814,7 @@ pub(super) fn to_template_tools(tools: &[ChatTool]) -> Vec<TemplateTool> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::collections::HashMap;
 
     use expect_test::expect;
@@ -1239,10 +1240,7 @@ mod tests {
         .render(&video_request())
         .unwrap_err();
 
-        assert!(matches!(
-            error,
-            Error::UnsupportedMultimodalContent("video_url")
-        ));
+        assert_matches!(error, Error::UnsupportedMultimodalContent("video_url"));
     }
 
     #[test]
@@ -1381,7 +1379,7 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(matches!(error, Error::InvalidContinueFinalMessage { .. }));
+        assert_matches!(error, Error::InvalidContinueFinalMessage { .. });
         assert_eq!(
             error.kind(),
             ErrorKind::invalid_param("continue_final_message")
@@ -1398,8 +1396,9 @@ mod tests {
         )
         .unwrap_err();
 
-        assert!(
-            matches!(&error, Error::ChatTemplateRender { message } if message == "No user query found in messages."),
+        assert_matches!(
+            &error,
+            Error::ChatTemplateRender { message } if message == "No user query found in messages.",
             "expected an exception thrown by the template, got: {error:?}"
         );
         assert!(error.kind().is_invalid_request());
@@ -1783,7 +1782,7 @@ mod tests {
         .unwrap();
 
         let error = renderer.render(&request).unwrap_err();
-        assert!(matches!(error, Error::UntrustedRequestChatTemplate));
+        assert_matches!(error, Error::UntrustedRequestChatTemplate);
         assert!(error.kind().is_invalid_request());
 
         request.chat_options.chat_template = None;
@@ -1803,13 +1802,14 @@ mod tests {
 
         let error = render(None, &request).unwrap_err();
 
-        assert!(
-            matches!(error, Error::InvalidRequestChatTemplate { .. }),
+        assert_matches!(
+            error,
+            Error::InvalidRequestChatTemplate { .. },
             "expected an invalid request template, got: {error:?}"
         );
         assert_eq!(error.kind(), ErrorKind::invalid_param("chat_template"));
         let error = render(Some("{% if %}"), &sample_request(vec![])).unwrap_err();
-        assert!(matches!(error, Error::ChatTemplate(_)));
+        assert_matches!(error, Error::ChatTemplate(_));
         assert_eq!(error.kind(), ErrorKind::Internal);
     }
 
@@ -1825,10 +1825,7 @@ mod tests {
         let request_error = render(None, &request).unwrap_err();
 
         for error in [model_error, request_error] {
-            assert!(
-                matches!(error, Error::ChatTemplateRender { .. }),
-                "{error:?}"
-            );
+            assert_matches!(error, Error::ChatTemplateRender { .. }, "{error:?}");
             assert_eq!(error.kind(), ErrorKind::invalid_request(), "{error:?}");
         }
     }
@@ -1863,7 +1860,7 @@ mod tests {
         let request = sample_request(vec![ChatMessage::text(ChatRole::User, "hello")]);
         let error = render(None, &request).unwrap_err();
 
-        assert!(matches!(error, Error::MissingChatTemplate));
+        assert_matches!(error, Error::MissingChatTemplate);
     }
 
     #[test]

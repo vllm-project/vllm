@@ -1729,6 +1729,7 @@ impl TokenResolver for TokenizerResolver {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::fs;
     use std::sync::Arc;
 
@@ -2369,18 +2370,18 @@ mod tests {
         let data = feature.data.as_ref().unwrap();
         // The 1x1 image is upscaled to the 1024-patch minimum grid of 16px
         // patches; the 2x2 pixel shuffle turns them into 256 feature tokens.
-        assert!(matches!(
+        assert_matches!(
             data["pixel_values_flat"].data.as_ref(),
             Some(MmKwargValue::Tensor(tensor)) if tensor.shape == [1024, 3 * 16 * 16]
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             data["imgs_sizes"].data.as_ref(),
             Some(MmKwargValue::List(size)) if size.len() == 2
-        ));
-        assert!(matches!(
+        );
+        assert_matches!(
             data["num_tokens_per_image"].data.as_ref(),
             Some(MmKwargValue::Int(256))
-        ));
+        );
     }
 
     /// Llama 4 keeps no image field on the CPU, so the CPU subset of its
@@ -3327,10 +3328,10 @@ mod tests {
         let spec = ResolvedMultimodalSpec::new(raw, Modality::Image);
 
         assert_eq!(spec.primary_key(), "patches");
-        assert!(matches!(
+        assert_matches!(
             spec.field_layout_for("patches"),
             Some(FieldLayout::Flat { sizes_key }) if sizes_key == "patches_per_image"
-        ));
+        );
     }
 
     fn deepseek_v41_info() -> MultimodalModelInfo {
@@ -3833,7 +3834,7 @@ mod tests {
         // because the engine runs with `mm_device_do_normalize=False` (an
         // IdentityInputNorm pass-through).
         let pixels = &data["pixel_values"];
-        assert!(matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu));
+        assert_matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu);
         let Some(MmKwargValue::Tensor(pixel_values)) = pixels.data.as_ref() else {
             panic!("pixel_values should be a tensor");
         };
@@ -3857,7 +3858,7 @@ mod tests {
                 .all(|&bytes| (min..=max).contains(&f32::from_ne_bytes(bytes)))
         );
         let grid = &data["image_grid_thw"];
-        assert!(matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu));
+        assert_matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu);
         let Some(MmKwargValue::Tensor(grid_tensor)) = grid.data.as_ref() else {
             panic!("image_grid_thw should be a tensor");
         };
@@ -3869,7 +3870,7 @@ mod tests {
         // The flat primary's per-item slicing sizes ride along as a
         // keep-on-CPU companion tensor the engine ignores.
         let counts = &data["image_patch_counts"];
-        assert!(matches!(&counts.field, MmField::Batched(field) if field.keep_on_cpu));
+        assert_matches!(&counts.field, MmField::Batched(field) if field.keep_on_cpu);
     }
 
     /// Render a HY4-VL replacement compactly: stamp-text bytes (ids in the
@@ -3988,7 +3989,7 @@ mod tests {
         assert_eq!(prepared.items.len(), 1);
         let item = &prepared.items[0];
         let pixels = &item.data["pixel_values_videos"];
-        assert!(matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu));
+        assert_matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu);
         let Some(MmKwargValue::Tensor(pixel_values)) = pixels.data.as_ref() else {
             panic!("pixel_values_videos should be a tensor");
         };
@@ -3996,7 +3997,7 @@ mod tests {
         assert_eq!(pixel_values.shape, [2 * 32 * 32, 3 * 16 * 16]);
 
         let grid = &item.data["video_grid_thw"];
-        assert!(matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu));
+        assert_matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu);
         let Some(MmKwargValue::Tensor(grid_tensor)) = grid.data.as_ref() else {
             panic!("video_grid_thw should be a tensor");
         };
@@ -4009,7 +4010,7 @@ mod tests {
         // One f32 timestamp per merged frame, shipped flat and kept on CPU
         // like the reference's `flat_from_sizes` field config.
         let timestamps = &item.data["video_timestamps"];
-        assert!(matches!(&timestamps.field, MmField::Flat(field) if field.keep_on_cpu));
+        assert_matches!(&timestamps.field, MmField::Flat(field) if field.keep_on_cpu);
         let Some(MmKwargValue::Tensor(timestamp_tensor)) = timestamps.data.as_ref() else {
             panic!("video_timestamps should be a tensor");
         };
@@ -4020,8 +4021,9 @@ mod tests {
         );
 
         for key in ["video_patch_counts", "video_timestamp_counts"] {
-            assert!(
-                matches!(&item.data[key].field, MmField::Batched(field) if field.keep_on_cpu),
+            assert_matches!(
+                &item.data[key].field,
+                MmField::Batched(field) if field.keep_on_cpu,
                 "{key}"
             );
         }

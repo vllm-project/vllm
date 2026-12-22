@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use std::assert_matches;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -3409,7 +3410,7 @@ fn frontend_args_json_rejects_unsupported_fields() {
     .unwrap()
     .read_args_json()
     .unwrap_err();
-    assert!(matches!(error, ArgsJsonError::Rejected(_)), "{error:?}");
+    assert_matches!(error, ArgsJsonError::Rejected(_), "{error:?}");
 
     expect!["--tool-server: argument is not implemented in Rust frontend yet"]
         .assert_eq(&error.to_string());
@@ -3860,7 +3861,7 @@ fn frontend_args_json_rejects_malformed_json() {
     .unwrap()
     .read_args_json()
     .unwrap_err();
-    assert!(matches!(error, ArgsJsonError::Malformed(_)), "{error:?}");
+    assert_matches!(error, ArgsJsonError::Malformed(_), "{error:?}");
 
     expect!["the Python launcher passed `--args-json` the Rust frontend cannot read, which is a vLLM bug: invalid JSON: EOF while parsing an object at line 1 column 30"]
     .assert_eq(&error.to_string());

@@ -361,6 +361,8 @@ pub struct OutputTokensDetails {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use serde_json::json;
 
     use super::*;
@@ -402,10 +404,7 @@ mod tests {
             "type": "choice", "instructions": "Pick", "choices": [{"value": true}, {"value": "x"}],
         }))
         .unwrap();
-        assert!(matches!(
-            question,
-            DecisionQuestion::Choice { name: None, .. }
-        ));
+        assert_matches!(question, DecisionQuestion::Choice { name: None, .. });
         question.check_limits().unwrap();
 
         let error = parse(json!({"type": "predicate", "instructions": "Q", "name": null}));

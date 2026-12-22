@@ -657,6 +657,8 @@ fn malformed<T>() -> ModalResult<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use expect_test::expect;
     use serde_json::{Value, json};
     use thiserror_ext::AsReport;
@@ -1088,7 +1090,7 @@ mod tests {
 
         assert_eq!(output.events.len(), 2);
         assert_eq!(output.normal_text(), "Let me check. ");
-        assert!(matches!(output.events[0], ToolParserEvent::Text(_)));
+        assert_matches!(output.events[0], ToolParserEvent::Text(_));
         let ToolParserEvent::ToolCall(call) = &output.events[1] else {
             panic!("expected tool-call event");
         };

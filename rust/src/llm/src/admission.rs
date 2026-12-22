@@ -129,6 +129,8 @@ impl Drop for AdmissionGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn with_limits(
@@ -178,9 +180,9 @@ mod tests {
     fn request_limit_counts_every_sample() {
         let admission = with_limits(Some(3), None);
         let first = admission.admit(2, 1).unwrap();
-        assert!(matches!(admission.admit(2, 1), Err(Error::QueueFull)));
+        assert_matches!(admission.admit(2, 1), Err(Error::QueueFull));
         let second = admission.admit(1, 1).unwrap();
-        assert!(matches!(admission.admit(1, 1), Err(Error::QueueFull)));
+        assert_matches!(admission.admit(1, 1), Err(Error::QueueFull));
         assert_eq!(counts(&admission), (3, 3));
         // A rejection counts once, whatever its number of samples.
         assert_eq!(rejections(&admission), (2, 0));
@@ -197,10 +199,7 @@ mod tests {
         // Below the limit, a request is admitted even if its own prompt
         // takes the backlog past it.
         let second = admission.admit(1, 6).unwrap();
-        assert!(matches!(
-            admission.admit(1, 1),
-            Err(Error::PrefillBacklogFull)
-        ));
+        assert_matches!(admission.admit(1, 1), Err(Error::PrefillBacklogFull));
         // A rejection takes no request slot.
         assert_eq!(counts(&admission), (2, 12));
         assert_eq!(rejections(&admission), (0, 1));
