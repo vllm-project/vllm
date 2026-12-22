@@ -134,7 +134,9 @@ def _split_tensor_dict(
             metadata_list.append(
                 (key, TensorMetadata(device, value.dtype, value.size()))
             )
-            tensor_list.append(value)
+            # Receivers allocate contiguous tensors from shape-only metadata.
+            # Transmit values in logical order even for transposed or sliced views.
+            tensor_list.append(value.contiguous())
         else:
             metadata_list.append((key, value))
     return metadata_list, tensor_list

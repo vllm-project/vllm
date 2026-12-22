@@ -202,6 +202,8 @@ def broadcast_tensor_dict_test_worker(
         "e": {"a": 1, "b": 2},
         # empty tensor
         "f": torch.tensor([], dtype=torch.float32, device=device),
+        "transposed": torch.arange(12, device=device).view(3, 4).t(),
+        "sliced": torch.arange(16, device=device).view(4, 4)[:, ::2],
     }
 
     if (rank % tp_size) == 0:
@@ -215,6 +217,8 @@ def broadcast_tensor_dict_test_worker(
         assert recv_dict["d"] == test_dict["d"]
         assert recv_dict["e"] == test_dict["e"]
         torch.testing.assert_close(recv_dict["f"], test_dict["f"])
+        for key in ("transposed", "sliced"):
+            torch.testing.assert_close(recv_dict[key], test_dict[key])
 
 
 @ray.remote(num_gpus=1, max_calls=1)
@@ -240,6 +244,8 @@ def send_recv_tensor_dict_test_worker(
         "e": {"a": 1, "b": 2},
         # empty tensor
         "f": torch.tensor([], dtype=torch.float32, device=device),
+        "transposed": torch.arange(12, device=device).view(3, 4).t(),
+        "sliced": torch.arange(16, device=device).view(4, 4)[:, ::2],
     }
 
     if not get_pp_group().is_first_rank:
@@ -257,6 +263,8 @@ def send_recv_tensor_dict_test_worker(
         assert recv_dict["d"] == test_dict["d"]
         assert recv_dict["e"] == test_dict["e"]
         torch.testing.assert_close(recv_dict["f"], test_dict["f"])
+        for key in ("transposed", "sliced"):
+            torch.testing.assert_close(recv_dict[key], test_dict[key])
 
 
 @ray.remote(num_gpus=1, max_calls=1)
