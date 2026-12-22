@@ -829,27 +829,26 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
     assert torch.equal(graph_out, out) and torch.equal(graph_pool, pool)
 
 
-# Off-cadence checkpoints exercise two kernel calls. The final two cases
-# hit cuDNN's chain threshold and use one call with the after-block series.
 @pytest.mark.parametrize(
-    "lengths,offsets,cache_dtype",
+    "lengths,offsets,phase_ordered,cache_dtype",
     [
-        ((300,), (100,), torch.float32),
-        ((300,), (100,), torch.float16),
-        ((200, 300, 150), (100, 0, 70), torch.float32),
-        ((200, 300, 150), (100, 0, 70), torch.float16),
-        ((90, 260), (0, 130), torch.float32),
-        ((2100, 2304, 2048), (1024, 0, 1984), torch.float32),
-        ((2100, 2304, 2048), (1024, 0, 1984), torch.float16),
+        ((300,), (100,), False, torch.float32),
+        ((300,), (100,), False, torch.float16),
+        ((200, 300, 150), (100, 0, 70), False, torch.float32),
+        ((200, 300, 150), (100, 0, 70), False, torch.float16),
+        ((90, 260), (0, 130), False, torch.float32),
+        ((200, 300, 150), (100, 0, 70), True, torch.float32),
+        ((200, 300, 150), (100, 0, 70), True, torch.float16),
+        # Aligned checkpoints on rows too short for a cuDNN chain.
+        ((200, 300, 150), (128, 0, 64), True, torch.float32),
+        ((2100, 2304, 2048), (1024, 0, 1984), False, torch.float32),
+        ((2100, 2304, 2048), (1024, 0, 1984), False, torch.float16),
     ],
 )
-def test_split_prefill_matches_two_passes(lengths, offsets, cache_dtype):
-    """A prefill with internal checkpoints in one forward: the recurrence cut
-    at each checkpoint gives the outputs, final states and published
-    checkpoints (conv window and state) of the two passes the scheduler runs
-    without internal checkpoints, bit for bit as two calls. The series is
-    another plan, so its outputs and states match within the prefill
-    kernel's tolerance."""
+def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered, cache_dtype):
+    """Match an FP32 two-pass reference, including exported checkpoints.
+    The two calls must match exactly. The whole-row path uses a different
+    cuDNN plan, so we apply the prefill kernel's tolerance there."""
     mixer = _mixer(4, num_householder=3)
     device = mixer.A_log.device
     torch.manual_seed(sum(offsets))
@@ -928,8 +927,21 @@ def test_split_prefill_matches_two_passes(lengths, offsets, cache_dtype):
     expected_ssm = expected_ssm.to(cache_dtype)
 
     split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
-    series = all(o % gdp_series.CADENCE_TOKENS == 0 for o in offsets)
-    assert split is not None and (split.series_rows is not None) == series
+    on_cadence = all(o % gdp_series.CADENCE_TOKENS == 0 for o in offsets)
+    assert split is not None and (split.series_rows is not None) == on_cadence
+    # The whole-row series call takes the split only where cuDNN chains it.
+    series = on_cadence and gdp_series.chains(rows, tokens, heads, n, device)
+    if phase_ordered:
+        assert mixer._phase_ordered_split(split, rows, tokens, heads) is split
+        assert split.phase_rows is not None
+        ordered = []
+        for tensor in (q, k, v, g, beta):
+            output = tensor.new_full(
+                (split.num_phase_rows, *tensor.shape[1:]), float("nan")
+            )
+            output[split.phase_rows] = tensor
+            ordered.append(output)
+        q, k, v, g, beta = ordered
     counts = dict(gdp_series._COUNTS)
     actual_ssm, actual_conv = ssm.clone(), conv.clone()
     actual_out = mixer._split_prefill(
@@ -947,9 +959,10 @@ def test_split_prefill_matches_two_passes(lengths, offsets, cache_dtype):
         state_indices=slots,
         query_start_loc=cu_seqlens,
         out=None,
+        phase_ordered=phase_ordered,
     )
     # The path the split took, by the series' own count.
-    kind = "series" if series else "off_cadence"
+    kind = "series" if series else ("no_chain" if on_cadence else "off_cadence")
     after = dict(gdp_series._COUNTS)
     assert after == {**counts, kind: counts[kind] + 1}, after
     if series:
