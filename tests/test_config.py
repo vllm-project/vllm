@@ -1627,6 +1627,15 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("DeepseekV32MTPModel", "rocm", True),
         ("GlmMoeDsaForCausalLM", "cuda", True),
         ("GlmMoeDsaForCausalLM", "rocm", True),
+        ("BailingMoeV3ForCausalLM", "cuda", True),
+        ("BailingMoeV3ForCausalLM", "rocm", True),
+        ("BailingMoeV3ForCausalLM", "cpu", False),
+        ("BailingMoeV3VLForConditionalGeneration", "cuda", True),
+        ("BailingMoeV3VLForConditionalGeneration", "rocm", True),
+        ("BailingMoeV3VLForConditionalGeneration", "cpu", False),
+        ("BailingMoeV3MTPModel", "cuda", True),
+        ("BailingMoeV3MTPModel", "rocm", True),
+        ("BailingMoeV3MTPModel", "cpu", False),
         ("Glm5NextForCausalLM", "cuda", True),
         ("Glm5NextForConditionalGeneration", "cuda", True),
         ("Glm5NextMTPModel", "cuda", True),
@@ -1639,7 +1648,7 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("Qwen4ExpMTP", "cuda", True),
         ("Qwen4ExpMTP", "rocm", True),
         ("Qwen3_5ForConditionalGeneration", "rocm", True),
-        # CPU captures no CUDA graphs; BCG would only disable torch.compile.
+        # CPU captures no CUDA graphs; BCG only disables torch.compile.
         ("DeepseekV32ForCausalLM", "cpu", False),
         ("Qwen4ExpForCausalLM", "cpu", False),
         ("Qwen4MoeForConditionalGeneration", "cpu", False),
@@ -5609,6 +5618,10 @@ def test_scheduler_config_init():
     with pytest.raises(AttributeError):
         # InitVar does not become an attribute
         print(SchedulerConfig.default_factory().max_model_len)
+
+
+def test_prefill_progress_is_off_by_default():
+    assert SchedulerConfig.default_factory().enable_prefill_progress is False
 
 
 def test_eplb_num_redundant_experts_default():

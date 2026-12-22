@@ -346,6 +346,10 @@ class Worker(WorkerBase):
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
+
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -413,6 +417,9 @@ class Worker(WorkerBase):
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
         # Connectors are created after the communicators, so release them first.
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_prepare()
@@ -702,6 +709,17 @@ class Worker(WorkerBase):
             ):
                 yield
 
+        # Fingerprint before loading: model init and process_weights_after_loading
+        # may mutate cache_config or hf_config.quantization_config.
+        if (
+            not load_dummy_weights
+            and self.vllm_config.model_share_config is not None
+            and self.vllm_config.model_share_config.export
+        ):
+            self.model_share_engine = ModelShareEngine.from_config(
+                self.vllm_config, export=True
+            )
+
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model(
                 load_dummy_weights=load_dummy_weights,
@@ -749,14 +767,7 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
             )
 
-        if (
-            not load_dummy_weights
-            and self.vllm_config.model_share_config is not None
-            and self.vllm_config.model_share_config.export
-        ):
-            self.model_share_engine = ModelShareEngine.from_config(
-                self.vllm_config, export=True
-            )
+        if self.model_share_engine is not None and not load_dummy_weights:
             self.model_share_engine.share(self.model_runner.get_model())
 
         # Preserve parallel weight loading, then use serving's thread count
