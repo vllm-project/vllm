@@ -983,15 +983,12 @@ class IsaacForConditionalGeneration(
             else config
         )
 
-        rp = getattr(target_cfg, "rope_parameters", None)
-        if rp is None and target_cfg is config:
-            rp = getattr(config, "_rope_scaling", None)
-
         patch_rope_parameters(target_cfg)
         rope_parameters = target_cfg.rope_parameters
         rope_parameters["mrope_section"] = calculated_mrope_section
-        if rp is not None and "mrope_interleaved" in rp:
-            rope_parameters.setdefault("mrope_interleaved", rp["mrope_interleaved"])
+        # IsaacRotaryEmbedding._combine_axes uses contiguous T/H/W sections
+        # even when the checkpoint advertises interleaved M-RoPE.
+        rope_parameters.pop("mrope_interleaved", None)
         target_cfg.rope_parameters = rope_parameters
 
         with self._mark_language_model(vllm_config):
