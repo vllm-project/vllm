@@ -1158,15 +1158,20 @@ def test_attention_dispatch_is_required():
         Base._get_attn_cls(model, 0)
 
 
-def test_indexed_attention_without_mla_is_rejected():
+@pytest.mark.parametrize(
+    "is_mla, reason", [(True, "did not fuse"), (False, "no MLA backend")]
+)
+def test_indexed_attention_without_mla_is_rejected(is_mla: bool, reason: str):
     """Full attention would be silently wrong past the top-k."""
+    arch_config = SimpleNamespace(is_deepseek_mla=is_mla)
     model = SimpleNamespace(
+        model_config=SimpleNamespace(model_arch_config=[arch_config]),
         text_config=SimpleNamespace(layer_types=["indexed_attention"]),
         attention_fusers={0: ("attn", SimpleNamespace(source_cls="Attention"))},
         fusers={"attn": []},
         _is_bidirectional=False,
     )
-    with pytest.raises(ValueError, match="only supports with MLA"):
+    with pytest.raises(ValueError, match=reason):
         Base._get_attn_cls(model, 0)
 
 

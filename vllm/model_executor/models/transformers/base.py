@@ -1024,13 +1024,18 @@ class Base(
         attn_prefix, attn_fuser = self.attention_fusers[layer_idx]
         if any(isinstance(fuser, MLAFuser) for fuser in self.fusers[attn_prefix]):
             return MLAAttention
+        arch_config = self.model_config.model_arch_config[layer_idx]
         if layer_type == "indexed_attention":
+            reason = (
+                "did not fuse as MLA"
+                if arch_config.is_deepseek_mla
+                else "is not MLA, or no MLA backend supports its dimensions"
+            )
             raise ValueError(
                 f"Layer {layer_idx} uses `{layer_type}`, which the Transformers "
                 "modeling backend only supports with MLA, but "
-                f"{attn_fuser.source_cls} did not fuse as MLA."
+                f"{attn_fuser.source_cls} {reason}."
             )
-        arch_config = self.model_config.model_arch_config[layer_idx]
         if self.model_config.use_mla and arch_config.is_deepseek_mla:
             logger.warning_once(
                 "This model uses MLA but `MLAFuser` failed to match and/or fuse %s. "
