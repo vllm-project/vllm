@@ -51,8 +51,12 @@ MI300X = "AMD_Instinct_MI300X"
 @pytest.fixture(autouse=True)
 def gfx950(monkeypatch):
     """The cases describe a gfx950 deployment wherever the file runs, unless
-    they pick another GPU themselves (`_gpu`)."""
+    they pick another GPU themselves (`_gpu`). `launch_arch` answers once a
+    process: every case starts and ends without its answer."""
     monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: 4)
+    guards.launch_arch.cache_clear()
+    yield
+    guards.launch_arch.cache_clear()
 
 
 def _gpu(monkeypatch, cdna, names=(MI300X,) * 4, cus=304, target=None, assigned=None):
@@ -85,6 +89,7 @@ def _gpu(monkeypatch, cdna, names=(MI300X,) * 4, cus=304, target=None, assigned=
         "vllm.models.deepseek_v41.amd.mono.common.arch.target_arch",
         lambda: target or {3: "gfx942", 4: "gfx950"}.get(cdna, "gfx90a"),
     )
+    guards.launch_arch.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -110,6 +115,19 @@ def test_launch_runs_on_gfx950_and_on_mi300x_only(monkeypatch, cdna, names, arch
     assert guards.launch_arch() == arch
 
 
+def test_launch_arch_names_the_gpus_once_a_process(monkeypatch):
+    """Every layer's checks ask `launch_arch`; the GPUs are named for the
+    first call only."""
+    calls = []
+    _gpu(monkeypatch, 3)
+    name = current_platform.get_device_name
+    monkeypatch.setattr(
+        current_platform, "get_device_name", lambda i=0: calls.append(i) or name(i)
+    )
+    assert [guards.launch_arch() for _ in range(116)] == ["gfx942"] * 116
+    assert calls == [0, 1, 2, 3]
+
+
 @pytest.mark.parametrize(
     "assigned, arch",
     [
@@ -129,13 +147,15 @@ def test_gfx942_judges_the_gpus_the_deployment_is_given(monkeypatch, assigned, a
     assert guards.launch_arch() == arch
 
 
-def test_gfx942_is_not_assumed_when_the_gpus_cannot_be_named(monkeypatch):
+def test_gfx942_is_not_assumed_when_the_gpus_cannot_be_named(monkeypatch, caplog_vllm):
     def fails(index=0):
         raise RuntimeError("amdsmi")
 
     _gpu(monkeypatch, 3)
     monkeypatch.setattr(current_platform, "get_device_name", fails)
     assert guards.launch_arch() is None
+    assert "cannot name this deployment's 4 GPU(s)" in caplog_vllm.text
+    assert "amdsmi" in caplog_vllm.text
     reasons = guards.model_refusals(SimpleNamespace(layers=[]), DECODE_CONFIG)
     assert any("requires AMD_Instinct_MI300X GPUs" in reason for reason in reasons)
 

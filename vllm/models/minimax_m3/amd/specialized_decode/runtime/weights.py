@@ -4,16 +4,20 @@
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from enum import Enum
 
 import torch
 
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
 from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
 
 HIDDEN = 6144
 QKV_ROWS = 2560
@@ -29,9 +33,12 @@ GFX942_COPY_LAYOUT = "aiter-mxfp4-shuffle16x16+e8m0-shuffle/no-negative-zero"
 GFX942_DEVICE = "AMD_Instinct_MI300X"
 
 
+@functools.cache
 def launch_arch() -> str | None:
     """The architecture the FFN launch runs on here: gfx950 (CDNA4), gfx942
-    when every GPU the process is given is an MI300X (CDNA3), else None."""
+    when every GPU the process is given is an MI300X (CDNA3), else None.
+    Asked once a process (every layer's checks call it), as
+    `deepseek_v41`'s `plan.one_cta_a_cu`, whose GPU naming this follows."""
     if not current_platform.is_rocm():
         return None
     from vllm.platforms.interface import get_assigned_physical_gpu_ids
@@ -50,7 +57,14 @@ def launch_arch() -> str | None:
     count = current_platform.device_count() if assigned is None else len(assigned)
     try:
         names = {current_platform.get_device_name(i) for i in range(count)}
-    except Exception:
+    except Exception as err:
+        logger.warning(
+            "MiniMax-M3 --monokernel: cannot name this deployment's %d GPU(s) "
+            "(%r); not treating them as %s",
+            count,
+            err,
+            GFX942_DEVICE,
+        )
         return None
     return "gfx942" if names == {GFX942_DEVICE} else None
 
