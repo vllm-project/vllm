@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend import (
     MemoryRegion,
     RangeRequest,
@@ -140,12 +141,15 @@ def engine(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "tent", fake_tent_module())
 
 
-def make_backend(timeout: float = 5.0) -> TentTransferBackend:
+def make_backend(
+    timeout: float = 5.0, max_cached_segments: int = 1024
+) -> TentTransferBackend:
     return TentTransferBackend(
         hostname="127.0.0.1",
         protocol="tcp",
         device_name="",
         transfer_timeout_s=timeout,
+        max_cached_segments=max_cached_segments,
     )
 
 
@@ -577,9 +581,11 @@ def test_factory_builds_tent_backend(engine) -> None:
         hostname="127.0.0.1",
         protocol="tcp",
         device_name="",
+        max_cached_segments=3,
     )
     assert isinstance(backend, TentTransferBackend)
     assert backend.rpc_port == 15012
+    assert backend._max_cached_segments == 3
 
 
 @pytest.mark.parametrize(
@@ -644,6 +650,74 @@ def test_max_cached_segments_validation(engine) -> None:
                 device_name="",
                 max_cached_segments=bad_limit,  # type: ignore[arg-type]
             )
+
+
+def test_invalidation_of_other_peer_does_not_stale_open(monkeypatch) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowOpenEngine(Engine):
+        def open_segment(self, peer: str) -> Segment:
+            segment = super().open_segment(peer)
+            if peer == "peer-a":
+                entered.set()
+                assert release.wait(timeout=2.0)
+            return segment
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(SlowOpenEngine))
+    backend = make_backend()
+    backend._engine.statuses = [Status.COMPLETED] * 2
+    backend.transfer("peer-b", TransferOp.WRITE, two_ranges())
+    errors: list[Exception] = []
+
+    def run() -> None:
+        try:
+            backend.transfer("peer-a", TransferOp.WRITE, two_ranges())
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert entered.wait(timeout=2.0)
+    backend.invalidate_peer("peer-b")
+    release.set()
+    thread.join(timeout=2.0)
+    assert errors == []
+    assert "peer-a" in backend._segments
+
+
+def test_close_failure_keeps_peer_closing_barrier(monkeypatch) -> None:
+    class FlakyCloseEngine(Engine):
+        fail_close = True
+
+        def close_segment(self, segment: Segment) -> None:
+            if self.fail_close:
+                raise RuntimeError("close failed")
+            super().close_segment(segment)
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(FlakyCloseEngine))
+    backend = make_backend()
+    backend._engine.statuses = [Status.COMPLETED] * 2
+    backend.transfer("peer", TransferOp.WRITE, two_ranges())
+    backend.invalidate_peer("peer")
+    assert "peer" in backend._closing_peers
+    with pytest.raises(RuntimeError, match="close"):
+        backend.transfer("peer", TransferOp.WRITE, two_ranges())
+    backend._engine.fail_close = False
+    backend.shutdown()
+    assert backend._engine.closed == ["peer"]
+
+
+def test_pinned_quarantine_is_bounded(engine) -> None:
+    backend = make_backend(max_cached_segments=1)
+    backend._engine.submit_error = RuntimeError(
+        "waitTransfer timed out after 5000 ms; do not reuse them"
+    )
+    with pytest.raises(RuntimeError, match="do not reuse"):
+        backend.transfer("peer-1", TransferOp.WRITE, two_ranges())
+    with pytest.raises(RuntimeError, match="max_cached_segments"):
+        backend.transfer("peer-2", TransferOp.WRITE, two_ranges())
+    assert backend._engine.opened == ["peer-1"]
 
 
 def test_failed_open_segment_releases_open_lock_and_allows_retry(monkeypatch) -> None:

@@ -22,6 +22,7 @@ import zmq
 import zmq.asyncio
 from huggingface_hub.utils import httpx
 from numpy.typing import NDArray
+
 from vllm import envs
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
@@ -1777,7 +1778,6 @@ class MooncakeConnectorWorker:
             OrderedDict()
         )
         self._peer_layout_lock = threading.Lock()
-        self._peer_layout_evicted = False
         self._active_send_layout = threading.local()
         self._kv_layout_id = 0
         # Decode side: worker addresses that echoed the current layout_id.
@@ -3484,15 +3484,10 @@ class MooncakeConnectorWorker:
                 superseded_by_peer.move_to_end(remote_session)
                 while len(superseded_by_peer) > _MAX_PEER_LAYOUTS:
                     superseded_by_peer.popitem(last=False)
-            elif prev_layout_id is None and getattr(
-                self, "_peer_layout_evicted", False
-            ):
-                should_invalidate = True
             peer_layout_ids[remote_session] = meta.layout_id
             peer_layout_ids.move_to_end(remote_session)
             while len(peer_layout_ids) > _MAX_PEER_LAYOUTS:
                 evicted_session, evicted_id = peer_layout_ids.popitem(last=False)
-                self._peer_layout_evicted = True
                 evicted_layouts[evicted_session] = evicted_id
                 evicted_layouts.move_to_end(evicted_session)
                 while len(evicted_layouts) > _MAX_PEER_LAYOUTS:

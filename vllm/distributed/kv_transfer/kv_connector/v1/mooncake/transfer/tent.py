@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
+
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     parse_transfer_timeout_s,
 )
@@ -62,11 +63,13 @@ class StalePeerError(RuntimeError):
 class _SegmentEntry:
     peer: str
     segment: Any
+    generation: int
     inflight: int = 0
     retired: bool = False
     invalidated: bool = False
     pinned_until_shutdown: bool = False
     closed: bool = False
+    close_failed: bool = False
 
 
 @dataclass(slots=True)
@@ -99,6 +102,11 @@ class TentTransferBackend(TransferBackend):
         self._timeout_ms = (
             math.ceil(self._timeout_s * 1000) if self._timeout_s > 0 else 0
         )
+        if type(max_cached_segments) is not int or max_cached_segments <= 0:
+            raise RuntimeError(
+                "max_cached_segments must be a positive integer, got "
+                f"{max_cached_segments!r}."
+            )
         self._max_cached_segments = max_cached_segments
         self._tent = _import_tent_module()
         config = build_tent_config(
@@ -149,7 +157,7 @@ class TentTransferBackend(TransferBackend):
         # cannot hand back the same SegmentID before closeRemote removes it.
         self._closing_peers: dict[str, _SegmentEntry] = {}
         self._open_locks: dict[str, _PeerOpenLock] = {}
-        self._invalidation_epoch = 0
+        self._peer_generations: dict[str, int] = {}
         self._closing_segments = False
         self._drain = threading.Condition()
         self._closing = False
@@ -282,12 +290,7 @@ class TentTransferBackend(TransferBackend):
     def invalidate_peer(self, peer: str) -> None:
         to_close: _SegmentEntry | None = None
         with self._segment_lock:
-            if (
-                peer in self._segments
-                or peer in self._open_locks
-                or peer in self._closing_peers
-            ):
-                self._invalidation_epoch += 1
+            self._peer_generations[peer] = self._peer_generations.get(peer, 0) + 1
             closing_entry = self._closing_peers.get(peer)
             if closing_entry is not None:
                 closing_entry.invalidated = True
@@ -323,25 +326,30 @@ class TentTransferBackend(TransferBackend):
                 if remaining <= 0:
                     logger.warning(
                         "TENT still has %d transfers running at shutdown; "
-                        "skipping segment teardown to avoid closing active handles.",
+                        "deferring segment teardown to avoid closing active handles.",
                         self._inflight,
                     )
                     return
                 self._drain.wait(remaining)
         to_close: list[_SegmentEntry] = []
         with self._segment_lock:
-            entries = [*self._segments.values(), *self._closing_peers.values()]
+            entries: list[_SegmentEntry] = []
+            seen: set[int] = set()
+            for entry in (*self._segments.values(), *self._closing_peers.values()):
+                if id(entry) not in seen:
+                    seen.add(id(entry))
+                    entries.append(entry)
             self._segments.clear()
-            self._closing_peers.clear()
-            self._open_locks.clear()
             for entry in entries:
                 entry.retired = True
-                if not entry.closed:
+                entry.invalidated = True
+                if not entry.closed and entry.inflight == 0:
                     entry.closed = True
+                    self._closing_peers[entry.peer] = entry
                     to_close.append(entry)
             self._segment_cv.notify_all()
         for entry in to_close:
-            self._close_segment(entry)
+            self._finish_closing(entry)
 
     def _submit(
         self,
@@ -362,6 +370,7 @@ class TentTransferBackend(TransferBackend):
         pin_until_shutdown = False
         try:
             entry = self._acquire_segment(peer, is_valid=is_valid)
+            self._begin_submission(entry, is_valid=is_valid)
             states = self._sync_arrays(
                 local_addrs,
                 remote_addrs,
@@ -398,6 +407,40 @@ class TentTransferBackend(TransferBackend):
                 if self._inflight == 0:
                     self._drain.notify_all()
 
+    def _begin_submission(
+        self,
+        entry: _SegmentEntry,
+        *,
+        is_valid: Callable[[], bool] | None,
+    ) -> None:
+        """Atomically lease a live entry for the upcoming TENT submission.
+
+        ``invalidate_peer`` uses the same lock.  Whichever operation acquires
+        the lock first is the linearization point: an invalidation that wins
+        makes this call fail before DMA, while an already-started submission
+        keeps its lease until the engine returns.
+        """
+        with self._segment_lock:
+            if self._closing_segments:
+                raise StalePeerError(
+                    f"TENT transfer for {entry.peer!r} was invalidated by shutdown."
+                )
+            if (
+                entry.invalidated
+                or entry.retired
+                or self._segments.get(entry.peer) is not entry
+                or self._peer_generations.get(entry.peer, 0) != entry.generation
+            ):
+                raise StalePeerError(
+                    f"TENT transfer for {entry.peer!r} was invalidated before "
+                    "submission."
+                )
+            if is_valid is not None and not is_valid():
+                raise StalePeerError(
+                    f"TENT transfer for {entry.peer!r} was invalidated before "
+                    "submission."
+                )
+
     def _acquire_segment(
         self,
         peer: str,
@@ -419,6 +462,10 @@ class TentTransferBackend(TransferBackend):
                         "from a prior undrained error and cannot be reopened "
                         "until shutdown."
                     )
+                if entry.generation != self._peer_generations.get(peer, 0):
+                    raise StalePeerError(
+                        f"TENT transfer for {peer!r} was invalidated before submission."
+                    )
                 self._segments.move_to_end(peer)
                 entry.inflight += 1
                 return entry
@@ -434,6 +481,18 @@ class TentTransferBackend(TransferBackend):
             with open_entry.lock:
                 with self._segment_lock:
                     while peer in self._closing_peers and not self._closing_segments:
+                        closing_entry = self._closing_peers[peer]
+                        if closing_entry.close_failed:
+                            raise RuntimeError(
+                                f"TENT could not close the segment for {peer!r}; "
+                                "reopening is blocked until close succeeds."
+                            )
+                        if closing_entry.pinned_until_shutdown:
+                            raise RuntimeError(
+                                f"TENT segment for {peer!r} has pending descriptors "
+                                "from a prior undrained error and cannot be "
+                                "reopened until shutdown."
+                            )
                         self._segment_cv.wait()
                     if self._closing_segments:
                         raise RuntimeError(
@@ -452,38 +511,78 @@ class TentTransferBackend(TransferBackend):
                                 "descriptors from a prior undrained error and "
                                 "cannot be reopened until shutdown."
                             )
+                        if existing.generation != self._peer_generations.get(peer, 0):
+                            raise StalePeerError(
+                                f"TENT transfer for {peer!r} was invalidated before "
+                                "submission."
+                            )
                         self._segments.move_to_end(peer)
                         existing.inflight += 1
                         return existing
-                    open_epoch = self._invalidation_epoch
+                    open_generation = self._peer_generations.get(peer, 0)
+                    evicted_to_close = self._evict_overflow_locked(keep_peer=peer)
                 segment = self._engine.open_segment(peer)
-                opened_entry = _SegmentEntry(peer=peer, segment=segment, inflight=1)
-                abort_error: RuntimeError | None = None
+                opened_entry = _SegmentEntry(
+                    peer=peer,
+                    segment=segment,
+                    generation=open_generation,
+                    inflight=1,
+                )
+                abort_error: StalePeerError | None = None
                 with self._segment_lock:
                     if self._closing_segments:
-                        abort_error = RuntimeError(
-                            "The TENT transfer backend is shutting down."
+                        abort_error = StalePeerError(
+                            f"TENT transfer for {peer!r} was invalidated by shutdown."
                         )
-                    elif is_valid is not None and not is_valid():
+                    elif (
+                        is_valid is not None
+                        and not is_valid()
+                        or self._peer_generations.get(peer, 0) != open_generation
+                    ):
                         abort_error = StalePeerError(
                             f"TENT transfer for {peer!r} was invalidated "
                             "before submission."
                         )
-                    elif self._invalidation_epoch != open_epoch:
-                        # An invalidation raced with open_segment; keep this
-                        # handle retired under _closing_peers so it closes
-                        # cleanly before any subsequent open_segment(peer).
-                        opened_entry.retired = True
-                        opened_entry.invalidated = True
-                        self._closing_peers[peer] = opened_entry
                     else:
                         self._segments[peer] = opened_entry
                         self._segments.move_to_end(peer)
-                        evicted_to_close = self._evict_overflow_locked(keep_peer=peer)
                 if abort_error is not None:
-                    self._close_raw_segment(peer, segment)
+                    with self._segment_lock:
+                        opened_entry.retired = True
+                        opened_entry.invalidated = True
+                        opened_entry.inflight = 0
+                        opened_entry.closed = True
+                        self._closing_peers[peer] = opened_entry
+                    self._finish_closing(opened_entry)
+                    opened_entry = None
+                else:
+                    entry = opened_entry
+                for evicted in evicted_to_close:
+                    self._finish_closing(evicted)
+                evicted_to_close = []
+                if abort_error is not None:
                     raise abort_error
-                entry = opened_entry
+                assert entry is not None
+                with self._segment_lock:
+                    if self._closing_segments:
+                        post_open_error: StalePeerError | None = StalePeerError(
+                            f"TENT transfer for {peer!r} was invalidated by shutdown."
+                        )
+                    elif (
+                        self._peer_generations.get(peer, 0) != open_generation
+                        or is_valid is not None
+                        and not is_valid()
+                    ):
+                        post_open_error = StalePeerError(
+                            f"TENT transfer for {peer!r} was invalidated before "
+                            "submission."
+                        )
+                    else:
+                        post_open_error = None
+                if post_open_error is not None:
+                    self._retire_unsubmitted_entry(entry)
+                    entry = None
+                    raise post_open_error
         finally:
             with self._segment_lock:
                 open_entry.waiters -= 1
@@ -492,33 +591,31 @@ class TentTransferBackend(TransferBackend):
             for evicted in evicted_to_close:
                 self._finish_closing(evicted)
         assert entry is not None
-        if evicted_to_close:
-            post_evict_error: RuntimeError | None = None
-            with self._segment_lock:
-                if self._closing_segments:
-                    post_evict_error = RuntimeError(
-                        "The TENT transfer backend is shutting down."
-                    )
-                elif is_valid is not None and not is_valid():
-                    post_evict_error = StalePeerError(
-                        f"TENT transfer for {peer!r} was invalidated before submission."
-                    )
-            if post_evict_error is not None:
-                self._release_segment(entry, invalidate=False, pin_until_shutdown=False)
-                raise post_evict_error
         return entry
 
     def _evict_overflow_locked(self, *, keep_peer: str) -> list[_SegmentEntry]:
         to_close: list[_SegmentEntry] = []
-        excess = len(self._segments) - self._max_cached_segments
-        if excess <= 0:
-            return to_close
-        candidates = [
-            (peer, entry)
-            for peer, entry in self._segments.items()
-            if peer != keep_peer and not entry.pinned_until_shutdown
-        ]
-        for peer, evicted in candidates[:excess]:
+        pinned_quarantine = self._pinned_quarantine_count_locked()
+        if pinned_quarantine >= self._max_cached_segments:
+            raise RuntimeError(
+                "TENT max_cached_segments limit reached by pinned segment "
+                "quarantine entries."
+            )
+        while len(self._segments) + pinned_quarantine >= self._max_cached_segments:
+            candidate = next(
+                (
+                    (peer, entry)
+                    for peer, entry in self._segments.items()
+                    if peer != keep_peer and not entry.pinned_until_shutdown
+                ),
+                None,
+            )
+            if candidate is None:
+                raise RuntimeError(
+                    "TENT max_cached_segments limit reached by pinned or "
+                    "otherwise non-evictable segments."
+                )
+            peer, evicted = candidate
             del self._segments[peer]
             evicted.retired = True
             self._closing_peers[peer] = evicted
@@ -526,6 +623,23 @@ class TentTransferBackend(TransferBackend):
                 evicted.closed = True
                 to_close.append(evicted)
         return to_close
+
+    def _pinned_quarantine_count_locked(self) -> int:
+        return sum(
+            entry.pinned_until_shutdown for entry in self._closing_peers.values()
+        )
+
+    def _retire_unsubmitted_entry(self, entry: _SegmentEntry) -> None:
+        with self._segment_lock:
+            if self._segments.get(entry.peer) is entry:
+                del self._segments[entry.peer]
+            entry.retired = True
+            entry.invalidated = True
+            entry.inflight = 0
+            if not entry.closed:
+                entry.closed = True
+            self._closing_peers[entry.peer] = entry
+        self._finish_closing(entry)
 
     def _release_segment(
         self,
@@ -537,6 +651,8 @@ class TentTransferBackend(TransferBackend):
         to_close: _SegmentEntry | None = None
         with self._segment_lock:
             entry.inflight -= 1
+            if entry.inflight < 0:
+                raise RuntimeError(f"TENT segment lease underflow for {entry.peer!r}.")
             if pin_until_shutdown:
                 entry.pinned_until_shutdown = True
             if invalidate:
@@ -548,14 +664,10 @@ class TentTransferBackend(TransferBackend):
                     self._closing_peers[entry.peer] = entry
             if entry.retired:
                 if entry.pinned_until_shutdown:
-                    # Handle cannot be closed before shutdown; move it out of
-                    # _closing_peers to unblock waiters. If it was invalidated,
-                    # entry.invalidated remains True so new transfers fail
-                    # instead of reusing stale peer metadata.
-                    entry.retired = False
-                    if self._closing_peers.get(entry.peer) is entry:
-                        del self._closing_peers[entry.peer]
-                    self._segments[entry.peer] = entry
+                    # A retired handle with pending descriptors remains behind
+                    # the closing barrier. Reopening it would reuse stale TENT
+                    # metadata and can exceed the cache bound.
+                    entry.invalidated = True
                     self._segment_cv.notify_all()
                 elif entry.inflight == 0 and not entry.closed:
                     entry.closed = True
@@ -564,22 +676,38 @@ class TentTransferBackend(TransferBackend):
             self._finish_closing(to_close)
 
     def _finish_closing(self, entry: _SegmentEntry) -> None:
-        try:
-            self._close_segment(entry)
-        finally:
-            with self._segment_lock:
+        if entry.inflight != 0:
+            return
+        success = self._close_segment(entry)
+        with self._segment_lock:
+            if success:
+                entry.closed = True
+                entry.close_failed = False
                 if self._closing_peers.get(entry.peer) is entry:
                     del self._closing_peers[entry.peer]
-                self._segment_cv.notify_all()
+            else:
+                entry.closed = False
+                entry.close_failed = True
+                entry.invalidated = True
+                entry.retired = True
+                self._closing_peers[entry.peer] = entry
+                logger.warning(
+                    "TENT could not close the segment to %s; reopening is "
+                    "blocked until a later close retry succeeds.",
+                    entry.peer,
+                )
+            self._segment_cv.notify_all()
 
-    def _close_segment(self, entry: _SegmentEntry) -> None:
-        self._close_raw_segment(entry.peer, entry.segment)
+    def _close_segment(self, entry: _SegmentEntry) -> bool:
+        return self._close_raw_segment(entry.peer, entry.segment)
 
-    def _close_raw_segment(self, peer: str, segment: Any) -> None:
+    def _close_raw_segment(self, peer: str, segment: Any) -> bool:
         try:
             self._engine.close_segment(segment)
         except Exception as error:
-            logger.debug("TENT failed to close the segment to %s: %s", peer, error)
+            logger.warning("TENT failed to close the segment to %s: %s", peer, error)
+            return False
+        return True
 
     def _state_name(self, code: int) -> str:
         return self._state_names.get(code, str(code))
