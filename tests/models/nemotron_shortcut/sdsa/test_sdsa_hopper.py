@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Hopper SDSA with BF16 indexer keys and K/V."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -23,6 +25,15 @@ pytestmark = [
 ]
 
 
+HOPPER_CONFIG = SdsaConfig(
+    indexer_dtype="bf16",
+    decode_core="fa4",
+    prefill_core="fa4",
+    decode_fused=False,
+    prefill_fused=False,
+)
+
+
 @pytest.mark.parametrize("kv_cache_dtype", ["auto", "bfloat16"])
 @torch.inference_mode()
 def test_hopper_bf16_prefill_and_verify(kv_cache_dtype, workspace_init) -> None:
@@ -31,13 +42,12 @@ def test_hopper_bf16_prefill_and_verify(kv_cache_dtype, workspace_init) -> None:
     worker = worker_config(
         96, 4096, step.compute_num_tokens(), kv_cache_dtype, drafts=3
     )
-    config = SdsaConfig(indexer_dtype="bf16")
-    SdsaFixture(worker, config, slack=3, packed_bf16=True).run([step])
+    SdsaFixture(worker, HOPPER_CONFIG, slack=3, packed_bf16=True).run([step])
 
 
 @pytest.mark.parametrize("top_k", [512, 2048])
 @torch.inference_mode()
 def test_hopper_bf16_decode_cudagraph(top_k, workspace_init) -> None:
     """Replay MTP verification with new lengths and padded requests."""
-    config = SdsaConfig(top_k=top_k, indexer_dtype="bf16")
+    config = replace(HOPPER_CONFIG, top_k=top_k)
     check_decode_cudagraph(config, 96, 3, 131072, "bfloat16")

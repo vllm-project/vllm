@@ -269,6 +269,11 @@ def _map(rec: dict) -> _Replay | None:
     return _Replay(rec["fn"], args, tuple(slots))
 
 
+def uses_cake() -> bool:
+    """Whether GDP prefill uses the Hopper CAKE kernel."""
+    return current_platform.is_device_capability(90)
+
+
 def gdp_prefill(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -282,7 +287,7 @@ def gdp_prefill(
     *,
     cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if current_platform.is_device_capability(90):
+    if uses_cake():
         return _flashinfer_call(
             q,
             k,

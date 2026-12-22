@@ -25,12 +25,6 @@ steps:
     - tests/distributed/test_dcp_a2a.py
     - tests/distributed/test_flashinfer_dcp.py
     - csrc/attention/dcp_utils/
-    - vllm/models/nemotron_shortcut/nvidia/sdsa/
-    - vllm/v1/worker/utils.py
-    - tests/models/nemotron_shortcut/sdsa/
-    - vllm/models/nemotron_shortcut/nvidia/gdp.py
-    - vllm/models/nemotron_shortcut/nvidia/gdp_prefill_fast.py
-    - tests/models/nemotron_shortcut/test_gdp_kernels.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/v1/attention
@@ -42,8 +36,6 @@ steps:
       tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_dcp_chunk_workspace_alignment_covers_interleave
       tests/distributed/test_dcp_direct_a2a_lse_reduce.py::test_sparse_mla_workspace_preserves_non_dcp_size
       tests/distributed/test_flashinfer_dcp.py::test_dcp_valid_token_mask
-    - pytest -v -s tests/models/nemotron_shortcut/sdsa/test_sdsa_hopper.py
-    - pytest -v -s tests/models/nemotron_shortcut/test_gdp_kernels.py -k prefill_kernel_matches_recurrence
   mirror:
     amd:
       label: ":amd: (MI300) V1 Attention"

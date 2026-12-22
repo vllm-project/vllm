@@ -299,7 +299,7 @@ class AttentionGroup:
             )
             if (
                 kernel_block_size != spec.block_size
-                or self.backend.requires_compact_kernel_pages()
+                or spec.requires_compact_kernel_pages
             ):
                 self.kernel_block_size = kernel_block_size
         if kernel_block_size is None:
@@ -401,7 +401,7 @@ class AttentionGroup:
         spec = self.kv_cache_spec
         kernel_rows = spec.get_num_kernel_states(self.kernel_block_size)
         same_size = kv_cache.shape[-2] == kernel_rows
-        if same_size and not self.backend.requires_compact_kernel_pages():
+        if same_size and not spec.requires_compact_kernel_pages:
             return kv_cache
         # A padded page spreads its kernel blocks evenly.
         row_bytes = spec.num_heads * spec.state_content_size_bytes
