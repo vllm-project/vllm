@@ -444,11 +444,11 @@ class Base(
             # Handle weights which have been renamed in Transformers
             if isinstance(mapping, WeightRenaming):
                 orig_to_new_renaming.append(mapping)
-            # Handle weights which Transformers splits or concatenates, except into
-            # or from a number of tensors read from the config
+            # Handle weights which Transformers splits, concatenates or permutes,
+            # except into or from a number of tensors read from the config
             # TODO: Use `isinstance` once the minimum Transformers version is >= 5.20
             elif isinstance(mapping, WeightConverter) and all(
-                type(op).__name__ in ("Chunk", "Split", "Concatenate")
+                type(op).__name__ in ("Chunk", "Split", "Concatenate", "PermuteForRope")
                 and getattr(op, "num_shards_attribute", None) is None
                 for op in mapping.operations
             ):
@@ -1111,6 +1111,10 @@ class Base(
                 raise ValueError(f"Cannot size {name!r} for `Split` from {module}")
             return torch.empty(size, device="meta")
 
+        def only_splits(converter: WeightConverter) -> bool:
+            ops = {type(op).__name__ for op in converter.operations}
+            return ops <= {"Chunk", "Split"}
+
         def split_like_weight(
             name: str, tensor: torch.Tensor
         ) -> dict[str, torch.Tensor] | None:
@@ -1127,9 +1131,10 @@ class Base(
             )
             if pattern is None or (loader := loaded_by(weight)) is None:
                 return None
-            targets = pattern_to_converter[pattern].target_patterns
-            if len(targets) < 2:
+            converter = pattern_to_converter[pattern]
+            if not only_splits(converter):
                 return None
+            targets = converter.target_patterns
             if (param := getattr(loader[0], param_name, None)) is None:
                 return None
             weight_names = [weight.replace(targets[0], t) for t in targets]
@@ -1168,11 +1173,11 @@ class Base(
             # Online quantization loads unquantized weights and quantizes them after
             online = getattr(quant_method, "uses_meta_device", False)
             if not isinstance(quant_method, UNQUANTIZED_METHODS) and not online:
-                # Unlike a split's (above), a join's other tensors aren't converted
-                if len(converter.target_patterns) < 2:
+                # Only a split converts the module's other tensors too (above)
+                if not only_splits(converter):
                     raise ValueError(
                         f"Cannot convert {name!r} into {converter.target_patterns}: "
-                        "converting quantized tensors is not supported."
+                        "converting into a quantized module is not supported."
                     )
                 # A tensor in another dtype isn't quantized like the module (e.g. one
                 # the quantization config ignores by its checkpoint name)

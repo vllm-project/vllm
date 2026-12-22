@@ -1381,7 +1381,11 @@ def get_hf_text_config(config: PreTrainedConfig):
     """
     text_config = config.get_text_config()
 
-    if text_config is not config and not hasattr(text_config, "num_attention_heads"):
+    # Transformers raises on reading a value that differs between layers
+    has_heads = getattr(text_config, "is_heterogeneous", False) or hasattr(
+        text_config, "num_attention_heads"
+    )
+    if text_config is not config and not has_heads:
         raise ValueError(
             "The text_config extracted from the model config does not have "
             "`num_attention_heads` attribute. This indicates a mismatch "

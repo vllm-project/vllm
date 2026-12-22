@@ -12,9 +12,11 @@ from unittest.mock import Mock
 import pytest
 from transformers import DiffusionGemmaConfig, PreTrainedConfig
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
+from transformers.models.step3p7.configuration_step3p7 import Step3p7Config
 
 from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig
 from vllm.config.model_arch import ModelArchitectureConfig
+from vllm.transformers_utils.config import get_hf_text_config
 from vllm.transformers_utils.model_arch_config_convertor import (
     MODEL_ARCH_CONFIG_CONVERTORS,
     Gemma4ModelArchConfigConvertor,
@@ -526,6 +528,22 @@ class _HeterogeneousConfig(PreTrainedConfig):
                 setattr(layer, name, values[i])
             layers.append(layer)
         return layers
+
+
+def test_multimodal_config_with_per_layer_heads():
+    """Step-3.7's sliding layers have more heads than its full attention ones."""
+    config = Step3p7Config(
+        text_config=dict(
+            num_hidden_layers=2,
+            layer_types=["full_attention", "sliding_attention"],
+            num_attention_heads=4,
+            num_sliding_attention_heads=6,
+        )
+    )
+
+    arch = ModelArchConfigConvertorBase(config, get_hf_text_config(config)).convert()
+
+    assert [arch[i].total_num_attention_heads for i in range(2)] == [4, 6]
 
 
 def test_transformers_heterogeneous_config_is_resolved_per_layer():
