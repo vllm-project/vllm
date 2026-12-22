@@ -32,13 +32,22 @@ def prepare_object_request(vllm_config: VllmConfig, request: EngineCoreRequest) 
     config = vllm_config.aux_output_config
     params = request.sampling_params
     key_prefix = config.object_key_prefix
+    windowed = params is not None and params.aux_output_range != (0, None)
     if key_prefix is None or not config.enabled or params is None:
+        if windowed:
+            raise VLLMValidationError(
+                "aux_output_range requires auxiliary object-store delivery",
+                parameter="aux_output_range",
+            )
         return
     if params.stop:
         raise _unsupported("stop strings; use stop_token_ids", "stop")
     if request.resumable:
         raise _unsupported("streaming input")
-    request.cache_salt = aux_object_cache_salt(key_prefix, request.cache_salt)
+    # Private windows never populate the shared block-hash objects. Isolate
+    # their KV on every replica, including KV held in external tiers.
+    namespace = f"{key_prefix}/windowed" if windowed else key_prefix
+    request.cache_salt = aux_object_cache_salt(namespace, request.cache_salt)
     request.block_hashes = None
 
 

@@ -10,11 +10,13 @@ import numpy as np
 import pytest
 import torch
 
+from tests.config_utils import create_test_vllm_config
 from tests.distributed.aux_output_connector.utils import (
     DictObjectStore,
     wait_for_writer,
 )
 from vllm.config.aux_output import AuxOutputConfig
+from vllm.config.cache import CacheConfig
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
 )
@@ -37,6 +39,8 @@ from vllm.distributed.aux_output_connector.object_store import (
 from vllm.distributed.aux_output_connector.worker import (
     ObjectAuxOutputWorkerConnector,
 )
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 
 pytestmark = pytest.mark.cpu_test
 
@@ -580,3 +584,67 @@ def test_read_aux_tensors_generic_field_preallocated_out_and_fp16():
     assert torch.equal(got, fp16)
     verify_aux_rows(tids, np.arange(8), got_tids, got_pos)
     writer.close()
+
+
+def test_worker_window_copies_selected_rows_in_a_mixed_batch(dist_init):
+    """A window and an opt-out request never exchange or export extra rows."""
+    config = create_test_vllm_config(
+        cache_config=CacheConfig(enable_prefix_caching=True),
+        aux_output_config=AuxOutputConfig(
+            enable_return_hidden_states=True,
+            object_key_prefix="window",
+            object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+        ),
+    )
+    worker = ObjectAuxOutputWorkerConnector(
+        vllm_config=config,
+        model=torch.nn.Linear(4, 4),
+    )
+    worker.initialize_output_storage(
+        KVCacheConfig(
+            num_blocks=0,
+            kv_cache_tensors=[],
+            kv_cache_groups=[],
+        )
+    )
+    batch = InputBatch.make_dummy(2, 16, InputBuffers(2, 16, torch.device("cpu")))
+    first, off = batch.req_ids
+    hidden = torch.arange(64).reshape(16, 4).to(torch.bfloat16)
+    span = ("window/@none/tail-test", 3, 6)
+    worker.begin_step(
+        AuxOutputConnectorMetadata(
+            0,
+            {},
+            {},
+            (),
+            object_runs=batch.req_ids,
+            object_block_size=4,
+            object_windows={first: (3, 6), off: (0, 0)},
+        )
+    )
+    try:
+        pending = worker.prepare_output(
+            batch, FieldCaptureContext(hidden_states=hidden)
+        )
+        assert pending is not None
+        assert pending.copy_slices == [slice(3, 6)]
+        pending.enqueue_cpu_copy(
+            np.ones(2, dtype=np.int32), np.zeros(2, dtype=np.int32)
+        )
+        pending.process_output()
+        worker.begin_step(
+            AuxOutputConnectorMetadata(
+                0,
+                {},
+                {},
+                tuple(batch.req_ids),
+                object_writes={first: [span]},
+            )
+        )
+        store = DictObjectStore.created[-1]
+        got, _, positions = read_aux_tensors(store, [span], HIDDEN_STATES, timeout_s=5)
+        assert torch.equal(got, hidden[3:6])
+        assert positions.tolist() == [3, 4, 5]
+        assert set(store.objects) == {span[0]}
+    finally:
+        worker.close()

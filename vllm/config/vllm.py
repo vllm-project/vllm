@@ -1435,24 +1435,10 @@ class VllmConfig:
         if self.model_config.runner_type != "generate":
             raise ValueError("AuxOutput Connector only supports generate runners.")
         if (
-            self.aux_output_config.enable_return_hidden_states
-            and self.aux_output_config.object_key_prefix is None
-        ):
-            from vllm.distributed.aux_output_connector.hidden_states import (
-                verify_hidden_config,
-            )
-
-            verify_hidden_config(self)
-        if (
             self.aux_output_config.enable_return_routed_experts
             and not self.model_config.is_moe
         ):
             raise ValueError("AuxOutput Connector only supports MoE models.")
-        if (
-            not self.aux_output_config.enable_return_routed_experts
-            and not self.aux_output_config.aux_fields
-        ):
-            return
         if not self.cache_config.enable_prefix_caching:
             raise ValueError("AuxOutput Connector requires prefix caching.")
         if (

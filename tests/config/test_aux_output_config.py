@@ -147,11 +147,8 @@ def test_object_key_prefix_config_is_validated(kwargs, error):
 
 
 def test_hidden_states_config_validation_and_dense_pp_compatibility():
-    inline_cfg = AuxOutputConfig(enable_return_hidden_states=True)
-    assert inline_cfg.enabled
-    assert not inline_cfg.aux_fields
-    assert inline_cfg.object_key_prefix is None
-    assert inline_cfg.max_hidden_capture_bytes > 0
+    with pytest.raises(ValueError, match="require object_key_prefix"):
+        AuxOutputConfig(enable_return_hidden_states=True)
 
     cfg = AuxOutputConfig(
         enable_return_hidden_states=True, object_key_prefix="opd-run-1"

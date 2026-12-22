@@ -21,13 +21,8 @@ class AuxOutputConfig:
     layers), in layer-visit order, instead of every decoder layer visit."""
 
     enable_return_hidden_states: bool = False
-    """Allow request-local LM-head inputs inline, or store all final hidden
-    states in shared objects when `object_key_prefix` is set."""
-
-    max_hidden_capture_bytes: int = Field(default=256 * 1024**2, gt=0)
-    """Maximum raw hidden-state bytes returned by one completion in inline mode.
-    Concurrent completions, concatenation and HTTP encoding need additional memory.
-    """
+    """Store the final hidden states (LM-head input) in shared objects under
+    `object_key_prefix`."""
 
     return_topk_logprobs: int | None = Field(default=None, gt=0)
     """Store the top-`k` next-token IDs (`topk_token_ids`, int32 `[k]`) and
@@ -67,7 +62,7 @@ class AuxOutputConfig:
     def aux_fields(self) -> frozenset[str]:
         """Registry-managed auxiliary output fields enabled in shared objects."""
         fields: list[str] = []
-        if self.enable_return_hidden_states and self.object_key_prefix is not None:
+        if self.enable_return_hidden_states:
             fields.append("hidden_states")
         if self.return_topk_logprobs is not None:
             fields.append("topk_logprobs")
@@ -76,11 +71,7 @@ class AuxOutputConfig:
     @property
     def enabled(self) -> bool:
         """Whether any execution auxiliary output is enabled."""
-        return (
-            self.enable_return_routed_experts
-            or self.enable_return_hidden_states
-            or bool(self.aux_fields)
-        )
+        return self.enable_return_routed_experts or bool(self.aux_fields)
 
     def compile_factors(self) -> CompileFactors:
         """WARNING: Whenever a new field is added to this config, add it to
@@ -90,7 +81,6 @@ class AuxOutputConfig:
             "enable_return_hidden_states",
             "return_topk_logprobs",
             "max_bytes",
-            "max_hidden_capture_bytes",
             "object_key_prefix",
             "object_store",
             "object_store_extra_config",

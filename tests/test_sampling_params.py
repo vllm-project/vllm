@@ -315,3 +315,20 @@ def test_extra_args_preserves_custom_objects_and_shared_containers():
     assert params.extra_args is not None
     assert params.extra_args["first"][0] is custom
     assert params.extra_args["first"] is params.extra_args["second"]
+
+
+@pytest.mark.parametrize("window", [None, (0, 0), (7, None), (7, 19), [7, 19]])
+def test_aux_output_range_survives_sampling_params_serialization(window):
+    import msgspec
+
+    params = SamplingParams.from_optional(aux_output_range=window)
+    decoded = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(params), type=SamplingParams
+    )
+    assert decoded.aux_output_range == (tuple(window) if window is not None else None)
+
+
+@pytest.mark.parametrize("window", [(-1, 2), (3, 2), (True, 4), (0, 1.5), (0,), "bad"])
+def test_aux_output_range_rejects_invalid_bounds(window):
+    with pytest.raises(VLLMValidationError, match="aux_output_range"):
+        SamplingParams(aux_output_range=window)

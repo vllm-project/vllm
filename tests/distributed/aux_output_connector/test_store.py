@@ -37,7 +37,6 @@ from vllm.distributed.aux_output_connector.store import (
 from vllm.distributed.aux_output_connector.worker import (
     InlineAuxOutputWorkerConnector,
 )
-from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu import async_utils
@@ -111,7 +110,9 @@ class _SchedulerRequest:
     num_computed_tokens: int = 0
     num_in_flight_tokens: int = 0
     finished: bool = False
-    sampling_params: SamplingParams = field(default_factory=SamplingParams)
+    sampling_params: SimpleNamespace = field(
+        default_factory=lambda: SimpleNamespace(routed_experts_prompt_start=0)
+    )
 
     @property
     def num_prompt_tokens(self) -> int:
@@ -191,7 +192,6 @@ def _make_worker(
         object_nbytes=object_nbytes,
     )
     worker = object.__new__(InlineAuxOutputWorkerConnector)
-    worker._hidden = None
     worker._store = store
     worker._buffer = RoutedExpertsBuffer(
         _DTYPE,
@@ -245,7 +245,6 @@ def _input_batch(request_ids, token_starts, query_start_loc):
 
 def test_non_output_rank_skips_capture_snapshot():
     worker = object.__new__(InlineAuxOutputWorkerConnector)
-    worker._hidden = None
     worker._store = None
     worker._buffer = None
     worker._capturer = Mock()
@@ -1493,7 +1492,7 @@ def _scheduler_request(
         num_tokens=num_tokens,
         num_output_tokens=num_output_tokens,
         num_computed_tokens=num_tokens,
-        sampling_params=SamplingParams(routed_experts_prompt_start=prompt_start),
+        sampling_params=SimpleNamespace(routed_experts_prompt_start=prompt_start),
     )
 
 
@@ -1815,8 +1814,7 @@ def test_scheduler_consumes_ordered_stale_aux_outputs():
     np.testing.assert_array_equal(connector.take_output(request, first), first_rows)
     request.num_tokens = 6
     np.testing.assert_array_equal(
-        connector.take_output(request, second),
-        second_rows[:1],
+        connector.take_output(request, second), second_rows[:1]
     )
 
 
@@ -1831,7 +1829,10 @@ def test_scheduler_rejects_stale_output_without_aux_outputs():
     with pytest.raises(
         AssertionError, match="auxiliary output worker output is missing"
     ):
-        connector.take_output(request, {})
+        connector.take_output(
+            request,
+            {},
+        )
 
 
 def test_scheduler_rejects_missing_accepted_aux_output_rows():
@@ -1924,8 +1925,7 @@ def test_prompt_end_offset_through_worker_and_scheduler(chunk_size, max_tokens):
             request.num_tokens = 6
             request.finished = True
             np.testing.assert_array_equal(
-                connector.take_output(request, output),
-                rows[4:],
+                connector.take_output(request, output), rows[4:]
             )
     finally:
         worker.close()

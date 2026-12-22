@@ -370,11 +370,6 @@ class EngineCoreOutput(
     # Prefill work still to compute for this request, while it prefills.
     # Appended last for `array_like` compatibility.
     remaining_prefill_tokens: int | None = None
-    # Append auxiliary fields to preserve array_like wire positions.
-    hidden_states: torch.Tensor | None = None
-
-    # Absolute start and CPU rows for a prompt-scoring prefill chunk.
-    prompt_hidden_states: tuple[int, torch.Tensor] | None = None
 
     @property
     def finished(self) -> bool:

@@ -142,7 +142,6 @@ tests/test_quantization_revision_pin.py  # CI jobs disabled pending locked cmake
 tests/test_ray_env.py  # CI jobs disabled pending locked cmake installation
 tests/test_ray_env_utils.py  # CI jobs disabled pending locked cmake installation
 tests/test_request_input_bounds.py  # CI jobs disabled pending locked cmake installation
-tests/test_sampling_params.py  # CI jobs disabled pending locked cmake installation
 tests/test_scalartype.py  # CI jobs disabled pending locked cmake installation
 tests/test_tensorizer_revision_pin.py  # CI jobs disabled pending locked cmake installation
 tests/test_triton_utils.py  # CI jobs disabled pending locked cmake installation

@@ -97,6 +97,49 @@ Example, span 16. Turn 1, `routed_experts_prompt_start` 0: a 40-token prompt and
 
 **Several samples from one trajectory.** A sample may start or end at any position, also inside a span: read the keys that cover its positions and keep the rows of those positions, at offset `position - start` in each object. A span read by two samples is shared, so release the scope only after both settle (see [Release](#release)). Each sample's tokens must be a sequence the engine computed: a prefix of one request's prompt and output, spliced by the rule above. A sample assembled from pieces that no request saw together, such as a response followed by a rewritten history, has no rows that match it.
 
+## Per-request collection windows
+
+With auxiliary object-store delivery enabled, set
+`SamplingParams(aux_output_range=(start, end))` to collect only absolute token
+positions `[start, end)`. Position `p` processes token `p` and predicts token
+`p + 1`; one window can include both prompt and generated positions.
+
+```python
+# Keep the existing full-collection behavior.
+full = SamplingParams(max_tokens=32)
+
+# Collect 32 prediction rows from a rollout.
+window = SamplingParams(max_tokens=32, aux_output_range=(1000, 1032))
+
+# Collect from position 128 until the request ends.
+suffix = SamplingParams(max_tokens=32, aux_output_range=(128, None))
+
+# Generate without exporting auxiliary rows.
+off = SamplingParams(max_tokens=32, aux_output_range=None)
+```
+
+The default `(0, None)` preserves shared-object delivery and
+`routed_experts_prompt_start`. Other ranges override that legacy prompt offset.
+`None` or an empty range such as `(0, 0)` opts out. A request that ends before
+its window returns an empty `aux_objects` listing. Windows apply to all enabled
+fields together, including hidden states, routed experts and top-k logprobs.
+Use the existing `read_aux_fields(_batch)` APIs to read the listed objects;
+no hidden-state tensors are attached to generation responses.
+
+Windowed requests write private objects containing only the selected rows.
+Their KV cache namespace is separate from default full-collection requests,
+including across replicas and external KV tiers. Windowed requests can reuse
+KV before their window, but recompute positions inside it; opt-out requests
+can reuse their whole cached prefix. This prevents a cache hit from requiring
+auxiliary objects that another request never wrote.
+
+The worker clips D2H transfers and storage to the window without disabling
+asynchronous scheduling. While speculative steps are in flight, CPU positions
+are optimistic: D2H conservatively includes the possible window intersection
+until rejection counts settle. Stored rows are clipped to the accepted window.
+A completed finite window releases its run's row buffers after publication.
+Windowing does not skip model computation or field-binder GPU work.
+
 ## Release
 
 The engine only writes. The trainer removes a scope with one prefix removal of `<object_key_prefix>/<directory>/`, `aux_salt_prefix(object_key_prefix, cache_salt)` (or the key of any listed object up to its last `/`), once every sample it expects is settled (consumed, masked, failed, or dropped without being sent again) and no request of the scope runs or will be sent. The prefix takes nothing of another scope: directories hold no `/`, so `g1`'s takes nothing of `g1/s0` (`g1%2Fs0`) or `g10`. To remove every scope whose salt starts with one string in one removal, such as the samples `g1/s0`, `g1/s1`, ... of a group, remove `<object_key_prefix>/` followed by that string encoded the same way, with no `/` after it: `store.remove_prefix(f"{object_key_prefix}/{urllib.parse.quote('g1/', safe='')}")` takes `g1/s0` and `g1/s1`, and nothing of `g1` or `g10/s0`. Requests without a salt form one scope, `<object_key_prefix>/@none/`: remove it only once none of them runs or will be sent.

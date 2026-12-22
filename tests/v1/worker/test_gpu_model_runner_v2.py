@@ -13,6 +13,7 @@ import torch
 
 import vllm.distributed.aux_output_connector.worker as aux_output_worker
 import vllm.v1.worker.gpu.model_runner as model_runner_module
+from tests.distributed.aux_output_connector.utils import DictObjectStore
 from tests.v1.core.utils import new_kv_cache_group
 from vllm.config import (
     AttentionConfig,
@@ -28,7 +29,9 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.aux_output_connector.object_store import read_aux_tensors
 from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
+from vllm.sampling_params import SamplingParams
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -793,3 +796,68 @@ def test_speculator_request_hooks(gpu_model_runner_for_requests):
     runner.finish_requests(scheduler_output)
 
     assert events == [("add", "a"), ("add", "b"), ("finished", "a")]
+
+
+def test_aux_output_window_through_llm(vllm_runner, monkeypatch):
+    """Real async generation exports the same hidden rows through a window."""
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        max_model_len=128,
+        max_num_batched_tokens=16,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        async_scheduling=True,
+        enforce_eager=True,
+        aux_output_config=AuxOutputConfig(
+            enable_return_hidden_states=True,
+            object_key_prefix="window-e2e",
+            object_store="tests.distributed.aux_output_connector.utils.DictObjectStore",
+        ),
+    ) as runner:
+        prompt = {"prompt_token_ids": [1] * 40, "cache_salt": "trajectory"}
+        full = runner.llm.generate(
+            prompt,
+            SamplingParams(
+                max_tokens=8,
+                ignore_eos=True,
+                temperature=0,
+            ),
+        )[0].outputs[0]
+        store = DictObjectStore.created[-1]
+        assert full.aux_objects is not None
+        reference, _, _ = read_aux_tensors(store, full.aux_objects, "hidden_states")
+        outputs = runner.llm.generate(
+            [prompt, prompt, prompt],
+            [
+                SamplingParams(
+                    max_tokens=8,
+                    ignore_eos=True,
+                    temperature=0,
+                    aux_output_range=(7, 19),
+                ),
+                SamplingParams(
+                    max_tokens=8,
+                    ignore_eos=True,
+                    temperature=0,
+                    aux_output_range=(39, 43),
+                ),
+                SamplingParams(
+                    max_tokens=8, ignore_eos=True, temperature=0, aux_output_range=None
+                ),
+            ],
+        )
+        window, rollout, off = [output.outputs[0] for output in outputs]
+        assert window.token_ids == rollout.token_ids == off.token_ids == full.token_ids
+        assert off.aux_objects == []
+        assert window.aux_objects is not None
+        got, _, positions = read_aux_tensors(store, window.aux_objects, "hidden_states")
+        assert positions.tolist() == list(range(7, 19))
+        assert torch.equal(got, reference[7:19])
+        assert rollout.aux_objects is not None
+        got, _, positions = read_aux_tensors(
+            store, rollout.aux_objects, "hidden_states"
+        )
+        assert positions.tolist() == list(range(39, 43))
+        assert torch.equal(got, reference[39:43])

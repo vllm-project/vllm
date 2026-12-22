@@ -14,10 +14,11 @@ import regex as re
 import torch
 from safetensors.numpy import save
 
+from tests.config_utils import create_test_vllm_config
 from tests.distributed.aux_output_connector.utils import fake_store, wait_for_writer
 from tests.v1.core.test_async_scheduler import PipelinedEngine
 from tests.v1.core.utils import EOS_TOKEN_ID, create_scheduler
-from vllm.config import AuxOutputConfig
+from vllm.config import AuxOutputConfig, CacheConfig
 from vllm.distributed.aux_output_connector import worker as aux_worker
 from vllm.distributed.aux_output_connector.connector import (
     AuxOutputConnectorMetadata,
@@ -34,6 +35,7 @@ from vllm.distributed.aux_output_connector.object_store import (
     client_cache_salt,
     read_aux_rows,
 )
+from vllm.distributed.aux_output_connector.params import prepare_object_request
 from vllm.distributed.aux_output_connector.worker import (
     InlineAuxOutputWorkerConnector,
     ObjectAuxOutputWorkerConnector,
@@ -80,6 +82,7 @@ def _requests(
     lookahead=0,
     token=0,
     cache_salt=_SALT,
+    aux_output_range=(0, None),
 ):
     init_none_hash(sha256)
     prompt = prompt or [token] * num_tokens
@@ -89,6 +92,7 @@ def _requests(
             max_tokens=max_tokens,
             ignore_eos=True,
             routed_experts_prompt_start=prompt_start,
+            aux_output_range=aux_output_range,
         )
         params.update_from_generation_config({}, EOS_TOKEN_ID)
         out.append(
@@ -97,7 +101,10 @@ def _requests(
                 prompt_token_ids=prompt,
                 sampling_params=params,
                 pooling_params=None,
-                cache_salt=aux_object_cache_salt(_PREFIX, cache_salt),
+                cache_salt=aux_object_cache_salt(
+                    _PREFIX if aux_output_range == (0, None) else f"{_PREFIX}/windowed",
+                    cache_salt,
+                ),
                 block_hasher=get_request_block_hasher(_BLOCK, sha256, lookahead),
             )
         )
@@ -291,7 +298,15 @@ def _check(engine: _Engine):
         assert objects is not None
         assert req.sampling_params is not None
         start = req.sampling_params.routed_experts_prompt_start
-        first, end = start - start % _BLOCK, num_tokens - 1
+        window = req.sampling_params.aux_output_range
+        if window != (0, None):
+            start, stop = window or (0, 0)
+            first, end = (
+                start,
+                min(stop if stop is not None else num_tokens - 1, num_tokens - 1),
+            )
+        else:
+            first, end = start - start % _BLOCK, num_tokens - 1
         assert len({k for k, _, _ in objects}) == len(objects)
         tail_re = re.compile(rf"{_PREFIX}/{re.escape(salt_dir)}/tail-[0-9a-f]{{32}}")
         cursor = first
@@ -880,3 +895,102 @@ def test_abort_outputs_carry_listings_per_client():
         (request.request_id, FinishReason.ABORT, request.aux_objects)
         for request in (listed[0], listed[2], listed[1])
     ]
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize(
+    "window", [None, (0, 0), (7, 19), (39, 43), (100, None), (7, None)]
+)
+def test_request_window_lists_only_selected_positions(async_scheduling, window):
+    """Chunked prefill and decode return only the request's absolute window."""
+    engine = _Engine(async_scheduling=async_scheduling, max_num_batched_tokens=16)
+    _add(engine, "window", 40, 8, aux_output_range=window)
+    _add(engine, "full", 40, 8)
+    PipelinedEngine(engine.scheduler, queue_size=2).run()
+    engine.pause()
+    listing = engine.listings["window"]
+    start, stop = window or (0, 0)
+    expected = list(range(start, min(stop if stop is not None else 47, 47)))
+    positions = [p for _, s, e in listing for p in range(s, e)]
+    assert positions == expected
+    assert all("/tail-" in key for key, _, _ in listing)
+    assert engine.hits["full"] == 0
+    engine.close()
+
+
+def test_window_cache_hit_recomputes_rows_missing_after_opt_out():
+    """Private windows cannot make a later listing reference unwritten objects."""
+    engine = _Engine(max_num_batched_tokens=16)
+    _turn(engine, "off", 40, aux_output_range=None)
+    _turn(engine, "window", 40, aux_output_range=(19, 25))
+    _turn(engine, "full", 40)
+    assert engine.hits["window"] == 16
+    assert engine.hits["full"] == 0
+    assert [p for _, s, e in engine.listings["window"] for p in range(s, e)] == list(
+        range(19, 25)
+    )
+    engine.close()
+
+
+def test_window_run_trims_rejected_drafts_and_releases_completed_buffer():
+    """Optimistic async positions settle before applying the absolute window."""
+    run = _ObjectRun(4, window_start=3, window_end=7)
+    run.add(0, {"token_ids": np.arange(2)})
+    # A scheduled start of 4 follows two rejected positions; these rows belong
+    # to positions 2..6, so the retained window must contain IDs 3..6.
+    run.add(4, {"token_ids": np.arange(2, 7)})
+    run.writes = [("job/s/tail-test", 3, 7)]
+    [(key, fields, metadata)] = run.take_ready()
+    assert fields["token_ids"].tolist() == [3, 4, 5, 6]
+    assert metadata["start"] == "3"
+    assert run.blocks == {}
+    run.add(9, {"token_ids": np.arange(7, 10)})
+    assert run.blocks == {}
+
+
+def test_windowed_kv_namespace_isolates_missing_shared_objects():
+    """Windowed and opt-out KV cannot be loaded as full-collection KV."""
+    config = create_test_vllm_config(
+        cache_config=CacheConfig(enable_prefix_caching=True),
+        aux_output_config=AuxOutputConfig(
+            enable_return_hidden_states=True,
+            object_key_prefix=_PREFIX,
+        ),
+    )
+    init_none_hash(sha256)
+    requests = []
+    for window in [(0, None), (7, 19), None]:
+        request = EngineCoreRequest(
+            request_id=str(window),
+            prompt_token_ids=[0] * 40,
+            mm_features=None,
+            sampling_params=SamplingParams(max_tokens=1, aux_output_range=window),
+            pooling_params=None,
+            arrival_time=0.0,
+            lora_request=None,
+            cache_salt=_SALT,
+            data_parallel_rank=None,
+            block_hashes=[b"frontend"],
+        )
+        prepare_object_request(config, request)
+        assert request.block_hashes is None
+        requests.append(
+            Request.from_engine_core_request(
+                request,
+                get_request_block_hasher(_BLOCK, sha256),
+            )
+        )
+    full, window, off = requests
+    assert full.block_hashes != window.block_hashes == off.block_hashes
+    assert all(client_cache_salt(r.cache_salt) == _SALT for r in requests)
+
+
+def test_window_listings_survive_preemption():
+    engine = _Engine(async_scheduling=True, num_blocks=10, max_num_batched_tokens=32)
+    requests = _requests([str(i) for i in range(6)], 64, 8, aux_output_range=(19, 55))
+    for request in requests:
+        engine.scheduler.add_request(request)
+    PipelinedEngine(engine.scheduler, queue_size=2).run()
+    assert any(request.num_preemptions for request in requests)
+    assert len(engine.listings) == len(requests)
+    engine.close()

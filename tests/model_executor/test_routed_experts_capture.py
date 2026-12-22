@@ -896,7 +896,7 @@ def test_model_runner_accepts_routed_experts(monkeypatch):
             logits_processors=None,
             enable_prompt_embeds=False,
         ),
-        aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
+        aux_output_config=SimpleNamespace(enable_return_routed_experts=True),
         speculative_config=None,
         parallel_config=SimpleNamespace(
             prefill_context_parallel_size=1,

@@ -19,7 +19,6 @@ from pydantic import (
 )
 
 from vllm.config import ModelConfig
-from vllm.entrypoints.generate.aux_outputs import HiddenStatesResponse
 from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MAX,
     PRIORITY_MIN,
@@ -616,7 +615,7 @@ class GenerateLogProbs(BaseModel):
     content: list[GenerateLogProbsContent] | None = None
 
 
-class GenerateChoiceBase(HiddenStatesResponse, BaseModel):
+class GenerateChoiceBase(BaseModel):
     """Fields shared by every `output_mode` of a non-streaming choice."""
 
     index: int
@@ -664,7 +663,7 @@ class GenerateTextChoice(GenerateChoiceBase):
     """Logprobs with decoded token strings and `bytes`."""
 
 
-class GenerateStreamChoiceBase(HiddenStatesResponse, BaseModel):
+class GenerateStreamChoiceBase(BaseModel):
     """Fields shared by every `output_mode` of a streaming choice."""
 
     index: int
