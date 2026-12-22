@@ -22,11 +22,7 @@ HIDDEN = 8192
 def _packed_matches_two_all_reduces(
     monkeypatch, tp_size, pp_size, rank, distributed_init_port
 ):
-    from vllm.models.ergo.amd.ops.norm import (
-        PACKED_MAX_ROWS,
-        AllReduceBoundary,
-        residual_norm,
-    )
+    from vllm.models.ergo.amd.ops import norm
 
     with monkeypatch.context() as m:
         m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
@@ -44,17 +40,26 @@ def _packed_matches_two_all_reduces(
         post_weight, branch_coef, residual_coef, next_weight, shared_scale = (
             randn(HIDDEN) for _ in range(5)
         )
-        boundary = AllReduceBoundary("ergo_boundary_ffn")
+        reduced = []
+
+        def recording_all_reduce(x):
+            reduced.append(tuple(x.shape))
+            return tensor_model_parallel_all_reduce(x)
+
+        m.setattr(norm, "tensor_model_parallel_all_reduce", recording_all_reduce)
+        boundary = norm.AllReduceBoundary("ergo_boundary_ffn")
         # The model turns packing on for gfx950 without xGMI only; this compares
         # the packed path wherever the test runs.
-        boundary.packed_max_rows = PACKED_MAX_ROWS
-        for rows in (1, 56, PACKED_MAX_ROWS):
+        boundary.packed_max_rows = norm.PACKED_MAX_ROWS
+        for rows in (1, 56, norm.PACKED_MAX_ROWS):
             branch, shared = randn(2, rows, HIDDEN, generator=partials).bfloat16()
             args = (randn(rows, HIDDEN), post_weight, branch_coef, residual_coef)
             args += (next_weight, 1e-6)
+            reduced.clear()
             packed = boundary(branch, *args, shared=shared, shared_scale=shared_scale)
+            assert reduced == [(2 * rows, HIDDEN)]
             # With two ranks every element is the same sum either way.
-            reference = residual_norm(
+            reference = norm.residual_norm(
                 tensor_model_parallel_all_reduce(branch),
                 *args,
                 shared=tensor_model_parallel_all_reduce(shared),
