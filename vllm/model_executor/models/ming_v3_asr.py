@@ -59,6 +59,7 @@ from vllm.config import ModelConfig, SpeechToTextConfig, VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.config.speech_to_text import SpeechToTextParams
 from vllm.inputs import MultiModalDataDict, TokensPrompt
+from vllm.models.bailing_v3 import BailingMoeV3ForCausalLM
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import MultiModalDataItems, MultiModalDataParser
@@ -76,7 +77,6 @@ from vllm.transformers_utils.configs.ming_v3_asr import (
 )
 from vllm.transformers_utils.processors.ming_audio import MingASRFeatureExtractor
 
-from .bailing_moe_v3 import BailingMoeV3ForCausalLM
 from .interfaces import (
     HasInnerState,
     IsHybrid,
