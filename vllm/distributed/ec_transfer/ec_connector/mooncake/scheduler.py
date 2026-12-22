@@ -386,22 +386,17 @@ class ECMooncakeScheduler:
                 return str(item["transfer_id"])
         return None
 
-    def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
-        if self._is_producer:
-            for index, feature in enumerate(request.mm_features):
-                if (
-                    feature.mm_position.offset + feature.mm_position.length
-                    > num_computed_tokens
-                ):
-                    self._prepare_push_spec(request, index)
+    def prepare_encoder_inputs(
+        self,
+        request: Any,
+        input_ids: list[int],
+        blocked_input_id: int | None = None,
+    ) -> bool:
         if self._store_loading is not None:
-            input_ids = (
-                self._encoder_cache_allocator.select_inputs(
-                    request, num_computed_tokens
-                )
-                if self._encoder_cache_allocator is not None
-                else []
-            )
+            if blocked_input_id is not None and self._store_loading.pending(
+                request.mm_features[blocked_input_id].identifier
+            ):
+                input_ids = [*input_ids, blocked_input_id]
             expected = {
                 request.mm_features[index].identifier: self._encoder_output_spec(
                     request, index
@@ -455,6 +450,16 @@ class ECMooncakeScheduler:
 
             if not self._store_loading.ensure(request.request_id, expected, reserve):
                 return False
+        return True
+
+    def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
+        if self._is_producer:
+            for index, feature in enumerate(request.mm_features):
+                if (
+                    feature.mm_position.offset + feature.mm_position.length
+                    > num_computed_tokens
+                ):
+                    self._prepare_push_spec(request, index)
         if not self._is_consumer:
             return True
 
@@ -501,8 +506,8 @@ class ECMooncakeScheduler:
     def bind_encoder_cache_query(self, query: Callable[[Any, int], int | None]) -> None:
         self._encoder_cache_query = query
 
-    def bind_encoder_cache_allocator(self, manager: Any, compute_budget: int) -> None:
-        self._encoder_cache_allocator = EncoderCacheAllocator(manager, compute_budget)
+    def bind_encoder_cache_allocator(self, manager: Any) -> None:
+        self._encoder_cache_allocator = EncoderCacheAllocator(manager)
 
     def _prepare_push_spec(self, request: Any, index: int) -> None:
         params = getattr(request, "ec_transfer_params", None) or {}

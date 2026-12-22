@@ -48,51 +48,12 @@ class _Read:
 class EncoderCacheAllocator:
     """Reserve through the core manager; keep an I/O pin across cancellation."""
 
-    def __init__(self, manager: EncoderCacheManager, compute_budget: int) -> None:
+    def __init__(self, manager: EncoderCacheManager) -> None:
         self._manager = manager
-        self._compute_budget = compute_budget
         self._active_requests: set[str] = set()
 
     def request_finished(self, request_id: str) -> None:
         self._active_requests.discard(request_id)
-
-    def select_inputs(self, request: Request, num_computed_tokens: int) -> list[int]:
-        """Choose an input prefix that fits current cache capacity, including hits."""
-        manager = self._manager
-        available = manager.num_freeable_slots
-        selected = []
-        seen: set[str] = set()
-        for i, feature in enumerate(request.mm_features):
-            if (
-                feature.mm_position.offset + feature.mm_position.length
-                <= num_computed_tokens
-            ):
-                continue
-            identifier = feature.identifier
-            size = request.get_num_encoder_embeds(i)
-            recorded = manager.num_embeds_by_hash.get(identifier)
-            if recorded is not None and recorded != size:
-                break
-            if identifier in seen:
-                selected.append(i)
-                continue
-            seen.add(identifier)
-            if manager.get_cached_num_encoder_embeds(request, i) is not None:
-                # Earlier hits must survive admission of the missing pictures.
-                if identifier in manager.freeable:
-                    if size > available:
-                        break
-                    available -= size
-                selected.append(i)
-                continue
-            if feature.modality != "image":
-                break
-            if recorded is None:
-                if size > available or size > self._compute_budget:
-                    break
-                available -= size
-            selected.append(i)
-        return selected
 
     def __call__(
         self,
@@ -104,10 +65,9 @@ class EncoderCacheAllocator:
         manager = self._manager
         if not identifiers:
             return {}
-        remaining = input_ids
         indices = {
             request.mm_features[i].identifier: i
-            for i in remaining
+            for i in input_ids
             if request.mm_features[i].identifier in identifiers
         }
         input_ids = list(indices.values())
@@ -120,31 +80,8 @@ class EncoderCacheAllocator:
 
         hold = copy_request(request)
         hold.request_id = f"ec-store-load:{uuid.uuid4()}"
-        cached = [
-            i for i in remaining if request.mm_features[i].identifier not in identifiers
-        ]
-        # Existing hits are part of the group too: do not evict them while
-        # making room for its missing pictures.
-        for i in cached:
-            manager.check_and_update_cache(hold, i)
-        admitted = False
-        try:
-            sizes = [request.get_num_encoder_embeds(i) for i in new]
-            if sum(sizes) > manager.num_freeable_slots or any(
-                size > self._compute_budget for size in sizes
-            ):
-                return None
-            planned = 0
-            for i in new:
-                if not manager.can_allocate(request, i, self._compute_budget, planned):
-                    return None
-                planned += request.get_num_encoder_embeds(i)
-            for i in new:
-                manager.reserve(hold, i)
-            admitted = True
-        finally:
-            if not admitted:
-                manager.free(hold)
+        for i in new:
+            manager.reserve(hold, i)
 
         self._active_requests.add(request.request_id)
         pending = len(input_ids)
@@ -152,16 +89,8 @@ class EncoderCacheAllocator:
         def transfer_reference(index: int) -> None:
             if request.request_id not in self._active_requests or request.is_finished():
                 return
-            identifier = request.mm_features[index].identifier
-            for position in remaining:
-                if request.mm_features[
-                    position
-                ].identifier == identifier and not manager.check_and_update_cache(
-                    request, position
-                ):
-                    raise RuntimeError(
-                        "Restored Store output disappeared before handoff"
-                    )
+            if not manager.check_and_update_cache(request, index):
+                raise RuntimeError("Restored Store output disappeared before handoff")
 
         def release(success: bool, i: int) -> None:
             nonlocal pending
@@ -181,8 +110,6 @@ class EncoderCacheAllocator:
             pending -= 1
             if pending:
                 return
-            for index in cached:
-                transfer_reference(index)
             manager.free(hold)
             self._active_requests.discard(request.request_id)
 

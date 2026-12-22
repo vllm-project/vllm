@@ -308,7 +308,7 @@ def store_admission_scheduler(monkeypatch, request):
     instance = scheduler.ECMooncakeScheduler(config)
     manager = EncoderCacheManager(16, enable_events=True)
     instance.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
-    instance.bind_encoder_cache_allocator(manager, 8)
+    instance.bind_encoder_cache_allocator(manager)
     try:
         yield instance, manager
     finally:
@@ -328,6 +328,115 @@ def _empty_store_step():
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
     )
+
+
+@pytest.mark.parametrize("disable_chunking,a_offset", [(False, 576), (True, 574)])
+def test_core_scheduler_loads_only_this_steps_images(
+    monkeypatch, disable_chunking, a_offset
+):
+    """Text-only steps do no Store I/O; an A load never reserves future B."""
+    from tests.v1.core.utils import create_requests, create_scheduler
+    from vllm.config import ECTransferConfig
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler as sched
+    from vllm.multimodal.inputs import PlaceholderRange
+    from vllm.v1.outputs import ECConnectorOutput
+    from vllm.v1.request import RequestStatus
+
+    class ExistingStore(MemoryStore):
+        def __init__(self):
+            super().__init__()
+            self.queries = []
+
+        def batch_is_exist(self, keys):
+            self.queries.append(list(keys))
+            return [1] * len(keys)
+
+    native = ExistingStore()
+    monkeypatch.setattr(sched, "ensure_mooncake_available", lambda: None)
+    monkeypatch.setattr(
+        sched,
+        "create_mooncake_embedding_lookup_client",
+        lambda: store_client.MooncakeEmbeddingStoreClient(native),
+    )
+    config = ECTransferConfig(
+        ec_connector="ECMooncakeConnector",
+        ec_role="ec_producer",
+        ec_connector_extra_config={
+            "cross_encoder_cache": True,
+            "store_read_buffer_bytes": 80,
+        },
+    )
+    config.mm_encoder_output_widths = {"image": 2}
+    scheduler = create_scheduler(
+        model="llava-hf/llava-1.5-7b-hf",
+        max_num_seqs=8,
+        max_num_batched_tokens=576,
+        max_model_len=4096,
+        disable_chunked_mm_input=disable_chunking,
+        use_ec_connector=config,
+        ec_role="ec_producer",
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=2304,
+        mm_hashes_list=[["a", "b"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=a_offset, length=4),
+                PlaceholderRange(offset=a_offset + 1152, length=4),
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+    manager = scheduler.encoder_cache_manager
+    try:
+        first = scheduler.schedule()
+        assert first.num_scheduled_tokens[request.request_id] == a_offset
+        assert not first.ec_connector_metadata.store_loads
+        assert not native.queries
+        assert not manager.num_embeds_by_hash
+
+        (sharer,) = create_requests(
+            num_requests=1,
+            num_tokens=32,
+            mm_hashes_list=[["a"]],
+            mm_positions=[[PlaceholderRange(offset=0, length=4)]],
+            req_ids=["sharer"],
+        )
+        (other,) = create_requests(num_requests=1, num_tokens=8, req_ids=["other"])
+        scheduler.add_request(sharer)
+        scheduler.add_request(other)
+        second = scheduler.schedule()
+        loads = second.ec_connector_metadata.store_loads
+        assert [spec.identifier for spec in loads.values()] == ["a"]
+        assert request.request_id not in second.num_scheduled_tokens
+        assert sharer.request_id not in second.num_scheduled_tokens
+        assert second.num_scheduled_tokens[other.request_id] == 8
+        assert set(manager.num_embeds_by_hash) == {"a"}
+        assert [len(query) for query in native.queries] == [1]
+        scheduler.finish_requests(sharer.request_id, RequestStatus.FINISHED_ABORTED)
+        scheduler.finish_requests(other.request_id, RequestStatus.FINISHED_ABORTED)
+
+        scheduler.ec_connector.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECMooncakeWorkerMetadata(
+                    store_copy_done=set(loads)
+                )
+            )
+        )
+        for _ in range(2):
+            step = scheduler.schedule()
+            assert step.num_scheduled_tokens[request.request_id] == 576
+            assert not step.ec_connector_metadata.store_loads
+            assert "b" not in manager.num_embeds_by_hash
+            assert len(native.queries) == 1
+        last = scheduler.schedule()
+        assert [
+            spec.identifier for spec in last.ec_connector_metadata.store_loads.values()
+        ] == ["b"]
+        assert [len(query) for query in native.queries] == [1, 1]
+    finally:
+        scheduler.shutdown()
 
 
 @pytest.mark.parametrize("outcome", ["hit", "miss", "cancel", "unsafe"])
@@ -363,7 +472,9 @@ def test_demand_read_preserves_reservations_until_completion(
     try:
         if outcome in {"hit", "cancel"}:
             client.put_tensor(make_embedding_key(KEY, "a"), value)
-        assert not scheduler.ensure_cache_available(request, 0)
+        assert not scheduler.prepare_encoder_inputs(
+            request, list(range(len(request.mm_features)))
+        )
         assert manager.num_free_slots == 14
         loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
         for load_id, spec in loads.items():
@@ -407,7 +518,9 @@ def test_demand_read_preserves_reservations_until_completion(
             assert not cache
             assert manager.num_free_slots == 16
         if outcome != "cancel":
-            assert scheduler.ensure_cache_available(request, 0)
+            assert scheduler.prepare_encoder_inputs(
+                request, list(range(len(request.mm_features)))
+            )
             scheduler.request_finished(request)
             manager.free(request)
         assert manager.num_freeable_slots == 16
@@ -467,7 +580,7 @@ def test_scheduler_lookup_selects_get_or_local_encode(monkeypatch, outcome):
     scheduler = sched.ECMooncakeScheduler(config)
     manager = EncoderCacheManager(16)
     scheduler.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
-    scheduler.bind_encoder_cache_allocator(manager, 8)
+    scheduler.bind_encoder_cache_allocator(manager)
     namespace = build_embedding_namespace(config)
     client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=80)
     loader = loading.StoreLoadWorker(client, namespace)
@@ -478,7 +591,9 @@ def test_scheduler_lookup_selects_get_or_local_encode(monkeypatch, outcome):
     try:
         if hit:
             client.put_tensor(make_embedding_key(namespace, "a"), value)
-        assert scheduler.ensure_cache_available(request, 0) == (not hit)
+        assert scheduler.prepare_encoder_inputs(
+            request, list(range(len(request.mm_features)))
+        ) == (not hit)
         assert native.queries == [
             (
                 threading.get_ident(),
@@ -506,7 +621,9 @@ def test_scheduler_lookup_selects_get_or_local_encode(monkeypatch, outcome):
                     )
                 )
             )
-            assert scheduler.ensure_cache_available(request, 0)
+            assert scheduler.prepare_encoder_inputs(
+                request, list(range(len(request.mm_features)))
+            )
             assert len(native.queries) == 1  # No Worker query or repeated query.
             if outcome != "evicted":
                 assert torch.equal(cache["a"], value)
@@ -556,7 +673,7 @@ def test_store_loads_capacity_prefix_then_retries_deferred_picture(
     image = TensorSpec((8, 2), "torch.float32", 64)
     request = _store_request("abc", dict.fromkeys("abc", image))
 
-    assert not scheduler.ensure_cache_available(request, 0)
+    assert not scheduler.prepare_encoder_inputs(request, [0, 1])
     assert manager.num_free_slots == 0
     first = scheduler.build_connector_meta(_empty_store_step()).store_loads
     # The CPU range holds one image, but both device reservations exist.
@@ -584,7 +701,7 @@ def test_store_loads_capacity_prefix_then_retries_deferred_picture(
     second = scheduler.build_connector_meta(_empty_store_step()).store_loads
     assert [spec.identifier for spec in second.values()] == ["b"]
     complete(second)
-    assert scheduler.ensure_cache_available(request, 0)
+    assert scheduler.prepare_encoder_inputs(request, [0, 1])
     assert not scheduler.build_connector_meta(_empty_store_step()).store_loads
     assert manager.get_freed_mm_hashes() == (["a"] if first_result == "miss" else [])
 
@@ -600,12 +717,13 @@ def test_store_loads_capacity_prefix_then_retries_deferred_picture(
         manager.free_encoder_input(request, i)
 
     # Only advancing past AB makes their slots available to C.
-    assert not scheduler.ensure_cache_available(request, 16)
+    assert manager.can_allocate(request, 2, 8, 0)
+    assert not scheduler.prepare_encoder_inputs(request, [2])
     assert len(manager.get_freed_mm_hashes()) == 1
     third = scheduler.build_connector_meta(_empty_store_step()).store_loads
     assert [spec.identifier for spec in third.values()] == ["c"]
     complete(third)
-    assert scheduler.ensure_cache_available(request, 16)
+    assert scheduler.prepare_encoder_inputs(request, [2])
     assert manager.get_cached_num_encoder_embeds(request, 2) == 8
     assert manager.num_freeable_slots == 8
     manager.free_encoder_input(request, 2)  # Model consumes C.
@@ -628,14 +746,16 @@ def test_store_group_keeps_existing_cache_until_load_finishes(
     manager.free(seed)
     request = _store_request("ab", dict.fromkeys("ab", image))
 
-    assert not scheduler.ensure_cache_available(request, 0)
+    assert manager.check_and_update_cache(request, 0)
+    assert manager.can_allocate(request, 1, 8, 0)
+    assert not scheduler.prepare_encoder_inputs(request, [1])
     loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
     assert [spec.identifier for spec in loads.values()] == ["b"]
     assert manager.num_freeable_slots == 0
     if outcome == "cancel":
         scheduler.request_finished(request)
         manager.free(request)
-        assert manager.num_freeable_slots == 0
+        assert manager.num_freeable_slots == 8
     scheduler.update_connector_output(
         ECConnectorOutput(
             ec_connector_worker_meta=ECMooncakeWorkerMetadata(
@@ -666,10 +786,10 @@ def test_shared_store_load_survives_one_request_cancellation(
     scheduler, manager = store_admission_scheduler
     owner = _store_request("owner", {"a": SPEC})
     sharer = _store_request("sharer", {"a": SPEC})
-    assert not scheduler.ensure_cache_available(owner, 0)
+    assert not scheduler.prepare_encoder_inputs(owner, [0])
     loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
     assert len(loads) == 1
-    assert not scheduler.ensure_cache_available(sharer, 0)
+    assert not scheduler.prepare_encoder_inputs(sharer, [], blocked_input_id=0)
     assert not scheduler.build_connector_meta(_empty_store_step()).store_loads
     assert manager.num_free_slots == 14  # Not charged twice.
     assert manager.get_cached_num_encoder_embeds(sharer, 0) is None
@@ -685,7 +805,7 @@ def test_shared_store_load_survives_one_request_cancellation(
             )
         )
     )
-    assert scheduler.ensure_cache_available(survivor, 0)
+    assert scheduler.prepare_encoder_inputs(survivor, [0])
     assert manager.get_cached_num_encoder_embeds(survivor, 0) == (2 if hit else None)
     assert not manager.get_cached_input_ids(cancelled)
     scheduler.request_finished(survivor)
