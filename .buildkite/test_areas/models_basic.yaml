@@ -995,6 +995,21 @@ steps:
     tests/models/deepseek_v41/nvidia/test_mxfp4_marlin_padding.py
     tests/models/deepseek_v41/nvidia/test_quantization.py
 
+- label: ":nvidia: (4xB200) Mistral 5 Specialized Decode"
+  key: mistral5-nvidia-specialized-decode-4xb200
+  # Nightly only: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
+  optional: true
+  timeout_in_minutes: 30
+  device: b200-k8s
+  num_devices: 4
+  source_file_dependencies:
+  - vllm/models/mistral/mistral5/nvidia/
+  - tests/models/mistral/mistral5/nvidia/
+  working_dir: "/vllm-workspace/"
+  commands:
+  # The single-GPU tests run in mistral-large-4-unit-tests-b200.
+  - pytest -v -s tests/models/mistral/mistral5 -m distributed
+
 - label: ":nvidia: (B200) Mistral Large 4"
   key: mistral-large-4-unit-tests-b200
   automatic_shard: true
