@@ -553,11 +553,13 @@ def _use_gfx12_prefill_mm(
     from vllm.platforms.rocm import on_gfx1201
 
     return (
-        on_gfx1201()
+        envs.VLLM_ROCM_USE_SKINNY_GEMM
+        and on_gfx1201()
         and bias is None
         and x.dtype in (torch.float16, torch.bfloat16)
         and weight.dtype == x.dtype
         and x.dim() == 2
+        and x.shape[1] == weight.shape[1]
         and x.stride(1) == 1
         and weight.stride(1) == 1
         and 256 < n <= 512
