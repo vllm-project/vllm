@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Load Mistral 5's packed experts through the shared MXFP4 lifecycle."""
 
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 from weakref import WeakMethod
@@ -20,7 +20,7 @@ _PACKED_PARAMS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scal
 
 
 @contextmanager
-def check_packed_expert_load(model: torch.nn.Module) -> Iterator[None]:
+def check_packed_expert_load(model: torch.nn.Module) -> Generator[None]:
     """Reject missing expert slices before zero-filled weights reach the kernel."""
     tracked = []
     try:
