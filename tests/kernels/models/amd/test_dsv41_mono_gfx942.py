@@ -663,8 +663,9 @@ def test_moe_up_gate_on_the_folded_copy(s):
 
 def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
     """A whole layer's K1 and K2 take the fast build (K2 one CTA a CU, on the
-    folded copy of w13, its ug tasks of one FP4 group up to 18 rows) only at
-    TP8 on an MI300X (304 compute units), and not under VLLM_BATCH_INVARIANT.
+    folded copy of w13, its ug tasks of one FP4 group up to 18 rows, merged
+    with the next layer's K1 at 6 rows) only at TP8 on an MI300X (304
+    compute units), and not under VLLM_BATCH_INVARIANT.
     The FFN launch, TP4 and every other deployment keep the 256-CTA kernels,
     the plain copy and main's peer buffer: none of their builds selects a fast
     path, but for the tuned seam of a DSpark draft layer's FFN launch beside a
@@ -696,6 +697,13 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
         # (a key holds the grid of the process state it is made in)
         return MonoBuild(6, 8, 0, ffn=True, experts=128, topk=3)
 
+    def mergeable(tp):
+        # the step widths, of one to three requests, whose K1 has the split
+        # plan: the only ones a gfx942 runner may run a layer's K2 and the
+        # next layer's K1 as one launch at (`DSV41MonoLayer.merges`)
+        rows = (6, 7, 12, 18)
+        return [s for s in rows if layer._k1_split(MonoBuild(s, tp, 0)) is not None]
+
     names = {
         current_platform.get_device_name(i)
         for i in range(current_platform.device_count())
@@ -719,13 +727,14 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
             assert off.ctas == plan.BLOCKS and not any(selected(off))
         assert ug_split(8) == ([1, 1, 2, 1] if fast else [2] * 4)
         assert ug_split(4) == [2] * 4
+        assert mergeable(8) == ([6] if fast else []) and mergeable(4) == []
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
         plan.one_cta_a_cu.cache_clear()
         assert arch.k2_ctas(8) == plan.BLOCKS
         assert not folded(2304 // 8) and peer_regions() == 0
         assert not any(selected(MonoBuild(6, 8, 0))) and not any(selected(draft()))
         assert not draft().dense_seam
-        assert ug_split(8) == [2] * 4
+        assert ug_split(8) == [2] * 4 and mergeable(8) == []
         # a gfx942 GPU of another size (the mono layer itself needs 256 CUs)
         monkeypatch.delenv("VLLM_BATCH_INVARIANT")
         monkeypatch.setattr(
@@ -738,7 +747,7 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
         assert peer_regions() == 0
         assert not any(selected(MonoBuild(6, 8, 0))) and not any(selected(draft()))
         assert not draft().dense_seam
-        assert ug_split(8) == [2] * 4
+        assert ug_split(8) == [2] * 4 and mergeable(8) == []
     finally:
         monkeypatch.undo()
         plan.one_cta_a_cu.cache_clear()

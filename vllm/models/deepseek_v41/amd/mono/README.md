@@ -51,7 +51,10 @@ new, reading vLLM's KV records and weights as loaded.
   front, the MoE's up / gate GEMVs on a fold-encoded copy of w13
   (`weights942.fold_copy`), at steps of up to 18 rows as tasks of one FP4
   group whose waves run one w13 tile each (`runner.ug_groups_at`,
-  `RouteShape.ug_wave_tiles`). They give the other paths' values bit for bit.
+  `RouteShape.ug_wave_tiles`). At a step of exactly 6 rows (one request's),
+  where K1 is on its split plan, a layer's K2 and the next layer's K1 run as
+  one launch on K2's grid (`DSV41MonoLayer.merges`). They give the other
+  paths' values bit for bit.
   The FFN launch beside it (`MonoBuild.k2`) keeps its 256 CTAs and a plain
   copy of w13: a target layer's is unchanged, a DSpark draft layer's takes
   the tuned seam (`MonoBuild.tuned_seam`) and, at every step width, ug tasks
@@ -93,7 +96,7 @@ new, reading vLLM's KV records and weights as loaded.
 A layer's K2 and the next layer's K1 run as one launch (`layer.build_mono_k2k1`)
 at every step width of 1..8 requests (6 rows a request, 5 for the draft's
 layers; `mono_decode.MERGE_WIDTHS`, TP4 and TP8; at TP2 the target's layers at
-1..4 requests): the K2 body without its
+1..4 requests; gfx942's fast build at one request): the K2 body without its
 reduce stage, then the K1 body, whose seam slice takes the MoE's partials
 straight from the peers. The FP4 groups an ug task takes are per TP size and
 step width (`runner.ug_groups_at`). The MoE's down stage runs by queue units

@@ -966,10 +966,11 @@ def test_mono_decode_matches_the_model(
                 for i, (q, c) in enumerate(zip(got_q, clean_q)):
                     assert q < 1.3 * c, f"rank {rank} layer {i} {what} {q} vs {c}"
 
-    # The K2 + K1 merge is CDNA4 only (`DSV41MonoLayer.merges`,
+    # The K2 + K1 merge on CDNA4 (`DSV41MonoLayer.merges`,
     # `mono_decode.MERGE_WIDTHS`): at TP4 and TP8 the widths of 6 drafts on the
     # default KV layout and those of 5 drafts (the CI recipe) on both, at TP2
-    # those of 5 drafts.
+    # those of 5 drafts. (gfx942's fast build merges 6-row steps:
+    # `test_dsv41_mono_numerics.py` holds them against main's kernels.)
     if (tp, rows) in ((2, 8), (4, 8), (8, 8)) and arch == "cdna4":
         for drafts in (6, 5) if kv == "auto" and tp != 2 else (5,):
             _merged_matches_two_launches(vllm_runner, monkeypatch, tp, kv, drafts)

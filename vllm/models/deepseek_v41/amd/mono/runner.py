@@ -38,6 +38,7 @@ from .layer import (
     MAX_TOKENS,
     ZONE_ALIGN,
     MonoBuild,
+    _k1_split,
     _layout,
     build_mono_ffn,
     build_mono_k1,
@@ -398,16 +399,27 @@ class DSV41MonoLayer:
             return self.ug_groups
         return ug_groups_at(self.tp, tokens)
 
+    @staticmethod
+    def _k2_build(b: MonoBuild) -> MonoBuild:
+        """K2's build of a layer whose K1's is `b`. On gfx942, keylist.launch
+        writes an index source's keys between vLLM's indexer and K2
+        (`forward`), so its K2 is the one without the key-table build."""
+        return replace(b, index=False) if GFX942 else b
+
     def merged_kernel(self, key: MonoBuild, nkey: MonoBuild):
-        k = ("k2k1", key, nkey)
+        k = ("k2k1", self._k2_build(key), nkey)
         if k not in self._kernels:
-            self._kernels[k] = build_mono_k2k1(key, nkey)
+            self._kernels[k] = build_mono_k2k1(k[1], nkey)
         return self._kernels[k]
 
     def merges(self, tokens: int) -> bool:
-        if GFX942 or tokens not in self.merge_widths:
+        if tokens not in self.merge_widths:
             return False
-        return self.build(tokens, 0).tuned_front
+        b = self.build(tokens, 0)
+        if GFX942:
+            # the fast build's merge width on K1's split plan: 6 rows
+            return _k1_split(b) is not None
+        return b.tuned_front
 
     @property
     def pending(self) -> bool:
@@ -595,11 +607,8 @@ class DSV41MonoLayer:
                 ixp_kv=ixp[0],
                 ixp_w=ixp[1],
             )
-            # On gfx942, keylist.launch writes an index source's keys between
-            # vLLM's indexer and K2 (forward), so its K2 is the one without
-            # the key-table build.
-            k2 = replace(b, index=False) if GFX942 else b
-            self._kernels[key] = (build_mono_k1(b), build_mono_k2(k2), b)
+            k2 = build_mono_k2(self._k2_build(b))
+            self._kernels[key] = (build_mono_k1(b), k2, b)
         return self._kernels[key]
 
     def ffn_kernel(self, tokens: int, experts: int, topk: int):
@@ -896,7 +905,27 @@ class DSV41MonoLayer:
         )
         if defer:
             outp = [t_.data_ptr() for t_ in (out, res_out, post_out, comb_out, pre_out)]
-            self._pending = {"k2": k2, "key": b, "M": M, "args": k2_args, "ins": outp}
+            self._pending = {
+                "k2": k2,
+                "key": b,
+                "M": M,
+                "args": k2_args,
+                "ins": outp,
+                # the caller's tensors `args` points into, alive until the
+                # launch is queued
+                "hold": (
+                    positions,
+                    slot_mapping,
+                    swa_cache,
+                    swa_indices,
+                    swa_lens,
+                    token_to_req,
+                    comp,
+                    topk,
+                    bt,
+                    outs,
+                ),
+            }
         else:
             _run_compiled(k2, *k2_args, st)
         return outs

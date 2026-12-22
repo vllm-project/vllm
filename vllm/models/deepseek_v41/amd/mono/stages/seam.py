@@ -531,6 +531,40 @@ def fold_slice_k1(c, task, ops):
 
 
 @traced
+def fused_slice_k1(c, task):
+    """The split plan's fold + slice of slice `task` in a launch that also
+    holds the previous layer's K2 (`layer.build_mono_k2k1` on gfx942), whose
+    MoE all-reduce it takes over (`c["fused"]`): a thread's four columns of a
+    token (`stage_reduce_slice`'s quad) summed over the TP ranks' partials in
+    K2's FFN region (in `dense_pair`'s layout, as the fast MoE pushes them)
+    in rank order in fp32, then bf16 -- `moe.reduce_pair`'s sum and rounding,
+    so the same row, stored to `fused["out"]` (K2's output, the pend row) --
+    and the mixes K2's gate put (`fused["mix"]`: the words it stores), then
+    the fold and the lin pairs as `fold_slice_k1` makes them
+    (`reduce_slice_quad`). A CTA past the slices (`task` >= SLICES) polls
+    nothing. Returns the fn weights' loads (`slice_fn_loads_k1`) for
+    `slice_tail_k1`."""
+    s, tid, a = c["S"], c["tid"], c["args"]
+    fused = c["fused"]
+    live = task < SLICES
+    tk = fx.min(task, SLICES - 1)
+    n = s * COLS // QUAD
+    assert n <= THREADS
+    idx = fx.min(tid, n - 1)
+    t = idx // (COLS // QUAD)
+    col = tk * COLS + QUAD * (idx % (COLS // QUAD))
+    rw = [ld_vec(a["res_in"], ((t * HC + h) * HIDDEN + col) // 2, 2) for h in range(HC)]
+    nred = c["d"].tp
+    rspecs = [(fused["red"], dense_pair(src, t, s, col), 2) for src in range(nred)]
+    mspecs = [(fused["mix"], t * MIX + 2 * k, 2) for k in range(MIX // 2)]
+    if live & (tid < n):
+        got = fused["poll"](rspecs + mspecs, nred + MIX // 2, True)
+        mixes = fused_mixes([w for p in got[nred:] for w in p])
+        reduce_slice_quad(c, tk, t, col, got[:nred], rw, *mixes, out=fused["out"])
+    return slice_fn_loads_k1(c, task)
+
+
+@traced
 def slice_tail_k1(c, task, fs):
     """K1's slice past the layer input: the fn weights (`slice_fn_loads_k1`)
     into LDS as `stage_reduce_slice` stores them, then `slice_rest`."""
@@ -939,17 +973,19 @@ def stage_gate(c, t):
 
 @traced
 def stage_gate_k1(c, t):
-    """`stage_gate` in K1 (no fused mix), bit for bit, its serial tail short:
-    the scale / base weights (cold) issued before the partials' poll, and
-    the comb matrix on lanes 16 + 4 r + c, one DPP row, so its row / column
-    gathers are xor butterflies over lanes (1, 2) / (4, 8) on DPP instead of
-    lane gathers through LDS. A lane's (x0 + x1) + (x2 + x3) is the same sum
-    whichever of the four lanes forms it (an fp add or max commutes)."""
+    """`stage_gate` in K1 and in the fast K2's sq seam, bit for bit, its
+    serial tail short: the scale / base weights (cold) issued before the
+    partials' poll, and the comb matrix on lanes 16 + 4 r + c, one DPP row, so
+    its row / column gathers are xor butterflies over lanes (1, 2) / (4, 8) on
+    DPP instead of lane gathers through LDS. A lane's (x0 + x1) + (x2 + x3) is
+    the same sum whichever of the four lanes forms it (an fp add or max
+    commutes). `c["fmix"]` (K2 merged with the next layer's K1): the values it
+    stores also put as that K1's mix pairs, at `stage_gate`'s places."""
     s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
     red = c["red"]
     a = c["args"]
     groups = SLICES // GATE_BLOCK  # 20
-    assert c.get("fmix") is None
+    fmix = c.get("fmix")
     is_comb = (lane >= 16) & (lane < 32)
     j = is_comb.select(lane - 8, fx.min(lane, MIX - 1))
     sc = [ld_f32(a["hc_scale"], i) for i in range(3)]
@@ -975,14 +1011,27 @@ def stage_gate_k1(c, t):
             mix = mix + fx.ptr_load(red + (g * PART + j))
             sq = sq + fx.ptr_load(red + (g * PART + MIX))
         v = mix * hw_rsq(fma(sq, fx.Float32(1.0 / K_MIX), fx.Float32(EPS)))
-        if lane < HC:
-            pre = sigmoid(fma(v, sc[0], base))
-            bo.buffer_store(pre + fx.Float32(HC_EPS), rsrc(a["pre_out"]), t * HC + lane)
-        if (lane >= HC) & (lane < 2 * HC):
-            post = sigmoid(fma(v, sc[1], base))
-            bo.buffer_store(
-                post * fx.Float32(POST_MULT), rsrc(a["post_out"]), t * HC + lane - HC
-            )
+        if const_expr(fmix is not None):
+            # the same expressions, on every lane: the put takes them
+            pre_v = sigmoid(fma(v, sc[0], base)) + fx.Float32(HC_EPS)
+            post_v = sigmoid(fma(v, sc[1], base)) * fx.Float32(POST_MULT)
+            if lane < HC:
+                bo.buffer_store(pre_v, rsrc(a["pre_out"]), t * HC + lane)
+            if (lane >= HC) & (lane < 2 * HC):
+                bo.buffer_store(post_v, rsrc(a["post_out"]), t * HC + lane - HC)
+        else:
+            if lane < HC:
+                pre = sigmoid(fma(v, sc[0], base))
+                bo.buffer_store(
+                    pre + fx.Float32(HC_EPS), rsrc(a["pre_out"]), t * HC + lane
+                )
+            if (lane >= HC) & (lane < 2 * HC):
+                post = sigmoid(fma(v, sc[1], base))
+                bo.buffer_store(
+                    post * fx.Float32(POST_MULT),
+                    rsrc(a["post_out"]),
+                    t * HC + lane - HC,
+                )
         cv = fma(v, sc[2], base)
         # Triton's exp: exp2 of (x - max) log2(e)
         m = butterfly(cv, (1, 2), fx.max)
@@ -995,6 +1044,11 @@ def stage_gate_k1(c, t):
             cv = cv * hw_rcp(butterfly(cv, (4, 8)) + fx.Float32(HC_EPS))
         if is_comb:
             bo.buffer_store(cv, rsrc(a["comb_out"]), t * HC * HC + lane - 16)
+        if const_expr(fmix is not None):
+            # lane j < 8: mix j (pre, post); comb lane 16 + k: mix 8 + k
+            val = (lane < HC).select(pre_v, (lane < 2 * HC).select(post_v, cv))
+            if (lane < 2 * HC) | is_comb:
+                c["put"](fmix, t * MIX + j, val)
     gpu.barrier()
 
 
