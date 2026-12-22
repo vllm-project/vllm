@@ -392,7 +392,8 @@ def build_layer(key: LayerBuild):
         return Smem
 
     if w2r:
-        # the row down's ring takes the LDS the union leaves (no `red` pairs)
+        # the row down's ring takes the LDS the union leaves (no `red` pairs); its
+        # loaders' row lists need both halves of `red`
         Smem = smem(2)
         units = (LDS_BYTES - dsl_size_of(Smem)) // 1024
         while (

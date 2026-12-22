@@ -15,9 +15,9 @@ AITER's shuffled layout.
           last one after the close barrier)
     down  CTA b = 8 g + p owns hidden columns 256 g .. and K part p (512 rows)
           of every slot. Waves 4-7 load: loader k plans slots k, k + 4, ..
-          (their live rows of the K part, compacted 8-row padded per 64-row
-          window) into a circular ring of 1 KB LDS units by async DMA, with
-          the slot's dense scales and its picks' INTER / INTERS. Waves 0-3
+          (their live rows of the K part, compacted, 8 a unit) into a
+          circular ring of 1 KB LDS units by async DMA, with the slot's dense
+          scales and its picks' INTER / INTERS. Waves 0-3
           compute 64 columns each: per slot 4 K steps x 4 16-column tiles of
           the scaled MFMA, dead rows read a zero row -> fp32 partials DPART.
     hand-off  CTA b reduces its two row groups (b, b + 256) over the 8 K
@@ -71,7 +71,6 @@ from vllm.models.ergo.amd.mono.ops import (
     traced,
     uniform,
     xred,
-    xshfl,
 )
 from vllm.models.ergo.amd.mono.stages import experts as X
 from vllm.models.ergo.amd.mono.stages import ring as RG
@@ -89,6 +88,8 @@ READY = -(1 << 31)  # a descriptor's / chain word's valid bit
 DEAD = 0xFFFF  # table entry of a dead row (the zero row)
 OOB = 0x7FFFFFF0  # an async DMA offset past every buffer: zeros, no request
 INTERS_B = I // 32 * 4  # bytes of a pick's INTERS row
+DEAD_AT = 0x70000000  # a listed row's offset past every buffer (a padding row)
+LIST_B = KP_ROWS * 4  # bytes of a loader's row list
 INTER_AUX = CM_DEV | CM_NT  # INTER / INTERS async DMAs
 NG = BLOCKS // KPARTS  # h-groups
 LINE = 32  # fp32 a DPART line: a producer CTA writes whole 128-byte lines
@@ -192,6 +193,12 @@ def _row_scan(x):
 
 
 # ---------------------------------------------------------------- loaders
+def _listed(q):
+    """Byte offset of live row q in a loader's list, `[q % 8][q / 8]`: a lane
+    takes one row of a unit, so it reads those of four units at once."""
+    return (q & 7) * (LIST_B // 8) + (q >> 3) * 4
+
+
 @traced
 def _inter_dma(c, ring, side, P, pk, ni, p):
     """The slot's INTERS (unit side + 1) and INTER (units side + SIDE ..)."""
@@ -238,6 +245,15 @@ def _load(c, nu, k4):
     r_s = rsrc(sfresh64(a["w2s"]), RG.nx(c) * H * (I // 32))
     nw = L.w2_expert_bytes()
     rowbase = sl * (I * SLICE_B) + q * 128 + p * (KP_ROWS * SLICE_B)
+    # the loader's row list, in `red` (free until the hand-off's barrier), past
+    # the lists where dead rows' writes go, and the lane's part of the list
+    jr = lane >> 3
+    rowlist = uniform(lds_addr(c["red"]) + k4 * LIST_B)
+    spare = lds_addr(c["red"]) + LOADERS * LIST_B + 4 * lane
+    mine = rowlist + _listed(jr)
+    # a DMA's lane: compact row l / 8 of the unit, 16 B chunk l % 8; the 32-byte
+    # pair pp of compact row ps holds the row's pair pp - ps
+    chunk = rowbase + 16 * (2 * ((((lane & 7) >> 1) - jr) & 3) + (lane & 1))
 
     def mload(v0):
         # lane L: own slot v0 + 4 (L / 16), group 16 p + L % 16 (8 B pairs)
@@ -276,15 +292,12 @@ def _load(c, nu, k4):
         rk = _mbcnt(bal, 0)
         P = _permute(live_t.select(rk, pk + lane - rk), lane * TOPK + kt)
         ni = (pk + 1) >> 1
-        # plan: live rows per group, 64-row windows padded to 8 rows
+        # plan: the live rows before each group's
         nl = (lane < 16).select(popcount(wv), fx.Int32(0))
-        pw = (nl + xshfl(nl, 1) + 7) & -8
-        pin = ((lane < 16) & ((lane & 1) == 0)).select(pw, fx.Int32(0))
-        inc = _row_scan(pin)
-        wex = inc - pin
-        odd = (lane & 1) != 0
-        pre = odd.select(xshfl(wex, 1), wex) + odd.select(xshfl(nl, 1), fx.Int32(0))
+        inc = _row_scan(nl)
+        pre = inc - nl
         rows = readlane(inc, 15)
+        nd = (rows + 7) >> 3
         # place the fill after slot v - 1's (the chain); its side never wraps
         cum = fx.Int32(0)
         if v > 0:
@@ -293,7 +306,7 @@ def _load(c, nu, k4):
         pad = (s0u + SIDE + ni > n_u).select(n_u - s0u, fx.Int32(0))
         side = (s0u + pad) % n_u
         rowunit0 = cum + pad + SIDE + ni
-        endu = rowunit0 + (rows >> 3)
+        endu = rowunit0 + nd
         desc = pk | (v << 8)
         if lane == 0:
             lds_write(o_fd + 16 * v, cum, desc, side * UNIT, rowunit0)
@@ -308,6 +321,8 @@ def _load(c, nu, k4):
             r = uniform(fx.min(fx.min(dn[0], dn[1]), fx.min(dn[2], dn[3])))
             c0 = uniform(lds_read_now(o_fd + 16 * fx.min(r, v)))
         # table: lane (lg, lr), entry 2 st + h = K step st's row 32 lg + 16 h + lr
+        # -> its ring row; list: the byte offsets of the live rows, in order, and
+        # DEAD_AT for the rest of the last unit
         sideb = ring + side * UNIT
         row0 = (rowunit0 % n_u) * 8
         es = []
@@ -316,43 +331,37 @@ def _load(c, nu, k4):
             pr = lane_gather(pre, 4 * st + lg)
             for h in range_constexpr(2):
                 bit = 16 * h + lr
-                rr = row0 + pr + popcount(wd & ((fx.Int32(1) << bit) - 1))
+                live = ((wd >> bit) & 1) != 0
+                nth = pr + popcount(wd & ((fx.Int32(1) << bit) - 1))
+                rr = row0 + nth
                 rr = (rr >= n_u * 8).select(rr - n_u * 8, rr)
-                es.append((((wd >> bit) & 1) != 0).select(rr, fx.Int32(DEAD)))
+                es.append(live.select(rr, fx.Int32(DEAD)))
+                lds_write(
+                    live.select(rowlist + _listed(nth), spare),
+                    (32 * lg + lr + 128 * st + 16 * h) * SLICE_B,
+                )
         lds_write(
             sideb + lane * 16, *[es[2 * i] | (es[2 * i + 1] << 16) for i in range(4)]
         )
-        # the live rows of each 64-row window, 8 a DMA (lane: row l / 8, 16 B
-        # chunk l % 8; 32-byte pair pp of compact row ps holds pair pp - ps)
+        nth = (nd - 1) * 8 + jr
+        lds_write((nth >= rows).select(rowlist + _listed(nth), spare), DEAD_AT)
+        # the live rows, 8 a DMA
         e = uniform(fx.min(fx.max(fx.ptr_load(rt["expert"] + v), 0), RG.nx(c) - 1))
         r_w = rsrc(w2 + fx.Int64(e) * nw, nw)
-        for wn in range_constexpr(8):
-            lo, hi = readlane(wv, 2 * wn), readlane(wv, 2 * wn + 1)
-            n = popcount(lo) + popcount(hi)
-            if n > 0:
-                wb = readlane(wex, 2 * wn)
-                lv = (((lane < 32).select(lo, hi) >> (lane & 31)) & 1) != 0
-                rw = _mbcnt(lo, hi)
-                byrank = (lane < n).select(
-                    _permute(lv.select(rw, n + lane - rw), lane), fx.Int32(-1)
-                )
-                i = fx.Int32(0)
-                while i * 8 < n:
-                    jr = lane >> 3
-                    row = lane_gather(byrank, (8 * i + jr) & 63)
-                    ps = wb + 8 * i + jr
-                    gch = 2 * ((((lane & 7) >> 1) - ps) & 3) + (lane & 1)
-                    vo = ((8 * i + jr < n) & (row >= 0)).select(
-                        rowbase + (64 * wn + row) * SLICE_B + 16 * gch, fx.Int32(OOB)
-                    )
-                    lds_dma16(
-                        r_w,
-                        ring + ((rowunit0 + (wb >> 3) + i) % n_u) * UNIT,
-                        vo,
-                        CM_NT,
-                        tracked=False,
-                    )
-                    i = i + 1
+        at = ring + (rowunit0 % n_u) * UNIT
+        i = fx.Int32(0)
+        while i + 4 <= nd:
+            ro = lds_read(mine + 4 * i, 4)
+            for x in range_constexpr(4):
+                lds_dma16(r_w, at, ro[x] + chunk, CM_NT, tracked=False)
+                at = at + UNIT
+                at = (at == ring + n_u * UNIT).select(ring, at)
+            i = i + 4
+        while i < nd:
+            lds_dma16(r_w, at, lds_read(mine + 4 * i) + chunk, CM_NT, tracked=False)
+            at = at + UNIT
+            at = (at == ring + n_u * UNIT).select(ring, at)
+            i = i + 1
         # scales, AITER's shuffled layout: unit 2 + j = row pairs 2 j, 2 j + 1
         # of the CTA, K chunks 2 p, 2 p + 1
         for jj in range_constexpr(4):
