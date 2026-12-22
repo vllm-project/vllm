@@ -69,7 +69,6 @@ class NoSignalServer(uvicorn.Server):
         super().__init__(config)
         self.peer_loads = peer_loads
         self._accept_tasks: set[asyncio.Task] = set()
-        self._listen_sockets: list[socket.socket] = []
         self._connecting = 0
         self.shutdown_requested = False
         self.fatal_engine_error: BaseException | None = None
@@ -117,7 +116,6 @@ class NoSignalServer(uvicorn.Server):
         if not self.started:  # lifespan startup failed (uvicorn < 0.50)
             return
         self._publish_load()
-        self._listen_sockets = list(sockets)
         for sock in sockets:
             sock.listen(self.config.backlog)
             sock.setblocking(False)
@@ -127,25 +125,6 @@ class NoSignalServer(uvicorn.Server):
         task = asyncio.create_task(coro)
         self._accept_tasks.add(task)
         task.add_done_callback(self._accept_tasks.discard)
-
-    def stop_accepting(self) -> None:
-        """Close the listeners and idle connections; in-flight requests finish.
-
-        WebSocket sessions are left open: Uvicorn's `shutdown()` closes them
-        with 1012."""
-        logger.info_once("[shutdown] API server: no longer accepting new connections")
-        if self.peer_loads is not None:
-            self.peer_loads[0][self.peer_loads[1]] = _NOT_ACCEPTING
-        for task in self._accept_tasks:
-            task.cancel()
-        for sock in self._listen_sockets:
-            sock.close()
-        for server in getattr(self, "servers", ()):
-            server.close()
-        ws_protocol = self.config.ws_protocol_class
-        for connection in list(self.server_state.connections):
-            if ws_protocol is None or not isinstance(connection, ws_protocol):
-                connection.shutdown()
 
     async def _accept(self, sock: socket.socket) -> None:
         loop = asyncio.get_running_loop()
@@ -301,12 +280,11 @@ async def serve_http(
 
     app.state.request_shutdown = request_shutdown
 
-    def stop_accepting() -> None:
-        # The multi-API-server launcher sends SIGUSR1 for this, then stops the
+    def start_draining() -> None:
+        # The multi-API-server launcher sends SIGUSR1 before it stops the
         # engines: their exit is part of the shutdown, not a failure.
         server.shutdown_requested = True
         app.state.draining = True
-        server.stop_accepting()
 
     engine_client = app.state.engine_client
     keep_alive_on_engine_death = getattr(app.state, "keep_alive_on_engine_death", None)
@@ -346,7 +324,7 @@ async def serve_http(
 
     async def handle_shutdown() -> None:
         await shutdown_event.wait()
-        stop_accepting()
+        app.state.draining = True
 
         if engine_client is not None:
             timeout = engine_client.vllm_config.shutdown_timeout
@@ -380,7 +358,7 @@ async def serve_http(
     try:
         loop.add_signal_handler(signal.SIGINT, request_shutdown)
         loop.add_signal_handler(signal.SIGTERM, request_shutdown)
-        loop.add_signal_handler(signal.SIGUSR1, stop_accepting)
+        loop.add_signal_handler(signal.SIGUSR1, start_draining)
         shutdown_task = loop.create_task(handle_shutdown())
 
         await server_task

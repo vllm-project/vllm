@@ -500,8 +500,7 @@ def run_multi_api_server(args: argparse.Namespace):
             # their in-flight requests, so drain the engines first. The Rust
             # frontend drains itself and is stopped first, as before.
             if shutdown_requested:
-                api_server_manager.stop_accepting()
-            sock.close()
+                api_server_manager.start_draining()
             if local_engine_manager:
                 # Time past the drain deadline to deliver the aborts.
                 local_engine_manager.shutdown(

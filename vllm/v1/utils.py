@@ -271,8 +271,8 @@ class APIServerProcessManager:
             listeners,
         )
 
-    def stop_accepting(self) -> None:
-        """Make the live API servers stop accepting new connections (SIGUSR1)."""
+    def start_draining(self) -> None:
+        """Tell the live API servers that the engines will drain (SIGUSR1)."""
         for proc in self.processes:
             if proc.pid is not None and proc.is_alive():
                 with contextlib.suppress(ProcessLookupError):
@@ -669,7 +669,7 @@ def run_api_server_worker_proc(
     set_process_title("APIServer", str(server_index))
     decorate_logs()
 
-    # Ignore the launcher's stop-accepting signal until serve_http handles it.
+    # Ignore the launcher's drain signal until serve_http handles it.
     signal.signal(signal.SIGUSR1, signal.SIG_IGN)
 
     uvloop.run(
