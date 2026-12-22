@@ -1042,4 +1042,6 @@ steps:
       - tests/models/mistral/
       - vllm/platforms/rocm.py
       commands:
-      - pytest -v -s tests/models/mistral
+      - >-
+        pytest -v -s tests/models/mistral
+        --ignore=tests/models/mistral/mistral5/nvidia
