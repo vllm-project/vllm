@@ -195,8 +195,9 @@ class KeyedRequestQueue(RequestQueue):
 
     def remove_request(self, request: Request) -> None:
         """Remove a specific request from the queue."""
-        if self._entries.pop(request, None) is None:
+        if request not in self._entries:
             raise ValueError("the request is not in the queue")
+        del self._entries[request]
         self._drop_dead_entries()
 
     def remove_requests(self, requests: Iterable[Request]) -> None:

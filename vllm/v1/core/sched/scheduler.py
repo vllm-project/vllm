@@ -1173,15 +1173,15 @@ class Scheduler(SchedulerInterface):
         new_prefills: list[Request] = []
 
         def schedule_prefill_chunk(request: Request) -> bool:
-            if not schedule_running_request(request):
-                return False
+            keep_going = schedule_running_request(request)
             if (
-                request.request_id not in num_scheduled_tokens
+                keep_going
+                and request.request_id not in num_scheduled_tokens
                 and request.status == RequestStatus.RUNNING
                 and self._unsplittable_prefill_tokens(request)
             ):
                 self._starved_prefills.add(request)
-            return True
+            return keep_going
 
         # A chunk at a multimodal item that cannot be split cannot shrink to
         # the budget it is left, and could wait behind the decodes forever. In
@@ -1196,15 +1196,18 @@ class Scheduler(SchedulerInterface):
                 if request.status != RequestStatus.RUNNING:
                     # Preempted for a chunk before it.
                     continue
+                keep_going = True
                 unsplittable = self._unsplittable_prefill_tokens(request)
-                if unsplittable and not schedule_running_request(request, unsplittable):
-                    break
+                if unsplittable:
+                    keep_going = schedule_running_request(request, unsplittable)
                 # Other limits can need a longer chunk.
                 if (
-                    request.request_id not in num_scheduled_tokens
+                    keep_going
+                    and request.request_id not in num_scheduled_tokens
                     and request.status == RequestStatus.RUNNING
-                    and not schedule_prefill_chunk(request)
                 ):
+                    keep_going = schedule_prefill_chunk(request)
+                if not keep_going:
                     break
         while req_index < len(self.running) and token_budget > 0:
             if input_budget <= draft_slots:
@@ -1212,10 +1215,12 @@ class Scheduler(SchedulerInterface):
             request = self.running[req_index]
             if request.is_prefill_chunk:
                 req_index += 1
-            elif not schedule_running_request(request):
+                continue
+            keep_going = schedule_running_request(request)
+            if not keep_going:
                 schedule_prefills = False
                 break
-            elif request.status == RequestStatus.RUNNING:
+            if request.status == RequestStatus.RUNNING:
                 # Otherwise it preempted itself, and `req_index` already points
                 # at the next request.
                 req_index += 1
@@ -1840,10 +1845,8 @@ class Scheduler(SchedulerInterface):
                 scheduled_spec_decode_tokens[request_id] = [-1] * self.num_spec_tokens
             # Track requests still prefilling after this chunk. A promoted load
             # also stays tracked until _update_after_schedule drops it.
-            if (
-                self._unreserve_parked(request)
-                or num_computed_tokens + num_new_tokens < request.num_tokens
-            ):
+            was_parked = self._unreserve_parked(request)
+            if was_parked or num_computed_tokens + num_new_tokens < request.num_tokens:
                 self._prefill_reservations.add(request)
                 new_prefills.append(request)
             # Encoder-related.
@@ -1954,31 +1957,31 @@ class Scheduler(SchedulerInterface):
             request_queue = None
             if not (chunk and (chunks_first or waiting_open is False)):
                 request_queue = next_waiting_queue()
-            if request_queue is None:
-                if not chunk:
-                    break
-            elif not chunk or not (
+            if request_queue is None and not chunk:
+                break
+            if request_queue is not None:
                 # With no running slot free, the waiting requests can only
                 # start async KV loads, which a chunk does not wait for.
-                loads_only
-                # A waiting request that cannot start yet is skipped, so that
-                # the chunk is compared with the one admitted next.
-                or (
-                    self._can_start_waiting(
-                        waiting_head := request_queue.peek_request()
-                    )
-                    and self.ordering.chunk_goes_first(
+                chunk_first = chunk
+                if chunk and not loads_only:
+                    # A waiting request that cannot start yet is skipped, so
+                    # that the chunk is compared with the one admitted next.
+                    waiting_head = request_queue.peek_request()
+                    chunk_first = self._can_start_waiting(
+                        waiting_head
+                    ) and self.ordering.chunk_goes_first(
                         running_prefills.peek_request(), waiting_head
                     )
-                )
-            ):
-                if not schedule_waiting_request(request_queue, loads_only):
-                    finish_waiting()
-                continue
+                if not chunk_first:
+                    keep_going = schedule_waiting_request(request_queue, loads_only)
+                    if not keep_going:
+                        finish_waiting()
+                    continue
 
             request = running_prefills.pop_request()
             processed_prefills.append(request)
-            if not schedule_prefill_chunk(request):
+            keep_going = schedule_prefill_chunk(request)
+            if not keep_going:
                 schedule_prefills = False
                 if not chunks_first:
                     # Out of KV blocks for a running request: admit no more.
