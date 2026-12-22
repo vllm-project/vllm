@@ -17,9 +17,11 @@ from vllm.config.load import LoadConfig
 from vllm.distributed import get_world_group, in_single_pp_stage
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
+from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import (
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
+    filter_duplicate_safetensors_files,
     filter_safetensors_files_by_weight_name,
     runai_safetensors_weights_iterator,
 )
@@ -215,6 +217,11 @@ class RunaiModelStreamerLoader(BaseModelLoader):
                 revision=revision,
             )
 
+        if not is_object_storage_path:
+            hf_weights_files = filter_duplicate_safetensors_files(
+                hf_weights_files, hf_folder, index_file
+            )
+
         if not hf_weights_files:
             raise RuntimeError(
                 f"Cannot find any safetensors model weights with `{model_name_or_path}`"
@@ -281,4 +288,6 @@ class RunaiModelStreamerLoader(BaseModelLoader):
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         """Load weights into a model."""
-        model.load_weights(self.get_all_weights(model_config, model))
+        loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+        if model_config.quantization is None and loaded_weights is not None:
+            DefaultModelLoader.track_weights_loading(model, loaded_weights)

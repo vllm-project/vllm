@@ -51,6 +51,16 @@ vllm serve s3://core-llm/Llama-3-8b \
     --load-format runai_streamer
 ```
 
+## Incomplete checkpoints
+
+For local and Hugging Face Hub checkpoints with a `model.safetensors.index.json`,
+`runai_streamer` loads only the files listed in the index and fails if one is
+missing. Object-storage checkpoints are not checked against the index.
+
+For unquantized models, loading also fails with `Following weights were not
+initialized from checkpoint` if a weight is missing. As with the default loader,
+this check does not cover every layer type, such as linear layers.
+
 ## Model-specific checkpoint selection
 
 For models exposing `is_unused_checkpoint_weight`, `runai_streamer` skips
@@ -61,7 +71,7 @@ this hook; it does not assume a particular MTP tensor prefix.
 Object-storage checkpoints use `model.safetensors.index.json` and verify excluded
 shards against their safetensors headers before streaming. Mixed shards remain
 included. Missing or inconsistent metadata retains the original file list.
-Models without a selection rule keep all files. Distributed streaming with
+Models without a selection rule keep all listed files. Distributed streaming with
 pipeline parallelism also retains the full file list. This optimization does
 not change `runai_streamer_sharded`.
 
