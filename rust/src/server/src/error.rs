@@ -154,7 +154,7 @@ pub fn sanitize_message(message: &str) -> String {
     });
     // Python makes the repeated group atomic to bound backtracking; this
     // engine runs in linear time, and the group matches the same text either
-    // way, since a segment cannot end where `/` or `.` follows.
+    // way, since a segment can only end where `/` or `.` follows.
     static FILE_PATH: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?:/[\w\-]+)+/[\w\-]+\.\w+").unwrap());
 

@@ -18023,7 +18023,7 @@ async fn access_log_disabled_logs_nothing() {
     assert_eq!(lines, Vec::<String>::new());
 }
 
-/// Captures the `--log-error-stack` events as `LEVEL field=value ...`.
+/// Captures the server's ERROR events as `LEVEL field=value ...`.
 #[derive(Clone, Default)]
 struct ErrorLogCapture(Arc<std::sync::Mutex<Vec<String>>>);
 
@@ -18033,7 +18033,10 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLogCapture {
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        if event.metadata().target() != "vllm_server::middleware::error_log" {
+        let metadata = event.metadata();
+        if *metadata.level() != tracing::Level::ERROR
+            || !metadata.target().starts_with("vllm_server::")
+        {
             return;
         }
         let mut line = event.metadata().level().to_string();
@@ -18111,6 +18114,62 @@ async fn log_error_stack_logs_error_responses() {
 #[serial]
 async fn log_error_stack_disabled_logs_nothing() {
     assert_eq!(error_log_lines(false).await, Vec::<String>::new());
+}
+
+/// Every streaming route logs the error that ends a stream as it was before
+/// `sanitize_message`, without `--log-error-stack`. The client's copy has the
+/// path stripped, so the log is the only place left to read it.
+#[tokio::test]
+#[serial]
+async fn stream_errors_are_logged_unsanitized() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let chat = ChatLlm::from_shared_backend(
+        StreamErrorLlm::new(|| vllm_llm::Error::Remote {
+            message: "cannot open /opt/kv/shard.bin".to_string(),
+        }),
+        Arc::new(FakeChatBackend::new()),
+    );
+    let mut app = build_router_with_gates(
+        Arc::new(AppState::new(vec!["test-model".to_string()], chat)),
+        RouteGates {
+            scale_out: true,
+            ..RouteGates::default()
+        },
+    );
+    let capture = ErrorLogCapture::default();
+    let _guard =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+
+    let messages = json!([{ "role": "user", "content": "hello" }]);
+    for (uri, mut body) in [
+        ("/v1/completions", json!({ "prompt": "hello" })),
+        ("/v1/chat/completions", json!({ "messages": messages })),
+        (
+            "/v1/messages",
+            json!({ "messages": messages, "max_tokens": 8 }),
+        ),
+        ("/v1/responses", json!({ "input": "hello" })),
+        (
+            "/inference/v1/generate",
+            json!({ "token_ids": [11, 22], "output_mode": "text", "sampling_params": {} }),
+        ),
+    ] {
+        body["model"] = json!("test-model");
+        body["stream"] = json!(true);
+        let (status, response) = post_json(&mut app, uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {response}");
+        let raw = response["raw"].as_str().expect("SSE body");
+        assert!(!raw.contains("/opt/kv"), "{uri}: {raw}");
+    }
+
+    let lines = capture.0.lock().expect("error log lock").clone();
+    expect_test::expect![[r#"
+        ERROR message=completion stream failed error=remote error: cannot open /opt/kv/shard.bin
+        ERROR message=chat stream failed error=remote error: cannot open /opt/kv/shard.bin
+        ERROR message=Error in Messages stream error=Messages stream failed: remote error: cannot open /opt/kv/shard.bin
+        ERROR message=responses stream failed error=remote error: cannot open /opt/kv/shard.bin
+        ERROR message=raw generate stream failed error=remote error: cannot open /opt/kv/shard.bin"#]].assert_eq(&lines.join("\n"));
 }
 
 /// Captures the events `--enable-log-outputs` logs, one `LEVEL field=value ...`
