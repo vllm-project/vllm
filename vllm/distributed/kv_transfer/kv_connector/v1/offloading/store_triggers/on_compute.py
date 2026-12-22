@@ -108,7 +108,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     @override
     def reset(self) -> None:
         # Active requests store again from chunk 0.
-        self._next_stored_chunk_idxs.clear()
+        for next_idxs in self._next_stored_chunk_idxs.values():
+            next_idxs[:] = [0] * len(next_idxs)
         self._draining.clear()
         self._dropped_chunks.clear()
         self._drain_declines.clear()
@@ -134,11 +135,27 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         return min(next_idxs[config_group_idx], tail_start)
 
     def _next_idxs(self, req_status: RequestOffloadState) -> list[int]:
-        """The next chunk to offer in each group, created at 0."""
+        """The next chunk to offer in each group."""
         req_id = req_status.req.request_id
         next_idxs = self._next_stored_chunk_idxs.get(req_id)
         if next_idxs is None:
             next_idxs = [0] * len(req_status.group_states)
+            # The chunks this admission's own lookup confirmed are readable
+            # from the offload tiers need not be stored again. This also
+            # covers a sibling connector (e.g. the decode side of PD) loading
+            # the prefix into the GPU cache instead of this connector. Lookup
+            # starts after any GPU hit, so it cannot certify that local prefix.
+            if (
+                req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
+                and req_status.num_locally_computed_tokens == 0
+                and req_status.num_offload_hit_tokens > 0
+            ):
+                # The hit boundary in chunks for this admission, as recorded by
+                # update_num_hit_chunks().
+                next_idxs = [
+                    group_state.num_hit_chunks
+                    for group_state in req_status.group_states
+                ]
             self._next_stored_chunk_idxs[req_id] = next_idxs
         return next_idxs
 
