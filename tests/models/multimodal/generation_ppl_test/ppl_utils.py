@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import json
 from typing import cast
 
 import torch
@@ -192,29 +191,6 @@ def vqa_ppl_test(
                 inputs.pop("labels", None)
                 inputs = inputs.to("cuda")
                 input_ids = inputs["input_ids"]
-
-                if n_tokens == 0:
-                    config_image_token_id = hf_model.model.config.image_token_id
-                    print(
-                        "HF input contract:",
-                        json.dumps(
-                            {
-                                "config_image_token_count": int(
-                                    (input_ids == config_image_token_id).sum()
-                                ),
-                                "config_image_token_id": config_image_token_id,
-                                "ppl_image_token_count": int(
-                                    (input_ids == image_token_id).sum()
-                                ),
-                                "ppl_image_token_id": image_token_id,
-                                "pixel_values_shape": list(
-                                    inputs["pixel_values"].shape
-                                ),
-                                "pixel_values_dtype": str(inputs["pixel_values"].dtype),
-                            },
-                            sort_keys=True,
-                        ),
-                    )
 
                 ignore_mask = torch.isin(
                     input_ids,
