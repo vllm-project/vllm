@@ -115,6 +115,7 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
 )
 from vllm.models.deepseek_v4.attention import CompressedAttention
+from vllm.models.deepseek_v4.common.grouped_wo_a import DeepseekV4GroupedWoA
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -779,12 +780,30 @@ class Base(
             qual_name = maybe_prefix(prefix, child_name)
             # Replace modules as needed
             if isinstance(child_module, nn.Linear):
-                new_module = replace_linear_class(
-                    child_module,
-                    get_tp_style(tp_plan, qual_name),
-                    self.quant_config,
-                    prefix=qual_name,
-                )
+                style = get_tp_style(tp_plan, qual_name)
+                is_sharded = style == "colwise" and self.tp_group.world_size > 1
+                if (
+                    hasattr(child_module, "n_groups")
+                    and not list(child_module.children())
+                    and style in ("colwise", "replicate")
+                    and (is_sharded or self.quant_config is not None)
+                ):
+                    # One projection per head group, e.g. DeepSeek-V4's `o_a_proj`.
+                    # Transformers' own is faster, but can't be quantized or sharded.
+                    new_module = DeepseekV4GroupedWoA(
+                        child_module.in_features,
+                        child_module.out_features,
+                        n_groups=child_module.n_groups,
+                        bias=child_module.bias is not None,
+                        quant_config=self.quant_config,
+                        prefix=qual_name,
+                        return_bias=False,
+                        disable_tp=style == "replicate",
+                    )
+                else:
+                    new_module = replace_linear_class(
+                        child_module, style, self.quant_config, prefix=qual_name
+                    )
                 if new_module is child_module:
                     _recursive_replace(child_module, prefix=qual_name)
             elif isinstance(child_module, (nn.Conv2d, nn.Conv3d)):
