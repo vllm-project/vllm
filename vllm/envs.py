@@ -1206,12 +1206,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Queue size for fastsafetensors ParallelLoader pipelined weight
     # loading. Peak load-time VRAM is roughly
-    # model_weights + (1 + queue_size) * shard_size.
+    # model_weights + (2 + queue_size) * chunk_size, where a chunk is a
+    # shard, or part of one for shards over 5 GiB.
     # Default 0 preserves the non-pipelined memory footprint so this
     # change does not shrink the loadable-model envelope. Set to 1
     # (or higher) to overlap producing the next shard's device buffer
     # with the consumer copying the current shard into model params,
-    # at the cost of `queue_size` extra shard-sized buffers resident
+    # at the cost of `queue_size` extra chunk-sized buffers resident
     # at peak during loading.
     "VLLM_FASTSAFETENSORS_QUEUE_SIZE": lambda: int(
         os.getenv("VLLM_FASTSAFETENSORS_QUEUE_SIZE", "0")
