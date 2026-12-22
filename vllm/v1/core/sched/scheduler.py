@@ -1224,7 +1224,6 @@ class Scheduler(SchedulerInterface):
         # Cleared by a chunk that found the KV cache exhausted, if the policy
         # lets waiting requests go before chunks.
         admit_waiting = True
-        loads_only = False
         stopped_on_kv = False
         capacity_bound: bool | None = None
         step_skipped_waiting: deque[Request] = deque()
@@ -1253,12 +1252,20 @@ class Scheduler(SchedulerInterface):
         # Cleared once self.async_kv_waiting's head can't start a load.
         take_async_kv = True
 
-        def schedule_waiting_request(
-            request_queue: RequestQueue, loads_only: bool
-        ) -> ScheduleResult:
+        def only_loads_fit() -> bool:
+            """Whether no running slot or token budget is left, so that waiting
+            requests can only start async KV loads, which take neither until
+            their KV has arrived."""
+            # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
+            # in `running` but still hold a model-runner request slot.
+            num_running = len(self.running) + self.num_waiting_for_streaming_input
+            return num_running >= self.max_num_active_reqs or token_budget <= 0
+
+        def schedule_waiting_request(request_queue: RequestQueue) -> ScheduleResult:
             """Try to schedule the head of a waiting queue."""
             nonlocal encoder_compute_budget, stopped_on_kv, waiting_given_blocks
             nonlocal num_async_kv_loads, take_async_kv, has_sync_kv_loads
+            loads_only = only_loads_fit()
             request = request_queue.peek_request()
             request_id = request.request_id
 
@@ -1892,19 +1899,14 @@ class Scheduler(SchedulerInterface):
                 capacity_bound = num_waiting > len(self.deferred_waiting)
 
         def next_waiting_queue() -> RequestQueue | None:
-            """The waiting queue whose head is tried next, setting `loads_only`
-            for it. None once the step can schedule no more waiting requests."""
-            nonlocal loads_only
+            """The waiting queue whose head is tried next. None once the step can
+            schedule no more waiting requests."""
             if admission_open is None:
                 begin_admission()
             if not admission_open:
                 return None
-            # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
-            # in `running` but still hold a model-runner request slot.
-            num_running = len(self.running) + self.num_waiting_for_streaming_input
-            loads_only = num_running >= self.max_num_active_reqs or token_budget <= 0
             request_queue = None
-            if not loads_only:
+            if not only_loads_fit():
                 if input_budget > draft_slots:
                     # Requests holding KV blocks are always drained first, and are
                     # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
@@ -1916,8 +1918,6 @@ class Scheduler(SchedulerInterface):
                 and self.scheduler_config.max_num_inflight_kv_loads
                 and self._pause_state == PauseState.UNPAUSED
             ):
-                # No running slot or token budget left: start async KV loads
-                # only, which take neither until their KV has arrived.
                 request_queue = self.async_kv_waiting
             if not request_queue:
                 end_admission()
@@ -1927,43 +1927,50 @@ class Scheduler(SchedulerInterface):
         # Next, the running prefill chunks and the WAITING requests take the
         # budget the decodes leave, in the order of the scheduling policy.
         chunks_first = self.ordering.running_prefills_first
-        while True:
-            chunk = chunk_ready()
-            request_queue = None
-            if not (chunk and (chunks_first or admission_open is False)):
-                request_queue = next_waiting_queue()
-            if request_queue is None and not chunk:
-                break
-            if request_queue is not None:
-                # With no running slot free, the waiting requests can only
-                # start async KV loads, which a chunk does not wait for.
-                chunk_first = chunk
-                if chunk and not loads_only:
-                    # A waiting request that cannot start yet is skipped, so
-                    # that the chunk is compared with the one admitted next.
-                    waiting_head = request_queue.peek_request()
-                    chunk_first = self._can_start_waiting(
-                        waiting_head
-                    ) and self.ordering.chunk_goes_first(
-                        running_prefills.peek_request(), waiting_head
-                    )
-                if not chunk_first:
-                    result = schedule_waiting_request(request_queue, loads_only)
-                    if result is ScheduleResult.STOP:
-                        end_admission()
-                    continue
 
-            request = running_prefills.pop_request()
-            processed_prefills.append(request)
-            result = schedule_running_request(request)
-            if result is ScheduleResult.STOP:
-                schedule_prefills = False
-                if not chunks_first:
-                    # Out of KV blocks for a running request: admit no more.
-                    stopped_on_kv = True
-                    admit_waiting = False
-            if admission_open and (preempted_reqs or not admit_waiting):
-                end_admission()
+        def next_queue() -> RequestQueue | None:
+            """The queue whose head is tried next: `running_prefills` or a waiting
+            queue. None once the step can schedule no more requests."""
+            has_chunk = chunk_ready()
+            if has_chunk and chunks_first:
+                return running_prefills
+            waiting_queue = next_waiting_queue()
+            if not has_chunk:
+                return waiting_queue
+            if waiting_queue is None or only_loads_fit():
+                # A chunk does not wait for async KV loads to start.
+                return running_prefills
+            waiting_head = waiting_queue.peek_request()
+            if not self._can_start_waiting(waiting_head):
+                # It is skipped, so that the chunk is compared with the request
+                # admitted next.
+                return waiting_queue
+            if self.ordering.chunk_goes_first(
+                running_prefills.peek_request(), waiting_head
+            ):
+                return running_prefills
+            return waiting_queue
+
+        while True:
+            queue = next_queue()
+            if queue is None:
+                break
+            if queue is running_prefills:
+                request = running_prefills.pop_request()
+                processed_prefills.append(request)
+                result = schedule_running_request(request)
+                if result is ScheduleResult.STOP:
+                    schedule_prefills = False
+                    if not chunks_first:
+                        # Out of KV blocks for a running request: admit no more.
+                        stopped_on_kv = True
+                        admit_waiting = False
+                if admission_open and (preempted_reqs or not admit_waiting):
+                    end_admission()
+            else:
+                result = schedule_waiting_request(queue)
+                if result is ScheduleResult.STOP:
+                    end_admission()
 
         if not defer_prefills:
             if capacity_bound is not None and not preempted_reqs:
