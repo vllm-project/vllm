@@ -20,12 +20,7 @@ import zmq
 from vllm.config.ec_events import ECEventsConfig
 from vllm.config.kv_events import KVEventsConfig, PublisherConfig
 from vllm.logger import init_logger
-from vllm.utils.network_utils import (
-    get_ip,
-    get_tcp_uri,
-    is_valid_ipv6_address,
-    split_zmq_path,
-)
+from vllm.utils.network_utils import get_ip, get_tcp_uri
 from vllm.v1.core.kv_cache_utils import ExternalBlockHash
 
 logger = init_logger(__name__)
@@ -502,18 +497,18 @@ class ZmqEventPublisher(EventPublisher):
 
     @staticmethod
     def _bind(sock: zmq.Socket, endpoint: str) -> str:
-        """Bind; tcp://*:0 binds this node's IP and returns the bound endpoint."""
-        if endpoint != "tcp://*:0":
-            sock.bind(endpoint)
-            return endpoint
-        ip = get_ip()
-        if ip in ("0.0.0.0", "::"):
-            raise ValueError("tcp://*:0 needs a node IP; set VLLM_HOST_IP")
-        if is_valid_ipv6_address(ip):
+        """Bind and report the assigned endpoint when the TCP port is zero."""
+        if endpoint == "tcp://*:0":
+            ip = get_ip()
+            if ip in ("0.0.0.0", "::"):
+                raise ValueError("tcp://*:0 needs a node IP; set VLLM_HOST_IP")
+            endpoint = get_tcp_uri(ip, 0)
+        if endpoint.startswith("tcp://["):
             sock.setsockopt(zmq.IPV6, 1)
-        sock.bind(get_tcp_uri(ip, 0))
-        _, _, port = split_zmq_path(sock.getsockopt_string(zmq.LAST_ENDPOINT))
-        return get_tcp_uri(ip, int(port))
+        sock.bind(endpoint)
+        if endpoint.startswith("tcp://") and endpoint.endswith(":0"):
+            return sock.getsockopt_string(zmq.LAST_ENDPOINT)
+        return endpoint
 
     def _publisher_thread(self) -> None:
         """Background thread that processes the event queue."""

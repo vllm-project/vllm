@@ -40,8 +40,12 @@ For local subscribers, bind the publisher to a fixed loopback address:
 --ec-events-config '{"enable_ec_cache_events":true,"endpoint":"tcp://127.0.0.1:6558","force_bind":true}'
 ```
 
-Without `force_bind`, the publisher connects to these loopback endpoints and
-the subscriber must bind. The optional `replay_endpoint` always binds separately.
+Without `force_bind`, the publisher connects to these IPv4 loopback endpoints and
+the subscriber must bind. For IPv6 loopback, use `tcp://[::1]:5557` with
+`force_bind` enabled. Binding to port `0` lets the OS choose a port for each
+rank. The publisher reports the assigned port in its resolved configuration.
+
+The optional `replay_endpoint` always binds separately.
 Use a distinct port range for replay and restrict access to both listeners to
 trusted subscribers.
 
