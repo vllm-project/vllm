@@ -71,6 +71,8 @@ class FlashInferWarmupCache(WarmupCache):
             not self._is_draft
             and self._vllm_config is not None
             and is_flashinfer_autotune_enabled(self._vllm_config)
+            # TODO(Isotr0py, liusy58): Support FlashInfer managed autotune v2
+            # cache seeding.
             and not is_flashinfer_autotune_v2_enabled(self._vllm_config)
         )
 

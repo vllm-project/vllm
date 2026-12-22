@@ -2631,7 +2631,6 @@ def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path, case: ModelC
             src_ws_files = {
                 f for f in _cache_files(src_ws) if not f.endswith((".lock", ".tmp"))
             }
-            src_autotune_files = _cache_files(src_autotune, "*.json")
             if case is K3_CASE:
                 assert src_ws_files
             monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(dst_ws))
@@ -2643,8 +2642,6 @@ def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path, case: ModelC
             assert "Published the compile cache" in logs
             assert "Adopted the compile cache from a shared store" in logs
             assert src_ws_files <= _cache_files(dst_ws)
-        if src_autotune_files:
-            assert src_autotune_files <= _cache_files(dst_autotune, "*.json")
 
     monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path / "fallback_ws"))
     monkeypatch.setenv(
