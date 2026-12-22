@@ -116,6 +116,7 @@ steps:
   - tests/quantization/test_keep_param_objects.py
   - tests/quantization/test_online.py
   - tests/model_executor/model_loader/test_reload_moe_kernels.py
+  - tests/model_executor/model_loader/test_weight_cache.py
   - tests/benchmarks/test_forward_cli.py
   - vllm/benchmarks/forward/
   - vllm/config/quantization.py
@@ -133,9 +134,11 @@ steps:
   - vllm/model_executor/layers/quantization/online/
   - vllm/model_executor/layers/quantization/quark/
   - vllm/model_executor/layers/quantization/utils/flashinfer_fp4_moe.py
+  - vllm/model_executor/layers/quantization/utils/humming/
   - vllm/model_executor/utils.py
   - vllm/model_executor/model_loader/reload/
   - vllm/distributed/localization.py
+  - vllm/preload/
   - vllm/v1/attention/backends/flashinfer.py
   commands:
     - >-
@@ -148,6 +151,7 @@ steps:
       'tests/quantization/test_online.py::test_online_moe_stages_quantized_weights_for_humming[True-mxfp4-True]'
       tests/quantization/test_online.py::test_quark_mxfp4_humming_activation_override_is_layer_local
       tests/model_executor/model_loader/test_reload_moe_kernels.py
+      tests/model_executor/model_loader/test_weight_cache.py::test_ipc_cache_humming
       tests/benchmarks/test_forward_cli.py::test_bench_forward_muse_synthetic_routing
   mirror:
     amd:

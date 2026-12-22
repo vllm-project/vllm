@@ -905,10 +905,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         if is_weights_pre_processed():
-            if self.mxfp4_backend != Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8:
+            if self.mxfp4_backend not in (
+                Mxfp4MoeBackend.FLASHINFER_TRTLLM_MXFP4_MXFP8,
+                Mxfp4MoeBackend.HUMMING,
+            ):
                 raise RuntimeError(
-                    "pre-processed weights require FLASHINFER_TRTLLM_MXFP4_MXFP8 "
-                    f"moe backend, got {self.mxfp4_backend}"
+                    "pre-processed weights require the FLASHINFER_TRTLLM_MXFP4_MXFP8 "
+                    f"or HUMMING moe backend, got {self.mxfp4_backend}"
                 )
             self._build_moe_kernel(layer)
             return

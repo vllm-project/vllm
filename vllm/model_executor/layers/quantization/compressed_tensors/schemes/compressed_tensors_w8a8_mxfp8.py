@@ -93,6 +93,7 @@ class CompressedTensorsW8A8Mxfp8(CompressedTensorsScheme):
                 raise RuntimeError(
                     "Compressed-tensors MXFP8 backend cannot use pre-processed weights"
                 )
+            self.kernel.restore_pre_processed_weights(layer)
             return
         self.kernel.process_weights_after_loading(layer)
 

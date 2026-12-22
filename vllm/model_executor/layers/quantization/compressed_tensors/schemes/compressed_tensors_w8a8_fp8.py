@@ -84,9 +84,13 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsScheme):
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
         kernel = getattr(self, "fp8_linear", None)
-        return isinstance(kernel, CutlassFp8LinearKernel) or (
-            self.weight_block_size == [128, 128]
-            and isinstance(kernel, CutlassFp8BlockLinearKernel)
+        return (
+            isinstance(kernel, CutlassFp8LinearKernel)
+            or (
+                self.weight_block_size == [128, 128]
+                and isinstance(kernel, CutlassFp8BlockLinearKernel)
+            )
+            or (kernel is not None and kernel.supports_pre_processed_weights)
         )
 
     @classmethod
@@ -165,6 +169,7 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsScheme):
                 layer.processed_weight_dims = (0, 1)
             if not self.is_static_input_scheme:
                 layer.input_scale = None
+            self.fp8_linear.restore_pre_processed_weights(layer)
             return
 
         if self.strategy == QuantizationStrategy.TENSOR:

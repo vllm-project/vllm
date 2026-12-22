@@ -235,8 +235,10 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        return self.requantization_source is None and isinstance(
-            getattr(self, "fp8_linear", None), CutlassFp8LinearKernel
+        kernel = getattr(self, "fp8_linear", None)
+        return self.requantization_source is None and (
+            isinstance(kernel, CutlassFp8LinearKernel)
+            or (kernel is not None and kernel.supports_pre_processed_weights)
         )
 
     def create_weights(
@@ -278,6 +280,7 @@ class Fp8PerTensorOnlineLinearMethod(OnlineLinearBase):
                     "Online FP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            self.fp8_linear.restore_pre_processed_weights(layer)
             layer._already_called_process_weights_after_loading = True
             return
 
@@ -350,8 +353,10 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        return self.requantization_source is None and isinstance(
-            getattr(self, "fp8_linear", None), CutlassFp8BlockLinearKernel
+        kernel = getattr(self, "fp8_linear", None)
+        return self.requantization_source is None and (
+            isinstance(kernel, CutlassFp8BlockLinearKernel)
+            or (kernel is not None and kernel.supports_pre_processed_weights)
         )
 
     def create_weights(
@@ -393,6 +398,7 @@ class Fp8PerBlockOnlineLinearMethod(OnlineLinearBase):
                     "Online FP8 backend cannot use pre-processed weights"
                 )
             layer.input_scale = None
+            self.fp8_linear.restore_pre_processed_weights(layer)
             layer._already_called_process_weights_after_loading = True
             return
 
@@ -471,8 +477,10 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
 
     @property
     def supports_pre_processed_weights(self) -> bool:  # type: ignore[override]
-        return self.requantization_source is None and isinstance(
-            getattr(self, "fp8_linear", None), CutlassFp8LinearKernel
+        kernel = getattr(self, "fp8_linear", None)
+        return self.requantization_source is None and (
+            isinstance(kernel, CutlassFp8LinearKernel)
+            or (kernel is not None and kernel.supports_pre_processed_weights)
         )
 
     def create_weights(
@@ -530,6 +538,7 @@ class Fp8PtpcOnlineLinearMethod(OnlineLinearBase):
                 )
             layer.input_scale = None
             expose_input_quant_key(layer, self.fp8_linear)
+            self.fp8_linear.restore_pre_processed_weights(layer)
             layer._already_called_process_weights_after_loading = True
             return
 

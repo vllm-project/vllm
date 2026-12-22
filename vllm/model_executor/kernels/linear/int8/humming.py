@@ -4,6 +4,7 @@
 import torch
 
 from vllm.model_executor.layers.quantization.utils.humming import (
+    HummingLinearKernelMixin,
     convert_linear_layer_to_humming_standard,
     prepare_humming_linear,
 )
@@ -17,7 +18,7 @@ from .base import (
 )
 
 
-class HummingInt8LinearKernel(Int8LinearKernel):
+class HummingInt8LinearKernel(HummingLinearKernelMixin, Int8LinearKernel):
     """Humming GEMM Kernel for INT8."""
 
     backend = "humming"
@@ -45,6 +46,9 @@ class HummingInt8LinearKernel(Int8LinearKernel):
 
     @classmethod
     def can_implement(cls, config: Int8LinearLayerConfig) -> tuple[bool, str | None]:
+        if not config.is_channelwise:
+            return False, "Humming requires per-channel weight scales"
+
         return True, None
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -56,11 +60,3 @@ class HummingInt8LinearKernel(Int8LinearKernel):
 
         convert_linear_layer_to_humming_standard(layer=layer, name_map=name_map)
         self.humming = prepare_humming_linear(layer, quant_config)
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        return self.humming(x, skip_bias_add=bias is None)

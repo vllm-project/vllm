@@ -26,6 +26,7 @@ from vllm.model_executor.kernels.linear import (
     Fp8LinearKernel,
     Fp8LinearLayerConfig,
     HummingFp8LinearKernel,
+    HummingInt8LinearKernel,
     Int8LinearKernel,
     Int8LinearLayerConfig,
     PerTensorTorchFp8LinearKernel,
@@ -196,6 +197,16 @@ def test_aiter_int8_kernel_can_implement_scale_layouts(
     )
     can_impl, _ = AiterInt8LinearKernel.can_implement(config)
     assert can_impl is expected
+
+
+@pytest.mark.parametrize("is_channelwise", [False, True])
+def test_humming_int8_kernel_requires_channelwise_weights(is_channelwise):
+    config = Int8LinearLayerConfig(
+        is_static_input_scheme=False,
+        is_channelwise=is_channelwise,
+        input_symmetric=True,
+    )
+    assert HummingInt8LinearKernel.can_implement(config)[0] is is_channelwise
 
 
 @pytest.mark.parametrize(

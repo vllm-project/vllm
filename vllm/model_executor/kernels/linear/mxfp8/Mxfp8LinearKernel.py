@@ -37,10 +37,6 @@ class Mxfp8LinearKernel(LinearKernel[Mxfp8LinearLayerConfig]):
     Marlin, emulation).
     """
 
-    supports_pre_processed_weights: bool = False
-    """True if `process_weights_after_loading` only rewrites parameters, so
-    weights exported by the weight cache daemon can be used as-is."""
-
     @classmethod
     def _supports_quant_scheme(
         cls, weight_key: QuantKey | None, activation_key: QuantKey | None
