@@ -27,7 +27,7 @@ from vllm.parser.engine.parser_engine import ReasoningEnd
 from vllm.reasoning import ReasoningParser
 from vllm.reasoning.kimi_k3_reasoning_parser import KimiK3ReasoningParser
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 from vllm.v1.structured_output.backend_outlines import OutlinesBackend, OutlinesGrammar
 from vllm.v1.structured_output.backend_xgrammar import XgrammarBackend
@@ -979,18 +979,48 @@ def test_xgrammar_compiles_choice_without_rewrite(tokenizer):
     assert not accepts("maybe")
 
 
-def test_grammar_metrics_separate_queue_and_execution(tokenizer, monkeypatch):
+def _regex_request(regex: str) -> Request:
+    params = StructuredOutputsParams(regex=regex)
+    params._backend = "xgrammar"
+    return Request(
+        request_id="regex",
+        prompt_token_ids=[0],
+        sampling_params=SamplingParams(structured_outputs=params),
+        pooling_params=None,
+    )
+
+
+def test_grammar_metrics_report_completed_build_once_after_abort(monkeypatch):
     scheduler = create_scheduler(model=TOKENIZER)
     manager = scheduler.structured_output_manager
-    clock = iter([1.0, 1.25, 2.0])
-    monkeypatch.setattr("vllm.v1.structured_output.monotonic", clock.__next__)
+    started, release = Event(), Event()
+
+    def clock():
+        yield 1.0
+        started.set()
+        assert release.wait(MAX_WAIT_SECONDS)
+        yield 1.25
+        yield 2.0
+
+    monkeypatch.setattr("vllm.v1.structured_output.monotonic", clock().__next__)
     try:
-        _build_request(manager, tokenizer, request_id="async", backend="xgrammar")
+        request = _regex_request(DIGITS_REGEX)
+        manager.grammar_init(request)
+        scheduler.add_request(request)
+        assert started.wait(MAX_WAIT_SECONDS)
+        scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+        assert request.status == RequestStatus.FINISHED_ABORTED
+        stats = scheduler.make_stats()
+        assert stats is not None and stats.grammar_timings is None
+
+        release.set()
+        _wait_for_grammar(request)
         stats = scheduler.make_stats()
         assert stats is not None and stats.grammar_timings == [(0.25, 0.75)]
         stats = scheduler.make_stats()
         assert stats is not None and stats.grammar_timings is None
     finally:
+        release.set()
         manager.clear_backend()
         scheduler.shutdown()
 
@@ -1019,14 +1049,7 @@ def test_grammar_metrics_sync_build_has_no_queue(tokenizer, monkeypatch, collect
 
 def test_grammar_metrics_exclude_failed_compilation():
     manager = _create_manager(use_reasoner=False, num_spec_tokens=0)
-    params = StructuredOutputsParams(regex="[")
-    params._backend = "xgrammar"
-    request = Request(
-        request_id="invalid-regex",
-        prompt_token_ids=[],
-        sampling_params=SamplingParams(structured_outputs=params),
-        pooling_params=None,
-    )
+    request = _regex_request("[")
     try:
         manager.grammar_init(request)
         _wait_for_grammar(request)
