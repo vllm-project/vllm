@@ -420,6 +420,9 @@ class SecondaryTierManager(ABC):
 
         Report completion via `get_finished_jobs()`.
 
+        A store that cannot be submitted is reported as a failed `JobResult`,
+        not raised.
+
         Args:
             job_metadata: Job metadata including job_id, keys, and chunk_ids
                           identifying the primary-tier slots to read from.

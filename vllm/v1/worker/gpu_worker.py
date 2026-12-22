@@ -346,6 +346,10 @@ class Worker(WorkerBase):
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
+
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -413,6 +417,9 @@ class Worker(WorkerBase):
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
         # Connectors are created after the communicators, so release them first.
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_prepare()
@@ -547,7 +554,10 @@ class Worker(WorkerBase):
             if assigned_physical_gpu_ids is not None:
                 from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
-                set_assigned_physical_gpu_ids(assigned_physical_gpu_ids)
+                set_assigned_physical_gpu_ids(
+                    assigned_physical_gpu_ids,
+                    parallel_config.assigned_visible_device_ids,
+                )
                 assert self.local_rank < len(assigned_physical_gpu_ids), (
                     f"local_rank {self.local_rank} is out of bounds for "
                     f"assigned_physical_gpu_ids {assigned_physical_gpu_ids}"
@@ -572,6 +582,8 @@ class Worker(WorkerBase):
                         f"({len(assigned_physical_gpu_ids)})"
                     )
             else:
+                # Before initialization, unnamed MIG devices count as one GPU.
+                torch.cuda.init()
                 assert self.local_rank < torch.accelerator.device_count(), (
                     f"DP adjusted local rank {self.local_rank} is out of "
                     f"bounds for {torch.accelerator.device_count()} devices."
