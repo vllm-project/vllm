@@ -1372,13 +1372,14 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     ],
 )
 def test_tie_word_embeddings_prefers_top_level_config(model_type, tied):
-    """The top-level `tie_word_embeddings` decides if it is set, else the text
-    config's, as in `VllmConfig.with_hf_config`."""
+    """Both configs get the top-level `tie_word_embeddings` if it is set, else the
+    text config's."""
     config = AutoConfig.for_model(model_type)
     stub = SimpleNamespace(config=config, text_config=config.get_text_config())
     Base._patch_config(stub)
 
-    assert Base._get_tie_word_embeddings(stub) is tied
+    assert config.tie_word_embeddings is tied
+    assert stub.text_config.tie_word_embeddings is tied
 
 
 def test_init_parameters_keeps_declared_dtype_and_requires_grad():
