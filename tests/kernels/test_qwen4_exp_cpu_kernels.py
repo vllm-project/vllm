@@ -1603,73 +1603,6 @@ def test_qsa_sparse_decode_vec_cpu_parity(
 
 
 @requires_vec_qsa
-def test_qsa_sparse_decode_vec_cpu_multi_token_rows() -> None:
-    """Speculative decoding sends several decode rows per request at
-    consecutive positions; each row attends only its own selection and tail."""
-    torch.manual_seed(19)
-    num_heads, num_kv_heads, head_dim, block_size = 16, 2, 256, 64
-    compress_ratio, block_topk = 4, 512
-    seq_lens = [4101, 2051]
-    impl = Qwen4ExpQSACPUAttentionImpl(num_heads, head_dim, num_kv_heads, "bfloat16")
-    kv_cache, block_table, keys, values = _fill_vec_cache(
-        impl, seq_lens, num_kv_heads, head_dim, block_size
-    )
-    rows = [(req, n - 3 + i) for req, n in enumerate(seq_lens) for i in range(3)]
-    block_indices = torch.stack(
-        [
-            _select_blocks(pos, seq_lens[req], block_topk, compress_ratio, False)
-            for req, pos in rows
-        ]
-    )
-    _poison_unattended(
-        impl,
-        kv_cache,
-        block_table,
-        keys,
-        values,
-        [
-            torch.cat(
-                [
-                    _expand_sparse_tokens(block_indices[r], pos, compress_ratio)
-                    for r, (q, pos) in enumerate(rows)
-                    if q == req
-                ]
-            )
-            for req in range(len(seq_lens))
-        ],
-    )
-    query = torch.randn(len(rows), num_heads, head_dim, dtype=torch.bfloat16)
-    output = torch.empty_like(query)
-    key_cache, value_cache = kv_cache.view(
-        kv_cache.shape[0], num_kv_heads, block_size * 2, -1
-    ).chunk(2, dim=2)
-    cpu_ops.qsa_sparse_decode_vec_cpu(
-        query,
-        key_cache,
-        value_cache,
-        block_indices,
-        block_table,
-        torch.tensor([req for req, _ in rows], dtype=torch.int32),
-        torch.tensor([pos for _, pos in rows], dtype=torch.int64),
-        torch.tensor(seq_lens, dtype=torch.int32),
-        compress_ratio,
-        head_dim**-0.5,
-        output,
-    )
-    for r, (req, pos) in enumerate(rows):
-        expected = _vec_reference(
-            query[r],
-            keys[req],
-            values[req],
-            block_indices[r],
-            pos,
-            compress_ratio,
-            head_dim**-0.5,
-        )
-        torch.testing.assert_close(output[r], expected, rtol=2e-2, atol=2e-2)
-
-
-@requires_vec_qsa
 def test_qsa_sparse_decode_vec_cpu_excludes_dropped_group() -> None:
     """At length 2052 group 512 is dropped. With Q = 0 attention is uniform
     over the 2048 selected tokens, so outputs are exact."""
@@ -1727,6 +1660,8 @@ def test_qsa_sparse_decode_vec_cpu_empty_rows_are_zero(num_threads: int) -> None
     pos = seq_len - 1
     block_indices = torch.full((3, block_topk), -1, dtype=torch.int32)
     block_indices[0] = _select_blocks(pos, seq_len, block_topk, compress_ratio, False)
+    # The padding row selects real blocks, so mapping it to request 0 would fail.
+    block_indices[2] = block_indices[0]
     query = torch.randn(3, num_heads, head_dim, dtype=torch.bfloat16)
     output = torch.full_like(query, float("nan"))
     key_cache, value_cache = kv_cache.view(

@@ -348,11 +348,6 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
         """Sparse attention on the vec cache layout: decode rows (first in the
         batch) use the AVX-512 kernel, prefill rows use masked SDPA."""
         del layer
-        logger.info_once(
-            "Qwen4Exp CPU QSA: sparse attention uses the AVX-512 decode kernel "
-            "and %s prefill.",
-            "zentorch SDPA" if self.use_zentorch_sdpa else "torch SDPA",
-        )
         num_tokens = attn_metadata.num_actual_tokens
         output[num_tokens:].zero_()
         num_decode_tokens = compressed_metadata.num_decode_tokens
@@ -374,6 +369,9 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 scale=self.scale,
                 output=output[:num_decode_tokens],
             )
+            logger.info_once(
+                "Qwen4Exp CPU QSA: sparse decode rows use the AVX-512 kernel."
+            )
         if mapped > num_decode_tokens:
             qsa_sparse_prefill(
                 query[num_decode_tokens:mapped],
@@ -390,6 +388,10 @@ class Qwen4ExpQSACPUAttentionImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
                 scale=self.scale,
                 output=output[num_decode_tokens:mapped],
                 use_zentorch=self.use_zentorch_sdpa,
+            )
+            logger.info_once(
+                "Qwen4Exp CPU QSA: sparse prefill rows use %s.",
+                "zentorch SDPA" if self.use_zentorch_sdpa else "torch SDPA",
             )
         output[mapped:num_tokens].zero_()
         return output

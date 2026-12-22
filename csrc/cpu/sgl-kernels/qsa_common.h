@@ -1,6 +1,7 @@
 // Pieces shared by the two QSA sparse GQA kernels: qsa.cpp (AMX) and
 // qsa_vec.cpp (AVX-512). Input checks, per-row metadata, the split plan and
-// the merge of split results do not depend on the ISA or the cache layout.
+// the merge of split results do not depend on the cache layout. They use
+// AVX-512 and AVX512-BF16, so only BF16-enabled targets may include this.
 
 #pragma once
 
