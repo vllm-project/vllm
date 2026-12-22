@@ -151,6 +151,17 @@ def _monokernel_enabled() -> bool:
     return config is not None and config.kernel_config.monokernel
 
 
+def _flydsl_block32_tuned(n: int, k: int) -> bool:
+    """Whether AITER has tuned FlyDSL 32x32 block-scaled rows for (N, K). Grouped
+    layers (DeepSeek V4 `wo_a`) set their group count after kernel selection, so
+    batched rows over N count too."""
+    return rocm_aiter_ops.is_mxfp8_block32_bpreshuffle_gemm_tuned(n, k) or any(
+        n % batch == 0
+        and rocm_aiter_ops.is_mxfp8_block32_bpreshuffle_gemm_tuned(n // batch, k, batch)
+        for batch in (2, 4, 8)
+    )
+
+
 class AiterTritonMxfp8LinearKernel(Mxfp8LinearKernel):
     """AITER Triton MXFP8 GEMM on ROCm."""
 
@@ -186,7 +197,7 @@ class AiterTritonMxfp8LinearKernel(Mxfp8LinearKernel):
         if (
             blocks != (1, MXFP8_BLOCK_SIZE)
             and not _aiter_backend_forced()
-            and rocm_aiter_ops.is_mxfp8_block32_bpreshuffle_gemm_tuned(N, K)
+            and _flydsl_block32_tuned(N, K)
         ):
             # This kernel reads the scales expanded per row; the native kernel
             # keeps the blocks and runs AITER's tuned FlyDSL block-scaled GEMM.
