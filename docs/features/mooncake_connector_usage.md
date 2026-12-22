@@ -81,6 +81,13 @@ decode = decode_client.post(
 
 When using only stateless proxies in `"request"` mode, you can set `VLLM_MOONCAKE_BOOTSTRAP_PORT=0` on P to disable the embedded bootstrap server (for example, to run multiple prefill instances on one host without assigning separate bootstrap ports).
 
+When the bootstrap server is enabled, P includes both `remote_worker_addrs` and
+`remote_bootstrap_addr` in the returned `kv_transfer_params`. New D workers use
+the worker map directly, while older D workers can continue to query the
+bootstrap server. With `VLLM_MOONCAKE_BOOTSTRAP_PORT=0`, the response omits
+`remote_bootstrap_addr` and requires a destination that understands
+`remote_worker_addrs`.
+
 !!! note
     `"layerwise"` mode and concurrent proxies such as `mooncake_connector_proxy.py` dispatch to P and D at the same time and still require a running bootstrap server and an explicit `transfer_id`.
 

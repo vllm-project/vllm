@@ -22,6 +22,7 @@ import zmq
 import zmq.asyncio
 from huggingface_hub.utils import httpx
 from numpy.typing import NDArray
+
 from vllm import envs
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
@@ -475,6 +476,13 @@ def _validate_layerwise_config(
     parallel = vllm_config.parallel_config
     if parallel.decode_context_parallel_size != 1:
         raise ValueError("Layerwise does not support DCP now.")
+    if transfer.is_kv_producer:
+        extra = transfer.kv_connector_extra_config
+        if (
+            extra.get("bootstrap_server_address") is None
+            and envs.VLLM_MOONCAKE_BOOTSTRAP_PORT <= 0
+        ):
+            raise ValueError("Layerwise P requires the Mooncake bootstrap server")
 
 
 @dataclass(frozen=True)
@@ -1187,6 +1195,10 @@ class MooncakeConnectorScheduler:
             and not vllm_config.kv_transfer_config.enable_kv_checksum
             and current_platform.is_cuda_alike(),
         )
+        # Producer worker endpoints arrive asynchronously through the
+        # scheduler handshake. Initialize this for requests that finish before
+        # any worker metadata is available, including empty metadata updates.
+        self._worker_addrs: dict[str, dict[str, str]] = {}
 
         # D side: requests whose KV P still holds under a lease, from arrival
         # until the pull settles. A request can wait in the queue for longer
@@ -1373,12 +1385,43 @@ class MooncakeConnectorScheduler:
             if not isinstance(meta, MooncakeHandshakeMetadata):
                 continue
             addrs.setdefault(tp_rank, {})[pp_rank] = meta.worker_addr
+        parsed = _parse_remote_worker_addrs(addrs)
+        if parsed is None:
+            self._worker_addrs = {}
+            if addrs:
+                logger.error(
+                    "Mooncake producer worker handshake metadata has an "
+                    "incomplete or invalid TP/PP topology."
+                )
+            return
         self._worker_addrs = {
             str(tp_rank): {
                 str(pp_rank): addr for pp_rank, addr in sorted(pp_map.items())
             }
-            for tp_rank, pp_map in sorted(addrs.items())
+            for tp_rank, pp_map in sorted(parsed.items())
         }
+
+    def _remote_bootstrap_addr(self) -> str | None:
+        """Return the bootstrap URL carried to old decoder workers."""
+        transfer = self.vllm_config.kv_transfer_config
+        if transfer is None:
+            return None
+        extra = transfer.kv_connector_extra_config
+        external_address = extra.get("bootstrap_server_address")
+        if external_address is not None:
+            host, port = get_mooncake_bootstrap_addr(
+                self.vllm_config.parallel_config,
+                external_address=external_address,
+            )
+        else:
+            embedded_port = envs.VLLM_MOONCAKE_BOOTSTRAP_PORT
+            if embedded_port <= 0:
+                return None
+            host, port = get_mooncake_bootstrap_addr(
+                self.vllm_config.parallel_config,
+                embedded_port=embedded_port,
+            )
+        return make_zmq_path("http", host, port)
 
     def _resolve_transfer_id(self, request: "Request") -> TransferId | None:
         params = request.kv_transfer_params
@@ -1685,7 +1728,7 @@ class MooncakeConnectorScheduler:
         if self._layerwise or not delay_free_blocks or not self._worker_addrs:
             return delay_free_blocks, None
 
-        return delay_free_blocks, {
+        params: dict[str, Any] = {
             "do_remote_prefill": True,
             "do_remote_decode": False,
             "remote_engine_id": self.engine_id,
@@ -1694,6 +1737,9 @@ class MooncakeConnectorScheduler:
                 tp_rank: dict(pp_map) for tp_rank, pp_map in self._worker_addrs.items()
             },
         }
+        if (bootstrap_addr := self._remote_bootstrap_addr()) is not None:
+            params["remote_bootstrap_addr"] = bootstrap_addr
+        return delay_free_blocks, params
 
     def _build_layerwise_meta(
         self, meta: MooncakeConnectorMetadata, scheduler_output: SchedulerOutput
@@ -1919,8 +1965,15 @@ class MooncakeConnectorWorker:
             self._sender_listener_t.start()
 
             # Start bootstrap server on global rank 0.
-            if cfg.needs_bootstrap_registration and should_launch_bootstrap_server(
-                parallel_config, external_address=cfg.bootstrap_server_address
+            if (
+                cfg.needs_bootstrap_registration
+                and (
+                    cfg.bootstrap_server_address is not None
+                    or (cfg.bootstrap_port or 0) > 0
+                )
+                and should_launch_bootstrap_server(
+                    parallel_config, external_address=cfg.bootstrap_server_address
+                )
             ):
                 _, port = get_mooncake_bootstrap_addr(
                     parallel_config,
@@ -3244,13 +3297,21 @@ class MooncakeConnectorWorker:
         self,
         remote_engine_id: EngineId,
         worker_addrs: dict[int, dict[int, str]],
-    ) -> None:
+    ) -> bool:
+        normalized = _parse_remote_worker_addrs(worker_addrs)
+        if normalized is None:
+            logger.error(
+                "Ignoring invalid Mooncake worker topology for engine %s.",
+                remote_engine_id,
+            )
+            return False
         existing = self._remote_agents.get(remote_engine_id)
-        if existing is not None and existing != worker_addrs:
+        if existing is not None and existing != normalized:
             for pp_map in existing.values():
                 self._acked_layout_peers.difference_update(pp_map.values())
-        self._remote_agents[remote_engine_id] = worker_addrs
-        self._tp_size[remote_engine_id] = len(worker_addrs)
+        self._remote_agents[remote_engine_id] = normalized
+        self._tp_size[remote_engine_id] = len(normalized)
+        return True
 
     async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str):
         url = remote_bootstrap_addr + "/query"
@@ -3282,16 +3343,12 @@ class MooncakeConnectorWorker:
                 data: dict = response.json()
                 for dp_entry in data.values():
                     remote_engine_id = dp_entry["engine_id"]
-                    self._register_remote_agents(
-                        remote_engine_id,
-                        {
-                            int(tp_rank): {
-                                int(pp_rank): worker_addr
-                                for pp_rank, worker_addr in tp_entry.items()
-                            }
-                            for tp_rank, tp_entry in dp_entry["worker_addr"].items()
-                        },
-                    )
+                    worker_addrs = _parse_remote_worker_addrs(dp_entry["worker_addr"])
+                    if worker_addrs is None:
+                        raise ValueError(
+                            f"Invalid worker topology for engine {remote_engine_id}"
+                        )
+                    self._register_remote_agents(remote_engine_id, worker_addrs)
         except Exception as e:
             logger.error(
                 "Failed to connect to bootstrap server %s (%s): %s",
@@ -4601,7 +4658,8 @@ def get_mooncake_bootstrap_addr(
         if not host or not 1 <= port <= 65535:
             raise ValueError("bootstrap_server_address must specify a host and port")
         return host, port
-    assert embedded_port is not None
+    if embedded_port is None or not 1 <= embedded_port <= 65535:
+        raise ValueError("Mooncake bootstrap server is disabled")
     if parallel_config.local_engines_only:
         # In hybrid or external LB mode, connect to local server.
         host = "127.0.0.1"

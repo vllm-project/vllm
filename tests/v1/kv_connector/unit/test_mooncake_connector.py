@@ -24,6 +24,7 @@ import pytest
 import torch
 import zmq.asyncio
 from huggingface_hub.utils import httpx
+
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
@@ -1084,20 +1085,30 @@ def test_handshake_metadata_and_opaque_kv_transfer_params_roundtrip():
     delay_free, returned = p_sched.request_finished(request, block_ids=([],))
     assert (delay_free, returned) == (False, None)
 
-    # Completed prefill returns opaque kv_transfer_params without bootstrap addr.
+    # Enabled bootstrap is retained alongside the opaque worker map for old
+    # decoder workers that only understand remote_bootstrap_addr.
     delay_free, returned = p_sched.request_finished(request, block_ids=([10, 11],))
     assert delay_free is True
-    assert returned == {
+    assert returned is not None
+    assert returned["remote_bootstrap_addr"].startswith("http://")
+    assert returned["remote_worker_addrs"] == {
+        "0": {"0": "tcp://10.0.0.1:41001", "1": "tcp://10.0.0.1:41002"},
+        "1": {"0": "tcp://10.0.0.2:41003", "1": "tcp://10.0.0.2:41004"},
+    }
+    assert {
+        key: returned[key]
+        for key in (
+            "do_remote_prefill",
+            "do_remote_decode",
+            "remote_engine_id",
+            "transfer_id",
+        )
+    } == {
         "do_remote_prefill": True,
         "do_remote_decode": False,
         "remote_engine_id": p_connector.engine_id,
         "transfer_id": request.request_id,
-        "remote_worker_addrs": {
-            "0": {"0": "tcp://10.0.0.1:41001", "1": "tcp://10.0.0.1:41002"},
-            "1": {"0": "tcp://10.0.0.2:41003", "1": "tcp://10.0.0.2:41004"},
-        },
     }
-    assert "remote_bootstrap_addr" not in returned
     assert request.kv_transfer_params == original_params
 
     # Forward returned kv_transfer_params verbatim to a consumer scheduler.
@@ -1129,10 +1140,10 @@ def test_handshake_metadata_and_opaque_kv_transfer_params_roundtrip():
     }
     pull_meta = d_meta.reqs_to_recv[p_connector.engine_id][d_request.request_id]
     assert pull_meta.transfer_id == request.request_id
-    assert pull_meta.remote_bootstrap_addr is None
+    assert pull_meta.remote_bootstrap_addr == returned["remote_bootstrap_addr"]
     assert pull_meta.remote_worker_addrs == expected_addrs
     heartbeat = d_meta.lease_heartbeats[p_connector.engine_id]
-    assert heartbeat.remote_bootstrap_addr is None
+    assert heartbeat.remote_bootstrap_addr == returned["remote_bootstrap_addr"]
     assert heartbeat.remote_worker_addrs == expected_addrs
     assert heartbeat.transfer_ids == [request.request_id]
 
@@ -1233,6 +1244,25 @@ def test_scheduler_layerwise_requires_explicit_transfer_id_and_returns_none():
     assert returned is None
 
 
+def test_scheduler_omits_bootstrap_addr_when_explicitly_disabled(monkeypatch):
+    monkeypatch.setenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "0")
+    config = create_vllm_config(kv_connector="MooncakeConnector", kv_role="kv_producer")
+    connector = create_scheduler(config).get_kv_connector()
+    assert isinstance(connector, MooncakeConnector)
+    scheduler = connector.connector_scheduler
+    assert scheduler is not None
+    connector.set_xfer_handshake_metadata_pp_aware(
+        {(0, 0): MooncakeHandshakeMetadata(worker_addr="tcp://10.0.0.1:41001")}
+    )
+    request = create_request(request_id=13, do_remote_decode=True)
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    delay_free, params = scheduler.request_finished(request, block_ids=([1],))
+    assert delay_free
+    assert params is not None
+    assert "remote_bootstrap_addr" not in params
+    assert "remote_worker_addrs" in params
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -1244,6 +1274,21 @@ def test_scheduler_layerwise_requires_explicit_transfer_id_and_returns_none():
         ({"0": {}}, None),
         ({"0": {"0": ""}}, None),
         ({"-1": {"0": "tcp://10.0.0.1:41001"}}, None),
+        ({"0": {"1": "tcp://10.0.0.1:41001"}}, None),
+        (
+            {
+                "0": {"0": "tcp://10.0.0.1:41001"},
+                "1": {
+                    "0": "tcp://10.0.0.2:41002",
+                    "1": "tcp://10.0.0.2:41003",
+                },
+            },
+            None,
+        ),
+        ({"0": {"0": "host:41001"}}, {0: {0: "tcp://host:41001"}}),
+        ({"0": {"0": "tcp://host"}}, None),
+        ({"0": {"0": "tcp://host:0"}}, None),
+        ({"0": {"0": "tcp://" + "a" * 600 + ":41001"}}, None),
     ],
 )
 def test_parse_remote_worker_addrs(raw, expected):
@@ -1324,9 +1369,12 @@ def test_bootstrap_port_zero_disables_bootstrap_and_reports_handshake(monkeypatc
 
     vllm_config = _make_worker_vllm_config("kv_producer")
     with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        assert not should_launch_bootstrap_server(vllm_config)
+        assert not should_launch_bootstrap_server(vllm_config.parallel_config)
         with pytest.raises(ValueError, match="disabled"):
-            get_mooncake_bootstrap_addr(vllm_config)
+            get_mooncake_bootstrap_addr(
+                vllm_config.parallel_config,
+                embedded_port=0,
+            )
 
         connector = MooncakeConnector(
             vllm_config,
@@ -1348,7 +1396,10 @@ def test_bootstrap_port_zero_disables_bootstrap_and_reports_handshake(monkeypatc
 
     # Explicit bootstrap_server_address remains enabled even when port env is 0.
     explicit_cfg = _make_bootstrap_vllm_config(bootstrap_server_address="10.0.0.5:8999")
-    assert get_mooncake_bootstrap_addr(explicit_cfg) == ("10.0.0.5", 8999)
+    assert get_mooncake_bootstrap_addr(explicit_cfg.parallel_config) == (
+        "10.0.0.5",
+        8999,
+    )
 
     # Layerwise producer fails fast when bootstrap is disabled.
     lw_config = create_vllm_config(
