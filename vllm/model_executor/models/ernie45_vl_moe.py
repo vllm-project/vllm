@@ -199,7 +199,8 @@ class ModalityTokenIndices:
     # Patch tokens followed by the tokens next to each run of patches.
     vision: torch.Tensor
     num_patches: int
-    # Tokens next to a run of patches and whether each one is a delimiter.
+    # Tokens next to a run of patches or at a request edge, and whether each
+    # one is a delimiter.
     boundary: torch.Tensor
     boundary_is_vision: torch.Tensor
 
@@ -261,17 +262,25 @@ def split_tokens_by_modality(
     )
 
 
+# Token kinds in the mask sent to later pipeline stages. They rebuild the exact
+# expert batches of the first stage, since kernels may round differently for
+# batches of other sizes.
+_PATCH, _TEXT_BOUNDARY, _VISION_BOUNDARY = 1, 2, 3
+
+
 def _visual_token_mask(
     token_indices: ModalityTokenIndices | None, hidden_states: torch.Tensor
 ) -> torch.Tensor:
-    """The tokens routed to the vision experts, for the next pipeline stage."""
+    """The routing indices as a per-token mask, for the next pipeline stage."""
     mask = torch.zeros(
         (hidden_states.shape[0], 1), dtype=torch.uint8, device=hidden_states.device
     )
     if token_indices is not None:
-        mask.index_fill_(0, token_indices.vision[: token_indices.num_patches], 1)
+        mask.index_fill_(0, token_indices.vision[: token_indices.num_patches], _PATCH)
         mask.index_copy_(
-            0, token_indices.boundary, token_indices.boundary_is_vision.to(mask.dtype)
+            0,
+            token_indices.boundary,
+            token_indices.boundary_is_vision.to(mask.dtype) + _TEXT_BOUNDARY,
         )
     return mask
 
@@ -279,21 +288,28 @@ def _visual_token_mask(
 def _split_tokens_by_mask(
     visual_token_mask: torch.Tensor,
 ) -> ModalityTokenIndices | None:
-    """Routing indices on a later pipeline stage, which only has the mask."""
-    mask = visual_token_mask.view(-1).bool()
+    """The first stage's routing indices, rebuilt on a later pipeline stage."""
+    mask = visual_token_mask.view(-1)
+    is_patch_or_boundary = torch.stack([mask == _PATCH, mask >= _TEXT_BOUNDARY])
     # Needed on the host to size the per-modality batches; read once per step.
     with gpu_sync_allowed():
-        num_vision_tokens = int(mask.sum())
-    if num_vision_tokens == 0:
+        num_patches, num_boundary = is_patch_or_boundary.sum(-1).tolist()
+    if num_patches == 0:
         return None
-    vision = torch.nonzero_static(mask, size=num_vision_tokens).view(-1)
-    text = torch.nonzero_static(~mask, size=mask.numel() - num_vision_tokens).view(-1)
+    # Row-major order gives the patches first, then the boundary tokens.
+    vision = torch.nonzero_static(
+        is_patch_or_boundary, size=num_patches + num_boundary
+    )[:, 1].contiguous()
+    boundary = vision[num_patches:]
+    text = torch.nonzero_static(mask != _PATCH, size=mask.numel() - num_patches)
     return ModalityTokenIndices(
-        text=text,
+        text=text.view(-1),
         vision=vision,
-        num_patches=num_vision_tokens,
-        boundary=vision[:0],
-        boundary_is_vision=mask.new_zeros((0, 1)),
+        num_patches=num_patches,
+        boundary=boundary,
+        boundary_is_vision=(
+            mask.index_select(0, boundary) == _VISION_BOUNDARY
+        ).unsqueeze(-1),
     )
 
 

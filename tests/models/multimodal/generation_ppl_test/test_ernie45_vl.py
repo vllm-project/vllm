@@ -97,3 +97,29 @@ def test_delimiters_at_split_request_edges_route_to_vision(monkeypatch):
     expected = torch.zeros(num_tokens, dtype=torch.bool)
     expected[: input_ids.numel()] = torch.isin(input_ids, DELIMITER_IDS)
     assert torch.equal(routed, expected)
+
+
+def test_later_pipeline_stages_rebuild_the_same_expert_batches(monkeypatch):
+    """Expert batches of different sizes can round differently on some GPUs."""
+    monkeypatch.setattr(ernie45_vl_moe, "is_pin_memory_available", lambda: False)
+    # Two requests, with patches next to delimiters and next to text tokens.
+    input_ids = torch.tensor(
+        [TEXT, IMAGE_START, PATCH, PATCH, IMAGE_END, TEXT, TEXT, PATCH, TEXT]
+    )
+    num_tokens = input_ids.numel() + 2
+    first_stage = split_tokens_by_modality(
+        input_ids == PATCH,
+        input_ids,
+        num_tokens,
+        DELIMITER_IDS,
+        torch.tensor([0, 6, input_ids.numel()]),
+    )
+    assert first_stage is not None
+
+    mask = ernie45_vl_moe._visual_token_mask(first_stage, torch.empty(num_tokens, 1))
+    later_stage = ernie45_vl_moe._split_tokens_by_mask(mask)
+
+    assert later_stage is not None
+    assert later_stage.num_patches == first_stage.num_patches
+    for field in ("text", "vision", "boundary", "boundary_is_vision"):
+        assert torch.equal(getattr(later_stage, field), getattr(first_stage, field))
