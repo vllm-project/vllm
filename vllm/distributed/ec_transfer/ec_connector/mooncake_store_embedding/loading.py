@@ -123,11 +123,6 @@ class EncoderCacheAllocator:
         identifiers = {request.mm_features[i].identifier for i in input_ids}
         if missing != identifiers or len(identifiers) != len(input_ids):
             return None
-        if any(
-            manager.get_cached_num_encoder_embeds(request, i) is not None
-            for i in input_ids
-        ):
-            return None
 
         shared = {
             i
@@ -147,11 +142,6 @@ class EncoderCacheAllocator:
         cached = [i for i in remaining if i not in input_ids]
         # Existing hits are part of the group too: do not evict them while
         # making room for its missing pictures.
-        for i in cached:
-            if manager.get_cached_num_encoder_embeds(
-                request, i
-            ) != request.get_num_encoder_embeds(i):
-                return None
         for i in cached:
             manager.check_and_update_cache(hold, i)
         admitted = False
