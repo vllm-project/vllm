@@ -84,14 +84,6 @@ class ECMooncakeScheduler:
         ensure_mooncake_available()
         config = MooncakeECConfig.from_vllm_config(vllm_config)
 
-        self._prefetch_buffer_bytes = (
-            config.store_prefetch_buffer_bytes
-            if config.is_producer and config.store_prefetch
-            else 0
-        )
-        self._scheduler_prefetch = None
-        self._memfd_prefetch = bool(self._prefetch_buffer_bytes)
-        self._shared_pool_bytes = config.store_read_buffer_bytes
         self._store_candidates: list[tuple[str, str, TensorSpec]] = []
         self._cross_encoder_cache = config.cross_encoder_cache
         self._store_loading: StoreLoadScheduler | None = None
@@ -109,16 +101,6 @@ class ECMooncakeScheduler:
         self._push_wait_timeout = config.push_wait_timeout_s
         self._vllm_config = vllm_config
         self._model_config = vllm_config.model_config
-        if self._memfd_prefetch:
-            from ..mooncake_store_embedding.data import build_embedding_namespace
-            from ..mooncake_store_embedding.loading import MemfdSchedulerPrefetch
-
-            self._scheduler_prefetch = MemfdSchedulerPrefetch(
-                build_embedding_namespace(vllm_config),
-                self._shared_pool_bytes,
-                self._prefetch_buffer_bytes,
-                workers=config.store_prefetch_workers,
-            )
         self._control_client = ControlClient(config.control_timeout_ms)
         self._control_executor = ThreadPoolExecutor(
             max_workers=_CONTROL_WORKERS,
@@ -396,28 +378,6 @@ class ECMooncakeScheduler:
                 return str(item["transfer_id"])
         return None
 
-    def on_new_request(self, request: Any) -> None:
-        if not self._prefetch_buffer_bytes:
-            return
-        # Only this newly arrived request is inspected. No global candidate scan.
-        outputs = {}
-        for index, feature in enumerate(request.mm_features or []):
-            if feature.modality != "image":
-                continue
-            if (
-                feature.mm_position.offset + feature.mm_position.length
-                <= request.num_computed_tokens
-            ):
-                continue
-            if self._encoder_cache_query(
-                request, index
-            ) == request.get_num_encoder_embeds(index):
-                continue
-            output = self._encoder_output_spec(request, index)
-            if output.nbytes + 24 <= self._prefetch_buffer_bytes:
-                outputs[feature.identifier] = output
-        self._scheduler_prefetch.add(request.request_id, outputs)
-
     def ensure_cache_available(self, request: Any, num_computed_tokens: int) -> bool:
         if self._is_producer:
             for index, feature in enumerate(request.mm_features):
@@ -446,10 +406,6 @@ class ECMooncakeScheduler:
                     != request.get_num_encoder_embeds(index)
                 )
             }
-            if self._memfd_prefetch:
-                self._scheduler_prefetch.resolve_request_misses(
-                    request.request_id, expected, self._store_loading
-                )
             indices = {
                 request.mm_features[index].identifier: index for index in input_ids
             }
@@ -601,15 +557,7 @@ class ECMooncakeScheduler:
             if request_id not in preempted
         }
         if self._store_loading is not None:
-            if self._memfd_prefetch:
-                pool = self._scheduler_prefetch
-                pool.reconcile(self._store_loading.live_load_ids())
-                starts = self._store_loading.metadata(ready=pool.ready)
-                starts = pool.resolve_completed_misses(starts, self._store_loading)
-                meta.store_shared_loads = pool.dispatch(starts)
-                meta.store_shared_region = pool.descriptor
-            else:
-                meta.store_loads = self._store_loading.metadata()
+            meta.store_loads = self._store_loading.metadata()
         self._store_candidates.clear()
         for push_spec in self._pushes_to_prepare.values():
             meta.pushes.append(push_spec)
@@ -625,10 +573,6 @@ class ECMooncakeScheduler:
         meta = connector_output.ec_connector_worker_meta
         if not isinstance(meta, ECMooncakeWorkerMetadata):
             return
-        if self._memfd_prefetch:
-            self._scheduler_prefetch.complete(
-                meta.store_read_results, meta.store_copy_done
-            )
         if self._store_loading is not None:
             self._local_cache.update(
                 self._store_loading.complete(
@@ -645,17 +589,13 @@ class ECMooncakeScheduler:
         self._failed_saves.update(meta.failed_saves)
 
     def has_pending_push_work(self) -> bool:
-        return (
-            (self._memfd_prefetch and self._scheduler_prefetch.has_pending())
-            or self._scheduler_pending_work
-            or (self._store_loading is not None and self._store_loading.has_pending())
+        return self._scheduler_pending_work or (
+            self._store_loading is not None and self._store_loading.has_pending()
         )
 
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
         if self._encoder_cache_allocator is not None:
             self._encoder_cache_allocator.request_finished(request.request_id)
-        if self._scheduler_prefetch is not None:
-            self._scheduler_prefetch.cancel(request.request_id)
         if self._store_loading is not None:
             self._store_loading.request_finished(request.request_id)
         if self._is_consumer and getattr(request, "ec_transfer_params", None):
@@ -702,8 +642,6 @@ class ECMooncakeScheduler:
         dispatch and drain worker I/O before resetting scheduling state.
         """
         self._local_cache.clear()
-        if self._scheduler_prefetch is not None:
-            self._scheduler_prefetch.reset()
         if self._store_loading is not None:
             self._store_loading.reset()
         self._transfers.invalidate_local(time.monotonic())
@@ -715,9 +653,6 @@ class ECMooncakeScheduler:
         self._event_ready_shards.clear()
 
     def close(self) -> None:
-        if self._scheduler_prefetch is not None:
-            self._scheduler_prefetch.close()
-            self._scheduler_prefetch = None
         self._control_executor.shutdown(wait=True, cancel_futures=True)
         self._control_client.close()
         self._event_inbox.close()

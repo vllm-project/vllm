@@ -3,6 +3,8 @@
 
 import ctypes
 import gc
+import threading
+import time
 import weakref
 from concurrent.futures import Future
 from unittest.mock import MagicMock, patch
@@ -261,6 +263,109 @@ def _empty_store_step():
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
     )
+
+
+@pytest.mark.parametrize("outcome", ["hit", "miss", "cancel", "unsafe"])
+def test_demand_read_preserves_reservations_until_completion(
+    store_admission_scheduler, outcome
+):
+    """Pending GET holds capacity; completion copies bytes or safely refunds."""
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (  # noqa: E501
+        StoreLoadWorker,
+    )
+    from vllm.v1.outputs import ECConnectorOutput
+
+    entered, finish = threading.Event(), threading.Event()
+
+    class DelayedStore(MemoryStore):
+        def batch_get_into(self, keys, pointers, sizes):
+            entered.set()
+            assert finish.wait(5)
+            if outcome == "unsafe":
+                return [-901] * len(keys)
+            return super().batch_get_into(keys, pointers, sizes)
+
+    native = DelayedStore()
+    client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=80)
+    loader = StoreLoadWorker(client, KEY)
+    scheduler, manager = store_admission_scheduler
+    request = _store_request("R", {"a": SPEC})
+    value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    try:
+        if outcome in {"hit", "cancel"}:
+            client.put_tensor(make_embedding_key(KEY, "a"), value)
+        assert not scheduler.ensure_cache_available(request, 0)
+        assert manager.num_free_slots == 14
+        loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
+        for load_id, spec in loads.items():
+            loader.submit(load_id, spec, "cpu")
+        assert entered.wait(5)
+        cache = {}
+        assert loader.progress(cache, "cpu", lambda *args: None) == ({}, set())
+        assert not cache
+        if outcome == "cancel":
+            scheduler.request_finished(request)
+            manager.free(request)
+            assert manager.num_freeable_slots == 14
+        finish.set()
+        deadline = time.monotonic() + 5
+
+        def progress():
+            while True:
+                results, copied = loader.progress(cache, "cpu", lambda *args: None)
+                if results or copied:
+                    return results, copied
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+
+        if outcome == "unsafe":
+            with pytest.raises(store_client.EmbeddingStoreError, match="unconfirmed"):
+                progress()
+            assert manager.num_freeable_slots == 14
+            assert native.registered and client._poisoned
+            return
+        results, copied = progress()
+        scheduler.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECMooncakeWorkerMetadata(
+                    store_read_results=results, store_copy_done=copied
+                )
+            )
+        )
+        if outcome in {"hit", "cancel"}:
+            assert torch.equal(cache["a"], value)
+        else:
+            assert not cache
+            assert manager.num_free_slots == 16
+        if outcome != "cancel":
+            assert scheduler.ensure_cache_available(request, 0)
+            scheduler.request_finished(request)
+            manager.free(request)
+        assert manager.num_freeable_slots == 16
+        loader.reset()
+    finally:
+        finish.set()
+        if client._poisoned:
+            with pytest.raises(store_client.EmbeddingStoreError):
+                loader.shutdown()
+        else:
+            loader.shutdown()
+            client.close()
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["store_prefetch", "store_prefetch_buffer_bytes", "store_prefetch_workers"],
+)
+def test_removed_prefetch_options_are_rejected(option):
+    from vllm.distributed.ec_transfer.ec_connector.mooncake.config import (
+        MooncakeECConfig,
+    )
+
+    config = create_ec_vllm_config(ec_role="ec_producer")
+    config.ec_transfer_config.ec_connector_extra_config[option] = 1
+    with pytest.raises(ValueError, match="prefetch was removed"):
+        MooncakeECConfig.from_vllm_config(config)
 
 
 @pytest.mark.parametrize("first_result", ["hit", "miss", "cancel"])
@@ -524,9 +629,7 @@ def test_worker_sends_same_bytes_to_pd_and_store_with_pool_fallback(
     config.lora_config = None
     config.ec_transfer_config.ec_buffer_device = "cpu"
     config.ec_transfer_config.ec_buffer_size = capacity
-    config.ec_transfer_config.ec_connector_extra_config.update(
-        cross_encoder_cache=True, store_prefetch=False
-    )
+    config.ec_transfer_config.ec_connector_extra_config.update(cross_encoder_cache=True)
     instance = worker.ECMooncakeWorker(config)
     instance.start_services()
     value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
