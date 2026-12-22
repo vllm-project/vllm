@@ -48,7 +48,11 @@ LO_SCALE = tl.constexpr(2048.0)
 LO_UNSCALE = tl.constexpr(1.0 / 2048.0)
 
 
-@triton.jit
+# Mixed batches offset both index views; each program only accesses scalars.
+@triton.jit(
+    do_not_specialize=["stride_state", "stride_cursor"],
+    do_not_specialize_on_alignment=["cursors", "state_indices", "ring_indices"],
+)
 def reset_gdn_replay_cursors(
     cursors, state_indices, ring_indices, stride_state, stride_cursor
 ):
