@@ -18,6 +18,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
+from vllm.models.qwen4_exp.common.qsa_indexer import _logical_to_physical_qsa_slots
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 from vllm.v1.worker.gpu.spec_decode.dspine.config import DSpine2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import get_target_lm_head
@@ -383,14 +384,13 @@ class DSpine2Speculator(DraftModelSpeculator):
             gid = self._kv_group_by_qsa_lid[lid]
             table = self.block_tables.input_block_tables[gid][:num_reqs]
             block_size = int(self.block_tables.block_sizes[gid])
-            pos = positions.long().clamp_min(0)
-            block_idx = pos // block_size
-            block_ids = table.gather(1, block_idx.clamp_max(table.shape[1] - 1)).long()
-            valid = (positions >= 0) & (block_idx < table.shape[1]) & (block_ids > 0)
-            valid &= (
-                torch.arange(pos.shape[1], device=pos.device)[None] < counts[:, None]
+            reqs = torch.arange(num_reqs, device=positions.device)[:, None]
+            physical = _logical_to_physical_qsa_slots(
+                table, reqs, positions, block_size
             )
-            physical = block_ids * block_size + pos % block_size
+            # Page zero is reserved. The shared mapper also returns -1 for padding.
+            columns = torch.arange(positions.shape[1], device=positions.device)
+            valid = (physical >= block_size) & (columns < counts[:, None])
             return self._read_qsa_rows(self._qsa_layers[lid], physical, valid)
 
         return _reader

@@ -13,6 +13,7 @@ from vllm.model_executor.models.qwen4_dspine2 import (
     Qwen4DSpine2DraftModel,
     _DraftWeights,
     _gdn_conv,
+    _mlp,
     _sublayer_conv,
 )
 from vllm.model_executor.models.registry import ModelRegistry
@@ -367,25 +368,37 @@ def test_full_vocab_weight_reconstructs_tp2_shards():
 def test_cuda_bf16_qsa_reader_reads_physical_rows():
     spec = object.__new__(DSpine2Speculator)
     spec.device = torch.device("cpu")
-    table = torch.tensor([[1, 2]], dtype=torch.int32)
+    table = torch.tensor([[1, 2], [0, -1]], dtype=torch.int32)
     spec.block_tables = SimpleNamespace(input_block_tables=[table], block_sizes=[2])
     spec._kv_group_by_qsa_lid = {23: 0}
     cache = (
-        torch.arange(2 * 2 * 2 * 512, dtype=torch.float32)
-        .view(2, 2, 2, 512)
+        torch.arange(3 * 2 * 2 * 512, dtype=torch.float32)
+        .view(3, 2, 2, 512)
         .to(torch.bfloat16)
     )
     attn = SimpleNamespace(
         kv_cache=cache.transpose(1, 2), num_kv_heads=2, head_dim=256, layer_name="x"
     )
     spec._qsa_layers = {23: attn}
-    reader = spec._make_qsa_kv_reader(1)
-    pos = torch.tensor([[0, 1, -1]], dtype=torch.int32)
-    k, v = reader(23, pos, torch.tensor([2], dtype=torch.int32))
-    expected_row0 = cache[1, 0]
-    torch.testing.assert_close(k[0, 0], expected_row0[:, :256])
-    torch.testing.assert_close(v[0, 0], expected_row0[:, 256:])
-    assert torch.equal(k[0, 2], torch.zeros_like(k[0, 2]))
+    reader = spec._make_qsa_kv_reader(2)
+    pos = torch.tensor([[1, 2, -1, 4, 3], [0, 1, 2, 3, 4]], dtype=torch.int32)
+    k, v = reader(23, pos, torch.tensor([4, 5], dtype=torch.int32))
+    rows = torch.cat((k, v), dim=-1)
+    torch.testing.assert_close(rows[0, 0], cache[1, 1])
+    torch.testing.assert_close(rows[0, 1], cache[2, 0])
+    # Negative and out-of-table positions, count padding and reserved pages.
+    assert not rows[0, 2:].any()
+    assert not rows[1].any()
+
+
+def test_draft_mlp_keeps_fp32_activation():
+    rng = torch.Generator().manual_seed(15)
+    x = torch.randn(2, 7, 16, generator=rng, dtype=torch.bfloat16)
+    gate_up = torch.randn(64, 16, generator=rng, dtype=x.dtype)
+    down = torch.randn(16, 32, generator=rng, dtype=x.dtype)
+    gate, up = (x @ gate_up.T).float().chunk(2, dim=-1)
+    expected = (torch.nn.functional.silu(gate) * up).bfloat16() @ down.T
+    torch.testing.assert_close(_mlp(x, gate_up, down), expected, rtol=0, atol=0)
 
 
 def test_gdn_mixed_batch_uses_backend_mask_and_committed_column():
