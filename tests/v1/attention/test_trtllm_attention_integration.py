@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Integration tests for TRTLLM gen-full attention through FlashInfer."""
 
-import dataclasses
 import math
 import unittest.mock
 from functools import partial
@@ -15,6 +14,7 @@ from tests.kernels.attention.test_trtllm_kvfp8_dequant import make_random_kv_cac
 from tests.v1.attention.test_attention_backends import create_and_prepopulate_kv_cache
 from tests.v1.attention.utils import (
     BatchSpec,
+    assert_draft_decode_metadata_matches_rebuild,
     create_common_attn_metadata,
     create_vllm_config,
 )
@@ -596,17 +596,10 @@ def test_trtllm_gen_draft_decode_metadata_tracks_in_place_seq_lens(
         )
     assert builder.supports_draft_decode_metadata_update
 
-    step1 = create_common_attn_metadata(BATCH_SPECS["decode_only"], BLOCK_SIZE, device)
-    reused = builder.build(common_prefix_len=0, common_attn_metadata=step1)
-    step1.seq_lens.add_(1)
-    step2 = dataclasses.replace(step1, seq_lens_cpu_upper_bound=step1.seq_lens.cpu())
-    rebuilt = builder.build(common_prefix_len=0, common_attn_metadata=step2)
-
-    assert isinstance(reused.decode, FlashInferTrtllmAPIDecode)
-    for field in dataclasses.fields(reused.decode):
-        value = getattr(reused.decode, field.name)
-        expected = getattr(rebuilt.decode, field.name)
-        if isinstance(value, torch.Tensor):
-            assert torch.equal(value, expected), field.name
-        else:
-            assert value == expected, field.name
+    assert_draft_decode_metadata_matches_rebuild(
+        builder,
+        BATCH_SPECS["decode_only"],
+        BLOCK_SIZE,
+        device,
+        expected_decode_type=FlashInferTrtllmAPIDecode,
+    )

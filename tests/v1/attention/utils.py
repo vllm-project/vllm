@@ -5,8 +5,9 @@
 import os
 from collections.abc import Generator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -130,6 +131,35 @@ def create_common_attn_metadata(
         slot_mapping=slot_mapping,
         causal=True,
     )
+
+
+def assert_draft_decode_metadata_matches_rebuild(
+    builder: AttentionMetadataBuilder,
+    batch_spec: BatchSpec,
+    block_size: int,
+    device: torch.device,
+    *,
+    expected_decode_type: type[Any] | None = None,
+) -> None:
+    """Assert fused draft decode metadata reuse matches a step-2 rebuild."""
+    step1 = create_common_attn_metadata(batch_spec, block_size, device)
+    reused = builder.build(common_prefix_len=0, common_attn_metadata=step1)
+    step1.seq_lens.add_(1)
+    builder.update_draft_decode_metadata(reused)
+    step2 = replace(step1, seq_lens_cpu_upper_bound=step1.seq_lens.cpu())
+    rebuilt = builder.build(common_prefix_len=0, common_attn_metadata=step2)
+
+    if expected_decode_type is not None:
+        assert isinstance(reused.decode, expected_decode_type)
+    assert type(reused.decode) is type(rebuilt.decode)
+    assert is_dataclass(reused.decode)
+    for field in fields(reused.decode):
+        value = getattr(reused.decode, field.name)
+        expected = getattr(rebuilt.decode, field.name)
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(value, expected), field.name
+        else:
+            assert value == expected, field.name
 
 
 def try_get_attention_backend(

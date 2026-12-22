@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Tests for v1 attention backends without GPUModelRunner dependency."""
 
-from dataclasses import fields, replace
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 
@@ -13,6 +13,7 @@ from transformers import LlamaConfig
 
 from tests.v1.attention.utils import (
     BatchSpec,
+    assert_draft_decode_metadata_matches_rebuild,
     create_common_attn_metadata,
     create_standard_kv_cache_spec,
     create_vllm_config,
@@ -1426,23 +1427,13 @@ def test_flashinfer_xqa_draft_decode_metadata_update(
     if not expected:
         return
 
-    step1 = create_common_attn_metadata(
-        BatchSpec(seq_lens=[block_size, 40], query_lens=[1, 1]), block_size, device
+    assert_draft_decode_metadata_matches_rebuild(
+        builder,
+        BatchSpec(seq_lens=[block_size, 40], query_lens=[1, 1]),
+        block_size,
+        device,
+        expected_decode_type=flashinfer_backend.FlashInferTrtllmAPIDecode,
     )
-    reused = builder.build(common_prefix_len=0, common_attn_metadata=step1)
-    step1.seq_lens.add_(1)
-    builder.update_draft_decode_metadata(reused)
-    step2 = replace(step1, seq_lens_cpu_upper_bound=step1.seq_lens.cpu())
-    rebuilt = builder.build(common_prefix_len=0, common_attn_metadata=step2)
-
-    assert isinstance(reused.decode, flashinfer_backend.FlashInferTrtllmAPIDecode)
-    for field in fields(reused.decode):
-        value = getattr(reused.decode, field.name)
-        expected_val = getattr(rebuilt.decode, field.name)
-        if isinstance(value, torch.Tensor):
-            assert torch.equal(value, expected_val), field.name
-        else:
-            assert value == expected_val, field.name
 
 
 @pytest.mark.skipif(
