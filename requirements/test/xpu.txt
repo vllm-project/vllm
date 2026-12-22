@@ -2109,7 +2109,10 @@ h11==0.16.0 \
 h2==4.4.1 \
     --hash=sha256:0e25f1462b23c9cb82d9eb02e28bc706dac2a68cb457c6a0d74d63c8a2a5d0e6 \
     --hash=sha256:4e866ffb1a869ae14dd9b5e6beb5c24a13da0495ad72b65925ded182521c1516
-    # via -r requirements/test/xpu.in
+    # via
+    #   -c requirements/common.txt
+    #   -r requirements/test/../common.txt
+    #   -r requirements/test/xpu.in
 harfile==0.7.1 \
     --hash=sha256:0b5a99adca97808da1ee2d9b9d4f9cafe252c1763ea9eacb26c208b16a65eca3 \
     --hash=sha256:14928a558cff5725008ccccb7bdd7a4cbcd42e08e6d1a5146e056a1d9e2d6bd3

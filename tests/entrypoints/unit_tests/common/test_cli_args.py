@@ -288,6 +288,35 @@ def test_enable_auto_choice_fails_without_tool_call_parser(serve_parser):
         validate_parsed_serve_args(args)
 
 
+def test_http2_parser_default_and_validation(serve_parser):
+    assert serve_parser.parse_args([]).http2 is False
+    args = serve_parser.parse_args(["--http2"])
+    assert args.http2 is True
+    validate_parsed_serve_args(args)
+
+
+@pytest.mark.parametrize(
+    ("argv", "match"),
+    [
+        (["serve", "--http2", "--ssl-keyfile", "key.pem"], "--http2 supports"),
+        (["serve", "--http2", "--ssl-certfile", "cert.pem"], "--http2 supports"),
+        (
+            ["serve", "--http2", "--grpc"],
+            "--http2 cannot be combined with --grpc",
+        ),
+        (
+            ["serve", "--http2", "--grpc-port", "50051"],
+            "--http2 cannot be combined with --grpc-port",
+        ),
+    ],
+)
+def test_http2_rejects_tls_and_grpc_conflicts(vllm_parser, monkeypatch, argv, match):
+    monkeypatch.setenv("VLLM_USE_RUST_FRONTEND", "1")
+    args = vllm_parser.parse_args(argv)
+    with pytest.raises(ValueError, match=match):
+        validate_parsed_serve_args(args)
+
+
 def test_enable_auto_choice_passes_with_tool_call_parser(serve_parser):
     """Ensure validation passes with tool choice enabled with a call parser."""
     args = serve_parser.parse_args(
