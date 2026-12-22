@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import heapq
 import random
+import sys
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +14,6 @@ from vllm.v1.core.kv_cache_utils import KVCacheBlock, init_none_hash
 from vllm.v1.core.priority_eviction_queue import (
     PriorityEvictionQueue,
     RetainDirective,
-    RetentionMeta,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 
@@ -69,17 +71,10 @@ def _set_meta(
     expiry: float | None = None,
     scope: str | None = None,
 ) -> None:
-    """Test helper: install a sidecar entry directly without going through
-    apply_directives. Reaches into the queue's private dict — acceptable
-    in tests of the queue itself."""
-    queue._meta[block.block_id] = RetentionMeta.single(
-        priority=priority,
-        expiry=expiry,
-        scope=scope,
-    )
-    # Every writer of _meta indexes the expiry; release_expired walks that
-    # index instead of the queue.
-    queue._track_expiry(block.block_id)
+    """Test helper: replace whatever the block holds with this one hold, given
+    by its absolute expiry."""
+    queue.unprotect(block.block_id)
+    queue._set_hold(block, scope, priority, expiry)
 
 
 def _clock(monkeypatch, now: float = 100.0) -> SimpleNamespace:
@@ -337,9 +332,8 @@ class TestPriorityEvictionQueue:
         assert block.block_id not in queue._meta
 
     def test_expiry_index_stays_bounded_under_refresh_churn(self, monkeypatch):
-        """Refreshing the same blocks' expiry over and over leaves one stale
-        index tuple per refresh; the index is rebuilt once stale tuples
-        dominate, so it cannot grow without bound over a long run."""
+        """Refreshing the same blocks' expiry over and over moves their holds
+        to the new expiry, so the index only has the expiries still in use."""
         import time as time_mod
 
         queue = PriorityEvictionQueue()
@@ -348,7 +342,7 @@ class TestPriorityEvictionQueue:
         for step in range(400):
             monkeypatch.setattr(time_mod, "monotonic", lambda s=step: 100.0 + s)
             queue.apply_directives(blocks, [directive], "s", 16)
-        assert len(queue._expiry_heap) <= 2 * len(queue._meta) + 4096
+        assert queue._expiries == [100.0 + 399 + 60.0]
         for block in blocks:
             queue.try_insert(block)
         monkeypatch.setattr(time_mod, "monotonic", lambda: 100.0 + 400 + 61.0)
@@ -1935,15 +1929,11 @@ class TestChainCascades:
         assert pool.get_new_blocks(1) == [trunk[1]]
         assert trunk[0].block_hash is not None
 
-    def test_chain_lapsing_together_after_an_index_rebuild_evicts_the_tail_first(
+    def test_chain_lapsing_together_after_many_renewals_evicts_the_tail_first(
         self, monkeypatch
     ):
-        """A rebuild of the expiry index numbers its entries in the order the
-        blocks first got a hold (head first here). Blocks whose holds lapse
-        together still leave in free order, tail first."""
         clock = _clock(monkeypatch)
         pool = _chain_pool(num_blocks=4)
-        pq = pool.priority_eviction_queue
         trunk = pool.blocks[1:4]
         hints = [
             _d(start=0, end=32, priority=60, duration=10.0),
@@ -1952,9 +1942,8 @@ class TestChainCascades:
         _cache_chain(pool, self._request(3), trunk, 3, hints, "a")
         _free_chain(pool, trunk)
         renew = [_d(start=0, end=None, priority=60, duration=1000.0)]
-        for _ in range(pq._COMPACT_SLACK + 8):
+        for _ in range(4104):
             pool.apply_priority_directives(trunk[2:], renew, "a", 16)
-        assert len(pq._expiry_heap) < pq._COMPACT_SLACK, "the index was rebuilt"
 
         clock.now += 11.0
         assert pool.get_new_blocks(1) == [trunk[1]]
@@ -2274,3 +2263,137 @@ class TestRetentionOnDuplicateReplacement:
         assert len(holds) == queue._MAX_HOLDS_PER_BLOCK
         assert "live" in holds and "expired" not in holds
         assert holds["live"].expiry == 100
+
+
+class TestRenewalCost:
+    """Renewing holds must not leave work behind, for the renewal itself or for
+    the next allocation. The tests count heap operations, not time."""
+
+    @pytest.fixture
+    def heap_calls(self, monkeypatch):
+        import vllm.v1.core.priority_eviction_queue as eviction
+
+        calls: Counter[str] = Counter()
+
+        def counted(name):
+            def call(*args):
+                calls[name] += 1
+                return getattr(heapq, name)(*args)
+
+            return call
+
+        names = ("heappush", "heappop", "heapify")
+        monkeypatch.setattr(
+            eviction, "heapq", SimpleNamespace(**{n: counted(n) for n in names})
+        )
+        return calls
+
+    def test_renewing_blocks_with_many_holds_does_not_rebuild(self, heap_calls):
+        """704 blocks shared by 8 sessions: one renewal rebuilt the expiry index
+        once per block."""
+        pool = _chain_pool(num_blocks=705)
+        blocks = pool.get_new_blocks(704)
+        hint = [_d(priority=80, duration=60.0)]
+        for scope in "abcdefgh":
+            pool.apply_priority_directives(blocks, hint, scope, 16)
+        heap_calls.clear()
+        pool.apply_priority_directives(blocks, hint, "a", 16)
+        assert heap_calls["heapify"] == 0
+
+    def test_allocation_does_no_work_for_renewed_holds(self, monkeypatch, heap_calls):
+        """Two sessions renew their holds on 600 shared blocks. When the old
+        deadlines pass, an allocation that takes a spare block visits no hold."""
+        clock = _clock(monkeypatch)
+        pool = _chain_pool(num_blocks=602)
+        blocks = pool.get_new_blocks(600)
+        for _ in range(2):
+            for scope in "ab":
+                hint = [_d(priority=50, duration=60.0)]
+                pool.apply_priority_directives(blocks, hint, scope, 16)
+            clock.now += 30.0
+        pool.free_blocks(reversed(blocks))
+        clock.now = 165.0  # the first deadlines were 160, the renewed are 190
+        heap_calls.clear()
+        assert pool.get_new_blocks(1) == [pool.blocks[601]]
+        assert not heap_calls
+        assert pool.priority_eviction_queue.num_blocks == 600
+
+    def test_groups_give_memory_back_when_holds_leave(self, monkeypatch):
+        """Each request renews a shared prefix and adds 5 new blocks, so each
+        deadline keeps 5 of its 400 holds."""
+        clock = _clock(monkeypatch)
+        queue = PriorityEvictionQueue()
+        shared = [_make_block(i) for i in range(400)]
+        for turn in range(50):
+            new = [_make_block(400 + 5 * turn + i) for i in range(5)]
+            hint = [_d(priority=50, duration=600.0)]
+            queue.apply_directives(shared + new, hint, None, 16)
+            clock.now += 1.0
+        groups = queue._holds_by_expiry.values()
+        assert [len(g) for g in groups] == [5] * 49 + [405]
+        assert sum(map(sys.getsizeof, groups)) < 100_000
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_random_operations_match_a_plain_model(monkeypatch, seed):
+    """The model keeps every hold in a dict and scans all of them. The queue
+    must release and evict the same blocks in the same order."""
+    clock = _clock(monkeypatch)
+    rng = random.Random(seed)
+    queue = PriorityEvictionQueue()
+    blocks = [_make_block(i) for i in range(12)]
+    holds: dict[int, dict[str, tuple[int, float]]] = {i: {} for i in range(12)}
+    queued: dict[int, int] = {}  # block_id -> step of its last free
+
+    for step in range(400):
+        block = rng.choice(blocks)
+        scope = rng.choice("abcd")
+        op = rng.choice(["set", "set", "drop", "free", "free", "touch", "allocate"])
+        if op == "set":
+            some = rng.sample(blocks, rng.randint(1, 12))
+            priority, duration = rng.randint(1, 100), rng.choice([1.0, 5.0, 30.0])
+            hint = [_d(end=None, priority=priority, duration=duration)]
+            queue.apply_directives(some, hint, scope, 16)
+            for b in some:
+                holds[b.block_id][scope] = (priority, clock.now + duration)
+        elif op == "drop":
+            released = queue.apply_directives([block], [_d(priority=0)], scope, 16)
+            had = holds[block.block_id].pop(scope, None)
+            gone = had and not holds[block.block_id] and block.block_id in queued
+            assert released == ([block.block_id] if gone else [])
+            if gone:
+                del queued[block.block_id]
+        elif op == "free" and block.block_id not in queued:
+            live = {s: h for s, h in holds[block.block_id].items() if h[1] > clock.now}
+            holds[block.block_id] = live
+            assert queue.try_insert(block) == bool(live)
+            if live:
+                queued[block.block_id] = step
+        elif op == "touch":
+            queue.suspend(block)
+            queued.pop(block.block_id, None)
+        elif op == "allocate":
+            clock.now += rng.choice([0.5, 2.0, 10.0])
+            lapsed = []
+            for block_id in queued:
+                last = max(expiry for _, expiry in holds[block_id].values())
+                if last <= clock.now:
+                    lapsed.append(block_id)
+                holds[block_id] = {
+                    s: h for s, h in holds[block_id].items() if h[1] > clock.now
+                }
+            released = queue.in_free_order(queue.release_expired())
+            assert released == sorted(lapsed, key=queued.__getitem__)
+            for block_id in lapsed:
+                del queued[block_id]
+            victim = min(
+                queued,
+                key=lambda i: (max(p for p, _ in holds[i].values()), queued[i]),
+                default=None,
+            )
+            popped = queue.pop_lowest()
+            assert (popped and popped.block_id) == victim
+            if victim is not None:
+                del queued[victim]
+                holds[victim] = {}
+        assert queue.num_blocks == len(queued)

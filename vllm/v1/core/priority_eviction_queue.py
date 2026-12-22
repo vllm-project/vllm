@@ -10,8 +10,9 @@ it, and one session lowering or releasing its own hold never drops what
 another session still relies on."""
 
 import heapq
-import itertools
+import sys
 import time
+from bisect import bisect_left, bisect_right, insort
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
@@ -48,17 +49,6 @@ class RetentionMeta:
     priority: int = 0
     expiry: float | None = None
 
-    @classmethod
-    def single(
-        cls,
-        priority: int,
-        expiry: float | None,
-        scope: str | None,
-    ) -> "RetentionMeta":
-        meta = cls(holds={scope: ScopeHold(priority, expiry)})
-        meta.recompute()
-        return meta
-
     def recompute(self) -> None:
         """Effective priority = max over holds; the block stays protected
         until every hold has lapsed, so the effective expiry is the latest
@@ -75,16 +65,18 @@ class RetentionMeta:
             else max(e for e in expiries if e is not None)
         )
 
-    def purge_lapsed(self, now: float) -> bool:
-        """Drop holds whose expiry has passed. Returns whether any was dropped."""
+    def purge_lapsed(self, now: float) -> list[tuple[str | None, float]]:
+        """Drop holds whose expiry has passed. Returns their (scope, expiry)."""
         lapsed = [
-            s for s, h in self.holds.items() if h.expiry is not None and h.expiry <= now
+            (s, h.expiry)
+            for s, h in self.holds.items()
+            if h.expiry is not None and h.expiry <= now
         ]
-        for s in lapsed:
+        for s, _ in lapsed:
             del self.holds[s]
         if lapsed:
             self.recompute()
-        return bool(lapsed)
+        return lapsed
 
 
 class PriorityEvictionQueue:
@@ -105,7 +97,7 @@ class PriorityEvictionQueue:
         self.ever_used = False
         self._meta: dict[int, RetentionMeta] = {}
         self._heap: list[tuple[int, int, int, int, KVCacheBlock]] = []
-        self._in_queue: set[int] = set()
+        self._in_queue: dict[int, KVCacheBlock] = {}
         # Per-block generation counter. try_insert bumps it and stamps the
         # pushed tuple; pop_lowest skips tuples with a stale generation. Guards
         # against a suspend()+re-insert leaving an outdated tuple that would
@@ -118,12 +110,13 @@ class PriorityEvictionQueue:
         # _gen it outlives the sidecar, so blocks that lost it can be sorted.
         self._free_order: dict[int, int] = {}
         self._num_inserts = 0
-        # (expiry, seq, block_id, scope) for every hold with a finite expiry,
-        # so release_expired pops only what has lapsed instead of scanning
-        # every queued entry on every allocation. A refreshed or dropped hold
-        # leaves a stale tuple behind; it is skipped when it surfaces.
-        self._expiry_heap: list[tuple[float, int, int, str | None]] = []
-        self._seq = itertools.count()
+        # Finite holds, as (block_id, scope), grouped by expiry, and the
+        # expiries in ascending order. One apply_directives call reads the clock
+        # once, so all blocks it covers share a group per duration. A hold moves
+        # between groups when it is renewed and leaves its group when it is
+        # dropped, so release_expired only ever meets holds that have lapsed.
+        self._holds_by_expiry: dict[float, set[tuple[int, str | None]]] = {}
+        self._expiries: list[float] = []
 
     @property
     def num_blocks(self) -> int:
@@ -147,14 +140,17 @@ class PriorityEvictionQueue:
         meta = self._meta.get(block.block_id)
         if meta is None:
             return False
-        if meta.purge_lapsed(time.monotonic()) and not meta.holds:
+        lapsed = meta.purge_lapsed(time.monotonic())
+        for scope, expiry in lapsed:
+            self._untrack_expiry(block.block_id, scope, expiry)
+        if lapsed and not meta.holds:
             # Expired-on-free: drop sidecar, route to LRU free list.
             self._meta.pop(block.block_id, None)
             return False
         self._num_inserts += 1
         self._free_order[block.block_id] = self._num_inserts
         self.ever_used = True  # an entry reached the heap, whichever path made it
-        self._in_queue.add(block.block_id)
+        self._in_queue[block.block_id] = block
         self._push(block, meta)
         return True
 
@@ -187,32 +183,46 @@ class PriorityEvictionQueue:
         ]
         heapq.heapify(self._heap)
 
-    def _track_expiry(self, block_id: int, scope: str | None = None) -> None:
-        """Index a hold's expiry so release_expired can find it without a
-        scan. With scope None (test helper path) every finite hold of the
-        block is indexed. Holds that never expire are not indexed."""
-        meta = self._meta[block_id]
-        scopes = [scope] if scope in meta.holds else list(meta.holds)
-        for s in scopes:
-            expiry = meta.holds[s].expiry
-            if expiry is None:
-                continue
-            heapq.heappush(self._expiry_heap, (expiry, next(self._seq), block_id, s))
-        if len(self._expiry_heap) > 2 * len(self._meta) + self._COMPACT_SLACK:
-            self._expiry_heap = [
-                (h.expiry, next(self._seq), bid, s)
-                for bid, m in self._meta.items()
-                for s, h in m.holds.items()
-                if h.expiry is not None
-            ]
-            heapq.heapify(self._expiry_heap)
+    def _track_expiry(
+        self, block_id: int, scope: str | None, expiry: float | None
+    ) -> None:
+        if expiry is None:
+            return
+        if expiry not in self._holds_by_expiry:
+            self._holds_by_expiry[expiry] = set()
+            insort(self._expiries, expiry)
+        self._holds_by_expiry[expiry].add((block_id, scope))
+
+    def _untrack_expiry(
+        self, block_id: int, scope: str | None, expiry: float | None
+    ) -> None:
+        """No-op for a hold that never expires, and for a referenced block's
+        lapsed hold, whose group release_expired has already removed."""
+        if expiry is None:
+            return
+        group = self._holds_by_expiry.get(expiry)
+        if group is None:
+            return
+        group.discard((block_id, scope))
+        if not group:
+            del self._holds_by_expiry[expiry]
+            del self._expiries[bisect_left(self._expiries, expiry)]
+        elif sys.getsizeof(group) > 256 * (len(group) + 1):
+            # A set keeps its table when it shrinks; a copy gets a small one.
+            self._holds_by_expiry[expiry] = set(group)
+
+    def _drop_meta(self, block_id: int) -> None:
+        meta = self._meta.pop(block_id, None)
+        if meta is not None:
+            for scope, hold in meta.holds.items():
+                self._untrack_expiry(block_id, scope, hold.expiry)
 
     def suspend(self, block: KVCacheBlock) -> None:
         """Drop the block from the eviction-candidate set (_in_queue) only;
         the sidecar (_meta) is KEPT so protection is restored on the next
         free. The stale heap tuple is skipped lazily at pop_lowest. Contrast
         unprotect(), which removes the protection record."""
-        self._in_queue.discard(block.block_id)
+        self._in_queue.pop(block.block_id, None)
 
     def pop_lowest(self) -> KVCacheBlock | None:
         """Pop and return the lowest-priority block.
@@ -229,8 +239,8 @@ class PriorityEvictionQueue:
             if gen != self._gen.get(block_id):
                 # Superseded by a newer insert for the same block_id.
                 continue
-            self._in_queue.discard(block_id)
-            self._meta.pop(block_id, None)
+            del self._in_queue[block_id]
+            self._drop_meta(block_id)
             return block
         return None
 
@@ -242,46 +252,32 @@ class PriorityEvictionQueue:
         cleaned up at the next pop_lowest. The caller orders the returned
         blocks with in_free_order.
 
-        Walks the expiry heap only as far as entries that have lapsed, so an
-        allocation with nothing expired costs O(1) rather than a pass over
-        every queued entry -- with a full queue and sixteen concurrent
-        requests that pass ran once or twice per engine step and showed up as
-        +8% inter-token latency. A referenced block's lapsed hold is left for
-        try_insert, which drops it when the block is freed."""
-        now = time.monotonic()
+        Only holds that have lapsed are visited, so an allocation with nothing
+        expired costs one binary search. A referenced block's lapsed hold is
+        left for try_insert, which drops it when the block is freed."""
+        due = bisect_right(self._expiries, time.monotonic())
+        if not due:
+            return []
+        lapsed: set[int] = set()
+        for expiry in self._expiries[:due]:
+            for block_id, scope in self._holds_by_expiry.pop(expiry):
+                if block_id in self._in_queue:
+                    del self._meta[block_id].holds[scope]
+                    lapsed.add(block_id)
+        del self._expiries[:due]
+
         drained: list[int] = []
-        heap = self._expiry_heap
-        while heap and heap[0][0] <= now:
-            expiry, _, block_id, scope = heapq.heappop(heap)
-            meta = self._meta.get(block_id)
-            if meta is None:
-                continue
-            hold = meta.holds.get(scope)
-            if hold is None or hold.expiry != expiry:
-                continue  # refreshed, replaced or dropped since it was indexed
-            if block_id not in self._in_queue:
-                continue  # referenced: try_insert drops it on the next free
+        for block_id in lapsed:
+            meta = self._meta[block_id]
             old_priority = meta.priority
-            del meta.holds[scope]
             meta.recompute()
             if not meta.holds:
-                self._in_queue.discard(block_id)
-                self._meta.pop(block_id, None)
+                del self._in_queue[block_id]
+                del self._meta[block_id]
                 drained.append(block_id)
             elif meta.priority != old_priority:
-                block = self._queued_block(block_id)
-                if block is not None:
-                    self._push(block, meta)
+                self._push(self._in_queue[block_id], meta)
         return drained
-
-    def _queued_block(self, block_id: int) -> KVCacheBlock | None:
-        """The KVCacheBlock object of a queued block, found through its live
-        heap tuple (the queue does not keep a separate id -> block map)."""
-        gen = self._gen.get(block_id)
-        for t in self._heap:
-            if t[3] == block_id and t[2] == gen:
-                return t[4]
-        return None
 
     def in_free_order(self, block_ids: Iterable[int]) -> list[int]:
         """Sort blocks that left this queue by when they were freed."""
@@ -298,11 +294,8 @@ class PriorityEvictionQueue:
             and now sits in neither free structure until the caller routes it.
 
         """
-        self._meta.pop(block_id, None)
-        if block_id not in self._in_queue:
-            return False
-        self._in_queue.discard(block_id)
-        return True
+        self._drop_meta(block_id)
+        return self._in_queue.pop(block_id, None) is not None
 
     def clear(self) -> None:
         """Drop all sidecar entries and heap state."""
@@ -311,7 +304,8 @@ class PriorityEvictionQueue:
         self._in_queue.clear()
         self._gen.clear()
         self._free_order.clear()
-        self._expiry_heap.clear()
+        self._holds_by_expiry.clear()
+        self._expiries.clear()
 
     def apply_directives(
         self,
@@ -441,13 +435,16 @@ class PriorityEvictionQueue:
                 weakest = min(meta.holds, key=lambda s: meta.holds[s].priority)
                 if meta.holds[weakest].priority >= priority:
                     return  # cannot raise the maximum; not worth a slot
-                del meta.holds[weakest]
+                self._untrack_expiry(
+                    block.block_id, weakest, meta.holds.pop(weakest).expiry
+                )
             meta.holds[scope] = ScopeHold(priority, expiry)
         else:
+            self._untrack_expiry(block.block_id, scope, hold.expiry)
             hold.priority = priority
             hold.expiry = expiry
+        self._track_expiry(block.block_id, scope, expiry)
         meta.recompute()
-        self._track_expiry(block.block_id, scope)
         if meta.priority != old_priority and block.block_id in self._in_queue:
             self._push(block, meta)
 
@@ -476,7 +473,7 @@ class PriorityEvictionQueue:
         if meta is None or scope not in meta.holds:
             return False
         old_priority = meta.priority
-        del meta.holds[scope]
+        self._untrack_expiry(block.block_id, scope, meta.holds.pop(scope).expiry)
         if not meta.holds:
             return self.unprotect(block.block_id)
         meta.recompute()
