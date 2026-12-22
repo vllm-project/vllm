@@ -5,6 +5,8 @@
 from abc import ABC, abstractmethod
 from typing import Any
 
+from vllm.distributed.ec_transfer.ec_connector.cpu.utils import PeerAddr
+
 
 class PartialTransferError(RuntimeError):
     """Raised by post_read() when transfer submission failed after one or more
@@ -50,6 +52,10 @@ class DataTransport(ABC):
     def remove_remote_peer(self, agent_name: str) -> None:
         """Deregister a previously registered remote peer and release its handle."""
 
+    def can_submit_read(self, peer: PeerAddr) -> bool:
+        """Return whether the transport can accept a new READ from peer."""
+        return True
+
     @abstractmethod
     def post_read(
         self,
@@ -58,6 +64,8 @@ class DataTransport(ABC):
         remote_indices: list[int],
         notif_msg: bytes,
         deadline: float | None = None,
+        *,
+        peer_addr: PeerAddr | None = None,
     ) -> Any:
         """Issue a consumer-initiated READ using the stored dlist for agent_name.
 

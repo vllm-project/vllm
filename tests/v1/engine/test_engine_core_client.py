@@ -239,17 +239,34 @@ def test_dplb_weight_checksums_gather_every_engine():
     client = _make_dplb_client(num_engines=2)
 
     async def call_utility(method, *args, engine):
-        assert (method, args) == ("compute_weight_checksums", ())
+        assert (method, args) == ("compute_weight_checksums", ("both",))
         return [{f"dp{engine[0]}:tp{tp}:w": "x"} for tp in (0, 1)]
 
     client._call_utility_async = call_utility  # type: ignore[method-assign]
-    workers = asyncio.run(client.compute_weight_checksums_async())
+    workers = asyncio.run(client.compute_weight_checksums_async("both"))
     assert [key for worker in workers for key in worker] == [
         "dp0:tp0:w",
         "dp0:tp1:w",
         "dp1:tp0:w",
         "dp1:tp1:w",
     ]
+
+
+def test_dplb_collective_rpc_gathers_every_engine():
+    client = _make_dplb_client(num_engines=2)
+
+    async def call_utility(method, *args, engine):
+        assert (method, args) == (
+            "collective_rpc",
+            ("weight_checker_conflict", None, ("both", True), None),
+        )
+        return [None] if engine == client.core_engines[0] else ["conflict"]
+
+    client._call_utility_async = call_utility  # type: ignore[method-assign]
+    results = asyncio.run(
+        client.collective_rpc_async("weight_checker_conflict", args=("both", True))
+    )
+    assert results == [None, "conflict"]
 
 
 def test_dplb_late_interaction_sticky_routing():
@@ -1531,6 +1548,7 @@ def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPat
         mock_executor.determine_available_memory.return_value = [1024 * 1024 * 1024]
         mock_executor.initialize_from_config.return_value = None
         mock_executor.supports_draft_weight_updates.return_value = False
+        mock_executor.supported_tasks = ("generate",)
 
         return mock_executor
 

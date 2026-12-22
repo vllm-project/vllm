@@ -300,11 +300,12 @@ class KVCacheManager:
     def get_request_remaining_blocks(
         self, request: Request, num_extra_tokens: int = 0
     ) -> int:
-        """Return blocks `request` still needs to hold its full sequence."""
+        """Return blocks `request` still needs to hold its full sequence plus
+        `num_extra_tokens`, within max_model_len."""
         full_num_tokens = min(request.num_tokens, self.max_model_len)
         return self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
-            num_tokens=full_num_tokens + num_extra_tokens,
+            num_tokens=min(full_num_tokens + num_extra_tokens, self.max_model_len),
             new_computed_blocks=self.empty_kv_cache_blocks.blocks,
             num_encoder_tokens=0,
             total_computed_tokens=request.num_computed_tokens,
@@ -314,6 +315,11 @@ class KVCacheManager:
             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
             num_prompt_tokens=request.num_prompt_tokens,
         )
+
+    def num_recyclable_hit_blocks(self, new_computed_blocks: KVCacheBlocks) -> int:
+        """Hit blocks other requests will recycle; adopting the hit raises
+        their remaining blocks by as many."""
+        return self.coordinator.num_recyclable_hit_blocks(new_computed_blocks.blocks)
 
     def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
         """Return whether `block_hash` is currently prefix-cached in `group_id`."""
@@ -530,6 +536,7 @@ class KVCacheManager:
         reserved_blocks: int = 0,
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        num_decode_step_tokens: int = 0,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -552,18 +559,19 @@ class KVCacheManager:
                 cross-attention in encoder-decoder models(e.g., Whisper).
                 For decoder-only models, this should be 0.
             full_sequence_must_fit: Only allocate blocks if the KV cache has enough
-                free blocks to hold the full sequence, accounting for prefix cache hits
+                free blocks to hold the full sequence and its first decode step
+                (`num_decode_step_tokens`), accounting for prefix cache hits
                 and sliding window. Used as an admission gate to prevent over-admitting
                 requests when chunked prefill would otherwise only check the first chunk
             reserved_blocks: Number of free blocks that must be left available for
-                other in-flight sequences to complete. The actual allocation is only
-                made if it fits within (free blocks - reserved_blocks). Used to gate
-                async KV-connector loads so their initial allocation cannot consume
-                blocks an already in-flight (prefilling) sequence is relying on.
+                other in-flight sequences to complete. The allocation and the
+                full-sequence check must fit within (free blocks - reserved_blocks).
             has_scheduled_reqs: Whether any requests are already scheduled to run
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
+            num_decode_step_tokens: Slots the first decode step adds past the
+                full sequence (1 + spec + lookahead tokens with spec decoding).
 
         Blocks layout:
         ```
@@ -684,7 +692,9 @@ class KVCacheManager:
 
             num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
-                num_tokens=full_num_tokens,
+                num_tokens=min(
+                    full_num_tokens + num_decode_step_tokens, self.max_model_len
+                ),
                 new_computed_blocks=new_computed_block_list,
                 num_encoder_tokens=num_encoder_tokens,
                 total_computed_tokens=total_computed_tokens,
@@ -695,8 +705,8 @@ class KVCacheManager:
                 num_prompt_tokens=request.num_prompt_tokens,
             )
             required_blocks = num_blocks_to_allocate + watermark_blocks
-            full_sequence_shortfall = (
-                required_blocks - self.block_pool.get_num_free_blocks()
+            full_sequence_shortfall = required_blocks - (
+                self.block_pool.get_num_free_blocks() - reserved_blocks
             )
             if full_sequence_shortfall > 0 and self.reclaim_blocks is None:
                 return None
@@ -806,10 +816,13 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Publish retained checkpoint keys before a connector stores them."""
+        if self.enable_caching:
+            self.coordinator.cache_retained_blocks(request)
+
     def free(self, request: Request) -> None:
-        """Free the blocks allocated for the request.
-        We free the blocks in reverse order so that the tail blocks are evicted
-        first when caching is enabled.
+        """Free the request's blocks in tail-first eviction order.
 
         Args:
             request: The request to free the blocks.
@@ -838,16 +851,9 @@ class KVCacheManager:
         )
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping and return its blocks without
-        returning them to the block pool. The caller must eventually free
-        them in reverse order (so that tail blocks are evicted first).
+        """Detach the request's blocks without releasing their references.
 
-        Args:
-            request: The request to pop the blocks for.
-
-        Returns:
-            The request's blocks in allocation order.
-
+        Pass the result to `block_pool.free_blocks` in the returned order.
         """
         return self.coordinator.pop_blocks_for_free(request)
 

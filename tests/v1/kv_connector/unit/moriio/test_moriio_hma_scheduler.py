@@ -21,6 +21,7 @@ import pytest
 import torch
 
 from vllm import SamplingParams
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
 from vllm.utils.hashing import sha256
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
@@ -38,6 +39,7 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     CircularBufferManager,
     FullAttentionManager,
     MambaManager,
+    SlidingWindowManager,
 )
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -126,6 +128,11 @@ class _FakeBlocks:
 
     def get_block_ids(self):
         return self._all_groups
+
+    @property
+    def blocks(self):
+        # Blocks with no prefix-cache hit.
+        return tuple([KVCacheBlock(i) for i in group] for group in self._all_groups)
 
 
 def _slot_strided(num_slots, per_slot_shape, slot_stride, dtype=torch.bfloat16):
@@ -786,16 +793,19 @@ def test_hybrid_write_notifies_grouped_slots_or_releases_a_complete_local_hit(
 
 
 @pytest.mark.parametrize(
-    "num_cached,external_tokens",
+    "num_cached,load,notified,num_skip_blocks",
     [
-        (0, 40),
-        (1, 24),
+        (0, 40, [10, 11, 12], 0),
+        (1, 24, [10, 11, 12], 1),
         # A load trimmed by whole blocks still skips only the cached blocks.
-        (1, 8),
+        (1, 8, [10, 11, 12], 1),
+        # Range loads: another connector loads block 1, or the range ends early.
+        (1, KVLoadRange(32, 40), [10, 11, 12], 2),
+        (0, KVLoadRange(16, 20), [10, 11], 1),
     ],
 )
 def test_plain_write_notify_skips_blocks_of_the_local_prefix_hit(
-    num_cached, external_tokens
+    num_cached, load, notified, num_skip_blocks
 ):
     sched = _FakeScheduler(
         mode=MoRIIOMode.WRITE,
@@ -823,15 +833,22 @@ def test_plain_write_notify_skips_blocks_of_the_local_prefix_hit(
     for block in table[:num_cached]:
         block.set_block_hash(BlockHashWithGroupId(b"cached"))
 
-    sched.update_state_after_alloc(req, KVCacheBlocks((table,)), external_tokens)
+    blocks = KVCacheBlocks((table,))
+    if isinstance(load, KVLoadRange):
+        connector = _range_connector([_group(FullAttentionManager)])
+        connector.connector_scheduler = sched
+        assert connector.supports_load_range
+        connector.update_state_after_alloc_for_range(req, blocks, load)
+    else:
+        sched.update_state_after_alloc(req, blocks, load)
 
     sched.send_notify_block.assert_called_once_with(
         req_id="req",
         transfer_id="tx",
-        block_notify_list=[10, 11, 12],
+        block_notify_list=notified,
         host="127.0.0.2",
         port=7000,
-        num_skip_blocks=num_cached,
+        num_skip_blocks=num_skip_blocks,
     )
 
 
@@ -2296,3 +2313,110 @@ def test_packed_kda_rdma_uses_each_peers_region_offsets(mode):
             for plan in plans
         ]
     assert offsets == [([528], [2096]), ([1056], [4160])]
+
+
+def _hit_blocks(block_ids, num_cached):
+    """D's table: null slots for id 0, the first `num_cached` real blocks hit."""
+    table = [KVCacheBlock(i) for i in block_ids]
+    for block in table:
+        block.is_null = not block.block_id
+    for block in [b for b in table if b.block_id][:num_cached]:
+        block.set_block_hash(BlockHashWithGroupId(b"cached"))
+    return table
+
+
+def test_hybrid_write_skips_the_local_prefix_hit_of_each_group():
+    """P skips D's local prefix hit per group: full attention up to the hit, a
+    sliding window up to its hit blocks. The ring buffer is written whole."""
+    sched = _FakeScheduler(_has_mamba=False, blocks_per_sw=[0, 2, 0])
+    sched.kv_cache_config.kv_cache_groups = sched.kv_cache_config.transfer_groups = [
+        SimpleNamespace(manager_cls=cls)
+        for cls in (FullAttentionManager, SlidingWindowManager, CircularBufferManager)
+    ]
+    sched._group_block_sizes = [16, 16, 16]
+    # A 16-token window: D's 32-token hit holds window blocks 2-3, and P owns
+    # blocks 6-7 at the prompt end.
+    window = [0, 0, 20, 21, 0, 0, 26, 27]
+    blocks = KVCacheBlocks(
+        (_hit_blocks([10, 11, 12, 13], 2), _hit_blocks(window, 2), _hit_blocks([40], 0))
+    )
+    notified = [[10, 11, 12, 13], window, [40]]
+    req = SimpleNamespace(num_prompt_tokens=128)
+    assert sched._local_hit_skip_blocks(req, blocks, notified) == [2, 6, 0]
+
+
+def test_hybrid_write_skip_counts_from_the_window_span_start():
+    """A sliding-window group is notified from its prompt span start
+    (_prompt_block_span), so its skip counts from there, not from block 0."""
+    sched = _FakeScheduler(
+        _has_mamba=False,
+        _is_hma_required=True,
+        blocks_per_sw=[0, 4],
+        _group_block_sizes=[16, 16],
+        _group_window_reach=[0, 40],
+        _write_load_backoff=1,
+    )
+    sched.kv_cache_config.kv_cache_groups = sched.kv_cache_config.transfer_groups = [
+        SimpleNamespace(manager_cls=cls)
+        for cls in (FullAttentionManager, SlidingWindowManager)
+    ]
+    # 128-token prompt, D loads 127: the window span starts at
+    # (127 - 40) // 16 = 5. D's prefix cache holds window blocks 5-6.
+    window = [0, 0, 0, 0, 0, 25, 26, 27]
+    full = list(range(10, 18))
+    blocks = KVCacheBlocks((_hit_blocks(full, 3), _hit_blocks(window, 2)))
+    req = SimpleNamespace(num_prompt_tokens=128)
+    notified = list(sched._clamp_to_prompt_blocks(req, blocks.get_block_ids()))
+    assert notified == [full, [25, 26, 27]]
+    assert sched._local_hit_skip_blocks(req, blocks, notified) == [3, 2]
+
+
+def test_mamba_write_skips_the_local_prefix_hit_but_not_the_state():
+    """P always sends the Mamba state, and at least the last attention block."""
+    sched = _FakeScheduler(_has_mamba=True)
+    sched.kv_cache_config.transfer_groups = (_attn_group(), _mamba_group())
+    blocks = KVCacheBlocks((_hit_blocks([10, 11, 12, 13], 4), _hit_blocks([30], 1)))
+    req = SimpleNamespace(num_prompt_tokens=64)
+    assert sched._local_hit_skip_blocks(req, blocks, [[10, 11, 12, 13], [30]]) == [3, 0]
+
+
+@pytest.mark.parametrize(
+    "attrs,transferred,expected",
+    [
+        ({}, True, True),
+        ({"is_producer": True}, True, False),
+        # A prefix-cached group that P does not write would stay empty.
+        ({}, False, False),
+    ],
+)
+def test_write_completes_divergent_hits(attrs, transferred, expected):
+    sched = _FakeScheduler(
+        **{"mode": MoRIIOMode.WRITE, "_has_mamba": False, "_is_hma_required": True}
+        | attrs
+    )
+    sched.kv_cache_config.kv_cache_groups = [
+        _attn_group(),
+        SimpleNamespace(prefix_cacheable=True, enable_kv_transfer=transferred),
+    ]
+    connector = _FakeConnector(sched)
+    connector.mode = sched.mode
+    connector._transfers_mamba_state = False
+    assert connector.supports_divergent_local_hybrid_hits is expected
+
+
+def _group(manager_cls, block_size=16):
+    return SimpleNamespace(
+        manager_cls=manager_cls, block_size=block_size, dcp_sharded=False
+    )
+
+
+def _range_connector(groups):
+    """MoRIIO on D in WRITE mode; a mock scheduler records the range load."""
+    sched = Mock(mode=MoRIIOMode.WRITE, is_producer=False)
+    connector = _FakeConnector(sched)
+    connector.connector_worker = None
+    connector._kv_cache_config = SimpleNamespace(kv_cache_groups=groups)
+    connector._vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+    )
+    return connector
