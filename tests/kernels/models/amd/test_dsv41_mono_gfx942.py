@@ -290,17 +290,23 @@ def _fnuz_rows(x, q_order):
 
 
 @pytest.mark.parametrize(
-    ("stage", "fast"),
-    [(False, False), (True, False), (False, True)],
-    ids=["attention", "moe_side", "attention_fast"],
+    ("stage", "fast", "k"),
+    [
+        (False, False, 1280),
+        (True, False, 1280),
+        (False, True, 1280),
+        (True, False, 288),
+    ],
+    ids=["attention", "moe_side", "attention_fast", "moe_side_k288"],
 )
-def test_gemv_matches_float64(stage, fast):
+def test_gemv_matches_float64(stage, fast, k):
     """`attention_fast`: the options of the gfx942 fast build's attention
-    GEMVs, whose sums are the plain call's bit for bit. A pass of two token
-    tiles (the attention's `plan.wide_tiles`, the MoE down stage's
-    `moe.down_tiles`) gives each token the sums of a pass of its own tile,
-    bit for bit."""
-    n, k, s = 64, 1280, 6
+    GEMVs, whose sums are the plain call's bit for bit. `moe_side_k288`: the
+    K of the shared expert's down projection at TP8, whose last K step holds
+    one block of its four. A pass of two token tiles gives each token the
+    sums of a pass of its own tile, bit for bit: what the fast build's wide
+    tiles rest on (`plan.wide_tiles`)."""
+    n, s = 64, 6
     torch.manual_seed(0)
     # Weights with a different magnitude a block, and values that quantize
     # to -0, which the gfx942 copy must turn into +0.
