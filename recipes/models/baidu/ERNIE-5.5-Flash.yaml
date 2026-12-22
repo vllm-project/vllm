@@ -394,8 +394,8 @@ troubleshooting:
       `VLLM_PLUGINS` unset (or include `ernie`).
   - title: "Timed out waiting for engine core processes to start"
     body: |
-      Loading the weights and warming up the kernels takes longer than the
-      default timeout. Set `VLLM_ENGINE_READY_TIMEOUT_S=3600`.
+      Loading the weights and warming up the kernels outlasts the ready
+      timeout. Set `VLLM_ENGINE_READY_TIMEOUT_S=3600`.
   - title: "Out of memory during a 1M-token prefill"
     body: |
       Lower `--gpu-memory-utilization` to 0.85 to leave room for the

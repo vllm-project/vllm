@@ -684,15 +684,18 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     ctx = ReqContext(original.request_id)
     end = 1 + max(1, available_tokens // HISPARSE_BLOCK_SIZE)
     keys = [make_offload_key(h, 1) for h in original.block_hashes[:end]]
+    positions = [i * HISPARSE_BLOCK_SIZE for i in range(1, len(keys) + 1)]
     trigger = StoreTrigger.ON_COMPUTE
-    assert store.prepare_store(keys, ctx, trigger=trigger) is not None
+    assert store.prepare_store(keys, positions, ctx, trigger=trigger) is not None
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(
         scheduler, resumed
     )
     assert local == 16 and not diverged
     assert connector.get_num_new_matched_tokens(resumed, local) == (None, False)
-    transfer = CompletedTransfer(keys, ctx, trigger, success=available_tokens > 0)
+    transfer = CompletedTransfer(
+        keys, positions, ctx, trigger, success=available_tokens > 0
+    )
     store.on_step_end(StepEndContext(transfers=[transfer]))
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(
@@ -1213,7 +1216,7 @@ def test_hisparse_deferred_free_retains_host_blocks_until_fence():
     blocks = manager.pop_blocks_for_free(request)
     assert host_pool.get_num_free_blocks() < host_free
     assert blocks and any(host_pool.blocks[b.block_id] is b for b in blocks)
-    manager.block_pool.free_blocks(reversed(blocks))
+    manager.block_pool.free_blocks(blocks)
     assert host_pool.get_num_free_blocks() == host_free
     assert manager.block_pool.get_num_free_blocks() == device_free
 
@@ -1242,7 +1245,7 @@ def test_hisparse_host_cow_copy_is_drained_without_a_gpu_pool():
     assert len(copies) == 1
     assert copies[0].src_block_id == source_block.block_id
     assert copies[0].dst_block_id == new_blocks[0].block_id
-    source_manager.free("cow")
+    source_manager.block_pool.free_blocks(source_manager.pop_blocks_for_free("cow"))
     assert source_block.ref_cnt > 0 and new_blocks[0].ref_cnt > 0
     assert coordinator.has_pending_work()
     connector.update_connector_output(
@@ -2650,6 +2653,18 @@ def test_prefill(hash_fn):
     assert len([b for b in free_block_queue.get_all_free_blocks()]) == 6
 
     manager.free(req2)
+    assert [b.block_id for b in free_block_queue.get_all_free_blocks()] == [
+        5,
+        4,
+        6,
+        7,
+        8,
+        9,
+        10,
+        3,
+        2,
+        1,
+    ]
 
     # Cache miss and eviction.
     req3 = make_request("3", [99] * (16 * 10), block_size, hash_fn)
@@ -2659,9 +2674,8 @@ def test_prefill(hash_fn):
     blocks = manager.allocate_slots(
         req3, 16 * 10, len(computed_blocks.blocks[0]) * 16, computed_blocks
     )
-    # This block ID order also checks the eviction order.
     assert blocks is not None and blocks.get_block_ids() == (
-        [5, 4, 6, 7, 8, 9, 10, 3, 2, 1],
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     )
 
     assert free_block_queue.num_free_blocks == 0
@@ -3674,6 +3688,53 @@ def test_evict():
     assert manager.block_pool.free_block_queue.num_free_blocks == 7
 
 
+def test_hybrid_eviction_keeps_a_prefix_every_group_can_hit():
+    """Evicting half the cached blocks should preserve half the prefix."""
+    manager = make_kv_cache_manager(
+        make_kv_cache_config_hybrid_model(16, 28, sliding_window_blocks=2),
+        max_model_len=8192,
+        hash_block_size=16,
+    )
+    prompt = list(range(129))
+    req = make_request("0", prompt, 16, sha256)
+    assert manager.allocate_slots(req, len(prompt)) is not None
+    manager.free(req)
+
+    # Five blocks per group consume one partial block and four cached blocks.
+    pressure = make_request("1", [999] * 80, 16, sha256)
+    assert manager.allocate_slots(pressure, pressure.num_tokens) is not None
+    replay = make_request("2", prompt, 16, sha256)
+    assert manager.get_computed_blocks(replay)[1] == 64
+
+
+def test_hybrid_eviction_preserves_swa_positions_after_chunked_prefill():
+    """A skipped SWA prefix must not shift its blocks relative to FA."""
+    config = make_kv_cache_config(block_size=32, num_blocks=16)
+    swa = _swa_layer(
+        block_size=16,
+        sliding_window=32,
+        num_kv_heads=2,
+        head_size=1,
+        dtype=torch.float32,
+    )
+    config.kv_cache_groups.append(new_kv_cache_group(["swa"], swa))
+    manager = make_kv_cache_manager(config, max_model_len=8192, hash_block_size=16)
+    prompt = list(range(129))
+    req = make_request("0", prompt, 16, sha256)
+    assert manager.allocate_slots(req, 64) is not None
+    req.num_computed_tokens = 64
+    # The second chunk releases the first two SWA blocks.
+    assert manager.allocate_slots(req, len(prompt) - 64) is not None
+    manager.free(req)
+
+    # Eight allocations consume one unused block, both partial blocks, the
+    # two skipped SWA blocks and the last 32 tokens (one FA and two SWA).
+    pressure = make_request("1", [999] * 80, 16, sha256)
+    assert manager.allocate_slots(pressure, pressure.num_tokens) is not None
+    replay = make_request("2", prompt, 16, sha256)
+    assert manager.get_computed_blocks(replay)[1] == 96
+
+
 def test_hash_block_correct_reuse():
     """This tests when a previously cached block is reused as a new block,
     its hash metadata should be correctly reset.
@@ -3838,6 +3899,19 @@ def test_prefix_cache_hit_limit(kwargs, expected_limit):
     )
     assert request.prefix_cache_hit_limit == expected_limit
     assert request.skip_reading_external_kv == (expected_limit is not None)
+
+
+def test_attention_free_request_has_no_blocks_to_release():
+    manager = make_kv_cache_manager(
+        KVCacheConfig(num_blocks=1, kv_cache_tensors=[], kv_cache_groups=[]),
+        max_model_len=128,
+        enable_caching=False,
+        scheduler_block_size=16,
+        hash_block_size=16,
+    )
+    req = make_request("0", list(range(32)), 16, sha256)
+    assert manager.allocate_slots(req, req.num_tokens) is not None
+    assert manager.pop_blocks_for_free(req) == []
 
 
 def test_basic_prefix_caching_disabled():
@@ -8041,3 +8115,76 @@ def test_sparse_swa_load_backs_the_rows_before_its_hit():
     assert free_blocks - manager.block_pool.get_num_free_blocks() == (
         num_full_attention_blocks + len(backed)
     )
+
+
+def test_kv_cache_manager_encapsulation_helpers():
+    null_blk = KVCacheBlock(block_id=0, is_null=True)
+    hashed_0 = KVCacheBlock(block_id=1)
+    hashed_0.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h0"), 0))
+    unhashed_1 = KVCacheBlock(block_id=2)
+    hashed_2 = KVCacheBlock(block_id=3)
+    hashed_2.set_block_hash(make_block_hash_with_group_id(BlockHash(b"h2"), 1))
+    blocks = KVCacheBlocks(blocks=([null_blk, hashed_0, unhashed_1], [hashed_2]))
+    assert blocks.get_num_hashed_blocks_per_group() == (1, 1)
+
+    block_size = 16
+    kv_cache_config = KVCacheConfig(
+        num_blocks=32,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["full"],
+                AttentionSpec(
+                    block_size=block_size * 2,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float16,
+                ),
+            ),
+            new_kv_cache_group(
+                ["mamba"],
+                _mamba_layer(
+                    block_size=block_size * 2,
+                    shapes=((2, 2),),
+                    dtypes=(torch.float32,),
+                    enable_prefix_caching=True,
+                ),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=1024,
+        enable_caching=True,
+        hash_block_size=block_size,
+    )
+
+    initial_free = manager.get_num_free_blocks()
+    assert initial_free == 31
+    assert manager.hash_block_size == block_size
+    assert manager.group_block_sizes == (32, 32)
+    assert manager.enable_partial_hash_hits is True
+
+    req = make_request("r0", list(range(64)), block_size, sha256)
+    assert manager.get_request_remaining_blocks(req) > 0
+    allocated = manager.allocate_slots(req, 32)
+    assert allocated is not None
+    req.num_computed_tokens = 32
+    assert manager.get_num_free_blocks() < initial_free
+
+    fa_bid = manager.get_block_ids(req.request_id)[0][0]
+    assert manager.has_cached_block(req.block_hashes[1], 0) is True
+    assert manager.has_cached_block(BlockHash(b"missing"), 0) is False
+    assert manager.get_num_cached_tokens_per_group(req) == (32, 32)
+
+    # Deferred block return round-trip.
+    popped = manager.pop_blocks_for_free(req)
+    assert popped
+    manager.free_blocks(popped)
+    assert manager.get_num_free_blocks() == initial_free
+
+    # Block-ID refcount pinning round-trip.
+    manager.touch_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free - 1
+    manager.free_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free

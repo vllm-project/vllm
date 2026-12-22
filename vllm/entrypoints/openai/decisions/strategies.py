@@ -54,9 +54,10 @@ from vllm.multimodal.media import (
     MediaIO,
     VideoMediaIO,
 )
+from vllm.multimodal.processing import cached_encode
 from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
-from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import RawChatParams, TokenizeParams, filter_unset_kwargs
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
@@ -133,20 +134,28 @@ class QuestionRead:
     slot: JointSlot | None = None
 
 
+def _read_template_kwargs(kwargs: dict[str, Any] | None) -> dict[str, Any]:
+    if filter_unset_kwargs(kwargs, unset_values=(None,)).get("enable_thinking"):
+        raise StructuredDecisionError(
+            "a read is the reply's first token, so thinking must be off"
+        )
+    return {
+        **(kwargs or {}),
+        "enable_thinking": False,
+        "add_generation_prompt": True,
+        "continue_final_message": False,
+    }
+
+
 class ReadPromptRequest(OpenAIBaseModel):
     """Chat options for one read, ending at the generation prompt so the label
-    is the reply's first token. Thinking is off unless the request enables it."""
+    is the reply's first token."""
 
     chat_template_kwargs: dict[str, Any] | None = None
     cache_salt: str | None = None
 
-    def build_chat_params(self) -> ChatParams:
-        return ChatParams(
-            chat_template_kwargs=merge_kwargs(
-                merge_kwargs({"enable_thinking": False}, self.chat_template_kwargs),
-                dict(add_generation_prompt=True, continue_final_message=False),
-            ),
-        )
+    def build_chat_params(self) -> RawChatParams:
+        return RawChatParams(chat_template_kwargs=self.chat_template_kwargs)
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(
@@ -367,19 +376,14 @@ class NextTokenStrategy(ReadStrategy):
     def _generation_prompt(self) -> list[int]:
         """A chat prompt's ids up to the generation prompt, with thinking off."""
         context, tokenizer = self.context, self._tokenizer()
-        params = context.online_renderer.renderer.resolve_chat_params(
-            ChatParams(
-                chat_template_kwargs={
-                    "add_generation_prompt": True,
-                    "tokenize": True,
-                    "return_dict": False,
-                    "enable_thinking": False,
-                },
+        probe_chat_params = context.online_renderer.renderer.resolve_chat_params(
+            RawChatParams(
+                chat_template_kwargs=_read_template_kwargs({"tokenize": True})
             ),
         )
         probe = tokenizer.apply_chat_template(
             [{"role": "user", "content": "x"}],
-            **(params.chat_template_kwargs | {"chat_template": params.chat_template}),
+            **probe_chat_params.get_apply_chat_template_kwargs(),
         )
         if isinstance(probe, str):
             probe = tokenizer.encode(probe, add_special_tokens=False)
@@ -425,12 +429,9 @@ class NextTokenStrategy(ReadStrategy):
     def _read_request(
         self, chat_template_kwargs: dict[str, Any] | None, cache_salt: str | None = None
     ) -> ReadPromptRequest:
-        if (chat_template_kwargs or {}).get("enable_thinking"):
-            raise StructuredDecisionError(
-                "a read is the reply's first token, so thinking must be off"
-            )
         return ReadPromptRequest(
-            chat_template_kwargs=chat_template_kwargs, cache_salt=cache_salt
+            chat_template_kwargs=_read_template_kwargs(chat_template_kwargs),
+            cache_salt=cache_salt,
         )
 
     async def _render(
@@ -834,7 +835,7 @@ class LiquidStrategy(NextTokenStrategy):
     def _single_tokens(self, texts: Sequence[str]) -> list[int]:
         ids: list[int] = []
         for text in texts:
-            encoded = self._tokenizer().encode(text, add_special_tokens=False)
+            encoded = cached_encode(self._tokenizer(), text, add_special_tokens=False)
             if len(encoded) == 1 and encoded[0] not in ids:
                 ids.append(encoded[0])
         return ids
@@ -1050,7 +1051,9 @@ class JointSchemaStrategy(ReadStrategy):
             prompt["cache_salt"] = cache_salt
         renderer = self.context.online_renderer.renderer
         try:
-            engine_input = await renderer.process_for_engine_async(prompt, time.time())
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
+            )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
         assert engine_input["type"] == "multimodal"
@@ -1202,7 +1205,8 @@ class JointSchemaStrategy(ReadStrategy):
 
 
 class ClefFlashStrategy(JointSchemaStrategy):
-    """Clef-Flash's joint schema prompt with Qwen3.5 image/video processing."""
+    """Clef-Flash's and Clef-2's joint schema prompt, with their backbone's
+    image/video processing."""
 
     modalities = frozenset({"image", "video"})
     MAX_LENGTH = 16384
@@ -1215,7 +1219,20 @@ class ClefFlashStrategy(JointSchemaStrategy):
         self, media: Mapping[str, Sequence[str]], cache_salt: str | None
     ) -> MultiModalInput:
         connector = self._connector
-        video_io = VideoMediaIO(ImageMediaIO(), num_frames=-1, fps=self.VIDEO_FPS)
+        renderer = self.context.online_renderer.renderer
+        mm_processor = renderer.mm_processor
+        limits = (
+            mm_processor.info.get_video_frame_limits()
+            if media.get("video") and mm_processor is not None
+            else {}
+        )
+        video_io = VideoMediaIO(
+            ImageMediaIO(),
+            num_frames=-1,
+            fps=self.VIDEO_FPS,
+            video_backend="qwen3_vl",
+            **limits,
+        )
         try:
             images, videos = await asyncio.gather(
                 asyncio.gather(
@@ -1245,10 +1262,8 @@ class ClefFlashStrategy(JointSchemaStrategy):
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
         try:
-            engine_input = (
-                await self.context.online_renderer.renderer.process_for_engine_async(
-                    prompt, time.time()
-                )
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
             )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
@@ -2000,7 +2015,7 @@ class NemotronDecisionStrategy(ReadStrategy):
         data_parallel_rank: int | None = None,
         read_kwargs: dict[str, Any] | None = None,
     ) -> list[QuestionRead]:
-        if instructions or chat_template_kwargs:
+        if instructions or filter_unset_kwargs(chat_template_kwargs):
             raise StructuredDecisionError(
                 "this model reads the checkpoint's own prompt, so it takes no "
                 "instructions or chat_template_kwargs"
@@ -2210,7 +2225,8 @@ class SlotLMStrategy(NextTokenStrategy):
         media: Mapping[str, Sequence[str]] | None = None,
         data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
-        fixed = chat_template_kwargs in (None, {}, {"enable_thinking": False})
+        kwargs = filter_unset_kwargs(chat_template_kwargs)
+        fixed = kwargs in ({}, {"enable_thinking": False})
         if instructions or not fixed:
             raise StructuredDecisionError(
                 "this model reads a fixed prompt, so it takes no instructions "
@@ -2979,23 +2995,13 @@ class KnowLineStrategy(ReadStrategy):
     def _template_kwargs(
         self, chat_template_kwargs: dict[str, Any] | None
     ) -> dict[str, Any]:
-        if (chat_template_kwargs or {}).get("enable_thinking"):
-            raise StructuredDecisionError(
-                "a read is the reply's first token, so thinking must be off"
-            )
-        params = self.context.online_renderer.renderer.resolve_chat_params(
-            ChatParams(
-                chat_template_kwargs={
-                    **(chat_template_kwargs or {}),
-                    "add_generation_prompt": True,
-                    "tokenize": False,
-                    "enable_thinking": False,
-                }
-            )
+        kwargs = _read_template_kwargs(chat_template_kwargs)
+        kwargs["tokenize"] = False
+        renderer = self.context.online_renderer.renderer
+        template_chat_params = renderer.resolve_chat_params(
+            RawChatParams(chat_template_kwargs=kwargs)
         )
-        return merge_kwargs(
-            params.chat_template_kwargs, {"chat_template": params.chat_template}
-        )
+        return template_chat_params.get_apply_chat_template_kwargs()
 
     def _as_trained(self, question: Question) -> Question:
         """Use the trained labels and options for OpenAI decisions questions."""
@@ -3114,6 +3120,7 @@ class KnowLineStrategy(ReadStrategy):
 
 
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
+    "Clef2ForJointSchema": ClefFlashStrategy,
     "ClefFlashForJointSchema": ClefFlashStrategy,
     "ClefOmniForJointSchema": JointSchemaStrategy,
     "D3ForSequenceClassification": D3Strategy,

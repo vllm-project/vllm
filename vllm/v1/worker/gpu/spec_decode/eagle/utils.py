@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import Literal
-
 import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
+from vllm.config.quantization import QuantSpec
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.quantization.online.lm_head import (
     quantized_lm_head_copy,
@@ -27,11 +26,14 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
     if draft is None or target is None:
         return False
     # A quantized layer registers packed weights (`weight_packed`, `qweight`,
-    # ...) instead of `weight`, so the two copies cannot be compared. Keep the
-    # draft's own copy rather than assuming it matches the target.
+    # ...) instead of `weight`, or stores it in 8 bits or fewer, so the two
+    # copies cannot be compared. Keep the draft's own copy rather than assuming
+    # it matches the target.
     w = getattr(draft, "weight", None)
     target_w = getattr(target, "weight", None)
     if not isinstance(w, torch.Tensor) or not isinstance(target_w, torch.Tensor):
+        return False
+    if w.element_size() < 2 or target_w.element_size() < 2:
         return False
     # torch.equal on GPU allocates a bool mask the size of the input.
     # Use the faster GPU path when there is plenty of headroom;
@@ -44,7 +46,7 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
 def share_target_lm_head(
     draft_model: nn.Module,
     target_lm_head: nn.Module | None,
-    quantization: Literal["fp8", "nvfp4"] | None,
+    quantization: QuantSpec | None,
     can_share: bool = True,
 ) -> nn.Module | None:
     """Install the target lm_head, or its quantized copy, on a drafter that
@@ -166,5 +168,12 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
             for _, module in draft_inner.named_modules():
                 if hasattr(module, "topk_indices_buffer"):
                     module.topk_indices_buffer = target_buffer
+
+    if speculative_config.method == "mtp":
+        configure_mtp_draft = getattr(
+            target_language_model, "configure_mtp_draft", None
+        )
+        if configure_mtp_draft is not None:
+            configure_mtp_draft(eagle_model)
 
     return eagle_model
