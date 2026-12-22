@@ -1127,7 +1127,7 @@ fn new_media_connector(config: MediaConnectorConfig) -> Result<MediaConnector> {
         // The connector finishes the build (forcing its redirect policy
         // and DNS resolver). llm-multimodal enables no reqwest TLS
         // backend; this workspace's `native-tls` feature provides it.
-        reqwest_0_13::Client::builder().user_agent(format!("vLLM/{}", vllm_build_info::VERSION)),
+        reqwest_0_13::Client::builder().user_agent(format!("vLLM/{}", vllm_build_info::version())),
         config,
     )?)
 }
@@ -3612,7 +3612,7 @@ mod tests {
             .await
             .unwrap();
 
-        let expected = format!("vLLM/{}", vllm_build_info::VERSION);
+        let expected = format!("vLLM/{}", vllm_build_info::version());
         assert_eq!(server.join().unwrap().as_deref(), Some(expected.as_str()));
     }
 }

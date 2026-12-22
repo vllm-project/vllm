@@ -119,6 +119,9 @@ _QWEN4_EXP_ARCHITECTURES = frozenset(
 DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
     {
         "AliceAIForCausalLM",
+        "BailingMoeV3ForCausalLM",
+        "BailingMoeV3MTPModel",
+        "BailingMoeV3VLForConditionalGeneration",
         "BeamForCausalLM",
         "DeepseekV32MTPModel",
         "DeepseekV32ForCausalLM",
@@ -185,6 +188,9 @@ def default_breakable_cudagraph_architectures() -> frozenset[str]:
         return (
             frozenset(
                 {
+                    "BailingMoeV3ForCausalLM",
+                    "BailingMoeV3MTPModel",
+                    "BailingMoeV3VLForConditionalGeneration",
                     "DeepseekV41ForCausalLM",
                     "HYV4ForCausalLM",
                     "HYV4VLForConditionalGeneration",
@@ -1484,8 +1490,6 @@ class VllmConfig:
         )
 
         reason = direct_reload_refusal(self)
-        if reason is None and mode == "auto" and self.lora_config is not None:
-            reason = "LoRA"  # `auto` reloads LoRA models layerwise
         if reason and needs_direct:
             raise ValueError(
                 f"The {backend} weight-transfer backend requires direct "

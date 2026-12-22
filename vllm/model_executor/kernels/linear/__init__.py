@@ -130,6 +130,9 @@ from vllm.model_executor.kernels.linear.mixed_precision.machete import (
 from vllm.model_executor.kernels.linear.mixed_precision.marlin import (
     MarlinLinearKernel,
 )
+from vllm.model_executor.kernels.linear.mixed_precision.pytorch import (
+    TorchInt4W4A16LinearKernel,
+)
 from vllm.model_executor.kernels.linear.mixed_precision.rdna3_w4a16 import (
     RDNA3W4A16LinearKernel,
 )
@@ -293,11 +296,16 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp8Dynamic,
     kMxfp8Static,
     kNvfp4Dynamic,
+    kNvfp4Static,
 )
 from vllm.platforms import PlatformEnum, current_platform
 from vllm.scalar_type import scalar_types
 
 logger = init_logger(__name__)
+
+_KernelT = TypeVar("_KernelT", bound=LinearKernel)
+_LinearKernelT = TypeVar("_LinearKernelT", bound=LinearKernel)
+_KernelConfigT = TypeVar("_KernelConfigT", bound=MMLinearLayerConfig)
 
 
 def _get_linear_backend(*, quantization: str) -> str:
@@ -329,145 +337,13 @@ def _batch_invariant_fp8_kernel(kernel, config, quantization: str):
     return kernel
 
 
-# Kernel classes covered by each --linear-backend value.
-_LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
-    "b12x": {
-        B12xFp8BlockLinearKernel,
-        B12xMxFp4LinearKernel,
-        B12xMxfp8LinearKernel,
-        B12xNvFp4LinearKernel,
-        B12xNvFp4W4A16LinearKernel,
-        B12xTensorFp8LinearKernel,
-    },
-    "cutlass": {
-        CutlassInt8LinearKernel,
-        CutlassFp8LinearKernel,
-        CutlassFp8BlockLinearKernel,
-        CutlassW4A8LinearKernel,
-        CutlassNvFp4LinearKernel,
-    },
-    "flashinfer_cutlass": {
-        FlashInferFp8LinearKernel,
-        FlashInferFp8DeepGemmDynamicBlockLinearKernel,
-        FlashInferCutlassMxfp8LinearKernel,
-        FlashInferCutlassNvFp4LinearKernel,
-        FlashInferMxFp4LinearKernel,
-    },
-    "flashinfer_cutedsl": {
-        FlashInferCuteDslNvFp4LinearKernel,
-        FlashInferCuteDslNvFp4W4A16LinearKernel,
-        FlashInferCutedslMxfp8LinearKernel,
-    },
-    "flashinfer_trtllm": {
-        FlashInferTrtllmFp8BlockLinearKernel,
-        FlashInferTrtllmMxfp8LinearKernel,
-        FlashInferTrtllmNvFp4LinearKernel,
-    },
-    "flashinfer_cudnn": {
-        FlashInferCudnnNvFp4LinearKernel,
-    },
-    "flashinfer_b12x": {
-        FlashInferB12xNvFp4LinearKernel,
-    },
-    "humming": {
-        HummingFp8LinearKernel,
-        HummingInt8LinearKernel,
-        HummingLinearKernel,
-        HummingMxfp8LinearKernel,
-        HummingMxFp4LinearKernel,
-        HummingMxFp6LinearKernel,
-        HummingNvFp4LinearKernel,
-    },
-    "marlin": {
-        MarlinFp8LinearKernel,
-        MarlinLinearKernel,
-        MarlinMxfp8LinearKernel,
-        MarlinNvFp4LinearKernel,
-        MarlinMxFp4LinearKernel,
-    },
-    "triton": {
-        TritonInt8LinearKernel,
-        TritonFp8BlockLinearKernel,
-        TritonW4A16LinearKernel,
-    },
-    "deep_gemm": {
-        DeepGemmFp8BlockLinearKernel,
-        DeepGemmMxfp8BmmLinearKernel,
-    },
-    "torch": {
-        PerTensorTorchFp8LinearKernel,
-        ChannelWiseTorchFp8LinearKernel,
-        RowWiseTorchFp8LinearKernel,
-        BlockWiseTorchFp8LinearKernel,
-        TorchW8A16Fp8LinearKernel,
-        TorchMxFp4LinearKernel,
-        TorchMxFp8LinearKernel,
-        TorchNvFp4LinearKernel,
-    },
-    "aiter": {
-        AiterInt8LinearKernel,
-        AiterFp8BlockLinearKernel,
-        AiterPerTokenFp8LinearKernel,
-        AiterPreshuffledPerTokenFp8LinearKernel,
-        AiterTritonPerTensorFp8LinearKernel,
-        AiterFlyDSLMxfp8LinearKernel,
-        AiterTritonMxfp8LinearKernel,
-        AiterMxfp4LinearKernel,
-    },
-    "machete": {
-        MacheteLinearKernel,
-    },
-    "fbgemm": {
-        FbgemmNvFp4LinearKernel,
-    },
-    "conch": {
-        ConchLinearKernel,
-    },
-    "flydsl": {
-        Rdna4Mxfp4LinearKernel,
-    },
-    "emulation": {
-        EmulationMxfp8LinearKernel,
-        EmulationNvFp4LinearKernel,
-        EmulationMxfp6LinearKernel,
-        EmulationMxfp4LinearKernel,
-        Rdna4Mxfp4EmulationLinearKernel,
-    },
-    "xpu": {
-        XPUW8A8Fp8LinearKernel,
-        XPUFp8BlockLinearKernel,
-    },
-    "xpu_woq": {
-        XPUW8A16Fp8LinearKernel,
-        XPUFp8W8A16BlockLinearKernel,
-    },
-}
-
-
-def _filter_kernels_by_backend(
-    backend: str,
-    kernels: list[type],
-) -> list[type]:
-    """Prefer matching kernels, falling back to auto by layer type."""
-    backend_kernels = _LINEAR_BACKEND_KERNEL_MAP.get(backend, set())
-    filtered = [kernel for kernel in kernels if kernel in backend_kernels]
-    if not filtered:
-        logger.warning_once(
-            "--linear-backend=%s has no kernel for this linear layer type; "
-            "using automatic selection for that layer type.",
-            backend,
-        )
-        return kernels
-    return filtered
-
-
 def _resolve_backend_kernels(
-    kernels: list[type],
+    kernels: list[type[_LinearKernelT]],
     layer_desc: str,
     *,
     quantization: str,
     compute_capability: int | None = None,
-) -> list[type]:
+) -> list[type[_LinearKernelT]]:
     """Apply device priorities and --linear-backend filtering to a kernel list.
 
     When the requested backend has no kernel for this layer type, fall back
@@ -481,7 +357,7 @@ def _resolve_backend_kernels(
     linear_backend = _get_linear_backend(quantization=quantization)
     if linear_backend == "auto":
         return kernels
-    filtered = _filter_kernels_by_backend(linear_backend, kernels)
+    filtered = [kernel for kernel in kernels if kernel.backend == linear_backend]
     if not filtered:
         logger.warning_once(
             "--linear-backend=%s was requested, but no %s kernel exists for "
@@ -616,6 +492,7 @@ _POSSIBLE_KERNELS: dict[PlatformEnum, list[type[MPLinearKernel]]] = {
     PlatformEnum.XPU: [
         XPUW4A8IntLinearKernel,
         XPUwNa16LinearKernel,
+        TorchInt4W4A16LinearKernel,
         TritonW4A16LinearKernel,
     ],
     PlatformEnum.CPU: [
@@ -711,10 +588,6 @@ _POSSIBLE_MXFP4_KERNELS: dict[PlatformEnum, list[type[MxFp4LinearKernel]]] = {
     ],
 }
 
-_KernelT = TypeVar("_KernelT", bound=LinearKernel)
-_LinearKernelT = TypeVar("_LinearKernelT", bound=LinearKernel)
-_KernelConfigT = TypeVar("_KernelConfigT", bound=MMLinearLayerConfig)
-
 
 def _check_activation_fallback(
     kernel: type[LinearKernel], activation_quant_key: QuantKey | None
@@ -728,8 +601,8 @@ def _check_activation_fallback(
 
 def _quant_scheme_check(
     weight_key: QuantKey, activation_key: QuantKey | None
-) -> Callable[[type[MxFp4LinearKernel | Mxfp8LinearKernel]], str | None]:
-    def check(kernel_cls: type[MxFp4LinearKernel | Mxfp8LinearKernel]) -> str | None:
+) -> Callable[[type[_LinearKernelT]], str | None]:
+    def check(kernel_cls: type[_LinearKernelT]) -> str | None:
         if kernel_cls._supports_quant_scheme(weight_key, activation_key):
             return None
         return f"quantization scheme {weight_key}x{activation_key} not supported"
@@ -1308,20 +1181,12 @@ def init_mxfp6_linear_kernel(
         activation_quant_key=activation_quant_key,
     )
 
-    linear_backend = _get_linear_backend(quantization="mxfp6")
-
     platform = current_platform._enum
-    possible = list(_POSSIBLE_MXFP6_KERNELS.get(platform, []))
-
-    # Apply --linear-backend filtering when set.
-    if linear_backend != "auto":
-        filtered = _filter_kernels_by_backend(linear_backend, possible)
-        if not filtered:
-            raise ValueError(
-                f"--linear-backend={linear_backend} was requested but no "
-                f"'{linear_backend}' kernel exists for MXFP6 layers."
-            )
-        possible = filtered
+    possible = _resolve_backend_kernels(
+        _POSSIBLE_MXFP6_KERNELS.get(platform, []),
+        "MXFP6",
+        quantization="mxfp6",
+    )
 
     kernel_cls, failure_reasons = _first_usable_kernel(
         possible, config, activation_quant_key
@@ -1379,13 +1244,15 @@ def init_wfp8_a16_linear_kernel(
 
 
 def init_nvfp4_linear_kernel(
-    use_a16: bool = False, act_dtype: torch.dtype | None = None
+    activation_quant_key: QuantKey | None = kNvfp4Dynamic,
+    act_dtype: torch.dtype | None = None,
 ) -> NvFp4LinearKernel:
     """Select and instantiate the best NVFP4 linear kernel for the
     current platform.
 
     Args:
-        use_a16: Weight-only (W4A16) instead of W4A4.
+        activation_quant_key: `kNvfp4Dynamic` for W4A4, `None` for
+            weight-only (W4A16).
         act_dtype: Activation dtype of a W4A16 layer, so that BF16-only
             kernels are skipped for FP16 models. None if unknown.
 
@@ -1398,7 +1265,19 @@ def init_nvfp4_linear_kernel(
     if LinearKernelOracle.maybe_skip_for_requantization_source():
         return FakeNvFp4LinearKernel()
 
-    config = NvFp4LinearLayerConfig(act_dtype=act_dtype)
+    checkpoint_a16 = activation_quant_key is None
+    activation_quant_key = _resolve_linear_activation_key(activation_quant_key)
+    use_a16 = activation_quant_key is None
+    if checkpoint_a16 and not use_a16:
+        raise ValueError(
+            f"quantization_config.linear.activation={activation_quant_key} "
+            "is not supported on weight-only NVFP4 layers"
+        )
+    scheme_check = _quant_scheme_check(kNvfp4Static, activation_quant_key)
+
+    config = NvFp4LinearLayerConfig(
+        act_dtype=act_dtype, activation_quant_key=activation_quant_key
+    )
     a16_kernels = (
         B12xNvFp4W4A16LinearKernel,
         FlashInferCuteDslNvFp4W4A16LinearKernel,
@@ -1462,16 +1341,16 @@ def init_nvfp4_linear_kernel(
     if force_kernel is not None:
         if use_a16 and force_kernel not in a16_kernels:
             raise ValueError(f"{force_kernel.__name__} does not support W4A16")
-        is_supported, reason = force_kernel.is_supported()
-        if is_supported:
-            is_supported, reason = force_kernel.can_implement(config)
-        if not is_supported:
+        kernel_cls, failure_reasons = _first_usable_kernel(
+            [force_kernel], config, activation_quant_key, scheme_check
+        )
+        if kernel_cls is None:
             raise ValueError(
                 f"Forced NVFP4 kernel {force_kernel.__name__} is not "
-                f"supported: {reason}"
+                f"supported: {'; '.join(failure_reasons)}"
             )
-        logger.debug_once("Using %s for NVFP4 GEMM", force_kernel.__name__)
-        return force_kernel(config)
+        logger.debug_once("Using %s for NVFP4 GEMM", kernel_cls.__name__)
+        return kernel_cls(config)
 
     # Auto-select from registry (or --linear-backend filtered).
     platform = current_platform._enum
@@ -1487,7 +1366,7 @@ def init_nvfp4_linear_kernel(
     )
 
     kernel_cls, failure_reasons = _first_usable_kernel(
-        possible, config, None if use_a16 else kNvfp4Dynamic
+        possible, config, activation_quant_key, scheme_check
     )
     if kernel_cls is not None:
         if kernel_cls is EmulationNvFp4LinearKernel and failure_reasons:
@@ -1606,6 +1485,7 @@ __all__ = [
     "RDNAW8A16LinearKernel",
     "MacheteLinearKernel",
     "MarlinLinearKernel",
+    "TorchInt4W4A16LinearKernel",
     "TritonW4A16LinearKernel",
     "XPUW4A8IntLinearKernel",
     "XPUwNa16LinearKernel",
