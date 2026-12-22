@@ -21,6 +21,10 @@ CHUNK_SIZE = 1024
 # Cap rows x k per torch.topk call, whose workspace grows with both (~5.5 GiB
 # for 1024 rows at a 152k vocab). Only splits chunks when k is very large.
 TOPK_MAX_ELEMENTS = 64 << 20
+# Only compact sparse prompt_logprob_token_ids when at least 1/20 (5%) of rows
+# are fully padded (or all rows are padded), so nearly-dense inputs stay on the
+# contiguous slice path and avoid extra gather/scatter overhead.
+_COMPACT_MIN_EMPTY_DENOM = 20
 
 
 @dataclass(slots=True)
@@ -28,6 +32,9 @@ class _TokenIdScores:
     token_ids: torch.Tensor  # [num_rows, num_ids], on device
     pad: torch.Tensor  # [num_rows, num_ids] bool, True at padded columns
     scores: torch.Tensor | None = None  # [num_rows, num_ids], filled per chunk
+    # Offsets from prompt_logprob_start. Dense requests use contiguous slices.
+    rows: tuple[np.ndarray, torch.Tensor] | None = None
+    num_rows: int = 0
 
 
 class PromptLogprobsWorker:
@@ -58,11 +65,27 @@ class PromptLogprobsWorker:
             self.in_progress_prompt_logprobs[req_id] = []
         if sampling_params.prompt_logprob_token_ids is not None:
             ids = sampling_params.prompt_logprob_token_ids
-            # Decoded arrays may be read-only; torch.from_numpy warns on those.
-            if not ids.flags.writeable:
+            num_rows = ids.shape[0]
+            # Find scored rows on the host so compaction needs no GPU sync.
+            rows = None
+            keep = (ids >= 0).any(axis=1)
+            num_active = int(keep.sum())
+            if num_rows > 0 and (
+                num_active == 0
+                or (num_rows - num_active) * _COMPACT_MIN_EMPTY_DENOM >= num_rows
+            ):
+                offsets = np.flatnonzero(keep)
+                rows = (
+                    offsets,
+                    async_tensor_h2d(offsets, self.device, torch.int64),
+                )
+                ids = ids[offsets]
+            elif not ids.flags.writeable:
                 ids = ids.copy()
             ids = async_tensor_h2d(ids, self.device, torch.int64)
-            self.token_id_scores[req_id] = _TokenIdScores(ids.clamp_min(0), ids < 0)
+            self.token_id_scores[req_id] = _TokenIdScores(
+                ids.clamp_min(0), ids < 0, rows=rows, num_rows=num_rows
+            )
 
     def remove_request(self, req_id: str) -> None:
         self.in_progress_prompt_logprobs.pop(req_id, None)
@@ -103,21 +126,35 @@ class PromptLogprobsWorker:
                     continue
                 req.scores = torch.empty_like(req.token_ids, dtype=torch.float32)
             # The last prompt row predicts the first decode token; skip it.
-            lo = max(start, chunk_start)
-            hi = min(chunk_end, prompt_len - 1)
-            base = int(input_batch.query_start_loc_np[i]) - chunk_start
+            lo = max(0, chunk_start - start)
+            hi = max(lo, min(chunk_end, prompt_len - 1) - start)
+            base = int(input_batch.query_start_loc_np[i]) - chunk_start + start
+            if req.rows is not None:
+                lo, hi = req.rows[0].searchsorted([lo, hi]).tolist()
             for a in range(lo, hi, CHUNK_SIZE):
                 b = min(a + CHUNK_SIZE, hi)
-                logits = logits_fn(hidden_states[base + a : base + b])
-                ids = req.token_ids[a - start : b - start]
-                req.scores[a - start : b - start] = (
+                if req.rows is None:
+                    hidden = hidden_states[base + a : base + b]
+                else:
+                    hidden = hidden_states.index_select(0, req.rows[1][a:b] + base)
+                logits = logits_fn(hidden)
+                ids = req.token_ids[a:b]
+                req.scores[a:b] = (
                     logits.gather(-1, ids)
                     if logits_mode
                     else compute_token_logprobs(logits, ids)
                 )
             if chunk_end >= prompt_len:
                 req.scores.masked_fill_(req.pad, float("-inf"))
-                out[req_id] = req.scores
+                scores = req.scores
+                if req.rows is not None:
+                    full = scores.new_full(
+                        (req.num_rows, scores.shape[1]), float("-inf")
+                    )
+                    if req.rows[1].numel() > 0:
+                        full.index_copy_(0, req.rows[1], scores)
+                    scores = full
+                out[req_id] = scores
                 self.token_id_scores.pop(req_id, None)
         return out
 

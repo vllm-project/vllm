@@ -1411,6 +1411,97 @@ def test_prompt_logprobs_with_chunking_and_preemption():
         print(f"Test passed with {preemptions} preemptions")
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("active", [[], [0, 3, 9], list(range(10))])
+def test_prompt_token_id_scoring_skips_empty_rows(active):
+    """Only rows with targets reach the LM head, even across prefill chunks."""
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
+
+    device = torch.device("cpu")
+    worker = PromptLogprobsWorker(2, device, logprobs_mode="raw_logits")
+    buffers = InputBuffers(2, 8, device)
+    targets = np.full((10, 2), -1, dtype=np.int32)
+    targets[active, 1] = 1
+    targets[active[::2], 0] = 0
+    # Use prompt_logprob_start=4 so the first chunk [0, 3) ends before start.
+    params = SamplingParams(prompt_logprob_token_ids=targets, prompt_logprob_start=4)
+    worker.add_request("req", 1, params)
+    projected: list[float] = []
+
+    def project(rows: torch.Tensor) -> torch.Tensor:
+        projected.extend(rows[:, 0].tolist())
+        return rows
+
+    # Place "req" second in the batch (non-zero query_start_loc).
+    prefix_tokens = 2
+    prompt_len = 15
+    req_hidden = torch.arange(prompt_len * 2, dtype=torch.float32).view(prompt_len, 2)
+    dummy_hidden = torch.full((prefix_tokens, 2), -999.0, dtype=torch.float32)
+
+    result: dict[str, torch.Tensor] = {}
+    for lo, hi in [(0, 3), (3, 9), (9, 15)]:
+        chunk_len = hi - lo
+        batch = InputBatch.make_dummy(
+            2, prefix_tokens + chunk_len, buffers, is_prefill=True
+        )
+        batch.req_ids[0] = "other"
+        batch.req_ids[1] = "req"
+        batch.idx_mapping_np[0] = 0
+        batch.idx_mapping_np[1] = 1
+        batch.query_start_loc_np[:] = [0, prefix_tokens, prefix_tokens + chunk_len]
+        batch.num_scheduled_tokens[:] = [prefix_tokens, chunk_len]
+        batch.num_computed_prefill_tokens_np[:] = [0, lo]
+        batch.prefill_len_np[:] = [prefix_tokens, prompt_len]
+        hidden = torch.cat([dummy_hidden, req_hidden[lo:hi]], dim=0)
+        result = worker.compute_prompt_token_id_logprobs(
+            project, hidden, batch, np.array([prefix_tokens, prompt_len])
+        )
+        if hi < prompt_len:
+            assert not result
+
+    expected = req_hidden[4:-1].masked_fill(torch.from_numpy(targets) < 0, -torch.inf)
+    assert torch.equal(result["req"], expected)
+    assert projected == req_hidden[4:-1][active, 0].tolist()
+
+
+@pytest.mark.cpu_test
+def test_prompt_token_id_scoring_keeps_dense_path_when_nearly_dense():
+    """Skip compaction when fewer than 5% of rows are empty."""
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
+
+    device = torch.device("cpu")
+    worker = PromptLogprobsWorker(1, device, logprobs_mode="raw_logits")
+    buffers = InputBuffers(1, 102, device)
+    targets = np.zeros((100, 2), dtype=np.int32)
+    targets[:, 1] = 1
+    # Only 1 of 100 rows empty (1% < 5% threshold).
+    targets[50] = -1
+    params = SamplingParams(prompt_logprob_token_ids=targets, prompt_logprob_start=1)
+    worker.add_request("req", 0, params)
+    assert worker.token_id_scores["req"].rows is None
+
+    projected_rows = 0
+
+    def project(rows: torch.Tensor) -> torch.Tensor:
+        nonlocal projected_rows
+        projected_rows += rows.shape[0]
+        return rows
+
+    hidden = torch.arange(102 * 2, dtype=torch.float32).view(102, 2)
+    batch = InputBatch.make_dummy(1, 102, buffers, is_prefill=True)
+    batch.req_ids[0] = "req"
+    batch.num_computed_prefill_tokens_np[0] = 0
+    batch.prefill_len_np[0] = 102
+    result = worker.compute_prompt_token_id_logprobs(
+        project, hidden, batch, np.array([102])
+    )
+    expected = hidden[1:-1].masked_fill(torch.from_numpy(targets) < 0, -torch.inf)
+    assert projected_rows == 100
+    assert torch.equal(result["req"], expected)
+
+
 def test_prompt_logprob_token_ids_with_chunking_and_preemption():
     """Per-row scores stay row-aligned across chunked prefill and preemption."""
     prompts = [
