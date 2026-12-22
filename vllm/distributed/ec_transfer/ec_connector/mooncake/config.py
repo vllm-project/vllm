@@ -74,10 +74,6 @@ class MooncakeECConfig:
     store_max_pending_bytes: int = 2 * 1024**3
     store_max_put_pool_bytes: int | None = None
     store_read_buffer_bytes: int = 128 * 1024**2
-    store_prefetch: bool = False
-    """Read embeddings ahead into a temporary local CPU buffer."""
-    store_prefetch_buffer_bytes: int = 0
-    store_prefetch_workers: int = 4
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> MooncakeECConfig:
@@ -109,21 +105,17 @@ class MooncakeECConfig:
         read_buffer_bytes = _positive_int(
             "store_read_buffer_bytes", get("store_read_buffer_bytes", 128 * 1024**2)
         )
-        prefetch = get("store_prefetch", False)
-        if not isinstance(prefetch, bool):
-            raise ValueError("store_prefetch must be a boolean")
-        if prefetch and not shared_reuse:
-            raise ValueError("store_prefetch requires cross_encoder_cache")
-        prefetch_buffer_bytes = get(
-            "store_prefetch_buffer_bytes", read_buffer_bytes * 3 // 4 if prefetch else 0
-        )
-        if (
-            type(prefetch_buffer_bytes) is not int
-            or prefetch_buffer_bytes < 0
-            or prefetch_buffer_bytes >= read_buffer_bytes
-            or (prefetch and prefetch_buffer_bytes == 0)
+        if any(
+            get(key, None) is not None
+            for key in (
+                "store_prefetch",
+                "store_prefetch_buffer_bytes",
+                "store_prefetch_workers",
+            )
         ):
-            raise ValueError("store_prefetch_buffer_bytes must fit inside read buffer")
+            raise ValueError(
+                "Store payload prefetch was removed; remove store_prefetch options"
+            )
         if shared_reuse:
             if not ec_config.is_encode_only:
                 raise ValueError(
@@ -181,10 +173,5 @@ class MooncakeECConfig:
                 if get("store_max_put_pool_bytes", None) is not None
                 else None
             ),
-            store_prefetch_workers=_positive_int(
-                "store_prefetch_workers", get("store_prefetch_workers", 4)
-            ),
-            store_prefetch=prefetch,
-            store_prefetch_buffer_bytes=prefetch_buffer_bytes,
             store_read_buffer_bytes=read_buffer_bytes,
         )

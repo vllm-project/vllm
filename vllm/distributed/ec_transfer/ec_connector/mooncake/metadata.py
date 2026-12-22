@@ -14,8 +14,6 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data imp
     TensorSpec,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (  # noqa: E501
-    MemfdDescriptor,
-    MemfdLoad,
     StoreLoadSpec,
 )
 
@@ -56,8 +54,6 @@ class ECMooncakeConnectorMetadata(ECConnectorMetadata):
     freed: list[str] | None = None
     store_candidates: dict[str, TensorSpec] = field(default_factory=dict)
     store_loads: dict[str, StoreLoadSpec] = field(default_factory=dict)
-    store_shared_loads: dict[str, MemfdLoad] = field(default_factory=dict)
-    store_shared_region: MemfdDescriptor | None = None
 
 
 @dataclass

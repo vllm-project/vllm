@@ -75,14 +75,11 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `store_max_put_pool_bytes` | unset | Optional positive byte limit per Encoder on aligned shared-send-pool regions retained by PUT. Excess objects use the original-tensor PUT fallback without waiting for quota. |
 | `store_max_pending_bytes` | `2147483648` (2 GiB) | Maximum retained tensor storage for pending publications per Encoder. Must be positive. |
 | `store_max_pending_items` | unset (`None`) | Optional positive limit on pending publications per Encoder. Omitted or `null` means no item-count limit; the byte budget still applies. |
-| `store_read_buffer_bytes` | `134217728` (128 MiB) | Registered shared CPU read capacity per Encoder. Must be positive. |
-| `store_prefetch` | `false` | Enable bounded payload read-ahead at Scheduler enqueue. |
-| `store_prefetch_workers` | `4` | Positive number of background prefetch read threads. |
-| `store_prefetch_buffer_bytes` | Three-quarters of the read capacity when prefetch is enabled; otherwise `0` | Prefetch quota within the CPU read pool. |
+| `store_read_buffer_bytes` | `134217728` (128 MiB) | Registered CPU read capacity per Encoder. Must be positive. |
 
 Reads use GET directly: a missing object is reported by GET and falls back to
-encoding. There is no separate existence-prefetch client or TTL. Optional prefetch reads
-the actual payload and joins the same result during formal admission.
+encoding. Reads start on demand when the Scheduler considers a request;
+request arrival does not initiate speculative Store reads.
 Publication still checks whether an immutable object already exists to avoid
 redundant PUTs.
 
@@ -93,17 +90,22 @@ reuse across different paths. Change `embedding_cache_prefix` when replacing
 weights in place or changing output-affecting settings. Caller-provided UUIDs
 must consistently identify the same input; see [cached inputs](multimodal_inputs.md#cached-inputs).
 
+The removed `store_prefetch`, `store_prefetch_buffer_bytes`, and
+`store_prefetch_workers` options must be removed from existing configurations.
+They are rejected at startup. Background demand GET and its cache reservations
+remain enabled with `cross_encoder_cache`.
+
 ## Limitations
 
 - Admitted images are read on background threads. Reuse skips Encoder computation,
   but not preprocessing, P2P delivery or the scheduler's Encoder budget reservation.
 - Each admitted image uses its own GET through one registered
-  CPU staging pool (eagerly initialized when prefetch is enabled). Outputs are copied to independent tensors before their
+  Worker-owned CPU staging pool. Outputs are copied to independent tensors before their
   staging ranges are reused. Admission is bounded by `store_read_buffer_bytes`;
   an individual object larger than this capacity (including its 24-byte header)
   falls back to encoding.
   Staging memory is additional to the Store's `local_buffer_size` and is released
-  on healthy shutdown. Initialization or the first non-prefetched load includes allocation and
+  on healthy shutdown. The first load includes allocation and
   registration costs.
 - Publication is best-effort. A request can finish before its outputs reach the
   Store, so concurrent cold requests may still encode the same image.
@@ -121,40 +123,7 @@ must consistently identify the same input; see [cached inputs](multimodal_inputs
 - The `protocol:v3` namespace isolates the compact embedding format from older
   cache objects. Encoders using different format versions do not share hits.
 
-## Payload prefetch
-
-Set `store_prefetch: true` in the producer connector configuration to start
-background payload GETs when requests enter the Scheduler. Prefetch defaults
-to disabled, including when `cross_encoder_cache` is enabled. Payload prefetch
-always uses the Scheduler-owned memfd pool. `store_prefetch_workers` defaults to 4. The optional
-`store_prefetch_buffer_bytes` quota defaults to three-quarters of
-`store_read_buffer_bytes`, and must be positive and strictly smaller than that
-shared read capacity.
-
-GETs run in the Scheduler process using a registered CPU region mapped by
-the Worker. Configure Mooncake with an explicit
-`device_name`; Scheduler prefetch does not select a CUDA device. Successful
-reads retain their CPU ranges through H2D completion. Cancellation cannot
-recycle a range while native I/O or a GPU copy still owns it.
-
-Completed request-scoped misses can be consumed by the Scheduler without a
-Worker confirmation round trip. An already-completed all-miss group can
-continue normal encoding before reserving GPU load targets. Incomplete or
-mixed groups may defer scheduling; prefetch does not eliminate all cold-miss
-waiting. Preprocessing and E-to-PD delivery remain necessary for Store hits.
-
-Before rechecking admission, the Scheduler also consumes completed misses
-from previously queued loads that have not been dispatched to the Worker.
-This releases their pending state without waiting for another metadata build.
-The check does not wait for unfinished GETs or initiate new reads; hits retain
-the normal copy and acknowledgement lifecycle.
-
-Publication uses one asynchronous PUT worker and a retained-storage byte
-budget. Optional prefetch backpressure does not disable formal reads.
-Unknown unsafe native I/O errors propagate while retaining their mappings;
-they must not be converted to ordinary misses.
-
-### Shared publication staging (candidate)
+## Shared publication staging (candidate)
 
 The producer can reuse its registered P2P staging slab for Store publication.
 Model outputs remain in the ordinary Encoder cache. A staged copy is read by
@@ -168,8 +137,7 @@ registered header table. Publication remains single-threaded and batches up to
 If staging space is unavailable, an object is too large, or Store cannot register
 the slab, required P2P delivery continues through its existing fallback and Store
 can publish the original tensor. This fallback still registers transient payloads.
-Slow PUTs can retain staging ranges, so the implementation reports
-`shared_pool_objects` and `source_fallback_objects` in publication statistics.
+Slow PUTs can retain staging ranges until their native readers complete.
 Uncertain I/O completion retains the slab and prevents its reuse or shutdown
 unregistration. GPU/RDMA performance of this candidate requires device validation.
 
@@ -182,5 +150,4 @@ unconfirmed native I/O retains both the lease and its charge. Objects that do
 not fit use the existing original-tensor PUT path after P2P, still subject to
 `store_max_pending_bytes`. No quota wait is added to P2P or the main thread.
 This limit does not reserve a contiguous P2P allocation, change Store capacity,
-or bound original-tensor fallback registrations. Statistics expose
-`put_pool_bytes`, `high_water_put_pool_bytes`, and `put_pool_limit_objects`.
+or bound original-tensor fallback registrations.

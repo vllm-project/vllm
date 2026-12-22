@@ -111,12 +111,6 @@ class ECMooncakeWorker:
             if config.cross_encoder_cache
             else None
         )
-        self._prefetch_buffer_bytes = (
-            config.store_prefetch_buffer_bytes
-            if config.is_producer and config.store_prefetch
-            else 0
-        )
-        self._memfd_prefetch = bool(self._prefetch_buffer_bytes)
         self._output_store: MooncakeEmbeddingStoreBackend | None = None
         self._store_loader: StoreLoadWorker | None = None
         self._store_read_results: dict[str, bool] = {}
@@ -235,18 +229,9 @@ class ECMooncakeWorker:
             if self.is_producer:
                 from ..mooncake_store_embedding.loading import StoreLoadWorker
 
-                if getattr(self, "_memfd_prefetch", False):
-                    from ..mooncake_store_embedding.loading import (
-                        MemfdWorkerLoader,
-                    )
-
-                    self._store_loader = MemfdWorkerLoader(
-                        self._output_store.store_client, namespace
-                    )
-                else:
-                    self._store_loader = StoreLoadWorker(
-                        self._output_store.store_client, namespace
-                    )
+                self._store_loader = StoreLoadWorker(
+                    self._output_store.store_client, namespace
+                )
         if not self.is_consumer or self._control_server is not None:
             return
         self._resolve_consumer_rank()
@@ -547,12 +532,6 @@ class ECMooncakeWorker:
         if self._output_store is not None:
             self._output_store.prepare_saves(metadata.store_candidates)
             if self._store_loader is not None:
-                if getattr(self, "_memfd_prefetch", False):
-                    self._store_loader.submit_memfd(
-                        metadata.store_shared_loads,
-                        metadata.store_shared_region,
-                        self._buffer_device,
-                    )
                 for load_id, read_spec in metadata.store_loads.items():
                     self._store_loader.submit(
                         load_id,

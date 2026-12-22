@@ -147,34 +147,6 @@ def create_mooncake_embedding_store_client(
     return client
 
 
-def create_mooncake_embedding_prefetch_client(read_buffer_bytes: int):
-    """Scheduler data client: external receive memory, no Store contribution.
-
-    Never inspect a CUDA device here. The device name must be explicit when
-    Scheduler-side RDMA prefetch is enabled.
-    """
-    from mooncake.store import MooncakeDistributedStore
-
-    config = MooncakeStoreConfig.load_from_config()
-    if config.device_name_per_gpu is not None:
-        raise ValueError("Scheduler prefetch requires explicit Mooncake device_name")
-    store = MooncakeDistributedStore()
-    result = store.setup(
-        get_ip(),
-        config.metadata_server,
-        0,
-        0,
-        config.protocol,
-        config.device_name,
-        config.master_server_address,
-        tenant_id=config.tenant_id,
-    )
-    if result != 0:
-        store.close()
-        raise EmbeddingStoreOperationError("Initialize Scheduler data client failed")
-    return MooncakeEmbeddingStoreClient(store, read_buffer_bytes=read_buffer_bytes)
-
-
 class EmbeddingStoreError(RuntimeError):
     """A Store failure that must propagate to the worker."""
 
@@ -384,26 +356,6 @@ class MooncakeEmbeddingStoreClient:
                 )
             self._read_buffer = buffer
         return self._read_buffer
-
-    def register_external_read_buffer(self, buffer: torch.Tensor) -> None:
-        """Register caller-owned shared CPU storage, without a CUDA allocation."""
-        self._check_healthy()
-        if self._read_buffer is not None:
-            raise RuntimeError("Read buffer is already initialized")
-        if (
-            buffer.device.type != "cpu"
-            or buffer.dtype != torch.uint8
-            or not buffer.is_contiguous()
-        ):
-            raise ValueError("Shared receive buffer must be contiguous CPU uint8")
-        if buffer.nbytes != self._read_buffer_bytes:
-            raise ValueError("Shared receive buffer size mismatch")
-        result = self.store.register_buffer(buffer.data_ptr(), buffer.nbytes)
-        if result != 0:
-            raise EmbeddingStoreOperationError(
-                f"Shared read buffer registration failed: {result}"
-            )
-        self._read_buffer = buffer
 
     def read_tensor_into_buffer(self, key: str, spec: TensorSpec, offset: int) -> bool:
         """Read and validate an owned CPU range without allocating a GPU target."""
