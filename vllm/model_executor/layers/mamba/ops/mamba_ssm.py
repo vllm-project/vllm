@@ -5,7 +5,6 @@
 # Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/selective_state_update.py
 
 import functools
-import json
 import os
 from contextlib import contextmanager
 from typing import Any
@@ -14,16 +13,20 @@ import torch
 from packaging import version
 
 import vllm.envs as envs
-from vllm import _custom_ops as ops
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.layers.mamba.ops.triton_helpers import fast_exp
+from vllm.model_executor.warmup.triton_autotune import (
+    Config,
+    atomic_write_json,
+    get_autotune_cache_dir,
+    read_config_json,
+    tuned_configs_enabled,
+)
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.platform_utils import get_device_name_as_file_name
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-
-if current_platform.is_xpu():
-    from vllm._xpu_ops import xpu_ops
 
 logger = init_logger(__name__)
 
@@ -63,13 +66,32 @@ def _canonical_cache_dtype(cache_dtype: str) -> str:
     return "float16" if cache_dtype == "bfloat16" else cache_dtype
 
 
+def _read_ssm_configs(path: str) -> dict[int, Config]:
+    """Ignore metadata and invalid buckets without losing valid neighbors."""
+    configs = {}
+    for key, cfg in (read_config_json(path) or {}).items():
+        if not isinstance(cfg, dict):
+            continue
+        try:
+            batch = int(key)
+        except ValueError:
+            continue
+        params = cfg.get("BLOCK_SIZE_M"), cfg.get("num_warps")
+        if batch > 0 and all(
+            type(v) is int and v > 0 and v.bit_count() == 1 for v in params
+        ):
+            configs[batch] = cfg
+    return configs
+
+
 @functools.cache
 def get_ssm_configs(
-    headdim: int, dstate: int, cache_dtype: str
-) -> dict[int, Any] | None:
+    headdim: int, dstate: int, cache_dtype: str, read_tuned: bool = True
+) -> dict[int, Config] | None:
     """Return tuned (BLOCK_SIZE_M, num_warps) configs for *selective_state_update*
     keyed by `effective_batch = batch * nheads`, or `None` if no config
     file is found for the (headdim, dstate, cache_dtype, device) combination.
+    Tables tuned at startup are only read if `read_tuned`.
 
     They can be generated with:
         benchmarks/kernels/benchmark_selective_state_update.py --save-configs
@@ -87,24 +109,33 @@ def get_ssm_configs(
             os.path.join(user_defined_config_folder, json_file_name)
         )
 
+    # Configs tuned at startup by --kernel-config.enable_triton_autotune
+    if read_tuned:
+        config_file_paths.append(
+            get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
+        )
     # Bundled default
     config_file_paths.append(os.path.join(_CONFIGS_DIR, json_file_name))
 
     for path in config_file_paths:
-        if os.path.exists(path):
-            with open(path) as f:
-                logger.info_once(
-                    "Using SSM config from %s for selective_state_update.",
-                    path,
-                    scope="global",
-                )
-                raw = json.load(f)
-                if isinstance(raw, dict):
-                    # triton_version included in the config file only for reference
-                    raw.pop("triton_version", None)
-                    return {int(k): v for k, v in raw.items() if k.isdigit()}
+        if configs := _read_ssm_configs(path):
+            logger.info_once(
+                "Using SSM config from %s for selective_state_update.",
+                path,
+                scope="global",
+            )
+            return configs
 
-    logger.warning_once(
+    # Memory profiling looks configs up before kernel warmup enables the tuned
+    # tables, so the default is expected there.
+    config = get_current_vllm_config_or_none()
+    tables_pending = (
+        not read_tuned
+        and config is not None
+        and bool(config.kernel_config.enable_triton_autotune)
+    )
+    log = logger.info_once if tables_pending else logger.warning_once
+    log(
         "Using default Mamba SSU config. Performance might be sub-optimal! "
         "Config file not found at %s",
         ", ".join(config_file_paths),
@@ -140,10 +171,11 @@ def _try_get_optimal_ssm_config_cached(
     nheads: int,
     cache_dtype: str,
     is_blackwell: bool,
+    read_tuned: bool,
 ) -> tuple[int, int]:
     """Cached resolution. See `try_get_optimal_ssm_config`."""
     effective_batch = batch * nheads
-    configs = get_ssm_configs(headdim, dstate, cache_dtype)
+    configs = get_ssm_configs(headdim, dstate, cache_dtype, read_tuned)
     if configs:
         # Pick the closest effective_batch in the tuned grid (MoE strategy).
         closest = min(configs.keys(), key=lambda x: abs(x - effective_batch))
@@ -186,9 +218,63 @@ def try_get_optimal_ssm_config(
     """
     if _ssm_config_override is not None:
         return _ssm_config_override
+    # Part of the cache key, so lookups made before kernel warmup enables the
+    # tuned tables do not hide them afterwards.
     return _try_get_optimal_ssm_config_cached(
-        headdim, dstate, batch, nheads, cache_dtype, is_blackwell
+        headdim,
+        dstate,
+        batch,
+        nheads,
+        cache_dtype,
+        is_blackwell,
+        tuned_configs_enabled(),
     )
+
+
+def get_ssm_autotune_config_file_path(
+    headdim: int, dstate: int, cache_dtype: str
+) -> str:
+    cache_dtype = _canonical_cache_dtype(cache_dtype)
+    return os.path.join(
+        get_autotune_cache_dir("mamba_ssu"),
+        get_ssm_config_file_name(headdim, dstate, cache_dtype, get_ssm_device_name()),
+    )
+
+
+def has_static_ssm_configs(headdim: int, dstate: int, cache_dtype: str) -> bool:
+    """Whether a user-supplied or bundled table covers the shape."""
+    json_file_name = get_ssm_config_file_name(
+        headdim, dstate, _canonical_cache_dtype(cache_dtype), get_ssm_device_name()
+    )
+    folders = [envs.VLLM_TUNED_CONFIG_FOLDER, _CONFIGS_DIR]
+    return any(
+        _read_ssm_configs(os.path.join(folder, json_file_name))
+        for folder in folders
+        if folder is not None
+    )
+
+
+def load_ssm_autotune_configs(
+    headdim: int, dstate: int, cache_dtype: str
+) -> dict[int, Config]:
+    path = get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
+    return _read_ssm_configs(path)
+
+
+def save_ssm_configs(
+    headdim: int, dstate: int, cache_dtype: str, configs: dict[int, Config]
+) -> str:
+    path = get_ssm_autotune_config_file_path(headdim, dstate, cache_dtype)
+    atomic_write_json(
+        path,
+        {
+            "triton_version": getattr(triton, "__version__", "unknown"),
+            **{str(k): v for k, v in sorted(configs.items())},
+        },
+    )
+    get_ssm_configs.cache_clear()
+    _try_get_optimal_ssm_config_cached.cache_clear()
+    return path
 
 
 if TRITON3:
@@ -206,20 +292,32 @@ else:
 
 
 if current_platform.is_rocm():
+    # Stochastic rounding calls an LLVM intrinsic instead of inline asm, so LLVM
+    # inserts the waits it needs after a tl.dot. Kernels that call
+    # convert_rs_fp16x2 must be launched with **CONVERT_RS_LAUNCH_KWARGS.
+    CONVERT_RS_LAUNCH_KWARGS: dict[str, Any] = {
+        "extern_libs": {
+            "vllm_cvt_sr": os.path.join(os.path.dirname(__file__), "cvt_sr_f16_f32.ll")
+        }
+    }
+
+    @tl.core.extern
+    def _cvt_sr_f16_f32(x, rand, _semantic=None):
+        return tl.core.extern_elementwise(
+            "vllm_cvt_sr",
+            "",
+            [x, rand],
+            {(tl.float32, tl.uint32): ("vllm_cvt_sr_f16_f32", tl.float16)},
+            is_pure=True,
+            _semantic=_semantic,
+        )
 
     @triton.jit
     def convert_rs_fp16x2(x: tl.tensor, rand: tl.tensor) -> tl.tensor:
         # gfx950 only. Rounds with rand[31:19]; cvt.rs.f16x2 uses [12:0] and [28:16].
-        y = tl.inline_asm_elementwise(
-            asm="v_cvt_sr_f16_f32 $0, $1, $2",
-            constraints="=v,v,v",
-            args=(x, rand),
-            dtype=tl.float16,
-            is_pure=True,
-            pack=1,
-        )
-        return y
+        return _cvt_sr_f16_f32(x, rand)
 else:
+    CONVERT_RS_LAUNCH_KWARGS = {}
 
     @triton.jit
     def convert_rs_fp16x2(x: tl.tensor, rand: tl.tensor) -> tl.tensor:
@@ -711,154 +809,8 @@ def selective_state_update(
             num_warps=num_warps,
             USE_RS_ROUNDING=enable_stochastic_rounding,
             PHILOX_ROUNDS=cache_philox_rounds,
+            **CONVERT_RS_LAUNCH_KWARGS,
         )
-
-
-def selective_scan_fn(
-    u,
-    ssm_states,
-    delta,
-    A,
-    B,
-    C,
-    D=None,
-    z=None,
-    delta_bias=None,
-    delta_softplus=False,
-    query_start_loc=None,
-    cache_indices=None,
-    has_initial_state=None,
-    null_block_id=NULL_BLOCK_ID,
-    block_size=1024,
-    block_idx_first_scheduled_token=None,
-    block_idx_last_scheduled_token=None,
-    initial_state_idx=None,
-    cu_chunk_seqlen=None,
-    last_chunk_indices=None,
-) -> torch.Tensor:
-    """u: (dim, total_length) for varlen or (batch, dim, seqlen)
-        applies changes in place.
-    ssm_states: (batch, dim, dstate) or (batch, nheads, dim, dstate)
-        applies changes in place.
-    delta: (dim, total_length) for varlen or (batch, dim, seqlen)
-    A: (dim, dstate)
-    B: (ngroups, dstate, total_length) for varlen or
-                                        (batch,ngroups,dstate,seqlen)
-    C: (ngroups, dstate, total_length) for varlen or
-                                        (batch,ngroups,dstate,seqlen)
-    D: (dim,)
-    z: (dim, total_length) for varlen or (batch, dim, seqlen)
-    dt_bias: (dim,) or (dim)
-    query_start_loc: (batch + 1) int32
-        The cumulative sequence lengths of the sequences in
-        the batch, used to index into sequence. prepended with 0.
-        for example: query_start_loc = torch.Tensor([0,10,16,17]),
-        x.shape=(dim,17)
-    cache_indices: (batch) int32
-        A tensor with each cell is a correspondent
-        input and output ssm_state indices
-      - Without APC: (batch,) - single state index per batch item
-      - With APC: (batch, max_positions) - cache block indices for read/write
-        Each non-zero value indicates a cache block to load from and/or write to.
-    has_initial_state: (batch) bool
-        A tensor populated with ones and zeros,
-        indicate if the ssm_state at the corresponding index should be
-        used as initial state. Not providing argument assumes
-        there's no initial state
-    null_block_id: int
-        if cache_indices is passed, lets the kernel identify padding entries
-        that will not be processed,
-        for example: cache_indices = [null_block_id, 1 ,20 ,null_block_id]
-        in this case, the kernel will not process entries at indices 0 and 3
-    block_size: int
-        The block size to align the cached states to
-    block_idx_first_scheduled_token: (batch,), dtype int32
-        The pointer into cache_indices, where the first
-        cache block to be filled is located.
-    block_idx_last_scheduled_token: (batch,), dtype int32
-        The pointer into cache_indices, where the last cache block
-        to be filled is located.
-    initial_state_idx: (batch,), dtype int32
-        The pointer into cache_indices, where the cache block
-        containing the initial state is located.
-
-    Returns:
-        Output of shape (dim, total_length) for varlen or (batch, dim, seqlen);
-        supports inplace replacement.
-
-    """
-    if u.stride(-1) != 1:
-        u = u.contiguous()
-    if delta.stride(-1) != 1:
-        delta = delta.contiguous()
-    if D is not None:
-        D = D.contiguous()
-    if B.stride(-1) != 1:
-        B = B.contiguous()
-    if C.stride(-1) != 1:
-        C = C.contiguous()
-    if z is not None and z.stride(-1) != 1:
-        z = z.contiguous()
-    if B.dim() == 3 and query_start_loc is None:
-        B = B.unsqueeze(1)
-    if B.dim() == 2 and query_start_loc is not None:
-        B = B.unsqueeze(0)
-    if C.dim() == 3 and query_start_loc is None:
-        C = C.unsqueeze(1)
-    if C.dim() == 2 and query_start_loc is not None:
-        C = C.unsqueeze(0)
-
-    if current_platform.is_xpu():
-        xpu_ops.selective_scan_fwd(
-            u,
-            delta,
-            A,
-            B,
-            C,
-            D,
-            z,
-            delta_bias,
-            delta_softplus,
-            query_start_loc,
-            cache_indices,
-            has_initial_state,
-            ssm_states,
-            null_block_id,
-            block_size,
-            block_idx_first_scheduled_token,
-            block_idx_last_scheduled_token,
-            initial_state_idx,
-            cu_chunk_seqlen,
-            last_chunk_indices,
-        )
-    else:
-        ops.selective_scan_fwd(
-            u,
-            delta,
-            A,
-            B,
-            C,
-            D,
-            z,
-            delta_bias,
-            delta_softplus,
-            query_start_loc,
-            cache_indices,
-            has_initial_state,
-            ssm_states,
-            null_block_id,
-            block_size,
-            block_idx_first_scheduled_token,
-            block_idx_last_scheduled_token,
-            initial_state_idx,
-            cu_chunk_seqlen,
-            last_chunk_indices,
-        )
-
-    if z is None:
-        return delta  # output written inplace to delta
-    else:
-        return z  # output written inplace to z
 
 
 from vllm.platforms import current_platform  # noqa: E402
@@ -868,4 +820,4 @@ if current_platform.is_cpu():
         selective_state_update as selective_state_update_cpu,
     )
 
-    selective_state_update = selective_state_update_cpu  # type: ignore
+    selective_state_update = selective_state_update_cpu
