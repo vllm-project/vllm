@@ -303,7 +303,7 @@ def test_rocm_indexer_query_is_stored_in_the_platform_fp8():
     kernels read: the bytes and scales of a torch reference in that format.
     E4M3FNUZ (gfx942) has half the range of E4M3FN and no -0, 0x80 is its NaN:
     a component that rounds to -0 is stored as +0."""
-    from vllm.models.glm5next.amd.ops.kpool_compress import fwht128_quant_fp8
+    from vllm.models.glm5next.common.attention import fwht128_quant_fp8
 
     fnuz = current_platform.is_fp8_fnuz()
     fp8_dtype, fp8_max = current_platform.fp8_dtype(), 224.0 if fnuz else 448.0
