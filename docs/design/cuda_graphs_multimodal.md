@@ -11,6 +11,7 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 
 | Architecture | Models | CG for Image | CG for Video | Multi-Path Graph |
 | ------------ | ------ | ------------ | ------------ | --------------- |
+| `CLIPEmbeddingModel` | `CLIP ViT-B/32` (standalone embedding) | ✅︎ | ❌︎ | ❌︎ |
 | `DeepseekOCRForCausalLM` | `DeepSeek-OCR` | ✅︎ | ❌︎ | ✅︎ |
 | `DeepseekOCR2ForCausalLM` | `DeepSeek-OCR-2` | ✅︎ | ❌︎ | ✅︎ |
 | `DeepseekVLV2ForCausalLM` | `DeepSeek-VL2` | ✅︎ | ❌︎ | ❌︎ |
@@ -44,6 +45,8 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `Step3VLForConditionalGeneration` | `Step3-VL` | ✅︎ | ❌︎ | ✅︎ |
 | `MiniCPMV` | `MiniCPMV2.5` | ✅︎ | ❌︎ | ❌︎ |
 | `MiniCPMV` | `MiniCPMV2.6`, `MiniCPMV4.0` | ✅︎ | ✅︎ | ❌︎ |
+
+For `CLIPEmbeddingModel`, the captured CUDA graph covers the whole image encoder (patch embedding, transformer layers, post-layernorm, pooled output selection and visual projection) and emits one output row per image. Text encoding stays eager and keeps its existing mixed-batch semantics; `pixel_values` supplied as a full-range tensor reuses the graph input buffer directly. Graph capture is skipped when weights are CPU-offloaded or the attention backend uses dynamic FP8 scaling.
 
 Audio encoders use the same manager and protocol:
 
