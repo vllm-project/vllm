@@ -96,37 +96,18 @@ def test_pinned_host_allreduce(monkeypatch: pytest.MonkeyPatch):
     multi_process_parallel(monkeypatch, 2, 1, pinned_host_allreduce)
 
 
-@pytest.mark.parametrize("fails", [False, True])
-def test_graph_capture_orders_caller_stream_after_capture_stream(monkeypatch, fails):
-    # Eager warmups on the capture stream may still run when graph_capture()
-    # exits; later calls on the caller's stream (or a stream created after it)
-    # must not overlap them, or two calls would share one sequence number.
-    from contextlib import nullcontext
-    from unittest.mock import Mock
-
-    from vllm.distributed.parallel_state import GraphCaptureContext, GroupCoordinator
-
-    curr, capture = Mock(name="curr"), Mock(name="capture")
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: curr)
-    monkeypatch.setattr(torch.cuda, "stream", lambda _stream: nullcontext())
-    group = GroupCoordinator.__new__(GroupCoordinator)
-    group.device_communicator = None
-
-    with (
-        pytest.raises(RuntimeError) if fails else nullcontext(),
-        group.graph_capture(GraphCaptureContext(capture)),
-    ):
-        capture.wait_stream.assert_called_once_with(curr)
-        curr.wait_stream.assert_not_called()
-        if fails:
-            raise RuntimeError
-    if fails:
-        curr.wait_stream.assert_not_called()
-    else:
-        curr.wait_stream.assert_called_once_with(capture)
-
-    # Capturing on the caller's own stream needs no ordering.
-    curr.reset_mock()
-    with group.graph_capture(GraphCaptureContext(curr)):
-        pass
-    curr.wait_stream.assert_not_called()
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Needs a CUDA GPU.")
+def test_work_after_graph_capture_waits_for_the_capture_stream(dist_init):
+    # Eager warmups may still run on the capture stream when graph_capture()
+    # exits. An all-reduce on the caller's stream must not overlap them, or two
+    # calls would share one sequence number.
+    device = torch.device("cuda:0")
+    x = torch.ones(8192, 8192, device=device)
+    done = torch.zeros(1, device=device)
+    with graph_capture(device=device) as ctx:
+        for _ in range(20):
+            torch.mm(x, x)
+        done.fill_(1)
+    seen = done.clone()
+    assert not ctx.stream.query(), "The capture stream ended before the check."
+    assert seen.item() == 1
