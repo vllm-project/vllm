@@ -27,6 +27,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp6E3M2Static,
     kMxfp8Dynamic,
 )
+from vllm.utils.import_utils import has_quark
 
 from .base import MxFp6LinearKernel, MxFp6LinearLayerConfig
 
@@ -92,6 +93,10 @@ class EmulationMxfp6LinearKernel(MxFp6LinearKernel):
             kMxfp8Dynamic,
         ):
             return False, "only supports MXFP4, MXFP6, MXFP8 or unquantized activations"
+
+        # The MXFP6 weight dequantization uses amd-quark.
+        if not has_quark():
+            return False, "amd-quark package not available"
 
         return True, None
 

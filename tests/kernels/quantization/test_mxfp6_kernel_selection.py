@@ -55,15 +55,37 @@ def test_emulation_kernel_rejects_non_mxfp6_weights():
     [None, kMxfp4Dynamic, kMxfp6E3M2Dynamic, kMxfp6E2M3Dynamic, kMxfp8Dynamic],
 )
 def test_emulation_kernel_accepts_any_supported_config(
-    weight_quant_key, activation_quant_key
+    weight_quant_key, activation_quant_key, monkeypatch
 ):
     """EmulationMxfp6LinearKernel is the only backend today: it must accept
     every supported weight/activation format combination."""
+    # `EmulationMxfp6LinearKernel.can_implement` gates on `has_quark()`,
+    # which we are not testing here.
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.mxfp6.emulation.has_quark",
+        lambda: True,
+    )
     config = MxFp6LinearLayerConfig(
         weight_quant_key=weight_quant_key, activation_quant_key=activation_quant_key
     )
     can_implement, reason = EmulationMxfp6LinearKernel.can_implement(config)
     assert can_implement, reason
+
+
+@pytest.mark.parametrize("weight_quant_key", _WEIGHT_QUANT_KEYS)
+def test_emulation_kernel_rejects_without_quark(weight_quant_key, monkeypatch):
+    """The MXFP6 weight dequantization needs amd-quark, so without it
+    emulation must not be selected (and fail in the first forward pass)."""
+    monkeypatch.setattr(
+        "vllm.model_executor.kernels.linear.mxfp6.emulation.has_quark",
+        lambda: False,
+    )
+    config = MxFp6LinearLayerConfig(
+        weight_quant_key=weight_quant_key, activation_quant_key=kMxfp8Dynamic
+    )
+    can_implement, reason = EmulationMxfp6LinearKernel.can_implement(config)
+    assert not can_implement
+    assert "amd-quark" in reason
 
 
 @pytest.mark.parametrize("weight_quant_key", _WEIGHT_QUANT_KEYS)
