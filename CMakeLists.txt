@@ -529,6 +529,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       13.0: 12.0f # overrides 12.0a 12.1a
     )
     set(SM90_PLUS_ARCHS 12.8: 9.0a ${SM100_ARCHS} ${SM120_ARCHS})
+    set(SM80_SM90_ARCHS 8.0 9.0+PTX)
     set(NVLINK_MULTICAST_ARCHS 9.0a 10.0a 10.3a 13.0: 10.0f 10.3f)
 
     #
@@ -601,7 +602,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       file(GLOB MARLIN_BF16_SRCS
         "csrc/quantization/marlin/sm80_kernel_*_bfloat16.cu")
       optional_cuda_sources(marlin_bf16
-        ARCHS 8.0+PTX 9.0+PTX
+        ARCHS ${SM80_SM90_ARCHS}
         SRCS ${MARLIN_BF16_SRCS}
         COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
       )
@@ -635,10 +636,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS "csrc/fp32_router_gemm_entry.cu" "csrc/fp32_router_gemm.cu"
   )
 
-  # HY V4 iHC boundary (mma.sync BF16).
-  optional_cuda_sources(hy_v4_ihc_boundary
+  # iHC boundary (mma.sync BF16).
+  optional_cuda_sources(ihc_boundary
     ARCHS ${SM90_PLUS_ARCHS}
-    SRCS "csrc/hy_v4_ihc_kernels.cu"
+    SRCS "csrc/ihc_boundary_kernels.cu"
   )
 
   #
@@ -675,13 +676,13 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   )
 
   optional_cuda_sources(scaled_mm_c2x
-    ARCHS 7.5 8.0 8.7 8.9+PTX
+    ARCHS 7.5 8.0 8.7 8.9
     SRCS "csrc/quantization/w8a8/cutlass/scaled_mm_c2x.cu"
     DEFINES ENABLE_SCALED_MM_C2X=1
   )
   # The SM89 kernels in scaled_mm_c2x.cu trap on any other arch, so only
-  # dispatch to them when that file gets an sm_89 (or compute_89 PTX) image.
-  cuda_archs_for_compiler(SCALED_MM_SM89_ARCHS "${CUDA_ARCHS}" 8.9+PTX)
+  # dispatch to them when that file gets an sm_89 image.
+  cuda_archs_for_compiler(SCALED_MM_SM89_ARCHS "${CUDA_ARCHS}" 8.9)
   if(SCALED_MM_SM89_ARCHS)
     list(APPEND VLLM_STABLE_EXT_DEFINES ENABLE_SCALED_MM_SM89=1)
   endif()
@@ -824,7 +825,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   )
 
   optional_cuda_sources(hadacore
-    ARCHS 8.0+PTX 9.0+PTX
+    ARCHS ${SM80_SM90_ARCHS}
     SRCS "csrc/quantization/hadamard/hadacore/hadamard_transform_cuda.cu"
   )
 
@@ -892,8 +893,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       )
     endif()
 
-    # RDNA4 Octave ops: bindings here, kernels in the octave_rdna4 object
-    # library below.
+    # RDNA4 Octave ops: bindings and host code here, kernels in the
+    # octave_rdna4 object library below.
     set(VLLM_OCTAVE_RDNA4_ARCHES)
     foreach(_arch IN LISTS VLLM_GPU_ARCHES)
       if(_arch STREQUAL "gfx1200" OR _arch STREQUAL "gfx1201")
@@ -902,7 +903,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     endforeach()
     if(VLLM_OCTAVE_RDNA4_ARCHES)
       list(APPEND VLLM_STABLE_EXT_SRC
-        "csrc/attention/octave_rdna4/torch_bindings.cpp")
+        "csrc/attention/octave_rdna4/torch_bindings.cpp"
+        "csrc/attention/octave_rdna4/ops.cu")
     endif()
 
     # The paged attention instantiations are split over one generated translation
@@ -1039,7 +1041,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     # Registrations of the ROCm ops built into _C_stable_libtorch, in the
     # _rocm_C namespace.
-    list(APPEND VLLM_STABLE_EXT_SRC "csrc/rocm/torch_bindings_stable.cpp")
+    list(APPEND VLLM_STABLE_EXT_SRC "csrc/rocm/torch_bindings.cpp")
   endif()
 
   message(STATUS "Enabling C_stable extension.")
@@ -1080,7 +1082,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     message(STATUS
       "Building RDNA4 Octave ops for ${VLLM_OCTAVE_RDNA4_ARCHES}")
   endif()
-  # These gate the RDNA registrations in rocm/torch_bindings_stable.cpp.
+  # These gate the RDNA registrations in rocm/torch_bindings.cpp.
   if(VLLM_ROCM_HAS_GFX1100)
     target_compile_definitions(_C_stable_libtorch PRIVATE VLLM_ROCM_GFX1100)
   endif()
@@ -1202,15 +1204,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
     SRCS "csrc/moe/muse_spark_routing.cu"
     EXT VLLM_MOE_EXT
   )
-
-  set(VLLM_MOE_WNA16_SRC
-    "csrc/moe/moe_wna16.cu")
-
-  set_gencode_flags_for_srcs(
-    SRCS "${VLLM_MOE_WNA16_SRC}"
-    CUDA_ARCHS "${CUDA_ARCHS}")
-
-  list(APPEND VLLM_MOE_EXT_SRC "${VLLM_MOE_WNA16_SRC}")
 
   # Rubin LUT-B MoE GEMM; tcgen05 decompress::lut::b needs CUDA 13.4.
   optional_cuda_sources(lut_b_moe
@@ -1372,7 +1365,7 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/skinny_gemms_int8_n4.cu"
     "csrc/rocm/skinny_gemms_int8_n5.cu")
   # All families are built into _rocm_C_skinny below. Their op registrations
-  # are in rocm/torch_bindings_stable.cpp, built into _C_stable_libtorch.
+  # are in rocm/torch_bindings.cpp, built into _C_stable_libtorch.
   list(APPEND VLLM_SKINNY_SRC ${VLLM_SKINNY_INT4_SRC} ${VLLM_SKINNY_INT8_SRC})
 
   # skinny_gemms*.cu are built on gfx9/gfx11 ISA (MFMA, dot2/dot4, legacy

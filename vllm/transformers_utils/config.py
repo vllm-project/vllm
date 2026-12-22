@@ -256,6 +256,15 @@ _ARCHITECTURE_TO_MODEL_TYPE: dict[str, str] = {
     "LongcatFlashNgramForCausalLM": "longcat_flash",
 }
 
+# (model type, saved architecture) -> published architecture. Transformers builds these
+# model types with another model's class and saves that class's name, for which vLLM
+# would pick the other model's native class.
+_SHARED_CLASS_ARCHITECTURES: dict[tuple[str, str], str] = {
+    ("param2moe", "Glm4MoeForCausalLM"): "Param2MoEForCausalLM",
+    ("sarvam_mla", "DeepseekV3ForCausalLM"): "SarvamMLAForCausalLM",
+    ("sarvam_moe", "Glm4MoeForCausalLM"): "SarvamMoEForCausalLM",
+}
+
 # Checkpoints whose served model is nested in `thinker_config`
 _THINKER_MODEL_TYPES: set[str] = {"qwen3_asr", "qwen2_5_omni", "qwen3_omni_moe"}
 
@@ -1047,7 +1056,8 @@ def get_config(
         f"Error parsing config for {model}",
     )
 
-    # Architecture mapping for models without explicit architectures field
+    # Architecture mapping for models without explicit architectures field, or with
+    # the name of a class that Transformers shares between models
     if not config.architectures:
         if config.model_type not in MODEL_MAPPING_NAMES:
             logger.warning(
@@ -1058,6 +1068,10 @@ def get_config(
         else:
             model_type = MODEL_MAPPING_NAMES[config.model_type]
             config.update({"architectures": [model_type]})
+    elif architecture := _SHARED_CLASS_ARCHITECTURES.get(
+        (config.model_type, config.architectures[0])
+    ):
+        config.update({"architectures": [architecture]})
 
     # ModelOpt 0.31.0 and after saves the quantization config in the model
     # config file.
