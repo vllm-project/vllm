@@ -6,19 +6,32 @@ from functools import cache
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 
 @triton.jit
-def _apply_gate_kernel(X, Gate, Out, stride, width: tl.constexpr, BLOCK: tl.constexpr):
+def _apply_gate_kernel(
+    X,
+    Gate,
+    Out,
+    stride,
+    width: tl.constexpr,
+    BLOCK: tl.constexpr,
+    launch_pdl: tl.constexpr,
+):
     row = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     mask = col < width
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     gate = tl.load(Gate + row * stride + col, mask, other=0)
     idx = row * width + col
     value = tl.load(X + idx, mask, other=0)
     # Match the rounding of torch.sigmoid on the packed gate.
     weight = tl.sigmoid(gate.to(tl.float32)).to(tl.bfloat16)
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
     tl.store(Out + idx, value * weight, mask)
 
 
@@ -36,7 +49,13 @@ def apply_packed_gate(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     if n:
         block = 1024
         _apply_gate_kernel[(n, triton.cdiv(width, block))](
-            x, gate, out, gate.stride(0), width, block
+            x,
+            gate,
+            out,
+            gate.stride(0),
+            width,
+            block,
+            launch_pdl=current_platform.is_arch_support_pdl(),
         )
     return out
 
@@ -56,6 +75,7 @@ def _weightless_qk_norm_rope_kernel(
     eps: tl.constexpr,
     q_scale: tl.constexpr,
     BLOCK: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
     # Each program handles the same head across a block of tokens.
     tokens = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -64,6 +84,8 @@ def _weightless_qk_norm_rope_kernel(
     active = tokens < num_tokens
     rows = tokens.to(tl.int64)
     src = qkv + rows[:, None] * qkv_stride + head * 128 + cols[None, :]
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     x = tl.load(src, active[:, None], 0.0).to(tl.float32)
     y = tl.load(src + 64, active[:, None], 0.0).to(tl.float32)
     inv = tl.rsqrt(tl.sum(x * x + y * y, axis=1) / 128 + eps)
@@ -85,6 +107,8 @@ def _weightless_qk_norm_rope_kernel(
         sin = tl.load(angles + 64).to(tl.float32)
         x, y = x * cos - y * sin, y * cos + x * sin
 
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
     tl.store(dst, x, active[:, None])
     tl.store(dst + 64, y, active[:, None])
 
@@ -120,6 +144,7 @@ def fused_weightless_qk_norm_rope(
         eps,
         q_scale,
         block,
+        launch_pdl=current_platform.is_arch_support_pdl(),
     )
     return q, k
 
@@ -135,10 +160,14 @@ def _bf16_soft_cap_table(
 
 
 @triton.jit(do_not_specialize=["n"])
-def _soft_cap_kernel(x, table, out, n, BLOCK: tl.constexpr):
+def _soft_cap_kernel(x, table, out, n, BLOCK: tl.constexpr, launch_pdl: tl.constexpr):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     values = tl.load(x + offsets, offsets < n, other=0)
     index = values.to(tl.uint16, bitcast=True).to(tl.int32)
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
     tl.store(out + offsets, tl.load(table + index), offsets < n)
 
 
@@ -159,7 +188,12 @@ def scale_and_soft_cap(
         out = torch.empty_like(logits)
         block = 2048
         _soft_cap_kernel[(triton.cdiv(logits.numel(), block),)](
-            logits, table, out, logits.numel(), block
+            logits,
+            table,
+            out,
+            logits.numel(),
+            block,
+            launch_pdl=current_platform.is_arch_support_pdl(),
         )
         return out
     return cap * torch.tanh((logits * scale) / cap)
@@ -179,11 +213,14 @@ def _sandwich_norm_kernel(
     BLOCK: tl.constexpr,
     POST_EPS: tl.constexpr,
     PRE_EPS: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
     col = tl.arange(0, BLOCK)
     mask = col < WIDTH
     row = tl.program_id(0).to(tl.int64)
     idx = row * WIDTH + col
+    if launch_pdl:
+        tl.extra.cuda.gdc_wait()
     x = tl.load(X + row * x_stride + col, mask, other=0.0).to(tl.float32)
     r = tl.load(Residual + row * residual_stride + col, mask, other=0.0).to(tl.float32)
     post = tl.load(Post + col, mask, other=0.0).to(tl.float32) + 1.0
@@ -193,6 +230,8 @@ def _sandwich_norm_kernel(
     value = x * scale * post + r
     tl.store(ResidualOut + idx, value, mask)
     scale = tl.rsqrt(tl.sum(value * value, 0) / WIDTH + PRE_EPS)
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
     tl.store(Y + idx, value * scale * pre, mask)
 
 
@@ -226,5 +265,6 @@ def fused_sandwich_norm(
             post_eps,
             pre_eps,
             num_warps=4,
+            launch_pdl=current_platform.is_arch_support_pdl(),
         )
     return y, out
