@@ -413,6 +413,10 @@ class RangeTransport(KVConnectorBase_V1, SupportsHMA):
                 for req_id in connector_output.finished_sending or ()
                 if req_id in own and req_id not in hold
             } or None
+        if release := self.options.get("release_sends"):
+            connector_output.finished_sending = (
+                set(connector_output.finished_sending or ()) | set(release)
+            ) or None
 
     def get_block_ids_with_load_errors(self):
         return set(self.options.get("load_errors", []))
@@ -1417,6 +1421,8 @@ def test_child_finished_sending_rewrite_preserves_sibling_completions():
     worker = MultiConnector(config, KVConnectorRole.WORKER, _range_cache())
     scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
     first, second = worker.sub_connectors
+    assert isinstance(first, RangeTransport)
+    assert isinstance(second, RangeTransport)
     first.completions = KVConnectorTransferResults(
         finished_sending={"mooncake-req", "held-req"}
     )
@@ -1436,6 +1442,47 @@ def test_child_finished_sending_rewrite_preserves_sibling_completions():
     assert sched_first.seen_sends == [{"mooncake-req", "held-req"}]
     assert sched_second.seen_sends == [{"other-req"}]
     assert output.finished_sending == {"mooncake-req", "other-req"}
+
+
+@pytest.mark.cpu_test
+def test_co_owned_send_is_not_freed_while_one_owner_holds_it():
+    options = [
+        {"rewrite_sends": True, "own_sends": ["shared"], "hold_sends": ["shared"]},
+        {},
+    ]
+    config = _range_config(options, policy=None)
+    scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    metadata = MultiKVConnectorWorkerMetadata(
+        metadata=(None, None), finished_sending_owners={"shared": (0, 1)}
+    )
+    output = KVConnectorOutput(
+        finished_sending={"shared"}, kv_connector_worker_meta=metadata
+    )
+    scheduler.update_connector_output(output)
+    assert output.finished_sending is None
+    sched_first, sched_second = scheduler.sub_connectors
+    assert isinstance(sched_first, RangeTransport)
+    assert isinstance(sched_second, RangeTransport)
+    assert sched_first.seen_sends == [{"shared"}]
+    assert sched_second.seen_sends == [{"shared"}]
+
+
+@pytest.mark.cpu_test
+def test_parked_send_release_survives_sibling_rewrite_without_owners():
+    options = [
+        {"release_sends": ["parked-req"]},
+        {"rewrite_sends": True, "own_sends": ["other-req"], "hold_sends": []},
+    ]
+    config = _range_config(options, policy=None)
+    scheduler = MultiConnector(config, KVConnectorRole.SCHEDULER, _range_cache())
+    output = KVConnectorOutput(finished_sending=None, kv_connector_worker_meta=None)
+    scheduler.update_connector_output(output)
+    assert output.finished_sending == {"parked-req"}
+    sched_first, sched_second = scheduler.sub_connectors
+    assert isinstance(sched_first, RangeTransport)
+    assert isinstance(sched_second, RangeTransport)
+    assert sched_first.seen_sends == [set()]
+    assert sched_second.seen_sends == [set()]
 
 
 @pytest.mark.cpu_test

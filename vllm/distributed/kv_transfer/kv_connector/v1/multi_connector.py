@@ -1017,40 +1017,39 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             )
             multi_connector_worker_meta = connector_output.kv_connector_worker_meta
 
-        if multi_connector_worker_meta is None or (
-            multi_connector_worker_meta.finished_sending_owners is None
-        ):
-            try:
-                for i, c in enumerate(self._connectors):
-                    if multi_connector_worker_meta is not None:
-                        # set the connector-specific worker metadata
-                        connector_output.kv_connector_worker_meta = (
-                            multi_connector_worker_meta.metadata[i]
-                        )
-                    c.update_connector_output(connector_output)
-            finally:
-                # restore kv_connector_worker_meta
-                connector_output.kv_connector_worker_meta = multi_connector_worker_meta
-            return
-
-        owners = multi_connector_worker_meta.finished_sending_owners
+        owners = (
+            multi_connector_worker_meta.finished_sending_owners
+            if multi_connector_worker_meta is not None
+            else None
+        )
         incoming = set(connector_output.finished_sending or ())
-        combined_sending: set[str] = set()
-        for i, c in enumerate(self._connectors):
-            child_output = copy.copy(connector_output)
-            child_output.kv_connector_worker_meta = (
-                multi_connector_worker_meta.metadata[i]
-            )
-            child_output.finished_sending = {
-                req_id
-                for req_id in incoming
-                if (req_owners := owners.get(req_id)) is None or i in req_owners
-            } or None
-            c.update_connector_output(child_output)
-            if child_output.finished_sending:
-                combined_sending.update(child_output.finished_sending)
+        held: set[str] = set()
+        released: set[str] = set()
+        try:
+            for i, c in enumerate(self._connectors):
+                # Give every child its own output object: children may rewrite
+                # or park finished_sending (e.g. layerwise Mooncake, MoRIIO).
+                child_output = copy.copy(connector_output)
+                if multi_connector_worker_meta is not None:
+                    child_output.kv_connector_worker_meta = (
+                        multi_connector_worker_meta.metadata[i]
+                    )
+                child_in = {
+                    req_id
+                    for req_id in incoming
+                    if owners is None
+                    or (req_owners := owners.get(req_id)) is None
+                    or i in req_owners
+                }
+                child_output.finished_sending = child_in or None
+                c.update_connector_output(child_output)
+                child_out = set(child_output.finished_sending or ())
+                held |= child_in - child_out
+                released |= child_out - child_in
+        finally:
+            connector_output.kv_connector_worker_meta = multi_connector_worker_meta
+        combined_sending = (incoming - held) | released
         connector_output.finished_sending = combined_sending or None
-        connector_output.kv_connector_worker_meta = multi_connector_worker_meta
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """Collect every sub-connector's handshake metadata, so that the
