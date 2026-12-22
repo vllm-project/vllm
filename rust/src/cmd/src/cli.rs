@@ -68,7 +68,7 @@ use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
 #[command(
     name = "vllm-rs",
     about = "Rust frontend and managed-engine CLI for vLLM.",
-    version = vllm_build_info::VERSION
+    version = vllm_build_info::version()
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -820,11 +820,10 @@ pub struct SharedRuntimeArgs {
     pub disable_request_id_randomization: bool,
 
     /// Keep the API server running after the engine becomes permanently
-    /// unhealthy. Like Python, it is set only through
-    /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`.
+    /// unhealthy. Replaces the deprecated
+    /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         action = ArgAction::Set,
         value_parser = parse_int_flag,
