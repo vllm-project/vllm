@@ -66,6 +66,11 @@ Chunked processing uses **MEAN aggregation** for cross-chunk combination when in
 | **Cross-chunk aggregation** | Always MEAN | Weighted averaging based on chunk token counts |
 | **Performance** | Optimal | All chunks processed for complete semantic coverage |
 
+For text inputs, when the tokenizer reports which special tokens it added around
+the text, each chunk includes those tokens within its model-length limit. Token-ID
+inputs are split as supplied. The response reports the original document's token
+count, before adding any repeated chunk boundary tokens.
+
 ### Environment Variables
 
 | Variable | Default | Description |
