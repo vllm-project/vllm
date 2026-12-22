@@ -1,4 +1,11 @@
-# Qwen3.8-Flash-Next specialized decode (wide)
+# Qwen4Exp specialized decode (`--monokernel`)
+
+Two implementations, chosen by `runtime.serves_wide`:
+
+- **wide**: Qwen3.8-Flash-Next at TP2, or at TP1 (MI355X and MI350P);
+- **mono**: Qwen4-35B-A3B at TP1 (`runtime/mono.py`).
+
+## Qwen3.8-Flash-Next specialized decode (wide)
 
 `--monokernel` on gfx950 runs each pure decode step of 1 to 192 rows at TP2 or
 1 to 64 rows at TP1 on MI355X, and of 1 to 128 rows at TP1 on MI350P, of
@@ -44,7 +51,7 @@ router logits for its gate rows, each routed or shared expert's gate/up runs
 as pieces of 32 intermediate rows spread over the grid, and 160 CTAs own the
 down projection's output rows and push the exchange lines.
 
-## MoE schedule
+### MoE schedule
 
 A unit is one expert and up to 16 of its rows; its time is one CU's stream
 of the expert's weights (~1.3 MB a rank at TP2, ~2.6 MB at TP1), whatever
@@ -60,7 +67,7 @@ schedule (`wide/stages/moe.py`, `experts`) adapts to the step's distribution:
   for the combine), so the round ends after about half a unit instead of a
   whole one.
 
-## Supported
+### Supported
 
 - TP1 or TP2 on dedicated, unpartitioned MI355X GPUs (256 CUs), or TP1 on
   MI350P (128 CUs), one CTA per CU, Model
@@ -81,7 +88,7 @@ schedule (`wide/stages/moe.py`, `experts`) adapts to the step's distribution:
   and vLLM copies the states to a new block's slot before the forward, so
   the kernels update one slot a request in place as without it.
 
-## Refusals
+### Refusals
 
 Default-deny, in three stages, each reporting every reason in one error
 (`runtime/__init__.py`, `runtime/guards.py`): the config (TP other than 1 or
@@ -95,7 +102,7 @@ MI355X or MI350P); the loaded model (every layer's modules, quantization methods
 weight layouts and shapes); the GDN caches at every bind (dtypes, shapes,
 dense slots). The TP ranks agree on every stage.
 
-## Numerics
+### Numerics
 
 The stock path's rounding points are mostly kept (bf16 multi-stream state,
 bf16 gated-residual GEMM outputs, bf16 router logits, bf16 GDN projection
@@ -133,7 +140,7 @@ with the following intentional differences vs stock `main`:
   `17-192` (batch-tiled GEMMs + regular MoE), and `>192` (TP1: `>64`, MI350P `>128`; falls
   back to stock vLLM forward).
 
-## Failure
+### Failure
 
 Every in-kernel wait (grid barrier, TP exchange line) gives up after 10 s:
 the CTA records it in the rank's health words, raises the rank's flag on the
@@ -141,7 +148,7 @@ output rank and sets FAILED, so the launch runs to its end.
 `runtime/guards.FailStop` reads FAILED after every step and the ranks raise
 together every 16 steps.
 
-## Code
+### Code
 
 - `runtime/`: config refusals and widths (`__init__`), step routing
   (`routing`), model and cache refusals and `FailStop` (`guards`), the per-rank
@@ -159,14 +166,14 @@ model is built, for example by a `--worker-extension-cls` module) builds
 every launch with per-phase clock stamps (`Launcher.trace`,
 `wide.layer.phase_names`).
 
-## Toolchain
+### Toolchain
 
 FlyDSL comes in through AITER; measured with FlyDSL 0.4.0 at TP2 and 0.4.2 at
 TP1.
 `tests/models/qwen4_exp/amd_specialized_decode/` checks each stage against a
 float64 reference with the stock rounding points.
 
-# Qwen4-35B-A3B specialized decode (MI355X, `--monokernel`)
+## Qwen4-35B-A3B specialized decode (MI355X, `--monokernel`)
 
 An opt-in decode path for Qwen4-35B-A3B (Qwen4Exp) at TP1 on MI355X (gfx950). A step that is a
 pure uniform MTP verify (R requests x num_speculative_tokens + 1 rows) or a pure decode step
@@ -196,7 +203,7 @@ The kernel (`mono/`) is built for this model's geometry, vLLM's caches and the B
 - **GDN states**: updated in place in vLLM's speculative layout. Every KV-cache group of GDN layers
   has its own state indices.
 
-## Enabling
+### Enabling
 
 ```bash
 VLLM_ROCM_USE_AITER=1 vllm serve <Qwen4-35B-A3B> --monokernel \
@@ -217,7 +224,7 @@ Unsupported deployments fail at startup and list every reason (`runtime.mono.uns
 - a GPU other than gfx950;
 - a GPU with fewer than 256 CUs (a partition such as DPX).
 
-## Layout
+### Layout
 
 ```text
 runtime/mono.py  refusals, weight views, launch plan, the planned step's forward
@@ -237,7 +244,7 @@ share cache tensors with their own slots, launches that open with a QSA layer's 
 attention output, before or after the gate and o_proj) and launches that close with a QSA
 layer's attention mix.
 
-## Full mode
+### Full mode
 
 The whole decoder runs in the launches when the loaded model fits it; otherwise the split plan
 above serves, with a warning listing why:
@@ -266,7 +273,7 @@ a GDN + QSA + final-mixer launch on vLLM's QSA caches (contexts of 60 to 140k to
 requests, a CUDA graph replay), the PLE prelude and block against vLLM's PLE kernels, and the
 MTP input fusion.
 
-## Scope
+### Scope
 
 In the split plan the kernel covers the GDN layers and the QSA layers' hyper-connection sites,
 o_proj and MoE; the full mode adds the QSA attention, the PLE block, the final mixer and the MTP
