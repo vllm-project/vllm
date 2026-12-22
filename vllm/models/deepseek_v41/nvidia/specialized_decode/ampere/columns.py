@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The SM80 and SM90 TP all-gathers along the last dimension: logits and
-Engram.
+"""The SM80 TP all-gathers along the last dimension: logits and Engram.
 
 Some of a decode step's tensors are split by columns across the TP ranks and
 all-gathered side by side, every rank's columns of a row next to each other:
@@ -16,8 +15,7 @@ vLLM gathers them with NCCL's ring into rank-major blocks and then copies the
 blocks side by side: at 96 rows on 8x A100 about 170 + 60 us for a step's
 logits and 35 + 70 us (with their copies) for an Engram layer. Here they go
 through the Lamport all-gather of `all_gather.py` laid out side by side,
-which writes the gathered rows in place. The kernel uses SM80 instructions
-only, so H100 (SM90) takes it too.
+which writes the gathered rows in place.
 
 `init_column_gathers` builds one `AmpereAllGather` per row size in use
 (a mailbox each), collectively, where `supports_column_gathers` holds.
@@ -50,13 +48,11 @@ _gathers: dict[int, AmpereAllGather] = {}
 
 def supports_column_gathers(vllm_config: VllmConfig) -> bool:
     """Whether the model gathers its logits and Engram columns with the
-    Lamport kernel: on SM80 and SM90 at TP 2, 4 or 8 where vLLM's custom
-    all-reduce runs, so the GPUs are fully connected with peer access.
-    Collective decisions follow from it, so it holds on every rank or none."""
-    if vllm_config.parallel_config.tensor_parallel_size not in (2, 4, 8) or not (
-        current_platform.is_device_capability(80)
-        or current_platform.is_device_capability(90)
-    ):
+    Lamport kernel: on SM80 at TP 2, 4 or 8 where vLLM's custom all-reduce
+    runs, so the GPUs are fully connected with peer access. Collective
+    decisions follow from it, so it holds on every rank or none."""
+    tp_size = vllm_config.parallel_config.tensor_parallel_size
+    if tp_size not in (2, 4, 8) or not current_platform.is_device_capability(80):
         return False
     comm = cast("CudaCommunicator", get_tp_group().device_communicator).ca_comm
     return comm is not None and not comm.disabled and comm.fully_connected

@@ -20,6 +20,7 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
     CUTLASS_BLOCK_FP8_SUPPORTED,
     cutlass_fp8_supported,
 )
+from vllm.platforms import current_platform
 
 from .base import (
     Fp8LinearKernel,
@@ -29,6 +30,8 @@ from .block_base import Fp8BlockLinearKernel
 
 
 class CutlassFp8LinearKernel(Fp8LinearKernel):
+    backend = "cutlass"
+
     def __init__(
         self, c: Fp8LinearLayerConfig, layer_param_names: Sequence[str]
     ) -> None:
@@ -130,6 +133,8 @@ class CutlassFp8LinearKernel(Fp8LinearKernel):
 
 
 class CutlassFp8BlockLinearKernel(Fp8BlockLinearKernel):
+    backend = "cutlass"
+
     def __init__(self, config: Fp8LinearLayerConfig) -> None:
         super().__init__(config)
         act_scale_descriptor = config.activation_quant_key.scale
@@ -178,6 +183,11 @@ class CutlassFp8BlockLinearKernel(Fp8BlockLinearKernel):
                     "quantization with group_shape=(1,128)."
                 ),
             )
+        n, k = config.weight_shape
+        if current_platform.is_device_capability_family(120) and (
+            n % 128 != 0 or k % 128 != 0
+        ):
+            return False, f"SM12x needs N and K divisible by 128, got N={n}, K={k}."
         return True, None
 
     def apply_block_scaled_mm(
