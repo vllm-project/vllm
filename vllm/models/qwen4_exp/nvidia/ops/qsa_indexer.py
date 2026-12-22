@@ -15,7 +15,6 @@ from vllm.utils.math_utils import round_up
 
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _DECODE_BLOCK_N = 64
-_SM90_FP8_WGMMA_BLOCK_N = 128
 
 
 @triton.jit
@@ -287,33 +286,6 @@ def qsa_selection_width(block_topk: int, compress_ratio: int) -> int:
     return block_topk * compress_ratio + compress_ratio - 1
 
 
-def _use_sm90_fp8_wgmma(
-    cache_dtype: torch.dtype,
-    decode_query_len: int,
-    num_heads: int,
-    head_dim: int,
-) -> bool:
-    """True when Hopper SM90 can lower the FP8 decode dot to wgmma.mma_async.
-
-    Hopper FP8 wgmma requires a 4-warp warpgroup, M >= 64, N >= 8, and K >= 32.
-    The default num_warps=1 (tuned for single-warp tcgen05 on GB300) prevents
-    wgmma emission on SM90 and falls back to mma.sync; using num_warps=4 with
-    BLOCK_N=128 unlocks native wgmma whenever padded query columns meet N >= 8
-    (e.g. speculative decode with dql >= 2 at 4 heads, or 8+ heads) while
-    staying within register budget (N <= 64).
-    """
-    if (
-        cache_dtype != torch.float8_e4m3fn
-        or not current_platform.is_device_capability(90)
-        or triton.next_power_of_2(head_dim) < 32
-    ):
-        return False
-    n_padded = triton.next_power_of_2(decode_query_len) * triton.next_power_of_2(
-        num_heads
-    )
-    return 8 <= n_padded <= 64
-
-
 def _decode_tiles_per_program(
     num_requests: int,
     columns: int,
@@ -329,8 +301,6 @@ def _decode_tiles_per_program(
         if programs < 131072:
             return 4
         return 8
-    # Scale CTA thresholds by num_warps for wider 4-warp wgmma tiles so large
-    # batches amortize query loads and CTA scheduling overhead.
     warps = num_requests * triton.cdiv(columns, block_n) * num_warps
     if warps < 8192:
         return 1
@@ -362,9 +332,17 @@ def _decode_launch_config(
     cache_dtype: torch.dtype,
 ) -> tuple[int, int, int, bool]:
     """Return (block_n, tiles_per_program, num_warps, use_pdl) for decode."""
-    if _use_sm90_fp8_wgmma(cache_dtype, decode_query_len, num_heads, head_dim):
-        block_n = _SM90_FP8_WGMMA_BLOCK_N
-        num_warps = 4
+    n_padded = triton.next_power_of_2(decode_query_len) * triton.next_power_of_2(
+        num_heads
+    )
+    if (
+        cache_dtype == torch.float8_e4m3fn
+        and current_platform.is_device_capability(90)
+        and triton.next_power_of_2(head_dim) >= 32
+        and 8 <= n_padded <= 64
+    ):
+        # tuned on H20 (sm90)
+        block_n, num_warps = 128, 4
     else:
         block_n = _DECODE_BLOCK_N
         # tuned on GB300
