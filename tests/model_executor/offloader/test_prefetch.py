@@ -21,7 +21,7 @@ def test_custom_prefetch_only_affects_its_layer() -> None:
     custom, default = offloader.wrap_modules(
         torch.nn.LayerNorm(1, device="cuda") for _ in range(2)
     )
-    offloader.module_offloaders[0].stage_weight = negate
+    offloader.register_weight_stager(0, negate)
     offloader.post_init()
     offloader.sync_prev_onload()
     assert (custom.weight.item(), default.weight.item()) == (-1, 1)

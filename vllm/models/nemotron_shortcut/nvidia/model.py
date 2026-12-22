@@ -723,27 +723,25 @@ def _configure_sparse_prefetch(vllm_config: VllmConfig) -> None:
         and is_uva_available()
     ):
         return
-    selected = offloader.module_offloaders
+    selected = offloader.offloaded_modules()
     # Every writer of a shared slot must update its row owners.
     if not all(
-        isinstance(entry.module, ShortcutMoELayer)
+        isinstance(module, ShortcutMoELayer)
         and isinstance(
-            entry.module.moe.runner.routed_experts.quant_method,
+            module.moe.runner.routed_experts.quant_method,
             NemotronShortcutModelOptNvFp4MoEMethod,
         )
-        for entry in selected
+        for module, _ in selected
     ):
         return
 
     from .moe.prefetch import SparseExpertPrefetch
 
     owners: dict[int, torch.Tensor] = {}
-    for entry in selected:
-        moe = entry.module.moe
-        plan = SparseExpertPrefetch(
-            moe.n_routed_experts, entry.device, entry.layer_idx, owners
-        )
-        entry.stage_weight = plan.stage
+    for index, (module, device) in enumerate(selected):
+        moe = module.moe
+        plan = SparseExpertPrefetch(moe.n_routed_experts, device, index, owners)
+        offloader.register_weight_stager(index, plan.stage)
         moe.runner.ensure_prefetched = plan.ensure
 
 

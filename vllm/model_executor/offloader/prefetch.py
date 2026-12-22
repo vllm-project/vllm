@@ -25,6 +25,8 @@ from vllm.utils.torch_utils import get_dtype_size
 
 logger = init_logger(__name__)
 
+WeightStager = Callable[[str, torch.Tensor, torch.Tensor], None]
+
 
 @dataclass(slots=True)
 class ParamInfo:
@@ -228,6 +230,18 @@ class PrefetchOffloader(BaseOffloader):
 
         return all_modules
 
+    def offloaded_modules(self) -> list[tuple[nn.Module, torch.device]]:
+        """Return selected modules and their original devices in prefetch order."""
+        return [(entry.module, entry.device) for entry in self.module_offloaders]
+
+    def register_weight_stager(self, index: int, callback: WeightStager) -> None:
+        """Override the copy for an index in offloaded_modules() before post_init().
+
+        The callback receives (name, GPU slot, CPU weight) on the copy stream.
+        A partial copy must be completed by the model before use.
+        """
+        self.module_offloaders[index].stage_weight = callback
+
     def _hook_module_forward(self, index: int, module: nn.Module):
         """Hook module's forward with torch.compile-compatible sync."""
         original_forward = module.forward
@@ -410,11 +424,7 @@ class _ModuleOffloader:
         self.device = next(module.parameters()).device
         self.copy_stream = copy_stream
         self.layer_idx = layer_idx
-        # A model can stage only a subset of a weight if it supplies the
-        # missing rows before use. Keep the slot fences around either load.
-        self.stage_weight: Callable[[str, torch.Tensor, torch.Tensor], None] | None = (
-            None
-        )
+        self.stage_weight: WeightStager | None = None
         self.offloaded_bytes = 0
 
         # Event to signal when H2D copy to static buffer is complete.

@@ -19,7 +19,7 @@ PROMPT = [random.Random(0).randrange(VOCAB - 1) for _ in range(300)]
 
 
 def test_sparse_prefetch_repairs_overwritten_rows() -> None:
-    """Two layers share a slot. The second can overwrite a predicted row."""
+    """Prefetch only repeated routes, then repair misses in a shared slot."""
     from vllm.models.nemotron_shortcut.nvidia.moe.prefetch import SparseExpertPrefetch
 
     owners: dict[int, torch.Tensor] = {}
@@ -30,27 +30,30 @@ def test_sparse_prefetch_repairs_overwritten_rows() -> None:
     host.copy_(torch.arange(4, dtype=torch.uint8)[:, None, None])
     other = torch.full_like(host, 255, pin_memory=True)
     slot = torch.empty_like(host, device="cuda")
-    observed = torch.empty_like(slot)
+    staged = torch.empty_like(slot)
     route = torch.tensor([0, 1, 1, -1], device="cuda")
-    competing = torch.tensor([1, 2], device="cuda")
+    competing = torch.arange(4, device="cuda")
 
     def load() -> None:
-        first.stage("w13_weight", slot, host)
-        first.ensure(route)
-        observed.copy_(slot)
         second.stage("w13_weight", slot, other)
         second.ensure(competing)
+        first.stage("w13_weight", slot, host)
+        staged.copy_(slot)
+        first.ensure(route)
 
+    load()
     load()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         load()
-    for expert in [1, 1, 0, 3, 3]:
-        competing[0] = expert
+    for expert, predicted in [(2, [0, 1]), (2, [1]), (3, [1, 2])]:
+        route[0] = expert
         graph.replay()
-        torch.testing.assert_close(observed[:2].cpu(), host[:2])
-        rows = [expert, 2]
-        torch.testing.assert_close(slot.cpu()[rows], other[rows])
+        expected = other.clone()
+        expected[predicted] = host[predicted]
+        torch.testing.assert_close(staged.cpu(), expected)
+        expected[expert] = host[expert]
+        torch.testing.assert_close(slot.cpu(), expected)
 
 
 def _same_weights_on_every_device(monkeypatch) -> None:
