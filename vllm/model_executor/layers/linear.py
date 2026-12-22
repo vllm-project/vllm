@@ -1868,6 +1868,8 @@ class RowParallelLinear(LinearBase):
     def forward(
         self,
         input_,
+        *,
+        skip_reduce: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
         if self.input_is_parallel:
             input_parallel = input_
@@ -1884,7 +1886,8 @@ class RowParallelLinear(LinearBase):
         apply = partial(self.quant_method.apply, self, bias=bias_)
         output_parallel = apply_flattened(apply, input_parallel)
 
-        if self.reduce_results and self.tp_size > 1:
+        # The caller of an unreduced projection owns the TP reduction.
+        if self.reduce_results and not skip_reduce and self.tp_size > 1:
             output = tensor_model_parallel_all_reduce(output_parallel)
         else:
             output = output_parallel
