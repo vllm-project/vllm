@@ -272,9 +272,10 @@ def test_packed_loader_keeps_e8m0_codes_and_rejects_short_scale():
 
 
 @pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("topk", [2, 10])
 @pytest.mark.parametrize(("tokens", "invariant"), [(3, False), (73, False), (73, True)])
 def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
-    workspace_init, monkeypatch, tp, tokens, invariant
+    workspace_init, monkeypatch, tp, topk, tokens, invariant
 ):
     if not RocmTritonMxfp4Mxfp8Experts._supports_current_device():
         pytest.skip("native MXFP4 experts require ROCm gfx950")
@@ -288,12 +289,24 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", invariant)
     torch.manual_seed(42)
     device = "cuda"
-    e, h, full_i = 4, 96, 384  # local I=192/96; exercise masked K tails.
+    e, h, full_i = max(4, topk + 1), 96, 384  # local I=192/96; masked K tails.
     x = torch.randn(tokens, h, device=device, dtype=torch.bfloat16)
-    ids = torch.arange(2 * tokens, device=device, dtype=torch.int32).view(-1, 2) % e
+    if topk == 10:
+        # A large single input exercises saturation without GEMM1 cancellation
+        # at BF16 or MXFP8 rounding boundaries.
+        x[1].zero_()
+        x[1, 0] = 256
+    ids = torch.arange(topk * tokens, device=device, dtype=torch.int32)
+    ids = ids.view(tokens, topk) % e
+    ids[0, -1] = -1
     ids[-1] = -1
-    weights = torch.tensor([0.75, 0.25], device=device).expand(tokens, -1).clone()
-    weights[-1] = 0.0
+    if topk == 2:
+        weights = torch.tensor([0.75, 0.25], device=device)
+    else:
+        weights = torch.arange(topk, 0, -1, device=device, dtype=torch.float32)
+        weights /= weights.sum()
+    weights = weights.expand(tokens, -1).clone()
+    weights.masked_fill_(ids < 0, 0.0)
     # Independent random low/high nibbles and independent scales per expert,
     # row and K block catch layout errors and accidental w1/w2 scale swaps.
     w1 = torch.randint(0, 256, (e, full_i, h // 2), dtype=torch.uint8, device=device)
@@ -301,7 +314,13 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
     s1 = torch.randint(119, 124, (e, full_i, h // 32), dtype=torch.uint8, device=device)
     s2 = torch.randint(119, 124, (e, h, full_i // 32), dtype=torch.uint8, device=device)
 
-    moe = _clamped_moe_config(hidden=h, intermediate=full_i // tp)
+    moe = replace(
+        _clamped_moe_config(hidden=h, intermediate=full_i // tp),
+        num_experts=e,
+        num_local_experts=e,
+        num_logical_experts=e,
+        experts_per_token=topk,
+    )
     method = MistralMxfp4Mxfp8MoEMethod(moe)
     backend, experts = method.mxfp4_backend, method.experts_cls
     assert backend == BACKEND

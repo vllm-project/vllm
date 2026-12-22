@@ -6,11 +6,7 @@ import torch
 
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.model_executor.layers.fused_moe.activation import (
-    ApplyMoEActivationConfig,
-    MoEActivation,
-    apply_moe_activation,
-)
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -53,6 +49,7 @@ def _expert_gemm(
     K: tl.constexpr,
     A_DIV: tl.constexpr,
     APPLY_WEIGHTS: tl.constexpr,
+    CLAMP_SCALE: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
@@ -100,7 +97,36 @@ def _expert_gemm(
         p = tl.load(ROUTE_WEIGHTS + r, live, other=0.0)
         route = tl.load(ROUTE_IDS + r, live, other=-1)
         acc = tl.where(route[:, None] >= 0, acc * p[:, None], 0.0)
+    else:
+        # Preserve both BF16 rounding points of the eager activation.
+        gate = acc.to(tl.bfloat16).to(tl.float32)
+        clamped = CLAMP_SCALE * tl.extra.hip.libdevice.tanh(gate / CLAMP_SCALE)
+        clamped = clamped.to(tl.bfloat16).to(tl.float32)
+        positive = tl.where(clamped < 0.0, 0.0, clamped)
+        acc = positive * positive
     tl.store(OUT + r[:, None] * N + n[None, :], acc, live[:, None] & (n[None, :] < N))
+
+
+@triton.jit
+def _reduce_expert_output(
+    DOWN,
+    OUT,
+    STRIDE_OM: tl.constexpr,
+    STRIDE_ON: tl.constexpr,
+    HIDDEN: tl.constexpr,
+    TOPK: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    r = tl.arange(0, BLOCK_R)
+    values = tl.load(
+        DOWN + (token * TOPK + r[:, None]) * HIDDEN + h[None, :],
+        (r[:, None] < TOPK) & (h[None, :] < HIDDEN),
+        other=0.0,
+    )
+    tl.store(OUT + token * STRIDE_OM + h * STRIDE_ON, tl.sum(values, 0), h < HIDDEN)
 
 
 def _validate_pair(
@@ -134,7 +160,7 @@ def fused_mxfp4_experts(
     topk_weights: torch.Tensor,
     workspace13: torch.Tensor,
     workspace2: torch.Tensor,
-    activation_config: ApplyMoEActivationConfig,
+    clamp_scale: float,
 ) -> None:
     """Run one TP shard. Only the caller reduces across TP ranks."""
     tokens, hidden = x.shape
@@ -174,27 +200,23 @@ def fused_mxfp4_experts(
             k,
             a_div,
             apply_weights,
+            None if apply_weights else clamp_scale,
             block_m,
             block_n,
             block_k,
             num_warps=4,
         )
 
-    gate = workspace13.view(routes, intermediate)
-    act = workspace2.view(-1)[: routes * intermediate].view_as(gate)
-    gemm(x, w1, s1, gate, topk, False)
-    apply_moe_activation(
-        MoEActivation.CLAMPED_RELU2_NO_MUL,
-        act,
-        gate,
-        activation_config=activation_config,
-    )
-    # GEMM2 quantizes act before overwriting its storage. Use workspace2
-    # because the final output can alias workspace13.
-    down = workspace2.view(torch.float32).view(-1)[: routes * hidden]
-    down = down.view(routes, hidden)
+    act = workspace13.view(routes, intermediate)
+    gemm(x, w1, s1, act, topk, False)
+    # Keep GEMM2 rows separate from the final output, which can alias workspace13.
+    down = workspace2.view(torch.float32)
     gemm(act, w2, s2, down, 1, True)
-    output.copy_(down.view(tokens, topk, hidden).sum(dim=1))
+    block_h = 64
+    block_r = triton.next_power_of_2(topk)
+    _reduce_expert_output[(tokens, triton.cdiv(hidden, block_h))](
+        down, output, *output.stride(), hidden, topk, block_r, block_h
+    )
 
 
 class RocmTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
@@ -299,7 +321,7 @@ class RocmTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         activation,
     ):
         # Both workspaces are BF16; GEMM2 needs two BF16 slots per FP32 value.
-        return (M * topk, N), (M * topk, max(N, 2 * K)), (M, K)
+        return (M * topk, N), (M * topk, 2 * K), (M, K)
 
     def finalize_weight_and_reduce_impl(self) -> TopKWeightAndReduceNoOP:
         return TopKWeightAndReduceNoOP()
@@ -323,6 +345,8 @@ class RocmTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         apply_router_weight_on_input,
     ):
         assert expert_map is None and not apply_router_weight_on_input
+        clamp = self.activation_config.activation_clamped_relu2_limit
+        assert clamp is not None
         s1, s2 = self.w1_scale, self.w2_scale
         assert s1 is not None and s2 is not None
         fused_mxfp4_experts(
@@ -336,5 +360,5 @@ class RocmTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
             topk_weights,
             workspace13,
             workspace2,
-            self.activation_config,
+            clamp,
         )
