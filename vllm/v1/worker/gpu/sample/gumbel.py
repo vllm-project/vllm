@@ -51,6 +51,12 @@ def apply_temperature(
     temperature: torch.Tensor,
 ) -> None:
     num_tokens, vocab_size = logits.shape
+    if (
+        logits.numel() == 0
+        or expanded_idx_mapping.numel() == 0
+        or temperature.numel() == 0
+    ):
+        return
     BLOCK_SIZE = 8192
     num_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
     _temperature_kernel[(num_tokens, num_blocks)](

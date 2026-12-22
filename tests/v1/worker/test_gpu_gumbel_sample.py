@@ -27,6 +27,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import (
     _uniform64_from_random53,
+    apply_temperature,
     gumbel_sample,
     murmur3_hash32,
 )
@@ -331,6 +332,65 @@ def test_drafting_uses_a_separate_noise_stream():
 
 
 # ----------------------------- Edge cases ----------------------------------
+
+
+def _record_temperature_launches(monkeypatch):
+    from vllm.v1.worker.gpu.sample import gumbel as gumbel_module
+
+    launches = []
+
+    class _RecordingKernel:
+        def __getitem__(self, grid):
+            launches.append(tuple(grid))
+
+            def launch(*args, **kwargs):
+                return None
+
+            return launch
+
+    monkeypatch.setattr(gumbel_module, "_temperature_kernel", _RecordingKernel())
+    return launches
+
+
+@pytest.mark.parametrize(
+    ("logits_shape", "mapping_len", "temperature_len"),
+    [
+        ((0, 1024), 0, 2),
+        ((4, 0), 4, 2),
+        ((4, 1024), 0, 2),
+        ((4, 1024), 4, 0),
+    ],
+)
+def test_apply_temperature_zero_sized_inputs_skip_launch(
+    logits_shape, mapping_len, temperature_len, monkeypatch
+):
+    """Empty (`numel=0`) inputs must return before launching the kernel.
+
+    The grid is derived from the logits shape, so a zero-sized `logits`,
+    `expanded_idx_mapping`, or `temperature` tensor otherwise launches
+    `_temperature_kernel` against a zero-sized allocation. The call must be a
+    no-op instead.
+    """
+    launches = _record_temperature_launches(monkeypatch)
+    logits = torch.zeros(logits_shape, dtype=torch.float32, device=DEVICE)
+    mapping = torch.arange(mapping_len, dtype=torch.int64, device=DEVICE) % 2
+    temperature = torch.ones(temperature_len, dtype=torch.float32, device=DEVICE)
+
+    apply_temperature(logits, mapping, temperature)
+
+    assert launches == []
+
+
+def test_apply_temperature_nonempty_inputs_launch(monkeypatch):
+    """Non-empty inputs still launch the temperature kernel once."""
+    launches = _record_temperature_launches(monkeypatch)
+    logits = torch.randn(4, 1024, dtype=torch.float32, device=DEVICE)
+    mapping = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device=DEVICE)
+    temperature = torch.tensor([0.5, 2.0], dtype=torch.float32, device=DEVICE)
+
+    apply_temperature(logits, mapping, temperature)
+
+    assert launches == [(4, 1)]
 
 
 def test_greedy_temperature_zero_returns_argmax():
