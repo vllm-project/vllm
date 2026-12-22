@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import random
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,7 @@ from vllm.distributed.eplb.eplb_communicator import (
     has_nixl,
 )
 from vllm.distributed.eplb.rebalance_execute import (
+    copy_rows,
     move_from_buffer,
     rearrange_expert_weights_inplace,
     transfer_layer,
@@ -678,6 +680,22 @@ def _test_async_transfer_layer_without_mtp_worker(
     )
 
 
+def _queue_gpu_work(weights: list[torch.Tensor], buffer: list[torch.Tensor]) -> None:
+    """Leave about one second of work queued on the current stream, so copies
+    out of the expert buffer are still pending when the next layer's transfer
+    starts, as when the GPU lags behind the host."""
+    # Run the copy kernel once so its one-time setup does not hide the race.
+    copy_rows(buffer, [0], weights, [0])
+    busy = torch.randn(4096, 4096, device=weights[0].device)
+    torch.mm(busy, busy)
+    torch.accelerator.current_stream().synchronize()
+    start = time.perf_counter()
+    torch.mm(busy, busy)
+    torch.accelerator.current_stream().synchronize()
+    for _ in range(int(1.0 / (time.perf_counter() - start)) + 1):
+        torch.mm(busy, busy)
+
+
 def _test_rearrange_expert_weights_with_redundancy(
     env,
     world_size,
@@ -685,6 +703,7 @@ def _test_rearrange_expert_weights_with_redundancy(
     num_local_experts,
     num_logical_experts,
     eplb_communicator: str,
+    busy_gpu: bool = False,
 ) -> None:
     # Initialize model parallel (using tensor parallel as an entrypoint
     # to expert parallel)
@@ -745,6 +764,9 @@ def _test_rearrange_expert_weights_with_redundancy(
             expert_buffer=expert_buffer,
         )
         expert_buffer = communicator.owned_expert_buffer or expert_buffer
+
+        if busy_gpu:
+            _queue_gpu_work(expert_weights[0], expert_buffer)
 
         # Execute weight rearrangement
         rearrange_expert_weights_inplace(
@@ -838,6 +860,28 @@ def test_rearrange_expert_weights_with_redundancy(
         num_local_experts,
         num_logical_experts,
         eplb_communicator,
+    )
+
+
+def test_rearrange_expert_weights_nixl_with_busy_gpu():
+    """NIXL READs are issued from the host, so they must not land in the expert
+    buffer while copies out of it are still queued on the stream."""
+    world_size = 2
+    if not has_nixl():
+        pytest.skip("NIXL is not available")
+    if not current_platform.is_cuda():
+        pytest.skip("requires CUDA")
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"Need at least {world_size} GPUs to run the test")
+    # 2 layers, 3 experts per GPU, 4 logical experts
+    distributed_run(
+        _test_rearrange_expert_weights_with_redundancy,
+        world_size,
+        2,
+        3,
+        4,
+        "nixl",
+        True,
     )
 
 

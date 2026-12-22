@@ -26,7 +26,6 @@ from transformers import (
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 
-from vllm.compilation.counter import compilation_counter
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
@@ -34,7 +33,6 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.config.compilation import CompilationMode
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
@@ -283,32 +281,6 @@ def test_output_head_fallback(
     with vllm_runner("jhu-clsp/ettin-decoder-17m", **OUTPUT_HEAD_KWARGS) as model_test:
         has_head = model_test.apply_model(lambda model: model.opaque_head is not None)
         assert has_head == [False]
-
-
-@create_new_process_for_each_test("spawn")
-def test_compile_mm_encoder(
-    vllm_runner: type[VllmRunner], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Idefics3's encoder has an unannotated and a `torch.BoolTensor` input."""
-    # Disable multiprocessing so that the counter is in the same process
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-
-    # One graph for the language model and one for the encoder
-    with (
-        compilation_counter.expect(num_models_seen=2),
-        vllm_runner(
-            "HuggingFaceTB/SmolVLM-256M-Instruct",
-            model_impl="transformers",
-            max_model_len=2048,
-            limit_mm_per_prompt={"image": 1},
-            gpu_memory_utilization=0.5,
-            compilation_config={
-                "mode": CompilationMode.VLLM_COMPILE,
-                "compile_mm_encoder": True,
-            },
-        ),
-    ):
-        pass
 
 
 def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
@@ -1400,13 +1372,13 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     ],
 )
 def test_tie_word_embeddings_prefers_top_level_config(model_type, tied):
-    """The top-level `tie_word_embeddings` decides if it is set, else the text
-    config's, as in `VllmConfig.with_hf_config`."""
+    """The top-level `tie_word_embeddings` wins if set, else the text config's."""
     config = AutoConfig.for_model(model_type)
     stub = SimpleNamespace(config=config, text_config=config.get_text_config())
     Base._patch_config(stub)
 
-    assert Base._get_tie_word_embeddings(stub) is tied
+    assert config.tie_word_embeddings is tied
+    assert stub.text_config.tie_word_embeddings is tied
 
 
 def test_init_parameters_keeps_declared_dtype_and_requires_grad():

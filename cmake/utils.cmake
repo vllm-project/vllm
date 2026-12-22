@@ -312,59 +312,24 @@ macro(set_gencode_flag_for_srcs)
   message(DEBUG "Setting gencode flag for ${arg_SRCS}: ${_FLAG}")
 endmacro(set_gencode_flag_for_srcs)
 
-#
-# For a list of source files set the `-gencode` flags in the files specific 
-#  compile options (specifically for the CUDA language).
-#
-# arguments are:
-#  SRCS: list of source files
-#  CUDA_ARCHS: list of CUDA architectures in the form `<major>.<minor>[letter]`
-#  BUILD_PTX_FOR_ARCH: if set to true, then the PTX code will be built
-#    for architecture `BUILD_PTX_FOR_ARCH` if there is a CUDA_ARCH in CUDA_ARCHS 
-#    that is larger than BUILD_PTX_FOR_ARCH.
-#
-macro(set_gencode_flags_for_srcs)
-  set(options)
-  set(oneValueArgs BUILD_PTX_FOR_ARCH)
-  set(multiValueArgs SRCS CUDA_ARCHS)
-  cmake_parse_arguments(arg "${options}" "${oneValueArgs}"
-                        "${multiValueArgs}" ${ARGN} )
-
-  foreach(_ARCH ${arg_CUDA_ARCHS})
-    # handle +PTX suffix: generate both sm and ptx codes if requested
-    string(FIND "${_ARCH}" "+PTX" _HAS_PTX)
-    if(NOT _HAS_PTX EQUAL -1)
-      string(REPLACE "+PTX" "" _BASE_ARCH "${_ARCH}")
-      string(REPLACE "." "" _STRIPPED_ARCH "${_BASE_ARCH}")
+# Emit SASS for each target and PTX only for entries marked +PTX.
+function(set_gencode_flags_for_srcs)
+  cmake_parse_arguments(gen "" "" "SRCS;CUDA_ARCHS" ${ARGN})
+  foreach(_arch IN LISTS gen_CUDA_ARCHS)
+    _vllm_cuda_arch_parse("${_arch}" _version _suffix _ptx)
+    string(REPLACE "." "" _sm "${_version}${_suffix}")
+    set_gencode_flag_for_srcs(
+      SRCS ${gen_SRCS}
+      ARCH "compute_${_sm}"
+      CODE "sm_${_sm}")
+    if(_ptx)
       set_gencode_flag_for_srcs(
-        SRCS ${arg_SRCS}
-        ARCH "compute_${_STRIPPED_ARCH}"
-        CODE "sm_${_STRIPPED_ARCH}")
-      set_gencode_flag_for_srcs(
-        SRCS ${arg_SRCS}
-        ARCH "compute_${_STRIPPED_ARCH}"
-        CODE "compute_${_STRIPPED_ARCH}")
-    else()
-      string(REPLACE "." "" _STRIPPED_ARCH "${_ARCH}")
-      set_gencode_flag_for_srcs(
-        SRCS ${arg_SRCS}
-        ARCH "compute_${_STRIPPED_ARCH}"
-        CODE "sm_${_STRIPPED_ARCH}")
+        SRCS ${gen_SRCS}
+        ARCH "compute_${_sm}"
+        CODE "compute_${_sm}")
     endif()
   endforeach()
-
-  if (${arg_BUILD_PTX_FOR_ARCH})
-    list(SORT arg_CUDA_ARCHS COMPARE NATURAL ORDER ASCENDING)
-    list(GET arg_CUDA_ARCHS -1 _HIGHEST_ARCH)
-    if (_HIGHEST_ARCH VERSION_GREATER_EQUAL ${arg_BUILD_PTX_FOR_ARCH})
-      string(REPLACE "." "" _PTX_ARCH "${arg_BUILD_PTX_FOR_ARCH}")
-      set_gencode_flag_for_srcs(
-        SRCS ${arg_SRCS}
-        ARCH "compute_${_PTX_ARCH}"
-        CODE "compute_${_PTX_ARCH}")
-    endif()
-  endif()
-endmacro()
+endfunction()
 
 #
 # Add CUDA sources to an extension when the compiler and target architectures
