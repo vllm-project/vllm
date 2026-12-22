@@ -1071,9 +1071,7 @@ class Base(
         return loader.load_weights(weights, mapper=mapper)
 
     def lora_split_rows(self, module_name: str) -> dict[str, int | None] | None:
-        """The modules a converter splits the adapter's `module_name` into (e.g.
-        Molmo2's fused `att_proj`), named as the LoRA rename mapper names modules, with
-        their rows, `None` for one not on this rank."""
+        """Modules a converter splits `module_name` into, e.g. Molmo2's `att_proj`."""
         weight_names = self._split_weight_names(f"{module_name}.weight")
         if weight_names is None:
             return None
@@ -1120,9 +1118,7 @@ class Base(
         return module, shard_id
 
     def _output_size(self, name: str) -> int:
-        """The full output size of the linear that loads `name`: what `Split` reads,
-        and what the pieces of the module's other tensors and LoRAs are sized by.
-        vLLM's linears keep it when sharded or fused."""
+        """The unsharded output size of the linear that loads `name`, fused or not."""
         module, shard_id = self._loaded_by(name) or (None, None)
         if isinstance(module, LinearBase) and shard_id is None:
             return module.output_size
