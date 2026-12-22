@@ -578,20 +578,44 @@ class DeepseekV4AiterMegaMoEExperts(nn.Module):
             )
         return out_weights, out_ids
 
+    def router_eplb_args(self) -> tuple | None:
+        """The EPLB tables for a router that maps its routes to physical
+        replicas and records their load itself, or None when `place_experts`
+        has to (no EPLB, a fused shared expert slot, or logical-id counting)."""
+        state = self.eplb_state
+        if (
+            state.logical_to_physical_map is None
+            or self.fuse_shared_expert
+            or self._count_experts
+        ):
+            return None
+        unpadded = state.num_unpadded_tokens_tensors
+        return (
+            state.logical_to_physical_map,
+            state.logical_replica_count,
+            state.expert_load_view,
+            state.should_record_tensor,
+            None if unpadded is None else unpadded[dbo_current_ubatch_id()],
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
         x_quant: QuantizedActivation | None = None,
+        placed: bool = False,
     ) -> torch.Tensor:
+        """`placed`: `topk_ids` are already EPLB physical slots (the router
+        applied `router_eplb_args`)."""
         assert self._capacities, "finalize_weights() must run before forward()"
         if self._count_experts:
             from vllm.models.deepseek_v41.amd import expert_counts
 
             expert_counts.count(self.prefix, self.num_logical_experts, topk_ids)
         if self.eplb_state.logical_to_physical_map is not None:
-            topk_weights, topk_ids = self.place_experts(topk_weights, topk_ids)
+            if not placed:
+                topk_weights, topk_ids = self.place_experts(topk_weights, topk_ids)
         elif self.fuse_shared_expert:
             topk_weights, topk_ids = self.append_shared_expert(topk_weights, topk_ids)
         if self.akr is not None:
