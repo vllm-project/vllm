@@ -44,7 +44,7 @@ from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset, dbo_enable
 from ..configs import ErgoConfig
 from .akr_glue import (
     ROUTES,
-    boundary_max_rows,
+    boundary_blocker,
     check_package,
     prepared,
     replicated_vocab_table_enabled,
@@ -323,11 +323,13 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
 
         tp = get_tp_group()
         device = torch.device("cuda", torch.accelerator.current_device_index())
+        reason = boundary_blocker(tp)
         comms = []
         for _ in range(self.num_ubatches):
             comm = prepared(
                 "ergo_boundary",
-                prepare_ergo_boundary_comm(
+                reason
+                or prepare_ergo_boundary_comm(
                     tp.rank_in_group,
                     tp.cpu_group,
                     device,
@@ -338,12 +340,10 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 # The boundaries keep reducing the partials on the stock path.
                 return
             comms.append(comm)
-        max_rows = boundary_max_rows(tp)
         for layer in layers:
             for boundary in (layer.attn_boundary, layer.ffn_boundary):
                 if boundary is not None and ROUTES.on(boundary.route):
                     boundary.comms = comms
-                    boundary.max_rows = max_rows
         self._warm_up_boundaries(layers[-1])
 
     @torch.inference_mode()

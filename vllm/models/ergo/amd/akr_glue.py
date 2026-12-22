@@ -55,29 +55,27 @@ MAX_ROWS = 16384
 # than `allreduce_residual_norm_blocker`'s table (4-144, 2048-16384 rows).
 BRANCH_ONLY_ROWS = ((4, 112), (4096, MAX_ROWS))
 
-# The largest step the boundary routes serve on gfx950 GPUs without xGMI
-# (MI350P): over PCIe the fused kernel's remote stores lose to the stock
-# all-reduces above a few rows.
-PCIE_MAX_ROWS = 8
 
-
-def step_rows(m: int, shared: bool = True, max_rows: int = MAX_ROWS) -> bool:
+def step_rows(m: int, shared: bool = True) -> bool:
     if not shared:
-        return any(lo <= m <= min(hi, max_rows) for lo, hi in BRANCH_ONLY_ROWS)
-    return 0 < m <= max_rows
+        return any(lo <= m <= hi for lo, hi in BRANCH_ONLY_ROWS)
+    return 0 < m <= MAX_ROWS
 
 
-def boundary_max_rows(tp: Any) -> int:
-    """The largest step the boundary routes serve on the GPUs of TP group `tp`:
-    `PCIE_MAX_ROWS` on gfx950 without xGMI (`pcie_only_gfx950`), `MAX_ROWS`
-    elsewhere. Collective over `tp.cpu_group` on gfx950."""
-    if not pcie_only_gfx950(tp):
-        return MAX_ROWS
-    logger.info_once(
-        "amd_kernels ergo_boundary: up to %d rows (gfx950 without xGMI)",
-        PCIE_MAX_ROWS,
-    )
-    return PCIE_MAX_ROWS
+def boundary_blocker(tp: Any) -> str | None:
+    """Why the boundary routes stay on the stock path for TP group `tp`, or None:
+    over PCIe (`pcie_only_gfx950`) AITER's FlyDSL one-shot all-reduce
+    (`AITER_FLY_AR=1`) and `residual_norm` beat the fused kernel at TP8. At TP4
+    the one-shot ends at 55 rows, where AITER's next kernel is slower than the
+    fused one. Collective over `tp.cpu_group` where the one-shot is on, which
+    AITER agrees across ranks."""
+    comm = tp.device_communicator
+    aiter = comm.aiter_ar_comm if comm.use_aiter_allreduce else None
+    if aiter is None or getattr(aiter.aiter_ca, "_fly_oneshot", None) is None:
+        return None
+    if tp.world_size != 8 or not pcie_only_gfx950(tp):
+        return None
+    return "AITER's one-shot all-reduce is faster on gfx950 without xGMI"
 
 
 def prepared(route: str, handle: Any) -> Any:

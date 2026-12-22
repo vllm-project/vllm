@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo's amd_kernels routes on gfx950 with `amd_kernels`: the weights
 `shared_ffn` computes on, the packed `wo` the projection route computes on,
-the activations the routed experts run on, and the steps the boundary routes
-serve on PCIe."""
+the activations the routed experts run on, and where the boundary routes give
+way to AITER's one-shot all-reduce."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -259,29 +260,23 @@ def test_routed_experts_follow_the_moe_activation(
         )
 
 
-@pytest.mark.parametrize("shared", [True, False])
-def test_boundary_routes_hold_to_pcie_max_rows(shared):
-    from vllm.models.ergo.amd import akr_glue
-
-    cap = akr_glue.PCIE_MAX_ROWS
-    rows = (1, 4, cap, cap + 1, 112, 4096)
-    served = [m for m in rows if akr_glue.step_rows(m, shared, cap)]
-    assert served == ([1, 4, cap] if shared else [4, cap])
-
-
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="amdsmi topology")
 @pytest.mark.parametrize(
-    "gfx950, one_host, link, capped",
+    "one_shot, ranks, gfx950, one_host, link, blocked",
     [
-        (True, True, {"hops": 2, "type": 1}, True),  # PCIe (MI350P)
-        (True, True, {"hops": 1, "type": 2}, False),  # xGMI (MI355X)
-        (True, False, {"hops": 2, "type": 1}, False),  # ranks on two hosts
-        (False, True, {"hops": 2, "type": 1}, False),  # other archs
+        (True, 8, True, True, {"hops": 2, "type": 1}, True),  # PCIe (MI350P)
+        (False, 8, True, True, {"hops": 2, "type": 1}, False),  # no AITER_FLY_AR
+        (True, 4, True, True, {"hops": 2, "type": 1}, False),  # TP4
+        (True, 8, True, True, {"hops": 1, "type": 2}, False),  # xGMI (MI355X)
+        (True, 8, True, False, {"hops": 2, "type": 1}, False),  # two hosts
+        (True, 8, False, True, {"hops": 2, "type": 1}, False),  # other archs
     ],
 )
-def test_boundary_cap_follows_the_links(monkeypatch, gfx950, one_host, link, capped):
-    """Only gfx950 GPUs of one host without xGMI between them cap the boundary
-    routes."""
+def test_boundary_blocker(
+    monkeypatch, one_shot, ranks, gfx950, one_host, link, blocked
+):
+    """The boundary routes give way only where AITER's one-shot all-reduce runs
+    over eight gfx950 GPUs of one host without xGMI between them."""
     from vllm.distributed import parallel_state
     from vllm.models.ergo.amd import akr_glue
     from vllm.platforms import rocm
@@ -293,7 +288,7 @@ def test_boundary_cap_follows_the_links(monkeypatch, gfx950, one_host, link, cap
         "_ON_GFX950": gfx950,
         "amdsmi_init": lambda: None,
         "amdsmi_shut_down": lambda: None,
-        "amdsmi_get_processor_handles": lambda: [0, 1],
+        "amdsmi_get_processor_handles": lambda: list(range(ranks)),
         "amdsmi_topo_get_link_type": lambda a, b: link,
     }.items():
         monkeypatch.setattr(rocm, name, value)
@@ -302,7 +297,9 @@ def test_boundary_cap_follows_the_links(monkeypatch, gfx950, one_host, link, cap
         parallel_state, "in_the_same_node_as", lambda pg: [True, one_host]
     )
     tp = SingleRankGroup()
-    tp.world_size = 2
+    tp.world_size = ranks
+    tp.use_aiter_allreduce = True
+    engine = object() if one_shot else None
+    tp.aiter_ar_comm = SimpleNamespace(aiter_ca=SimpleNamespace(_fly_oneshot=engine))
 
-    expected = akr_glue.PCIE_MAX_ROWS if capped else akr_glue.MAX_ROWS
-    assert akr_glue.boundary_max_rows(tp) == expected
+    assert (akr_glue.boundary_blocker(tp) is not None) == blocked
