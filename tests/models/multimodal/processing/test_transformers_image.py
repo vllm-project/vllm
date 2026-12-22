@@ -9,6 +9,7 @@ from packaging.version import Version
 
 from vllm.assets.image import ImageAsset
 from vllm.config import ModelConfig
+from vllm.model_executor.models.transformers.multimodal import _flatten_pixels
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.renderers.chat_utils import MultiModalItemTracker
@@ -357,3 +358,47 @@ def test_placeholder_str(model_id, modality, placeholder):
         ModelConfig(model=model_id, model_impl="transformers", enable_mm_embeds=True)
     )
     assert tracker.add(modality, (None, None)) == placeholder
+
+
+@pytest.mark.parametrize(
+    ("model_id", "hf_kwargs", "expected_dtype"),
+    [
+        ("tencent/HunyuanOCR", {}, torch.uint8),
+        ("llava-hf/llava-onevision-qwen2-0.5b-ov-hf", {}, torch.uint8),
+        # The model only knows the processor's own mean
+        ("tencent/HunyuanOCR", {"image_mean": [0.1, 0.2, 0.3]}, torch.bfloat16),
+        # Pads after normalizing
+        ("BAAI/Emu3-Chat-hf", {}, torch.bfloat16),
+        # Returns floats
+        ("HuggingFaceTB/SmolVLM-256M-Instruct", {}, torch.bfloat16),
+    ],
+)
+def test_mm_device_do_normalize(
+    default_vllm_config, model_id, hf_kwargs, expected_dtype
+):
+    """Pixels are normalized on the device only if that gives the same values as the
+    processor would."""
+
+    def process(mm_device_do_normalize: bool | None):
+        config = ModelConfig(
+            model=model_id,
+            model_impl="transformers",
+            dtype="bfloat16",
+            mm_device_do_normalize=mm_device_do_normalize,
+        )
+        mm_processor = MULTIMODAL_REGISTRY.create_processor(config)
+        image = ImageAsset("cherry_blossom").pil_image
+        result = mm_processor(
+            prompt=mm_processor.info.get_placeholder_str("image", 0),
+            mm_items=mm_processor.info.parse_mm_data({"image": image}),
+            hf_processor_mm_kwargs=hf_kwargs,
+        )
+        return mm_processor.info, result["mm_kwargs"].get_data()["pixel_values"]
+
+    info, pixel_values = process(None)
+    assert pixel_values.dtype == expected_dtype
+    if pixel_values.dtype == torch.uint8:
+        input_norm = info.get_input_norms()["image"].forward_native
+        normalized = input_norm(_flatten_pixels(pixel_values), torch.bfloat16)
+        pixel_values = normalized.view(pixel_values.shape)
+    torch.testing.assert_close(pixel_values, process(False)[1])

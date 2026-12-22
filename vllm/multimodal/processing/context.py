@@ -291,6 +291,10 @@ class InputProcessingContext:
     tokenizer: TokenizerLike | None
     """The tokenizer used to tokenize the inputs."""
 
+    force_raw_pixels: bool = True
+    """Whether `mm_device_do_normalize` turns off normalization in every processor
+    call, rather than leaving it to the processing info."""
+
     def get_tokenizer(self) -> TokenizerLike:
         if self.tokenizer is None:
             raise ValueError(
@@ -462,7 +466,9 @@ class InputProcessingContext:
         no information to determine which scopes should receive them.
         """
         mm_config = self.model_config.get_multimodal_config()
-        merged = mm_config.merge_mm_processor_kwargs(kwargs)
+        merged = mm_config.merge_mm_processor_kwargs(
+            kwargs, force_raw_pixels=self.force_raw_pixels
+        )
         return _resolve_mm_processor_kwargs(
             merged,
             supported_mm_processor_kwargs=supported_mm_processor_kwargs,

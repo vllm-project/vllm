@@ -20,18 +20,21 @@ import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
 import transformers
+from PIL import Image
 from torch.nn.utils.rnn import pad_sequence
 
 import vllm.envs as envs
 from vllm.config.utils import getattr_iter
 from vllm.inputs import MultiModalDataBuiltins, MultiModalDataDict
 from vllm.logger import init_logger
+from vllm.model_executor.layers.fusion.mm_input_norm import FusedMMInputNorm
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsMRoPE,
@@ -46,6 +49,7 @@ from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
     BaseProcessingInfo,
+    InputProcessingContext,
     ProcessorInputs,
     PromptReplacement,
     PromptUpdate,
@@ -79,6 +83,13 @@ _MODALITY_SIZE_KEYS = {
     "image": "num_image_patches",
     "video": "num_video_patches",
 }
+_NORM_KWARGS = {
+    "do_rescale",
+    "do_normalize",
+    "rescale_factor",
+    "image_mean",
+    "image_std",
+}
 # NOTE: Profiling cap as in llava_onevision._MAX_FRAMES_PER_VIDEO
 # past which a pixel budget only shrinks the frames, so Qwen3-VL's most is
 # 12168 tokens at 16 frames and 9600 at its `max_frames` of 768
@@ -109,6 +120,14 @@ def _count_embed_tokens(
     return torch.tensor(counts)
 
 
+def _flatten_pixels(pixel_values: torch.Tensor) -> torch.Tensor:
+    """Flatten `[..., channels, height, width]` or `[..., channels * pixels]` to
+    `[patches, channels * pixels]`."""
+    if pixel_values.ndim > 3:
+        pixel_values = pixel_values.flatten(-3)
+    return pixel_values.flatten(0, -2)
+
+
 class _TemplatePlaceholder(NamedTuple):
     text: str
     """What the chat template writes for one item."""
@@ -117,6 +136,10 @@ class _TemplatePlaceholder(NamedTuple):
 
 
 class MultiModalProcessingInfo(BaseProcessingInfo):
+    def __init__(self, ctx: InputProcessingContext) -> None:
+        # Not every processor can return raw pixels
+        super().__init__(replace(ctx, force_raw_pixels=False))
+
     def _get_audio_processor(self) -> Any:
         # TODO: drop feature_extractor branch once huggingface/transformers#44394 lands.
         return getattr_iter(
@@ -160,6 +183,63 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
         video_processor = self.get_hf_processor().video_processor
         # A processor without `temporal_patch_size` groups no frames, so one is enough
         return getattr(video_processor, "temporal_patch_size", 1)
+
+    @cached_property
+    def _norm_processors(self) -> dict[str, Any]:
+        """The processor of each modality that the model may have to normalize."""
+        mm_config, model_config = self.ctx.get_mm_config(), self.ctx.model_config
+        if not mm_config.mm_device_do_normalize or model_config.skip_tokenizer_init:
+            return {}
+        hf_processor = self.get_hf_processor()
+        modalities = self.supported_mm_limits.keys() - {"audio"}
+        processors = {m: getattr(hf_processor, f"{m}_processor") for m in modalities}
+        return {m: p for m, p in processors.items() if p.image_mean and p.image_std}
+
+    def get_input_norms(self) -> dict[str, FusedMMInputNorm]:
+        return {
+            modality: FusedMMInputNorm(
+                p.image_mean, p.image_std, p.rescale_factor, channel=len(p.image_mean)
+            )
+            for modality, p in self._norm_processors.items()
+        }
+
+    @cached_property
+    def device_norm_modalities(self) -> list[str]:
+        """Modalities whose processor can leave normalizing pixels to the model."""
+        processors = self._norm_processors.items()
+        modalities = [m for m, p in processors if self._matches_input_norm(m, p)]
+        logger.debug("Modalities normalized on the device: %s", modalities)
+        return modalities
+
+    def _matches_input_norm(self, modality: str, processor: Any) -> bool:
+        """Whether normalizing the raw pixels of the `modality` processor gives what
+        it returns by default. Not so if it ignores `do_normalize`, pads after
+        normalizing or puts the channels last."""
+        # Different shapes, so that any batch padding shows
+        rng = np.random.default_rng(0)
+        sizes = ((300, 500), (448, 336))
+        kwargs: dict[str, Any] = {"return_tensors": "pt"}
+        if modality == "image":
+            images = [rng.integers(1, 256, (*s, 3), dtype=np.uint8) for s in sizes]
+            kwargs["images"] = [Image.fromarray(image) for image in images]
+        else:
+            videos = [rng.integers(1, 256, (4, *s, 3), dtype=np.uint8) for s in sizes]
+            kwargs |= {"videos": videos, "do_sample_frames": False}
+        names = ("pixel_values", "image_patches", "pixel_values_videos")
+        # Any failure only means that we can't tell, so stay on the CPU
+        try:
+            expected = getattr_iter(processor(**kwargs), names)
+            kwargs |= {"do_rescale": False, "do_normalize": False}
+            raw = getattr_iter(processor(**kwargs), names)
+        except Exception as e:
+            logger.debug("Can't normalize %ss on the device: %r", modality, e)
+            return False
+        if not isinstance(raw, torch.Tensor) or raw.dtype != torch.uint8:
+            return False
+        mean, std = torch.tensor([processor.image_mean, processor.image_std])
+        channels = _flatten_pixels(raw).unflatten(-1, (len(mean), -1)).mT
+        actual = ((channels * processor.rescale_factor - mean) / std).mT
+        return torch.allclose(actual.reshape(raw.shape), expected, atol=1e-3)
 
     def _get_supported_modalities(self) -> list[str]:
         modalities = []
@@ -1081,6 +1161,18 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         except (AttributeError, KeyError, TypeError):
             return None
 
+    def _skip_normalization(self, kwargs: Mapping[str, object]) -> dict[str, object]:
+        """Ask for raw pixels where the model can normalize them, which it only can
+        with the processor's own parameters."""
+        merged = self.info.ctx.get_merged_mm_kwargs(kwargs)
+        kwargs = dict(kwargs)
+        for modality in self.info.device_norm_modalities:
+            scope = merged.get(f"{modality}s_kwargs") or {}
+            if _NORM_KWARGS.isdisjoint(merged.keys() | scope.keys()):
+                skip = {"do_rescale": False, "do_normalize": False}
+                kwargs[f"{modality}s_kwargs"] = {**scope, **skip}
+        return kwargs
+
     def _apply_hf_processor_main(
         self,
         mm_items: MultiModalDataItems,
@@ -1139,7 +1231,7 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
             hf_inputs = self.info.ctx.call_hf_processor(
                 self.info.get_hf_processor(**unfused_kwargs),
                 dict(text=prompt_text, **hf_data),
-                call_kwargs,
+                self._skip_normalization(call_kwargs),
             )
         except ValueError:
             if any(hf_data.values()):
@@ -1239,11 +1331,16 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
 
 
 class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
+    supports_mm_device_do_normalize = True
+
     def __init__(self, *, vllm_config: "VllmConfig", prefix: str = ""):
         # Skip SupportsMRoPE.__init__ and call the next class in MRO
         super(SupportsMRoPE, self).__init__(vllm_config=vllm_config, prefix=prefix)
         self._init_deepstack(vllm_config)
         self._init_per_layer_inputs(vllm_config)
+        info = MULTIMODAL_REGISTRY.get_processing_info(self.model_config)
+        assert isinstance(info, MultiModalProcessingInfo)
+        self.input_norms = torch.nn.ModuleDict(info.get_input_norms())
 
     def _init_deepstack(self, vllm_config: "VllmConfig"):
         """DeepStack models add extra vision features to the image tokens after
@@ -1646,6 +1743,11 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
         for key, value in kwargs.items():
             if isinstance(value, torch.Tensor) and value.is_cpu:
                 kwargs[key] = async_tensor_h2d(value, pixel_values.device)
+
+        if pixel_values.dtype == torch.uint8 and modality in self.input_norms:
+            shape, pixel_values = pixel_values.shape, _flatten_pixels(pixel_values)
+            input_norm, dtype = self.input_norms[modality], self.model_config.dtype
+            pixel_values = input_norm(pixel_values, dtype).view(shape)
 
         # The underlying HuggingFace `get_*_features` implementations
         # contain model-internal syncs (e.g. Idefics3 filters all-zero

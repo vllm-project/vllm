@@ -30,6 +30,15 @@ MODELS = [
     ),
     (
         GenerateModelInfo(
+            "Qwen/Qwen2.5-VL-3B-Instruct",
+            ignore_token_ids=[151652, 151653],
+            hf_ppl=16.268753051757812,
+        ),
+        28,
+        {"model_impl": "transformers"},
+    ),
+    (
+        GenerateModelInfo(
             "Qwen/Qwen2.5-Omni-3B",
             image_token_id=151655,
             ignore_token_ids=[151652, 151653],
