@@ -5,6 +5,7 @@ import atexit
 import functools
 import inspect
 import os
+import threading
 import traceback
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -48,6 +49,19 @@ except ImportError:
     inject = None
     Resource = None
     SpanKind = Any
+
+
+_env_trace_lock = threading.Lock()
+_active_env_traces: list[tuple[object, dict[str, str | None]]] = []
+_base_env_trace: dict[str, str | None] | None = None
+
+
+def _apply_env_trace(state: dict[str, str | None]) -> None:
+    for key, value in state.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
 
 
 def is_otel_available() -> bool:
@@ -187,8 +201,14 @@ def manual_instrument_otel(
         return
 
     tracer = trace.get_tracer(__name__)
-    # Use provided context, or fall back to smart context detection
-    ctx = context if context is not None else _get_smart_context()
+    if context is not None:
+        ctx = context
+    elif kind == SpanKind.SERVER:
+        # Incoming server spans without extracted trace headers must start a
+        # new root trace rather than attaching to ambient process env context.
+        ctx = Context()
+    else:
+        ctx = _get_smart_context()
 
     span_kwargs: dict[str, Any] = {
         "name": span_name,
@@ -216,16 +236,21 @@ def _get_smart_context() -> Context | None:
     if current_span.get_span_context().is_valid:
         return None
 
-    carrier = {}
+    with _env_trace_lock:
+        base = _base_env_trace if _active_env_traces else None
 
-    if tp := os.environ.get("traceparent", os.environ.get("TRACEPARENT")):  # noqa: SIM112
+    carrier: dict[str, str] = {}
+    if base is not None:
+        tp = base.get("traceparent") or os.environ.get("TRACEPARENT")
+        ts = base.get("tracestate") or os.environ.get("TRACESTATE")
+    else:
+        tp = os.environ.get("traceparent") or os.environ.get("TRACEPARENT")  # noqa: SIM112
+        ts = os.environ.get("tracestate") or os.environ.get("TRACESTATE")  # noqa: SIM112
+
+    if tp:
         carrier["traceparent"] = tp
-
-    if ts := os.environ.get("tracestate", os.environ.get("TRACESTATE")):  # noqa: SIM112
+    if ts:
         carrier["tracestate"] = ts
-
-    if not carrier:
-        carrier = dict(os.environ)
 
     return TraceContextTextMapPropagator().extract(carrier)
 
@@ -240,18 +265,32 @@ def propagate_trace_to_env():
         yield
         return
 
-    # Capture original state of relevant keys
-    original_state = {k: os.environ.get(k) for k in TRACE_HEADERS}
+    carrier: dict[str, str] = {}
+    inject(carrier)
+    if not carrier:
+        yield
+        return
+
+    token = object()
+    state: dict[str, str | None] = {k: carrier.get(k) for k in TRACE_HEADERS}
+
+    with _env_trace_lock:
+        global _base_env_trace
+        if not _active_env_traces:
+            _base_env_trace = {k: os.environ.get(k) for k in TRACE_HEADERS}
+        _active_env_traces.append((token, state))
+        _apply_env_trace(state)
 
     try:
-        # inject() writes 'traceparent' and 'tracestate' to os.environ
-        inject(os.environ)
         yield
-
     finally:
-        # Restore original environment
-        for key, original_value in original_state.items():
-            if original_value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = original_value
+        with _env_trace_lock:
+            for idx in range(len(_active_env_traces) - 1, -1, -1):
+                if _active_env_traces[idx][0] is token:
+                    _active_env_traces.pop(idx)
+                    break
+            if _active_env_traces:
+                _apply_env_trace(_active_env_traces[-1][1])
+            elif _base_env_trace is not None:
+                _apply_env_trace(_base_env_trace)
+                _base_env_trace = None
