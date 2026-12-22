@@ -24,8 +24,10 @@ from vllm.config import ModelConfig
 from vllm.entrypoints.generate.base.protocol import (
     PRIORITY_MAX,
     PRIORITY_MIN,
+    AddGenerationPromptParam,
     AnyResponseFormat,
     BadWordsParam,
+    ContinueFinalMessageParam,
     DeltaMessage,
     FunctionCall,
     FunctionDefinition,
@@ -359,24 +361,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "if they belong to the same role."
         ),
     )
-    add_generation_prompt: bool = Field(
-        default=True,
-        description=(
-            "If true, the generation prompt will be added to the chat template. "
-            "This is a parameter used by chat template in tokenizer config of the "
-            "model."
-        ),
-    )
-    continue_final_message: bool = Field(
-        default=False,
-        description=(
-            "If this is set, the chat will be formatted so that the final "
-            "message in the chat is open-ended, without any EOS tokens. The "
-            "model will continue this message rather than starting a new one. "
-            'This allows you to "prefill" part of the model\'s response for it. '
-            "Cannot be used at the same time as `add_generation_prompt`."
-        ),
-    )
+    add_generation_prompt: AddGenerationPromptParam = None
+    continue_final_message: ContinueFinalMessageParam = None
     add_special_tokens: bool = Field(
         default=False,
         description=(
@@ -673,17 +659,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
         return None
 
     def build_chat_params(self) -> RawChatParams:
-        extra_kwargs: dict[str, Any] = dict(
-            add_generation_prompt=self.add_generation_prompt,
-            continue_final_message=self.continue_final_message,
-            documents=self.documents,
-        )
-
         return RawChatParams(
             chat_template=self.chat_template,
+            add_generation_prompt=self.add_generation_prompt,
+            continue_final_message=self.continue_final_message,
             chat_template_kwargs=merge_kwargs(
-                self.chat_template_kwargs,
-                extra_kwargs,
+                self.chat_template_kwargs, {"documents": self.documents}
             ),
             media_io_kwargs=self.media_io_kwargs,
             reasoning_effort=self.reasoning_effort,
@@ -1194,8 +1175,8 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     early_stopping: bool = False
     structured_outputs: StructuredOutputsParams | None = None
     request_id: str | None = None
-    add_generation_prompt: bool = True
-    continue_final_message: bool = False
+    add_generation_prompt: AddGenerationPromptParam = None
+    continue_final_message: ContinueFinalMessageParam = None
     chat_template: str | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     media_io_kwargs: dict[str, dict[str, Any]] | None = None

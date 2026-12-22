@@ -174,25 +174,20 @@ class OfflineInferenceMixin:
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
         chat_template_kwargs: dict[str, Any] | None = None,
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         mm_processor_kwargs: dict[str, Any] | None = None,
     ) -> ChatParams:
-        kwargs = merge_kwargs(
-            chat_template_kwargs,
-            dict(
-                add_generation_prompt=add_generation_prompt,
-                continue_final_message=continue_final_message,
-                tools=tools,
-            ),
-        )
-
         return self.renderer.resolve_chat_params(
             RawChatParams(
                 chat_template=chat_template,
                 chat_template_content_format=chat_template_content_format,
-                chat_template_kwargs=kwargs,
+                chat_template_kwargs=merge_kwargs(
+                    chat_template_kwargs, {"tools": tools}
+                ),
+                add_generation_prompt=add_generation_prompt,
+                continue_final_message=continue_final_message,
                 mm_processor_kwargs=mm_processor_kwargs,
             )
         )
@@ -350,8 +345,8 @@ class OfflineInferenceMixin:
         priority: int | Sequence[int] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,
@@ -387,8 +382,8 @@ class OfflineInferenceMixin:
         priority: int | Sequence[int] | None = None,
         chat_template: str | None = None,
         chat_template_content_format: ChatTemplateContentFormatOption = "auto",
-        add_generation_prompt: bool = True,
-        continue_final_message: bool = False,
+        add_generation_prompt: bool | None = None,
+        continue_final_message: bool | None = None,
         tools: list[dict[str, Any]] | None = None,
         chat_template_kwargs: dict[str, Any] | None = None,
         tokenization_kwargs: dict[str, Any] | None = None,

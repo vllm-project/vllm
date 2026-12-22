@@ -89,6 +89,34 @@ def serving() -> OpenAIServingChatBatch:
     )
 
 
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ({}, (False, True)),
+        (
+            {"add_generation_prompt": None, "continue_final_message": None},
+            (False, True),
+        ),
+        (
+            {"add_generation_prompt": True, "continue_final_message": False},
+            (True, False),
+        ),
+    ],
+)
+def test_batch_inherits_and_overrides_template_flags(serving, flags, expected):
+    batch = BatchChatCompletionRequest(
+        messages=[[{"role": "assistant", "content": "Prefix"}]],
+        chat_template_kwargs={
+            "add_generation_prompt": False,
+            "continue_final_message": True,
+        },
+        **flags,
+    )
+    request = batch.to_chat_completion_request(batch.messages[0])
+    params = serving.online_renderer.effective_chat_params(request)
+    assert (params.add_generation_prompt, params.continue_final_message) == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.skip_global_cleanup
 async def test_batched_echo_does_not_prepend_user_prompt(serving) -> None:
