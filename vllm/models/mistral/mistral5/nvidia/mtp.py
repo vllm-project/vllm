@@ -4,7 +4,7 @@
 
 import copy
 from collections.abc import Iterable
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import regex as re
 import torch
@@ -42,6 +42,9 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
 from vllm.platforms import current_platform
+
+if TYPE_CHECKING:
+    from .specialized_decode.runtime.draft import SpecializedDraft
 
 _MTP_LAYER_WEIGHT = re.compile(r"^mtp_layers\.(\d+)\.(.+)$")
 
@@ -361,6 +364,8 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
             draft_hf_config.vocab_size,
             soft_cap=getattr(draft_hf_config, "softmax_tanh_gating", None),
         )
+        # Built by the target's model state if the target runs specialized decode.
+        self.specialized_decode: SpecializedDraft | None = None
 
     def embed_input_ids(
         self,
@@ -387,6 +392,12 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if self.specialized_decode is not None:
+            step = self.specialized_decode.plan(positions)
+            if step is not None:
+                return self.specialized_decode.run(
+                    step, input_ids, hidden_states, inputs_embeds
+                )
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
