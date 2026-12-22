@@ -97,7 +97,7 @@ def test_nightly_metadata_args_fall_back_to_pipeline_slug() -> None:
     ("variant", "expected_image_tag"),
     [
         ("efa", "vllm/vllm-openai:efa-nightly-def456"),
-        ("cu134-efa", "vllm/vllm-openai:cu134-nightly-def456-efa"),
+        ("cu135-efa", "vllm/vllm-openai:cu135-nightly-def456-efa"),
     ],
 )
 def test_nightly_variant_tags_match_published_nightly_tags(
@@ -196,4 +196,6 @@ def test_rust_build_cache_excludes_git_metadata() -> None:
         assert "source=.git,target=.git" not in cached_run
         assert "source=.git,target=.git" in exact_version_stage
         assert 'SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}"' in exact_version_stage
-        assert "bash tools/build_rust.sh" in exact_version_stage
+        # Stamping keeps the cached binary; rebuilding it would relink per commit.
+        assert "tools/build_rust.py --stamp vllm/vllm-rs" in exact_version_stage
+        assert "build_rust.sh" not in exact_version_stage

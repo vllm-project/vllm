@@ -24,6 +24,7 @@ from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.forward_context import set_forward_context
 from vllm.inputs import MultiModalDataDict
+from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateCopyFunc,
@@ -50,6 +51,7 @@ from vllm.multimodal.processing import (
 from vllm.renderers import TokenizeParams
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
+from vllm.utils.torch_utils import async_tensor_h2d
 
 from .interfaces import (
     IsHybrid,
@@ -67,17 +69,6 @@ from .utils import (
     maybe_prefix,
 )
 from .vision import is_vit_use_data_parallel
-
-
-def _pad_cumulative_seqlens_buffer(
-    dst: torch.Tensor,
-    src: torch.Tensor,
-) -> None:
-    n = src.shape[0]
-    dst.zero_()
-    dst[:n].copy_(src)
-    if n < dst.shape[0]:
-        dst[n:] = src[-1]
 
 
 class Lfm2VLImagePixelInputs(TensorSchema):
@@ -144,41 +135,6 @@ class Lfm2VLProcessingInfo(BaseProcessingInfo):
             * max_pixels_tolerance
         )
 
-    def smart_resize(
-        self,
-        height: int,
-        width: int,
-        downsample_factor: int,
-        min_image_tokens: int,
-        max_image_tokens: int,
-        encoder_patch_size: int,
-    ) -> tuple[int, int]:
-        total_factor = encoder_patch_size * downsample_factor
-        smart_resize_min_pixels = (
-            min_image_tokens * encoder_patch_size**2 * downsample_factor**2
-        )
-        smart_resize_max_pixels = (
-            max_image_tokens * encoder_patch_size**2 * downsample_factor**2
-        )
-
-        h_bar = max(total_factor, round_by_factor(height, total_factor))
-        w_bar = max(total_factor, round_by_factor(width, total_factor))
-
-        if h_bar * w_bar > smart_resize_max_pixels:
-            beta = math.sqrt((height * width) / smart_resize_max_pixels)
-            h_bar = max(
-                total_factor, math.floor(height / beta / total_factor) * total_factor
-            )
-            w_bar = max(
-                total_factor, math.floor(width / beta / total_factor) * total_factor
-            )
-        elif h_bar * w_bar < smart_resize_min_pixels:
-            beta = math.sqrt(smart_resize_min_pixels / (height * width))
-            h_bar = math.ceil(height * beta / total_factor) * total_factor
-            w_bar = math.ceil(width * beta / total_factor) * total_factor
-
-        return w_bar, h_bar
-
     def _target_ratios(self, min_tiles: int, max_tiles: int) -> list[tuple[int, int]]:
         ratios = [
             (w, h)
@@ -231,6 +187,7 @@ class Lfm2VLProcessingInfo(BaseProcessingInfo):
             "max_image_tokens", image_processor.max_image_tokens
         )
         tile_size = mm_kwargs.get("tile_size", image_processor.tile_size)
+        use_thumbnail = mm_kwargs.get("use_thumbnail", image_processor.use_thumbnail)
         assert isinstance(downsample_factor, int)
         assert isinstance(encoder_patch_size, int)
         assert isinstance(max_pixels_tolerance, int | float)
@@ -239,6 +196,8 @@ class Lfm2VLProcessingInfo(BaseProcessingInfo):
         assert isinstance(max_image_tokens, int)
         assert isinstance(tile_size, int)
 
+        if not mm_kwargs.get("do_image_splitting", image_processor.do_image_splitting):
+            min_tiles = max_tiles = 1
         do_image_splitting = not min_tiles == max_tiles == 1
         is_image_large = self._is_image_too_large(
             height=image_height,
@@ -261,7 +220,7 @@ class Lfm2VLProcessingInfo(BaseProcessingInfo):
         else:
             grid_width = grid_height = total_patches = 1
 
-        if grid_width * grid_height != 1:  # Thumbnail
+        if use_thumbnail and grid_width * grid_height != 1:
             total_patches += 1
 
         return grid_width, grid_height, total_patches
@@ -303,7 +262,7 @@ class Lfm2VLProcessingInfo(BaseProcessingInfo):
         )
         tile_img_placeholder = grid_placeholder + (image_token * num_tokens_per_tile)
 
-        grid_w, grid_h, _ = self._get_image_feature_grid_size(
+        grid_w, grid_h, total_patches = self._get_image_feature_grid_size(
             image_width=image_width,
             image_height=image_height,
             processor=processor,
@@ -317,7 +276,7 @@ class Lfm2VLProcessingInfo(BaseProcessingInfo):
                 for j in range(grid_w)
             ]
 
-            if num_thumbnail_tokens > 0:
+            if total_patches > grid_w * grid_h:  # Thumbnail
                 tiles_placeholder.append(
                     image_thumbnail_token + (image_token * num_thumbnail_tokens)
                 )
@@ -579,7 +538,7 @@ class Lfm2VLMultiModalProjector(nn.Module):
             offset += length
 
         if gather_idx_parts:
-            gather_idx = torch.cat(gather_idx_parts).to(device=device)
+            gather_idx = async_tensor_h2d(torch.cat(gather_idx_parts), device=device)
             return self.forward_with_gather_idx(vision_features_packed, gather_idx)
         else:
             unshuffled = vision_features_packed.new_empty(
@@ -622,7 +581,7 @@ class Lfm2VLForConditionalGeneration(
     IsHybrid,
 ):
     supports_tower_connector_lora = True
-    merge_by_field_config = True
+    supports_mm_device_do_normalize = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -698,6 +657,7 @@ class Lfm2VLForConditionalGeneration(
                     config=vision_config,
                     quant_config=quant_config,
                     prefix=maybe_prefix(prefix, "vision_tower"),
+                    input_norm=build_mm_input_norm(vllm_config.model_config),
                 )
             else:
                 raise ValueError(
@@ -747,10 +707,6 @@ class Lfm2VLForConditionalGeneration(
             "variable-length packing."
         )
 
-        pixel_values = pixel_values.to(
-            dtype=self.vision_tower.vision_model.embeddings.patch_embedding.weight.dtype
-        )  # fp16 compatibility
-
         # LFM2-VL's HF processor pads patch sequences with trailing zeros.
         # Pack patch tokens upfront so the vision tower runs entirely unpadded.
         spatial_shapes_list: list[list[int]] = spatial_shapes.tolist()
@@ -781,8 +737,8 @@ class Lfm2VLForConditionalGeneration(
             offset += length
         packed_pixel_values = packed_pixel_values.unsqueeze(0)
 
-        lengths = torch.tensor(
-            lengths_list, dtype=torch.int32, device=pixel_values.device
+        lengths = async_tensor_h2d(
+            lengths_list, device=pixel_values.device, dtype=torch.int32
         )
         cu_seqlens = torch.zeros(
             lengths.shape[0] + 1,
@@ -868,9 +824,6 @@ class Lfm2VLForConditionalGeneration(
                 "gather_idx",
             ],
             out_hidden_size=self.config.text_config.hidden_size,
-            padding_logics={
-                "cu_seqlens": _pad_cumulative_seqlens_buffer,
-            },
         )
 
     def get_max_frames_per_video(self) -> int:
@@ -1155,14 +1108,13 @@ class Lfm2VLForConditionalGeneration(
         input_lengths = self._get_lfm2vl_tile_input_lengths(spatial_shapes_list)
         total_input_tokens = sum(input_lengths)
 
-        patch_dim = (
-            self.vision_tower.vision_model.embeddings.patch_embedding.weight.shape[1]
-        )
-        dummy_pixel_values = torch.randn(
+        embeddings = self.vision_tower.vision_model.embeddings
+        patch_dim = embeddings.patch_embedding.weight.shape[1]
+        dummy_pixel_values = torch.zeros(
             total_input_tokens,
             patch_dim,
             device=device,
-            dtype=dtype,
+            dtype=embeddings.input_norm.input_dtype or dtype,
         )
         pos_embeds = self._get_lfm2vl_pos_embeds(
             spatial_shapes,
@@ -1207,12 +1159,9 @@ class Lfm2VLForConditionalGeneration(
         values: dict[str, torch.Tensor],
         path: str = "default",
     ) -> torch.Tensor:
-        embeddings = self.vision_tower.vision_model.embeddings
-        pixel_values = values["pixel_values_packed"].to(
-            dtype=embeddings.patch_embedding.weight.dtype
+        hidden_states = self.vision_tower.vision_model.embeddings(
+            values["pixel_values_packed"], pos_embeds=values["pos_embeds"]
         )
-        patch_embeds = embeddings.patch_embedding(pixel_values)
-        hidden_states = (patch_embeds + values["pos_embeds"]).unsqueeze(0)
 
         with set_forward_context(None, self.vllm_config):
             encoder_outputs = self.vision_tower.vision_model.encoder(
