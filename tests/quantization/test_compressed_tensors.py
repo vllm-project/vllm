@@ -213,11 +213,9 @@ def test_compressed_tensors_w8a8_logprobs(
     use_aiter,
     monkeypatch,
 ):
-    if use_aiter:
-        if model_path not in ROCM_AITER_SUPPORTED_INT8_MODEL:
-            pytest.skip(f"Skip model {model_path} as it is not support by aiter.")
-        # this will enable VLLM_ROCM_USE_AITER_LINEAR
-        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    if use_aiter and model_path not in ROCM_AITER_SUPPORTED_INT8_MODEL:
+        pytest.skip(f"Skip model {model_path} as it is not support by aiter.")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", str(int(use_aiter)))
 
     dtype = "bfloat16"
 
@@ -274,11 +272,9 @@ def test_compressed_tensors_w8a8_dynamic_per_token(
 ):
     model_path, strategy = model_args
 
-    if use_aiter:
-        if model_path not in ROCM_AITER_SUPPORTED_INT8_MODEL:
-            pytest.skip(f"Skip model {model_path} as it is not support by aiter.")
-        # this will enable VLLM_ROCM_USE_AITER_LINEAR
-        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    if use_aiter and model_path not in ROCM_AITER_SUPPORTED_INT8_MODEL:
+        pytest.skip(f"Skip model {model_path} as it is not support by aiter.")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", str(int(use_aiter)))
 
     model, _ = load_model_without_vllm_runner(model_path, dtype=torch.float16)
     qkv_proj = model.model.layers[0].self_attn.qkv_proj

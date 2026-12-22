@@ -93,6 +93,8 @@ steps:
         tests/kernels/test_top_k_per_row.py
         tests/kernels/test_rocm_fp32_router_gemm.py
         tests/kernels/test_hierarchical_lm_head.py
+        --deselect=tests/kernels/test_concat_mla_q.py::test_concat_mla_q_fp8_nope_and_rope
+      - VLLM_ROCM_USE_AITER=0 pytest -v -s tests/kernels/test_concat_mla_q.py::test_concat_mla_q_fp8_nope_and_rope
 
 - label: ":nvidia: (H100) MiniMax Reduce RMS Kernels"
   key: kernels-minimax-reduce-rms-test-2-gpus
@@ -545,6 +547,7 @@ steps:
           tests/kernels/test_muse_spark_router_bf16x3.py
           tests/kernels/test_onednn.py
           tests/kernels/test_relu2_fp8_quant.py
+          tests/kernels/test_rocm_repeatability.py
           tests/kernels/ultraquant
           --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
       - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
@@ -756,7 +759,8 @@ steps:
       depends_on:
       - image-build-amd
       commands:
-      - pytest -v -s tests/kernels/quantization -k "not test_nvfp4_dense_emulation"
+      - pytest -v -s tests/kernels/quantization -k "not test_nvfp4_dense_emulation and not test_hipb_mm_kernel_forward_accuracy"
+      - VLLM_ROCM_USE_AITER=0 pytest -v -s tests/kernels/quantization/test_aiter_hipb_mm_linear_kernel.py::test_hipb_mm_kernel_forward_accuracy
 
 - label: ":nvidia: (L4) MoE Kernels"
   key: kernels-moe-test
@@ -817,10 +821,22 @@ steps:
         pytest -v -s tests/kernels/moe
         --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
         --ignore=tests/kernels/moe/test_modular_kernel_combinations.py
+        --ignore=tests/kernels/moe/test_fused_topk.py
+        --deselect=tests/kernels/moe/test_routed_scale_shared_experts.py::test_mha_decoder_layer_does_not_divide_shared_output
+        --deselect=tests/kernels/moe/test_routing.py::test_pluggable_router_preserves_model_bias_loading
+        --deselect=tests/kernels/moe/test_routing_simulator.py::test_runner_routes_dp_padding_rows_to_no_expert
+        --deselect=tests/kernels/moe/test_zero_expert_moe.py::test_zero_expert_moe_output_decomposition
       - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py
       - >-
         VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1
         pytest -v -s tests/kernels/moe/test_modular_kernel_combinations.py -k "not multigpu"
+      - >-
+        VLLM_ROCM_USE_AITER=0 pytest -v -s
+        tests/kernels/moe/test_fused_topk.py
+        tests/kernels/moe/test_routed_scale_shared_experts.py::test_mha_decoder_layer_does_not_divide_shared_output
+        tests/kernels/moe/test_routing.py::test_pluggable_router_preserves_model_bias_loading
+        tests/kernels/moe/test_routing_simulator.py::test_runner_routes_dp_padding_rows_to_no_expert
+        tests/kernels/moe/test_zero_expert_moe.py::test_zero_expert_moe_output_decomposition
 
 - label: ":nvidia: (H200 MIG 35GB) Mamba Kernels"
   device: h200_35gb
@@ -1204,6 +1220,8 @@ steps:
       dind: false
       device: mi355_1
       timeout_in_minutes: 20
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1481,6 +1499,8 @@ steps:
       device: mi355_2
       timeout_in_minutes: 35
       working_dir: "/vllm-workspace/"
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       amd_run_all_exclude_patterns:

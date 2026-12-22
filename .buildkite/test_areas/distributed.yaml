@@ -153,6 +153,8 @@ steps:
       automatic_shard: true
       device: mi355_2
       timeout_in_minutes: 45
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       amd_run_all_exclude_patterns:
@@ -504,7 +506,7 @@ steps:
       - vllm/models/muse_spark/amd/ulysses_sp.py
       - vllm/models/muse_spark/amd/model.py
       commands:
-      - pytest -v -s tests/distributed/test_pynccl.py
+      - VLLM_ROCM_USE_AITER=0 pytest -v -s tests/distributed/test_pynccl.py
       - pytest -v -s tests/distributed/test_events.py
       - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node
       - pytest -v -s tests/models/test_muse_spark_rocm_fp8_dense.py -m 'distributed(num_gpus=4)'
@@ -652,6 +654,8 @@ steps:
       device: mi355_2
       timeout_in_minutes: 30
       working_dir: /vllm-workspace/
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       source_file_dependencies:

@@ -215,6 +215,8 @@ steps:
       device: mi355_dpx
       timeout_in_minutes: 80
       working_dir: "/vllm-workspace/"
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       source_file_dependencies:

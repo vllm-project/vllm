@@ -138,6 +138,8 @@ steps:
       automatic_shard: true
       device: mi355_dpx
       timeout_in_minutes: 60
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
 
@@ -205,6 +207,8 @@ steps:
       dind: false
       device: mi355_dpx
       timeout_in_minutes: 60
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
 
@@ -499,6 +503,7 @@ steps:
       - tests/v1/kv_connector/extract_hidden_states_integration
       - vllm/platforms/rocm.py
       env:
+        VLLM_ROCM_USE_AITER: "0"
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
       - pytest -v -s -m 'not distributed' tests/v1/kv_connector/extract_hidden_states_integration
@@ -525,6 +530,8 @@ steps:
       dind: false
       device: mi355_2
       timeout_in_minutes: 30
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -608,6 +615,8 @@ steps:
       - examples/
       - tests/examples/
       - vllm/platforms/rocm.py
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
 
@@ -1052,6 +1061,8 @@ steps:
       automatic_shard: true
       device: mi300_dpx
       timeout_in_minutes: 60
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1107,6 +1118,8 @@ steps:
       automatic_shard: true
       device: mi355_1
       timeout_in_minutes: 60
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       source_file_dependencies:
@@ -1205,6 +1218,8 @@ steps:
       dind: false
       device: mi300_dpx_4
       timeout_in_minutes: 45
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       source_file_dependencies:

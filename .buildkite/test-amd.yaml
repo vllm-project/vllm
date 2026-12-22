@@ -96,6 +96,8 @@
 #   * [Distributed Tests (NxGPUs)(HW-TAG)]: Some old E2E tests were removed in https://github.com/vllm-project/vllm/pull/33293      #
 #                                           in favor of new tests in fusions_e2e. We avoid replicating the new jobs in              #
 #                                           this file as it's deprecated.                                                           #
+#   * [AITER opt-outs]: Steps and commands that are not AITER-ready yet set VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0},         #
+#                       so a build with VLLM_ROCM_USE_AITER=1 still runs them with AITER on.                                        #
 #                                                                                                                                   #
 #####################################################################################################################################
 
@@ -530,6 +532,7 @@ steps:
   - vllm/utils/
   - vllm/v1/
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - "find tests/compile/ -maxdepth 1 -name 'test_*.py' -print0 | xargs -0 -n1 -I{} pytest -s -v '{}'"
   - pytest -s -v tests/compile/dynamic_shapes/
 
@@ -661,6 +664,7 @@ steps:
   - vllm/utils/
   - vllm/v1/
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - find tests/compile/fullgraph/ -name 'test_*.py' -not -name 'test_full_cudagraph.py' -print0 | xargs -0 -n1 -I{} pytest -s -v '{}'
 
 - label: ":amd: (MI300 DPX) PyTorch Nightly Dependency Override Check" # TBD
@@ -863,6 +867,7 @@ steps:
   - tests/distributed/test_packed_tensor.py
   optional: true
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - pytest -v -s tests/distributed/test_context_parallel.py
   - VLLM_ALLOW_INSECURE_SERIALIZATION=1 python3 examples/rl/rlhf_async_new_apis.py
   - VLLM_LOGGING_LEVEL=DEBUG python3 examples/features/data_parallel/data_parallel_offline.py --model=Qwen/Qwen1.5-MoE-A2.7B -tp=1 -dp=2 --max-model-len=2048 --all2all-backend=deepep_high_throughput
@@ -993,7 +998,7 @@ steps:
   - vllm/platforms/rocm.py
   commands:
   - pytest -v -s tests/compile/fullgraph/test_basic_correctness.py
-  - pytest -v -s tests/distributed/test_pynccl.py
+  - VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s tests/distributed/test_pynccl.py
   - pytest -v -s tests/distributed/test_events.py
   - pytest -v -s tests/distributed/test_symm_mem_allreduce.py
   - pytest -v -s tests/distributed/test_multiproc_executor.py::test_multiproc_executor_multi_node
@@ -1020,7 +1025,7 @@ steps:
   - export VLLM_USE_RUST_FRONTEND=0
   - pytest -v -s tests/entrypoints/unit_tests/misc
   - pytest -v -s tests/entrypoints/unit_tests/rl/weight_transfer
-  - pytest -v -s tests/entrypoints/unit_tests/launchers tests/entrypoints/e2e/launchers
+  - VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s tests/entrypoints/unit_tests/launchers tests/entrypoints/e2e/launchers
   - pytest -v -s tests/entrypoints/unit_tests/common
 
 - label: ":amd: (MI300 DPX) Entrypoints Integration (Responses API)" # TBD
@@ -1083,7 +1088,10 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - csrc/
+  - tests/evals/gsm8k/
   - vllm/model_executor/layers/quantization
+  - vllm/model_executor/kernels/linear/
+  - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/models/
   - vllm/model_executor/model_loader/
   - vllm/v1/attention/backends/
@@ -1212,7 +1220,9 @@ steps:
     tests/kernels/test_concat_mla_q.py
     tests/kernels/test_top_k_per_row.py
     tests/kernels/test_rocm_fp32_router_gemm.py
+    --deselect=tests/kernels/test_concat_mla_q.py::test_concat_mla_q_fp8_nope_and_rope
     --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
+  - if [ "$$BUILDKITE_PARALLEL_JOB" = "0" ]; then VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s tests/kernels/test_concat_mla_q.py::test_concat_mla_q_fp8_nope_and_rope; fi
 
 - label: ":amd: (MI300 DPX) Quantization Kernels Shard %N"
   timeout_in_minutes: 120
@@ -1239,7 +1249,8 @@ steps:
   - vllm/config/
   - tests/kernels/quantization/test_rocm_skinny_gemms.py
   commands:
-  - pytest -v -s tests/kernels/quantization -k "not test_nvfp4_dense_emulation" --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
+  - pytest -v -s tests/kernels/quantization -k "not test_nvfp4_dense_emulation and not test_hipb_mm_kernel_forward_accuracy" --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
+  - if [ "$$BUILDKITE_PARALLEL_JOB" = "0" ]; then VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s tests/kernels/quantization/test_aiter_hipb_mm_linear_kernel.py::test_hipb_mm_kernel_forward_accuracy; fi
 
 - label: ":amd: (MI300 DPX) MoE Kernels Shard %N" # TBD
   timeout_in_minutes: 55
@@ -1269,9 +1280,22 @@ steps:
     tests/kernels/moe
     --ignore=tests/kernels/moe/test_modular_oai_triton_moe.py
     --ignore=tests/kernels/moe/test_modular_kernel_combinations.py
+    --ignore=tests/kernels/moe/test_fused_topk.py
+    --deselect=tests/kernels/moe/test_routed_scale_shared_experts.py::test_mha_decoder_layer_does_not_divide_shared_output
+    --deselect=tests/kernels/moe/test_routing.py::test_pluggable_router_preserves_model_bias_loading
+    --deselect=tests/kernels/moe/test_routing_simulator.py::test_runner_routes_dp_padding_rows_to_no_expert
+    --deselect=tests/kernels/moe/test_zero_expert_moe.py::test_zero_expert_moe_output_decomposition
     --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
   - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
   - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 pytest -v -s tests/kernels/moe/test_modular_kernel_combinations.py -k "not multigpu" --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
+  - >-
+    VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s
+    tests/kernels/moe/test_fused_topk.py
+    tests/kernels/moe/test_routed_scale_shared_experts.py::test_mha_decoder_layer_does_not_divide_shared_output
+    tests/kernels/moe/test_routing.py::test_pluggable_router_preserves_model_bias_loading
+    tests/kernels/moe/test_routing_simulator.py::test_runner_routes_dp_padding_rows_to_no_expert
+    tests/kernels/moe/test_zero_expert_moe.py::test_zero_expert_moe_output_decomposition
+    --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
 
 - label: ":amd: (MI300) MoE Kernels Multi-GPU" # TBD
   timeout_in_minutes: 30
@@ -1437,6 +1461,12 @@ steps:
     tests/models/kimi_k3/test_amd_kda_decode.py
     tests/models/kimi_k3/test_kda.py
     tests/models/kimi_k3/test_kda_metadata.py
+    --deselect=tests/models/kimi_k3/test_amd_attn_res.py::test_amd_attn_res_fp8_preserves_prefix_and_quantized_output
+    --deselect=tests/models/kimi_k3/test_kda_metadata.py::test_kimi_k3_kda_metadata_matches_shared_gdn
+  - >-
+    VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s
+    tests/models/kimi_k3/test_amd_attn_res.py::test_amd_attn_res_fp8_preserves_prefix_and_quantized_output
+    tests/models/kimi_k3/test_kda_metadata.py::test_kimi_k3_kda_metadata_matches_shared_gdn
 
 - label: ":amd: (MI355) Kimi K3" # TBD
   timeout_in_minutes: 60
@@ -1463,6 +1493,14 @@ steps:
     pytest -v -s tests/models/kimi_k3
     --ignore=tests/models/kimi_k3/test_prefix_cache.py
     --ignore=tests/models/kimi_k3/amd_specialized_decode
+    --ignore=tests/models/kimi_k3/test_amd_kda_adaptive_verification.py
+    --ignore=tests/models/kimi_k3/test_amd_kda_checkpoint.py
+    --deselect=tests/models/kimi_k3/test_kda_metadata.py::test_kimi_k3_kda_metadata_matches_shared_gdn
+  - >-
+    VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s
+    tests/models/kimi_k3/test_amd_kda_adaptive_verification.py
+    tests/models/kimi_k3/test_amd_kda_checkpoint.py
+    tests/models/kimi_k3/test_kda_metadata.py::test_kimi_k3_kda_metadata_matches_shared_gdn
 
 - label: ":amd: (MI355) Kimi K3 Multi-GPU" # TBD
   timeout_in_minutes: 30
@@ -1659,6 +1697,7 @@ steps:
   - vllm/
   - tests/models/language/pooling_mteb_test
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - pytest -v -s tests/models/language/pooling_mteb_test
 
 - label: ":amd: (MI300) Language Models (Extended Generation)" # TBD
@@ -1751,6 +1790,7 @@ steps:
   - vllm/model_executor/model_loader/
   optional: true
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - pytest -v -s tests/models/quantization
 
 #--------------------------------------------------  mi300 · models / transformers  ---------------------------------------------------#
@@ -2131,6 +2171,7 @@ steps:
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/v1/determinism/test_batch_invariance.py
   - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
@@ -2155,6 +2196,7 @@ steps:
   - tests/v1/determinism/
   - vllm/platforms/rocm.py
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - export VLLM_TEST_CLEAN_GPU_MEMORY=1
   - VLLM_TEST_TP_SIZE=4 pytest -v -s tests/v1/determinism/test_batch_invariance.py -k "bs1_vs_bsN or without_batch_invariance_should_fail"
@@ -2267,6 +2309,7 @@ steps:
   - tests/v1/kv_connector/extract_hidden_states_integration
   optional: true
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s -m 'distributed' tests/v1/kv_connector/extract_hidden_states_integration
 
@@ -2432,6 +2475,7 @@ steps:
   - tests/v1/kv_connector/nixl_integration/
   - vllm/platforms/rocm.py
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - PREFILL_GPU_ID=0 DECODE_GPU_ID=1 ATTENTION_BACKEND=TRITON_ATTN bash tests/v1/kv_connector/nixl_integration/run_edge_case_test.sh
 
 - label: ":amd: (MI300) CrossLayer KV layout Distributed NixlConnector PD accuracy" # TBD
@@ -2975,7 +3019,7 @@ steps:
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_eagle_dp.py
   - TP_SIZE=1 DP_SIZE=2 pytest -v -s tests/v1/distributed/test_external_lb_dp.py
   - DP_SIZE=2 pytest -v -s tests/entrypoints/e2e/launchers/api_server/test_multi_api_servers.py
-  - pytest -v -s tests/v1/e2e/general/test_sharded_sampling.py
+  - VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s tests/v1/e2e/general/test_sharded_sampling.py
   - pytest -v -s tests/v1/e2e/spec_decode/test_sharded_sampling.py
 
 - label: ":amd: (MI355) Distributed Preload" # TBD
@@ -3187,6 +3231,7 @@ steps:
   - tests/models/ergo/test_amd_moe.py
   - tests/models/ergo/test_mega_moe.py
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - pytest -v -s tests/distributed/test_context_parallel.py
   - pytest -v -s tests/v1/attention/test_rocm_mla_dcp_context.py
   - pytest -v -s tests/distributed/test_dcp_a2a.py -k v_up_proj
@@ -3588,7 +3633,7 @@ steps:
   commands:
   - export VLLM_USE_RUST_FRONTEND=0
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s tests/entrypoints/unit_tests/speech_to_text tests/entrypoints/e2e/speech_to_text
+  - VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s tests/entrypoints/unit_tests/speech_to_text tests/entrypoints/e2e/speech_to_text
 
 - label: ":amd: (MI355 DPX) Entrypoints Integration (Multimodal)"
   timeout_in_minutes: 55
@@ -4473,6 +4518,7 @@ steps:
     # Multi-modal models
     # Pooling models
     # Features demo
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - pip install --no-deps tensorizer
   - python3 basic/offline_inference/chat.py
   - python3 basic/offline_inference/generate.py --model facebook/opt-125m
@@ -4563,6 +4609,7 @@ steps:
       tests/kernels/test_muse_spark_router_bf16x3.py
       tests/kernels/test_onednn.py
       tests/kernels/test_relu2_fp8_quant.py
+      tests/kernels/test_rocm_repeatability.py
       --deselect=tests/kernels/test_bf16_skinny_gemm.py::test_every_dsv3_routed_shape_is_instantiated
   - pytest -v -s tests/kernels/test_fused_muse_spark_qknorm_rope_kv_insert.py -k rocm
 
@@ -4582,6 +4629,7 @@ steps:
   - tests/kernels/test_gate_linear_rocm_dispatch.py
   - tests/kernels/test_bf16x3_router_gemm_rocm.py
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - >-
     pytest -v -s
     tests/kernels/test_rocm_fp32_router_gemm.py
@@ -4771,9 +4819,24 @@ steps:
       --ignore=tests/kernels/moe/test_moe_layer.py
       --ignore=tests/kernels/moe/test_modular_kernel_combinations.py
       --ignore=tests/kernels/moe/test_rocm_aiter_moe.py
+      --ignore=tests/kernels/moe/test_fused_topk.py
+      --deselect=tests/kernels/moe/test_ocp_mx_moe.py::test_mxfp4_loading_and_execution_moe
+      --deselect=tests/kernels/moe/test_routed_scale_shared_experts.py::test_mha_decoder_layer_does_not_divide_shared_output
+      --deselect=tests/kernels/moe/test_routing.py::test_pluggable_router_preserves_model_bias_loading
+      --deselect=tests/kernels/moe/test_routing_simulator.py::test_runner_routes_dp_padding_rows_to_no_expert
+      --deselect=tests/kernels/moe/test_zero_expert_moe.py::test_zero_expert_moe_output_decomposition
       --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
   - pytest -v -s tests/kernels/moe/test_modular_oai_triton_moe.py --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
   - VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 pytest -v -s tests/kernels/moe/test_modular_kernel_combinations.py -k "not multigpu" --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
+  - >-
+    VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s
+    tests/kernels/moe/test_fused_topk.py
+    tests/kernels/moe/test_ocp_mx_moe.py::test_mxfp4_loading_and_execution_moe
+    tests/kernels/moe/test_routed_scale_shared_experts.py::test_mha_decoder_layer_does_not_divide_shared_output
+    tests/kernels/moe/test_routing.py::test_pluggable_router_preserves_model_bias_loading
+    tests/kernels/moe/test_routing_simulator.py::test_runner_routes_dp_padding_rows_to_no_expert
+    tests/kernels/moe/test_zero_expert_moe.py::test_zero_expert_moe_output_decomposition
+    --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
 
 - label: ":amd: (MI355) FusedMoE Layer Kernels" # TBD
   timeout_in_minutes: 35
@@ -4802,6 +4865,7 @@ steps:
   - vllm/distributed/device_communicators/
   - vllm/config
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   # MoRI graph cases run in the Fault Tolerance group's healthy EP baseline.
   - pytest -v -s tests/kernels/moe/test_moe_layer.py -k "not test_moe_layer_mori_graph"
 
@@ -5238,6 +5302,7 @@ steps:
   - vllm/
   - tests/models/language/generation
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - pytest -v -s tests/models/language/generation -m hybrid_model -k 'not granite-4.0-tiny-preview' --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
 
 - label: ":amd: (MI355 DPX) Granite Language Model Compatibility"
@@ -5447,6 +5512,7 @@ steps:
   - vllm/model_executor/model_loader/
   optional: true
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - pytest -v -s tests/models/quantization
 
 #-------------------------------------------------------  mi355 · quantization  --------------------------------------------------------#
@@ -5472,8 +5538,9 @@ steps:
   commands:
   # torchao is installed off the default path (see docker/Dockerfile.rocm).
   - export PYTHONPATH=/opt/quantization-deps$${PYTHONPATH:+:$$PYTHONPATH}
-  - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py --ignore tests/quantization/test_gfx950_moe.py --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
+  - VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/ --ignore tests/quantization/test_blackwell_moe.py --ignore tests/quantization/test_rocm_moe.py --ignore tests/quantization/test_gfx950_moe.py -k "not test_fse_online_quantization_routed_shared_loads_checkpoint_weights" --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
   - if [ "$$BUILDKITE_PARALLEL_JOB" = "0" ]; then pytest -v -s tests/rocm/test_moe_weight_replay.py; fi
+  - if [ "$$BUILDKITE_PARALLEL_JOB" = "0" ]; then VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} VLLM_TEST_FORCE_LOAD_FORMAT=auto pytest -v -s tests/quantization/test_online_shared_expert_fusion.py::test_fse_online_quantization_routed_shared_loads_checkpoint_weights; fi
 
 #---------------------------------------------------------  mi355 · samplers  ----------------------------------------------------------#
 
@@ -5515,6 +5582,7 @@ steps:
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/v1/determinism/test_batch_invariance.py
   - pytest -v -s tests/v1/determinism/test_rms_norm_batch_invariant.py
@@ -5734,6 +5802,7 @@ steps:
   - vllm/utils/
   - vllm/v1/
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s tests/v1/executor
   - pytest -v -s tests/v1/worker
@@ -5819,6 +5888,7 @@ steps:
   - vllm/utils/
   - vllm/v1/
   commands:
+  - export VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0}
   - bash /vllm-workspace/.buildkite/scripts/check-kv-connectors.sh
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
   - pytest -v -s -m 'not cpu_test' tests/v1/kv_connector/unit --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT --shard-id=$$BUILDKITE_PARALLEL_JOB
@@ -6060,7 +6130,7 @@ steps:
   - vllm/platforms/rocm.py
   commands:
   - export VLLM_WORKER_MULTIPROC_METHOD=spawn
-  - pytest -v -s -m 'not distributed' tests/v1/kv_connector/extract_hidden_states_integration
+  - VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s -m 'not distributed' tests/v1/kv_connector/extract_hidden_states_integration
 
 - label: ":amd: (MI355 DPX) UMBP Connector Integration"
   timeout_in_minutes: 30
@@ -6238,7 +6308,7 @@ steps:
   - vllm/v1/core/
   working_dir: "/vllm-workspace/"
   commands:
-    - pytest -v -s tests/v1/e2e/test_hybrid_chunked_prefill.py
+    - VLLM_ROCM_USE_AITER=$${VLLM_ROCM_USE_AITER:-0} pytest -v -s tests/v1/e2e/test_hybrid_chunked_prefill.py
 
 - label: ":amd: (MI355 DPX) Speculators Correctness Nightly"
   timeout_in_minutes: 40

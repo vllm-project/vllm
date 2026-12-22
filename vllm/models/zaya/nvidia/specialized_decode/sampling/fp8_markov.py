@@ -14,7 +14,7 @@ changes for ZAYA:
 
 * FP8 rows on both sides. `markov_w2` is the head's `fp8_markov_w2` (FP8 rows
   and one FP32 scale per vocabulary entry). `markov_w1` is quantized once at
-  load, row by row, with the same `scaled_fp8_quant` the loop applies to
+  load, row by row, with the same per-token quantizer the loop applies to
   `markov_w1[prev]` on every step (`quantize_markov_w1`): the kernel gathers
   256 FP8 bytes and one scale, so the quantization launch is gone and the
   values multiplied are the loop's own.
@@ -742,17 +742,13 @@ def _persistent_fp8_markov_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def quantize_markov_w1(w1: torch.Tensor, chunk: int = 32768):
-    """`markov_w1` [V, rank] as the FP8 rows and [V] scales `scaled_fp8_quant`
-    gives `markov_w1[token]` (per-token dynamic), so a gather of the table is
-    the loop's quantized embedding."""
-    from vllm import _custom_ops as ops
-
+def quantize_markov_w1(w1: torch.Tensor, quant: torch.nn.Module, chunk: int = 32768):
+    """`markov_w1` [V, rank] as the FP8 rows and [V] scales `quant`, the loop's
+    per-token activation quantizer, gives `markov_w1[token]`, so a gather of the
+    table is the loop's quantized embedding."""
     q, s = [], []
     for i in range(0, w1.shape[0], chunk):
-        xq, xs = ops.scaled_fp8_quant(
-            w1[i : i + chunk].contiguous(), use_per_token_if_dynamic=True
-        )
+        xq, xs = quant(w1[i : i + chunk].contiguous())
         q.append(xq)
         s.append(xs.reshape(-1).float())
     return torch.cat(q).contiguous(), torch.cat(s).contiguous()

@@ -88,6 +88,8 @@ steps:
       dind: false
       device: mi355_dpx
       timeout_in_minutes: 65
+      env:
+        VLLM_ROCM_USE_AITER: "0"
       depends_on:
       - image-build-amd
       commands:

@@ -769,8 +769,7 @@ def test_model_load_and_run(
     dist_init,
     workspace_init,
 ) -> None:
-    if use_rocm_aiter:
-        monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", str(int(use_rocm_aiter)))
 
     kernel_config = KernelConfig(
         linear_backend=linear_backend,

@@ -260,7 +260,7 @@ def test_bias_gemm_matches_in_kernel_dot(num_reqs: int):
 
     head = _head()
     base, prev, idx_mapping, pos, temp, seeds = _inputs(num_reqs, head)
-    w1 = quantize_markov_w1(head.markov_w1.data)
+    w1 = quantize_markov_w1(head.markov_w1.data, head._fp8[1].kernel.quant_fp8)
     w2 = head._fp8[1].rows
     inv_scale = torch.full((num_reqs, N_SPEC), 1 / 0.6, device="cuda")
     out = []
