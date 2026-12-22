@@ -1,15 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""This file contains ops for ViT attention to be compatible with torch.compile
-as there are operations here not supported by torch.compile (for instance,
-`.item()` in flash attention)
-
-Using these ops and wrapping vision blocks with `torch.compile` can speed up
-throughput in vision models by ~5% relative on H100, and improve token
-latencies by ~7% (see qwen2_5_vl for example usage)
-
-To use these ops, you must have a recent version of PyTorch installed (>= 2.4.0)
-"""
+"""Attention backend wrappers for multimodal encoder (ViT) attention."""
 
 from typing import Any
 
@@ -21,10 +12,9 @@ from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
-from vllm.utils.torch_utils import direct_register_custom_op
 
 
-def flash_attn_maxseqlen_wrapper(
+def vit_flash_attn_wrapper(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -54,16 +44,16 @@ def flash_attn_maxseqlen_wrapper(
             0, (batch_size + 1) * q_len, step=q_len, dtype=torch.int32, device=q.device
         )
     if max_seqlen is None:
-        max_seqlen = q_len
+        max_seqlen_int = q_len
     else:
         # `flash_attn_varlen_func` needs a Python int for kernel launch bounds.
         with gpu_sync_allowed():
-            max_seqlen = max_seqlen.item()
+            max_seqlen_int = int(max_seqlen.item())
 
     q, k, v = (einops.rearrange(x, "b s ... -> (b s) ...") for x in [q, k, v])
     supports_out = not current_platform.is_rocm()
     if supports_out:
-        if current_platform.is_cuda() and torch.cuda.is_current_stream_capturing():
+        if current_platform.is_current_stream_capturing():
             # workaround for encoder CUDA-graph replay paddings with NaNs edge case
             kwargs["out"] = torch.zeros(
                 q.shape[0], q.shape[1], v.shape[-1], dtype=q.dtype, device=q.device
@@ -76,8 +66,8 @@ def flash_attn_maxseqlen_wrapper(
         v,
         cu_seqlens_q=cu_seqlens,
         cu_seqlens_k=cu_seqlens,
-        max_seqlen_q=max_seqlen,
-        max_seqlen_k=max_seqlen,
+        max_seqlen_q=max_seqlen_int,
+        max_seqlen_k=max_seqlen_int,
         dropout_p=0.0,
         causal=False,
         softmax_scale=scale,
@@ -87,51 +77,6 @@ def flash_attn_maxseqlen_wrapper(
         output = output.contiguous()
     context_layer = einops.rearrange(output, "(b s) h d -> b s h d", b=batch_size)
     return context_layer
-
-
-def flash_attn_maxseqlen_wrapper_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    batch_size: int,
-    is_rocm_aiter: bool,
-    fa_version: int | None,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return torch.empty_like(q, memory_format=torch.contiguous_format)
-
-
-direct_register_custom_op(
-    op_name="flash_attn_maxseqlen_wrapper",
-    op_func=flash_attn_maxseqlen_wrapper,
-    fake_impl=flash_attn_maxseqlen_wrapper_fake,
-)
-
-
-def vit_flash_attn_wrapper(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    batch_size: int,
-    is_rocm_aiter: bool,
-    fa_version: int | None,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return torch.ops.vllm.flash_attn_maxseqlen_wrapper(
-        q,
-        k,
-        v,
-        batch_size,
-        is_rocm_aiter,
-        fa_version,
-        scale,
-        cu_seqlens,
-        max_seqlen,
-    )
 
 
 def vit_aiter_fp8_attn_wrapper(
@@ -162,7 +107,7 @@ def vit_aiter_fp8_attn_wrapper(
     )
 
 
-def triton_attn_wrapper(
+def vit_triton_attn_wrapper(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -180,11 +125,11 @@ def triton_attn_wrapper(
             0, (batch_size + 1) * q_len, step=q_len, dtype=torch.int32, device=q.device
         )
     if max_seqlen is None:
-        max_seqlen = q_len
+        max_seqlen_int = q_len
     else:
         # `context_attention_fwd` needs a Python int.
         with gpu_sync_allowed():
-            max_seqlen = max_seqlen.item()
+            max_seqlen_int = int(max_seqlen.item())
 
     q, k, v = (einops.rearrange(x, "b s ... -> (b s) ...") for x in [q, k, v])
     output = torch.empty_like(q, memory_format=torch.contiguous_format)
@@ -197,7 +142,7 @@ def triton_attn_wrapper(
         output,
         b_start_loc=cu_seqlens[:-1],
         b_seq_len=sequence_lengths,
-        max_input_len=max_seqlen,
+        max_input_len=max_seqlen_int,
         is_causal=False,
         sliding_window_q=None,
         sliding_window_k=None,
@@ -206,48 +151,6 @@ def triton_attn_wrapper(
 
     context_layer = einops.rearrange(output, "(b s) h d -> b s h d", b=batch_size)
     return context_layer
-
-
-def triton_attn_wrapper_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    batch_size: int,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
-    sequence_lengths: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return torch.empty_like(q, memory_format=torch.contiguous_format)
-
-
-direct_register_custom_op(
-    op_name="triton_attn_wrapper",
-    op_func=triton_attn_wrapper,
-    fake_impl=triton_attn_wrapper_fake,
-)
-
-
-def vit_triton_attn_wrapper(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    batch_size: int,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
-    sequence_lengths: torch.Tensor | None = None,
-) -> torch.Tensor:
-    return torch.ops.vllm.triton_attn_wrapper(
-        q,
-        k,
-        v,
-        batch_size,
-        scale,
-        cu_seqlens,
-        max_seqlen,
-        sequence_lengths,
-    )
 
 
 def apply_sdpa(
@@ -276,9 +179,7 @@ def apply_sdpa(
     return output
 
 
-# TODO: Once we have a torch 2.10, we can use tensor slices
-# so we won't need to wrap this in custom ops
-def torch_sdpa_wrapper(
+def vit_torch_sdpa_wrapper(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -311,38 +212,7 @@ def torch_sdpa_wrapper(
     return context_layer
 
 
-def torch_sdpa_wrapper_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    enable_gqa: bool = False,
-) -> torch.Tensor:
-    return torch.empty_like(q, memory_format=torch.contiguous_format)
-
-
-direct_register_custom_op(
-    op_name="torch_sdpa_wrapper",
-    op_func=torch_sdpa_wrapper,
-    fake_impl=torch_sdpa_wrapper_fake,
-)
-
-
-def vit_torch_sdpa_wrapper(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    scale: float | None = None,
-    cu_seqlens: torch.Tensor | None = None,
-    enable_gqa: bool = False,
-) -> torch.Tensor:
-    return torch.ops.vllm.torch_sdpa_wrapper(
-        q, k, v, scale, cu_seqlens, enable_gqa=enable_gqa
-    )
-
-
-def flashinfer_wrapper(
+def vit_flashinfer_wrapper(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -379,7 +249,7 @@ def flashinfer_wrapper(
     # `cudnn_batch_prefill_with_kv_cache` needs Python ints for the
     # max-token-per-seq bounds.
     with gpu_sync_allowed():
-        max_seqlen = max_seqlen.item()
+        max_seqlen_int = int(max_seqlen.item())
 
     output_buffer = torch.empty_like(
         q,
@@ -392,8 +262,8 @@ def flashinfer_wrapper(
         v,
         scale,
         workspace_buffer,
-        max_token_per_sequence=max_seqlen,
-        max_sequence_kv=max_seqlen,
+        max_token_per_sequence=max_seqlen_int,
+        max_sequence_kv=max_seqlen_int,
         actual_seq_lens_q=sequence_lengths,
         actual_seq_lens_kv=sequence_lengths,
         causal=False,
@@ -413,61 +283,3 @@ def flashinfer_wrapper(
         output = einops.rearrange(output, "(b s) h d -> b s h d", b=reshape_batch_size)
 
     return output
-
-
-def vit_flashinfer_wrapper_fake(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    scale: float,
-    workspace_buffer: torch.Tensor,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
-    sequence_lengths: torch.Tensor | None = None,
-    q_scale: torch.Tensor | None = None,
-    k_scale: torch.Tensor | None = None,
-    v_scale: torch.Tensor | None = None,
-    o_data_type: torch.dtype | None = None,
-) -> torch.Tensor:
-    return torch.empty_like(
-        q,
-        dtype=o_data_type,
-        memory_format=torch.contiguous_format,
-    )
-
-
-direct_register_custom_op(
-    op_name="flashinfer_wrapper",
-    op_func=flashinfer_wrapper,
-    fake_impl=vit_flashinfer_wrapper_fake,
-)
-
-
-def vit_flashinfer_wrapper(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    scale: float,
-    workspace_buffer: torch.Tensor,
-    cu_seqlens: torch.Tensor | None = None,
-    max_seqlen: torch.Tensor | None = None,
-    sequence_lengths: torch.Tensor | None = None,
-    q_scale: torch.Tensor | None = None,
-    k_scale: torch.Tensor | None = None,
-    v_scale: torch.Tensor | None = None,
-    o_data_type: torch.dtype | None = None,
-) -> torch.Tensor:
-    return torch.ops.vllm.flashinfer_wrapper(
-        q,
-        k,
-        v,
-        scale,
-        workspace_buffer,
-        cu_seqlens,
-        max_seqlen,
-        sequence_lengths,
-        q_scale,
-        k_scale,
-        v_scale,
-        o_data_type,
-    )
