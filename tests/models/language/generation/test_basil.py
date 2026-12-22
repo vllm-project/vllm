@@ -319,7 +319,8 @@ def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits):
 def test_lossless_mode_config(mode, backend, max_num_seqs):
     """Lossless runs eight 32-token canvases per pass on TRITON_ATTN, whatever
     backend was asked for, and runs at most the requests whose canvases fit in
-    one step: fewer by default, an error if more were asked for."""
+    one step: fewer by default, an error if more were asked for. Stepwise also
+    compiles for exactly one request's pass."""
     from vllm.config import ModelConfig, SchedulerConfig, VllmConfig
     from vllm.config.attention import AttentionConfig
     from vllm.config.diffusion import DiffusionConfig
@@ -350,6 +351,8 @@ def test_lossless_mode_config(mode, backend, max_num_seqs):
     assert isinstance(options, BasilDiffusionOptions) and options.mode == mode
     assert config.attention_config.backend == AttentionBackendEnum.TRITON_ATTN
     assert config.scheduler_config.max_num_seqs == (max_num_seqs or 2048 // width)
+    compile_sizes = config.compilation_config.compile_sizes or []
+    assert compile_sizes == ([32] if mode == "stepwise" else [])
 
 
 @pytest.mark.parametrize(

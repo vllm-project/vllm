@@ -1127,6 +1127,12 @@ class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
             )
         diffusion_config.canvas_length = width
 
+        # The reference also compiles for the exact size of one request's pass.
+        # It does not speed up lossless passes.
+        compilation_config = vllm_config.compilation_config
+        if compilation_config.compile_sizes is None and not lossless:
+            compilation_config.compile_sizes = [width]
+
         attention_config = vllm_config.attention_config
         if lossless:
             backend = attention_config.backend
