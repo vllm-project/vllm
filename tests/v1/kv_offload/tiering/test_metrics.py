@@ -36,7 +36,7 @@ def create_promotion_job(
 ) -> TieringTransferJob:
     """Build a TieringTransferJob that materializes to the given chunk ids."""
 
-    def primary_alloc_fn(keys, ctx):
+    def primary_alloc_fn(keys, _positions, ctx):
         tracker.on_promotion_allocated(tier_idx, len(chunk_ids))
         return (list(keys), np.array(chunk_ids, dtype=np.int32))
 
@@ -345,13 +345,14 @@ def test_tiering_metrics_tracker_records_promotion_latency_histogram(monkeypatch
     promotion_job.transfer_job.materialize()
     clock += 1.5
     tracker.on_job_finished(
-        promotion_job, JobResult(job_id=0, success=True, transfer_time=0.42)
+        promotion_job,
+        JobResult(job_id=0, success=True, transfer_time=0.42, finished_at=clock - 0.5),
     )
 
     stats = tracker.take_stats()
     assert stats is not None
     observations = stats.data["data"][TieringOffloadingMetrics.PROMOTION_LATENCY]
-    assert observations == {("2:p2p", "success"): [1.5]}
+    assert observations == {("2:p2p", "success"): [1.0]}
 
     cascade_job = JobMetadata(create_cascade_job(1, to_keys([2]), [2]), 1)
     tracker.on_job_registered(cascade_job)
@@ -519,3 +520,19 @@ def test_tiering_metrics_tracker_flush_into_merges_and_resets_counters():
     assert TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED not in next_values
     assert TieringOffloadingMetrics.CHUNK_QUERIES not in next_values
     assert TieringOffloadingMetrics.ACTIVE_CASCADE_JOBS in next_values
+
+    # Off-step refresh lookups (record_sync=False) still flush chunk/delay
+    # metrics even when keys_queried == 0, and record_tier_ready writes
+    # directly into the provided stats target.
+    k2 = to_keys([12])[0]
+    tracker.on_lookup_tier(
+        _CTX.req_id, k2, 1, LookupResult.HIT, 0.05, now=11.0, record_sync=False
+    )
+    refresh_stats = OffloadingConnectorStats()
+    tracker.record_tier_ready([SimpleNamespace(is_ready=lambda: True)], refresh_stats)  # type: ignore[list-item]
+    tracker.flush_into(refresh_stats)
+    refresh_values = refresh_stats.data["data"]
+    assert TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED not in refresh_values
+    assert refresh_values[TieringOffloadingMetrics.CHUNK_QUERIES][("1:fs",)] == 1
+    assert refresh_values[TieringOffloadingMetrics.CHUNK_HITS][("1:fs",)] == 1
+    assert refresh_values[TieringOffloadingMetrics.TIER_READY][("1:fs",)] == 1

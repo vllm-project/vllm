@@ -54,6 +54,7 @@ class _ConnectorMetricName:
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
     DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
+    READY = "vllm:kv_offload_ready"
 
 
 class _TransferType:
@@ -137,6 +138,12 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 1,
                 5,
                 10,
+            ),
+        ),
+        _ConnectorMetricName.READY: OffloadingGaugeMetadata(
+            documentation=(
+                "1 once the connector looks up and stores KV, else 0. Under "
+                "async_init it reads 0 until every worker has finished its setup."
             ),
         ),
         _ConnectorMetricName.ALLOCATION_FAILURE: OffloadingCounterMetadata(

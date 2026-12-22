@@ -361,6 +361,19 @@ class TieringMetricsTracker:
                 for labelvalues, value in label_values.items()
             }
 
+    def record_tier_ready(
+        self,
+        tiers: list[SecondaryTierManager],
+        stats: OffloadingConnectorStats | None = None,
+    ) -> None:
+        target = self._stats if stats is None else stats
+        for i, tier in enumerate(tiers):
+            target.set_gauge(
+                TieringOffloadingMetrics.TIER_READY,
+                int(tier.is_ready()),
+                labelvalues=self.tier_label(i),
+            )
+
     def flush_into(self, stats: OffloadingConnectorStats) -> None:
         """Write active gauges and accumulated stats directly into `stats`."""
         self._observe_active_transfer_stats(stats)
@@ -434,7 +447,8 @@ class TieringMetricsTracker:
         """
         self._stats.observe_histogram(
             TieringOffloadingMetrics.PROMOTION_LATENCY,
-            time.monotonic() - job_metadata.transfer_job.submit_time,
+            (time.monotonic() if result.finished_at is None else result.finished_at)
+            - job_metadata.transfer_job.submit_time,
             (
                 *self.tier_label(job_metadata.tier_idx),
                 "success" if result.success else "failure",
