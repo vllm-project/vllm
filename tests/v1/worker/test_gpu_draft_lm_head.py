@@ -19,6 +19,7 @@ from vllm.model_executor.model_loader.reload import (
     initialize_layerwise_reload,
     record_metadata_for_reloading,
 )
+from vllm.model_executor.model_loader.weight_checksum import compute_tensor_digests
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
 from vllm.v1.worker.gpu_worker import Worker
@@ -199,6 +200,59 @@ def test_draft_weight_update_refreshes_copy(
     expected = _tensors(_copy(head, "fp8_per_channel"))
     for name, tensor in _tensors(drafter.lm_head).items():
         assert torch.equal(tensor, expected[name]), name
+
+
+@requires_cuda
+@pytest.mark.parametrize("quantization", ["fp8_per_channel", NVFP4])
+def test_draft_reset_recovers_quantized_head_without_loading_source(
+    default_vllm_config, dist_init, monkeypatch, quantization
+):
+    """A draft reset zeroes the head copy; a draft update without lm_head
+    re-derives it from the untouched target head."""
+    target, drafter = torch.nn.Module(), torch.nn.Module()
+    target.lm_head = _target_head(monkeypatch)
+    drafter.private = torch.nn.Linear(1, 1, bias=False, device="cuda")
+    torch.nn.init.ones_(drafter.private.weight)
+    record_metadata_for_reloading(target)
+    record_metadata_for_reloading(drafter)
+    drafter.lm_head = draft_head = _copy(target.lm_head, quantization)
+    ptrs = {name: t.data_ptr() for name, t in _tensors(draft_head).items()}
+    target_before, draft_before = (
+        compute_tensor_digests(target),
+        compute_tensor_digests(drafter),
+    )
+    private_weight = drafter.private.weight.detach().clone()
+
+    worker = _draft_update_worker(
+        default_vllm_config,
+        drafter,
+        start_weight_update=lambda: initialize_layerwise_reload(drafter),
+        update_weights=lambda _: drafter.private.weight.weight_loader(
+            drafter.private.weight, private_weight
+        ),
+        finish_weight_update=lambda: finalize_layerwise_reload(drafter, None),
+    )
+    worker.speculative_config = SimpleNamespace(
+        draft_model_config=object(), prefill_context_kv_only=False
+    )
+    worker.model_runner = SimpleNamespace(
+        get_model=lambda: target, get_draft_model=lambda: drafter
+    )
+    worker.reset_weights("draft")
+    assert (
+        compute_tensor_digests(drafter)["lm_head.weight"]
+        != draft_before["lm_head.weight"]
+    )
+    assert compute_tensor_digests(target) == target_before
+
+    worker.start_draft_weight_update()
+    worker.update_weights({})
+    worker.finish_weight_update()
+
+    assert drafter.lm_head is draft_head
+    assert compute_tensor_digests(target) == target_before
+    assert compute_tensor_digests(drafter) == draft_before
+    assert {name: t.data_ptr() for name, t in _tensors(draft_head).items()} == ptrs
 
 
 @requires_cuda

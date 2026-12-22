@@ -3,6 +3,7 @@
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.humming import (
     convert_linear_layer_to_humming_standard,
     humming_executed_input_quant_key,
@@ -109,7 +110,7 @@ class HummingMxFp4LinearKernel(MxFp4LinearKernel):
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.humming(x, skip_bias_add=bias is None)
