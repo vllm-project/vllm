@@ -45,6 +45,7 @@ from ..configs import ErgoConfig
 from .akr_glue import (
     ROUTES,
     check_package,
+    pcie_only_gfx950,
     prepared,
     replicated_vocab_table_enabled,
 )
@@ -290,12 +291,15 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
     def _prepare_packing(self) -> None:
         """On gfx950 without xGMI (MI350P) the FFN boundaries' stock path
         all-reduces the routed and shared partials of a step in one call."""
-        from .akr_glue import pcie_only_gfx950
-
         boundaries = [m.ffn_boundary for m in self.layers if m.ffn_boundary]
         if boundaries and pcie_only_gfx950(get_tp_group()):
             for boundary in boundaries:
                 boundary.packed_max_rows = PACKED_MAX_ROWS
+            logger.info_once(
+                "Ergo FFN boundary: one all-reduce for both expert partials up to "
+                "%d rows (gfx950 without xGMI)",
+                PACKED_MAX_ROWS,
+            )
 
     def _prepare_boundaries(self) -> None:
         layers = [m for m in self.layers if m.attn_boundary or m.ffn_boundary]

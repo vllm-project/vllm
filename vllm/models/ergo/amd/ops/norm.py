@@ -15,9 +15,9 @@ from ..akr_glue import step_rows
 
 # The largest step whose routed and shared expert partials the stock boundary
 # all-reduces in one call on gfx950 without xGMI (MI350P), where decode-size
-# all-reduces over PCIe are latency-bound; for prefill-size ones the
-# concatenation costs more than the launch it saves.
-PACKED_MAX_ROWS = 4096
+# all-reduces over PCIe are latency-bound; for larger ones the concatenation
+# costs more than the launch it saves.
+PACKED_MAX_ROWS = 1024
 
 
 @triton.jit
