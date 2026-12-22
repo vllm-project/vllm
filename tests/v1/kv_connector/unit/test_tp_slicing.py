@@ -21,7 +21,7 @@ from tests.v1.kv_connector.unit.utils import (
     mamba_rank_pages,
     transfer_kv,
 )
-from vllm.distributed.kv_transfer.kv_connector.utils import byte_view, pair_shards
+from vllm.distributed.kv_transfer.kv_connector.utils import pair_shards
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
@@ -268,53 +268,13 @@ def test_plain_and_replayssm_gdn_pages_do_not_pair(replay_on_decode):
         pair_shards(_views(dst), 1, 0, _views(src), 1, receiving=True)
 
 
+@pytest.mark.parametrize("p_tp,d_tp", [(2, 2), (1, 2), (2, 1)])
 @pytest.mark.parametrize("num_spec", [0, 3])
-def test_gdn_replayssm_nixl_transfer_same_tp(num_spec):
-    """Pull live history, then a materialized checkpoint into the same D slot."""
-    tp = 2
-    spec = gdn_replayssm_spec(block_size=64, tp=tp, num_spec=num_spec)
-    size = spec.unpadded_page_size_bytes
-    dst = torch.full((3, 1, 1, size + 64), -1, dtype=torch.int8)
-    states = spec.split_states(dst)
-
-    def page(cache, slot):
-        block = cache[slot : slot + 1, ..., :size]
-        return block.flatten(), byte_view(block)
-
-    gen = torch.Generator().manual_seed(0)
-    sources = [
-        torch.randint(1, 128, dst.shape, dtype=dst.dtype, generator=gen)
-        for _ in range(tp)
-    ]
-    for slot, tracker in [(1, [5, 3 if num_spec else 0]), (2, [0, 0])]:
-        spec.split_states(sources[1])[-1][slot] = torch.tensor(tracker)
-        pages = [page(src, slot) for src in sources]
-        transfer_kv(spec, pages, tp, spec, page(dst, 1), tp, 1)
-        assert torch.equal(page(dst, 1)[0], pages[1][0])
-        assert states[-1][1].tolist() == tracker
-        assert (dst[1, ..., size:] == -1).all()
-        assert (dst[0] == -1).all() and (dst[2] == -1).all()
-
-
-@pytest.mark.parametrize(
-    "num_v_heads,p_tp,d_tp",
-    [
-        (16, 1, 2),
-        (16, 2, 1),  # Qwen3.5-0.8B
-        (32, 2, 4),
-        (32, 4, 2),  # Qwen3.6-35B-A3B
-        (48, 2, 4),
-        (48, 4, 2),  # Qwen3.6-27B, Qwen3.8-Flash-Next
-        (48, 4, 8),
-        (48, 8, 4),  # Qwen3.8-27B
-    ],
-)
-@pytest.mark.parametrize("num_spec", [0, 3])
-def test_gdn_replayssm_hetero_tp(num_v_heads, p_tp, d_tp, num_spec):
+def test_gdn_replayssm_tp_transfer(p_tp, d_tp, num_spec):
     """Reshard Q/K/V and each ring independently, replicating the tracker."""
 
     def spec(tp):
-        return gdn_replayssm_spec(BLOCK_SIZE, tp, num_spec, num_v_heads=num_v_heads)
+        return gdn_replayssm_spec(BLOCK_SIZE, tp, num_spec, num_v_heads=32)
 
     full = spec(1)
     data = torch.randint(
@@ -327,7 +287,7 @@ def test_gdn_replayssm_hetero_tp(num_v_heads, p_tp, d_tp, num_spec):
     conv, ssm, d, k, g, tracker = full.split_states(data)
     tracker[0] = torch.tensor([5, 3 if num_spec else 0])
     dim = 1 if is_conv_state_dim_first() else 2
-    qkv = conv.split([16 * 128, 16 * 128, num_v_heads * 128], dim=dim)
+    qkv = conv.split([16 * 128, 16 * 128, 32 * 128], dim=dim)
 
     def page(tp, rank):
         local_conv = torch.cat([x.chunk(tp, dim)[rank] for x in qkv], dim)

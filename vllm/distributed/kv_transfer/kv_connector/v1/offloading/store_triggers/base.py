@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import ClassVar, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+    CachedBlockIds,
     ReqId,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
@@ -35,7 +36,8 @@ class StoreJobSink(Protocol):
 
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         drain: bool = False,
@@ -44,6 +46,7 @@ class StoreJobSink(Protocol):
 
         Args:
             keys: the chunks to store.
+            positions: each key's end-token position.
             req_context: per-request context.
             drain: whether this offer continues a finished request's tail.
 
@@ -54,6 +57,12 @@ class StoreJobSink(Protocol):
     def transfers_completed(self) -> bool:
         """Whether a transfer completed since the previous pass while a drain
         was pending, so the tier may have room the previous pass did not."""
+        ...
+
+    @property
+    def may_free_room(self) -> bool:
+        """Whether a transfer or manager work is pending, so the tier may gain
+        room for a declined drain."""
         ...
 
     def record_allocation_failure(self) -> None:
@@ -67,14 +76,14 @@ class StoreJobSink(Protocol):
     def add_job(
         self,
         req_id: ReqId,
-        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         src_spec: GPULoadStoreSpec,
         dst_spec: LoadStoreSpec,
         *,
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
     ) -> None:
-        """Make a store job, and let the scheduler track it."""
+        """Track the accepted keys and their positions in transfer order."""
         ...
 
 
@@ -137,6 +146,15 @@ class StoreTriggerHandler(ABC):
 
     def reset(self) -> None:
         """Called when the scheduler resets the cache, after it clears the jobs."""
+        return
+
+    def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
+        """Called once the scheduler's KV cache manager exists.
+
+        Args:
+            cached_block_ids: the scheduler's lookup of cached blocks by hash.
+
+        """
         return
 
     @abstractmethod

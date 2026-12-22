@@ -58,6 +58,11 @@ Read the relevant guide before changing code in its area. If it conflicts with t
 - **Tests (`tests/`)**: [`tests/AGENTS.md`](tests/AGENTS.md)
 - **Rust frontend (`rust/`)**: [`rust/AGENTS.md`](rust/AGENTS.md); Rust benchmark client: [`rust/src/bench/AGENTS.md`](rust/src/bench/AGENTS.md)
 - **C++/CUDA kernels (`csrc/`)**: [`csrc/AGENTS.md`](csrc/AGENTS.md)
+- **CUDA architecture selection** — Before changing architecture selection, kernel targets or `-gencode`
+  flags, you must read [`cmake/cuda_archs.cmake`](cmake/cuda_archs.cmake) and check the
+  shared architecture lists. Reuse or compose existing lists whenever they
+  match the kernel's requirements. Justify any new target or compiler version
+  with a specific instruction, dependency, or verified build constraint.
 - **KV offload core (`vllm/v1/kv_offload/`)**: [`vllm/v1/kv_offload/AGENTS.md`](vllm/v1/kv_offload/AGENTS.md)
 - **Offloading connector (`vllm/distributed/kv_transfer/kv_connector/v1/offloading/`, `vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py`)**: [`vllm/distributed/kv_transfer/kv_connector/v1/offloading/AGENTS.md`](vllm/distributed/kv_transfer/kv_connector/v1/offloading/AGENTS.md)
 - **Output parsing**: [`vllm/parser/`](vllm/parser/AGENTS.md), [`vllm/reasoning/`](vllm/reasoning/AGENTS.md), [`vllm/tool_parsers/`](vllm/tool_parsers/AGENTS.md)
