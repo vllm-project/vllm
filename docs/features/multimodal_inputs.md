@@ -30,6 +30,21 @@ this checkpoint. For Python text-only inference, set
 `limit_mm_per_prompt={"image": 0, "video": 0}` in `LLM`, or pass
 `--limit-mm-per-prompt '{"image": 0, "video": 0}'` to `vllm serve`.
 
+On two NVIDIA B300 GPUs, use the native FP8 checkpoint and explicitly select
+specialized decode with TP2. For text-only serving, use the following command.
+
+```bash
+vllm serve zai-org/GLM-5.3-Flash \
+  --tensor-parallel-size 2 \
+  --kv-cache-dtype fp8 \
+  --limit-mm-per-prompt '{"image": 0, "video": 0}' \
+  --additional-config '{"decode_backend":"latency_specialized"}'
+```
+
+The TP2 path uses the fused all-reduce and mHC boundary and specialized
+attention stages for eligible decode CUDA graphs. MoE uses the standard
+kernels for TP2 expert shards.
+
 ## Offline Inference
 
 To input multi-modal data, follow this schema in [vllm.inputs.PromptType][]:

@@ -70,6 +70,10 @@ _SM90_OVERRIDES = {
 }
 
 
+# Specialized MoE kernels use the narrower TP4 and TP8 expert shards.
+_BLACKWELL_TP2_OVERRIDES = dict.fromkeys(("moe", "router", "shared_expert"), "")
+
+
 def _kda_restrictions(vllm_config) -> list[str]:
     import torch
 
@@ -97,10 +101,13 @@ def unsupported_platform(vllm_config, overrides: dict[str, str]) -> list[str]:
     from vllm.utils.import_utils import has_tilelang
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
+    tp = vllm_config.parallel_config.tensor_parallel_size
     if current_platform.is_cuda():
         moe_choices = set(batch_table(overrides.get("moe", "")).values())
         if current_platform.is_device_capability_family(90):
             reasons = []
+            if tp == 2:
+                reasons.append("TP2 on Hopper")
             if moe_choices - {"grouped"}:
                 reasons.append("Hopper MoE choices other than grouped")
             if not has_tilelang():
@@ -111,6 +118,10 @@ def unsupported_platform(vllm_config, overrides: dict[str, str]) -> list[str]:
             attention = vllm_config.attention_config
             backend = attention.backend_per_kind.get("mla_attention", attention.backend)
             checks = (
+                (
+                    tp == 2 and any(overrides.get(s) for s in _BLACKWELL_TP2_OVERRIDES),
+                    "specialized MoE stages at TP2",
+                ),
                 (
                     bool(moe_choices - {"per_route", "grouped"}),
                     "Blackwell MoE choices other than per_route or grouped",
@@ -160,7 +171,10 @@ def platform_policy(
     from vllm.platforms import current_platform
 
     if not current_platform.is_device_capability_family(90):
-        if vllm_config.parallel_config.tensor_parallel_size == 8:
+        tp = vllm_config.parallel_config.tensor_parallel_size
+        if tp == 2:
+            return _BLACKWELL_TP2_OVERRIDES | overrides
+        if tp == 8:
             return {"moe": "1-10:per_route,11-64:grouped"} | overrides
         return overrides
     policy = _SM90_OVERRIDES | overrides
