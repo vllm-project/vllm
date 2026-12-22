@@ -96,12 +96,19 @@ def is_nixl_available() -> bool:
     return pkg in sys.modules or importlib.util.find_spec(pkg) is not None
 
 
-def get_nixl_version() -> str | None:
-    """Version of the platform's installed NIXL package, or None if unknown."""
-    from importlib.metadata import packages_distributions, version
+def _get_nixl_distribution() -> str | None:
+    from importlib.metadata import packages_distributions
 
     dists = packages_distributions().get(_get_nixl_package_name())
-    return version(dists[0]) if dists else None
+    return dists[0] if dists else None
+
+
+def get_nixl_version() -> str | None:
+    """Version of the platform's installed NIXL package, or None if unknown."""
+    from importlib.metadata import version
+
+    dist = _get_nixl_distribution()
+    return version(dist) if dist else None
 
 
 @functools.cache
@@ -112,7 +119,8 @@ def check_nixl_version(min_version: str) -> None:
     installed = get_nixl_version()
     if installed is not None and Version(installed) < Version(min_version):
         raise RuntimeError(
-            f"NIXL >= {min_version} is required, but {installed} is installed"
+            f"NIXL >= {min_version} is required, but "
+            f"{_get_nixl_distribution()}=={installed} is installed"
         )
 
 

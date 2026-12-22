@@ -42,6 +42,10 @@ class FileOp:
     file_offset: int
 
 
+class AbandonedIOError(RuntimeError):
+    """The backend gave up on I/O that may still use the job's device memory."""
+
+
 def new_temp_path(path: str) -> str | None:
     """Return a unique temp path to store the file `path` through, or None if
     `path` exists: file names are content hashes, so it holds the block."""
@@ -99,6 +103,7 @@ class _Transfer:
     completions: list[IOCompletion]
     num_bytes: int
     start_time: float
+    is_store: bool
 
 
 class FSOffloadingWorker(OffloadingWorker):
@@ -131,9 +136,19 @@ class FSOffloadingWorker(OffloadingWorker):
 
     def make_compute_wait(self, job_ids: set[int]) -> None:
         """The I/O runs on host threads, so the host waits out the copies."""
-        for completion in self._completions(job_ids):
-            with contextlib.suppress(Exception):
-                completion.result()  # get_finished() reports the failure.
+        for job_id in job_ids:
+            if (transfer := self._transfers.get(job_id)) is None:
+                continue
+            for completion in transfer.completions:
+                try:
+                    completion.result()
+                except AbandonedIOError:
+                    # A load may still write the KV cache: never compute after
+                    # it. A store only loses cache data.
+                    if not transfer.is_store:
+                        raise
+                except Exception:
+                    pass  # get_finished() reports the failure.
 
     @abstractmethod
     def submit_io(
@@ -175,6 +190,7 @@ class FSOffloadingWorker(OffloadingWorker):
             completions=completions,
             num_bytes=num_bytes,
             start_time=time.perf_counter(),
+            is_store=True,
         )
         return True
 
@@ -194,6 +210,7 @@ class FSOffloadingWorker(OffloadingWorker):
             completions=completions,
             num_bytes=num_bytes,
             start_time=time.perf_counter(),
+            is_store=False,
         )
         return True
 
@@ -202,13 +219,14 @@ class FSOffloadingWorker(OffloadingWorker):
         finished_ids: list[int] = []
         for job_id, t in self._transfers.items():
             if all(c.done() for c in t.completions):
-                success = True
+                success, fatal = True, False
                 for c in t.completions:
                     try:
                         c.result()
-                    except Exception:
+                    except Exception as e:
                         logger.exception("I/O failed for job %d", job_id)
                         success = False
+                        fatal |= isinstance(e, AbandonedIOError)
                 elapsed = time.perf_counter() - t.start_time
                 results.append(
                     TransferResult(
@@ -216,6 +234,7 @@ class FSOffloadingWorker(OffloadingWorker):
                         success=success,
                         transfer_size=t.num_bytes,
                         transfer_time=elapsed,
+                        fatal=fatal,
                     )
                 )
                 finished_ids.append(job_id)

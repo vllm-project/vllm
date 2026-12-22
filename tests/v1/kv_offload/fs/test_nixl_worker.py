@@ -29,8 +29,9 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
+from vllm.v1.kv_offload.fs.nixl import worker as nixl_worker
 from vllm.v1.kv_offload.fs.nixl.worker import NIXLOffloadingWorker
-from vllm.v1.kv_offload.fs.worker import FileOp
+from vllm.v1.kv_offload.fs.worker import AbandonedIOError, FileOp
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 pytestmark = [
@@ -188,6 +189,8 @@ class FakeNixlAgent:
         return "DONE"
 
     def release_xfer_handle(self, xfer: FakeXfer) -> None:
+        if self.fail == "release":
+            raise RuntimeError("NIXL_ERR_BACKEND")
         xfer.releases += 1
         if xfer in self.live:
             assert xfer.done, "released an in-flight transfer"
@@ -395,6 +398,36 @@ def test_init_failure_raises_and_releases_everything(
 
     assert nixl.regs == [] and nixl.live == [] and not _dispatcher_alive()
     assert _open_fds() == fds and _files_under(tmp_path) == []
+
+
+def test_hung_probe_fails_init_and_keeps_what_it_uses(
+    nixl, mapper, kv_caches, tmp_path, monkeypatch
+):
+    """A probe transfer that never finishes fails init instead of hanging it,
+    and leaves the KV cache registered while the transfer may still use it."""
+    monkeypatch.setattr(nixl_worker, "_PROBE_TIMEOUT_S", 0.1)
+    workers: list[NIXLOffloadingWorker] = []
+    probe = NIXLOffloadingWorker._probe
+
+    def record(self, *args) -> None:
+        workers.append(self)
+        probe(self, *args)
+
+    monkeypatch.setattr(NIXLOffloadingWorker, "_probe", record)
+    nixl.hold = True
+
+    try:
+        with pytest.raises(TimeoutError, match="did not finish"):
+            _make_worker(mapper, kv_caches, tmp_path)
+        _wait_until(lambda: len(nixl.live) == 1)
+        assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"]
+    finally:
+        nixl.hold = False
+        nixl.complete()
+        for w in workers:
+            w.shutdown_dispatch()
+            w.shutdown_backend()
+    assert nixl.regs == [] and nixl.violations == [] and not _dispatcher_alive()
 
 
 def test_missing_nixl_raises(monkeypatch, mapper, kv_caches, tmp_path):
@@ -625,6 +658,26 @@ def test_shutdown_drains_in_flight_transfers(nixl, make_worker, kv_caches, tmp_p
     assert not _dispatcher_alive()
 
 
+def test_unreleasable_transfer_is_abandoned_and_keeps_the_kv_cache(
+    nixl, make_worker, kv_caches, tmp_path
+):
+    """A transfer NIXL cannot release may still be in flight, so its job is
+    abandoned (fatal) and the KV cache stays registered after shutdown."""
+    w = make_worker(kv_caches)
+    path = str(tmp_path / "a.bin")
+    ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
+    (store,) = _submit(w, [(path, ops)], True)
+    assert store.result(timeout=_TIMEOUT_S) is None
+    nixl.fail = "release"
+
+    (load,) = _submit(w, [(path, ops)], False)
+
+    with pytest.raises(AbandonedIOError, match="could not be released"):
+        load.result(timeout=_TIMEOUT_S)
+    w.shutdown()
+    assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"]
+
+
 class _DispatcherBug(BaseException):
     pass
 
@@ -660,7 +713,8 @@ def test_dispatcher_failure_while_polling_keeps_finished_transfers(
     nixl, make_worker, kv_caches, tmp_path
 ):
     """If the dispatcher dies while polling, transfers it already finished in
-    that pass keep their result and are not polled or released again."""
+    that pass keep their result and are not polled or released again. One it
+    can no longer poll is abandoned, which makes its job fatal."""
     w = make_worker(kv_caches)
     nixl.hold = True
     ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
@@ -678,6 +732,6 @@ def test_dispatcher_failure_while_polling_keeps_finished_transfers(
     nixl.complete(xfer_a)
 
     assert first.result(timeout=_TIMEOUT_S) is None
-    with pytest.raises(RuntimeError, match="dispatcher failed"):
+    with pytest.raises(AbandonedIOError, match="dispatcher failed"):
         second.result(timeout=_TIMEOUT_S)
     assert xfer_a.releases == 1 and xfer_b.releases == 0

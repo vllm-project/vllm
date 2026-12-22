@@ -12,7 +12,9 @@ import pytest
 from vllm.v1.kv_offload.base import DevicePointers, make_offload_key
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs import worker as fs_worker
+from vllm.v1.kv_offload.fs.common import FSLoadStoreSpec
 from vllm.v1.kv_offload.fs.worker import (
+    AbandonedIOError,
     FileOp,
     FSOffloadingWorker,
     ThreadPoolFSWorker,
@@ -137,6 +139,43 @@ def test_offset_spanning_two_files(monkeypatch):
     assert len(ops1) == 2
     assert ops1[0].file_offset == 0 * block_size
     assert ops1[1].file_offset == 1 * block_size
+
+
+class _FailedCompletion(_DoneCompletion):
+    def __init__(self, error: Exception):
+        self.error = error
+
+    def result(self, timeout=None) -> None:
+        raise self.error
+
+
+@pytest.mark.parametrize("is_store", [False, True])
+@pytest.mark.parametrize("abandoned", [False, True])
+def test_only_abandoned_io_is_fatal(monkeypatch, abandoned, is_store):
+    """I/O the backend abandoned may still use the KV cache, so its job is
+    reported fatal, and compute never runs after an abandoned load, which may
+    still write it. Other failures are not fatal."""
+    import torch
+
+    monkeypatch.setattr(torch, "Event", lambda: MagicMock(record=MagicMock()))
+    error = AbandonedIOError("gave up") if abandoned else OSError("failed")
+    worker = RecordingFSWorker(blocks_per_file=1)
+    worker.submit_io = lambda file_ops, *_: [_FailedCompletion(error) for _ in file_ops]
+    device_ptrs = _make_device_ptrs(
+        n_blocks=1, n_data_refs=1, block_size=64, block_indices=(0,)
+    )
+    if is_store:
+        worker.submit_store(1, device_ptrs, FSLoadStoreSpec(_keys(1)))
+    else:
+        worker.submit_load(1, FSLoadStoreSpec(_keys(1)), device_ptrs)
+
+    if abandoned and not is_store:
+        with pytest.raises(AbandonedIOError):
+            worker.make_compute_wait({1})
+    else:
+        worker.make_compute_wait({1})
+    [result] = worker.get_finished()
+    assert not result.success and result.fatal is abandoned
 
 
 _OP = FileOp(device_ptr=0, size_bytes=4, file_offset=4)
