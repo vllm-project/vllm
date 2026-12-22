@@ -1992,6 +1992,46 @@ mod tests {
         );
     }
 
+    /// Raw media at caller-expanded placeholders takes a media permit too.
+    #[tokio::test]
+    async fn media_at_placeholder_waits_for_a_media_permit() {
+        let info = qwen3_vl_info();
+        let mut token_ids = vec![QWEN3_IMAGE_PAD_ID];
+        let expanded = info
+            .prepare_multimodal(
+                vec![png_640x480()],
+                &mut token_ids,
+                ModelDtype::Float32,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let processor = ChatRequestProcessor::new(
+            Arc::new(MmTestBackend { info }),
+            Some(ModelDtype::Float32),
+            Some(4096),
+        )
+        .with_media_concurrency(std::num::NonZeroUsize::MIN);
+        let media = MultimodalInput {
+            raw_at_placeholders: vec![RawMediaAtPlaceholder {
+                part: png_640x480(),
+                placeholder: expanded[0].mm_position.clone(),
+                expected_mm_hash: None,
+            }],
+            ..Default::default()
+        };
+
+        let held = processor.media_permits.acquire().await.unwrap();
+        let mut prepare = std::pin::pin!(processor.prepare_media(media, &mut token_ids, None));
+        // As above, a bounded wait stands in for a completion signal.
+        let wait = tokio::time::timeout(std::time::Duration::from_millis(200), &mut prepare);
+        assert!(wait.await.is_err(), "media prepared without a permit");
+        drop(held);
+        let features = prepare.await.expect("media preparation should succeed");
+        assert_eq!(features, Some(expanded));
+    }
+
     pub(super) const GLM53_IMAGE_ID: u32 = 154854;
     pub(super) const GLM53_VIDEO_ID: u32 = 154855;
     pub(super) const GLM53_BEGIN_ID: u32 = 154830;

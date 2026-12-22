@@ -391,6 +391,12 @@ enum Modality {
 // The worker preprocesses the media itself and rejects the request with
 // INVALID_ARGUMENT unless the span, the mask, and the prompt tokens in the
 // span match what it would have expanded the item to.
+//
+// Some models (such as Nemotron-H Omni) shrink a request's images together
+// when they do not all fit in the context length, and the worker sizes only
+// the images it receives raw. If the caller's expansion shrank the images,
+// send all of them raw: beside images sent as `features`, their spans may not
+// match.
 message MediaPlaceholder {
   uint64 offset = 1;
   uint64 length = 2;
