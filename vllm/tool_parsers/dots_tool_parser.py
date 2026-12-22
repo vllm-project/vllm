@@ -27,6 +27,8 @@ from vllm.tool_parsers.utils import is_complete_json, partial_tag_overlap
 
 logger = init_logger(__name__)
 
+_STRING_TYPES = frozenset({"string", "str", "text"})
+
 
 class DotsToolParser(ToolParser):
     """Parse Dots tool calls in their XML wrapper format.
@@ -79,17 +81,30 @@ class DotsToolParser(ToolParser):
         return value
 
     @staticmethod
-    def _convert_param_value(value: str, param_type: Any) -> Any:
-        if value.lower() == "null":
-            return None
-
+    def _normalize_param_type(param_type: Any) -> str:
         if isinstance(param_type, list):
             param_type = next((item for item in param_type if item != "null"), "string")
         if not isinstance(param_type, str):
             param_type = str(param_type)
-        param_type = param_type.lower()
+        return param_type.lower()
 
-        if param_type in {"string", "str", "text"}:
+    @staticmethod
+    def _trim_wrapping_newlines(value: str) -> str:
+        """Remove the one newline the chat template puts on each side."""
+        if value.startswith("\n"):
+            value = value[1:]
+        if value.endswith("\n"):
+            value = value[:-1]
+        return value
+
+    @classmethod
+    def _convert_param_value(cls, value: str, param_type: Any) -> Any:
+        if value.lower() == "null":
+            return None
+
+        param_type = cls._normalize_param_type(param_type)
+
+        if param_type in _STRING_TYPES:
             return value
         if param_type in {"integer", "int"}:
             try:
@@ -169,12 +184,18 @@ class DotsToolParser(ToolParser):
 
         for parameter in self._parameter_regex.finditer(match.group("body")):
             param_name = self._extract_name(parameter.group("name"))
-            value = parameter.group("value").strip()
             param_type: Any = "string"
             if param_name in properties:
                 param_type = (
                     self._resolve_param_type(properties[param_name], defs) or "string"
                 )
+            raw_value = parameter.group("value")
+            # Keep the whitespace of string values (indentation, a final
+            # newline); drop only the newline the template wraps them in.
+            if self._normalize_param_type(param_type) in _STRING_TYPES:
+                value = self._trim_wrapping_newlines(raw_value)
+            else:
+                value = raw_value.strip()
             arguments[param_name] = self._convert_param_value(value, param_type)
 
         return {"name": name, "arguments": arguments}
