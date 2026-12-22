@@ -787,10 +787,8 @@ DSV41_CASE = ModelCase(
         max_model_len=1024,
         block_size=None,
         hf_overrides=_DSV41_HF_OVERRIDES,
-        enable_flashinfer_autotune=False,
     ),
     daemon_args=[
-        "--disable-flashinfer-autotune",
         "--load-format",
         "dummy",
         "--hf-overrides",
@@ -2545,6 +2543,7 @@ def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path, case: ModelC
         str(max_model_len),
         "--gpu-memory-utilization",
         "0.3",
+        "--disable-flashinfer-autotune",
         "--model-share-config.port",
         str(port),
         "--model-share-config.token_file",
@@ -2570,6 +2569,7 @@ def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path, case: ModelC
             case.model,
             **{**case.llm_kwargs, "enforce_eager": False},
             max_num_seqs=1,
+            enable_flashinfer_autotune=False,
             **extra,
         ) as llm:
             return llm.generate(case.prompts, sampling_params, images=case.images)
