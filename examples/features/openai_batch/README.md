@@ -13,11 +13,15 @@ The OpenAI batch file format consists of a series of json objects on new lines.
 Each line represents a separate request. See the [OpenAI package reference](https://platform.openai.com/docs/api-reference/batch/requestInput) for more details.
 
 ```{note}
-We currently support `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`,
-`/score`, `/rerank`, `/v1/audio/transcriptions`, and `/v1/audio/translations`
-endpoints. Score and rerank match any URL ending in `/score` or `/rerank`, such as
-`/v1/score`.
+We currently support `/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
+`/v1/embeddings`, `/score`, `/rerank`, `/v1/audio/transcriptions`, and
+`/v1/audio/translations` endpoints. Score and rerank match any URL ending in
+`/score` or `/rerank`, such as `/v1/score`.
 ```
+
+`/v1/responses` requests are independent of each other: responses are never stored,
+so `previous_response_id` returns a 404 error for that line. Pass earlier turns in
+`input` instead. `background` and `stream` are not supported.
 
 ## Pre-requisites
 
