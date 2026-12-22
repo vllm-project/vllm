@@ -7115,6 +7115,7 @@ def test_mamba_decode_common_boundary_capacity_reservation(
     """Only mismatched-grid sparse retention reserves the third Mamba state."""
     config = _make_hybrid_kv_cache_config(16, 200, ["full", "mamba"])
     vllm_config = SimpleNamespace(
+        num_hash_lookahead_tokens=0,
         cache_config=SimpleNamespace(
             block_size=attn_block_size,
             prefix_cache_retention_interval=retention_interval,
