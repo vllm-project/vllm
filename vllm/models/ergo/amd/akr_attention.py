@@ -11,8 +11,9 @@
 - `attn_swa_verify`: verify attention of the sliding-window (BF16 KV) layers
   (`attention.swa_decode_bf16kv`).
 - `attn_prefill_fp8kv`: global-layer prefill / extend attention
-  (`attention.fp8kv_prefill`) of steps with at most 4096 new tokens per
-  sequence.
+  (`attention.fp8kv_prefill`) of steps with at most
+  `ergo_prefill_fp8kv_max_query_len` new tokens per sequence, or
+  `PREFILL_BATCH_MAX_QUERY_LEN` when the call extends several sequences.
 
 The routes serve every step size their entries accept, including the parts
 of a `--monokernel` step that run in vLLM (the attention, the first layer's
@@ -54,6 +55,9 @@ WO_MAX_ROWS = 288
 # preshuffled-weight GEMM above (the faster of the two on the packed weight).
 WO_PACKED_MAX_ROWS = 768
 PREFILL_MAX_QUERY_LEN = 4096
+# Same limit for a call that extends several sequences, on an entry that takes
+# their host lengths.
+PREFILL_BATCH_MAX_QUERY_LEN = 16384
 
 _scratch: dict[tuple, torch.Tensor] = {}
 
@@ -372,8 +376,17 @@ class ErgoAttentionKernels:
         up to at least PREFILL_MAX_QUERY_LEN (a lower limit routes extends
         only)."""
         limit = self.prefill_max_query_len
-        if new_prompts and impl.use_opus_prefill:
-            limit = max(limit, PREFILL_MAX_QUERY_LEN)
+        if impl.use_opus_prefill:
+            if new_prompts:
+                limit = max(limit, PREFILL_MAX_QUERY_LEN)
+        elif (
+            not new_prompts
+            and block_table.shape[0] > 1
+            and seq_lens_host is not None
+            and self.prefill_host_lens
+        ):
+            # with host lengths the entry may plan one launch per sequence
+            limit = max(limit, PREFILL_BATCH_MAX_QUERY_LEN)
         if max_seqlen_q > limit or key is None:
             return False
         from amd_kernels.attention import fp8kv_prefill, fp8kv_prefill_blocker

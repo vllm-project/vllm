@@ -1078,6 +1078,107 @@ def test_aiter_fa_chunked_extend_matches_reference(monkeypatch, layer_kind, opus
     torch.testing.assert_close(output, expected, atol=2e-2, rtol=2e-2)
 
 
+@pytest.mark.parametrize(
+    "context_lens, on_entry",
+    [((1024, 4000), True), ((1024,), False), ((0, 0), False)],
+    ids=["extends", "one_extend", "new_prompts"],
+)
+def test_ergo_long_prefill_chunk_matches_reference(monkeypatch, context_lens, on_entry):
+    """A chunk above Ergo's single-sequence limit matches the reference: beside
+    another extend on the amd_kernels entry, else on the stock path."""
+    import inspect
+    from dataclasses import replace
+    from unittest.mock import MagicMock
+
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_standard_kv_cache_spec,
+        create_vllm_config,
+    )
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.models.ergo.amd import akr_attention
+    from vllm.v1.attention.backends.rocm_aiter_fa import (
+        AiterFlashAttentionBackend,
+        AiterFlashAttentionMetadataBuilder,
+    )
+
+    akr = pytest.importorskip("amd_kernels.attention")
+    if (
+        get_cdna_version() != 4
+        or "seq_lens_host" not in inspect.signature(akr.fp8kv_prefill).parameters
+    ):
+        pytest.skip("needs gfx950 and an amd_kernels that takes host lengths")
+    _assert_aiter_supported()
+    set_random_seed(0)
+    heads, dim, page = 8, 128, 32
+    query_lens = [akr_attention.PREFILL_MAX_QUERY_LEN + 808, 512][: len(context_lens)]
+    batch = BatchSpec([q + c for q, c in zip(query_lens, context_lens)], query_lens)
+    config = create_vllm_config(dtype="bfloat16", block_size=page)
+    model_config = config.model_config
+    model_config.model_arch_config = replace(
+        model_config.model_arch_config, total_num_kv_heads=1
+    )
+    config.cache_config.cache_dtype = "fp8"
+    device = torch.device("cuda")
+    with set_current_vllm_config(config):
+        layer = Attention(
+            heads,
+            dim,
+            dim**-0.5,
+            1,
+            cache_config=config.cache_config,
+            prefix="layer",
+            attn_backend=AiterFlashAttentionBackend,
+        )
+        spec = create_standard_kv_cache_spec(config)
+        builder = AiterFlashAttentionMetadataBuilder(spec, ["layer"], config, device)
+        common = create_common_attn_metadata(
+            batch, page, device, arange_block_indices=True
+        )
+        with torch.device("cpu"):
+            metadata = builder.build(0, common)
+    kernels = akr_attention.ErgoAttentionKernels(layer, is_local=False)
+    kernels.prefill_host_lens = True
+    layer.impl.akr_prefill = kernels.prefill_attention
+
+    num_blocks = int(common.block_table_tensor.max()) + 1
+    kv_cache = torch.randn(num_blocks, 1, page, 2 * dim)
+    kv_cache = kv_cache.to(current_platform.fp8_dtype())
+    key, value = kv_cache.transpose(1, 2).float().split(dim, dim=-1)
+    query = torch.randn(sum(query_lens), heads, dim, dtype=torch.bfloat16)
+    # The new tokens' K/V must match what the cache holds at their positions.
+    pos = [torch.arange(c, n) for c, n in zip(context_lens, batch.seq_lens)]
+    blocks = [common.block_table_tensor[i, p // page] for i, p in enumerate(pos)]
+    at = torch.cat(blocks).long(), torch.cat(pos) % page
+    output = torch.empty_like(query)
+    # Both paths give the same output, so check which one ran.
+    entry = MagicMock(wraps=akr.fp8kv_prefill)
+    monkeypatch.setattr(akr, "fp8kv_prefill", entry)
+    layer.impl.forward(
+        layer,
+        query,
+        key[at].bfloat16(),
+        value[at].bfloat16(),
+        kv_cache,
+        metadata,
+        output,
+    )
+    assert entry.called == on_entry
+    expected = ref_paged_attn(
+        query.float(),
+        key,
+        value,
+        query_lens,
+        batch.seq_lens,
+        common.block_table_tensor,
+        dim**-0.5,
+    )
+    for out, ref in zip(output.split(query_lens), expected.split(query_lens)):
+        assert (out.float() - ref).norm() < 3e-2 * ref.norm()
+
+
 # Layers the flag must leave correct: every head shape for full attention, one
 # shape for each layer kind or cache that has its own prefill path. The latter
 # use the test model's own head shape (Qwen3-0.6B), which the metadata builder

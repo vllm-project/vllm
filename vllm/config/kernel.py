@@ -404,7 +404,9 @@ class AmdKernelsConfig:
     `amd_kernels` `fp8kv_prefill` (default 4096; raising to 8192 covers
     8K-token chunked-prefill extends over long FP8 global KV prefixes). With
     `attention_config.rocm_aiter_fa_opus_prefill`, it applies to extends only;
-    new prompts keep at least the default."""
+    new prompts keep at least the default. Without it, and when the installed
+    `amd_kernels` takes host sequence lengths, a call that extends several
+    sequences is routed up to 16384 even if this value is lower."""
 
     @field_validator("disabled_routes", mode="before")
     @classmethod
