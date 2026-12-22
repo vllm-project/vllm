@@ -40,8 +40,6 @@ steps:
   working_dir: "/vllm-workspace/"
   device: l4
   num_devices: 2
-  env:
-    VLLM_WORKER_MULTIPROC_METHOD: "spawn"
   source_file_dependencies:
     - vllm/config/ec_transfer.py
     - vllm/distributed/ec_transfer/

@@ -131,7 +131,6 @@ steps:
   working_dir: "/vllm-workspace/"
   env:
     VLLM_TEST_DEVICE: "xpu"
-    VLLM_WORKER_MULTIPROC_METHOD: "spawn"
   source_file_dependencies:
     - vllm/config/ec_transfer.py
     - vllm/distributed/ec_transfer/
