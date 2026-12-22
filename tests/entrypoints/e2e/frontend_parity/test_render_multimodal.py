@@ -95,10 +95,6 @@ CHECKPOINTS = [
         known={
             "image patches_per_image: only in Rust": RUST_SIZES,
             "video patches_per_video: only in Rust": RUST_SIZES,
-            "video second_per_grid_ts: only in Python": (
-                "Rust sends it as video_second_per_grid, which the model does not read"
-            ),
-            "video video_second_per_grid: only in Rust": "see second_per_grid_ts",
         },
     ),
     Checkpoint("Qwen/Qwen3-VL-2B-Instruct", ("image", "video"), known=QWEN3_VL),
@@ -184,12 +180,7 @@ CHECKPOINTS = [
         ("image",),
         ("--trust-remote-code",),
         known={
-            "image num_patches: keep_on_cpu": "added in vllm-project/vllm#76767",
-            "image patch_newline_mask: keep_on_cpu": "added in vllm-project/vllm#76767",
             "image patch_newline_mask: dtype": PROMPT_ONLY,
-            "image patch_pixel_values: values": (
-                "Rust stretches a patch wider than the image, Python pads it"
-            ),
         },
     ),
     Checkpoint(
