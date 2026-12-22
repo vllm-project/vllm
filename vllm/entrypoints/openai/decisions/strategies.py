@@ -1273,7 +1273,20 @@ class ClefFlashStrategy(JointSchemaStrategy):
         self, media: Mapping[str, Sequence[str]], cache_salt: str | None
     ) -> MultiModalInput:
         connector = self._connector
-        video_io = VideoMediaIO(ImageMediaIO(), num_frames=-1, fps=self.VIDEO_FPS)
+        renderer = self.context.online_renderer.renderer
+        mm_processor = renderer.mm_processor
+        limits = (
+            mm_processor.info.get_video_frame_limits()
+            if media.get("video") and mm_processor is not None
+            else {}
+        )
+        video_io = VideoMediaIO(
+            ImageMediaIO(),
+            num_frames=-1,
+            fps=self.VIDEO_FPS,
+            video_backend="qwen3_vl",
+            **limits,
+        )
         try:
             images, videos = await asyncio.gather(
                 asyncio.gather(
