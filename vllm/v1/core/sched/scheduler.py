@@ -1195,9 +1195,8 @@ class Scheduler(SchedulerInterface):
             if result is not ScheduleResult.PREEMPTED:
                 req_index += 1
 
-        # Next, the running prefill chunks and the WAITING requests take the
-        # budget the decodes leave, in the order of the scheduling policy.
-        chunks_first = self.ordering.running_prefills_first
+        # State and helpers for scheduling the WAITING requests, used by the
+        # loop after them.
 
         def chunk_ready() -> bool:
             """Whether a running prefill chunk can still be scheduled. A chunk
@@ -1921,6 +1920,9 @@ class Scheduler(SchedulerInterface):
                 return None
             return request_queue
 
+        # Next, the running prefill chunks and the WAITING requests take the
+        # budget the decodes leave, in the order of the scheduling policy.
+        chunks_first = self.ordering.running_prefills_first
         while True:
             chunk = chunk_ready()
             request_queue = None
