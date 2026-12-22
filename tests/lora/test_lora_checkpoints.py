@@ -6,11 +6,9 @@ from pathlib import Path
 
 import pytest
 import torch
-from peft import LoraConfig, get_peft_model
-from safetensors.torch import load_file, save_file
-from transformers import AutoModelForCausalLM, ErgoConfig, GptOssConfig, Qwen3MoeConfig
+from safetensors.torch import save_file
+from transformers import GptOssConfig, Qwen3MoeConfig
 
-from vllm import SamplingParams
 from vllm.lora.lora_model import LoRAModel
 from vllm.lora.peft_helper import PEFTHelper
 from vllm.lora.request import LoRARequest
@@ -18,8 +16,6 @@ from vllm.lora.utils import parse_fine_tuned_lora_name
 from vllm.model_executor.model_loader.ep_weight_filter import get_linear_expert_range
 from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
 from vllm.model_executor.models.utils import WeightsMapper
-from vllm.models.ergo.nvidia.model import ErgoForCausalLM
-from vllm.platforms import current_platform
 
 lora_lst = ["baichuan7B", "baichuan7B-zero", "baichuan7B-zero-regex", "chatglm3-6b"]
 BAICHUAN_LORA_MODULES = [
@@ -166,176 +162,6 @@ def test_gemma4_moe_lora_weights_mapping():
         "model.layers.9.experts.gate_up_proj",
         False,
     )
-
-
-@pytest.fixture
-def ergo_peft_checkpoint(tmp_path):
-    """Train and export a small PEFT adapter for Ergo attention projections."""
-    torch.manual_seed(71679)
-    config = ErgoConfig(
-        vocab_size=128,
-        hidden_size=128,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        num_experts=4,
-        num_experts_per_tok=2,
-        first_dense_intermediate_size=256,
-        moe_intermediate_size=256,
-        shared_intermediate_size=256,
-        num_dense_blocks=1,
-        max_position_embeddings=128,
-        sliding_window=64,
-        global_attention_every_n_layers=2,
-        head_dim=64,
-        local_attention_window=64,
-        rope_theta=1_000_000.0,
-        head_dtype="float32",
-        tie_word_embeddings=False,
-    )
-    model = AutoModelForCausalLM.from_config(
-        config, dtype=torch.bfloat16, attn_implementation="eager"
-    ).eval()
-    base, adapter, merged = (tmp_path / name for name in ("base", "adapter", "merged"))
-    model.save_pretrained(base, save_original_format=True)
-    model = get_peft_model(
-        model,
-        LoraConfig(
-            r=8,
-            lora_alpha=16,
-            target_modules=["qkv_proj", "o_proj"],
-        ),
-    )
-    model.train()
-    optimizer = torch.optim.AdamW(
-        [parameter for parameter in model.parameters() if parameter.requires_grad],
-        lr=0.01,
-    )
-    input_ids = torch.randint(0, config.vocab_size, (2, 16))
-    for _ in range(4):
-        optimizer.zero_grad()
-        loss = model(input_ids=input_ids, labels=input_ids, use_cache=False).loss
-        loss.backward()
-        optimizer.step()
-    model.eval()
-    model.save_pretrained(adapter)
-    model.merge_and_unload().save_pretrained(merged, save_original_format=True)
-    return base, adapter, merged
-
-
-def test_ergo_public_peft_adapter_loading(ergo_peft_checkpoint):
-    """Public PEFT factors retain their values, scaling and native destinations."""
-    _, path, _ = ergo_peft_checkpoint
-    adapter = LoRAModel.from_local_checkpoint(
-        str(path),
-        {"wqkv", "wo"},
-        peft_helper=PEFTHelper.from_local_dir(str(path), 128),
-        lora_model_id=1,
-        device="cpu",
-        weights_mapper=ErgoForCausalLM.hf_to_vllm_mapper.get_rename_mapper(),
-    )
-    modules = {
-        f"model.layers.{layer}.self_attn.{hf}": f"model.layers.{layer}.attention.{native}"
-        for layer in range(2)
-        for hf, native in (("qkv_proj", "wqkv"), ("o_proj", "wo"))
-    }
-    tensors = load_file(path / "adapter_model.safetensors")
-    assert adapter.loras.keys() == set(modules.values())
-    for hf_name, native_name in modules.items():
-        lora = adapter.loras[native_name]
-        assert lora.scaling == 2
-        for suffix, actual in (("A", lora.lora_a), ("B", lora.lora_b)):
-            torch.testing.assert_close(
-                actual,
-                tensors[f"base_model.model.{hf_name}.lora_{suffix}.weight"],
-                rtol=0,
-                atol=0,
-            )
-
-
-@pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Exercises the native NVIDIA Ergo model."
-)
-def test_ergo_unrestricted_lora_engine_rejected(
-    ergo_peft_checkpoint, vllm_runner, monkeypatch
-):
-    """Reject unsupported expert wrapping before serving any request."""
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    base_path, _, _ = ergo_peft_checkpoint
-    with (
-        pytest.raises(Exception, match="Ergo routed-expert LoRA is not supported"),
-        vllm_runner(
-            str(base_path),
-            skip_tokenizer_init=True,
-            enforce_eager=True,
-            max_model_len=128,
-            max_num_batched_tokens=128,
-            max_num_seqs=2,
-            kv_cache_memory_bytes=64 * 1024 * 1024,
-            dtype="bfloat16",
-            enable_lora=True,
-            max_lora_rank=8,
-            enable_prefix_caching=False,
-            kernel_config={"moe_backend": "triton"},
-            attention_config={"backend": "TRITON_ATTN"},
-        ),
-    ):
-        pass
-
-
-@pytest.mark.skipif(
-    not current_platform.is_cuda(), reason="Exercises the native NVIDIA Ergo model."
-)
-def test_ergo_public_peft_generation(ergo_peft_checkpoint, vllm_runner):
-    """An unchanged PEFT adapter matches merged weights and restores base output."""
-    base_path, adapter_path, merged_path = ergo_peft_checkpoint
-    prompts = [{"prompt_token_ids": ids} for ids in ([3, 11, 17, 23], [7, 13, 19])]
-    sampling = SamplingParams(
-        temperature=0, max_tokens=2, logprobs=128, ignore_eos=True, detokenize=False
-    )
-    engine_args = dict(
-        skip_tokenizer_init=True,
-        enforce_eager=True,
-        max_model_len=128,
-        max_num_batched_tokens=128,
-        max_num_seqs=2,
-        kv_cache_memory_bytes=64 * 1024 * 1024,
-        dtype="bfloat16",
-        enable_lora=True,
-        lora_target_modules=["wqkv", "wo"],
-        max_lora_rank=8,
-        enable_prefix_caching=False,
-        kernel_config={"moe_backend": "triton"},
-        attention_config={"backend": "TRITON_ATTN"},
-        max_logprobs=128,
-    )
-
-    def generate(llm, request=None):
-        outputs = llm.generate(prompts, sampling, lora_request=request)
-        result = []
-        for output in outputs:
-            logprobs = output.outputs[0].logprobs
-            assert len(logprobs) == 2
-            values = torch.tensor(
-                [[step[token].logprob for token in range(128)] for step in logprobs]
-            )
-            assert torch.isfinite(values).all()
-            result.append(values[0])
-        return torch.stack(result)
-
-    request = LoRARequest("public-peft", 1, str(adapter_path))
-    with vllm_runner(str(base_path), **engine_args) as runner:
-        base = generate(runner.llm)
-        adapted = generate(runner.llm, request)
-        assert (adapted - base).abs().max() > 0.05
-        runner.llm.llm_engine.remove_lora(1)
-        torch.testing.assert_close(generate(runner.llm), base, rtol=0, atol=1e-6)
-        torch.testing.assert_close(
-            generate(runner.llm, request), adapted, rtol=0, atol=1e-6
-        )
-    with vllm_runner(str(merged_path), **engine_args) as runner:
-        # BF16 merged weights round the update before the projection.
-        torch.testing.assert_close(generate(runner.llm), adapted, rtol=0, atol=0.02)
 
 
 @pytest.mark.parametrize("source", ["memory", "disk"])

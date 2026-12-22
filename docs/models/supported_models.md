@@ -541,36 +541,6 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `kernel_config.amd_kernels.ergo_prefill_fp8kv_max_query_len` sets the largest
     `max_seqlen_q` served by `attn_prefill_fp8kv` (default `4096`).
 
-### Ergo LoRA adapters
-
-The native NVIDIA Ergo model supports attention adapters saved by PEFT from the
-Transformers Ergo model.
-For example, use
-`LoraConfig(r=8, lora_alpha=16, target_modules=["qkv_proj", "o_proj"])`
-with `get_peft_model`, then save with `model.save_pretrained(adapter_path)`.
-Load that directory with `LoRARequest` or `--lora-modules` as described in the
-[LoRA guide](../features/lora.md); adapter keys do not need renaming.
-Adapters using native projection names, such as `layers.N.attention.wo`, are
-also accepted.
-
-When serving, explicitly restrict LoRA to the native attention module suffixes:
-
-```text
---enable-lora --lora-target-modules wqkv wo
-```
-
-For the Python API, pass
-`enable_lora=True, lora_target_modules=["wqkv", "wo"]`.
-These serving names differ from the Transformers names used by `LoraConfig`.
-If you narrow the list, include every native target used by your adapter:
-factors for excluded projections can load without error but are not applied.
-
-Expert LoRA is unsupported. Expert factors may load without error and be ignored.
-Use adapters trained only for the attention projections above. Omitting the
-serving allowlist enables routed-expert LoRA and is rejected during model
-construction. Expert backend selection must still match the base checkpoint's
-quantization format.
-
 ## List of Multimodal Language Models
 
 The following modalities are supported depending on the model:
