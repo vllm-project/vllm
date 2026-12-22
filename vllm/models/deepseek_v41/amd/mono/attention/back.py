@@ -2203,13 +2203,16 @@ def kernarg_prefetch(nbytes):
     """Every 64 B scalar-cache line of the kernel's first `nbytes` argument
     bytes, loaded at once and waited on: the argument loads LLVM sinks to
     their uses (each its own round trip to L2 at K2's start: the launch's
-    argument block is new) then hit this CU's scalar cache."""
+    argument block is new) then hit this CU's scalar cache. The destination
+    is early-clobber ("=&s"): a load writes it when its data returns, while
+    the later loads still read their base, so it may not be a register of the
+    base's pair."""
     kp = llvm.call_intrinsic(
         llvm.PointerType.get(4), "llvm.amdgcn.kernarg.segment.ptr", [], [], []
     )
     body = "\n".join(f"s_load_dword $0, $1, 0x{o:x}" for o in range(0, nbytes, 64))
     llvm.inline_asm(
-        T.i32, [kp], body + "\ns_waitcnt lgkmcnt(0)", "=s,s", has_side_effects=True
+        T.i32, [kp], body + "\ns_waitcnt lgkmcnt(0)", "=&s,s", has_side_effects=True
     )
 
 
