@@ -260,7 +260,6 @@ async def test_streaming_output_consistency(client: OpenAI, model_name: str):
     )
 
 
-@pytest.mark.skip_rust_frontend("rejects output logprobs")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_name", [MODEL_NAME])
 async def test_streaming_logprobs(client: OpenAI, model_name: str):

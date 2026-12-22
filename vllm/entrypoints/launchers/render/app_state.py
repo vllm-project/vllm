@@ -105,16 +105,8 @@ async def init_render_app_state(
     state.online_renderer.warmup()
 
     state.online_derenderer = OnlineDerenderer(
-        model_config=vllm_config.model_config,
-        renderer=renderer,
-        request_logger=request_logger,
+        online_renderer=state.online_renderer,
         response_role=args.response_role,
-        enable_auto_tools=args.enable_auto_tool_choice,
-        exclude_tools_when_tool_choice_none=args.exclude_tools_when_tool_choice_none,
-        tool_parser=args.tool_call_parser,
-        tool_strict_level=args.tool_strict_level,
-        reasoning_parser=reasoning_parser,
-        log_error_stack=args.log_error_stack,
         return_tokens_as_token_ids=args.return_tokens_as_token_ids,
     )
 
