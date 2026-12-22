@@ -585,3 +585,71 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
             assert all((n > 0) is fused for n in calls), calls
             outputs[fused] = _prompt_logprobs(outs)
     _assert_close(outputs[False], outputs[True])
+
+
+class SharedPushProbe:
+    """Worker extension: this rank's `push_shared` calls."""
+
+    def shared_pushes(self) -> int:
+        """The calls since the first time this was asked."""
+        model = self.model_runner.model  # ty: ignore[missing-attribute]
+        comm = type(model.model.layers[-1].ffn_boundary.comms[0])
+        if not hasattr(comm, "pushes"):
+            comm.pushes, push = 0, comm.push_shared
+
+            def counted(self, *args):
+                comm.pushes += 1
+                return push(self, *args)
+
+            comm.push_shared = counted
+        return comm.pushes
+
+
+@gfx950_only
+@_spawned_multi_gpu_test(num_gpus=8)
+def test_shared_push_matches_two_partials(vllm_runner, tmp_path: Path, monkeypatch):
+    """Steps of one and of two rows a mailbox slot score prompts with the shared
+    expert's partial pushed ahead of the FFN boundary as with it reduced there.
+    A single MoE layer on the AITER attention backend repeats bit for bit up to
+    its routing (AITER's split-K GEMMs, which the dense layer and the other
+    backend's QKV run, do not), and no routing follows the boundary."""
+    import json
+
+    from tests.models.ergo.amd import mono_reference as M
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    config = M.CONFIG | {"num_hidden_layers": 1, "num_dense_blocks": 0}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    prompts = [
+        TokensPrompt(prompt_token_ids=list(range(2, 2 + n))) for n in (18, 72, 144, 250)
+    ]
+    params = SamplingParams(
+        max_tokens=1, temperature=0.0, prompt_logprobs=0, detokenize=False
+    )
+    outputs = {}
+    for push in (False, True):
+        with vllm_runner(
+            str(tmp_path),
+            tensor_parallel_size=8,
+            enable_expert_parallel=True,
+            load_format=_FUSED_EP_LOAD_FORMAT,
+            worker_extension_cls=f"{__name__}.SharedPushProbe",
+            skip_tokenizer_init=True,
+            moe_backend="aiter",
+            attention_backend="ROCM_AITER_FA",
+            kernel_config={
+                "amd_kernels": {"disabled_routes": [] if push else ["shared_push"]}
+            },
+            max_model_len=1024,
+            enable_prefix_caching=False,
+            enforce_eager=True,
+            gpu_memory_utilization=0.5,
+        ) as llm:
+            llm.llm.collective_rpc("shared_pushes")
+            outs = [llm.llm.generate([p], params)[0] for p in prompts]
+            pushes = llm.llm.collective_rpc("shared_pushes")
+            # Every prompt is one step.
+            assert pushes == [len(prompts) if push else 0] * 8, pushes
+            outputs[push] = [_prompt_logprobs([o]) for o in outs]
+    for expected, actual in zip(outputs[False], outputs[True], strict=True):
+        _assert_close(expected, actual, mean_gap=0.03)

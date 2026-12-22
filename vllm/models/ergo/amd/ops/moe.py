@@ -24,6 +24,9 @@ so one all-reduce yields whole rows for the per-expert norm; and the
   online MXFP8): only with `kernel_config.amd_kernels.ergo_ffn_packed_weights`.
 - `shared_overlap`: under `moe_experts`, the shared expert's GEMMs on the aux
   stream beside the routing and the experts.
+- `shared_push`: under `shared_overlap`, the shared expert's down GEMM stores its
+  partial where the `ergo_boundary_ffn` launch reduces it, which then exchanges
+  the routed partial only (`comm.push_shared`).
 
 Every route serves the rows its entry accepts; anything else runs the stock
 path. `amd_kernels` imports are lazy.
@@ -55,8 +58,13 @@ ROUTES = AmdKernelsRoutes(
         "shared_ffn",
         "dense_ffn",
         "shared_overlap",
+        "shared_push",
     ),
-    needs={"moe_router": ("moe_experts",), "shared_overlap": ("moe_experts",)},
+    needs={
+        "moe_router": ("moe_experts",),
+        "shared_overlap": ("moe_experts",),
+        "shared_push": ("shared_overlap",),
+    },
 )
 
 # Smallest step the MoE routes serve.
