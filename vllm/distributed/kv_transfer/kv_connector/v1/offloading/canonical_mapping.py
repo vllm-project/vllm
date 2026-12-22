@@ -206,9 +206,12 @@ def gdn_canonical_mapping(
         "linear_value_head_dim",
         "linear_conv_kernel_dim",
     )
-    values = [getattr(hf_config, name, None) for name in names]
-    if any(type(value) is not int or value <= 0 for value in values):
-        return None
+    values: list[int] = []
+    for name in names:
+        value = getattr(hf_config, name, None)
+        if type(value) is not int or value <= 0:
+            return None
+        values.append(value)
     kh, vh, kd, vd, kernel = values
     if kh % tp_size or vh % tp_size:
         return None
