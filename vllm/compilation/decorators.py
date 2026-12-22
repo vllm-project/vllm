@@ -702,12 +702,20 @@ def _support_torch_compile(
             else:
                 with monitor_torch_compile(
                     self.vllm_config,
-                    "%storch.compile and initial profiling/warmup "
-                    "run together took %.2f s in total",
                     is_encoder=self._is_encoder,
                     tag=self._compile_tag,
-                    discard_peak=False,
                 ):
+                    output = TorchCompileWithNoGuardsWrapper.__call__(
+                        self,  # type: ignore[arg-type]
+                        *args,
+                        **kwargs,
+                    )
+                # Drop the first output so it does not inflate the baseline of
+                # the profiling forward, then run the compiled module once more
+                # unconditionally so all TP ranks execute the same number of
+                # forwards (even under VLLM_ENABLE_STARTUP_PLAN=1).
+                del output
+                with monitor_profiling_run(tag=self._compile_tag):
                     output = TorchCompileWithNoGuardsWrapper.__call__(
                         self,  # type: ignore[arg-type]
                         *args,
