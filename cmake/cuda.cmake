@@ -353,9 +353,8 @@ function(warn_if_ptx_arch_requested CUDA_ARCH_FLAGS)
   endforeach()
 endfunction()
 
-# Validate the CUDA toolchain and replace Torch's global gencode flags
-# with the filtered targets used by per-source declarations.
-function(vllm_configure_cuda_archs)
+# Check the toolchain before fetching dependencies or generating sources.
+function(vllm_check_cuda_toolchain)
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
     message(FATAL_ERROR
       "Building vLLM from source requires CUDA Toolkit 12.8 or newer "
@@ -376,7 +375,12 @@ function(vllm_configure_cuda_archs)
       "which libstdc++ does not provide before GCC 13. "
       "See: https://github.com/vllm-project/vllm/issues/58158")
   endif()
+endfunction()
 
+# Strip Torch's global gencode flags so each kernel builds only for the
+# architectures it supports. Kernels that need PTX must request +PTX in
+# their own declarations, regardless of TORCH_CUDA_ARCH_LIST.
+function(vllm_configure_cuda_archs)
   set(_supported 7.5 8.0 8.6 8.7 8.9 9.0 10.0)
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
     # Rubin can run SM100 family code and can also be targeted directly.
