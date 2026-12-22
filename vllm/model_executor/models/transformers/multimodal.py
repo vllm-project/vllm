@@ -1576,6 +1576,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
         kwargs.pop("num_image_patches")
         # Transformers takes `None`, not an empty tensor, if no image has crops
+        # TODO: Remove once the minimum Transformers version accepts an empty tensor
         crops = kwargs.get("pixel_values_local")
         if crops is not None and len(crops) == 0:
             del kwargs["pixel_values_local"]
