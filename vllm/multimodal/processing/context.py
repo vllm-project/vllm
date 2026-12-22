@@ -473,7 +473,7 @@ class InputProcessingContext:
         hf_processor: ProcessorMixin,
         kwargs: Mapping[str, object],
         *,
-        scope: Literal["images_kwargs", "videos_kwargs"],
+        scope: Literal["images_kwargs", "videos_kwargs", "audio_kwargs"],
     ) -> dict[str, Any]:
         """Resolve the kwargs the Hugging Face processor passes to a modality."""
         try:
@@ -730,6 +730,14 @@ class BaseProcessingInfo:
     def supported_mm_limits(self) -> Mapping[str, int | None]:
         """The maximum supported number of items for each modality."""
         return self.get_supported_mm_limits()
+
+    def get_placeholder_str(self, modality: str, i: int) -> str | None:
+        """The placeholder text for the `i`th `modality` item in the prompt, used
+        when the model class returns `None` from
+        [`SupportsMultiModal.get_placeholder_str`][vllm.model_executor.models.interfaces.SupportsMultiModal.get_placeholder_str].
+        Model classes which serve several models, such as the Transformers modeling
+        backend, cannot know it, but the processing info of each model can."""
+        return None
 
     @cached_property
     def allowed_mm_limits(self) -> Mapping[str, int]:
