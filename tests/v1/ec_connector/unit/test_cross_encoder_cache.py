@@ -612,6 +612,49 @@ def test_store_loads_capacity_prefix_then_retries_deferred_picture(
     assert manager.num_freeable_slots == 16
 
 
+@pytest.mark.parametrize("outcome", ["hit", "miss", "cancel"])
+@pytest.mark.parametrize("store_admission_scheduler", [96], indirect=True)
+def test_store_group_keeps_existing_cache_until_load_finishes(
+    store_admission_scheduler, outcome
+):
+    """Group cleanup preserves live request references and releases every I/O pin."""
+    from vllm.v1.outputs import ECConnectorOutput
+
+    scheduler, manager = store_admission_scheduler
+    image = TensorSpec((8, 2), "torch.float32", 64)
+    seed = _store_request("seed", {"a": image})
+    assert manager.can_allocate(seed, 0, 8, 0)
+    manager.allocate(seed, 0)
+    manager.free(seed)
+    request = _store_request("ab", dict.fromkeys("ab", image))
+
+    assert not scheduler.ensure_cache_available(request, 0)
+    loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
+    assert [spec.identifier for spec in loads.values()] == ["b"]
+    assert manager.num_freeable_slots == 0
+    if outcome == "cancel":
+        scheduler.request_finished(request)
+        manager.free(request)
+        assert manager.num_freeable_slots == 0
+    scheduler.update_connector_output(
+        ECConnectorOutput(
+            ec_connector_worker_meta=ECMooncakeWorkerMetadata(
+                store_read_results=dict.fromkeys(loads, False)
+                if outcome == "miss"
+                else {},
+                store_copy_done=set() if outcome == "miss" else set(loads),
+            )
+        )
+    )
+    assert manager.cached["a"] == (set() if outcome == "cancel" else {"ab"})
+    assert manager.get_cached_input_ids(request) == (
+        set() if outcome == "cancel" else ({0} if outcome == "miss" else {0, 1})
+    )
+    scheduler.request_finished(request)
+    manager.free(request)
+    assert manager.num_freeable_slots == 16
+
+
 @pytest.mark.parametrize("cancel_owner", [False, True])
 @pytest.mark.parametrize("hit", [False, True])
 def test_shared_store_load_survives_one_request_cancellation(

@@ -437,9 +437,6 @@ class ECMooncakeScheduler:
             expected = {
                 key: spec for key, spec in expected.items() if key not in misses
             }
-            indices = {
-                request.mm_features[index].identifier: index for index in input_ids
-            }
 
             def reserve(
                 identifiers: set[str],
@@ -448,10 +445,12 @@ class ECMooncakeScheduler:
                     return None
                 return self._encoder_cache_allocator(
                     request,
-                    [indices[key] for key in identifiers],
-                    num_computed_tokens,
-                    input_end=input_ids[-1],
-                    skip_identifiers=misses,
+                    [
+                        i
+                        for i in input_ids
+                        if request.mm_features[i].identifier not in misses
+                    ],
+                    identifiers,
                 )
 
             if not self._store_loading.ensure(request.request_id, expected, reserve):
