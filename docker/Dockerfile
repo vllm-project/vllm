@@ -245,11 +245,6 @@ ENV UV_LINK_MODE=copy
 # Verify GCC version
 RUN gcc --version
 
-# Enable CUDA forward compatibility by setting '-e VLLM_ENABLE_CUDA_COMPATIBILITY=1'
-# Only needed for datacenter/professional GPUs with older drivers.
-# See: https://docs.nvidia.com/deploy/cuda-compatibility/
-ENV VLLM_ENABLE_CUDA_COMPATIBILITY=0
-
 WORKDIR /workspace
 
 #################### STAGE: requirement-pins ####################
@@ -348,7 +343,6 @@ ENV TORCH_CUDA_ARCH_LIST=${torch_cuda_arch_list}
 # of the whole nightly run.
 FROM base AS hybrid-test-wheels
 ARG max_jobs=2
-WORKDIR /workspace
 COPY requirements/build/hybrid-test-deps.txt requirements/build/hybrid-test-deps.txt
 COPY tools/build_hybrid_test_wheels.sh tools/build_hybrid_test_wheels.sh
 RUN --mount=type=cache,target=/opt/uv/cache \
@@ -369,8 +363,6 @@ FROM toolchain AS rust-build-cache
 RUN dnf install -y --setopt=install_weak_deps=False make perl-core \
     && dnf clean all \
     && rm -rf /var/cache/dnf
-
-WORKDIR /workspace
 
 COPY requirements/build/rust.txt requirements/build/rust.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
@@ -449,8 +441,6 @@ RUN --mount=type=cache,target=/opt/uv/cache \
 #################### STAGE: csrc-build ####################
 # A fixed wheel version keeps Git metadata out of the native build cache key.
 FROM build-deps AS csrc-build
-
-WORKDIR /workspace
 
 COPY pyproject.toml setup.py CMakeLists.txt ./
 COPY tools/build_rust.py tools/build_deepgemm_C.py tools/
@@ -533,8 +523,6 @@ COPY --from=kernel-symbol-map-build /kernel-symbol-map/ /
 # Packages the vLLM wheel from the source tree plus the prebuilt native and
 # Rust artifacts. Source edits invalidate the steps after the source copy.
 FROM build-deps AS build
-
-WORKDIR /workspace
 
 # Copy pre-built csrc wheel directly
 COPY --from=csrc-build /workspace/dist /precompiled-wheels
@@ -667,7 +655,6 @@ COPY requirements/lint.txt requirements/lint.txt
 COPY requirements/test/cuda.in requirements/test/cuda.in
 COPY requirements/test/cuda.txt requirements/test/cuda.txt
 COPY requirements/dev.txt requirements/dev.txt
-COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
     if [ "${PYTORCH_NIGHTLY}" = "1" ]; then \
         echo "Installing dev requirements plus torch nightly..." \
@@ -709,10 +696,6 @@ ARG GET_PIP_URL
 
 ENV DEBIAN_FRONTEND=noninteractive
 WORKDIR /vllm-workspace
-
-# Python version string for paths (e.g., "314" for 3.14)
-RUN PYTHON_VERSION_STR=$(echo ${PYTHON_VERSION} | sed 's/\.//g') && \
-    echo "export PYTHON_VERSION_STR=${PYTHON_VERSION_STR}" >> /etc/environment
 
 # Install Python and system dependencies
 RUN apt-get update -y \
@@ -971,7 +954,6 @@ RUN if [ "$(printf '%s\n' 13.4 "${CUDA_VERSION}" | sort -V | head -n1)" = "13.4"
 # TODO (huydhn): There is no prebuilt gdrcopy package on 12.9 at the moment
 ARG GDRCOPY_CUDA_VERSION=12.8
 ARG GDRCOPY_OS_VERSION=Ubuntu24_04
-ARG TARGETPLATFORM
 COPY tools/install_gdrcopy.sh /tmp/install_gdrcopy.sh
 RUN set -eux; \
     case "${TARGETPLATFORM}" in \
@@ -1224,9 +1206,7 @@ RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
 RUN ln -s "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/vllm/vllm-rs" /usr/local/bin/vllm-rs \
     && vllm-rs --version
 
-RUN --mount=type=cache,target=/opt/uv/cache \
-. /etc/environment && \
-uv pip list
+RUN --mount=type=cache,target=/opt/uv/cache uv pip list --system
 
 # Copy examples and benchmarks at the end to minimize cache invalidation
 COPY examples examples
@@ -1236,7 +1216,7 @@ COPY ./vllm/collect_env.py .
 #################### STAGE: vllm-openai-base ####################
 # base openai image with additional requirements, for any subsequent openai-style images
 FROM vllm-base AS vllm-openai-base
-ARG INSTALL_KV_CONNECTORS=false
+ARG INSTALL_KV_CONNECTORS
 ARG EFA_INSTALLER_VERSION
 ARG EFA_INSTALLER_SHA256
 
