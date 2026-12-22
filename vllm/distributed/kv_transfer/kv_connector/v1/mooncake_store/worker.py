@@ -1871,11 +1871,11 @@ class MooncakeStoreWorker:
             extra_config.get("reuse_pd_transfer_engine") is True
         )
         self.store = MooncakeDistributedStore()
-        self._setup_store(store_config)
         self.store_service = MooncakeStoreService(self.store)
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
+        self._setup_store(store_config)
         if self.use_layerwise and not self._capacity_only:
             has_range_get = hasattr(
                 self.store, "batch_get_into_multi_buffer_ranges"
