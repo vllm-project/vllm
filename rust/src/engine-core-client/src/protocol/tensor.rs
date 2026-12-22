@@ -320,7 +320,7 @@ impl WireNdArray {
             Endianness::Native => u32::from_ne_bytes,
         };
         let bytes = self.data.as_raw_view()?;
-        Some(bytes.chunks_exact(4).map(|c| decode(c.try_into().unwrap())).collect())
+        Some(bytes.as_chunks().0.iter().copied().map(decode).collect())
     }
 }
 
