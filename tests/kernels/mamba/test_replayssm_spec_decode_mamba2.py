@@ -41,6 +41,7 @@ def _step_ref(S, x, dt, A, B, C, D):
         (torch.float32, torch.float32),
         (torch.float32, torch.bfloat16),
         (torch.float16, torch.bfloat16),
+        (torch.bfloat16, torch.bfloat16),
     ],
 )
 @pytest.mark.parametrize(
@@ -126,16 +127,25 @@ def test_replayssm_spec_decode_matches_recurrence(
         for b, slot in enumerate(slots[:batch].tolist()):
             bos, seqlen = int(cu_seqlens[b]), seqlens[b]
             accepted = int(torch.randint(1, seqlen + 1, ()))
+            flush = int(prev_committed[slot]) + seqlen > max_window
             S = true_state[slot]
-            for t in range(bos, bos + seqlen):
-                S, y = _step_ref(
-                    S, x[t], F.softplus(dt[t].float() + dt_bias), A, B[t], C[t], D
+            # Verify uses the full replay result even when the checkpoint
+            # written for the next step is rounded to the cache dtype.
+            if flush:
+                checkpoint = S.to(state_dtype).float()
+                torch.testing.assert_close(
+                    state[slot].float(), checkpoint, rtol=rtol, atol=atol
                 )
+            for t in range(bos, bos + seqlen):
+                args = (x[t], F.softplus(dt[t].float() + dt_bias), A, B[t], C[t], D)
+                S, y = _step_ref(S, *args)
                 torch.testing.assert_close(out[t].float(), y, rtol=rtol, atol=atol)
-                if t == bos + accepted - 1:
-                    true_state[slot] = S
+                if t < bos + accepted:
+                    if flush:
+                        checkpoint, _ = _step_ref(checkpoint, *args)
+                    true_state[slot] = checkpoint if flush else S
             # Tracker transition of _postprocess_replayssm_kernel.
-            if int(prev_committed[slot]) + seqlen > max_window:
+            if flush:
                 ring_start[slot] = (prev_start[slot] + prev_committed[slot]) % ring_len
                 num_committed[slot] = accepted
             else:
