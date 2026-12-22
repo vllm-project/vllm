@@ -10,6 +10,7 @@ chunk-versus-update tolerances.
 from __future__ import annotations
 
 import dataclasses
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -347,7 +348,10 @@ def test_flashinfer_prefill_correctness(
             dt_bias,
             conv_weight,
         )
-        out = _run_forward_core(layer, cfg, meta, mixed_qkv, b, a)
+        # The context-parallel route needs fewer (sequence, head) pairs than
+        # SMs: pin the count so that the route taken does not depend on the GPU.
+        with patch.object(current_platform, "num_compute_units", return_value=1024):
+            out = _run_forward_core(layer, cfg, meta, mixed_qkv, b, a)
         results.append((out, *layer.kv_cache))
 
     (out_ref, conv_ref, ssm_ref), (out, conv, ssm) = results
