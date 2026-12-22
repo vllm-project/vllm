@@ -828,8 +828,8 @@ class BaseProcessingInfo:
                         )
                         continue
                 if (
-                    mm_config.mm_device_do_normalize
-                    and isinstance(items, (ImageProcessorItems, VideoProcessorItems))
+                    isinstance(items, (ImageProcessorItems, VideoProcessorItems))
+                    and mm_config.mm_device_do_normalize
                     and _has_non_uint8_pixels(items.get_all())
                 ):
                     raise VLLMValidationError(
