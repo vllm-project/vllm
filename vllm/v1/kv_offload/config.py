@@ -112,22 +112,24 @@ class OffloadingParallelConfig:
     # under any topology; for the canonical layout, the canonical page itself
     # is topology-free.
     is_parallelism_agnostic: bool
+    # Workers in this engine: TP x PP x PCP.
+    engine_workers: int
+    # Workers of this engine on this host.
+    host_engine_workers: int
     # True when each rank runs its own engine (torchrun-style launch) rather
     # than one engine driving the workers over RPC.
     per_rank_engine: bool = False
 
-    @property
-    def workers_per_engine(self) -> int:
-        """Workers in one engine. External-launcher `world_size` also counts DP."""
-        return self.tp_size * self.pp_size * self.pcp_size
 
-    @property
-    def local_workers_per_engine(self) -> int:
-        """Ranks of this engine on this host."""
-        if not self.per_rank_engine:
-            return self.local_world_size
-        # External-launcher local_world_size also counts other DP replicas.
-        return self.workers_per_engine // (self.world_size // self.local_world_size)
+def count_engine_workers(tp_size: int, pp_size: int, pcp_size: int) -> int:
+    return tp_size * pp_size * pcp_size
+
+
+def count_host_engine_workers(
+    engine_workers: int, world_size: int, local_world_size: int
+) -> int:
+    """This engine's share of the workers on this host."""
+    return engine_workers * local_world_size // world_size
 
 
 @dataclass(frozen=True, slots=True)

@@ -28,11 +28,13 @@ from vllm.v1.kv_offload.config import (
     OffloadingGroupConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
+    count_engine_workers,
+    count_host_engine_workers,
 )
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 if TYPE_CHECKING:
-    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.config import VllmConfig
     from vllm.v1.executor.abstract import Executor
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
@@ -89,14 +91,6 @@ def get_sliding_window_size_in_chunks(
     return None
 
 
-def _workers_per_engine(parallel_config: "ParallelConfig") -> int:
-    return (
-        parallel_config.tensor_parallel_size
-        * parallel_config.pipeline_parallel_size
-        * parallel_config.prefill_context_parallel_size
-    )
-
-
 def _executor_class(vllm_config: "VllmConfig") -> type["Executor"] | None:
     from vllm.v1.executor.abstract import Executor
 
@@ -115,24 +109,33 @@ def _is_external_launcher(vllm_config: "VllmConfig") -> bool:
     )
 
 
-def _is_mp_or_ray(vllm_config: "VllmConfig") -> bool:
-    # RayExecutorV2 subclasses MultiprocExecutor.
-    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-
-    executor_class = _executor_class(vllm_config)
-    return executor_class is not None and issubclass(executor_class, MultiprocExecutor)
-
-
 def _shared_region_layout_supported(vllm_config: "VllmConfig") -> bool:
     """Whether ranks of one engine can share one host mmap copy."""
+    # RayExecutorV2 subclasses MultiprocExecutor.
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
+
+    executor_class = _executor_class(vllm_config)
+    if executor_class is None or not (
+        issubclass(executor_class, ExecutorWithExternalLauncher)
+        or issubclass(executor_class, MultiprocExecutor)
+    ):
+        return False
+    # One worker on the host has nothing to share.
     parallel_config = vllm_config.parallel_config
-    if _is_external_launcher(vllm_config):
-        # This engine's ranks are split across the replica's nodes.
-        return (
-            _workers_per_engine(parallel_config) // parallel_config.nnodes_within_dp > 1
+    engine_workers = count_engine_workers(
+        parallel_config.tensor_parallel_size,
+        parallel_config.pipeline_parallel_size,
+        parallel_config.prefill_context_parallel_size,
+    )
+    return (
+        count_host_engine_workers(
+            engine_workers,
+            parallel_config.world_size,
+            parallel_config.local_world_size,
         )
-    # mp/Ray local ranks all belong to this engine.
-    return _is_mp_or_ray(vllm_config) and parallel_config.local_world_size > 1
+        > 1
+    )
 
 
 def use_replicated_offload_layout(
@@ -164,6 +167,11 @@ def build_offloading_config(
     engine_id = kv_transfer_config.engine_id
 
     parallel_config = vllm_config.parallel_config
+    engine_workers = count_engine_workers(
+        parallel_config.tensor_parallel_size,
+        parallel_config.pipeline_parallel_size,
+        parallel_config.prefill_context_parallel_size,
+    )
     per_rank_engine = _is_external_launcher(vllm_config)
     if per_rank_engine and parallel_config.data_parallel_size > 1:
         # Each external-launcher process owns one DP engine.  TP ranks within
@@ -314,7 +322,7 @@ def build_offloading_config(
             and parallel_config.prefill_context_parallel_size == 1
             and (
                 parallel_config.world_size == tp_size
-                or (per_rank_engine and _workers_per_engine(parallel_config) == tp_size)
+                or (per_rank_engine and engine_workers == tp_size)
             )
         )
 
@@ -414,6 +422,12 @@ def build_offloading_config(
             data_parallel_size=parallel_config.data_parallel_size,
             data_parallel_rank_local=parallel_config.data_parallel_rank_local,
             is_parallelism_agnostic=is_parallelism_agnostic,
+            engine_workers=engine_workers,
+            host_engine_workers=count_host_engine_workers(
+                engine_workers,
+                parallel_config.world_size,
+                parallel_config.local_world_size,
+            ),
             per_rank_engine=per_rank_engine,
         ),
         replicated_layout=replicated_layout,

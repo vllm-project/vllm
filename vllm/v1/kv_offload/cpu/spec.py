@@ -229,7 +229,10 @@ class CPUOffloadingSpec(OffloadingSpec):
             # Replicated workers share one row per host. The configured budget
             # covers every host in the engine, including each row's padding.
             if self.replicated_layout:
-                region_copies = world_size // config.parallel.local_world_size
+                region_copies = (
+                    config.parallel.engine_workers
+                    // config.parallel.host_engine_workers
+                )
             region_budget = int(cpu_bytes_to_use) // region_copies
             num_copies = self._num_kv_copies()
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
@@ -344,13 +347,13 @@ class CPUOffloadingSpec(OffloadingSpec):
             local_rank = get_world_group().local_rank
         except AssertionError:
             local_rank = self.config.parallel.rank
-        return local_rank % self.config.parallel.workers_per_engine
+        return local_rank % self.config.parallel.engine_workers
 
     @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
         if not self.replicated_layout:
             return None
-        local_size = self.config.parallel.local_workers_per_engine
+        local_size = self.config.parallel.host_engine_workers
         return self.worker_rank % local_size, local_size
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:

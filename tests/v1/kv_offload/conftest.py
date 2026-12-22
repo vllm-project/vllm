@@ -13,6 +13,8 @@ from vllm.v1.kv_offload.config import (
     OffloadingGroupConfig,
     OffloadingModelConfig,
     OffloadingParallelConfig,
+    count_engine_workers,
+    count_host_engine_workers,
 )
 
 
@@ -67,6 +69,12 @@ def make_offloading_config(
     if groups is None:
         groups = (OffloadingGroupConfig(16, ("layer",), 0),)
 
+    resolved_local_world_size = (
+        world_size if local_world_size is None else local_world_size
+    )
+    resolved_tp_size = world_size if tp_size is None else tp_size
+    engine_workers = count_engine_workers(resolved_tp_size, pp_size, pcp_size)
+
     return OffloadingConfig(
         groups=groups,
         worker_kv_bytes_per_block=worker_kv_bytes_per_block,
@@ -83,10 +91,8 @@ def make_offloading_config(
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=world_size,
-            local_world_size=(
-                world_size if local_world_size is None else local_world_size
-            ),
-            tp_size=world_size if tp_size is None else tp_size,
+            local_world_size=resolved_local_world_size,
+            tp_size=resolved_tp_size,
             pp_size=pp_size,
             pcp_size=pcp_size,
             dcp_size=dcp_size,
@@ -94,6 +100,10 @@ def make_offloading_config(
             data_parallel_size=data_parallel_size,
             data_parallel_rank_local=data_parallel_rank_local,
             is_parallelism_agnostic=is_parallelism_agnostic,
+            engine_workers=engine_workers,
+            host_engine_workers=count_host_engine_workers(
+                engine_workers, world_size, resolved_local_world_size
+            ),
             per_rank_engine=per_rank_engine,
         ),
         replicated_layout=replicated_layout,

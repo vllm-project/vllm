@@ -1233,7 +1233,7 @@ def test_replicated_layout_enabled_for_external_launcher_dp():
         ("external_launcher", 2, 4, 2, 1),
     ],
 )
-def test_local_workers_per_engine_follows_launch_mode(
+def test_host_engine_workers_counts_this_engine_on_the_host(
     backend: str,
     tensor_parallel_size: int,
     nnodes: int,
@@ -1254,7 +1254,8 @@ def test_local_workers_per_engine_follows_launch_mode(
     )
 
     parallel = build_offloading_config(config, kv_cache_config).parallel
-    assert parallel.local_workers_per_engine == expected
+    assert parallel.engine_workers == tensor_parallel_size
+    assert parallel.host_engine_workers == expected
 
 
 def test_external_launcher_one_engine_rank_per_host_disables_replication():
