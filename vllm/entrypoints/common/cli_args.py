@@ -423,6 +423,11 @@ class FrontendArgs(BaseFrontendArgs):
     `--shutdown-timeout`. Must be at least 0 and less than `--shutdown-timeout`.
     If unset, drains get half of `--shutdown-timeout`. Engine shutdown gets the
     time that remains."""
+    keep_alive_on_engine_death: bool = False
+    """If set, the API server keeps running (returning errors for new
+    requests) after the engine becomes permanently unhealthy, instead of
+    shutting down. Replaces the deprecated `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`
+    environment variable."""
 
     @classmethod
     def _customize_cli_kwargs(
@@ -467,6 +472,20 @@ def resolve_skip_model_name_validation(value: bool) -> bool:
         field_name="--skip-model-name-validation",
     ):
         return value or envs.VLLM_SKIP_MODEL_NAME_VALIDATION
+    return value
+
+
+def resolve_keep_alive_on_engine_death(value: bool) -> bool:
+    """Resolve `--keep-alive-on-engine-death`, including the deprecated env.
+
+    The env var still enables keep-alive when the flag is off.
+    """
+    if get_from_deprecated_env_if_set(
+        "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
+        removal_version="v0.36.0",
+        field_name="--keep-alive-on-engine-death",
+    ):
+        return value or envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
     return value
 
 

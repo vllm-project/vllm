@@ -39,7 +39,7 @@ from starlette.datastructures import State
 from vllm_add_dummy_endpoint_plugin import DummyAdminEndpointPlugin
 
 from tests.utils import VLLM_PATH, RemoteLaunchRenderServer
-from vllm.config import VllmConfig
+from vllm.config import ParallelConfig, VllmConfig
 from vllm.entrypoints.common.cli_args import (
     make_arg_parser,
     validate_parsed_serve_args,
@@ -2018,6 +2018,23 @@ async def test_zero_timeout_sets_draining_skips_drains_and_stops(monkeypatch):
     assert not plugin.entered.is_set()
     assert events == ["engine_shutdown", "stop:drain"]
     assert engine.shutdown_allowance == 0
+
+
+@pytest.mark.asyncio
+async def test_multi_api_server_mode_skips_drains(monkeypatch):
+    """The multi-API-server launcher kills an API server 5 seconds after it asks
+    it to exit, so a drain could use up the time left for `stop`."""
+    events: list[str] = []
+    plugin = _DrainPlugin(events)
+    engine = _ServingEngineClient(events)
+    engine.vllm_config = VllmConfig(
+        shutdown_timeout=30, parallel_config=ParallelConfig(_api_process_count=2)
+    )
+    async with _serving(monkeypatch, [plugin], engine) as (state, task, _):
+        await _wait_started(state, task)
+        state.request_shutdown()
+        await _wait_closed(task)
+    assert events == ["engine_shutdown", "stop:drain"]
 
 
 @pytest.mark.asyncio

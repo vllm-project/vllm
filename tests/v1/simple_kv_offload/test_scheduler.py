@@ -66,7 +66,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.simple_kv_offload.manager import SimpleCPUOffloadScheduler
 from vllm.v1.simple_kv_offload.metadata import (
     SimpleCPUOffloadMetadata,
@@ -1477,8 +1477,9 @@ def test_lazy_walk_does_not_offload_past_eviction_window() -> None:
 # ---------------------------------------------------------------------------
 # Test 3: LRU eviction order
 # ---------------------------------------------------------------------------
+@pytest.mark.cpu_test
 def test_lru_eviction_order() -> None:
-    """With limited CPU space, oldest blocks should be evicted first.
+    """Evict the oldest blocks and keep them evicted when their request finishes.
 
     CPU block pool: num_cpu_blocks=5 -> 4 free usable blocks (1 taken by null_block).
     After storing 4 blocks (2 req_a + 2 req_b), all free slots are occupied by
@@ -1552,6 +1553,10 @@ def test_lru_eviction_order() -> None:
         cache_map = sched.cpu_block_pool.cached_block_hash_to_block
         cached = cache_map.get_one_block(bhash_with_group)
         assert cached is None, f"req_a block {i} should have been evicted"
+
+    req_a.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    sched.request_finished_all_groups(req_a, ids_a)
+    assert not sched.build_connector_meta(make_scheduler_output({})).store_gpu_blocks
 
     # req_b and req_c hashes should be present
     for i, bhash in enumerate(req_b.block_hashes[:2]):
@@ -3167,7 +3172,9 @@ def _make_dcp_hybrid_engine(
     )
 
 
-def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -> int:
+def _run_engine_request(
+    engine: Scheduler | AsyncScheduler, prompt: list[int], max_tokens: int = 1
+) -> int:
     """Run a request to completion; return the prefix-cache hit it started with.
 
     Stores and loads complete one step after they are issued.
@@ -3178,7 +3185,7 @@ def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -
     request = Request(
         f"req-engine-{len(prompt)}",
         prompt,
-        SamplingParams(max_tokens=1),
+        SamplingParams(max_tokens=max_tokens),
         None,
         block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
     )
@@ -3206,6 +3213,44 @@ def _run_engine_request(engine: Scheduler | AsyncScheduler, prompt: list[int]) -
         loaded = {request.request_id} if meta.load_event >= 0 else set()
     assert hit_tokens is not None
     return hit_tokens
+
+
+@pytest.mark.cpu_test
+def test_finished_mamba_decode_checkpoint_reaches_cpu() -> None:
+    """A replay reloads the retained decode state after GPU cache eviction."""
+    engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
+    prompt = list(range(52))
+    assert _run_engine_request(engine, prompt, max_tokens=77) == 0
+    assert engine.reset_prefix_cache(reset_connector=False)
+    replay = prompt + [99] * 77 + list(range(1000, 1010))
+    assert _run_engine_request(engine, replay) == 128
+
+
+@pytest.mark.cpu_test
+def test_abort_during_cpu_load_does_not_publish_decode_checkpoint() -> None:
+    """An aborted async load does not publish its checkpoint before recv completes."""
+    engine = _make_dcp_hybrid_engine(draft_sliding_window=False)
+    prompt = list(range(52))
+    _run_engine_request(engine, prompt, max_tokens=77)
+    assert engine.reset_prefix_cache(reset_connector=False)
+    request = Request(
+        "aborted-decode-replay",
+        prompt,
+        SamplingParams(max_tokens=78),
+        None,
+        block_hasher=get_request_block_hasher(BLOCK_SIZE // 4, sha256),
+    )
+    request.append_output_token_ids([99] * 77)
+    request.status = RequestStatus.PREEMPTED
+    request.num_preemptions = 1
+    engine.add_request(request)
+    engine.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    boundary_hash = request.block_hashes[128 // (BLOCK_SIZE // 4) - 1]
+    engine.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert (
+        engine.kv_cache_manager.block_pool.get_cached_block(boundary_hash, [0]) is None
+    )
 
 
 def test_hybrid_store_uses_resolved_group_block_sizes() -> None:
@@ -3550,6 +3595,43 @@ def test_finished_eager_store_does_not_duplicate_completed_partial_tail() -> Non
     assert attention_blocks[0].block_id in stored
     assert len(stored) == len(set(stored))
     assert len(finish_meta.store_cpu_blocks) == len(stored)
+
+    # A new prompt-tail alias on the already-cached block behind the cursor
+    # still triggers a finish copy so CPU registers the alias.
+    simulate_store_completion(sched, finish_meta.store_event)
+    alias_tokens = 3 * hash_block_size
+    assert producer.prompt_token_ids is not None
+    follow = Request(
+        request_id="req-missing-alias",
+        prompt_token_ids=producer.prompt_token_ids[: alias_tokens + 1],
+        sampling_params=producer.sampling_params,
+        pooling_params=None,
+        mm_features=None,
+        block_hasher=producer._block_hasher,
+    )
+    follow.append_output_token_ids(
+        list(range(1000, 1000 + sched.fa_block_size - len(follow.prompt_token_ids)))
+    )
+    follow.num_computed_tokens = sched.fa_block_size
+    sched.update_state_after_alloc(follow, producer_blocks, num_external_tokens=0)
+    step_meta = sched.build_connector_meta(
+        make_scheduler_output(
+            {follow.request_id: 1},
+            new_reqs={follow.request_id: producer_blocks.get_block_ids()},
+        )
+    )
+    assert not step_meta.store_gpu_blocks
+    alias = gpu_pool.cache_partial_block(
+        follow, attention_blocks[0], alias_tokens, 0, scheduler_block_size
+    )
+    assert alias is not None
+    sched.request_finished_all_groups(follow, producer_blocks.get_block_ids())
+    alias_meta = sched.build_connector_meta(make_scheduler_output({}))
+    assert attention_blocks[0].block_id in alias_meta.store_gpu_blocks
+    simulate_store_completion(sched, alias_meta.store_event)
+    assert (
+        sched.cpu_block_pool.cached_block_hash_to_block.get_one_block(alias) is not None
+    )
 
 
 def test_dcp_hybrid_offloads_prompt_tail_of_every_attention_group() -> None:
