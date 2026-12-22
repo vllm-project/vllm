@@ -29,6 +29,12 @@ pub struct HfTokenizerConfig {
     /// The Hugging Face `response_template`: a declarative description of the
     /// model's output protocol, executed by the `hf` unified parser.
     pub response_template: Option<serde_json::Value>,
+    /// The non-special added tokens that are control tokens, when the chat
+    /// template does not write them all literally.
+    pub chat_control_tokens: Option<Vec<String>>,
+    /// Whether control-token spellings in client text encode as plain text,
+    /// the default of Transformers' `apply_chat_template(sanitize_control_tokens=...)`.
+    pub sanitize_control_tokens: bool,
 }
 
 /// The `chat_template` field of `tokenizer_config.json`: one template, or the
