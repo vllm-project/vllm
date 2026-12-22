@@ -699,6 +699,8 @@ class RoutedExperts(PluggableLayer):
         shard_id: str,
         expert_id: int,
         return_success: Literal[False],
+        *,
+        checkpoint_name: str | None = None,
     ) -> None: ...
 
     @overload
@@ -710,6 +712,8 @@ class RoutedExperts(PluggableLayer):
         shard_id: str,
         expert_id: int,
         return_success: Literal[True],
+        *,
+        checkpoint_name: str | None = None,
     ) -> bool: ...
 
     def weight_loader(
@@ -720,7 +724,22 @@ class RoutedExperts(PluggableLayer):
         shard_id: str,
         expert_id: int,
         return_success: bool = False,
+        *,
+        checkpoint_name: str | None = None,
     ) -> bool | None:
+        # The generic loader supplies the checkpoint key from get_expert_mapping.
+        # Model-specific loaders that have renamed a split weight still have
+        # its physical expert and shard IDs.
+        if conflicts := getattr(self, "projection_conflicts", None):
+            key = (
+                checkpoint_name
+                if checkpoint_name is not None
+                else (expert_id, shard_id)
+            )
+            if checkpoint_name is not None and key not in conflicts:
+                raise ValueError(f"Unknown checkpoint projection {checkpoint_name!r}")
+            if conflict := conflicts.get(key):
+                raise ValueError(f"Incompatible quantization scheme for {conflict}")
         quant_config_name = self.quant_config and self.quant_config.get_name()
         if quant_config_name == "gpt_oss_mxfp4":
             # (FIXME) for gpt-oss all experts are combined
@@ -1051,7 +1070,7 @@ class RoutedExperts(PluggableLayer):
     ) -> Iterable[str]:
         expert_mapping = self.get_expert_mapping(include_fused=True)
         mapping_by_expert = _index_expert_mapping(expert_mapping)
-        incompatible = getattr(self, "incompatible_projections", ())
+        conflicts = getattr(self, "projection_conflicts", None)
         quant_method = getattr(self, "quant_method", None)
         source_method = getattr(quant_method, "requantization_source", None)
 
@@ -1089,10 +1108,7 @@ class RoutedExperts(PluggableLayer):
                         # Fused tensors use the first contiguous run of matches.
                         break
                     continue
-                if weight_name in incompatible:
-                    raise ValueError(
-                        f"Incompatible quantization scheme for {qual_name}"
-                    )
+                source = {"checkpoint_name": weight_name} if conflicts else {}
                 matched = True
                 is_per_expert_fused_w13 = (
                     not is_fused
@@ -1184,6 +1200,7 @@ class RoutedExperts(PluggableLayer):
                         shard_id=shard_id,
                         expert_id=expert_id,
                         return_success=True,
+                        **source,
                     )
                     if success:
                         logger.debug(

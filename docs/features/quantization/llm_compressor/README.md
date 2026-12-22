@@ -35,7 +35,9 @@ An ignored projection and a projection without a matching target both remain unq
 For integer and standard FP8 quantization, vLLM casts ordinary floating-point scales on load. For channelwise weights, omitting `group_size` and setting it to `-1` are equivalent.
 In a dense MLP, `down_proj` can use a different precision. In a fused MoE layer, every expert projection shares one quantization method.
 For example, if `w1` and `w3` share a buffer, excluding only `w3` or quantizing only one expert would mix unquantized and quantized weights. vLLM rejects these configurations before allocating the buffer.
-When the checkpoint layout is ambiguous, vLLM also checks the incoming projection's name and dtype before copying it.
+For MoE checkpoints vLLM considers split projections, per-expert fused projections and tensors stacked across experts separately.
+When several layouts are possible, vLLM checks the incoming projection and weight dtype before copying it.
+If a model loader has already renamed a split projection, the expert ID and shard identify the original projection.
 For example, `w13` can be stored as a single tensor or as separate `w1` and `w3` tensors. The name matters because W4A8 and W8A8 can both store weights as `torch.int8`.
 
 ## Resources

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Iterable
 from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -60,8 +59,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.transform.linear
     get_linear_transform_schemes,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
-    ProjectionMatcher,
-    find_matched_target,
+    ProjectionResolver,
     is_activation_quantization_format,
 )
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
@@ -1187,31 +1185,13 @@ class CompressedTensorsConfig(QuantizationConfig):
             return {**scheme, "format": self.quant_format}
         return scheme
 
-    def _incompatible_projections(
-        self, layer: torch.nn.Module, names: Iterable[str], scheme: dict[str, Any]
-    ) -> set[str]:
-        """Check each possible checkpoint name independently of its aliases.
-
-        W4A8 and W8A8 can both store int8 tensors. Only the name seen at
-        load time tells us which rule the compressor used for that tensor.
-        """
-        if len(self.target_scheme_map) < 2:
-            return set()
-        rules = ProjectionMatcher(self.target_scheme_map)
-        default = rules.match_class(layer)
-        expected = self._fused_scheme_key(scheme)
-        conflicts: dict[str, bool] = {}
-        incompatible = set()
-        for name in names:
-            target = rules.match(name) or default
-            if target is None:
-                continue
-            if target not in conflicts:
-                key = self._fused_scheme_key(self.target_scheme_map[target])
-                conflicts[target] = key != expected
-            if conflicts[target]:
-                incompatible.add(name)
-        return incompatible
+    def _projection_resolver(self, layer: torch.nn.Module) -> ProjectionResolver:
+        return ProjectionResolver(
+            layer,
+            self.target_scheme_map,
+            self.ignore,
+            lambda rule: self._fused_scheme_key(self.target_scheme_map[rule]),
+        )
 
     def get_scheme_dict(
         self, layer: torch.nn.Module, layer_name: str | None = None
@@ -1226,22 +1206,11 @@ class CompressedTensorsConfig(QuantizationConfig):
             } | None
 
         """
-        # Will be empty for models with only sparsity
-        if self.target_scheme_map:
-            matched_target = find_matched_target(
-                layer_name=layer_name,
-                module=layer,
-                targets=self.target_scheme_map.keys(),
-                fused_mapping=self.packed_modules_mapping,
-                ignore=self.ignore,
-                scheme_key=lambda target: self._fused_scheme_key(
-                    self.target_scheme_map[target]
-                ),
-            )
-            if matched_target is not None:
-                return self._scheme_for_target(matched_target)
-
-        return None
+        name = layer_name or ""
+        resolver = self._projection_resolver(layer)
+        shards = get_fused_shard_names(name, self.packed_modules_mapping)
+        target = resolver.linear(name, shards)
+        return self._scheme_for_target(target) if target is not None else None
 
     def has_blocked_weights(self) -> bool:
         for scheme in self.target_scheme_map.values():
@@ -1280,13 +1249,15 @@ class CompressedTensorsLinearMethod(LinearMethodBase):
             loader = weight_loader
             config = self.quantization_config
             shards = get_fused_shard_names(layer.prefix, config.packed_modules_mapping)
-            incompatible = set()
+            incompatible: set[str] = set()
             if shards and len(config.target_scheme_map) > 1:
-                scheme = config.get_scheme_dict(layer, layer.prefix)
-                if scheme is not None:
-                    incompatible = config._incompatible_projections(
-                        layer, [layer.prefix, *shards], scheme
-                    )
+                resolver = config._projection_resolver(layer)
+                selected = resolver.linear(layer.prefix, shards)
+                incompatible = {
+                    name
+                    for name in (layer.prefix, *shards)
+                    if resolver.conflicts(resolver.resolve(name), selected)
+                }
 
             @wraps(loader)
             def checked_weight_loader(param, loaded_weight, *args, **kwargs):

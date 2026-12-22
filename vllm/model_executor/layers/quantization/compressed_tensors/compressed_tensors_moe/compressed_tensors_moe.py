@@ -18,9 +18,6 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16 import (  # noqa
     WNA16_SUPPORTED_BITS,
 )
-from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
-    ProjectionMatcher,
-)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
     kMxfp8Dynamic,
@@ -30,78 +27,83 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 
-def _moe_projection_targets(
-    layer: torch.nn.Module, layer_name: str, targets: set[str], ignore: set[str]
-) -> tuple[dict[str | None, str], dict[str, str]]:
-    """Return representative projections for allocation and all possible file names."""
-    excluded = ProjectionMatcher(ignore)
-    if excluded.match_class(layer):
-        return {None: layer_name}, {}
-    selected = ProjectionMatcher(targets)
-    default = selected.match_class(layer)
-    rules = targets | ignore
-    if not any(rule.startswith(("re:", f"{layer_name}.")) for rule in rules):
-        # An exact path to the container cannot target its children.
-        return {default: layer_name}, {}
+def _moe_projection_target(quant_config, layer: torch.nn.Module, layer_name: str):
+    """Resolve complete checkpoint layouts before binding expert shards."""
+    rules = quant_config._projection_resolver(layer)
+    if rules.ignored:
+        return None
+    if not any(
+        rule.startswith(("re:", f"{layer_name}."))
+        for rule in (*rules.targets.targets, *rules.ignore.targets)
+    ):
+        return rules.default
 
-    # A logical shard can be stored separately, fused within one expert,
-    # or stacked across experts. Replicas share the logical checkpoint ID.
-    split: dict[tuple[str, str], str] = {}
-    fused: dict[tuple[str, str], str] = {}
+    # A checkpoint can split gate and up, fuse them per expert, or stack all
+    # experts. The mapping also associates each replica with its logical name.
+    split: dict[tuple[int, str], str] = {}
+    fused: dict[tuple[int, str], str] = {}
     stacked: dict[str, str] = {}
-    paths: dict[str, str] = {}
-    projections = {
-        layer.ckpt_gate_proj_name,
-        layer.ckpt_up_proj_name,
-        layer.ckpt_down_proj_name,
-    }
-    for _, path, _, shard in layer.get_expert_mapping(include_fused=True):
+    names: dict[str, str] = {}
+    for _, path, expert, shard in layer.get_expert_mapping(include_fused=True):
         suffix = path.removeprefix("experts.").removesuffix(".")
-        name = f"{layer_name}.{suffix}"
-        paths[name] = path
-        expert, _, projection = suffix.partition(".")
-        if not expert.isdecimal():
-            stacked[shard] = name
-        elif projection in projections:
-            split[expert, shard] = name
+        names[path] = f"{layer_name}.{suffix}"
+        index, _, projection = suffix.partition(".")
+        if not index.isdecimal():
+            stacked[shard] = path
+        elif projection in (
+            layer.ckpt_gate_proj_name,
+            layer.ckpt_up_proj_name,
+            layer.ckpt_down_proj_name,
+        ):
+            split[expert, shard] = path
         else:
-            fused[expert, shard] = name
+            fused[expert, shard] = path
 
-    # Determine which names each alias covers from the loader's mapping.
-    aliases = []
-    children: dict[str, set[str]] = {}
-    for key, name in split.items():
-        names = [name]
-        for alias in (fused.get(key), stacked.get(key[1])):
-            if alias is not None:
-                names.append(alias)
-        for i, alias in enumerate(names):
-            children.setdefault(alias, set()).update(names[:i])
-        aliases.append(names)
+    if not split:
+        return rules.default
 
-    # Resolve a stacked name once even when it covers hundreds of experts.
-    def match_all(matcher: ProjectionMatcher) -> dict[str, str | None]:
-        return {name: matcher.match(name, parts) for name, parts in children.items()}
+    layouts = [tuple(dict.fromkeys(split.values()))]
+    if fused:
+        layouts.append(tuple(dict.fromkeys((split | fused).values())))
+    if stacked and all(shard in stacked for _, shard in split):
+        layouts.append(tuple(dict.fromkeys(stacked.values())))
 
-    matches = [match_all(excluded), match_all(selected)]
+    matches = {path: rules.resolve(name) for path, name in names.items()}
+    primary = layouts[0]
+    split_rules = {matches[path].path_rule for path in primary}
+    incomplete = any(matches[path].priority == 0 for path in primary)
 
-    # Exclusions win over targets. Within each group, exact names win over
-    # regexes, and a split name wins a tie with a fused name.
-    def resolve(names: list[str]) -> str | None:
-        for by_name in matches:
-            for name in names:
-                if by_name[name] == name:
-                    return name
-            for name in names:
-                rule = by_name[name]
-                if rule is not None:
-                    return rule
-        return default
+    # An alias can disambiguate the layout only if a rule singles it out or
+    # the split names leave a gap. Rank a layout by its least specific match.
+    # Equal priorities keep the loader's split-first order.
+    choices = []
+    for layout in layouts:
+        first = matches[layout[0]].target
+        if any(rules.key(matches[p].target) != rules.key(first) for p in layout):
+            continue
+        named = {matches[p].path_rule for p in layout} - {None}
+        if layout != primary and not (named - split_rules or (named and incomplete)):
+            continue
+        if first is None and not named and any(m.target for m in matches.values()):
+            continue
+        choices.append((min(matches[p].priority for p in layout), first))
 
-    representatives: dict[str | None, str] = {}
-    for names in aliases:
-        representatives.setdefault(resolve(names), names[0])
-    return representatives or {default: layer_name}, paths
+    if not choices:
+        raise ValueError(
+            f"All MoE projections must share a quantization scheme in {layer_name}."
+        )
+    chosen = max(choices, key=lambda entry: entry[0])[1]
+    # Both loader entry points use this table. A known, compatible alias
+    # can share a destination shard with an incompatible split projection.
+    conflicts: dict[str | tuple[int, str], str | None] = {
+        path: names[path] if rules.conflicts(match, chosen) else None
+        for path, match in matches.items()
+    }
+    if any(conflicts.values()):
+        for slot, path in split.items():
+            conflicts[slot] = conflicts[path]
+        layer.projection_conflicts = conflicts
+    return chosen
 
 
 class CompressedTensorsMoEMethod(FusedMoEMethodBase):
@@ -111,35 +113,10 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
         layer: torch.nn.Module,
         layer_name: str,
     ) -> FusedMoEMethodBase:
-        ignore = set(quant_config.ignore)
-        targets, paths = _moe_projection_targets(
-            layer, layer_name, set(quant_config.target_scheme_map), ignore
-        )
-
-        def scheme_for(rule: str | None):
-            if rule is None or rule in ignore:
-                return None
-            return quant_config._scheme_for_target(rule)
-
-        projections = iter(targets.items())
-        target, first_name = next(projections)
-        scheme_dict = scheme_for(target)
-        key = quant_config._fused_scheme_key(scheme_dict)
-        for target, name in projections:
-            scheme = scheme_for(target)
-            if quant_config._fused_scheme_key(scheme) != key:
-                raise ValueError(
-                    "All MoE projections must use the same quantization scheme, "
-                    f"but {first_name} and {name} differ."
-                )
-
-        if scheme_dict is None:  # ignored layer
+        target = _moe_projection_target(quant_config, layer, layer_name)
+        if target is None:
             return UnquantizedFusedMoEMethod(layer.moe_config)
-
-        # Keep the loader's exact keys. A stacked parameter can be stored
-        # directly as "experts.w13" or with a ".weight" suffix.
-        conflicts = quant_config._incompatible_projections(layer, paths, scheme_dict)
-        layer.incompatible_projections = {paths[name] for name in conflicts}
+        scheme_dict = quant_config._scheme_for_target(target)
 
         # TODO: @dsikka: refactor this to use schemes as other kernels
         # are supported + check if the layer is being ignored.

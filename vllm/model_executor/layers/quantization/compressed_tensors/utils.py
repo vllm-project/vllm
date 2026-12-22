@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from functools import cached_property
 from types import MappingProxyType
+from typing import NamedTuple
 
 from compressed_tensors import CompressionFormat
 from compressed_tensors.quantization import QuantizationStrategy
@@ -56,7 +57,7 @@ class ProjectionMatcher:
     """Resolve checkpoint names and their aliases with the same rule order."""
 
     def __init__(self, targets: Iterable[str]):
-        self.targets = targets if isinstance(targets, Collection) else tuple(targets)
+        self.targets = targets if isinstance(targets, Mapping) else frozenset(targets)
 
     @cached_property
     def patterns(self) -> list[str]:
@@ -70,6 +71,9 @@ class ProjectionMatcher:
         }
         if "LinearBase" in classes:
             classes.add("Linear")
+        # ParallelLMHead inherits VocabParallelEmbedding but projects logits.
+        if "VocabParallelEmbedding" in classes and "ParallelLMHead" not in classes:
+            classes.add("Embedding")
         matched = min((name for name in classes if name in self.targets), default=None)
         # RoutedExperts combines the checkpoint's Linear projections.
         if matched is None and "RoutedExperts" in classes and "Linear" in self.targets:
@@ -87,6 +91,74 @@ class ProjectionMatcher:
             ):
                 return pattern
         return None
+
+
+class ProjectionMatch(NamedTuple):
+    target: str | None
+    path_rule: str | None
+
+    @property
+    def priority(self) -> int:
+        # Exact path, regex, class default, then an untargeted projection.
+        if self.path_rule is None:
+            return int(self.target is not None)
+        return 2 if self.path_rule.startswith("re:") else 3
+
+
+class ProjectionResolver:
+    """Resolve compressor rules on concrete checkpoint modules before fusion."""
+
+    def __init__(
+        self,
+        module: Module,
+        targets: Iterable[str],
+        ignore: Iterable[str],
+        scheme_key: Callable[[str], object],
+    ):
+        self.targets = ProjectionMatcher(targets)
+        self.ignore = ProjectionMatcher(ignore)
+        self.default = self.targets.match_class(module)
+        self.ignored = self.ignore.match_class(module) is not None
+        self.scheme_key = scheme_key
+        self._keys: dict[str, object] = {}
+
+    def resolve(self, name: str, fused_target: str | None = None) -> ProjectionMatch:
+        """Return the effective target and the path rule that selected it."""
+        excluded = self.ignore.match(name)
+        if self.ignored or excluded is not None:
+            return ProjectionMatch(None, excluded)
+        rule = fused_target or self.targets.match(name)
+        return ProjectionMatch(rule or self.default, rule)
+
+    def key(self, target: str | None) -> object:
+        if target is None:
+            return None
+        if target not in self._keys:
+            self._keys[target] = self.scheme_key(target)
+        return self._keys[target]
+
+    def conflicts(self, match: ProjectionMatch, selected: str | None) -> bool:
+        # A repacked layer may be described only by its original names.
+        # Where one layout has no rule, the loader checks the tensor dtype.
+        if match.path_rule is None and (match.target is None or selected is None):
+            return False
+        return self.key(match.target) != self.key(selected)
+
+    def linear(self, name: str, shards: list[str]) -> str | None:
+        if not shards:
+            return self.resolve(name).target
+        if self.ignored or self.ignore.match(name, shards):
+            return None
+        direct = self.targets.match(name, shards)
+        matches = [self.resolve(part, direct).target for part in shards]
+        first = self.key(matches[0])
+        if any(self.key(rule) != first for rule in matches[1:]):
+            raise ValueError(
+                f"Found different quantization schemes for the shards of "
+                f"{name} matching {matches}. "
+                "vLLM requires all shards to use the same scheme."
+            )
+        return matches[0] if all(matches) else None
 
 
 def should_ignore_layer(
@@ -133,30 +205,8 @@ def find_matched_target(
     projection, exact names take precedence over regexes and module defaults.
     If provided, `scheme_key` describes the settings the loader uses.
     """
-    layer_name = layer_name or ""
-    rules = ProjectionMatcher(targets)
-    excluded = ProjectionMatcher(ignore)
-    shards = get_fused_shard_names(layer_name, fused_mapping)
-    if excluded.match_class(module) or excluded.match(layer_name, shards):
-        return None
-    direct = rules.match(layer_name, shards)
-    if not shards:
-        return direct or rules.match_class(module)
-
-    # An ignored shard and an untargeted shard both stay unquantized.
-    default = rules.match_class(module)
-    matches = [
-        None if excluded.match(name) else direct or rules.match(name) or default
-        for name in shards
-    ]
-    if scheme_key is not None and len(set(matches)) > 1:
-        keys = [
-            scheme_key(target) if target is not None else None for target in matches
-        ]
-        if any(key != keys[0] for key in keys[1:]):
-            raise ValueError(
-                f"Found different quantization schemes for the shards of "
-                f"{layer_name} matching {matches}. "
-                "vLLM requires all shards to use the same scheme."
-            )
-    return matches[0] if all(matches) else None
+    name = layer_name or ""
+    resolver = ProjectionResolver(
+        module, targets, ignore, scheme_key or (lambda _: None)
+    )
+    return resolver.linear(name, get_fused_shard_names(name, fused_mapping))

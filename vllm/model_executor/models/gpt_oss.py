@@ -278,6 +278,8 @@ class GptOssRoutedExperts(RoutedExperts):
         shard_id: str,
         expert_id: int,
         return_success: typing.Literal[False],
+        *,
+        checkpoint_name: str | None = None,
     ) -> None: ...
 
     @typing.overload
@@ -289,6 +291,8 @@ class GptOssRoutedExperts(RoutedExperts):
         shard_id: str,
         expert_id: int,
         return_success: typing.Literal[True],
+        *,
+        checkpoint_name: str | None = None,
     ) -> bool: ...
 
     def weight_loader(
@@ -299,6 +303,8 @@ class GptOssRoutedExperts(RoutedExperts):
         shard_id: str,
         expert_id: int,
         return_success: bool = False,
+        *,
+        checkpoint_name: str | None = None,
     ) -> bool | None:
         if shard_id not in ("gpt_oss_w13", "gpt_oss_w2"):
             if return_success:
@@ -309,6 +315,7 @@ class GptOssRoutedExperts(RoutedExperts):
                     shard_id,
                     expert_id,
                     True,
+                    checkpoint_name=checkpoint_name,
                 )
             super().weight_loader(
                 param,
@@ -317,6 +324,7 @@ class GptOssRoutedExperts(RoutedExperts):
                 shard_id,
                 expert_id,
                 False,
+                checkpoint_name=checkpoint_name,
             )
             return None
 

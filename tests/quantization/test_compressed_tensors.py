@@ -988,6 +988,34 @@ def _w8a8_group(target, *, dtype="int", static=False):
     }
 
 
+@pytest.mark.parametrize(
+    "target", ["Embedding", "model.embed_tokens", r"re:.*\.embed_tokens$"]
+)
+def test_fused_layer_embedding_target_excludes_lm_head(target, default_vllm_config):
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        VocabParallelEmbedding,
+    )
+
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "pack-quantized",
+            "config_groups": {
+                "embed": {
+                    "targets": [target],
+                    "weights": {"type": "int", "num_bits": 4, "strategy": "channel"},
+                },
+            },
+        }
+    )
+    with override_parallel_groups(SingleRankGroup()):
+        embedding = VocabParallelEmbedding(
+            128, 64, quant_config=config, prefix="model.embed_tokens"
+        )
+        head = ParallelLMHead(128, 64, quant_config=config, prefix="lm_head")
+    assert embedding.weight_packed.dtype == torch.int32
+    assert config.get_scheme_dict(head, "lm_head") is None
+
+
 @pytest.mark.parametrize("explicit", ["gate_proj", "up_proj"])
 @pytest.mark.parametrize("field", ["weights", "input_activations"])
 def test_fused_layer_int8_scale_dtype_default(explicit, field):
@@ -1713,7 +1741,11 @@ def _make_routed_experts(quant_config, names=("w1", "w2", "w3")):
 @pytest.mark.parametrize(
     "projection", ["0.w2", "1.w2", "1.w13", "w2", "w13", r"re:.*\.1\.w3$"]
 )
-def test_fused_layer_moe_override_with_class_default(projection):
+def test_fused_layer_moe_override_with_class_default(projection, default_vllm_config):
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
     target = (
         projection
         if projection.startswith("re:")
@@ -1732,8 +1764,31 @@ def test_fused_layer_moe_override_with_class_default(projection):
             },
         }
     )
-    with pytest.raises(ValueError, match="All MoE projections"):
-        _make_routed_experts(config)
+    if projection in {"0.w2", "1.w2"} or projection.startswith("re:"):
+        with pytest.raises(ValueError, match="All MoE projections"):
+            _make_routed_experts(config)
+        return
+
+    # A rule for a fused alias cannot invalidate a split checkpoint.
+    with skip_checkpoint_backend_selection():
+        layer = _make_routed_experts(config)
+    split = torch.ones(32, 8, dtype=torch.int32)
+    assert list(layer.load_weights([("1.w3.weight_packed", split)])) == [
+        "w13_weight_packed"
+    ]
+    torch.testing.assert_close(layer.w13_weight_packed[1, 32:], split)
+
+    # The same rule must be enforced if the file actually uses the alias.
+    param = layer.w2_weight_packed if projection == "w2" else layer.w13_weight_packed
+    param.data.fill_(7)
+    shape = {"1.w13": (64, 16), "w2": (2, 64, 8), "w13": (2, 64, 16)}[projection]
+    with pytest.raises(ValueError, match="Incompatible quantization scheme"):
+        list(
+            layer.load_weights(
+                [(f"{projection}.weight_packed", torch.zeros(shape, dtype=torch.int32))]
+            )
+        )
+    assert torch.all(param == 7)
 
 
 @pytest.mark.parametrize(
@@ -1839,6 +1894,54 @@ def test_fused_layer_moe_checks_actual_projection_before_copy(
         list(layer.load_weights([(projection, torch.zeros(shape, dtype=torch.int8))]))
     assert torch.all(layer.w13_weight == 7)
 
+    if projection == "1.w3.weight":
+        # Hand-written model loaders have already replaced the source name.
+        for source in ({}, {"checkpoint_name": "experts.1.w3."}):
+            with pytest.raises(ValueError, match=r"quantization scheme.*1\.w3"):
+                layer.w13_weight.weight_loader(
+                    layer.w13_weight,
+                    torch.zeros(shape, dtype=torch.int8),
+                    "model.layers.0.ffn.experts.routed_experts.w13_weight",
+                    shard_id="w3",
+                    expert_id=1,
+                    return_success=True,
+                    **source,
+                )
+            assert torch.all(layer.w13_weight == 7)
+
+        # The stacked form has its own target and must not inherit the
+        # conflict attached to a split w3.
+        stacked = torch.ones_like(layer.w13_weight)
+        list(layer.load_weights([("w13.weight", stacked)]))
+        torch.testing.assert_close(layer.w13_weight, stacked)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fused_layer_moe_prefused_checkpoint(default_vllm_config, reverse):
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    # The up pattern matches gate_up_proj in this checkpoint. There is no
+    # individual gate_proj to match in the file.
+    groups = {
+        "up": _w8a8_group("re:.*up_proj$"),
+        "down": _w8a8_group("re:.*down_proj$"),
+    }
+    if reverse:
+        groups = dict(reversed(groups.items()))
+    config = CompressedTensorsConfig.from_config(
+        {"format": "int-quantized", "config_groups": groups}
+    )
+    with skip_checkpoint_backend_selection():
+        layer = _make_routed_experts(config, ("gate_proj", "down_proj", "up_proj"))
+    fused = torch.arange(64 * 64).view(64, 64).to(torch.int8)
+    down = torch.full((64, 32), 3, dtype=torch.int8)
+    weights = [("1.gate_up_proj.weight", fused), ("1.down_proj.weight", down)]
+    list(layer.load_weights(reversed(weights) if reverse else weights))
+    torch.testing.assert_close(layer.w13_weight[1], fused)
+    torch.testing.assert_close(layer.w2_weight[1], down)
+
 
 @pytest.mark.parametrize("ignored", [False, True])
 def test_fused_layer_moe_loads_consistent_experts(ignored, default_vllm_config):
@@ -1861,6 +1964,35 @@ def test_fused_layer_moe_loads_consistent_experts(ignored, default_vllm_config):
     up = torch.full((32, 64), 0.5 if ignored else 7, dtype=dtype)
     assert list(layer.load_weights([("1.w3.weight", up)])) == ["w13_weight"]
     torch.testing.assert_close(layer.w13_weight[1, 32:], up, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("target", ["Linear", r"re:.*\.w\d+$"])
+def test_fused_layer_moe_exact_exclusions(target, default_vllm_config):
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    # All original projections are ignored. A broad match for an unused
+    # stacked name must not turn the split experts into quantized layers.
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"int8": _w8a8_group(target)},
+            "ignore": [
+                f"model.layers.0.ffn.experts.{i}.{proj}"
+                for i in range(2)
+                for proj in ("w1", "w2", "w3")
+            ],
+        }
+    )
+    with skip_checkpoint_backend_selection():
+        layer = _make_routed_experts(config)
+    assert layer.w13_weight.dtype == torch.bfloat16
+    if target == "Linear":
+        # Repacking the original float weights preserves their dtype.
+        packed = torch.full((2, 64, 64), 0.5, dtype=torch.bfloat16)
+        list(layer.load_weights([("w13.weight", packed)]))
+        torch.testing.assert_close(layer.w13_weight, packed)
 
 
 @pytest.mark.parametrize("projection", ["1.w3", "1.w13", "w13", "w2"])
