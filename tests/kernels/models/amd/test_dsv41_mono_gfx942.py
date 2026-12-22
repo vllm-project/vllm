@@ -18,7 +18,8 @@
              place of main's, against main's on the same
              inputs: the MXFP8 of a 32-group, the integer bf16 rounding, the
              attention's PV operand, the route with its table, the down
-             stage's factor over the codes and a sum handed between lanes.
+             stage's factor over the codes and its shared rows on wide token
+             tiles, and a sum handed between lanes.
 
 The test kernels call the same device functions as K1 and K2, one function
 at a time, on random inputs of the model's shapes.
@@ -1065,6 +1066,107 @@ def test_fast_down_factor_matches_main_over_the_codes():
     assert err < 1e-5, err
     # a NaN group's pick: NaN in every row, in both builds
     assert bool(main[4:].isnan().all()) and bool(fast[4:].isnan().all())
+
+
+def _build_down_shared(n, s, fast):
+    """`moe.down_shared` of one down task a CTA (16 of the `n` rows) on the
+    MoE stages' own LDS (`moe.moe_smem`), the shared intermediate polled from
+    tagged pairs as the shared stage leaves it: the rows it stores for the
+    combine (`sdl`) -> `out`. `fast`: on the route shape of gfx942's fast
+    build, whose down stage takes wide token tiles (`moe.down_tiles`)."""
+    from vllm.models.deepseek_v41.amd.mono.common import plan
+    from vllm.models.deepseek_v41.amd.mono.common.sync import Addr, Mailbox, Space
+    from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import RouteShape
+
+    rs = RouteShape(384, 6, s, 8, ctas=plan.FAST_CTAS if fast else plan.BLOCKS)
+    Smem = M.moe_smem(s, rs, False)
+    offs = M.stage_lds(s, rs)["offsets"]
+
+    @fx.union
+    class U:
+        t: Smem  # type: ignore[valid-type]
+
+    @flyc.kernel(
+        name=f"test_down_shared942_{n}_{s}_{int(fast)}",
+        known_block_size=[THREADS, 1, 1],
+    )
+    def kern(sw2: Int64, sw2s: Int64, smq: Int64, smc: Int64, out: Int64):
+        # FlyDSL keys its compile cache on the scalar closure values: the
+        # shape's are read here as scalars (`_build_down`).
+        assert (rs.tokens, rs.fast) == (s, fast)
+        tid = fx.thread_idx.x
+        bid = fx.block_idx.x
+        lds = fx.SharedAllocator().allocate(U).t.peek()
+        c = {
+            "S": s,
+            "tid": tid,
+            "lane": tid % 64,
+            "wave": tid // 64,
+            "rs": rs,
+            "d": rs.dims,
+            "args": {"sw2": sw2, "sw2_s": sw2s},
+            "poll": Mailbox(fx.Int32(1)).poll,
+            "smq": Addr("smq", Space.SCRATCH, smq),
+            "smc": Addr("smc", Space.SCRATCH, smc),
+            "red": lds.red.ptr,
+            "shared_xl": lds.stage.ptr + offs["shared_xl"],
+            "shared_xsl": lds.stage.ptr + offs["shared_xsl"],
+            "sdl": lds.stage.ptr + offs["sdl"],
+        }
+        M.down_shared(c, [bid])
+        if tid < 16 * s:
+            _st(fx.ptr_load(c["sdl"] + tid), out, tid // 16 * n + bid * 16 + tid % 16)
+
+    @flyc.jit
+    def launch(sw2: Int64, sw2s: Int64, smq: Int64, smc: Int64, out: Int64):
+        kern(sw2, sw2s, smq, smc, out).launch(grid=(n // 16,), block=(THREADS,))
+
+    return launch
+
+
+@pytest.mark.parametrize("s", [12, 17])
+def test_fast_down_shared_rows_match_main(s):
+    """The fast build's down stage polls the shared expert's intermediate and
+    runs its down projection 12 tokens a pass up to 18 rows (`moe.down_tiles`)
+    where main takes 6. The rows `down_shared` leaves for the combine are
+    main's bit for bit, at a step of one wide tile and at one of a wide tile
+    and five tokens, on the TP8 share's K of 288 and its LDS layout
+    (`moe.stage_lds`)."""
+    n, k = 64, 2304 // 8
+    g = torch.Generator(device="cuda").manual_seed(6)
+    w8 = (torch.randn(n, k, device="cuda", generator=g) * 64).clamp(-448, 448)
+    w8 = w8.to(torch.float8_e4m3fn)
+    code = torch.randint(
+        118, 126, (n // 32, k // 32), device="cuda", generator=g, dtype=torch.uint8
+    )
+    mul = torch.exp2(code.double() - 127)
+    wdeq = w8.double() * mul.repeat_interleave(32, 0).repeat_interleave(32, 1)
+    sw2, sw2s = dense_copy(w8.view(torch.uint8), code)
+    y = torch.randn(s, k, device="cuda", generator=g) * 3
+    y8, ycode, ydeq = _fnuz_rows(y, q_order=False)
+
+    def pairs(words):
+        """`words` as the mailbox holds them: (word, the launch's tag)."""
+        p = torch.ones(words.numel(), 2, device="cuda", dtype=torch.int32)
+        p[:, 0] = words.reshape(-1)
+        return p
+
+    # SMQ: a token's 72 words of FNUZ bytes; SMC: its 9 groups' codes
+    smq, smc = pairs(y8.view(torch.int32)), pairs(ycode)
+    outs = []
+    for wide in (False, True):
+        out = torch.zeros(s, n, device="cuda", dtype=torch.float32)
+        _build_down_shared(n, s, wide)(
+            sw2.data_ptr(), sw2s.data_ptr(), smq.data_ptr(), smc.data_ptr(),
+            out.data_ptr(),
+        )  # fmt: skip
+        torch.accelerator.synchronize()
+        outs.append(out)
+    main, fast = outs
+    assert not torch.isnan(main).any()
+    # a row's f32 sum, rounded to bf16
+    assert _rel_err(main, ydeq @ wdeq.t()) < 2**-8 + 1e-5
+    assert torch.equal(fast, main)
 
 
 def _build_contrib(rs):
