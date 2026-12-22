@@ -1,0 +1,4 @@
+# At the repository root, not `rust/`: Cargo searches for config from the working
+# directory upwards, and CI runs from here with `--manifest-path`.
+[registry]
+global-min-publish-age = "7 days"
