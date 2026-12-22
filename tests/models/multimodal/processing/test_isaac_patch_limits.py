@@ -6,6 +6,7 @@ from PIL import Image
 
 from vllm.config import ModelConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.transformers_utils.processors.isaac import IsaacImageProcessor
 
 
 @pytest.mark.parametrize(
@@ -35,3 +36,17 @@ def test_isaac_patch_limit_matches_budget_and_profile(mm_kwargs, expected_tokens
     for inputs in (dummy, actual):
         (image,) = inputs["mm_placeholders"]["image"]
         assert image.get_num_embeds() == expected_tokens
+
+
+@pytest.mark.parametrize(
+    ("size", "expected_patches"),
+    [((300, 200), 4056), ((640, 480), 3888), ((256, 256), 4096)],
+)
+def test_isaac_upscaling_respects_patch_limit(size, expected_patches):
+    processor = IsaacImageProcessor(
+        vision_min_num_patches=4096, vision_max_num_patches=4096
+    )
+    inputs = processor(Image.new("RGB", size))
+
+    # Only the square can reach exactly 4096 patches on the aligned grid.
+    assert inputs["pixel_values"].shape[0] == expected_patches
