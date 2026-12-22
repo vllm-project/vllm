@@ -1424,6 +1424,35 @@ class Platform:
             )
 
     @classmethod
+    def supports_sequence_parallel_moe(cls, parallel_config: "ParallelConfig") -> bool:
+        """Whether this platform admits sequence-parallel MoE for the given
+        parallel configuration.
+
+        The default admits the GPU all2all backends when expert parallelism
+        is enabled with TP and DP sizes above one. Out-of-tree platforms that
+        use their own all2all backends override this to decide admission.
+        """
+        return (
+            parallel_config.all2all_backend
+            in (
+                "allgather_reducescatter",
+                "deepep_high_throughput",
+                "deepep_low_latency",
+                "deepep_v2",
+                "flashinfer_nvlink_one_sided",
+                "passthrough",
+                "mori_high_throughput",
+                "mori_low_latency",
+                "mori",
+                "nixl_ep",
+                "mooncake_ep",
+            )
+            and parallel_config.enable_expert_parallel
+            and parallel_config.tensor_parallel_size > 1
+            and parallel_config.data_parallel_size > 1
+        )
+
+    @classmethod
     def is_integrated_gpu(cls, device_id: int | None = 0) -> bool:
         """Returns whether the GPU is an integrated (UMA) device that shares
         system memory with the CPU. device_id None means the current device.

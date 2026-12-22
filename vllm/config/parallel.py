@@ -1061,25 +1061,7 @@ class ParallelConfig:
     #
     @property
     def use_sequence_parallel_moe(self) -> bool:
-        return (
-            self.all2all_backend
-            in (
-                "allgather_reducescatter",
-                "deepep_high_throughput",
-                "deepep_low_latency",
-                "deepep_v2",
-                "flashinfer_nvlink_one_sided",
-                "passthrough",
-                "mori_high_throughput",
-                "mori_low_latency",
-                "mori",
-                "nixl_ep",
-                "mooncake_ep",
-            )
-            and self.enable_expert_parallel
-            and self.tensor_parallel_size > 1
-            and self.data_parallel_size > 1
-        )
+        return current_platform.supports_sequence_parallel_moe(self)
 
     @property
     def use_all2all(self) -> bool:

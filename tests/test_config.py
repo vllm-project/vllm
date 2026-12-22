@@ -2217,6 +2217,79 @@ def test_all2all_backend_has_portable_default():
     assert ParallelConfig().all2all_backend == "allgather_reducescatter"
 
 
+def test_sequence_parallel_moe_admission_delegates_to_platform(monkeypatch):
+    """Admission is asked of the current platform, so an out-of-tree platform
+    can decide it without patching ParallelConfig."""
+    import vllm.config.parallel as parallel
+    from vllm.platforms.interface import Platform
+
+    class DpIndifferentPlatform(Platform):
+        @classmethod
+        def supports_sequence_parallel_moe(cls, parallel_config) -> bool:
+            return (
+                parallel_config.enable_expert_parallel
+                and parallel_config.tensor_parallel_size > 1
+            )
+
+    class VetoPlatform(Platform):
+        @classmethod
+        def supports_sequence_parallel_moe(cls, parallel_config) -> bool:
+            return False
+
+    config = _parallel_config(
+        all2all_backend="allgather_reducescatter",
+        enable_expert_parallel=True,
+        tensor_parallel_size=2,
+    )
+    assert config.use_sequence_parallel_moe is False
+    monkeypatch.setattr(parallel, "current_platform", DpIndifferentPlatform)
+    assert config.use_sequence_parallel_moe is True
+
+    admitted = _parallel_config(
+        all2all_backend="allgather_reducescatter",
+        enable_expert_parallel=True,
+        tensor_parallel_size=2,
+        data_parallel_size=2,
+    )
+    assert admitted.use_sequence_parallel_moe is True
+    monkeypatch.setattr(parallel, "current_platform", VetoPlatform)
+    assert admitted.use_sequence_parallel_moe is False
+
+
+def test_default_platform_sequence_parallel_moe_admission():
+    """The base Platform hook keeps the GPU all2all allowlist and the
+    expert-parallel, TP>1 and DP>1 conditions."""
+    from vllm.platforms.interface import Platform
+
+    admitted = _parallel_config(
+        all2all_backend="deepep_low_latency",
+        enable_expert_parallel=True,
+        tensor_parallel_size=2,
+        data_parallel_size=2,
+    )
+    assert Platform.supports_sequence_parallel_moe(admitted) is True
+
+    no_dp = _parallel_config(
+        all2all_backend="deepep_low_latency",
+        enable_expert_parallel=True,
+        tensor_parallel_size=2,
+        data_parallel_size=1,
+    )
+    assert Platform.supports_sequence_parallel_moe(no_dp) is False
+
+    no_ep = _parallel_config(
+        all2all_backend="deepep_low_latency",
+        enable_expert_parallel=False,
+        tensor_parallel_size=2,
+        data_parallel_size=2,
+    )
+    assert Platform.supports_sequence_parallel_moe(no_ep) is False
+
+    assert admitted.use_sequence_parallel_moe is True
+    assert admitted.use_all2all is True
+    assert no_dp.use_sequence_parallel_moe is False
+
+
 def _pretend_cuda_host(monkeypatch, cpu_arch, capability) -> None:
     # Import modules with import-time platform probes before faking CUDA, so
     # they never query CUDA-only `_C` ops missing from non-CUDA builds.
