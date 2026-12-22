@@ -280,8 +280,10 @@ check. Omit it, or set `blocks_per_chunk` (for example
 Offloading the linear-attention state also brings the offload restrictions for
 Mamba groups:
 
-- `store_trigger='on_preemption'` fails at startup, and
-  `sync_load_budget_bytes` is ignored with a warning (CPU hits load
+- `store_trigger='on_preemption'` requires
+  `prefix_cache_retention_interval=0` and `blocks_per_chunk=1`; with any other
+  values it fails at startup.
+- `sync_load_budget_bytes` is ignored with a warning (CPU hits load
   asynchronously).
 - For a fixed `cpu_bytes_to_use`, the tier holds fewer blocks. Each tier slot
   holds a page of every offloaded group, so on GLM-5.3-Flash it grows from
