@@ -1695,8 +1695,11 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False, before_ffn=None):
         mb_back.kernarg_prefetch(8 * len(A))
         # the epoch's load behind the prefetch, ahead of the split's
         ep_of()
-        if const_expr(not key.index and mb_back.split_preloads(bkey)):
-            spre = mb_back.split_preload(bkey, A, bid)
+        if const_expr(mb_back.split_preloads(bkey)):
+            spre = mb_back.split_preload(bkey, A, bid, key.index)
+    # an index source of the fast build: its split units list their own keys
+    # (`back.kt_word`); of another build: the key table, below
+    own_keys = key.index and bkey.fast
     bargs = {
         n: A[n]
         for n in (
@@ -1722,6 +1725,9 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False, before_ffn=None):
         )
     }
     bargs.update(out=0, out_stride=0, zrec=A["zrec"])
+    if const_expr(own_keys):
+        names = ("slot", "swa_idx", "swa_lens", "t2r", "topk", "comp_bt", "bt_stride")
+        bargs.update({n: A[n] for n in names})
     blayout = {
         n: layout[n]
         for n in back_scratch(s, Dims(tp), start=0, tuned=key.tuned, fast=key.back_fast)
@@ -1740,6 +1746,8 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False, before_ffn=None):
     c = mb_back.back_context(
         bkey, views, bargs, scratch, None if ahead else tag, blayout
     )
+    if const_expr(own_keys):
+        c["kt_word"] = (key.ratio, key.swa_width)
     if const_expr(ahead):
         n_split = mb_back.back_plan(bkey)[1]
         if const_expr(not key.index and n_split <= BLOCKS):
@@ -1806,7 +1814,7 @@ def _k2_body(key: MonoBuild, lds, A: dict, ep_of, fuse=False, before_ffn=None):
         c["tl"], c["tl_points"] = tl, K2_POINTS
     if const_expr(not ahead):
         mb_back.epoch_begin(c, A["epoch"], ep)
-    if const_expr(key.index):
+    if const_expr(key.index and not own_keys):
         # the key table, from the top-k vLLM's indexer selected after K1,
         # on the last CTAs: each split task waits on its token's
         ckt = {
@@ -2440,9 +2448,8 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
     (`DSV41MonoLayer.merges`)."""
     s, tp = key.tokens, key.tp
     assert 1 <= s <= MAX_TOKENS
-    # gfx942: K1 on its split plan, and a K2 that builds no key table
-    # (`keylist.launch` writes an index source's)
-    assert not GFX942 or (not key.index and _k1_split(nkey) is not None)
+    # gfx942: K1 on its split plan (the fast build at one token tile)
+    assert not GFX942 or _k1_split(nkey) is not None
     assert key.ctas == nkey.ctas
     assert (nkey.tokens, nkey.tp) == (s, tp) and nkey.fold
     assert (key.tuned, key.tuned_front) == (nkey.tuned, nkey.tuned_front)

@@ -1345,7 +1345,8 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
                 if ratio:
                     # once more as an index source: K1 also hands its normed
                     # input and qr to the top-k selection (the top-k stays),
-                    # and the keys are listed by a launch of their own
+                    # and the keys are listed by a launch of their own or, in
+                    # the fast build, by K2's split units
                     seen: list = []
                     index = launch(
                         ws, s, ins, part, ffn=False,

@@ -101,6 +101,7 @@ from .plan import (
     ROPE,
     ROWS,
     TILE,
+    TOPK,
     WINDOW,
     WOA_ROWS,
     WOA_ROWS_FAST,
@@ -226,6 +227,58 @@ def key_val(c, t, k):
     # a table this launch wrote (``krdy``) is read past the CU's cache
     cm = CM_DEV if const_expr("krdy" in c) else 0
     return ld_i32(c["args"]["kt"], t * KEYS + fx.min(fx.max(k, 0), KEYS - 1), cm)
+
+
+# An index source in the fast build: K1 writes no key table (the keys need
+# the top-k vLLM's indexer writes between the kernels), so each split unit
+# lists its own keys, and the combine its token's key count, from the inputs
+# of K1's `front.stage_kt` by its formula. Nothing reads KT / KLEN there, so
+# they are not stored. `c["kt_word"]`: (compress ratio, window width).
+
+
+def kt_loads(a, t, k):
+    """Token t's inputs of key word k that need no earlier result: its slot,
+    position, window length and request (the low words of the int64 ones, as
+    stage_kt reads them) and its top-k entry."""
+    return {
+        "slot": ld_i32(a["slot"], 2 * t),
+        "pos": ld_i32(a["pos"], 2 * t),
+        "nswa": ld_i32(a["swa_lens"], t),
+        "req": ld_i32(a["t2r"], t),
+        "local": ld_i32(a["topk"], t * TOPK + fx.min(k, TOPK - 1)),
+    }
+
+
+def kt_count(c, raw):
+    """(kv_len, ntopk) of a token from its `kt_loads`: stage_kt's."""
+    live = raw["slot"] >= 0
+    nswa = live.select(raw["nswa"], fx.Int32(0))
+    ntopk = fx.min((raw["pos"] + 1) // c["kt_word"][0], fx.Int32(TOPK))
+    ntopk = live.select(ntopk, fx.Int32(0))
+    return ntopk + nswa, ntopk
+
+
+def kt_word(c, t, k, raw):
+    """(kv_len, stage_kt's KT[t][k]) from `kt_loads`: the word of key k
+    (k < KEYS), the compressed slot | 1 << 31 of top-k entry k for k < ntopk
+    (-1 for a -1 entry), the window slot for k in [ntopk, kv_len), else -1.
+    Its window slot and block-table word load here, the latter at entry 0
+    where the word does not take it (k >= ntopk: an entry the indexer did not
+    write, a pad row's request)."""
+    a = c["args"]
+    width = c["kt_word"][1]
+    kv_len, ntopk = kt_count(c, raw)
+    sidx = fx.min(fx.max(k - ntopk, 0), width - 1)
+    s_slot = ld_i32(a["swa_idx"], t * width + sidx)
+    val = (k < kv_len).select(s_slot, fx.Int32(-1))
+    local = raw["local"]
+    lc = fx.max(local, 0)
+    e = a["comp_block"]
+    head = k < ntopk
+    at = head.select(raw["req"] * a["bt_stride"] + lc // e, fx.Int32(0))
+    c_slot = (ld_i32(a["comp_bt"], at) * e + lc % e) | fx.Int32(-2147483648)
+    c_val = (local >= 0).select(c_slot, fx.Int32(-1))
+    return kv_len, head.select(c_val, val)
 
 
 def key_rec(c, val, sgpr=False):
@@ -1042,12 +1095,9 @@ def stage_split_fast(c, unit):
     # ... and its records (``split_records``)
     recs = pre is not None
     pre_recs = (pre["scw"], pre["nope"], pre["rope"]) if recs else None
-    if const_expr(recs):
-        kv_len, okv, is_c, qv = pre["kv_len"], pre["okv"], pre["is_c"], pre["qv"]
-    else:
-        kv_len = ld_i32(a["klen"], t)
-        data, sc, okv, is_c = key_rec(c, key_val(c, t, key))
-        qv = [
+
+    def q_loads():
+        return [
             fx.Vector(
                 bo.buffer_load(
                     rsrc(a["q"]),
@@ -1059,6 +1109,21 @@ def stage_split_fast(c, unit):
             )
             for qi in range(cdiv(qrow, THREADS))
         ]
+
+    if const_expr(recs):
+        kv_len, okv, is_c, qv = pre["kv_len"], pre["okv"], pre["is_c"], pre["qv"]
+    elif const_expr("kt_word" in c):
+        # an index source: the unit's own key words; q, which needs none of
+        # them, out with their first loads
+        raw = kt_loads(a, t, key)
+        qv = q_loads()
+        word = kt_word(c, t, key, raw)
+        kv_len = word[0]
+        data, sc, okv, is_c = key_rec(c, word[1])
+    else:
+        kv_len = ld_i32(a["klen"], t)
+        data, sc, okv, is_c = key_rec(c, key_val(c, t, key))
+        qv = q_loads()
 
     def store_q():
         # q of every head into LDS (bf16 rows of 512 + pad), 16 B a thread
@@ -1550,7 +1615,16 @@ def stage_combine_fast(c, unit):
     nchunk = c["nchunk"]
     assert nchunk <= 16, nchunk  # the chunks' stats: lanes of one DPP row
     ck = chunk_keys(d, s)
-    kv_len = ld_i32(a["klen"], t)
+    if const_expr("kt_word" in c):
+        # an index source: the token's key count as its split units list it
+        raw = {
+            "slot": ld_i32(a["slot"], 2 * t),
+            "pos": ld_i32(a["pos"], 2 * t),
+            "nswa": ld_i32(a["swa_lens"], t),
+        }
+        kv_len = kt_count(c, raw)[0]
+    else:
+        kv_len = ld_i32(a["klen"], t)
     nlive = (kv_len + ck - 1) // ck
     pos = ld_i32(a["pos"], 2 * t)
     sink = ld_f32(a["sink"], h) * fx.Float32(LOG2E)
@@ -2216,12 +2290,14 @@ def kernarg_prefetch(nbytes):
     )
 
 
-def split_preload(key, a, bid):
+def split_preload(key, a, bid, index=False):
     """A fast build's split loads that need no earlier result: CTA bid's one
     split unit's (`n_split <= BLOCKS`) key count, key table word and q rows,
     issued at K2's entry so they are in flight with the epoch's and the
     peers' loads (`stage_split_fast` takes them). A CTA without a live unit
-    loads a clamped unit's and never reads them."""
+    loads a clamped unit's and never reads them. `index`: an index source's,
+    the inputs of its unit's own key words (`kt_loads`) in place of the key
+    table's."""
     s, d = key.tokens, Dims(key.tp)
     nchunk, n_split = back_plan(key)[:2]
     assert n_split <= BLOCKS
@@ -2232,10 +2308,17 @@ def split_preload(key, a, bid):
     t = fx.min(tu, s - 1)
     k = ch * ck + (wave % (ck // 16)) * 16 + lane % 16
     qrow = d.heads * HEAD_DIM // 8
+    live = (bid < n_split) & (tu < s)
+    if const_expr(index):
+        words = {"t": t, "k": k, "raw": kt_loads(a, t, k)}
+    else:
+        words = {
+            "kv_len": ld_i32(a["klen"], t),
+            "val": ld_i32(a["kt"], t * KEYS + fx.min(fx.max(k, 0), KEYS - 1)),
+        }
     return {
-        "live": (bid < n_split) & (tu < s),
-        "kv_len": ld_i32(a["klen"], t),
-        "val": ld_i32(a["kt"], t * KEYS + fx.min(fx.max(k, 0), KEYS - 1)),
+        "live": live,
+        **words,
         "qv": [
             fx.Vector(
                 bo.buffer_load(
@@ -2259,6 +2342,10 @@ def split_records(c, key, bid):
     pre = c["split_pre"]
     nkt = chunk_keys(Dims(key.tp), key.tokens) // 16
     g = c["lane"] // 16
+    if const_expr("raw" in pre):
+        # an index source: the unit's own key words
+        word = kt_word(c, pre["t"], pre["k"], pre["raw"])
+        pre.update(kv_len=word[0], val=word[1])
     data, sc, okv, is_c = key_rec(c, pre["val"], sgpr=True)
     zero4 = fx.Vector.filled(4, 0, fx.Int32)
     nope = [zero4 for _ in range(NOPE // 64)]
@@ -2279,7 +2366,7 @@ def split_records(c, key, bid):
 
 def split_preloads(key) -> bool:
     """Whether a build's K2 can take `split_preload`: a fast token-major build
-    whose split units fit one a CTA (its key table from K1: the caller's)."""
+    whose split units fit one a CTA."""
     return key.fast and back_plan(key)[1] <= BLOCKS
 
 

@@ -17,7 +17,8 @@ same format:
 
 ntopk is min((position + 1) // ratio, TOPK), as in `stage_kt`, and a token
 whose slot is -1 has no keys. tests/kernels/models/amd/test_dsv41_mono_gfx942.py
-compares the result with a reference built in torch.
+compares the result with a reference built in torch. The fast build's K2
+takes no such launch: its split units list the same words (`back.kt_word`).
 """
 
 import torch

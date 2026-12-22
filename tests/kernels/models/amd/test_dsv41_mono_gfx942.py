@@ -4,7 +4,9 @@
 (vllm/models/deepseek_v41/amd/mono) on the GPU.
 
   key lists  keylist.launch, which writes K2's key lists on an index layer,
-             against a reference built in torch from its documented format.
+             against a reference built in torch from its documented format;
+             the key words the fast K2's split units list themselves against
+             that launch.
   entry seam AITER's delayed seam on the expanded residual, which the first
              layer uses with the mono layers on, against vLLM's torch seam
              on the folded weight.
@@ -51,7 +53,7 @@ import flydsl.compiler as flyc  # noqa: E402
 import flydsl.expr as fx  # noqa: E402
 from aiter.ops.flydsl.kernels import buffer_ops as bo  # noqa: E402
 from flydsl.expr import const_expr, gpu, range_constexpr  # noqa: E402
-from flydsl.expr.typing import Int64, T  # noqa: E402
+from flydsl.expr.typing import Int32, Int64, T  # noqa: E402
 
 from vllm.models.deepseek_v41.amd.mono.attention import gemv as G  # noqa: E402
 from vllm.models.deepseek_v41.amd.mono.attention.device import (  # noqa: E402
@@ -172,6 +174,142 @@ def test_keylist_matches_torch_reference(ratio):
     )
     assert torch.equal(klen.cpu(), ref_klen)
     assert torch.equal(kt.cpu(), ref_kt)
+
+
+def _build_key_words(s, ratio):
+    """The key words and counts of an index source's split units in the fast
+    K2 (`back.kt_loads`, `kt_word`, `kt_count`), stored where keylist.launch
+    stores them: a unit (token, chunk) a CTA, its keys one a lane."""
+    from vllm.models.deepseek_v41.amd.mono.attention import back
+    from vllm.models.deepseek_v41.amd.mono.attention.plan import KEYS, WINDOW
+
+    ck = back.SPLIT_KEYS_942
+    nchunk = KEYS // ck
+
+    @flyc.kernel(
+        name=f"test_key_words942_{s}_{ratio}", known_block_size=[THREADS, 1, 1]
+    )
+    def kern(
+        kt: Int64,
+        klen: Int64,
+        slot: Int64,
+        pos: Int64,
+        swa_idx: Int64,
+        swa_lens: Int64,
+        t2r: Int64,
+        topk: Int64,
+        comp_bt: Int64,
+        bt_stride: Int32,
+        comp_block: Int32,
+    ):
+        bid = fx.block_idx.x
+        t, k = bid // nchunk, bid % nchunk * ck + fx.thread_idx.x % ck
+        a = dict(
+            slot=slot,
+            pos=pos,
+            swa_idx=swa_idx,
+            swa_lens=swa_lens,
+            t2r=t2r,
+            topk=topk,
+            comp_bt=comp_bt,
+            bt_stride=bt_stride,
+            comp_block=comp_block,
+        )
+        c = {"args": a, "kt_word": (ratio, WINDOW)}
+        raw = back.kt_loads(a, t, k)
+        kv_len, word = back.kt_word(c, t, k, raw)
+        # (every thread of a token's units holds its counts, eight a key word)
+        _st(word, kt, t * KEYS + k)
+        _st(kv_len, klen, t)
+        _st(back.kt_count(c, raw)[1], klen, s + t)
+
+    @flyc.jit
+    def launch(
+        kt: Int64,
+        klen: Int64,
+        slot: Int64,
+        pos: Int64,
+        swa_idx: Int64,
+        swa_lens: Int64,
+        t2r: Int64,
+        topk: Int64,
+        comp_bt: Int64,
+        bt_stride: Int32,
+        comp_block: Int32,
+    ):
+        kern(
+            kt,
+            klen,
+            slot,
+            pos,
+            swa_idx,
+            swa_lens,
+            t2r,
+            topk,
+            comp_bt,
+            bt_stride,
+            comp_block,
+        ).launch(grid=(s * nchunk,), block=(THREADS,))
+
+    return launch
+
+
+@pytest.mark.parametrize("ratio", [1, 2, 4])
+def test_fast_k2_key_words_match_keylist(ratio):
+    """In the fast build an index source's K2 lists its keys in its split
+    units, in place of keylist.launch between vLLM's indexer and K2. Its key
+    words and counts must be that launch's KT and KLEN, word for word: rows of
+    no, some and all 512 top-k entries, with -1 entries, short and empty
+    windows, a top-k tail the indexer did not write, and a padded token whose
+    request and top-k row are not valid (no key word takes them)."""
+    from vllm.models.deepseek_v41.amd.mono import keylist
+    from vllm.models.deepseek_v41.amd.mono.attention.plan import KEYS, TOPK, WINDOW
+
+    g = torch.Generator().manual_seed(10 + ratio)
+    S, reqs, cb, blocks, pad = 8, 2, 64, 3000, 6
+    edge = ratio * TOPK
+    pos = torch.tensor([0, 3, 40, edge - 2, edge - 1, 131071, 70000, 2047])
+    slot = torch.randint(0, 1 << 30, (S,), generator=g, dtype=torch.int64)
+    slot[pad] = -1
+    t2r = torch.tensor([0, 0, 0, 1, 1, 1, 1 << 20, 0], dtype=torch.int32)
+    swa_lens = torch.minimum(pos + 1, torch.tensor(WINDOW)).to(torch.int32)
+    swa_lens[5], swa_lens[7] = 0, 17
+    swa_idx = torch.randint(0, 1 << 24, (S, 1, WINDOW), generator=g, dtype=torch.int32)
+    swa_idx[3, 0, 5:9] = -1
+    # past a row's entries: rows another step left there
+    topk = torch.randint(0, 1 << 30, (S, TOPK), generator=g, dtype=torch.int32)
+    for t in range(S):
+        entries = (int(pos[t]) + 1) // ratio
+        n = min(entries, TOPK)
+        if t != pad:
+            topk[t, :n] = torch.randperm(entries, generator=g)[:n]
+    topk[4, 10:20] = -1
+    bt = torch.randint(0, 1 << 20, (reqs, blocks), generator=g, dtype=torch.int32)
+    ins = [t.cuda() for t in (slot, pos, swa_idx, swa_lens, t2r, topk, bt)]
+
+    def buffers():
+        # a guard past each list's end: no word outside the lists is written
+        return [
+            torch.full((n + 64,), -7, dtype=torch.int32, device="cuda")
+            for n in (S * KEYS, 2 * S)
+        ]
+
+    ref_kt, ref_klen = buffers()
+    keylist.launch(ref_kt, ref_klen, *ins[:5], ratio, ins[5], ins[6], cb)
+    kt, klen = buffers()
+    _build_key_words(S, ratio)(
+        kt.data_ptr(),
+        klen.data_ptr(),
+        *(t.data_ptr() for t in ins),
+        blocks,
+        cb,
+    )
+    torch.accelerator.synchronize()
+    assert torch.equal(klen, ref_klen)
+    assert torch.equal(kt, ref_kt)
+    # every key word and count was written, and bit 31 marks compressed rows
+    assert not bool((ref_kt[: S * KEYS] == -7).any())
+    assert bool((ref_kt[: S * KEYS] < -1).any())
 
 
 # Entry seam
@@ -664,8 +802,9 @@ def test_moe_up_gate_on_the_folded_copy(s):
 def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
     """A whole layer's K1 and K2 take the fast build (K2 one CTA a CU, on the
     folded copy of w13, its ug tasks of one FP4 group up to 18 rows, merged
-    with the next layer's K1 at 6 rows) only at TP8 on an MI300X (304
-    compute units), and not under VLLM_BATCH_INVARIANT.
+    with the next layer's K1 at 6 rows, an index source's keys listed by its
+    split units) only at TP8 on an MI300X (304 compute units), and not under
+    VLLM_BATCH_INVARIANT.
     The FFN launch, TP4 and every other deployment keep the 256-CTA kernels,
     the plain copy and main's peer buffer: none of their builds selects a fast
     path, but for the tuned seam of a DSpark draft layer's FFN launch beside a
@@ -674,7 +813,7 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
     from vllm.models.deepseek_v41.amd.mono import layer
     from vllm.models.deepseek_v41.amd.mono.common import arch, plan
     from vllm.models.deepseek_v41.amd.mono.layer import MonoBuild
-    from vllm.models.deepseek_v41.amd.mono.runner import ug_groups_at
+    from vllm.models.deepseek_v41.amd.mono.runner import DSV41MonoLayer, ug_groups_at
     from vllm.models.deepseek_v41.amd.mono.stages.moe_shape import route_shape
     from vllm.models.deepseek_v41.amd.mono.weights942 import folded
 
@@ -704,6 +843,11 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
         rows = (6, 7, 12, 18)
         return [s for s in rows if layer._k1_split(MonoBuild(s, tp, 0)) is not None]
 
+    def own_keys(tp):
+        # whether an index source's K2 lists the layer's keys itself, with no
+        # keylist.launch between vLLM's indexer and K2
+        return not DSV41MonoLayer._keylist(MonoBuild(6, tp, 2, index=True))
+
     names = {
         current_platform.get_device_name(i)
         for i in range(current_platform.device_count())
@@ -728,6 +872,7 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
         assert ug_split(8) == ([1, 1, 2, 1] if fast else [2] * 4)
         assert ug_split(4) == [2] * 4
         assert mergeable(8) == ([6] if fast else []) and mergeable(4) == []
+        assert own_keys(8) == fast and not own_keys(4)
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
         plan.one_cta_a_cu.cache_clear()
         assert arch.k2_ctas(8) == plan.BLOCKS
@@ -735,6 +880,7 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
         assert not any(selected(MonoBuild(6, 8, 0))) and not any(selected(draft()))
         assert not draft().dense_seam
         assert ug_split(8) == [2] * 4 and mergeable(8) == []
+        assert not own_keys(8)
         # a gfx942 GPU of another size (the mono layer itself needs 256 CUs)
         monkeypatch.delenv("VLLM_BATCH_INVARIANT")
         monkeypatch.setattr(
@@ -748,6 +894,7 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
         assert not any(selected(MonoBuild(6, 8, 0))) and not any(selected(draft()))
         assert not draft().dense_seam
         assert ug_split(8) == [2] * 4 and mergeable(8) == []
+        assert not own_keys(8)
     finally:
         monkeypatch.undo()
         plan.one_cta_a_cu.cache_clear()

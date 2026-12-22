@@ -400,11 +400,16 @@ class DSV41MonoLayer:
         return ug_groups_at(self.tp, tokens)
 
     @staticmethod
-    def _k2_build(b: MonoBuild) -> MonoBuild:
-        """K2's build of a layer whose K1's is `b`. On gfx942, keylist.launch
-        writes an index source's keys between vLLM's indexer and K2
-        (`forward`), so its K2 is the one without the key-table build."""
-        return replace(b, index=False) if GFX942 else b
+    def _keylist(b: MonoBuild) -> bool:
+        """Whether keylist.launch writes an index source's keys between
+        vLLM's indexer and K2 (`forward`): on gfx942, except in the fast
+        build, whose K2 lists them itself (`back.kt_word`)."""
+        return GFX942 and not b.back_fast
+
+    def _k2_build(self, b: MonoBuild) -> MonoBuild:
+        """K2's build of a layer whose K1's is `b`: without the key-table
+        build where keylist.launch writes the keys."""
+        return replace(b, index=False) if self._keylist(b) else b
 
     def merged_kernel(self, key: MonoBuild, nkey: MonoBuild):
         k = ("k2k1", self._k2_build(key), nkey)
@@ -826,8 +831,8 @@ class DSV41MonoLayer:
                 kb["qr"][:M],
                 None if GFX942 else self.index_qx(M, b, scratch),
             )
-            if GFX942:
-                # K1 of an index source writes no keys. The gfx942 K2 has no
+            if self._keylist(b):
+                # K1 of an index source writes no keys. This K2 has no
                 # key-table build, so the keys of the top-k that select just
                 # wrote are listed here, as K1's stage_kt lists them.
                 from .keylist import launch as keylist_launch

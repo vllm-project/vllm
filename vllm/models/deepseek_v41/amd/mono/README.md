@@ -53,8 +53,11 @@ new, reading vLLM's KV records and weights as loaded.
   group whose waves run one w13 tile each (`runner.ug_groups_at`,
   `RouteShape.ug_wave_tiles`). At a step of exactly 6 rows (one request's),
   where K1 is on its split plan, a layer's K2 and the next layer's K1 run as
-  one launch on K2's grid (`DSV41MonoLayer.merges`). They give the other
-  paths' values bit for bit.
+  one launch on K2's grid (`DSV41MonoLayer.merges`). At every step width an
+  index source's K2 lists the layer's keys in its split units
+  (`back.kt_word`); the other gfx942 builds take them from a launch of
+  `keylist.py` between vLLM's indexer and K2. They give the other paths'
+  values bit for bit.
   The FFN launch beside it (`MonoBuild.k2`) keeps its 256 CTAs and a plain
   copy of w13: a target layer's is unchanged, a DSpark draft layer's takes
   the tuned seam (`MonoBuild.tuned_seam`) and, at every step width, ug tasks
