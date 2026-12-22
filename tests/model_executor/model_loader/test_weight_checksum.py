@@ -165,7 +165,7 @@ def test_weight_checker_conflict(model, reset, kwargs, expected):
     if expected is None:
         assert conflict is None
     else:
-        assert expected in conflict
+        assert conflict is not None and expected in conflict
 
 
 def test_checksums_and_reset_select_models(monkeypatch):
