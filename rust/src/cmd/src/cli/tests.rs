@@ -19,11 +19,12 @@ use vllm_text::backend::hf::{HfToken, ModelSource};
 use vllm_tracing::{LogFormatter, LogLevel};
 
 use super::{
-    ArgsJsonError, BenchCommand, Cli, Command, DtypeArg, FrontendConfig, LogStatsInterval,
-    ServeArgs, SharedRuntimeArgs, parse_int_flag, parse_runtime_args_json,
+    ArgsJsonError, BenchCommand, Cli, Command, DtypeArg, FrontendConfig, ServeArgs,
+    SharedRuntimeArgs, parse_int_flag, parse_runtime_args_json,
 };
 
-use super::MmProcessorCacheType;
+use super::engine_core::LogStatsInterval;
+use super::mm_cache::MmProcessorCacheType;
 use crate::frontend::model_registry;
 
 /// Read `--args-json` as the frontend does, with the error as it prints.
@@ -294,7 +295,7 @@ fn serve_render_and_args_json_read_media_access_flags() {
             "allowed_local_media_path": "/srv/media", "media_fetch_max_retries": 3}"#,
     )
     .unwrap();
-    assert_eq!(args.media.media_access(), media_access);
+    assert_eq!(args.server.media.media_access(), media_access);
 }
 
 /// `serve`, `render` and the `--args-json` Python passes read
@@ -320,9 +321,9 @@ fn serve_render_and_args_json_read_renderer_num_workers() {
         format!(r#"{{"model_tag": "Qwen/Qwen3-0.6B", "renderer_num_workers": {workers}}}"#)
     };
     let args = parse_runtime_args_json(&json("2")).unwrap();
-    assert_eq!(args.media.media_concurrency().get(), 2);
+    assert_eq!(args.server.media.media_concurrency().get(), 2);
     let args = parse_runtime_args_json(&json("null")).unwrap();
-    assert_eq!(args.media.media_concurrency().get(), 4);
+    assert_eq!(args.server.media.media_concurrency().get(), 4);
     assert!(parse_runtime_args_json(&json("0")).is_err());
 }
 
@@ -418,133 +419,191 @@ fn serve_args_forward_python_flags_with_separator() {
             command: Serve(
                 ServeArgs {
                     headless: false,
-                    host: "127.0.0.1",
-                    port: 8000,
-                    uds: None,
-                    grpc_port: None,
+                    listeners: ListenerArgs {
+                        host: "127.0.0.1",
+                        port: 8000,
+                        uds: None,
+                        grpc_port: None,
+                    },
                     remote_generation_url: None,
                     logging: LoggingArgs {
                         log_level: None,
                         logging_config: None,
                     },
                     runtime: SharedRuntimeArgs {
-                        model: ModelArgs {
-                            id: "Qwen/Qwen3-0.6B",
-                            revision: None,
-                            tokenizer: None,
-                            tokenizer_revision: None,
-                            hf_config_path: None,
-                            skip_tokenizer_init: false,
-                            hf_token: None,
-                            use_modelscope: None,
+                        server: ServerArgs {
+                            model: ModelArgs {
+                                id: "Qwen/Qwen3-0.6B",
+                                revision: None,
+                                tokenizer: None,
+                                tokenizer_revision: None,
+                                hf_config_path: None,
+                                skip_tokenizer_init: false,
+                                hf_token: None,
+                                use_modelscope: None,
+                            },
+                            hf_overrides: HfOverrides(
+                                {},
+                            ),
+                            generation_config: Auto,
+                            override_generation_config: {},
+                            tool_call_parser: Auto,
+                            reasoning_parser: Auto,
+                            tool_strict_level: None,
+                            enforce_strict_tool_calling: None,
+                            structured_outputs_config: None,
+                            renderer: Auto,
+                            language_model_only: false,
+                            max_logprobs: None,
+                            shutdown_timeout: 0,
+                            http_timeout_keep_alive: None,
+                            chat_template: None,
+                            default_chat_template_kwargs: None,
+                            reasoning_effort_map: None,
+                            anthropic_disabled_thinking_effort: None,
+                            trust_request_chat_template: false,
+                            exclude_tools_when_tool_choice_none: false,
+                            limit_mm_per_prompt: {},
+                            mm_processor_kwargs: {},
+                            video_pruning_rate: None,
+                            media: MediaArgs {
+                                allowed_local_media_path: None,
+                                allowed_media_domains: None,
+                                renderer_num_workers: None,
+                                media_cache: None,
+                                media_fetch_max_retries: None,
+                                media_url_allow_redirects: None,
+                                max_media_preprocessing_bytes: None,
+                                max_image_pixels: None,
+                                max_audio_decode_duration_s: None,
+                                max_audio_decode_bytes: None,
+                                video_loader_backend: None,
+                                media_connector: None,
+                            },
+                            chat_template_content_format: Auto,
+                            return_tokens_as_token_ids: false,
+                            enable_log_requests: false,
+                            request_body_log_level: None,
+                            enable_log_outputs: false,
+                            enable_log_deltas: true,
+                            max_log_len: None,
+                            enable_prompt_tokens_details: false,
+                            enable_per_request_metrics: false,
+                            enable_force_include_usage: false,
+                            enable_request_id_headers: false,
+                            log_error_stack: None,
+                            enable_scale_out: None,
+                            tokens_only: false,
+                            sse_keep_alive_interval: 0,
+                            fingerprint_mode: Full,
+                            fingerprint_value: None,
+                            keep_alive_on_engine_death: false,
+                            http_max_request_body_size: None,
+                            skip_model_name_validation: false,
+                            enable_cohere_api: None,
+                            enable_responses_api_store: None,
+                            max_n_sequences: None,
+                            max_completion_prompts: None,
+                            decisions_read_strategy: None,
+                            served_model_name: [],
+                            allowed_origins: JsonStringList(
+                                [],
+                            ),
+                            allowed_methods: JsonStringList(
+                                [
+                                    "*",
+                                ],
+                            ),
+                            allowed_headers: JsonStringList(
+                                [
+                                    "*",
+                                ],
+                            ),
+                            allow_credentials: false,
+                            disable_access_log: false,
+                            disable_access_log_for_endpoints: None,
+                            ssl: SslArgs {
+                                ssl_keyfile: None,
+                                ssl_certfile: None,
+                                ssl_ca_certs: None,
+                                ssl_cert_reqs: 0,
+                                ssl_ciphers: None,
+                                enable_ssl_refresh: false,
+                            },
+                            root_path: None,
                         },
-                        hf_overrides: HfOverrides(
-                            {},
-                        ),
-                        generation_config: Auto,
-                        override_generation_config: {},
-                        engine_ready_timeout_secs: None,
-                        tool_call_parser: Auto,
-                        reasoning_parser: Auto,
-                        tool_strict_level: None,
-                        enforce_strict_tool_calling: None,
-                        structured_outputs_config: None,
-                        renderer: Auto,
-                        language_model_only: false,
-                        max_logprobs: None,
-                        stream_interval: 1,
-                        max_num_queued_reqs: None,
-                        max_num_queued_tokens: None,
-                        shutdown_timeout: 0,
-                        http_timeout_keep_alive: None,
-                        chat_template: None,
-                        default_chat_template_kwargs: None,
-                        reasoning_effort_map: None,
-                        anthropic_disabled_thinking_effort: None,
-                        trust_request_chat_template: false,
-                        exclude_tools_when_tool_choice_none: false,
-                        limit_mm_per_prompt: {},
-                        mm_processor_cache_type: None,
-                        mm_processor_cache_gb: 4.0,
-                        mm_shm_cache_max_object_size_mb: 128,
-                        mm_processor_kwargs: {},
-                        video_pruning_rate: None,
-                        media: MediaArgs {
-                            allowed_local_media_path: None,
-                            allowed_media_domains: None,
-                            renderer_num_workers: None,
-                            media_cache: None,
-                            media_fetch_max_retries: None,
-                            media_url_allow_redirects: None,
-                            max_media_preprocessing_bytes: None,
-                            max_image_pixels: None,
-                            max_audio_decode_duration_s: None,
-                            max_audio_decode_bytes: None,
-                            video_loader_backend: None,
-                            media_connector: None,
+                        engine_core: EngineCoreArgs {
+                            engine_ready_timeout_secs: None,
+                            stream_interval: 1,
+                            max_num_queued_reqs: None,
+                            max_num_queued_tokens: None,
+                            lora_modules: [],
+                            default_mm_loras: {},
+                            disable_log_stats: false,
+                            custom_histogram_buckets: CustomHistogramBuckets(
+                                {},
+                            ),
+                            log_stats_interval: Every(
+                                10s,
+                            ),
+                            disable_request_id_randomization: false,
+                            server_dev_mode: false,
+                            allow_runtime_lora_updating: false,
+                            profiler_config: ProfilerConfig {
+                                profiler: None,
+                                extra: {},
+                            },
                         },
-                        lora_modules: [],
-                        default_mm_loras: {},
-                        chat_template_content_format: Auto,
-                        return_tokens_as_token_ids: false,
-                        enable_log_requests: false,
-                        request_body_log_level: None,
-                        enable_log_outputs: false,
-                        enable_log_deltas: true,
-                        max_log_len: None,
-                        enable_prompt_tokens_details: false,
-                        enable_per_request_metrics: false,
-                        enable_force_include_usage: false,
-                        enable_request_id_headers: false,
-                        log_error_stack: None,
-                        enable_scale_out: None,
-                        tokens_only: false,
-                        sse_keep_alive_interval: 0,
-                        fingerprint_mode: Full,
-                        fingerprint_value: None,
-                        disable_log_stats: false,
-                        custom_histogram_buckets: CustomHistogramBuckets(
-                            {},
-                        ),
-                        log_stats_interval: None,
-                        disable_request_id_randomization: false,
-                        keep_alive_on_engine_death: false,
-                        http_max_request_body_size: None,
-                        skip_model_name_validation: false,
-                        server_dev_mode: false,
-                        allow_runtime_lora_updating: false,
-                        enable_cohere_api: None,
-                        enable_responses_api_store: None,
-                        max_n_sequences: None,
-                        max_completion_prompts: None,
-                        decisions_read_strategy: None,
-                        served_model_name: [],
-                        allowed_origins: JsonStringList(
-                            [],
-                        ),
-                        allowed_methods: JsonStringList(
-                            [
-                                "*",
-                            ],
-                        ),
-                        allowed_headers: JsonStringList(
-                            [
-                                "*",
-                            ],
-                        ),
-                        allow_credentials: false,
-                        disable_access_log: false,
-                        disable_access_log_for_endpoints: None,
-                        ssl: SslArgs {
-                            ssl_keyfile: None,
-                            ssl_certfile: None,
-                            ssl_ca_certs: None,
-                            ssl_cert_reqs: 0,
-                            ssl_ciphers: None,
-                            enable_ssl_refresh: false,
+                        mm_processor_cache: MmProcessorCacheArgs {
+                            mm_processor_cache_type: None,
+                            mm_processor_cache_gb: 4.0,
+                            mm_shm_cache_max_object_size_mb: 128,
                         },
-                        root_path: None,
-                        profiler_config: None,
+                        unsupported: UnsupportedArgs {
+                            top_level: TopLevelUnsupportedArgs {
+                                api_server_count: None,
+                                config: None,
+                                grpc: None,
+                            },
+                            engine: EngineUnsupportedArgs {
+                                enable_prompt_embeds: None,
+                                io_processor_plugin: None,
+                                reasoning_parser_plugin: None,
+                                enable_fault_tolerance: None,
+                                enable_elastic_ep: None,
+                                enable_tower_connector_lora: None,
+                                media_io_kwargs: None,
+                                mm_hasher_algorithm: None,
+                                mm_tensor_ipc: None,
+                                mm_processor_device: None,
+                                mm_ipc_gpu_memory_gb: None,
+                                otlp_traces_endpoint: None,
+                                collect_detailed_traces: None,
+                                aggregate_engine_logging: None,
+                            },
+                            server: ServerUnsupportedArgs {
+                                trust_request_mm_kwargs: None,
+                                enable_prompt_token_ids: None,
+                                response_role: None,
+                                enable_auto_tool_choice: None,
+                                tool_parser_plugin: None,
+                                tool_server: None,
+                                enable_server_load_tracking: None,
+                                uvicorn_log_level: None,
+                                middleware: None,
+                                disable_fastapi_docs: None,
+                                h11_max_incomplete_event_size: None,
+                                h11_max_header_count: None,
+                                max_tokenize_tokens: None,
+                                mm_tensor_refs_config: None,
+                                enable_offline_docs: None,
+                                enable_flash_late_interaction: None,
+                                enable_tokenizer_info_endpoint: None,
+                                lora_resolver_cache_dir: None,
+                                lora_resolver_hf_repo_list: None,
+                                endpoint_plugin_stop_timeout: None,
+                            },
+                        },
                     },
                     managed_engine: ManagedEngineArgs {
                         python: "../vllm/.venv/bin/python",
@@ -632,7 +691,7 @@ fn serve_args_accept_python_underscore_flag_names() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert_eq!(args.runtime.served_model_name, ["qwen"]);
+    assert_eq!(args.runtime.server.served_model_name, ["qwen"]);
     assert_eq!(args.managed_engine.max_model_len.as_deref(), Some("1024"));
     expect![[r#"
         [
@@ -673,14 +732,14 @@ fn serve_args_accept_python_bool_flag_inverses() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert!(!args.runtime.enable_log_requests);
-    assert!(!args.runtime.enable_log_deltas);
-    assert!(!args.runtime.enable_prompt_tokens_details);
-    assert!(!args.runtime.trust_request_chat_template);
-    assert_eq!(args.runtime.log_error_stack, Some(false));
-    assert!(!args.runtime.disable_access_log);
-    assert!(!args.runtime.ssl.enable_ssl_refresh);
-    assert_eq!(args.runtime.enable_scale_out, Some(false));
+    assert!(!args.runtime.server.enable_log_requests);
+    assert!(!args.runtime.server.enable_log_deltas);
+    assert!(!args.runtime.server.enable_prompt_tokens_details);
+    assert!(!args.runtime.server.trust_request_chat_template);
+    assert_eq!(args.runtime.server.log_error_stack, Some(false));
+    assert!(!args.runtime.server.disable_access_log);
+    assert!(!args.runtime.server.ssl.enable_ssl_refresh);
+    assert_eq!(args.runtime.server.enable_scale_out, Some(false));
     // Undeclared flags, and the off spellings of flags the frontend does not
     // implement, go to Python unchanged.
     expect![[r#"
@@ -739,11 +798,11 @@ fn serve_args_merge_dotted_forms_of_frontend_flags() {
         "note": "1.5K",
     });
     assert_eq!(
-        serde_json::to_value(&args.runtime.hf_overrides).unwrap(),
+        serde_json::to_value(&args.runtime.server.hf_overrides).unwrap(),
         hf_overrides
     );
     assert_eq!(
-        serde_json::to_value(&args.runtime.default_chat_template_kwargs).unwrap(),
+        serde_json::to_value(&args.runtime.server.default_chat_template_kwargs).unwrap(),
         serde_json::json!({"enable_thinking": false, "tags": ["a", "b", "c"]})
     );
     // Shared flags still reach the engine; dotted forms of engine-only flags
@@ -799,7 +858,7 @@ fn serve_args_forward_shutdown_timeout_to_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert_eq!(args.runtime.shutdown_timeout, 60);
+    assert_eq!(args.runtime.server.shutdown_timeout, 60);
 
     let config =
         args.to_managed_engine_config(5555, &topology(&args), None, None, &model_registry());
@@ -1111,7 +1170,7 @@ fn serve_args_forward_disable_log_stats_to_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert!(args.runtime.disable_log_stats);
+    assert!(args.runtime.engine_core.disable_log_stats);
 
     let config =
         args.to_managed_engine_config(5555, &topology(&args), None, None, &model_registry());
@@ -1139,7 +1198,10 @@ fn serve_args_forward_profiler_config_to_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert_eq!(args.runtime.profiler().as_deref(), Some("torch"));
+    assert_eq!(
+        args.runtime.engine_core.profiler().as_deref(),
+        Some("torch")
+    );
 
     let config =
         args.to_managed_engine_config(5555, &topology(&args), None, None, &model_registry());
@@ -1514,9 +1576,12 @@ fn args_json_reads_env_only_settings() {
         |fields: &str| read_args_json(&format!(r#"{{"model_tag":"Qwen/Qwen3-0.6B"{fields}}}"#));
 
     let args = parse("").unwrap();
-    assert_eq!(args.log_stats_interval(), Some(Duration::from_secs(10)));
-    assert!(!args.disable_request_id_randomization);
-    assert!(!args.keep_alive_on_engine_death);
+    assert_eq!(
+        args.engine_core.log_stats_interval(),
+        Some(Duration::from_secs(10))
+    );
+    assert!(!args.engine_core.disable_request_id_randomization);
+    assert!(!args.server.keep_alive_on_engine_death);
     assert!(!args.api_server_options().skip_model_name_validation);
     assert!(!args.api_server_options().server_dev_mode);
     assert!(!args.api_server_options().allow_runtime_lora_updating);
@@ -1535,9 +1600,12 @@ fn args_json_reads_env_only_settings() {
         "max_completion_prompts":4"#,
     )
     .unwrap();
-    assert_eq!(args.log_stats_interval(), Some(Duration::from_millis(500)));
-    assert!(args.disable_request_id_randomization);
-    assert!(args.keep_alive_on_engine_death);
+    assert_eq!(
+        args.engine_core.log_stats_interval(),
+        Some(Duration::from_millis(500))
+    );
+    assert!(args.engine_core.disable_request_id_randomization);
+    assert!(args.server.keep_alive_on_engine_death);
     assert!(args.api_server_options().skip_model_name_validation);
     assert!(args.api_server_options().server_dev_mode);
     assert!(args.api_server_options().allow_runtime_lora_updating);
@@ -1552,7 +1620,7 @@ fn args_json_reads_env_only_settings() {
 
     // Python sends the largest float for `inf`, which JSON cannot express.
     let args = parse(r#","log_stats_interval":1.7976931348623157e308"#).unwrap();
-    assert_eq!(args.log_stats_interval(), None);
+    assert_eq!(args.engine_core.log_stats_interval(), None);
 
     expect!["VLLM_HTTP_MAX_REQUEST_BODY_SIZE: invalid value: integer `-1`, expected usize"]
         .assert_eq(&parse(r#","http_max_request_body_size":-1"#).unwrap_err());
@@ -1586,7 +1654,7 @@ fn log_error_stack_defaults_to_server_dev_mode() {
     ]));
 
     let json = |args_json: &str| {
-        let args: SharedRuntimeArgs = serde_json::from_str(args_json).unwrap();
+        let args = read_args_json(args_json).unwrap();
         args.api_server_options().log_error_stack
     };
     assert!(!json(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#));
@@ -1622,7 +1690,7 @@ fn enable_scale_out_defaults_to_server_dev_mode() {
     ]));
 
     let json = |args_json: &str| {
-        let args: SharedRuntimeArgs = serde_json::from_str(args_json).unwrap();
+        let args = read_args_json(args_json).unwrap();
         args.api_server_options().enable_scale_out
     };
     assert!(!json(r#"{"model_tag":"Qwen/Qwen3-0.6B"}"#));
@@ -1654,6 +1722,41 @@ fn log_stats_interval_falls_back_to_default_like_python() {
     .assert_eq(&parsed);
 }
 
+/// `--remote-generation-url` compares the parsed arguments with their defaults.
+#[test]
+fn explicit_engine_core_defaults_equal_absent_arguments() {
+    let flags = |args: &[&str]| parse_serve_flags(args).unwrap().runtime.engine_core;
+    let json = |fields: &str| {
+        read_args_json(&format!(r#"{{"model_tag":"Qwen/Qwen3-0.6B"{fields}}}"#))
+            .unwrap()
+            .engine_core
+    };
+    assert_eq!(json(""), flags(&[]));
+    for value in ["10", "0", "-1", "nan"] {
+        assert_eq!(
+            flags(&[&format!("--log-stats-interval={value}")]),
+            flags(&[]),
+            "{value}"
+        );
+    }
+    for value in ["{}", r#"{"profiler": null}"#] {
+        let args = parse_serve_flags(&[&format!("--profiler-config={value}")]).unwrap();
+        assert_eq!(args.runtime.engine_core, flags(&[]), "{value}");
+        assert_eq!(args.runtime.engine_core.profiler_config_json(), None);
+    }
+    for field in [
+        r#","log_stats_interval":10"#,
+        r#","log_stats_interval":0"#,
+        r#","log_stats_interval":-1.0"#,
+        r#","log_stats_interval":null"#,
+        r#","profiler_config":{}"#,
+        r#","profiler_config":{"profiler":null}"#,
+        r#","profiler_config":null"#,
+    ] {
+        assert_eq!(json(field), json(""), "{field}");
+    }
+}
+
 #[test]
 fn int_flag_parses_like_python_bool_int() {
     let parsed = ["0", "1", " 2 ", "-1", "true", ""]
@@ -1683,7 +1786,7 @@ fn serve_args_forward_max_logprobs_to_frontend_and_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert_eq!(args.runtime.max_logprobs, Some(-1));
+    assert_eq!(args.runtime.server.max_logprobs, Some(-1));
 
     let server = args.to_server_config();
     assert_eq!(server.max_logprobs, Some(-1));
@@ -1708,7 +1811,7 @@ fn serve_args_resolve_auto_reasoning_parser_for_managed_engine() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert_eq!(args.runtime.reasoning_parser, ParserSelection::Auto);
+    assert_eq!(args.runtime.server.reasoning_parser, ParserSelection::Auto);
 
     let config =
         args.to_managed_engine_config(5555, &topology(&args), None, None, &model_registry());
@@ -1846,7 +1949,7 @@ fn serve_args_accept_explicit_deepseek_v32_renderer() {
         panic!("expected serve args");
     };
     assert_eq!(
-        args.runtime.renderer,
+        args.runtime.server.renderer,
         RendererSelection::Explicit("deepseek_v32".to_string())
     );
 }
@@ -2832,14 +2935,14 @@ fn frontend_args_json_applies_defaults() {
         panic!("expected frontend args");
     };
     let runtime = args.read_args_json().unwrap();
-    assert_eq!(runtime.model.id, "Qwen/Qwen3-0.6B");
-    assert_eq!(runtime.generation_config, GenerationConfigMode::Auto);
-    assert_eq!(runtime.engine_ready_timeout_secs, None);
-    assert_eq!(runtime.tool_call_parser, ParserSelection::None);
-    assert_eq!(runtime.reasoning_parser, ParserSelection::None);
-    assert_eq!(runtime.renderer, RendererSelection::Auto);
-    assert_eq!(runtime.max_logprobs, None);
-    assert_eq!(runtime.shutdown_timeout, 0);
+    assert_eq!(runtime.server.model.id, "Qwen/Qwen3-0.6B");
+    assert_eq!(runtime.server.generation_config, GenerationConfigMode::Auto);
+    assert_eq!(runtime.engine_core.engine_ready_timeout_secs, None);
+    assert_eq!(runtime.server.tool_call_parser, ParserSelection::None);
+    assert_eq!(runtime.server.reasoning_parser, ParserSelection::None);
+    assert_eq!(runtime.server.renderer, RendererSelection::Auto);
+    assert_eq!(runtime.server.max_logprobs, None);
+    assert_eq!(runtime.server.shutdown_timeout, 0);
     assert_eq!(
         args.into_config().unwrap().engine_core.transport_mode.data_parallel_size(),
         4
@@ -2865,7 +2968,10 @@ fn frontend_args_json_ignores_engine_owned_max_model_len() {
     let Command::Frontend(args) = cli.command else {
         panic!("expected frontend args");
     };
-    assert_eq!(args.read_args_json().unwrap().model.id, "Qwen/Qwen3-0.6B");
+    assert_eq!(
+        args.read_args_json().unwrap().server.model.id,
+        "Qwen/Qwen3-0.6B"
+    );
 }
 
 #[test]
@@ -3055,7 +3161,7 @@ fn hf_overrides_preserve_merge_patch_in_cli_and_python_bootstrap() {
     };
     let expected: serde_json::Value = serde_json::from_str(patch).unwrap();
     assert_eq!(
-        serde_json::to_value(&args.runtime.hf_overrides).unwrap(),
+        serde_json::to_value(&args.runtime.server.hf_overrides).unwrap(),
         expected
     );
     let engine =
@@ -3186,24 +3292,24 @@ fn frontend_args_json_accepts_supported_non_default_fields() {
         panic!("expected frontend args");
     };
     let runtime = args.read_args_json().unwrap();
-    assert_eq!(runtime.engine_ready_timeout_secs, Some(42));
-    assert_eq!(runtime.model.revision.as_deref(), Some("release"));
-    assert_eq!(runtime.generation_config, GenerationConfigMode::Vllm);
+    assert_eq!(runtime.engine_core.engine_ready_timeout_secs, Some(42));
+    assert_eq!(runtime.server.model.revision.as_deref(), Some("release"));
+    assert_eq!(runtime.server.generation_config, GenerationConfigMode::Vllm);
     assert_eq!(
-        runtime.tool_call_parser,
+        runtime.server.tool_call_parser,
         ParserSelection::Explicit("hermes".to_string())
     );
     assert_eq!(
-        runtime.reasoning_parser,
+        runtime.server.reasoning_parser,
         ParserSelection::Explicit("qwen3_thinking".to_string())
     );
     assert_eq!(
-        runtime.renderer,
+        runtime.server.renderer,
         RendererSelection::Explicit("deepseek_v32".to_string())
     );
-    assert!(runtime.language_model_only);
-    assert_eq!(runtime.max_logprobs, Some(-1));
-    assert_eq!(runtime.shutdown_timeout, 3);
+    assert!(runtime.server.language_model_only);
+    assert_eq!(runtime.server.max_logprobs, Some(-1));
+    assert_eq!(runtime.server.shutdown_timeout, 3);
 }
 
 #[test]
@@ -3249,8 +3355,8 @@ fn serve_args_accept_none_reasoning_parser() {
     let Command::Serve(args) = cli.command else {
         panic!("expected serve args");
     };
-    assert_eq!(args.runtime.reasoning_parser, ParserSelection::None);
-    assert_eq!(args.runtime.tool_call_parser, ParserSelection::Auto);
+    assert_eq!(args.runtime.server.reasoning_parser, ParserSelection::None);
+    assert_eq!(args.runtime.server.tool_call_parser, ParserSelection::Auto);
 }
 
 #[test]
@@ -3272,7 +3378,10 @@ fn frontend_args_json_ignores_unknown_fields() {
     let Command::Frontend(args) = cli.command else {
         panic!("expected frontend args");
     };
-    assert_eq!(args.read_args_json().unwrap().model.id, "Qwen/Qwen3-0.6B");
+    assert_eq!(
+        args.read_args_json().unwrap().server.model.id,
+        "Qwen/Qwen3-0.6B"
+    );
 }
 
 #[test]
@@ -3295,8 +3404,8 @@ fn frontend_args_json_sets_prompt_tokens_details_flag() {
         panic!("expected frontend args");
     };
     let runtime = args.read_args_json().unwrap();
-    assert_eq!(runtime.model.id, "Qwen/Qwen3-0.6B");
-    assert!(runtime.enable_prompt_tokens_details);
+    assert_eq!(runtime.server.model.id, "Qwen/Qwen3-0.6B");
+    assert!(runtime.server.enable_prompt_tokens_details);
 }
 
 #[test]
@@ -3318,7 +3427,7 @@ fn frontend_args_json_sets_force_include_usage_flag() {
     let Command::Frontend(args) = cli.command else {
         panic!("expected frontend args");
     };
-    assert!(args.read_args_json().unwrap().enable_force_include_usage);
+    assert!(args.read_args_json().unwrap().server.enable_force_include_usage);
 }
 
 #[test]
@@ -3339,13 +3448,13 @@ fn serve_args_parse_cors_flags() {
         panic!("expected serve args");
     };
     assert_eq!(
-        serve.runtime.allowed_origins.0,
+        serve.runtime.server.allowed_origins.0,
         ["http://a.com", "http://b.com"]
     );
-    assert_eq!(serve.runtime.allowed_methods.0, ["GET", "POST"]);
-    assert!(serve.runtime.allow_credentials);
+    assert_eq!(serve.runtime.server.allowed_methods.0, ["GET", "POST"]);
+    assert!(serve.runtime.server.allow_credentials);
     // Unspecified lists keep the permissive default.
-    assert_eq!(serve.runtime.allowed_headers.0, ["*"]);
+    assert_eq!(serve.runtime.server.allowed_headers.0, ["*"]);
 }
 
 #[test]
@@ -3355,10 +3464,10 @@ fn serve_args_cors_defaults_restrict_origins() {
     let Command::Serve(serve) = cli.command else {
         panic!("expected serve args");
     };
-    assert!(serve.runtime.allowed_origins.0.is_empty());
-    assert_eq!(serve.runtime.allowed_methods.0, ["*"]);
-    assert_eq!(serve.runtime.allowed_headers.0, ["*"]);
-    assert!(!serve.runtime.allow_credentials);
+    assert!(serve.runtime.server.allowed_origins.0.is_empty());
+    assert_eq!(serve.runtime.server.allowed_methods.0, ["*"]);
+    assert_eq!(serve.runtime.server.allowed_headers.0, ["*"]);
+    assert!(!serve.runtime.server.allow_credentials);
 }
 
 #[test]
@@ -3381,10 +3490,10 @@ fn frontend_args_json_parses_cors_fields() {
         panic!("expected frontend args");
     };
     let runtime = args.read_args_json().unwrap();
-    assert_eq!(runtime.allowed_origins.0, ["http://a.com"]);
-    assert!(runtime.allow_credentials);
+    assert_eq!(runtime.server.allowed_origins.0, ["http://a.com"]);
+    assert!(runtime.server.allow_credentials);
     // Unspecified lists fall back to the permissive default via serde.
-    assert_eq!(runtime.allowed_methods.0, ["*"]);
+    assert_eq!(runtime.server.allowed_methods.0, ["*"]);
 }
 
 #[test]
@@ -3409,12 +3518,12 @@ fn frontend_args_json_rejects_unsupported_fields() {
     expect!["--tool-server: argument is not implemented in Rust frontend yet"]
         .assert_eq(&error.to_string());
 
-    // With several failing fields in different flattened groups, the error
-    // names the first key with its own error, though serde fails on
-    // `ModelArgs`' `hf_token` first.
-    expect!["--enable-prompt-embeds: argument is not implemented in Rust frontend yet"].assert_eq(
+    // With several failing fields in different flattened groups of
+    // `ServerArgs`, the error names the first key with its own error, though
+    // serde fails on `ModelArgs`' `hf_token` first.
+    expect!["--allowed-media-domains: invalid type: integer `3`, expected a sequence"].assert_eq(
         &read_args_json(
-            r#"{"enable_prompt_embeds":true,"hf_token":false,"model_tag":"Qwen/Qwen3-0.6B"}"#,
+            r#"{"allowed_media_domains":3,"hf_token":false,"model_tag":"Qwen/Qwen3-0.6B"}"#,
         )
         .unwrap_err(),
     );
@@ -4019,7 +4128,7 @@ fn managed_mm_cache(
 ) -> (Option<vllm_mm_cache::MmCacheConfig>, Vec<String>) {
     args.check_mm_shm_cache_support().unwrap();
     let topology = topology(args);
-    let shm = args.runtime.mm_shm_cache_config(&topology);
+    let shm = args.runtime.mm_processor_cache.config(&topology);
     let engine =
         args.to_managed_engine_config(5555, &topology, None, shm.as_ref(), &model_registry());
     (shm, engine.python_args)
@@ -4045,11 +4154,14 @@ fn serve_args_accept_mm_processor_cache_shm() {
     .unwrap();
 
     assert_eq!(
-        args.runtime.mm_processor_cache_type,
+        args.runtime.mm_processor_cache.mm_processor_cache_type,
         Some(MmProcessorCacheType::Shm)
     );
-    assert_eq!(args.runtime.mm_processor_cache_gb, 8.0);
-    assert_eq!(args.runtime.mm_shm_cache_max_object_size_mb, 64);
+    assert_eq!(args.runtime.mm_processor_cache.mm_processor_cache_gb, 8.0);
+    assert_eq!(
+        args.runtime.mm_processor_cache.mm_shm_cache_max_object_size_mb,
+        64
+    );
     let (shm_config, python_args) = managed_mm_cache(&args);
     let shm_config = shm_config.unwrap();
     assert_eq!(shm_config.data_buffer_size, 8 << 30);
@@ -4076,9 +4188,15 @@ fn serve_args_accept_mm_processor_cache_shm() {
 fn serve_args_mm_processor_cache_numeric_defaults_match_python() {
     let args = parse_serve_flags(&[]).unwrap();
 
-    assert_eq!(args.runtime.mm_processor_cache_type, None);
-    assert_eq!(args.runtime.mm_processor_cache_gb, 4.0);
-    assert_eq!(args.runtime.mm_shm_cache_max_object_size_mb, 128);
+    assert_eq!(
+        args.runtime.mm_processor_cache.mm_processor_cache_type,
+        None
+    );
+    assert_eq!(args.runtime.mm_processor_cache.mm_processor_cache_gb, 4.0);
+    assert_eq!(
+        args.runtime.mm_processor_cache.mm_shm_cache_max_object_size_mb,
+        128
+    );
     assert!(managed_mm_cache(&args).0.is_none());
 }
 
@@ -4468,133 +4586,191 @@ fn serve_args_accept_handshake_aliases() {
             command: Serve(
                 ServeArgs {
                     headless: false,
-                    host: "127.0.0.1",
-                    port: 8000,
-                    uds: None,
-                    grpc_port: None,
+                    listeners: ListenerArgs {
+                        host: "127.0.0.1",
+                        port: 8000,
+                        uds: None,
+                        grpc_port: None,
+                    },
                     remote_generation_url: None,
                     logging: LoggingArgs {
                         log_level: None,
                         logging_config: None,
                     },
                     runtime: SharedRuntimeArgs {
-                        model: ModelArgs {
-                            id: "Qwen/Qwen3-0.6B",
-                            revision: None,
-                            tokenizer: None,
-                            tokenizer_revision: None,
-                            hf_config_path: None,
-                            skip_tokenizer_init: false,
-                            hf_token: None,
-                            use_modelscope: None,
+                        server: ServerArgs {
+                            model: ModelArgs {
+                                id: "Qwen/Qwen3-0.6B",
+                                revision: None,
+                                tokenizer: None,
+                                tokenizer_revision: None,
+                                hf_config_path: None,
+                                skip_tokenizer_init: false,
+                                hf_token: None,
+                                use_modelscope: None,
+                            },
+                            hf_overrides: HfOverrides(
+                                {},
+                            ),
+                            generation_config: Auto,
+                            override_generation_config: {},
+                            tool_call_parser: Auto,
+                            reasoning_parser: Auto,
+                            tool_strict_level: None,
+                            enforce_strict_tool_calling: None,
+                            structured_outputs_config: None,
+                            renderer: Auto,
+                            language_model_only: false,
+                            max_logprobs: None,
+                            shutdown_timeout: 0,
+                            http_timeout_keep_alive: None,
+                            chat_template: None,
+                            default_chat_template_kwargs: None,
+                            reasoning_effort_map: None,
+                            anthropic_disabled_thinking_effort: None,
+                            trust_request_chat_template: false,
+                            exclude_tools_when_tool_choice_none: false,
+                            limit_mm_per_prompt: {},
+                            mm_processor_kwargs: {},
+                            video_pruning_rate: None,
+                            media: MediaArgs {
+                                allowed_local_media_path: None,
+                                allowed_media_domains: None,
+                                renderer_num_workers: None,
+                                media_cache: None,
+                                media_fetch_max_retries: None,
+                                media_url_allow_redirects: None,
+                                max_media_preprocessing_bytes: None,
+                                max_image_pixels: None,
+                                max_audio_decode_duration_s: None,
+                                max_audio_decode_bytes: None,
+                                video_loader_backend: None,
+                                media_connector: None,
+                            },
+                            chat_template_content_format: Auto,
+                            return_tokens_as_token_ids: false,
+                            enable_log_requests: false,
+                            request_body_log_level: None,
+                            enable_log_outputs: false,
+                            enable_log_deltas: true,
+                            max_log_len: None,
+                            enable_prompt_tokens_details: false,
+                            enable_per_request_metrics: false,
+                            enable_force_include_usage: false,
+                            enable_request_id_headers: false,
+                            log_error_stack: None,
+                            enable_scale_out: None,
+                            tokens_only: false,
+                            sse_keep_alive_interval: 0,
+                            fingerprint_mode: Full,
+                            fingerprint_value: None,
+                            keep_alive_on_engine_death: false,
+                            http_max_request_body_size: None,
+                            skip_model_name_validation: false,
+                            enable_cohere_api: None,
+                            enable_responses_api_store: None,
+                            max_n_sequences: None,
+                            max_completion_prompts: None,
+                            decisions_read_strategy: None,
+                            served_model_name: [],
+                            allowed_origins: JsonStringList(
+                                [],
+                            ),
+                            allowed_methods: JsonStringList(
+                                [
+                                    "*",
+                                ],
+                            ),
+                            allowed_headers: JsonStringList(
+                                [
+                                    "*",
+                                ],
+                            ),
+                            allow_credentials: false,
+                            disable_access_log: false,
+                            disable_access_log_for_endpoints: None,
+                            ssl: SslArgs {
+                                ssl_keyfile: None,
+                                ssl_certfile: None,
+                                ssl_ca_certs: None,
+                                ssl_cert_reqs: 0,
+                                ssl_ciphers: None,
+                                enable_ssl_refresh: false,
+                            },
+                            root_path: None,
                         },
-                        hf_overrides: HfOverrides(
-                            {},
-                        ),
-                        generation_config: Auto,
-                        override_generation_config: {},
-                        engine_ready_timeout_secs: None,
-                        tool_call_parser: Auto,
-                        reasoning_parser: Auto,
-                        tool_strict_level: None,
-                        enforce_strict_tool_calling: None,
-                        structured_outputs_config: None,
-                        renderer: Auto,
-                        language_model_only: false,
-                        max_logprobs: None,
-                        stream_interval: 1,
-                        max_num_queued_reqs: None,
-                        max_num_queued_tokens: None,
-                        shutdown_timeout: 0,
-                        http_timeout_keep_alive: None,
-                        chat_template: None,
-                        default_chat_template_kwargs: None,
-                        reasoning_effort_map: None,
-                        anthropic_disabled_thinking_effort: None,
-                        trust_request_chat_template: false,
-                        exclude_tools_when_tool_choice_none: false,
-                        limit_mm_per_prompt: {},
-                        mm_processor_cache_type: None,
-                        mm_processor_cache_gb: 4.0,
-                        mm_shm_cache_max_object_size_mb: 128,
-                        mm_processor_kwargs: {},
-                        video_pruning_rate: None,
-                        media: MediaArgs {
-                            allowed_local_media_path: None,
-                            allowed_media_domains: None,
-                            renderer_num_workers: None,
-                            media_cache: None,
-                            media_fetch_max_retries: None,
-                            media_url_allow_redirects: None,
-                            max_media_preprocessing_bytes: None,
-                            max_image_pixels: None,
-                            max_audio_decode_duration_s: None,
-                            max_audio_decode_bytes: None,
-                            video_loader_backend: None,
-                            media_connector: None,
+                        engine_core: EngineCoreArgs {
+                            engine_ready_timeout_secs: None,
+                            stream_interval: 1,
+                            max_num_queued_reqs: None,
+                            max_num_queued_tokens: None,
+                            lora_modules: [],
+                            default_mm_loras: {},
+                            disable_log_stats: false,
+                            custom_histogram_buckets: CustomHistogramBuckets(
+                                {},
+                            ),
+                            log_stats_interval: Every(
+                                10s,
+                            ),
+                            disable_request_id_randomization: false,
+                            server_dev_mode: false,
+                            allow_runtime_lora_updating: false,
+                            profiler_config: ProfilerConfig {
+                                profiler: None,
+                                extra: {},
+                            },
                         },
-                        lora_modules: [],
-                        default_mm_loras: {},
-                        chat_template_content_format: Auto,
-                        return_tokens_as_token_ids: false,
-                        enable_log_requests: false,
-                        request_body_log_level: None,
-                        enable_log_outputs: false,
-                        enable_log_deltas: true,
-                        max_log_len: None,
-                        enable_prompt_tokens_details: false,
-                        enable_per_request_metrics: false,
-                        enable_force_include_usage: false,
-                        enable_request_id_headers: false,
-                        log_error_stack: None,
-                        enable_scale_out: None,
-                        tokens_only: false,
-                        sse_keep_alive_interval: 0,
-                        fingerprint_mode: Full,
-                        fingerprint_value: None,
-                        disable_log_stats: false,
-                        custom_histogram_buckets: CustomHistogramBuckets(
-                            {},
-                        ),
-                        log_stats_interval: None,
-                        disable_request_id_randomization: false,
-                        keep_alive_on_engine_death: false,
-                        http_max_request_body_size: None,
-                        skip_model_name_validation: false,
-                        server_dev_mode: false,
-                        allow_runtime_lora_updating: false,
-                        enable_cohere_api: None,
-                        enable_responses_api_store: None,
-                        max_n_sequences: None,
-                        max_completion_prompts: None,
-                        decisions_read_strategy: None,
-                        served_model_name: [],
-                        allowed_origins: JsonStringList(
-                            [],
-                        ),
-                        allowed_methods: JsonStringList(
-                            [
-                                "*",
-                            ],
-                        ),
-                        allowed_headers: JsonStringList(
-                            [
-                                "*",
-                            ],
-                        ),
-                        allow_credentials: false,
-                        disable_access_log: false,
-                        disable_access_log_for_endpoints: None,
-                        ssl: SslArgs {
-                            ssl_keyfile: None,
-                            ssl_certfile: None,
-                            ssl_ca_certs: None,
-                            ssl_cert_reqs: 0,
-                            ssl_ciphers: None,
-                            enable_ssl_refresh: false,
+                        mm_processor_cache: MmProcessorCacheArgs {
+                            mm_processor_cache_type: None,
+                            mm_processor_cache_gb: 4.0,
+                            mm_shm_cache_max_object_size_mb: 128,
                         },
-                        root_path: None,
-                        profiler_config: None,
+                        unsupported: UnsupportedArgs {
+                            top_level: TopLevelUnsupportedArgs {
+                                api_server_count: None,
+                                config: None,
+                                grpc: None,
+                            },
+                            engine: EngineUnsupportedArgs {
+                                enable_prompt_embeds: None,
+                                io_processor_plugin: None,
+                                reasoning_parser_plugin: None,
+                                enable_fault_tolerance: None,
+                                enable_elastic_ep: None,
+                                enable_tower_connector_lora: None,
+                                media_io_kwargs: None,
+                                mm_hasher_algorithm: None,
+                                mm_tensor_ipc: None,
+                                mm_processor_device: None,
+                                mm_ipc_gpu_memory_gb: None,
+                                otlp_traces_endpoint: None,
+                                collect_detailed_traces: None,
+                                aggregate_engine_logging: None,
+                            },
+                            server: ServerUnsupportedArgs {
+                                trust_request_mm_kwargs: None,
+                                enable_prompt_token_ids: None,
+                                response_role: None,
+                                enable_auto_tool_choice: None,
+                                tool_parser_plugin: None,
+                                tool_server: None,
+                                enable_server_load_tracking: None,
+                                uvicorn_log_level: None,
+                                middleware: None,
+                                disable_fastapi_docs: None,
+                                h11_max_incomplete_event_size: None,
+                                h11_max_header_count: None,
+                                max_tokenize_tokens: None,
+                                mm_tensor_refs_config: None,
+                                enable_offline_docs: None,
+                                enable_flash_late_interaction: None,
+                                enable_tokenizer_info_endpoint: None,
+                                lora_resolver_cache_dir: None,
+                                lora_resolver_hf_repo_list: None,
+                                endpoint_plugin_stop_timeout: None,
+                            },
+                        },
                     },
                     managed_engine: ManagedEngineArgs {
                         python: "python3",
@@ -5558,7 +5734,7 @@ fn frontend_args_json_enables_profiling_when_profiler_config_set() {
         panic!("expected frontend args");
     };
     assert_eq!(
-        args.read_args_json().unwrap().profiler().as_deref(),
+        args.read_args_json().unwrap().engine_core.profiler().as_deref(),
         Some("torch")
     );
     let config = args.into_config().unwrap();
@@ -5584,7 +5760,7 @@ fn frontend_args_json_disables_profiling_when_profiler_config_absent() {
     let Command::Frontend(args) = cli.command else {
         panic!("expected frontend args");
     };
-    assert_eq!(args.read_args_json().unwrap().profiler(), None);
+    assert_eq!(args.read_args_json().unwrap().engine_core.profiler(), None);
     let config = args.into_config().unwrap();
     assert_eq!(config.engine_core.profiler, None);
 }
@@ -5608,7 +5784,7 @@ fn frontend_args_json_disables_profiling_when_profiler_type_is_null() {
     let Command::Frontend(args) = cli.command else {
         panic!("expected frontend args");
     };
-    assert_eq!(args.read_args_json().unwrap().profiler(), None);
+    assert_eq!(args.read_args_json().unwrap().engine_core.profiler(), None);
     let config = args.into_config().unwrap();
     assert_eq!(config.engine_core.profiler, None);
 }
@@ -5713,4 +5889,100 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
         panic!("expected render args")
     };
     assert_eq!(args.into_config().mm_processor_kwargs, expected);
+}
+
+/// `--remote-generation-url` with `args`, checked as at startup.
+fn check_remote_generation(args: &[&str]) -> Result<(), String> {
+    let remote = [
+        "--remote-generation-url=http://worker:1",
+        "--max-model-len=32k",
+    ];
+    let args = parse_serve_flags(&[&remote, args].concat()).unwrap();
+    args.check_mm_shm_cache_support()?;
+    args.check_remote_generation_support().map_err(|error| error.to_string())
+}
+
+#[test]
+fn remote_generation_rejects_engine_core_arguments() {
+    let error = check_remote_generation(&[
+        "--engine-ready-timeout-secs=60",
+        "--stream-interval=2",
+        "--max-num-queued-reqs=1",
+        "--max-num-queued-tokens=1k",
+        "--lora-modules=a=b",
+        r#"--default-mm-loras={"audio": "org/speech-lora"}"#,
+        "--disable-log-stats",
+        "--log-stats-interval=1",
+        r#"--custom-histogram-buckets={"request_latency": [1.0]}"#,
+        "--disable-request-id-randomization=1",
+        r#"--profiler-config={"profiler": "torch"}"#,
+        "--server-dev-mode=1",
+        "--allow-runtime-lora-updating=1",
+        "--structured-outputs-config.backend=auto",
+        "--structured-outputs-config.disable_any_whitespace=true",
+    ])
+    .unwrap_err();
+    // Hidden flags are named by the environment variable that sets them.
+    expect![[r#"
+        not supported with `--remote-generation-url`
+        set on the worker instead: --engine-ready-timeout-secs / VLLM_ENGINE_READY_TIMEOUT_S
+        --stream-interval
+        --max-num-queued-reqs
+        --max-num-queued-tokens
+        --lora-modules
+        --default-mm-loras
+        --disable-log-stats
+        --custom-histogram-buckets
+        VLLM_LOG_STATS_INTERVAL
+        VLLM_DISABLE_REQUEST_ID_RANDOMIZATION
+        VLLM_SERVER_DEV_MODE
+        VLLM_ALLOW_RUNTIME_LORA_UPDATING
+        --profiler-config
+        --structured-outputs-config.disable_any_whitespace"#]]
+    .assert_eq(&error.replace(", ", "\n"));
+
+    for (arg, name) in [
+        ("--log-stats-interval=5", "VLLM_LOG_STATS_INTERVAL"),
+        ("--log-stats-interval=inf", "VLLM_LOG_STATS_INTERVAL"),
+        // Only Python knows that these are the engine's defaults.
+        (
+            r#"--profiler-config={"torch_profiler_use_gzip": true}"#,
+            "--profiler-config",
+        ),
+        (
+            "--structured-outputs-config.disable_any_whitespace=false",
+            "--structured-outputs-config.disable_any_whitespace",
+        ),
+    ] {
+        let error = check_remote_generation(&[arg]).unwrap_err();
+        assert!(error.ends_with(&format!("instead: {name}")), "{error}");
+    }
+
+    let error = check_remote_generation(&["--mm-processor-cache-type=shm"]).unwrap_err();
+    assert!(error.contains("--remote-generation-url"), "{error}");
+}
+
+#[test]
+fn remote_generation_accepts_server_arguments_and_defaults() {
+    for args in [
+        &[][..],
+        &["--enable-scale-out", "--api-key=secret", "--max-logprobs=5"],
+        &["--structured-outputs-config.backend=guidance"],
+        // Explicit defaults, which deployments set through the environment.
+        &["--stream-interval=1", "--server-dev-mode=0"],
+        &[
+            "--allow-runtime-lora-updating=false",
+            "--disable-request-id-randomization=0",
+        ],
+        &["--log-stats-interval=10", "--profiler-config={}"],
+        // Python falls back to the default interval.
+        &["--log-stats-interval=0"],
+        &["--log-stats-interval=-1"],
+        &["--log-stats-interval=nan"],
+        // No cache, as over a remote worker.
+        &["--mm-processor-cache-gb=0"],
+        &["--mm-processor-cache-type=shm", "--mm-processor-cache-gb=0"],
+    ] {
+        check_remote_generation(args).unwrap();
+    }
 }

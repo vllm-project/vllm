@@ -18,7 +18,7 @@ Model-specific behavior lives in that model's renderer, parser, or processor mod
 | `vllm-tokenizer` | Tokenizer backends and incremental decoding |
 | `vllm-llm` | Token-in/token-out facade over the engine client, with request timing, metrics, and stats |
 | `vllm-engine-core-client` | ZMQ transport and the MessagePack protocol to the engine core |
-| `vllm-cmd` (`vllm-rs`) | CLI entry points and process wiring |
+| `vllm-cmd` (`vllm-rs`) | CLI entry points and process wiring, and the frontend flags that other Rust applications embed |
 
 The remaining crates are tooling and infrastructure (`vllm-metrics`, `vllm-tracing`, `vllm-build-info`, `vllm-managed-engine`, `vllm-mock-engine`, `vllm-bench`). Check `Cargo.toml` for the current dependency graph before adding a cross-crate dependency.
 

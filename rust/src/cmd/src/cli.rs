@@ -8,8 +8,11 @@
 //! - Environment variables: <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/envs.py#L472>
 
 mod args_json;
+mod engine_core;
+mod listener;
 mod logging;
 mod media;
+mod mm_cache;
 mod model;
 mod ssl;
 mod unsupported;
@@ -45,20 +48,23 @@ use vllm_managed_engine::cli::{
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
-    AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
-    CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
-    ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
+    AccessLogConfig, ApiServerOptions, ChatTemplateContentFormatOption, CoordinatorMode,
+    CorsConfig, DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_MAX_COMPLETION_PROMPTS,
+    DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy,
+    EngineCoreConfig, FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath,
+    OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort, RenderConfig,
+    RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
 
 pub use crate::cli::args_json::ArgsJsonError;
 use crate::cli::args_json::parse_runtime_args_json;
+use crate::cli::engine_core::EngineCoreArgs;
+pub use crate::cli::listener::ListenerArgs;
 use crate::cli::logging::LoggingArgs;
 use crate::cli::media::MediaArgs;
+use crate::cli::mm_cache::MmProcessorCacheArgs;
 use crate::cli::model::ModelArgs;
 use crate::cli::ssl::SslArgs;
 use crate::cli::unsupported::{AtMost, Fixed, UnsupportedArgs};
@@ -369,44 +375,18 @@ impl DtypeArg {
 #[serde(transparent)]
 pub struct JsonStringList(pub Vec<String>);
 
-/// Type of cache to use for the multi-modal preprocessor/mapper.
+/// Arguments of the OpenAI-compatible server over any `Llm`, converted into its
+/// [`ServerConfig`] by [`Self::server_config`].
 ///
-/// Python vLLM accepts `lru` (mirrored LRU cache) and `shm` (shared memory
-/// FIFO cache); only `shm` is implemented in the Rust frontend.
-///
-/// Original Python definition (`MMCacheType`):
-/// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/config/multimodal.py>
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde_with::DeserializeFromStr)]
-pub enum MmProcessorCacheType {
-    /// Shared memory FIFO cache: the frontend writes processed items into a
-    /// POSIX shm ring buffer and sends only the address to the engine.
-    Shm,
-}
-
-impl FromStr for MmProcessorCacheType {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "shm" => Ok(Self::Shm),
-            _ => Err(format!(
-                "unsupported multi-modal processor cache type `{value}`: \
-                 only `shm` is implemented in the Rust frontend"
-            )),
-        }
-    }
-}
-
-/// Runtime arguments shared by both paths of the Rust frontend:
-///
-/// - External-engine mode: Python-supervised bootstrap, `vllm serve` -> `vllm-rs frontend`.
-///   Arguments are deserialized from a single JSON object and defaults follow `serde` attrs.
-/// - Managed-engine mode: Rust-managed Python engine, `vllm-rs serve`.
-///   Arguments are parsed from CLI flags and defaults follow `clap` attrs.
+/// An application that serves its own `Llm` flattens them into its CLI. An
+/// argument that also configures the engine keeps its whole value, such as
+/// [`StructuredOutputsConfig::extra`], for the application to read. The
+/// `Deserialize` impl is for the Python launcher's `--args-json`, with the
+/// defaults of that contract.
 #[serde_as]
 #[derive(Educe, Clone, Args, PartialEq, Deserialize)]
 #[educe(Debug)]
-pub struct SharedRuntimeArgs {
+pub struct ServerArgs {
     /// The model and the sources of its tokenizer and config files.
     #[command(flatten)]
     #[serde(flatten)]
@@ -437,15 +417,6 @@ pub struct SharedRuntimeArgs {
     )]
     #[serde(default)]
     pub override_generation_config: Map<String, Value>,
-
-    /// Maximum time to wait for each engine startup stage, model loading
-    /// included. No limit when not set.
-    #[arg(
-        long = "engine-ready-timeout-secs",
-        env = "VLLM_ENGINE_READY_TIMEOUT_S"
-    )]
-    #[serde(default)]
-    pub engine_ready_timeout_secs: Option<u64>,
 
     /// Select the tool call parser depending on the model that you're using.
     /// Use `auto` to infer from the model or `none` to disable parsing.
@@ -479,7 +450,7 @@ pub struct SharedRuntimeArgs {
     pub enforce_strict_tool_calling: Option<Fixed<true>>,
     /// Structured outputs configuration as a JSON object. The Rust frontend
     /// reads `backend`, which compiles every constraint (default xgrammar);
-    /// the other fields are forwarded to the engine.
+    /// the other fields configure the engine.
     #[arg(long, value_parser = parse_json::<StructuredOutputsConfig>, value_name = "JSON")]
     #[serde(default)]
     pub structured_outputs_config: Option<StructuredOutputsConfig>,
@@ -496,26 +467,6 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = clap::value_parser!(i32).range(-1..), allow_negative_numbers = true)]
     #[serde(default)]
     pub max_logprobs: Option<i32>,
-    /// The interval (or buffer size) for streaming in terms of token length.
-    /// A smaller value (1) makes streaming smoother by sending each token
-    /// immediately, while a larger value (e.g., 10) reduces host overhead and
-    /// may increase throughput by batching multiple tokens before sending.
-    #[arg(long, default_value_t = NonZeroU32::MIN)]
-    #[serde(default = "default_stream_interval")]
-    pub stream_interval: NonZeroU32,
-    /// Maximum number of requests that can be in-flight (waiting or running)
-    /// at the same time. A request with `n` samples counts as `n`. When the
-    /// limit is reached, new requests are rejected with HTTP 503 so the
-    /// client can retry on another instance.
-    #[arg(long)]
-    #[serde(default)]
-    pub max_num_queued_reqs: Option<u64>,
-    /// Maximum total prompt tokens of requests currently in the prefill phase.
-    /// Once the backlog reaches it, new requests are rejected with HTTP 503.
-    /// Accepts human-readable counts such as `32k`, like Python.
-    #[arg(long, value_parser = parse_token_count)]
-    #[serde(default)]
-    pub max_num_queued_tokens: Option<u64>,
     /// Maximum time to wait for active requests to drain during shutdown.
     #[arg(long, default_value_t = 0)]
     #[serde(default)]
@@ -584,28 +535,6 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub limit_mm_per_prompt: MmLimitPerPrompt,
 
-    /// Type of cache to use for the multi-modal preprocessor/mapper. Only
-    /// `shm` (shared memory FIFO cache) is implemented in the Rust frontend.
-    #[arg(long, value_name = "TYPE")]
-    #[serde(default)]
-    pub mm_processor_cache_type: Option<MmProcessorCacheType>,
-
-    /// The size (in GiB) of the multi-modal processor cache.
-    ///
-    /// With `--mm-processor-cache-type shm` this is the exact size of the
-    /// POSIX shared-memory ring buffer shared with the engine workers. Set to
-    /// `0` to disable the cache completely (not recommended).
-    #[arg(long, default_value_t = 4.0)]
-    #[serde(default = "default_mm_processor_cache_gb")]
-    pub mm_processor_cache_gb: f64,
-
-    /// Size limit (in MiB) for each object stored in the multi-modal
-    /// processor shared memory cache. Only effective when
-    /// `--mm-processor-cache-type` is `shm`.
-    #[arg(long, default_value_t = 128)]
-    #[serde(default = "default_mm_shm_cache_max_object_size_mb")]
-    pub mm_shm_cache_max_object_size_mb: u64,
-
     /// Arguments to be forwarded to the model's processor for multi-modal data,
     /// e.g., image processor.
     /// Merged into the checkpoint processor configuration at startup.
@@ -625,22 +554,6 @@ pub struct SharedRuntimeArgs {
     #[command(flatten)]
     #[serde(flatten)]
     pub media: MediaArgs,
-
-    /// LoRA adapters to load before serving, each as `name=path` or a JSON
-    /// object: `{"name": "name", "path": "lora_path", "base_model_name": "id"}`.
-    /// Requires `--enable-lora`; startup fails if any adapter cannot be loaded.
-    #[arg(long, num_args = 1.., value_name = "MODULE")]
-    #[serde(default)]
-    pub lora_modules: Vec<LoraModulePath>,
-
-    /// Default LoRA adapter per modality, as a JSON object mapping a modality
-    /// to an adapter path or repo id (e.g. `{"audio": "org/speech-lora"}`).
-    /// Each adapter is loaded at startup under its modality's name and serves
-    /// chat requests that name no adapter but carry that modality. Requires
-    /// `--enable-lora`.
-    #[arg(long, value_parser = parse_json::<DefaultMmLoras>, value_name = "JSON", default_value = "{}")]
-    #[serde(default)]
-    pub default_mm_loras: DefaultMmLoras,
 
     /// The format to render message content within a chat template.
     ///
@@ -736,13 +649,13 @@ pub struct SharedRuntimeArgs {
     pub enable_request_id_headers: bool,
 
     /// If set to True, log the stack trace of error responses. Defaults to
-    /// `VLLM_SERVER_DEV_MODE`.
+    /// `VLLM_SERVER_DEV_MODE` in `vllm-rs`.
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub log_error_stack: Option<bool>,
 
     /// Register the scale-out `/inference/v1/generate` endpoint. Defaults to
-    /// `VLLM_SERVER_DEV_MODE`.
+    /// `VLLM_SERVER_DEV_MODE` in `vllm-rs`.
     #[arg(
         long,
         default_missing_value = "true",
@@ -793,46 +706,6 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub api_key: Vec<String>,
 
-    /// Disable periodic logging of engine statistics (throughput, queue depth,
-    /// cache usage). Engines also stop recording stats, so metrics derived from
-    /// engine-reported scheduler stats and request lifecycle events are not
-    /// exported.
-    #[arg(long)]
-    #[serde(default)]
-    pub disable_log_stats: bool,
-
-    /// Custom Prometheus histogram bucket boundaries, as a JSON mapping from
-    /// bucket-family key to a list of strictly increasing, positive, finite
-    /// upper bounds. When a family key is present, its list replaces the
-    /// default buckets for every histogram in that family; families not listed
-    /// keep their defaults. Known families: `request_latency`,
-    /// `time_to_first_token`, `inter_token_latency`, `iteration_tokens`,
-    /// `request_params_n`, `request_num_preemptions`, `request_tokens`,
-    /// `kv_cache_residency`.
-    #[arg(long, value_parser = parse_json::<CustomHistogramBuckets>, default_value = "{}", value_name = "JSON")]
-    #[serde(default)]
-    pub custom_histogram_buckets: CustomHistogramBuckets,
-
-    /// Seconds between periodic engine statistics logs (default 10). Like
-    /// Python, it is set only through `VLLM_LOG_STATS_INTERVAL`.
-    #[arg(long, hide = true, env = "VLLM_LOG_STATS_INTERVAL")]
-    #[serde(default)]
-    pub log_stats_interval: Option<LogStatsInterval>,
-
-    /// Keep external request IDs as engine-core request IDs instead of adding
-    /// a random suffix. Like Python, it is set only through the deprecated
-    /// `VLLM_DISABLE_REQUEST_ID_RANDOMIZATION`.
-    #[arg(
-        long,
-        hide = true,
-        env = "VLLM_DISABLE_REQUEST_ID_RANDOMIZATION",
-        action = ArgAction::Set,
-        value_parser = parse_int_flag,
-        default_value = "0"
-    )]
-    #[serde(default)]
-    pub disable_request_id_randomization: bool,
-
     /// Keep the API server running after the engine becomes permanently
     /// unhealthy. Replaces the deprecated
     /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` environment variable.
@@ -871,33 +744,6 @@ pub struct SharedRuntimeArgs {
     )]
     #[serde(default)]
     pub skip_model_name_validation: bool,
-
-    /// Register the development routes and default `--log-error-stack`. Like
-    /// Python, it is set only through `VLLM_SERVER_DEV_MODE`, which must be an
-    /// integer.
-    #[arg(
-        long,
-        hide = true,
-        env = "VLLM_SERVER_DEV_MODE",
-        action = ArgAction::Set,
-        value_parser = parse_int_flag,
-        default_value = "0"
-    )]
-    #[serde(default)]
-    pub server_dev_mode: bool,
-
-    /// Register the routes that load and unload LoRA adapters at runtime. Like
-    /// Python, it is set only through `VLLM_ALLOW_RUNTIME_LORA_UPDATING`.
-    #[arg(
-        long,
-        hide = true,
-        env = "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
-        action = ArgAction::Set,
-        value_parser = parse_truthy_flag,
-        default_value = "0"
-    )]
-    #[serde(default)]
-    pub allow_runtime_lora_updating: bool,
 
     /// Expose the Cohere Chat v2 API at `/cohere/v2/chat`. Like Python, it is
     /// set only through `VLLM_ENABLE_COHERE_API`. The Rust frontend does not
@@ -1008,21 +854,32 @@ pub struct SharedRuntimeArgs {
     #[arg(long)]
     #[serde(default)]
     pub root_path: Option<String>,
+}
 
-    /// Profiler configuration forwarded by the Python supervisor.
-    ///
-    /// When set with a non-null `profiler` type, the Rust frontend registers
-    /// the `/start_profile` and `/stop_profile` routes and forwards calls to
-    /// the engine via the `"profile"` utility RPC.
-    #[arg(long, value_parser = parse_json::<ProfilerConfig>, value_name = "JSON")]
-    #[serde(default)]
-    pub profiler_config: Option<ProfilerConfig>,
+/// Runtime arguments shared by both paths of the Rust frontend, each over
+/// engine-core:
+///
+/// - External-engine mode: Python-supervised bootstrap, `vllm serve` -> `vllm-rs frontend`.
+///   Arguments are deserialized from a single JSON object and defaults follow `serde` attrs.
+/// - Managed-engine mode: Rust-managed Python engine, `vllm-rs serve`.
+///   Arguments are parsed from CLI flags and defaults follow `clap` attrs.
+#[derive(Clone, Debug, Args, PartialEq)]
+pub struct SharedRuntimeArgs {
+    /// Arguments that the server reads over any engine.
+    #[command(flatten)]
+    pub server: ServerArgs,
+
+    /// Arguments that need engine-core.
+    #[command(flatten)]
+    pub engine_core: EngineCoreArgs,
+
+    /// The multi-modal processor cache shared with a managed engine.
+    #[command(flatten)]
+    pub mm_processor_cache: MmProcessorCacheArgs,
 
     /// Unsupported Python vLLM frontend arguments recognized but not yet
     /// implemented in Rust.
-    #[educe(Debug(ignore))]
     #[command(flatten)]
-    #[serde(default, flatten)]
     pub unsupported: UnsupportedArgs,
 }
 
@@ -1045,50 +902,21 @@ impl FrontendConfig {
     }
 }
 
-impl SharedRuntimeArgs {
-    /// Maximum time to wait for each engine startup stage, if set.
-    pub fn ready_timeout(&self) -> Option<Duration> {
-        self.engine_ready_timeout_secs.map(Duration::from_secs)
-    }
-
+impl ServerArgs {
     /// Maximum time to wait for active requests to drain during shutdown.
-    pub fn shutdown_timeout(&self) -> Duration {
+    pub(crate) fn shutdown_timeout(&self) -> Duration {
         Duration::from_secs(self.shutdown_timeout)
     }
 
     /// Maximum idle time on a keep-alive HTTP connection before the server
     /// closes it.
-    pub fn keep_alive_timeout(&self) -> Duration {
+    fn keep_alive_timeout(&self) -> Duration {
         self.http_timeout_keep_alive
             .map_or(DEFAULT_KEEP_ALIVE_TIMEOUT, Duration::from_secs)
     }
 
-    /// Interval between periodic engine statistics logs, or `None` to never
-    /// log.
-    pub fn log_stats_interval(&self) -> Option<Duration> {
-        match self.log_stats_interval {
-            None => Some(DEFAULT_LOG_STATS_INTERVAL),
-            Some(LogStatsInterval::Every(interval)) => Some(interval),
-            Some(LogStatsInterval::Never) => None,
-        }
-    }
-
-    /// Return the configured profiler mode, when profiling is enabled.
-    pub fn profiler(&self) -> Option<String> {
-        self.profiler_config.as_ref().and_then(|c| c.profiler.clone())
-    }
-
-    /// Return the profiler config JSON for managed Python engine forwarding.
-    pub fn profiler_config_json(&self) -> Option<String> {
-        self.profiler_config
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .expect("profiler config serialization should not fail")
-    }
-
     /// Return the backend that compiles every structured-output constraint.
-    pub fn structured_outputs_backend(&self) -> StructuredOutputBackend {
+    fn structured_outputs_backend(&self) -> StructuredOutputBackend {
         self.structured_outputs_config
             .as_ref()
             .map(|config| config.backend)
@@ -1097,7 +925,7 @@ impl SharedRuntimeArgs {
 
     /// Return the structured outputs config JSON for managed Python engine
     /// forwarding.
-    pub fn structured_outputs_config_json(&self) -> Option<String> {
+    fn structured_outputs_config_json(&self) -> Option<String> {
         self.structured_outputs_config.as_ref().map(|config| {
             serde_json::to_string(config)
                 .expect("structured outputs config serialization should not fail")
@@ -1109,72 +937,16 @@ impl SharedRuntimeArgs {
     ///
     /// Round-tripping the parsed map rather than the raw argument keeps the
     /// engine's own profiling options (`num_frames`, `width`, ...) intact.
-    pub fn limit_mm_per_prompt_json(&self) -> Option<String> {
+    fn limit_mm_per_prompt_json(&self) -> Option<String> {
         (!self.limit_mm_per_prompt.is_empty()).then(|| {
             serde_json::to_string(&self.limit_mm_per_prompt)
                 .expect("limit-mm-per-prompt serialization should not fail")
         })
     }
 
-    fn validate_mm_processor_cache(&self) -> Result<(), String> {
-        if !self.mm_processor_cache_gb.is_finite() || self.mm_processor_cache_gb < 0.0 {
-            return Err(format!(
-                "`--mm-processor-cache-gb` must be non-negative and finite, got {}",
-                self.mm_processor_cache_gb
-            ));
-        }
-        if self.mm_processor_cache_type == Some(MmProcessorCacheType::Shm) {
-            return Ok(());
-        }
-        if self.mm_processor_cache_gb != 0.0
-            && self.mm_processor_cache_gb != default_mm_processor_cache_gb()
-        {
-            return Err(
-                "`--mm-processor-cache-gb` requires `--mm-processor-cache-type shm`".to_string(),
-            );
-        }
-        if self.mm_shm_cache_max_object_size_mb != default_mm_shm_cache_max_object_size_mb() {
-            return Err(
-                "`--mm-shm-cache-max-object-size-mb` requires `--mm-processor-cache-type shm`"
-                    .to_string(),
-            );
-        }
-        Ok(())
-    }
-
-    /// Whether the shm multi-modal processor cache is enabled.
-    ///
-    /// Mirrors the disable check in Python's `_get_cache_type`
-    /// (vllm/multimodal/cache/factories.py): zero `mm_processor_cache_gb`
-    /// disables the cache entirely; negative values are rejected during validation.
-    pub fn mm_shm_cache_enabled(&self) -> bool {
-        self.mm_processor_cache_type == Some(MmProcessorCacheType::Shm)
-            && self.mm_processor_cache_gb > 0.0
-    }
-
-    /// The shm segment that the frontend and the managed workers share, or
-    /// `None` when media is sent inline.
-    pub fn mm_shm_cache_config(&self, topology: &DataParallelTopology) -> Option<MmCacheConfig> {
-        let MmProcessorCacheType::Shm = self.mm_processor_cache_type?;
-        let colocated = topology.frontend_engine_count() == 1 && topology.frontend_local_only();
-        if !colocated && self.mm_processor_cache_gb != 0.0 {
-            tracing::warn!(
-                "The SHM multimodal cache requires one colocated engine. Sending media inline."
-            );
-        }
-        if !colocated || self.mm_processor_cache_gb == 0.0 {
-            return None;
-        }
-        Some(MmCacheConfig {
-            shm_name: MmCacheConfig::unique_shm_name(),
-            data_buffer_size: gib_to_bytes(self.mm_processor_cache_gb),
-            max_object_size: (self.mm_shm_cache_max_object_size_mb as usize) << 20,
-        })
-    }
-
     /// Return the multimodal processor kwargs as JSON for managed Python engine
     /// forwarding, or `None` when nothing is configured.
-    pub fn mm_processor_kwargs_json(&self) -> Option<String> {
+    fn mm_processor_kwargs_json(&self) -> Option<String> {
         (!self.mm_processor_kwargs.is_empty()).then(|| {
             serde_json::to_string(&self.mm_processor_kwargs)
                 .expect("mm-processor-kwargs serialization should not fail")
@@ -1183,7 +955,7 @@ impl SharedRuntimeArgs {
 
     /// Build the OpenAI-server config serving on the given HTTP and gRPC
     /// listeners.
-    fn server_config(
+    pub fn server_config(
         &self,
         listener_mode: HttpListenerMode,
         grpc_listener_mode: Option<HttpListenerMode>,
@@ -1230,7 +1002,7 @@ impl SharedRuntimeArgs {
             media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
-            api_server_options: self.api_server_options(),
+            api_server_options: self.api_server_options(false, false),
             fingerprint_mode: self.fingerprint_mode_config(),
             cors: self.cors_config(),
             access_log: self.access_log_config(),
@@ -1243,29 +1015,6 @@ impl SharedRuntimeArgs {
         }
     }
 
-    /// Build the engine-core config reaching the engines over `transport_mode`.
-    fn engine_core_config(
-        &self,
-        transport_mode: TransportMode,
-        coordinator_mode: CoordinatorMode,
-        manages_engine: bool,
-    ) -> EngineCoreConfig {
-        EngineCoreConfig {
-            transport_mode,
-            coordinator_mode,
-            lora_modules: self.lora_modules.clone(),
-            default_mm_loras: self.default_mm_loras.clone(),
-            stream_interval: self.stream_interval,
-            admission_limits: self.admission_limits(),
-            disable_log_stats: self.disable_log_stats,
-            log_stats_interval: self.log_stats_interval(),
-            custom_histogram_buckets: self.custom_histogram_buckets.clone(),
-            disable_request_id_randomization: self.disable_request_id_randomization,
-            manages_engine,
-            profiler: self.profiler(),
-        }
-    }
-
     /// The model arguments with `--tokens-only` applied, which implies
     /// `--skip-tokenizer-init` as in Python's `EngineArgs`.
     fn model_args(&self) -> ModelArgs {
@@ -1275,7 +1024,14 @@ impl SharedRuntimeArgs {
         }
     }
 
-    fn api_server_options(&self) -> ApiServerOptions {
+    /// `server_dev_mode` and `allow_runtime_lora_updating` need engine-core, so
+    /// they are not arguments of the server. Dev mode also turns on
+    /// `--log-error-stack` and `--enable-scale-out` unless they are set.
+    fn api_server_options(
+        &self,
+        server_dev_mode: bool,
+        allow_runtime_lora_updating: bool,
+    ) -> ApiServerOptions {
         ApiServerOptions {
             enable_log_requests: self.enable_log_requests,
             log_outputs: OutputLogConfig {
@@ -1291,12 +1047,11 @@ impl SharedRuntimeArgs {
             enable_per_request_metrics: self.enable_per_request_metrics,
             force_include_usage: self.enable_force_include_usage,
             enable_request_id_headers: self.enable_request_id_headers,
-            log_error_stack: self.log_error_stack.unwrap_or(self.server_dev_mode),
-            enable_scale_out: self.tokens_only
-                || self.enable_scale_out.unwrap_or(self.server_dev_mode),
+            log_error_stack: self.log_error_stack.unwrap_or(server_dev_mode),
+            enable_scale_out: self.tokens_only || self.enable_scale_out.unwrap_or(server_dev_mode),
             skip_model_name_validation: self.skip_model_name_validation,
-            server_dev_mode: self.server_dev_mode,
-            allow_runtime_lora_updating: self.allow_runtime_lora_updating,
+            server_dev_mode,
+            allow_runtime_lora_updating,
             sse_keep_alive_interval: (self.sse_keep_alive_interval > 0)
                 .then(|| Duration::from_secs(self.sse_keep_alive_interval)),
             request_body_limit_bytes: match self.http_max_request_body_size {
@@ -1327,13 +1082,6 @@ impl SharedRuntimeArgs {
         }
     }
 
-    fn admission_limits(&self) -> AdmissionLimits {
-        AdmissionLimits {
-            max_num_queued_reqs: self.max_num_queued_reqs,
-            max_num_queued_tokens: self.max_num_queued_tokens,
-        }
-    }
-
     fn access_log_config(&self) -> AccessLogConfig {
         AccessLogConfig {
             enabled: !self.disable_access_log,
@@ -1353,6 +1101,28 @@ impl SharedRuntimeArgs {
             allow_headers: self.allowed_headers.0.clone(),
             allow_credentials: self.allow_credentials,
         }
+    }
+}
+
+impl SharedRuntimeArgs {
+    /// Build the OpenAI-server config serving over engine-core on the given
+    /// HTTP and gRPC listeners.
+    fn server_config(
+        &self,
+        listener_mode: HttpListenerMode,
+        grpc_listener_mode: Option<HttpListenerMode>,
+    ) -> ServerConfig {
+        ServerConfig {
+            api_server_options: self.api_server_options(),
+            ..self.server.server_config(listener_mode, grpc_listener_mode)
+        }
+    }
+
+    fn api_server_options(&self) -> ApiServerOptions {
+        self.server.api_server_options(
+            self.engine_core.server_dev_mode,
+            self.engine_core.allow_runtime_lora_updating,
+        )
     }
 }
 
@@ -1388,34 +1158,8 @@ fn default_enable_log_deltas() -> bool {
     true
 }
 
-/// Parse a token count written as Python's `human_readable_int`.
-fn parse_token_count(value: &str) -> Result<u64, String> {
-    parse_human_readable_int(value)
-        .and_then(|count| u64::try_from(count).ok())
-        .ok_or_else(|| format!("expected a token count such as 32768 or 32k, got `{value}`"))
-}
-
-fn default_stream_interval() -> NonZeroU32 {
-    NonZeroU32::MIN
-}
-
 fn default_cors_wildcard() -> JsonStringList {
     JsonStringList(vec!["*".to_string()])
-}
-
-/// Python default: `mm_processor_cache_gb: float = Field(default=4, ge=0)`.
-fn default_mm_processor_cache_gb() -> f64 {
-    4.0
-}
-
-/// Python default: `mm_shm_cache_max_object_size_mb: int = Field(default=128,
-/// ge=0)`.
-fn default_mm_shm_cache_max_object_size_mb() -> u64 {
-    128
-}
-
-fn gib_to_bytes(gib: f64) -> usize {
-    (gib * (1u64 << 30) as f64) as usize
 }
 
 fn default_cors_origins() -> JsonStringList {
@@ -1426,36 +1170,25 @@ fn default_py_bootstrap_parser_selection() -> ParserSelection {
     ParserSelection::None
 }
 
-/// Minimal profiler configuration parsed from `--profiler-config`.
-///
-/// Only the `profiler` field is inspected by the Rust frontend to decide
-/// whether to register the `/start_profile` and `/stop_profile` routes.
-/// All other fields are accepted but ignored — they are consumed by the
-/// Python engine layer.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ProfilerConfig {
-    /// Profiler backend type (e.g. `"torch"`, `"cuda"`). When `null` or
-    /// absent, profiling is disabled.
-    #[serde(default)]
-    pub profiler: Option<String>,
-    /// Additional Python profiler config fields consumed by the engine layer.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, Value>,
-}
-
 /// Structured outputs configuration parsed from `--structured-outputs-config`.
 ///
-/// Only `backend` is read by the Rust frontend. All other fields are accepted
-/// but ignored — they are consumed by the Python engine layer.
+/// The Rust frontend reads only `backend`. The other fields configure the
+/// engine: `vllm-rs serve` forwards them to the Python one.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StructuredOutputsConfig {
     /// Backend that compiles every structured-output constraint.
     #[serde(default)]
     pub backend: StructuredOutputBackend,
-    /// Additional Python structured outputs config fields consumed by the
-    /// engine layer.
+    /// The other fields as given, unchecked.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
+}
+
+impl StructuredOutputsConfig {
+    /// The fields that configure the engine, as dotted flags.
+    fn engine_fields(&self) -> impl Iterator<Item = String> {
+        self.extra.keys().map(|key| format!("--structured-outputs-config.{key}"))
+    }
 }
 
 /// Keys are API effort names, so unknown efforts fail at startup. `auto` is a
@@ -1493,38 +1226,6 @@ impl ReasoningEffortMap {
             map.entry(ReasoningEffort::None).or_insert_with(|| effort.to_owned());
         }
         map
-    }
-}
-
-/// Parsed `VLLM_LOG_STATS_INTERVAL`, deserialized from seconds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(from = "f64")]
-pub enum LogStatsInterval {
-    Every(Duration),
-    /// Too long to ever elapse, such as `inf`, which Python sleeps forever on.
-    Never,
-}
-
-/// Interpret seconds like Python: a non-positive value falls back to the
-/// default, and any positive one is slept on as is.
-impl From<f64> for LogStatsInterval {
-    fn from(seconds: f64) -> Self {
-        if seconds.is_nan() || seconds <= 0.0 {
-            return Self::Every(DEFAULT_LOG_STATS_INTERVAL);
-        }
-        Duration::try_from_secs_f64(seconds).map_or(Self::Never, Self::Every)
-    }
-}
-
-impl FromStr for LogStatsInterval {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let seconds: f64 = value
-            .trim()
-            .parse()
-            .map_err(|_| format!("`{value}` is not a number of seconds"))?;
-        Ok(seconds.into())
     }
 }
 
@@ -1622,8 +1323,8 @@ impl FrontendArgs {
     /// Validate the multi-modal processor cache options: the Python-supervised
     /// frontend has no shm cache, which only managed `vllm-rs serve` creates.
     fn check_mm_shm_cache_support(runtime: &SharedRuntimeArgs) -> Result<(), String> {
-        runtime.validate_mm_processor_cache()?;
-        if runtime.mm_processor_cache_type.is_some() {
+        runtime.mm_processor_cache.validate()?;
+        if runtime.mm_processor_cache.mm_processor_cache_type.is_some() {
             return Err(
                 "`--mm-processor-cache-type` is only supported by managed `vllm-rs serve` mode; \
                  the Python-supervised frontend cannot create the shm object-storage buffer"
@@ -1657,14 +1358,14 @@ impl FrontendArgs {
                 },
                 self.grpc_listen_fd.map(|fd| HttpListenerMode::InheritedFd { fd }),
             ),
-            engine_core: runtime.engine_core_config(
+            engine_core: runtime.engine_core.config(
                 TransportMode::Bootstrapped {
                     input_listener_fd: inherited(self.input_listener_fd),
                     output_listener_fd: inherited(self.output_listener_fd),
                     engine_start_index: self.engine_start_index,
                     engine_count: self.engine_count,
                     data_parallel_size,
-                    ready_timeout: runtime.ready_timeout(),
+                    ready_timeout: runtime.engine_core.ready_timeout(),
                 },
                 match self.coordinator_address {
                     Some(address) => CoordinatorMode::External { address },
@@ -1686,21 +1387,13 @@ pub struct ServeArgs {
     /// frontend.
     #[arg(long)]
     pub headless: bool,
-    /// HTTP bind host for the OpenAI-compatible server.
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
-    /// HTTP bind port for the OpenAI-compatible server.
-    #[arg(long, default_value_t = 8000)]
-    pub port: u16,
-    /// Unix domain socket path. If set, host and port arguments are ignored.
-    #[arg(long)]
-    pub uds: Option<String>,
-    /// TCP port for the gRPC Inference service, and Control and KvEvents when
-    /// the server drives engine-core. When not set, no gRPC server is started.
-    #[arg(long)]
-    pub grpc_port: Option<u16>,
+    /// Listener addresses of the Rust frontend.
+    #[command(flatten)]
+    pub listeners: ListenerArgs,
     /// Send token generation to a vllm.Inference gRPC endpoint. Set
-    /// `--max-model-len` to the worker's effective context limit.
+    /// `--max-model-len` to the worker's effective context limit. Arguments of
+    /// an engine that this frontend drives, such as `--lora-modules` and
+    /// `--stream-interval`, are rejected; set them on the worker.
     #[arg(long, requires = "max_model_len", conflicts_with = "headless")]
     pub remote_generation_url: Option<String>,
 
@@ -1729,8 +1422,8 @@ pub struct ServeArgs {
 impl ServeArgs {
     /// Validate that a requested SHM cache has a frontend and a local engine.
     pub fn check_mm_shm_cache_support(&self) -> Result<(), String> {
-        self.runtime.validate_mm_processor_cache()?;
-        if !self.runtime.mm_shm_cache_enabled() {
+        self.runtime.mm_processor_cache.validate()?;
+        if !self.runtime.mm_processor_cache.enabled() {
             return Ok(());
         }
         if self.headless {
@@ -1757,26 +1450,26 @@ impl ServeArgs {
         Ok(())
     }
 
-    pub(super) fn to_server_config(&self) -> ServerConfig {
-        let listener_mode = match &self.uds {
-            Some(path) => HttpListenerMode::BindUnix { path: path.clone() },
-            None => HttpListenerMode::BindTcp {
-                host: self.host.clone(),
-                port: self.port,
-            },
-        };
-        // gRPC follows the HTTP TCP host. With a Unix socket it defaults to IPv4
-        // loopback rather than all interfaces, so the side-car is never
-        // accidentally network-exposed.
-        let grpc_listener_mode = self.grpc_port.map(|port| HttpListenerMode::BindTcp {
-            host: match self.uds {
-                Some(_) => "127.0.0.1".to_string(),
-                None => self.host.clone(),
-            },
-            port,
-        });
+    /// Check that no argument needs engine-core, which only the worker of
+    /// `--remote-generation-url` drives.
+    pub(super) fn check_remote_generation_support(&self) -> anyhow::Result<()> {
+        let mut unsupported = self.runtime.engine_core.non_default_names();
+        if let Some(config) = &self.runtime.server.structured_outputs_config {
+            unsupported.extend(config.engine_fields());
+        }
+        anyhow::ensure!(
+            unsupported.is_empty(),
+            "not supported with `--remote-generation-url`, set on the worker instead: {}",
+            unsupported.join(", ")
+        );
+        Ok(())
+    }
 
-        self.runtime.server_config(listener_mode, grpc_listener_mode)
+    pub(super) fn to_server_config(&self) -> ServerConfig {
+        self.runtime.server_config(
+            self.listeners.http_listener_mode(),
+            self.listeners.grpc_listener_mode(),
+        )
     }
 
     /// The context limit for `--remote-generation-url`. Without an engine to
@@ -1806,14 +1499,14 @@ impl ServeArgs {
             topology.frontend_local_only().then(frontend_ipc_addresses).unzip();
         let runtime = &self.runtime;
 
-        runtime.engine_core_config(
+        runtime.engine_core.config(
             TransportMode::HandshakeOwner {
                 handshake_address,
                 advertised_host: self.managed_engine.handshake_host.clone(),
                 engine_start_index: topology.frontend_engine_start_index(),
                 engine_count: topology.frontend_engine_count(),
                 data_parallel_size: topology.data_parallel_size,
-                ready_timeout: runtime.ready_timeout(),
+                ready_timeout: runtime.engine_core.ready_timeout(),
                 local_input_address,
                 local_output_address,
             },
@@ -1834,29 +1527,32 @@ impl ServeArgs {
         registry: &ModelRegistry,
     ) -> ManagedEngineConfig {
         let reasoning_parser = effective_engine_reasoning_parser(
-            &self.runtime.reasoning_parser,
-            &self.runtime.model.id,
+            &self.runtime.server.reasoning_parser,
+            &self.runtime.server.model.id,
             registry,
         );
-        let profiler_config = self.runtime.profiler_config_json();
-        let hf_overrides = (!self.runtime.hf_overrides.is_empty()).then(|| {
-            serde_json::to_string(&self.runtime.hf_overrides).expect("JSON object serializes")
+        let profiler_config = self.runtime.engine_core.profiler_config_json();
+        let hf_overrides = (!self.runtime.server.hf_overrides.is_empty()).then(|| {
+            serde_json::to_string(&self.runtime.server.hf_overrides)
+                .expect("JSON object serializes")
         });
         // The engine reads it too, e.g. Llama 4 attention temperature tuning.
-        let override_generation_config = (!self.runtime.override_generation_config.is_empty())
-            .then(|| {
-                serde_json::to_string(&self.runtime.override_generation_config)
+        let override_generation_config =
+            (!self.runtime.server.override_generation_config.is_empty()).then(|| {
+                serde_json::to_string(&self.runtime.server.override_generation_config)
                     .expect("JSON object serializes")
             });
 
         let mut managed_engine = self.managed_engine.clone();
-        managed_engine.python_args.extend(self.runtime.model_args().python_args());
+        managed_engine
+            .python_args
+            .extend(self.runtime.server.model_args().python_args());
         if let Some(logging_config) = self.logging.logging_config_json() {
             managed_engine
                 .python_args
                 .extend(["--logging-config".to_string(), logging_config]);
         }
-        if let Some(mm_processor_kwargs) = self.runtime.mm_processor_kwargs_json() {
+        if let Some(mm_processor_kwargs) = self.runtime.server.mm_processor_kwargs_json() {
             managed_engine
                 .python_args
                 .extend(["--mm-processor-kwargs".to_string(), mm_processor_kwargs]);
@@ -1868,35 +1564,36 @@ impl ServeArgs {
                 "--mm-processor-cache-type".to_string(),
                 "shm".to_string(),
                 "--mm-processor-cache-gb".to_string(),
-                self.runtime.mm_processor_cache_gb.to_string(),
+                self.runtime.mm_processor_cache.mm_processor_cache_gb.to_string(),
                 "--mm-shm-cache-max-object-size-mb".to_string(),
-                self.runtime.mm_shm_cache_max_object_size_mb.to_string(),
+                self.runtime.mm_processor_cache.mm_shm_cache_max_object_size_mb.to_string(),
                 "--mm-shm-cache-buffer-name".to_string(),
                 mm_cache.shm_name.clone(),
             ]);
         }
         // The engine checks the adapters against the model at startup, as it
         // does under the Python frontend.
-        if !self.runtime.default_mm_loras.is_empty() {
-            let default_mm_loras = serde_json::to_string(&self.runtime.default_mm_loras)
-                .expect("default-mm-loras serialization should not fail");
+        if !self.runtime.engine_core.default_mm_loras.is_empty() {
+            let default_mm_loras =
+                serde_json::to_string(&self.runtime.engine_core.default_mm_loras)
+                    .expect("default-mm-loras serialization should not fail");
             managed_engine
                 .python_args
                 .extend(["--default-mm-loras".to_string(), default_mm_loras]);
         }
         managed_engine.into_config(
-            self.runtime.model.id.clone(),
-            self.runtime.max_logprobs,
+            self.runtime.server.model.id.clone(),
+            self.runtime.server.max_logprobs,
             profiler_config,
             reasoning_parser.as_deref(),
-            self.runtime.language_model_only,
-            self.runtime.disable_log_stats,
-            self.runtime.shutdown_timeout,
+            self.runtime.server.language_model_only,
+            self.runtime.engine_core.disable_log_stats,
+            self.runtime.server.shutdown_timeout,
             handshake_port,
-            self.runtime.limit_mm_per_prompt_json(),
+            self.runtime.server.limit_mm_per_prompt_json(),
             hf_overrides,
             override_generation_config,
-            self.runtime.structured_outputs_config_json(),
+            self.runtime.server.structured_outputs_config_json(),
             topology,
             client_handshake_address,
         )

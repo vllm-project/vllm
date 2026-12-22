@@ -35,6 +35,9 @@ fn serve(model: &Path, socket: &Path, alias: &str, args: &[&str]) -> Result<Chil
         .arg(socket)
         .args(["--skip-tokenizer-init", "--served-model-name", alias])
         .args(args)
+        // Explicit defaults, which every mode accepts.
+        .env("VLLM_SERVER_DEV_MODE", "0")
+        .env("VLLM_LOG_STATS_INTERVAL", "10")
         .kill_on_drop(true)
         .spawn()?)
 }
@@ -286,6 +289,41 @@ async fn remote_completion(
     drop(stop_engine);
     engine.await?;
     Ok(completion)
+}
+
+/// The worker owns the engine, so its arguments fail startup before the
+/// frontend contacts it.
+#[tokio::test]
+async fn remote_frontend_rejects_engine_core_arguments() -> Result<()> {
+    let worker = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    worker.set_nonblocking(true)?;
+    let url = format!("http://{}", worker.local_addr()?);
+    let output = Command::new(env!("CARGO_BIN_EXE_vllm-rs"))
+        .args(["serve", "org/model", "--max-model-len", "64"])
+        .args(["--remote-generation-url", &url])
+        .args(["--lora-modules", "adapter=org/adapter"])
+        .args(["--stream-interval", "2"])
+        .env("VLLM_ALLOW_RUNTIME_LORA_UPDATING", "1")
+        .kill_on_drop(true)
+        .output();
+    let output = timeout(Duration::from_secs(15), output).await??;
+    let logs = [output.stdout, output.stderr].concat();
+    let logs = String::from_utf8_lossy(&logs);
+    assert_eq!(output.status.code(), Some(1), "{logs}");
+    for name in [
+        "--lora-modules",
+        "--stream-interval",
+        "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
+    ] {
+        assert!(logs.contains(name), "{name} is not named in: {logs}");
+    }
+    let connection = worker.accept().map_err(|error| error.kind());
+    assert_eq!(
+        connection.err(),
+        Some(std::io::ErrorKind::WouldBlock),
+        "the frontend contacted the worker"
+    );
+    Ok(())
 }
 
 /// A remote engine is told to publish KV events to the frontend only when gRPC,
