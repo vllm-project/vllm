@@ -4,23 +4,31 @@ from __future__ import annotations
 
 import dataclasses
 import glob
+import json
 import os
 import time
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterator
 from typing import TYPE_CHECKING, cast
 
 import torch
+from safetensors import safe_open
 from torch import nn
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-from vllm.config import ModelConfig, get_current_vllm_config_or_none
+from vllm.config import (
+    ModelConfig,
+    get_current_vllm_config,
+    get_current_vllm_config_or_none,
+)
 from vllm.config.load import LoadConfig
+from vllm.distributed.eplb import initial_placement as ep
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.layers.quantization.torchao import torchao_version_at_least
 from vllm.model_executor.model_loader.base_loader import BaseModelLoader
 from vllm.model_executor.model_loader.ep_weight_filter import (
+    LocalExpertIds,
     compute_eplb_local_expert_ids,
     compute_local_expert_ids,
 )
@@ -56,8 +64,44 @@ logger = init_logger(__name__)
 _CONFIG_BUILT_PARAMS = ("input_scale_ub",)
 
 
+def _load_router_weights(
+    files: list[str], layout: ep.ExpertLayout, *, index_path: str | None = None
+) -> dict[int, torch.Tensor]:
+    """Read routed gate rows from the loader's selected safetensors shards."""
+    wanted = {
+        prefix.format(lid) + ".gate.weight": lid
+        for lid in layout.layer_ids
+        for prefix in layout.raw_prefixes
+    }
+    by_file: dict[str, list[str]] | None = None
+    if index_path and os.path.isfile(index_path):
+        folder = os.path.dirname(index_path)
+        with open(index_path) as f:
+            index = json.load(f)["weight_map"]
+        by_file = {}
+        for key in wanted.keys() & index.keys():
+            path = os.path.normpath(os.path.join(folder, index[key]))
+            by_file.setdefault(path, []).append(key)
+
+    raw = {}
+    for path in files:
+        name = os.path.normpath(path)
+        if by_file is not None and name not in by_file:
+            continue
+        with safe_open(path, framework="pt", device="cpu") as shard:
+            keys = by_file[name] if by_file is not None else wanted
+            for key in set(keys).intersection(shard.keys()):
+                raw[key] = shard.get_tensor(key)
+
+    # Prefer the first matching prefix regardless of shard order.
+    weights = {lid: raw[key] for key, lid in reversed(wanted.items()) if key in raw}
+    return layout.routed_weights(weights)
+
+
 class DefaultModelLoader(BaseModelLoader):
     """Model loader that can load different file types from disk."""
+
+    supports_ep_weight_plan = True
 
     # default number of thread when enable multithread weight loading
     DEFAULT_NUM_THREADS = 8
@@ -93,7 +137,7 @@ class DefaultModelLoader(BaseModelLoader):
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        self.local_expert_ids: set[int] | None = None
+        self.local_expert_ids: LocalExpertIds | None = None
         self.ep_filter_enabled = False
         # Set in load_weights when --mm-encoder-only; used to drop LM-only shards.
         self._encoder_only_lm_prefixes: tuple[str, ...] | None = None
@@ -300,7 +344,7 @@ class DefaultModelLoader(BaseModelLoader):
         return hf_folder, hf_weights_files, use_safetensors, index_file
 
     def _get_weights_iterator(
-        self, source: Source
+        self, source: Source, layout: ep.ExpertLayout | None = None
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -337,6 +381,27 @@ class DefaultModelLoader(BaseModelLoader):
             )
         if self.load_config.release_weight_page_cache:
             record_checkpoint_files(hf_weights_files)
+        if layout is not None:
+            from vllm.distributed.eplb.init_disperse import compute_initial_placement
+            from vllm.distributed.parallel_state import get_ep_group
+
+            if not use_safetensors:
+                raise ValueError("Covariance initial placement requires safetensors")
+            index_path = None
+            if source.allow_patterns_overrides is None:
+                index_path = os.path.join(hf_folder, index_file)
+            plan = compute_initial_placement(
+                lambda: _load_router_weights(
+                    hf_weights_files, layout, index_path=index_path
+                ),
+                layout,
+            )
+            layout.owner.ep_weight_plan = plan
+            if self.ep_filter_enabled:
+                self.local_expert_ids = plan.local_expert_ids(
+                    get_ep_group().rank_in_group
+                )
+
         if self.load_config.load_format == "npcache":
             # Currently np_cache only support *.bin checkpoints
             assert use_safetensors is False
@@ -415,12 +480,10 @@ class DefaultModelLoader(BaseModelLoader):
         # Apply the prefix.
         return ((source.prefix + name, tensor) for (name, tensor) in weights_iterator)
 
-    def get_all_weights(
-        self,
-        model_config: ModelConfig,
-        model: nn.Module,
-    ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        primary_weights = DefaultModelLoader.Source(
+    def _weight_sources(
+        self, model_config: ModelConfig, model: nn.Module
+    ) -> Iterator[Source]:
+        yield DefaultModelLoader.Source(
             model_config.model,
             model_config.revision,
             prefix="",
@@ -428,14 +491,25 @@ class DefaultModelLoader(BaseModelLoader):
             allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
             is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
         )
-        yield from self._get_weights_iterator(primary_weights)
+        yield from getattr(model, "secondary_weights", ())
 
-        secondary_weights = cast(
-            Iterable[DefaultModelLoader.Source],
-            getattr(model, "secondary_weights", ()),
-        )
-        for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+    def get_all_weights(
+        self,
+        model_config: ModelConfig,
+        model: nn.Module,
+        *,
+        layout: ep.ExpertLayout | None = None,
+    ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        sources = self._weight_sources(model_config, model)
+        # Models inspect the plan before consuming the first weight.
+        primary = self._get_weights_iterator(next(sources), layout) if layout else ()
+
+        def weights():
+            yield from primary
+            for source in sources:
+                yield from self._get_weights_iterator(source)
+
+        return weights()
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(
@@ -466,7 +540,7 @@ class DefaultModelLoader(BaseModelLoader):
         )
 
     def _init_ep_weight_filter(
-        self, model: nn.Module, model_config: ModelConfig
+        self, model: nn.Module, model_config: ModelConfig, *, covariance: bool = False
     ) -> None:
         """Compute local expert ids for EP weight filtering.
 
@@ -474,8 +548,8 @@ class DefaultModelLoader(BaseModelLoader):
         expert weights.  By computing the set upfront we can skip non-local
         expert tensors *before* reading them from disk.
         """
-        from vllm.config import get_current_vllm_config
-
+        self.ep_filter_enabled = False
+        self.local_expert_ids = None
         vllm_config = get_current_vllm_config()
         parallel_config = vllm_config.parallel_config
 
@@ -512,6 +586,8 @@ class DefaultModelLoader(BaseModelLoader):
         # check below can differ across pipeline stages.
         self.ep_filter_enabled = ep_size > 1 and not parallel_config.enable_elastic_ep
 
+        if covariance:
+            return  # The plan supplies per-layer IDs after shard selection.
         if parallel_config.enable_eplb:
             # Redundant slots replicate experts from other ranks' shards, so
             # filter by the initial EPLB placement instead of the EP shard.
@@ -572,10 +648,15 @@ class DefaultModelLoader(BaseModelLoader):
             ):
                 self.load_config.safetensors_load_strategy = "torchao"
 
-        self._init_ep_weight_filter(model, model_config)
+        layout = ep.get_expert_layout(model, get_current_vllm_config())
+        self._init_ep_weight_filter(model, model_config, covariance=layout is not None)
         self._init_mm_encoder_only_weight_filter(model, model_config)
 
-        loaded_weights = model.load_weights(self.get_all_weights(model_config, model))
+        if layout is None:
+            weights = self.get_all_weights(model_config, model)
+        else:
+            weights = self.get_all_weights(model_config, model, layout=layout)
+        loaded_weights = model.load_weights(weights)
 
         self.counter_after_loading_weights = time.perf_counter()
         logger.info_once(

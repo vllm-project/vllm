@@ -246,6 +246,8 @@ if TYPE_CHECKING:
     VLLM_TRITON_AUTOTUNE_CACHE_DIR: str | None = None
     VLLM_TRITON_AUTOTUNE_FORCE: bool = False
     VLLM_USE_LOCALITY_DOMAINS: bool = False
+    VLLM_EPLB_ADAPTIVE_PD_MODE: str | None = None
+    VLLM_EPLB_PD_ROLE: str | None = None
     VLLM_MOE_LOCALIZE_BACKFILL: bool = False
     VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP: bool = True
     VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS: bool = False
@@ -1912,6 +1914,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_USE_LOCALITY_DOMAINS": lambda: bool(
         int(os.getenv("VLLM_USE_LOCALITY_DOMAINS", "0"))
     ),
+    # Dedicated PD workers default to aligned costs when a role is set.
+    "VLLM_EPLB_ADAPTIVE_PD_MODE": env_with_choices(
+        "VLLM_EPLB_ADAPTIVE_PD_MODE", None, ["off", "align"]
+    ),
+    "VLLM_EPLB_PD_ROLE": env_with_choices(
+        "VLLM_EPLB_PD_ROLE", None, ["prefill", "decode"]
+    ),
     # Give each compute partition an equal share of all SMs, allowing remote SMs.
     "VLLM_MOE_LOCALIZE_BACKFILL": lambda: bool(
         int(os.getenv("VLLM_MOE_LOCALIZE_BACKFILL", "0"))
@@ -2654,6 +2663,9 @@ def compile_factors() -> dict[str, object]:
         # Expert-load dump directory; the counting runs in eager or CUDA graph
         # regions only (DeepSeek-V4.1 on ROCm is not torch.compiled).
         "VLLM_DSV41_EXPERT_COUNTS",
+        # Only affect the host-side placement planner.
+        "VLLM_EPLB_ADAPTIVE_PD_MODE",
+        "VLLM_EPLB_PD_ROLE",
         "VLLM_PORT",
         "VLLM_CACHE_ROOT",
         "VLLM_STARTUP_TIMING_DIR",

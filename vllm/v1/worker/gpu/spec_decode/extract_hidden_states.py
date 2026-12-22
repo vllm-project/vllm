@@ -62,7 +62,9 @@ class ExtractHiddenStatesSpeculator(DraftModelSpeculator):
         del target_model, target_attn_layer_names
         with set_model_tag("extract_hidden_states"):
             return get_model(
-                vllm_config=self.vllm_config,
+                vllm_config=self.speculative_config.apply_draft_eplb_overrides(
+                    self.vllm_config
+                ),
                 model_config=self.draft_model_config,
                 load_config=get_draft_load_config(self.vllm_config),
             )

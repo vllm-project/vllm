@@ -2,9 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 import torch
+
+if TYPE_CHECKING:
+    from .covariance import AdaptivePD
 
 
 @dataclass(slots=True)
@@ -45,7 +50,53 @@ class PhasedEplbStats(EplbStats):
     prefill tokens on the recording rank; same shape, on CPU."""
 
 
+@dataclass(frozen=True, slots=True)
+class WindowContext:
+    """Placement and execution topology for one model at a planning boundary."""
+
+    num_replicas: int
+    num_groups: int
+    num_nodes: int
+    num_gpus: int
+    num_logical: int
+    tile_m: int | None
+    single_nvlink_domain: bool
+    is_async: bool
+    fault_tolerant: bool
+    elastic: bool
+    policy_type: type["AbstractEplbPolicy"]
+    route_copies: tuple[int, ...] = ()
+    adaptive_pd: "AdaptivePD | None" = None
+    window_step: int = 0
+    window_steps: int | None = None
+
+
+@dataclass(slots=True)
+class WindowPlan:
+    """CPU placement and global raw logical counts, including unchanged layers."""
+
+    new_map: torch.Tensor
+    logical_load: torch.Tensor
+
+
+class WindowPlanner(Protocol):
+    def supports(self, ctx: WindowContext) -> bool: ...
+
+    def plan(
+        self,
+        window_cpu: torch.Tensor,
+        old_map_cpu: torch.Tensor,
+        *,
+        ctx: WindowContext,
+        group: torch.distributed.ProcessGroup,
+        solve: Callable[[EplbStats, torch.Tensor], torch.Tensor],
+    ) -> WindowPlan | None: ...
+
+
 class AbstractEplbPolicy(ABC):
+    window_planner: ClassVar[WindowPlanner | None] = None
+    """Optional planner for policies that consume individual physical steps."""
+
     needs_prefill_load: bool = False
     """Plan from `PhasedEplbStats` (synchronous and async rearrangements)."""
     gates_itself: bool = False

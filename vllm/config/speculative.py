@@ -1961,13 +1961,7 @@ class SpeculativeConfig:
                 tuple(sorted(draft_expert_counts)),
                 ep_size,
             )
-        draft_parallel_config = replace(
-            draft_parallel_config,
-            eplb_config=replace(
-                draft_parallel_config.eplb_config,
-                num_redundant_experts=self.resolved_draft_num_redundant_experts,
-            ),
-        )
+        draft_parallel_config = self._apply_draft_eplb_override(draft_parallel_config)
 
         draft_model_config.verify_eplb_config(
             draft_parallel_config,

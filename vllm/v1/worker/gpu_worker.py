@@ -221,6 +221,18 @@ if TYPE_CHECKING:
 _MAX_SPLIT_SIZE_MB = 21
 
 
+def _calibrate_eplb_decode_c0(worker: "Worker") -> None:
+    eplb = getattr(worker.model_runner, "eplb", None)
+    if eplb is None or (state := eplb.state) is None:
+        return
+    for ms in state.model_states.values():
+        if ms.adaptive_pd is not None and not ms.adaptive_pd.prefill:
+            from vllm.distributed.eplb.policy.c0_calib import calibrate_decode_c0
+
+            with set_current_vllm_config(worker.vllm_config), eplb.suppress():
+                calibrate_decode_c0(state, ms)
+
+
 class Worker(WorkerBase):
     def __init__(
         self,
@@ -841,6 +853,7 @@ class Worker(WorkerBase):
                     randomize_inputs=self.randomize_dummy_inputs
                 )
                 self._reserve_dbo_workspaces()
+            _calibrate_eplb_decode_c0(self)
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -880,6 +893,7 @@ class Worker(WorkerBase):
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
             self._reserve_dbo_workspaces()
+        _calibrate_eplb_decode_c0(self)
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
