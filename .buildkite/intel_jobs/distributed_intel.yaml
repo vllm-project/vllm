@@ -23,13 +23,40 @@ steps:
   - tests/distributed/test_shm_buffer.py
   - tests/distributed/test_shm_storage.py
   - tests/distributed/test_pipeline_partition.py
+  - tests/distributed/test_localization.py
+  - tests/distributed/aux_output_connector/
+  - tests/distributed/test_engram_dp_shard.py
+  - tests/distributed/test_events.py
+  - vllm/config/engram.py
+  - vllm/models/deepseek_v41/
   commands:
     - >-
       bash .buildkite/scripts/hardware_ci/run-intel-test.sh
       'pytest -v -s tests/distributed/test_shm_broadcast.py &&
       pytest -v -s tests/distributed/test_shm_buffer.py &&
       pytest -v -s tests/distributed/test_shm_storage.py &&
-      pytest -v -s tests/distributed/test_pipeline_partition.py'
+      pytest -v -s tests/distributed/test_pipeline_partition.py &&
+      pytest -v -s tests/distributed/test_localization.py &&
+      pytest -v -s tests/distributed/aux_output_connector/test_store.py &&
+      pytest -v -s tests/distributed/aux_output_connector/test_object_store.py &&
+      pytest -v -s tests/distributed/test_engram_dp_shard.py &&
+      pytest -v -s tests/distributed/test_events.py'
+
+- label: ":intel: (BMG) Distributed Comm Ops (4 GPUs)"
+  key: distributed-comm-ops-intel-4-gpus
+  optional: true
+  timeout_in_minutes: 30
+  device: intel_gpu_k8s
+  num_devices: 4
+  resource_claim_template: b70-4
+  working_dir: "/vllm-workspace/"
+  env:
+    VLLM_TEST_DEVICE: "xpu"
+  source_file_dependencies:
+  - vllm/distributed/
+  - tests/distributed/test_comm_ops.py
+  commands:
+    - pytest -v -s tests/distributed/test_comm_ops.py
 
 - label: ":intel: (BMG) Distributed Torchrun + Shutdown"
   key: distributed-torchrun-shutdown-tests-2-gpus
