@@ -450,7 +450,7 @@ class DeepseekV41ModelState(DefaultModelState):
             assert model_specific_attn_metadata is None
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
         if input_batch.pcp is not None and not for_capture:
-            model_specific_attn_metadata = PCPSegmentAttnMetadata.for_batch(
+            model_specific_attn_metadata = PCPSegmentAttnMetadata(
                 input_batch.pcp,
                 model_specific_attn_metadata,
                 CompressorMetadataBuilder,
