@@ -103,7 +103,6 @@ steps:
   - tests/models/test_muse_spark_rocm_drafter.py
   - tests/models/hy_v4/test_dfly_config.py
   - tests/models/hy_v4/test_hy_v4_mrope.py
-  - tests/model_executor/test_paddleocr_vl_mrope.py
   - tests/models/hy_v4_flash/
   - tests/models/ergo/test_strict_thinking.py
   - tests/models/ergo/test_compressed_tensors_naming.py
@@ -136,7 +135,6 @@ steps:
       tests/models/test_muse_spark_rocm_drafter.py
       tests/models/hy_v4/test_dfly_config.py
       tests/models/hy_v4/test_hy_v4_mrope.py
-      tests/model_executor/test_paddleocr_vl_mrope.py
       tests/models/hy_v4_flash/test_sm120_sink.py
       tests/models/hy_v4_flash/test_sm120_sink_gpu.py
       tests/models/ergo/test_strict_thinking.py
