@@ -204,6 +204,8 @@ def nixl(monkeypatch) -> FakeNixlAgent:
 
     monkeypatch.setattr(nixl_utils, "NixlWrapper", make_agent)
     monkeypatch.setattr(nixl_utils, "nixl_agent_config", lambda **kw: kw)
+    # The fake stands for the pinned NIXL, not the one installed in the env.
+    monkeypatch.setattr(nixl_utils, "get_nixl_version", lambda: "1.6.0")
     return fake
 
 
