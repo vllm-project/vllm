@@ -26,7 +26,7 @@ Every function returns None (or False) without any work done where the route
 does not serve the call, and the caller runs the stock code.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -63,7 +63,8 @@ class ShuffledScaleActivation(QuantizedActivation):
     (`[ceil(rows / 32) * 32, K / 32]`). Every other consumer takes it as the
     plain `QuantizedActivation` it is."""
 
-    scale_shuffled: torch.Tensor
+    # keyword-only, so it can follow defaulted fields of QuantizedActivation
+    scale_shuffled: torch.Tensor = field(kw_only=True)
 
 
 class LayerState:
