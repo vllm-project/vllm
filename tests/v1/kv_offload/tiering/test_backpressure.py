@@ -17,6 +17,7 @@ import torch
 
 from tests.v1.kv_offload.conftest import positions_for
 from vllm.v1.kv_offload.base import (
+    Locality,
     LookupResult,
     OffloadKey,
     OffloadPolicy,
@@ -41,6 +42,7 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    JobKind,
     TieringOffloadingManager,
 )
 
@@ -133,6 +135,17 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
             return SecondaryTierRequestContext(policy=self._request_policy)
         return SecondaryTierRequestContext()
 
+    def report_demand(self, parent):
+        self._parent = parent
+
+    def serve(self, keys, req_context, success=True):
+        """Claim `keys` for a peer, and hold the claim until release_jobs()."""
+        self._parent.on_new_request(req_context)
+        claim = self._parent.claim_hits(keys, req_context, promote=False)
+        self._parent.on_request_finished(req_context)
+        assert claim.job is not None
+        self._held_jobs.append(JobResult(job_id=claim.job.job_id, success=success))
+
     def drain_jobs(self):
         self.release_jobs()
 
@@ -160,12 +173,12 @@ class TestDefaultConfig:
         assert cfg["low_water_s"] == EMABackpressureDetector.LOCAL_LOW_WATER_S
 
     def test_fs_with_remote_locality_gets_network_watermarks(self):
-        cfg = EMABackpressureDetector.default_config("fs", locality="REMOTE")
+        cfg = EMABackpressureDetector.default_config("fs", locality=Locality.REMOTE)
         assert cfg["high_water_s"] == EMABackpressureDetector.NETWORK_HIGH_WATER_S
         assert cfg["low_water_s"] == EMABackpressureDetector.NETWORK_LOW_WATER_S
 
     def test_fs_with_local_locality_gets_local_watermarks(self):
-        cfg = EMABackpressureDetector.default_config("fs", locality="LOCAL")
+        cfg = EMABackpressureDetector.default_config("fs", locality=Locality.LOCAL)
         assert cfg["high_water_s"] == EMABackpressureDetector.LOCAL_HIGH_WATER_S
         assert cfg["low_water_s"] == EMABackpressureDetector.LOCAL_LOW_WATER_S
 
@@ -414,6 +427,29 @@ class TestBackpressure:
         assert bp.store_latency_ema > _BP_HIGH_WATER_S
         assert bp.is_under_pressure() is True
 
+    @pytest.mark.parametrize("success", [True, False])
+    def test_serve_claim_is_not_a_store_sample(self, setup, success):
+        """A tier's serve claim pins chunks for a peer. How long the peer holds
+        them, or a failed claim, says nothing about the tier's store path."""
+        bp = _ema_detector(self.tier)
+        for i in range(_BP_WARMUP):
+            self._store_blocks(to_keys([200 + i]))
+            self._backdate_held_jobs(0.001)
+            self.tier.release_jobs()
+            self._simulate_on_schedule_end()
+        ema = bp.store_latency_ema
+
+        for i in range(_BP_FAILURE_THRESHOLD):
+            peer = ReqContext(req_id=f"peer-{i}")
+            self.tier.serve(to_keys([200 + i]), peer, success)
+            self._backdate_held_jobs(5.0)
+            self.tier.release_jobs()
+            self._simulate_on_schedule_end()
+
+        assert not self.manager._jobs
+        assert bp.store_latency_ema == ema
+        assert bp.is_under_pressure() is False
+
     @pytest.mark.parametrize("finish_after_s, pressured", [(0.001, False), (0.1, True)])
     def test_latency_ends_when_the_tier_finished_not_when_polled(
         self, setup, finish_after_s, pressured
@@ -454,7 +490,7 @@ class TestBackpressure:
             self._store_blocks(keys)
             # Pressure is on, so the cascade was skipped. Force-submit
             # a store job manually to get a completion to feed the EMA.
-            job_meta = self.manager._claim(keys, {}, _CTX, 0).job
+            job_meta = self.manager._claim(keys, {}, _CTX, 0, kind=JobKind.STORE).job
             assert job_meta is not None
             job_meta.submit_time = time.monotonic() - 0.001
             self.tier.submit_store(job_meta)
@@ -498,7 +534,7 @@ class TestBackpressure:
             self.primary.complete_store(
                 [k], [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
             )
-        job_meta = self.manager._claim(keys2, {}, _CTX, 0).job
+        job_meta = self.manager._claim(keys2, {}, _CTX, 0, kind=JobKind.STORE).job
         assert job_meta is not None
         job_meta.submit_time = time.monotonic() - mid_latency_s(len(keys2))
         self.tier.submit_store(job_meta)
