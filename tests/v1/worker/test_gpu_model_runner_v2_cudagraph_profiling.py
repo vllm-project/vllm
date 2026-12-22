@@ -477,8 +477,8 @@ def test_teardown_profiling_state_clears_mamba_align_metadata(monkeypatch):
 
 
 class _LazyWorkspaceImpl(AttentionImplBase):
-    def __init__(self, events: list[str]) -> None:
-        self.events = events
+    def __init__(self, events: list[str] | None = None) -> None:
+        self.events = events if events is not None else []
 
     def prepare_capture_state(self) -> None:
         self.events.append("prepare")
@@ -512,6 +512,36 @@ def test_prepare_capture_state_reaches_each_layer_once():
     cgu.prepare_capture_state(runner)
 
     assert target_events == draft_events == ["prepare"]
+
+
+def test_prepare_capture_state_reaches_both_composite_variants():
+    from vllm.v1.attention.backend import subclass_attention_backend_with_overrides
+    from vllm.v1.attention.backends.composite import (
+        MMPrefixAttentionRouting,
+        create_composite_attention_backend,
+    )
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend
+
+    def backend(prefix):
+        return subclass_attention_backend_with_overrides(
+            prefix, TritonAttentionBackend, {"get_impl_cls": lambda: _LazyWorkspaceImpl}
+        )
+
+    composite = create_composite_attention_backend(
+        backend("General"),
+        backend("Causal"),
+        name="WorkspaceBackend",
+        backend_name="CUSTOM",
+        module=__name__,
+        routing_policy=MMPrefixAttentionRouting,
+    )
+    impl = composite.get_impl_cls()()
+    impl.prepare_capture_state()
+
+    general, causal = impl.get_impl_variants()
+    assert isinstance(general, _LazyWorkspaceImpl)
+    assert isinstance(causal, _LazyWorkspaceImpl)
+    assert general.events == causal.events == ["prepare"]
 
 
 @pytest.mark.parametrize(
