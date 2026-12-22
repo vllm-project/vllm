@@ -294,7 +294,7 @@ class Base(
                     self.model,
                     layers[self.start_layer],
                     hidden_size,
-                    self.model_config.uses_mrope,
+                    self.model_config.mrope_num_dims,
                 )
             if mutates:
                 max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -415,7 +415,7 @@ class Base(
         dynamic_arg_dims.update(
             input_ids=1,  # shape: [1, seq_len]
             inputs_embeds=1,  # shape: [1, seq_len, hidden_size]
-            position_ids=-1,  # shape: [1, seq_len] or [3, 1, seq_len] for mrope
+            position_ids=-1,  # shape: [1, seq_len] or [dims, 1, seq_len] for mrope
         )
         self._decorate_cls_for_torch_compile(
             cls=decoder_cls,
