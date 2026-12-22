@@ -3,10 +3,15 @@ name = "vllm-cmd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "vllm-rs"
 
 [[bin]]
 name = "vllm-rs"
 path = "src/main.rs"
+
+[[bin]]
+name = "vllm-bench"
+required-features = ["bench"]
 
 [features]
 default = ["frontend", "bench"]
@@ -23,7 +28,7 @@ frontend = [
     # Measures the frontend's own preprocessing, so it needs both features.
     "vllm-bench?/mm-processor",
 ]
-# Command `bench`.
+# Command `bench`, and the `vllm-bench` binary.
 bench = ["dep:vllm-bench"]
 native-tls-vendored = ["dep:native-tls-vendored"]
 
@@ -71,6 +76,10 @@ zeromq.workspace = true
 name = "provided_llm"
 required-features = ["frontend"]
 test = true
+
+[[test]]
+name = "bench"
+required-features = ["bench"]
 
 [[test]]
 name = "dry_run"

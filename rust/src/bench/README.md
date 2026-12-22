@@ -72,6 +72,14 @@ cd vllm-bench
 # or: ./install.sh --to ~/bin
 ```
 
+In a vLLM checkout, the `vllm-cmd` package builds the binary:
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --release -p vllm-cmd --bin vllm-bench
+```
+
+`vllm-rs`, which the vLLM wheel includes, has the same benchmarks: `vllm-rs bench serve` takes the arguments of `vllm-bench`, and `vllm-rs bench mm-processor` those of `vllm-bench mm-processor`.
+
 ## Quick Start
 
 Point it at a running vLLM server and benchmark with synthetic prompts:
@@ -787,7 +795,7 @@ Sweeps and `--num-runs` save one result per point or run. With an explicit `--re
 
 ```text
 src/
-├── main.rs                  # Entry point, mimalloc, tokio runtime, mode/subcommand dispatch
+├── lib.rs                   # Library entry points, mode dispatch (binaries live in `vllm-cmd`)
 ├── cli.rs                   # clap CLI argument definitions
 ├── config.rs                # Validated config, goodput/ramp-up parsing
 ├── benchmark.rs             # Core orchestrator (schedule, spawn, collect, verify, profile)
@@ -875,7 +883,7 @@ The Rust implementation matches Python `vllm bench serve` in:
 | `OPENAI_API_KEY` | API key for authenticated endpoints (cached, not read per-request) |
 | `HF_TOKEN` | HuggingFace token for gated/private tokenizers and datasets (falls back to the `hf auth login` token file) |
 | `HF_HOME` | Overrides the HuggingFace cache location (default `~/.cache/huggingface`) used for tokenizers and dataset parquet shards |
-| `TOKIO_WORKER_THREADS` | Override tokio worker thread count (default: physical cores) |
+| `TOKIO_WORKER_THREADS` | Override tokio worker thread count (default: available CPUs, at most 32) |
 
 ## License
 

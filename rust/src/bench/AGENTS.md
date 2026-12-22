@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Rust rewrite of `vllm bench serve` — a high-performance benchmark client for vLLM serving endpoints. Standalone binary, no Python dependency at runtime.
+Rust rewrite of `vllm bench serve` — a high-performance benchmark client for vLLM serving endpoints. No Python dependency at runtime. The workload library behind two command lines in `vllm-cmd` (`rust/src/cmd`): `vllm-rs bench` and the older standalone `vllm-bench`.
 
 Member crate `vllm-bench` of the `rust/` workspace. Uses workspace dependencies and lints; the workspace `[profile.release]` (thin LTO, `panic = "abort"`) applies. Note the workspace bans rustls/ring (`rust/deny.toml`) — all HTTP must stay on native-tls, which is why HF Hub downloads go through `src/hub.rs` (hf-hub's async reqwest/native-tls API) instead of hf-hub's ureq backend.
 
@@ -12,10 +12,13 @@ Run from the `rust/` workspace root:
 
 ```bash
 # Build release binary (rust/target/release/vllm-bench)
-cargo build -p vllm-bench --release
+cargo build -p vllm-cmd --bin vllm-bench --release
 
 # Run all tests
 cargo test -p vllm-bench
+
+# Run the tests of the two command lines
+cargo test -p vllm-cmd --test bench
 
 # Run ignored integration tests (requires network for tokenizer download)
 cargo test -p vllm-bench -- --ignored
@@ -23,7 +26,9 @@ cargo test -p vllm-bench -- --ignored
 
 ## Architecture
 
-- `src/main.rs` — Entry point, mimalloc, tokio runtime, mode dispatch (compare/sweep/multi-run/multi-turn/single, `mm-processor` subcommand)
+- `src/lib.rs` — Library entry points and mode dispatch (compare/sweep/multi-run/multi-turn/single)
+- `../cmd/src/bench.rs` — Runs a benchmark command as a process: tracing, open-file limit, tokio runtime, exit code
+- `../cmd/src/bin/vllm-bench.rs` — `vllm-bench` command line, mimalloc
 - `src/cli.rs` — clap derive CLI args (~50+ flags)
 - `src/config.rs` — Validated config from CLI; `GoodputConfig`, `RampUpConfig`, sampling param merging
 - `src/error.rs` — `BenchError` enum (Http, Json, Tokenizer, Config, EndpointTimeout, Backend, Io)

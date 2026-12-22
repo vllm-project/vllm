@@ -16,6 +16,7 @@ mm-processor = [
     "dep:vllm-managed-engine",
     "dep:vllm-mm-cache",
     "dep:vllm-text",
+    "dep:vllm-tracing",
 ]
 
 [dependencies]
@@ -30,7 +31,6 @@ futures.workspace = true
 hf-hub.workspace = true
 image.workspace = true
 indicatif.workspace = true
-mimalloc.workspace = true
 parquet.workspace = true
 rand.workspace = true
 rand_distr.workspace = true
@@ -49,14 +49,13 @@ tokio-stream.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
-vllm-build-info.workspace = true
 vllm-chat = { workspace = true, optional = true }
 vllm-engine-core-client = { workspace = true, optional = true }
 vllm-llm = { workspace = true, optional = true }
 vllm-managed-engine = { workspace = true, optional = true }
 vllm-mm-cache = { workspace = true, optional = true }
 vllm-text = { workspace = true, optional = true }
-vllm-tracing.workspace = true
+vllm-tracing = { workspace = true, optional = true }
 
 [lints]
 workspace = true
