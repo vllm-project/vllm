@@ -283,6 +283,12 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             dtype=torch.int32,
             device=device,
         )
+        # Its wider draft graph can take 2 GiB more: only for the specialized decode.
+        # TODO: enable with tensor parallelism once measured there.
+        self.supports_draft_decode_metadata_update = (
+            vllm_config.kernel_config.monokernel
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+        )
         self.is_fp8 = kv_cache_spec.dtype == torch.uint8
         if self.is_fp8:
             self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
@@ -399,6 +405,10 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             workspace_starts=workspace_starts,
             chunks=chunks,
         )
+
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
+        # One token per request. The block table and slots are the runner's buffers.
+        torch.arange(metadata.num_actual_tokens, out=metadata.token_to_req)
 
     def update_block_table(
         self,
