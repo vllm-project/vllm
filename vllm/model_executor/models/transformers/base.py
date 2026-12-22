@@ -1031,8 +1031,12 @@ class Base(
         if input_ids is not None and inputs_embeds is not None:
             input_ids = None
 
+        # Multi-modal models embed `input_ids` outside of the compiled decoder, whose
+        # piecewise CUDA graphs replay their capture-time input addresses
+        model = self.model if input_ids is None else self.model.get_decoder()
+
         self._aux_hidden_states.clear()
-        outputs = self.model(
+        outputs = model(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
             use_cache=False,
