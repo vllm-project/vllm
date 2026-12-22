@@ -1335,24 +1335,18 @@ def _check_k3_replay_and_threshold(worker, grids, hits, misses):
 
 @pytest.mark.core_model
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="AMD Kimi-K3 encoder graphs")
-@pytest.mark.parametrize(
-    ("grids", "hits", "misses"),
-    [
-        pytest.param([[1, 16, 16]], 1, 0, id="fills_smallest_budget_64"),
-        pytest.param([[1, 28, 28]], 1, 0, id="padded_budget_196"),
-        pytest.param([[1, 32, 64]], 1, 0, id="fills_largest_budget_512"),
-        pytest.param([[1, 34, 64]], 0, 1, id="above_largest_budget_544"),
-        pytest.param([[1, 28, 28]] * 2, 2, 0, id="two_images_share_replay"),
-        pytest.param(
-            [[1, 28, 28], [1, 34, 64]], 0, 2, id="batch_over_budget_all_eager"
-        ),
-    ],
-)
-def test_kimi_k3_vit_cudagraph_replay_and_threshold(
-    grids, hits, misses, vllm_runner, monkeypatch
-):
+def test_kimi_k3_vit_cudagraph_replay_and_threshold(vllm_runner, monkeypatch, subtests):
     """Replay matches eager; a batch whose total output tokens fit the largest
     budget (512 by default) replays once, and a larger batch runs eagerly."""
+    # name -> (grid_thw of each image, expected hits, expected misses)
+    cases = {
+        "fills_smallest_budget_64": ([[1, 16, 16]], 1, 0),
+        "padded_budget_196": ([[1, 28, 28]], 1, 0),
+        "fills_largest_budget_512": ([[1, 32, 64]], 1, 0),
+        "above_largest_budget_544": ([[1, 34, 64]], 0, 1),
+        "two_images_share_replay": ([[1, 28, 28]] * 2, 2, 0),
+        "batch_over_budget_all_eager": ([[1, 28, 28], [1, 34, 64]], 0, 2),
+    }
     # collective_rpc below sends a `partial` function, which needs pickle
     # fallback since msgpack can't serialize it.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -1369,16 +1363,18 @@ def test_kimi_k3_vit_cudagraph_replay_and_threshold(
         compilation_config=compilation_config,
         **config.vllm_runner_kwargs,
     ) as vllm_model:
-        results = vllm_model.llm.collective_rpc(
-            partial(
-                _check_k3_replay_and_threshold,
-                grids=grids,
-                hits=hits,
-                misses=misses,
-            )
-        )
-    for token_budgets in results:
-        assert token_budgets[-1] == 512
+        for case, (grids, hits, misses) in cases.items():
+            with subtests.test(msg=case):
+                results = vllm_model.llm.collective_rpc(
+                    partial(
+                        _check_k3_replay_and_threshold,
+                        grids=grids,
+                        hits=hits,
+                        misses=misses,
+                    )
+                )
+                for token_budgets in results:
+                    assert token_budgets[-1] == 512
 
 
 def _check_dots_ocr_replay_and_threshold(worker, grids, hits, misses):
@@ -1430,25 +1426,21 @@ def _check_dots_ocr_replay_and_threshold(worker, grids, hits, misses):
 
 @pytest.mark.core_model
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
-@pytest.mark.parametrize(
-    ("grids", "hits", "misses"),
-    [
-        pytest.param([[1, 16, 16]], 1, 0, id="fills_smallest_budget_64"),
-        pytest.param([[1, 28, 28]], 1, 0, id="padded_budget_196"),
-        pytest.param([[1, 64, 64]], 1, 0, id="fills_largest_budget_1024"),
-        pytest.param([[1, 66, 64]], 0, 1, id="above_largest_budget_1056"),
-        pytest.param([[1, 28, 28]] * 2, 2, 0, id="two_images_share_replay"),
-        pytest.param(
-            [[1, 28, 28], [1, 66, 64]], 0, 2, id="batch_over_budget_all_eager"
-        ),
-    ],
-)
 def test_dots_ocr_vit_cudagraph_replay_and_threshold(
-    grids, hits, misses, vllm_runner, monkeypatch
+    vllm_runner, monkeypatch, subtests
 ):
     """Replay matches eager, and `encoder_cudagraph_max_token_budget` sets the
     largest captured budget: a batch within it replays once, a larger batch
     runs eagerly."""
+    # name -> (grid_thw of each image, expected hits, expected misses)
+    cases = {
+        "fills_smallest_budget_64": ([[1, 16, 16]], 1, 0),
+        "padded_budget_196": ([[1, 28, 28]], 1, 0),
+        "fills_largest_budget_1024": ([[1, 64, 64]], 1, 0),
+        "above_largest_budget_1056": ([[1, 66, 64]], 0, 1),
+        "two_images_share_replay": ([[1, 28, 28]] * 2, 2, 0),
+        "batch_over_budget_all_eager": ([[1, 28, 28], [1, 66, 64]], 0, 2),
+    }
     # collective_rpc below sends a `partial` function, which needs pickle
     # fallback since msgpack can't serialize it.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -1460,6 +1452,7 @@ def test_dots_ocr_vit_cudagraph_replay_and_threshold(
         max_num_seqs=config.max_num_seqs,
         limit_mm_per_prompt={"image": 1},
         compilation_config={
+            "mode": 0,
             "cudagraph_mm_encoder": True,
             "encoder_cudagraph_max_token_budget": 1024,
             "encoder_cudagraph_max_vision_items_per_batch": 2,
@@ -1469,16 +1462,18 @@ def test_dots_ocr_vit_cudagraph_replay_and_threshold(
         hf_overrides=partial(dummy_hf_overrides, model_arch="DotsOCRForCausalLM"),
         **config.vllm_runner_kwargs,
     ) as vllm_model:
-        results = vllm_model.llm.collective_rpc(
-            partial(
-                _check_dots_ocr_replay_and_threshold,
-                grids=grids,
-                hits=hits,
-                misses=misses,
-            )
-        )
-    for token_budgets in results:
-        assert token_budgets[-1] == 1024
+        for case, (grids, hits, misses) in cases.items():
+            with subtests.test(msg=case):
+                results = vllm_model.llm.collective_rpc(
+                    partial(
+                        _check_dots_ocr_replay_and_threshold,
+                        grids=grids,
+                        hits=hits,
+                        misses=misses,
+                    )
+                )
+                for token_budgets in results:
+                    assert token_budgets[-1] == 1024
 
 
 @pytest.mark.core_model

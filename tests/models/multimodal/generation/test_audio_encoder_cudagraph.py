@@ -34,7 +34,10 @@ def test_qwen3_asr_audio_encoder_cudagraph(vllm_runner, mm_encoder_attn_backend)
             max_num_seqs=2,
             limit_mm_per_prompt={"audio": 1},
             mm_encoder_attn_backend=mm_encoder_attn_backend,
-            compilation_config={"cudagraph_mm_encoder": cudagraph_mm_encoder},
+            compilation_config={
+                "mode": 0,
+                "cudagraph_mm_encoder": cudagraph_mm_encoder,
+            },
         ) as vllm_model:
             outputs[cudagraph_mm_encoder] = vllm_model.generate_greedy_logprobs(
                 prompts, max_tokens=64, num_logprobs=5, audios=audios
