@@ -117,6 +117,14 @@ class Intellect4Renderer(BaseRenderer[HfTokenizer]):
         self._intellect4_tokenizer = HfBackedIntellect4Tokenizer(self.get_tokenizer())
         self._render_async = make_async(self._render, executor=self._executor)
 
+    def continues_chat_message(
+        self,
+        messages: list[ChatCompletionMessageParam],
+        params: ChatParams,
+    ) -> bool:
+        # Native encoding always starts a new model turn.
+        return False
+
     def _render(
         self,
         messages: list[ChatCompletionMessageParam],
