@@ -488,6 +488,19 @@ class StreamingParserEngine:
         if transition.skip_in_token_id_mode and self._ever_had_token_ids:
             return self._emit_for_state(value, token_count)
 
+        # When tool parsing is skipped (e.g. during extract_reasoning), any
+        # THINK_END inside a forwarded tool span is literal argument content,
+        # not a duplicate end-of-reasoning marker.
+        if (
+            self.skip_tool_parsing
+            and self._in_skipped_tool_span
+            and self.state == ParserState.CONTENT
+            and terminal == "THINK_END"
+            and transition.next_state == ParserState.CONTENT
+            and not transition.events
+        ):
+            return self._emit_for_state(value, token_count)
+
         return self._apply_transition(transition, value, token_count)
 
     def _emit_for_state(self, text: str, token_count: int = 0) -> list[SemanticEvent]:
