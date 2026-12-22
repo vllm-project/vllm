@@ -8,13 +8,18 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.config import VllmConfig
+from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
     DFlashSpeculator,
+    _concat_columns,
+    _prepare_dflash_inputs_kernel,
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires a CUDA device"
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="requires a CUDA or XPU device",
 )
 
 
@@ -26,8 +31,11 @@ def _run_prepare(
     cp_size: int = 1,
     cp_interleave: int = 1,
     draft_dcp_size: int | None = None,
+    num_scheduled_tokens: int = 4,
+    attn_groups: list | None = None,
+    draft_temperature: float | None = None,
 ):
-    device = torch.device("cuda")
+    device = torch.device(current_platform.device_type)
     max_num_reqs = 4
     max_num_tokens = 16
     num_speculative_steps = 3
@@ -35,6 +43,7 @@ def _run_prepare(
     input_buffers = SimpleNamespace(
         input_ids=torch.full((max_num_tokens,), -1, dtype=torch.int32, device=device),
         positions=torch.full((max_num_tokens,), -1, dtype=torch.int64, device=device),
+        is_padding=torch.zeros(max_num_tokens, dtype=torch.bool, device=device),
         query_start_loc=torch.full(
             (max_num_reqs + 1,), -1, dtype=torch.int32, device=device
         ),
@@ -43,7 +52,7 @@ def _run_prepare(
     input_batch = SimpleNamespace(
         num_reqs=1,
         num_tokens=4,
-        num_scheduled_tokens=np.array([4], dtype=np.int32),
+        num_scheduled_tokens=np.array([num_scheduled_tokens], dtype=np.int32),
         seq_lens_cpu_upper_bound=torch.tensor([target_positions[-1] + 1]),
         positions=torch.tensor(target_positions, dtype=torch.int64, device=device),
         query_start_loc=torch.tensor([0, 4], dtype=torch.int32, device=device),
@@ -71,7 +80,9 @@ def _run_prepare(
     temperature = torch.zeros(max_num_reqs, dtype=torch.float32, device=device)
     seeds = torch.zeros(max_num_reqs, dtype=torch.int64, device=device)
     input_temperature = torch.tensor(
-        [0.0, 0.0, 1.0, 0.0], dtype=torch.float32, device=device
+        [0.0, 0.0, 1.0 if draft_temperature is None else draft_temperature, 0.0],
+        dtype=torch.float32,
+        device=device,
     )
     input_seeds = torch.tensor([0, 0, 17, 0], dtype=torch.int64, device=device)
     last_sampled = torch.tensor([0, 0, 99, 0], dtype=torch.int64, device=device)
@@ -82,6 +93,7 @@ def _run_prepare(
         pass
 
     draft = SimpleNamespace(
+        vllm_config=VllmConfig(),
         input_buffers=input_buffers,
         context_positions=context_positions,
         _context_slot_mappings=context_slot_mapping.unsqueeze(0),
@@ -92,6 +104,7 @@ def _run_prepare(
         seeds=seeds,
         hidden_states=torch.zeros(4, 1, device=device),
         prepare_context_anchor=lambda *args: None,
+        model_state=SimpleNamespace(prepare_draft_inputs=lambda shared, groups: False),
         query_cudagraph_manager=None,
         dp_size=1,
         dp_rank=0,
@@ -99,10 +112,11 @@ def _run_prepare(
         draft_kv_cache_group_id=0,
         draft_kv_cache_group_ids=[0],
         _layer_group_idx=None,
+        attn_groups=[attn_groups or [SimpleNamespace(kernel_block_stride=0)]],
         block_tables=SimpleNamespace(
             slot_mappings=query_slot_mapping.unsqueeze(0),
             input_block_tables=[block_table],
-            kernel_block_sizes=[4],
+            block_sizes=[4],
             cp_rank=cp_rank,
             cp_size=cp_size,
             cp_interleave=cp_interleave,
@@ -115,6 +129,7 @@ def _run_prepare(
         max_num_tokens=max_num_tokens,
         max_model_len=128,
         sample_from_anchor=True,
+        context_kv_only=False,
     )
     with (
         patch(
@@ -147,8 +162,21 @@ def _run_prepare(
         sample_pos=sample_pos.cpu(),
         sample_idx_mapping=sample_idx_mapping.cpu(),
         temperature=temperature.cpu(),
+        input_temperature=input_temperature.cpu(),
         seeds=seeds.cpu(),
     )
+
+
+@pytest.mark.parametrize("draft_temperature", [0.0, 0.5])
+def test_prepare_dflash_inputs_copies_resolved_draft_temperature(draft_temperature):
+    out = _run_prepare(
+        target_positions=[10, 11, 12, 13],
+        block_table_values=[0, 0, 7, 8, 9, 10, 11, 12],
+        draft_temperature=draft_temperature,
+    )
+
+    assert out.temperature[2].item() == draft_temperature
+    assert out.input_temperature[2].item() == draft_temperature
 
 
 @pytest.mark.parametrize("cp_rank,cp_size", [(0, 1), (0, 2), (1, 2)])
@@ -177,6 +205,11 @@ def test_prepare_dflash_inputs_excludes_rejected_context_suffix(cp_rank, cp_size
     assert out.sample_idx_mapping[:3].tolist() == [2, 2, 2]
     assert out.temperature[2].item() == 1.0
     assert out.seeds[2].item() == 17
+    assert not out.input_buffers.is_padding[:3].any()
+    assert out.input_buffers.is_padding[3:].all()
+    assert (out.input_buffers.input_ids[3:] == 0).all()
+    assert (out.input_buffers.positions[3:] == 0).all()
+    assert (out.query_slot_mapping[3:] == PAD_SLOT_ID).all()
 
 
 def test_prepare_dflash_inputs_excludes_rejected_context_suffix_with_dcp():
@@ -191,6 +224,19 @@ def test_prepare_dflash_inputs_excludes_rejected_context_suffix_with_dcp():
     assert out.context_positions[:4].tolist() == [10, 11, 0, 0]
     assert out.context_slot_mapping[:4].tolist() == [28, 29, PAD_SLOT_ID, PAD_SLOT_ID]
     assert out.query_slot_mapping[:3].tolist() == [PAD_SLOT_ID, PAD_SLOT_ID, 30]
+
+
+def test_prepare_dflash_inputs_slots_step_by_block_stride():
+    # Blocks of 4 tokens that start 5 kernel blocks of 2 tokens apart.
+    group = SimpleNamespace(kernel_block_stride=5, kernel_block_size=2)
+    out = _run_prepare(
+        target_positions=[10, 11, 12, 13],
+        block_table_values=[0, 0, 7, 8, 9, 10, 11, 12],
+        attn_groups=[group],
+    )
+
+    assert out.context_slot_mapping[:2].tolist() == [72, 73]
+    assert out.query_slot_mapping[:3].tolist() == [80, 81, 82]
 
 
 def test_prepare_dflash_inputs_never_writes_the_null_block():
@@ -212,3 +258,46 @@ def test_prepare_dflash_inputs_never_writes_the_null_block():
         PAD_SLOT_ID,
         PAD_SLOT_ID,
     ]
+
+
+def test_prepare_dflash_inputs_never_writes_past_the_context_limit():
+    # The block table ends at the 128-token context limit. The last query row
+    # is at position 128; a clamped block lookup would give it slot 160, which
+    # holds the KV of position 124.
+    out = _run_prepare(
+        target_positions=[124, 125, 126, 127],
+        block_table_values=list(range(9, 41)),
+    )
+
+    assert out.query_slot_mapping[:3].tolist() == [162, 163, PAD_SLOT_ID]
+
+
+def test_prepare_dflash_inputs_compiles_once_for_all_query_lengths():
+    def compiled_variants() -> set:
+        return {
+            key
+            for caches in _prepare_dflash_inputs_kernel.device_caches.values()
+            for key in caches[0]
+        }
+
+    kwargs = dict(target_positions=[10, 11, 12, 13], block_table_values=[0, 7, 8])
+    _run_prepare(**kwargs)
+    warmed = compiled_variants()
+    _run_prepare(**kwargs, num_scheduled_tokens=300)
+    assert compiled_variants() == warmed
+
+
+def test_concat_columns_is_a_view_only_for_adjacent_columns():
+    """DSpark aux hidden states staged as column slices of one buffer are
+    concatenated without a copy; other inputs match `torch.cat`."""
+    buf = torch.arange(40.0).reshape(4, 10)
+    parts = [buf[:3, 0:3], buf[:3, 3:6], buf[:3, 6:9]]
+    merged = _concat_columns(parts)
+    assert merged.data_ptr() == buf.data_ptr()
+    assert torch.equal(merged, torch.cat(parts, dim=-1))
+    gap = [buf[:, 0:3], buf[:, 4:7]]
+    out = _concat_columns(gap)
+    assert out.data_ptr() != buf.data_ptr()
+    assert torch.equal(out, torch.cat(gap, dim=-1))
+    loose = [torch.ones(2, 3), torch.zeros(2, 3)]
+    assert torch.equal(_concat_columns(loose), torch.cat(loose, dim=-1))

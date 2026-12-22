@@ -5,7 +5,6 @@ datasets. Each dataset subclass of BenchmarkDataset must implement sample
 generation. Supported dataset types include:
   - ShareGPT
   - Random (synthetic)
-  - Sonnet
   - BurstGPT
   - HuggingFace
   - VisionArena
@@ -19,19 +18,18 @@ import logging
 import math
 import random
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import cache
 from io import BytesIO
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 import numpy as np
 import pybase64 as base64
 from PIL import Image
-from typing_extensions import deprecated
 
 from vllm.benchmarks.datasets.utils import (
     RangeRatio,
@@ -72,7 +70,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_NUM_PROMPTS = 1000
 
 
-@dataclass
+@dataclass(slots=True)
 class SampleRequest:
     """Represents a single inference request for benchmarking."""
 
@@ -549,6 +547,90 @@ def gen_prompt_decode_to_target_len(
     return prompt, token_sequence, token_mismatch
 
 
+def get_allowed_token_ids(
+    vocab_size: int, prohibited_token_ids: Iterable[int]
+) -> np.ndarray:
+    """Token ids in `[0, vocab_size)` minus `prohibited_token_ids`."""
+    all_tokens = np.arange(vocab_size)
+    return np.array(list(set(all_tokens) - set(prohibited_token_ids)))
+
+
+def gen_random_prefix(
+    tokenizer: TokenizerLike,
+    allowed_tokens: np.ndarray,
+    prefix_len: int,
+    rng: np.random.Generator,
+) -> list[int]:
+    """Sample `prefix_len` random allowed tokens that survive a decode/encode
+    round trip."""
+    if prefix_len <= 0:
+        return []
+
+    prefix_tokens = allowed_tokens[
+        rng.integers(0, len(allowed_tokens), size=prefix_len)
+    ].tolist()
+    _, adjusted_tokens, token_mismatch = gen_prompt_decode_to_target_len(
+        tokenizer=tokenizer,
+        token_sequence=prefix_tokens,
+        target_token_len=prefix_len,
+        add_special_tokens=False,
+        rng=rng,
+    )
+    if token_mismatch != 0:
+        sign = "more" if token_mismatch > 0 else "fewer"
+        logger.warning(
+            "Prefix tokenization produced %d %s tokens than expected "
+            "after decoding and re-encoding. This is expected due to "
+            "the imperfect nature of the sampling procedure",
+            abs(token_mismatch),
+            sign,
+        )
+    return adjusted_tokens
+
+
+def gen_random_token_prompt(
+    *,
+    tokenizer: TokenizerLike,
+    prefix_token_ids: list[int],
+    prefix_len: int,
+    input_len: int,
+    offset: int,
+    allowed_tokens: np.ndarray,
+    rng: np.random.Generator,
+) -> tuple[str, int, int]:
+    """Build a prompt of `prefix_len + input_len` tokens.
+
+    The tokens after the prefix are the consecutive allowed tokens starting at
+    `offset` (wrapping around). Returns (prompt, total_input_len,
+    token_mismatch).
+
+    NOTE: After decoding the prompt we have to encode and decode it again.
+    This is done because in some cases N consecutive tokens
+    give a string tokenized into != N number of tokens.
+    For example for GPT2Tokenizer:
+    [6880, 6881] -> ['Ġcalls', 'here'] ->
+    [1650, 939, 486] -> ['Ġcall', 'sh', 'ere']
+    To avoid uncontrolled change of the prompt length,
+    the encoded sequence is truncated before being decoded again.
+    """
+    inner_seq = allowed_tokens[
+        (offset + np.arange(input_len)) % len(allowed_tokens)
+    ].tolist()
+    token_sequence = prefix_token_ids + inner_seq
+
+    # Decode, then re-encode and truncate to preserve token count invariants
+    total_input_len = prefix_len + int(input_len)
+    prompt, adjusted_token_sequence, token_mismatch = gen_prompt_decode_to_target_len(
+        tokenizer=tokenizer,
+        token_sequence=token_sequence,
+        target_token_len=total_input_len,
+        add_special_tokens=False,
+        rng=rng,
+    )
+    total_input_len = len(adjusted_token_sequence)
+    return prompt, total_input_len, token_mismatch
+
+
 # -----------------------------------------------------------------------------
 # Random Dataset Implementation (Synthetic Data)
 # -----------------------------------------------------------------------------
@@ -626,9 +708,7 @@ class RandomDataset(BenchmarkDataset):
         )
 
         vocab_size = tokenizer.vocab_size
-        prohibited_tokens = tokenizer.all_special_ids
-        all_tokens = np.arange(vocab_size)
-        allowed_tokens = np.array(list(set(all_tokens) - set(prohibited_tokens)))
+        allowed_tokens = get_allowed_token_ids(vocab_size, tokenizer.all_special_ids)
 
         # Generate prefix once
         prefix_token_ids = self.get_prefix(tokenizer, allowed_tokens, prefix_len)
@@ -697,29 +777,7 @@ class RandomDataset(BenchmarkDataset):
         prefix_len: int,
     ) -> list[int]:
         """Get the prefix for the dataset."""
-        if prefix_len <= 0:
-            return []
-
-        prefix_tokens = allowed_tokens[
-            self._rng.integers(0, len(allowed_tokens), size=prefix_len)
-        ].tolist()
-        _, adjusted_tokens, token_mismatch = gen_prompt_decode_to_target_len(
-            tokenizer=tokenizer,
-            token_sequence=prefix_tokens,
-            target_token_len=prefix_len,
-            add_special_tokens=False,
-            rng=self._rng,
-        )
-        if token_mismatch != 0:
-            sign = "more" if token_mismatch > 0 else "fewer"
-            logger.warning(
-                "Prefix tokenization produced %d %s tokens than expected "
-                "after decoding and re-encoding. This is expected due to "
-                "the imperfect nature of the sampling procedure",
-                abs(token_mismatch),
-                sign,
-            )
-        return adjusted_tokens
+        return gen_random_prefix(tokenizer, allowed_tokens, prefix_len, self._rng)
 
     def generate_token_sequence(
         self,
@@ -733,37 +791,17 @@ class RandomDataset(BenchmarkDataset):
         index: int,
         allowed_tokens: np.ndarray,
     ) -> tuple[str, int, int]:
-        """Returns (prompt, total_input_len).
-
-        NOTE: After decoding the prompt we have to encode and decode it again.
-        This is done because in some cases N consecutive tokens
-        give a string tokenized into != N number of tokens.
-        For example for GPT2Tokenizer:
-        [6880, 6881] -> ['Ġcalls', 'here'] ->
-        [1650, 939, 486] -> ['Ġcall', 'sh', 'ere']
-        To avoid uncontrolled change of the prompt length,
-        the encoded sequence is truncated before being decoded again.
-        """
-        # Build the inner sequence by sampling
-        # sequentially from the allowed tokens
-        inner_seq = allowed_tokens[
-            (offset + index + np.arange(input_len)) % len(allowed_tokens)
-        ].tolist()
-        token_sequence = prefix_token_ids + inner_seq
-
-        # Decode, then re-encode and truncate to preserve token count invariants
-        total_input_len = prefix_len + int(input_len)
-        prompt, adjusted_token_sequence, token_mismatch = (
-            gen_prompt_decode_to_target_len(
-                tokenizer=tokenizer,
-                token_sequence=token_sequence,
-                target_token_len=total_input_len,
-                add_special_tokens=False,
-                rng=self._rng,
-            )
+        """Returns (prompt, total_input_len, token_mismatch); see
+        `gen_random_token_prompt`."""
+        return gen_random_token_prompt(
+            tokenizer=tokenizer,
+            prefix_token_ids=prefix_token_ids,
+            prefix_len=prefix_len,
+            input_len=input_len,
+            offset=offset + index,
+            allowed_tokens=allowed_tokens,
+            rng=self._rng,
         )
-        total_input_len = len(adjusted_token_sequence)
-        return prompt, total_input_len, token_mismatch
 
 
 # -----------------------------------------------------------------------------
@@ -830,9 +868,7 @@ class RandomDatasetForReranking(RandomDataset):
         )
 
         vocab_size = tokenizer.vocab_size
-        prohibited_tokens = tokenizer.all_special_ids
-        all_tokens = np.arange(vocab_size)
-        allowed_tokens = np.array(list(set(all_tokens) - set(prohibited_tokens)))
+        allowed_tokens = get_allowed_token_ids(vocab_size, tokenizer.all_special_ids)
 
         query_prompt, query_input_len, token_mismatch_total = (
             self.generate_token_sequence(
@@ -938,6 +974,8 @@ class RandomMultiModalDataset(RandomDataset):
         (720, 1280, 16): 0.0,
     }
     DEFAULT_ENABLE_MULTIMODAL_CHAT = False
+    # Synthetic video container encode rate; see --random-mm-video-encode-fps.
+    DEFAULT_VIDEO_ENCODE_FPS = 30.0
 
     def __init__(self, **kwargs) -> None:
         super().__init__(**kwargs)
@@ -959,12 +997,19 @@ class RandomMultiModalDataset(RandomDataset):
         return Image.fromarray(random_pixels)
 
     def generate_synthetic_video(
-        self, width: int, height: int, num_frames: int
+        self,
+        width: int,
+        height: int,
+        num_frames: int,
+        encode_fps: float = DEFAULT_VIDEO_ENCODE_FPS,
     ) -> dict:
         """Generate synthetic video with random values.
 
         Creates a video with random pixel values, encodes it to MP4 format,
         and returns the content as bytes.
+
+        `encode_fps` is container metadata only; the target model may
+        resample at its own native fps, so processed frame count can differ.
         """
         import cv2
 
@@ -975,32 +1020,26 @@ class RandomMultiModalDataset(RandomDataset):
             dtype=np.uint8,
         )
 
-        # Create a temporary video file in memory
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        fps = 30  # frames per second
+        fps = encode_fps
 
-        with NamedTemporaryFile(suffix=".mp4", delete=False) as temp_file:
-            temp_path = temp_file.name
+        with TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir) / "video.mp4"
 
-            # Create video writer
             video_writer = cv2.VideoWriter(
-                temp_path, fourcc=fourcc, fps=fps, frameSize=(width, height)
+                str(temp_path), fourcc=fourcc, fps=fps, frameSize=(width, height)
             )
 
-            if not video_writer.isOpened():
-                raise RuntimeError("Failed to create video writer")
+            try:
+                if not video_writer.isOpened():
+                    raise RuntimeError("Failed to create video writer")
 
-            for frame in random_pixels:
-                video_writer.write(frame)
+                for frame in random_pixels:
+                    video_writer.write(frame)
+            finally:
+                video_writer.release()
 
-            video_writer.release()
-            temp_file.close()
-
-            # Read the video file content
-            with open(temp_path, "rb") as f:
-                video_content = f.read()
-
-            return {"bytes": video_content}
+            return {"bytes": temp_path.read_bytes()}
 
     def map_config_to_modality(self, config: tuple[int, int, int]) -> str:
         """Map the configuration to the modality."""
@@ -1034,6 +1073,7 @@ class RandomMultiModalDataset(RandomDataset):
     def generate_mm_item(
         self,
         mm_item_config: tuple[int, int, int],
+        video_encode_fps: float = DEFAULT_VIDEO_ENCODE_FPS,
     ) -> Mapping[str, Any]:
         """Create synthetic images and videos and
         apply process_image/process_video respectively.
@@ -1047,7 +1087,10 @@ class RandomMultiModalDataset(RandomDataset):
         elif self.map_config_to_modality(mm_item_config) == "video":
             return process_video(
                 self.generate_synthetic_video(
-                    mm_item_config[1], mm_item_config[0], mm_item_config[2]
+                    mm_item_config[1],
+                    mm_item_config[0],
+                    mm_item_config[2],
+                    video_encode_fps,
                 )
             )
         else:
@@ -1066,7 +1109,7 @@ class RandomMultiModalDataset(RandomDataset):
             raise ValueError("num_mm_items_range_ratio must be in [0, 1].")
 
         # Ensure modalities to sample are in limit_mm_per_prompt
-        for k, v in bucket_config.items():
+        for k in bucket_config:
             # get modality from bucket config
             modality = self.map_config_to_modality(k)
             if modality not in limit_mm_per_prompt:
@@ -1173,7 +1216,7 @@ class RandomMultiModalDataset(RandomDataset):
             else:
                 # If the counter is greater than the limit per prompt
                 # set all multimodal items of this modality to 0
-                for k, v in bucket_config_copy.items():
+                for k in bucket_config_copy:
                     if self.map_config_to_modality(k) == modality:
                         bucket_config_copy[k] = 0
                 # If all configs are 0, break the loop
@@ -1208,6 +1251,7 @@ class RandomMultiModalDataset(RandomDataset):
             tuple[int, int, int], float
         ] = DEFAULT_MM_ITEM_BUCKET_CONFIG,
         enable_multimodal_chat: bool = DEFAULT_ENABLE_MULTIMODAL_CHAT,
+        video_encode_fps: float = DEFAULT_VIDEO_ENCODE_FPS,
         **kwargs,
     ) -> list[SampleRequest]:
         if batchsize != 1:
@@ -1251,8 +1295,7 @@ class RandomMultiModalDataset(RandomDataset):
                 for tok_id, token in tokenizer.added_tokens_decoder.items()
                 if token.special
             )
-        all_tokens = np.arange(vocab_size)
-        allowed_tokens = np.array(list(set(all_tokens) - set(prohibited_tokens)))
+        allowed_tokens = get_allowed_token_ids(vocab_size, prohibited_tokens)
         logger.debug(
             "Sampling from %d out of %d (vocab size)", len(allowed_tokens), vocab_size
         )
@@ -1284,7 +1327,9 @@ class RandomMultiModalDataset(RandomDataset):
             mm_content = cast(
                 list[dict[str, Any]],
                 [
-                    self.generate_mm_item(mm_item_config)
+                    self.generate_mm_item(
+                        mm_item_config, video_encode_fps=video_encode_fps
+                    )
                     for mm_item_config in mm_item_iterator
                 ],
             )
@@ -1590,7 +1635,12 @@ def add_dataset_parser(parser: FlexibleArgumentParser):
         action="store_true",
         help="Trust remote code from huggingface",
     )
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=0,
+        help="Random seed for dataset sampling and shuffling.",
+    )
     parser.add_argument(
         "--num-prompts",
         type=int,
@@ -1604,7 +1654,6 @@ def add_dataset_parser(parser: FlexibleArgumentParser):
         choices=[
             "sharegpt",
             "burstgpt",
-            "sonnet",
             "random",
             "random-mm",
             "random-rerank",
@@ -1628,8 +1677,7 @@ def add_dataset_parser(parser: FlexibleArgumentParser):
         "--dataset-path",
         type=str,
         default=None,
-        help="Path to the sharegpt/sonnet dataset or the HF dataset ID if "
-        "using HF dataset.",
+        help="Path to the ShareGPT dataset or the HF dataset ID if using HF dataset.",
     )
     parser.add_argument(
         "--no-oversample",
@@ -1639,7 +1687,8 @@ def add_dataset_parser(parser: FlexibleArgumentParser):
     parser.add_argument(
         "--skip-chat-template",
         action="store_true",
-        help="Skip applying chat template to prompt for datasets that support it.",
+        help="Skip applying chat template to prompt for datasets that support it. "
+        "Always skipped for chat backends, which apply the template themselves.",
     )
     parser.add_argument(
         "--enable-multimodal-chat",
@@ -1685,26 +1734,6 @@ def add_dataset_parser(parser: FlexibleArgumentParser):
         type=str,
         default=None,
         help="Category for spec bench dataset. If None, use all categories.",
-    )
-
-    sonnet_group = parser.add_argument_group("sonnet dataset options")
-    sonnet_group.add_argument(
-        "--sonnet-input-len",
-        type=int,
-        default=550,
-        help="Number of input tokens per request, used only for sonnet dataset.",
-    )
-    sonnet_group.add_argument(
-        "--sonnet-output-len",
-        type=int,
-        default=150,
-        help="Number of output tokens per request, used only for sonnet dataset.",
-    )
-    sonnet_group.add_argument(
-        "--sonnet-prefix-len",
-        type=int,
-        default=200,
-        help="Number of prefix tokens per request, used only for sonnet dataset.",
     )
 
     sharegpt_group = parser.add_argument_group("sharegpt dataset options")
@@ -2066,17 +2095,47 @@ def add_random_multimodal_dataset_args(
         ),
     )
 
+    def _parse_positive_float(v: str) -> float:
+        parsed = float(v)
+        if parsed <= 0:
+            raise argparse.ArgumentTypeError(
+                f"must be a positive float, got {parsed!r}"
+            )
+        return parsed
+
+    parser_or_group.add_argument(
+        "--random-mm-video-encode-fps",
+        type=_parse_positive_float,
+        default=RandomMultiModalDataset.DEFAULT_VIDEO_ENCODE_FPS,
+        help=(
+            "Encode rate for synthetic video containers. Container metadata "
+            "only -- set to match the target model's native sampling fps so "
+            "num_frames in --random-mm-bucket-config reflects the frame "
+            "count it actually processes."
+        ),
+    )
+
 
 def _parse_range_ratio(value: str) -> RangeRatio:
-    """Parse a ``--random-range-ratio`` CLI string.
+    """Parse a `--random-range-ratio` CLI string.
 
-    Accepts either a plain float (``"0.3"``) or a JSON dict
-    (``'{"input": 0.3, "output": 0.5}'``).
+    Accepts either a plain float (`"0.3"`) or a JSON dict
+    (`'{"input": 0.3, "output": 0.5}'`).
     """
     try:
         return float(value)
     except ValueError:
         return json.loads(value)
+
+
+# Backends whose endpoint applies the chat template to the prompt it receives.
+CHAT_TEMPLATE_BACKENDS = (
+    "openai-chat",
+    "openai-responses",
+    "vllm-chat",
+    "vllm-systemone",
+    "openai-decisions",
+)
 
 
 def get_samples(
@@ -2087,6 +2146,12 @@ def get_samples(
 ) -> list[SampleRequest]:
     if not hasattr(args, "request_id_prefix"):
         args.request_id_prefix = ""
+
+    # Chat backends render the chat template themselves (the server, or
+    # LLM.chat for throughput), so a client-side render would apply it twice.
+    skip_chat_template = getattr(args, "skip_chat_template", False) or (
+        getattr(args, "backend", None) in CHAT_TEMPLATE_BACKENDS
+    )
 
     if hasattr(args, "random_range_ratio") and isinstance(args.random_range_ratio, str):
         args.random_range_ratio = _parse_range_ratio(args.random_range_ratio)
@@ -2101,7 +2166,7 @@ def get_samples(
             num_requests=args.num_prompts,
             tokenizer=tokenizer,
             output_len=args.custom_output_len,
-            skip_chat_template=args.skip_chat_template,
+            skip_chat_template=skip_chat_template,
             chat_template_kwargs=getattr(args, "chat_template_kwargs", None),
             request_id_prefix=args.request_id_prefix,
             no_oversample=args.no_oversample,
@@ -2139,45 +2204,6 @@ def get_samples(
             request_id_prefix=args.request_id_prefix,
             no_oversample=args.no_oversample,
         )
-
-    elif args.dataset_name == "sonnet":
-        assert tokenizer is not None, (
-            "Tokenizer must be initialized for the 'sonnet' dataset."
-        )
-        sonnet_dataset = SonnetDataset(
-            dataset_path=args.dataset_path, disable_shuffle=args.disable_shuffle
-        )
-        # For the "sonnet" dataset, formatting depends on the backend.
-        # Chat-style backends leave templating to the server; completions
-        # backends need the prompt rendered client side.
-        if args.backend in ("openai-chat", "openai-responses"):
-            input_requests = sonnet_dataset.sample(
-                num_requests=args.num_prompts,
-                input_len=args.sonnet_input_len,
-                output_len=args.sonnet_output_len,
-                prefix_len=args.sonnet_prefix_len,
-                tokenizer=tokenizer,
-                return_prompt_formatted=False,
-                request_id_prefix=args.request_id_prefix,
-                no_oversample=args.no_oversample,
-            )
-        else:
-            assert (
-                hasattr(tokenizer, "chat_template") and tokenizer.chat_template
-            ) or (
-                hasattr(tokenizer, "default_chat_template")
-                and tokenizer.default_chat_template
-            ), "Tokenizer/model must have chat template for sonnet dataset."
-            input_requests = sonnet_dataset.sample(
-                num_requests=args.num_prompts,
-                input_len=args.sonnet_input_len,
-                output_len=args.sonnet_output_len,
-                prefix_len=args.sonnet_prefix_len,
-                tokenizer=tokenizer,
-                return_prompt_formatted=True,
-                request_id_prefix=args.request_id_prefix,
-                no_oversample=args.no_oversample,
-            )
 
     elif args.dataset_name == "hf":
         # all following datasets are implemented from the
@@ -2228,11 +2254,13 @@ def get_samples(
             or args.hf_name in MultiModalConversationDataset.SUPPORTED_DATASET_PATHS
         ):
             dataset_class = MultiModalConversationDataset
+            args.hf_split = args.hf_split if args.hf_split else "train"
         elif (
             args.dataset_path in ConversationDataset.SUPPORTED_DATASET_PATHS
             or args.hf_name in ConversationDataset.SUPPORTED_DATASET_PATHS
         ):
             dataset_class = ConversationDataset
+            args.hf_split = args.hf_split if args.hf_split else "train"
         elif (
             args.dataset_path in AIMODataset.SUPPORTED_DATASET_PATHS
             or args.hf_name in AIMODataset.SUPPORTED_DATASET_PATHS
@@ -2336,7 +2364,7 @@ def get_samples(
             enable_multimodal_chat=args.enable_multimodal_chat,
             request_id_prefix=args.request_id_prefix,
             no_oversample=args.no_oversample,
-            skip_chat_template=args.skip_chat_template,
+            skip_chat_template=skip_chat_template,
             **hf_kwargs,
         )
 
@@ -2358,6 +2386,7 @@ def get_samples(
         )
         dataset_mapping = {
             "spec_bench": lambda: SpecBench(
+                random_seed=args.seed,
                 dataset_path=args.dataset_path,
                 category=args.spec_bench_category,
                 disable_shuffle=args.disable_shuffle,
@@ -2365,6 +2394,7 @@ def get_samples(
                 num_requests=args.num_prompts,
                 tokenizer=tokenizer,
                 output_len=args.spec_bench_output_len,
+                skip_chat_template=skip_chat_template,
                 enable_multimodal_chat=args.enable_multimodal_chat,
                 request_id_prefix=args.request_id_prefix,
                 no_oversample=args.no_oversample,
@@ -2421,6 +2451,7 @@ def get_samples(
                 limit_mm_per_prompt=args.random_mm_limit_mm_per_prompt,
                 num_mm_items_range_ratio=args.random_mm_num_mm_items_range_ratio,
                 bucket_config=args.random_mm_bucket_config,
+                video_encode_fps=args.random_mm_video_encode_fps,
                 enable_multimodal_chat=args.enable_multimodal_chat,
                 request_id_prefix=args.request_id_prefix,
                 no_oversample=args.no_oversample,
@@ -2453,6 +2484,7 @@ def get_samples(
                 no_oversample=args.no_oversample,
             ),
             "speed_bench": lambda: SpeedBench(
+                random_seed=args.seed,
                 dataset_path=args.dataset_path,
                 dataset_subset=args.speed_bench_dataset_subset,
                 category=args.speed_bench_category,
@@ -2461,7 +2493,7 @@ def get_samples(
                 num_requests=args.num_prompts,
                 tokenizer=tokenizer,
                 output_len=args.speed_bench_output_len,
-                skip_chat_template=args.skip_chat_template,
+                skip_chat_template=skip_chat_template,
                 chat_template_kwargs=getattr(args, "chat_template_kwargs", None),
                 enable_multimodal_chat=args.enable_multimodal_chat,
                 request_id_prefix=args.request_id_prefix,
@@ -2520,11 +2552,19 @@ class CustomDataset(BenchmarkDataset):
 
         # Load the JSONL file
         if self.dataset_path.endswith(".jsonl"):
-            jsonl_data = pd.read_json(path_or_buf=self.dataset_path, lines=True)
+            # Preserve both numeric-looking strings and structured pooling prompts.
+            jsonl_data = pd.read_json(
+                path_or_buf=self.dataset_path, lines=True, dtype={"prompt": object}
+            )
 
             # check if the JSONL file has a 'prompt' column
             if "prompt" not in jsonl_data.columns:
                 raise ValueError("JSONL file must contain a 'prompt' column.")
+
+            # Pooling accepts request objects. Other prompts are consumed as text.
+            prompts = jsonl_data["prompt"]
+            text_mask = prompts.map(lambda prompt: not isinstance(prompt, dict))
+            jsonl_data.loc[text_mask, "prompt"] = prompts[text_mask].astype(str)
 
             # Convert each row to a dictionary and append to self.data
             # This will convert the DataFrame to a list of dictionaries
@@ -3074,106 +3114,6 @@ class SpecBench(CustomDataset):
             chat_template_kwargs=chat_template_kwargs,
             **kwargs,
         )
-
-
-# -----------------------------------------------------------------------------
-# Sonnet Dataset Implementation
-# -----------------------------------------------------------------------------
-
-
-@deprecated(
-    "SonnetDataset is deprecated and will be removed in a future version.",
-)
-class SonnetDataset(BenchmarkDataset):
-    """Simplified implementation of the Sonnet dataset.  Loads poem lines from a
-    text file and generates sample requests.  Default values here copied from
-    `benchmark_serving.py` for the sonnet dataset.
-    """
-
-    DEFAULT_PREFIX_LEN = 200
-    DEFAULT_INPUT_LEN = 550
-    DEFAULT_OUTPUT_LEN = 150
-
-    def __init__(
-        self,
-        **kwargs,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.load_data()
-
-    def load_data(self) -> None:
-        if not self.dataset_path:
-            raise ValueError("dataset_path must be provided.")
-        with open(self.dataset_path, encoding="utf-8") as f:
-            self.data = f.readlines()
-
-    def sample(
-        self,
-        tokenizer: TokenizerLike,
-        num_requests: int,
-        request_id_prefix: str = "",
-        no_oversample: bool = False,
-        prefix_len: int = DEFAULT_PREFIX_LEN,
-        input_len: int = DEFAULT_INPUT_LEN,
-        output_len: int = DEFAULT_OUTPUT_LEN,
-        return_prompt_formatted: bool = False,
-        **kwargs,
-    ) -> list[SampleRequest]:
-        poem_lines = self.data
-        assert poem_lines is not None
-        # Calculate average token length for a poem line.
-        tokenized_lines = [tokenizer(line).input_ids for line in poem_lines]
-        avg_len = sum(len(tokens) for tokens in tokenized_lines) / len(tokenized_lines)
-
-        # Build the base prompt.
-        base_prompt = "Pick as many lines as you can from these poem lines:\n"
-        base_msg = [{"role": "user", "content": base_prompt}]
-        base_fmt = tokenizer.apply_chat_template(
-            base_msg,  # type: ignore[arg-type]
-            add_generation_prompt=True,
-            tokenize=False,
-        )
-        assert isinstance(base_fmt, str)
-        base_offset = len(tokenizer(base_fmt).input_ids)
-        if input_len <= base_offset:
-            raise ValueError(
-                f"'input_len' must be higher than the base prompt length "
-                f"({base_offset})."
-            )
-
-        # Determine how many poem lines to use.
-        num_input_lines = max(round((input_len - base_offset) / avg_len), 1)
-        num_prefix_lines = max(round((prefix_len - base_offset) / avg_len), 0)
-        prefix_lines = poem_lines[:num_prefix_lines]
-
-        samples: list[SampleRequest] = []
-        ind = 0
-        while len(samples) < num_requests:
-            extra_lines = random.choices(
-                poem_lines, k=num_input_lines - num_prefix_lines
-            )
-            prompt = f"{base_prompt}{''.join(prefix_lines + extra_lines)}"
-            msg = [{"role": "user", "content": prompt}]
-            prompt_formatted = tokenizer.apply_chat_template(
-                msg,  # type: ignore[arg-type]
-                add_generation_prompt=True,
-                tokenize=False,
-            )
-            assert isinstance(prompt_formatted, str)
-            prompt_len = len(tokenizer(prompt_formatted).input_ids)
-            if prompt_len <= input_len:
-                samples.append(
-                    SampleRequest(
-                        prompt=(
-                            prompt_formatted if return_prompt_formatted else prompt
-                        ),
-                        prompt_len=prompt_len,
-                        expected_output_len=output_len,
-                        request_id=request_id_prefix + str(ind),
-                    )
-                )
-                ind += 1
-        return samples
 
 
 # -----------------------------------------------------------------------------
@@ -3861,7 +3801,7 @@ class BlazeditDataset(HuggingFaceDataset):
                 continue
 
             # template copied from
-            # https://github.com/ise-uiuc/blazedit/blob/7765137e656fd62de877422d2e4cf8de51228054/dataset/create_refined_dataset.py#L94-L105 # noqa: E501
+            # https://github.com/ise-uiuc/blazedit/blob/7765137e656fd62de877422d2e4cf8de51228054/dataset/create_refined_dataset.py#L94-L105
             prompt = f"""Given a code file, please apply the change requests and generate the new file.
 
 Original file:
@@ -3910,9 +3850,9 @@ class AIMODataset(HuggingFaceDataset):
     """Dataset class for processing a AIMO dataset with reasoning questions."""
 
     SUPPORTED_DATASET_PATHS = {
-        "AI-MO/aimo-validation-aime",
-        "AI-MO/NuminaMath-1.5",
-        "AI-MO/NuminaMath-CoT",
+        "project-numina/aimo-validation-aime",
+        "project-numina/NuminaMath-1.5",
+        "project-numina/NuminaMath-CoT",
     }
 
     def sample(
@@ -4519,18 +4459,18 @@ class BFCLDataset(HuggingFaceDataset):
     https://huggingface.co/datasets/gorilla-llm/Berkeley-Function-Calling-Leaderboard
 
     BFCL ships one JSON-lines file per category at the repo root (e.g.
-    ``BFCL_v3_simple.json``, ``BFCL_v3_live_simple.json``) rather than a
-    single HuggingFace split. Each record has ``{id, question, function}``
-    where ``function`` uses a non-OpenAI schema dialect (``"type": "dict"``).
+    `BFCL_v3_simple.json`, `BFCL_v3_live_simple.json`) rather than a
+    single HuggingFace split. Each record has `{id, question, function}`
+    where `function` uses a non-OpenAI schema dialect (`"type": "dict"`).
 
     This dataset loader:
-      - downloads the selected per-category files via ``hf_hub_download``
+      - downloads the selected per-category files via `hf_hub_download`
         and interleaves rows round-robin so sampling is balanced
       - translates BFCL function schemas to OpenAI tool format
-      - sets :attr:`SampleRequest.chat_messages` directly and attaches
-        ``tools`` / ``tool_choice`` via :attr:`SampleRequest.request_overrides`,
+      - sets `SampleRequest.chat_messages` directly and attaches
+        `tools` / `tool_choice` via `SampleRequest.request_overrides`,
         producing production-alike tool calling traffic when used with an
-        ``openai-chat`` backend
+        `openai-chat` backend
     """
 
     DEFAULT_OUTPUT_LEN = 512
@@ -4551,7 +4491,7 @@ class BFCLDataset(HuggingFaceDataset):
     }
 
     def load_data(self) -> None:
-        """Defer loading to :meth:`sample` where categories are known."""
+        """Defer loading to `sample` where categories are known."""
         self.data = None
 
     def _resolve_categories(self, categories: list[str] | None) -> list[str]:
@@ -4733,10 +4673,10 @@ class SpeedBench(CustomDataset):
 
     Download the dataset using:
 
-    `curl -LsSf https://raw.githubusercontent.com/NVIDIA-NeMo/Skills/refs/heads/main/nemo_skills/dataset/speed-bench/prepare.py | python3 -`
+    `curl -LsSf https://raw.githubusercontent.com/NVIDIA-NeMo/Gym/refs/heads/main/benchmarks/speed-bench/prepare.py | python3 - --format raw --config all`
     """  # noqa: E501
 
-    DOWNLOAD_SCRIPT_URL = "https://raw.githubusercontent.com/NVIDIA-NeMo/Skills/refs/heads/main/nemo_skills/dataset/speed-bench/prepare.py"
+    DOWNLOAD_COMMAND = "curl -LsSf https://raw.githubusercontent.com/NVIDIA-NeMo/Gym/refs/heads/main/benchmarks/speed-bench/prepare.py | python3 - --format raw --config all"  # noqa: E501
 
     def __init__(self, **kwargs) -> None:
         self.dataset_subset = kwargs.pop("dataset_subset", "qualitative")
@@ -4752,7 +4692,7 @@ class SpeedBench(CustomDataset):
             raise ValueError(
                 f"dataset_path {self.dataset_path} is not a directory. "
                 f"Please make sure to download the dataset from HuggingFace using "
-                f"`curl -LsSf {self.DOWNLOAD_SCRIPT_URL} | python3 -`"
+                f"`{self.DOWNLOAD_COMMAND}`"
             )
 
         self.data = []
@@ -4768,7 +4708,7 @@ class SpeedBench(CustomDataset):
             raise ValueError(
                 "JSONL file must contain a 'messages' column. "
                 "Please make sure to download the dataset from HuggingFace using "
-                f"`curl -LsSf {self.DOWNLOAD_SCRIPT_URL} | python3 -`"
+                f"`{self.DOWNLOAD_COMMAND}`"
             )
 
         for _, row in jsonl_data.iterrows():

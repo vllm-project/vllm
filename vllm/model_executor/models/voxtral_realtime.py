@@ -35,9 +35,8 @@ from vllm.multimodal.processing.processor import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers import cached_tokenizer_from_config
-from vllm.utils.torch_utils import is_torch_equal_or_newer
 
-from .utils import _flatten_embeddings
+from .utils import _merge_multimodal_embeddings
 
 logger = init_logger(__name__)
 
@@ -120,9 +119,35 @@ def _expand_tensor(input_tensor: torch.Tensor, scaling: int) -> torch.Tensor:
     return (base.unsqueeze(1) + offsets).view(-1)
 
 
+class VoxtralRealtimeProcessingInfo(VoxtralProcessingInfo):
+    def get_supported_mm_limits(self) -> Mapping[str, int | None]:
+        # Each streaming update carries a single audio frame.
+        return {"audio": 1}
+
+    def get_max_audio_array_len(self) -> int:
+        # Profile with the largest streaming chunk, the first one: it covers
+        # the prompt prefix (BOS + left padding + delay), later chunks are
+        # ~1 token. get_max_audio_tokens keeps max_model_len so the encoder
+        # cache stays as large as before: each paused session keeps its last
+        # chunk cached until it resumes, and a cache sized to one chunk
+        # deadlocks a few concurrent sessions.
+        tokenizer = self.get_tokenizer()
+        audio_encoder = tokenizer.instruct.audio_encoder
+        prompt_tokens = (
+            tokenizer.instruct.start() + audio_encoder.encode_streaming_tokens()
+        )
+        return len(prompt_tokens) * audio_encoder.audio_config.raw_audio_length_per_tok
+
+
 class VoxtralRealtimeBuffer:
-    def __init__(self, config: AudioConfig, prompt_tokens: list[int]) -> None:
+    def __init__(
+        self,
+        config: AudioConfig,
+        prompt_tokens: list[int],
+        max_model_len: int | None = None,
+    ) -> None:
         self._config = config
+        self._max_model_len = max_model_len
 
         _look_ahead_in_ms = self._config.streaming_look_ahead_ms
         _look_back_in_ms = self._config.streaming_look_back_ms
@@ -165,7 +190,16 @@ class VoxtralRealtimeBuffer:
             await self._token_queue.put(token)
 
     async def get_input_stream(self) -> AsyncGenerator[TokensPrompt]:
+        n_tokens = 0
         for frame_size, num_tokens in self._generate_frame_size_and_num_tokens():
+            n_tokens += num_tokens
+            if self._max_model_len is not None and n_tokens >= self._max_model_len:
+                logger.warning(
+                    "Stopping realtime audio stream: reached max_model_len (%d).",
+                    self._max_model_len,
+                )
+                return
+
             next_tokens = [await self._token_queue.get() for _ in range(num_tokens)]
 
             audio_arrays: list[np.ndarray] = (
@@ -198,15 +232,12 @@ class VoxtralRealtimeBuffer:
 
 @MULTIMODAL_REGISTRY.register_processor(
     VoxtralRealtimeMultiModalProcessor,
-    info=VoxtralProcessingInfo,
+    info=VoxtralRealtimeProcessingInfo,
     dummy_inputs=VoxtralDummyInputsBuilder,
 )
 @support_torch_compile
 class VoxtralRealtimeGeneration(VoxtralForConditionalGeneration, SupportsRealtime):
     requires_raw_input_tokens = True
-    # transformers' currently has limited support for MistralCommon backend
-    # and cached_get_processor. Let's skip until fixed
-    skip_warmup_audio_preprocessing = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -235,6 +266,8 @@ class VoxtralRealtimeGeneration(VoxtralForConditionalGeneration, SupportsRealtim
         audio_stream: AsyncGenerator[np.ndarray, None],
         input_stream: asyncio.Queue[list[int]],
         model_config: ModelConfig,
+        language: str | None = None,
+        request_prompt: str = "",
     ) -> AsyncGenerator[PromptType, None]:
         tokenizer = cached_tokenizer_from_config(model_config)
         audio_encoder = tokenizer.instruct.audio_encoder
@@ -248,7 +281,9 @@ class VoxtralRealtimeGeneration(VoxtralForConditionalGeneration, SupportsRealtim
         # Get left/right padding audio
         left_pad, right_pad = audio_encoder.get_padding_audio()
 
-        buffer = VoxtralRealtimeBuffer(config, prompt_tokens)
+        buffer = VoxtralRealtimeBuffer(
+            config, prompt_tokens, max_model_len=model_config.max_model_len
+        )
 
         # Feed audio with padding into buffer in background
         async def feed_audio():
@@ -294,12 +329,17 @@ class VoxtralRealtimeGeneration(VoxtralForConditionalGeneration, SupportsRealtim
     ) -> torch.Tensor:
         """Pass post-conv embeddings directly as input.
 
-        For realtime models, multimodal embeddings are required at every
-        decode step.  If they are missing (e.g. due to an empty audio
-        commit, encoder-cache eviction under GPU memory pressure, or a
-        client disconnect), return zero embeddings instead of crashing
-        the engine so that all other in-flight requests stay alive.
+        Tokens without an audio embedding (decoding past the end of the audio,
+        an empty commit, encoder-cache eviction) get zeros, so the other
+        requests in the batch keep their own embeddings.
         """
+        pool_size = self.config.audio_config.block_pool_size
+        inputs_embeds = torch.zeros(
+            input_ids.shape[0],
+            self.config.audio_config.d_model * pool_size,
+            dtype=self.whisper_encoder.dtype,
+            device=input_ids.device,
+        )
         if multimodal_embeddings is None or len(multimodal_embeddings) == 0:
             logger.warning(
                 "Realtime model received empty multimodal embeddings "
@@ -307,16 +347,11 @@ class VoxtralRealtimeGeneration(VoxtralForConditionalGeneration, SupportsRealtim
                 "avoid engine crash.",
                 input_ids.shape[0],
             )
-            pool_size = self.config.audio_config.block_pool_size
-            embed_dim = self.config.audio_config.d_model * pool_size
-            return torch.zeros(
-                input_ids.shape[0],
-                embed_dim,
-                dtype=self.whisper_encoder.dtype,
-                device=input_ids.device,
-            )
-        mm_embeds_flat = _flatten_embeddings(multimodal_embeddings)
-        return mm_embeds_flat
+            return inputs_embeds
+        assert is_multimodal is not None
+        return _merge_multimodal_embeddings(
+            inputs_embeds, multimodal_embeddings, is_multimodal
+        )
 
     def forward(
         self,
@@ -330,21 +365,9 @@ class VoxtralRealtimeGeneration(VoxtralForConditionalGeneration, SupportsRealtim
         assert input_ids is not None
 
         pool_size = self.config.audio_config.block_pool_size
-        if is_torch_equal_or_newer("2.11"):
-            inputs_embeds = inputs_embeds.view(
-                inputs_embeds.shape[0] * pool_size, inputs_embeds.shape[1] // pool_size
-            )
-        else:
-            # TODO Use reshape + clone to break the view chain and avoid output
-            # aliasing input bug in torch.compile's AOT autograd cache.
-            # Without clone(), if any downstream operation returns a view that's
-            # connected to this view of inputs_embeds, the AOT autograd cache
-            # fails to pickle the ViewMetaSequence containing SymInt shapes.
-            # This will be fixed in pytorch 2.11 and beyond.
-            # issue: https://github.com/pytorch/pytorch/issues/174299
-            inputs_embeds = inputs_embeds.reshape(
-                inputs_embeds.shape[0] * pool_size, inputs_embeds.shape[1] // pool_size
-            ).clone()
+        inputs_embeds = inputs_embeds.view(
+            inputs_embeds.shape[0] * pool_size, inputs_embeds.shape[1] // pool_size
+        )
 
         whisper_positions = _expand_tensor(positions, pool_size)
         audio_hidden_states = self.whisper_encoder.whisper_encoder(
@@ -462,6 +485,11 @@ class VoxtralRealtimeGeneration(VoxtralForConditionalGeneration, SupportsRealtim
         cls,
         stt_params: SpeechToTextParams,
     ) -> PromptType:
+        if stt_params.task_type != "transcribe":
+            raise ValueError(
+                f'Voxtral Realtime only supports "transcribe", '
+                f"got {stt_params.task_type}"
+            )
         audio = stt_params.audio
         model_config = stt_params.model_config
         stt_config = stt_params.stt_config
@@ -471,7 +499,6 @@ class VoxtralRealtimeGeneration(VoxtralForConditionalGeneration, SupportsRealtim
         audio = Audio(audio, int(stt_config.sample_rate), format="wav")  # lossless
 
         req = TranscriptionRequest(
-            model=model_config.model,
             audio=audio.to_base64(audio.format),
             language=language,
             streaming=StreamingMode.OFFLINE,

@@ -3,11 +3,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
-import ast
-import importlib
 import json
-import sys
 from dataclasses import dataclass, field
+from re import _constants, _parser  # type: ignore[attr-defined]
 from typing import TYPE_CHECKING
 
 import torch
@@ -16,7 +14,6 @@ from regex import escape as regex_escape
 from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import SamplingParams
 from vllm.utils.import_utils import LazyLoader
-from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.structured_output.backend_types import (
     StructuredOutputBackend,
     StructuredOutputGrammar,
@@ -35,19 +32,6 @@ if TYPE_CHECKING:
 else:
     oc = LazyLoader("oc", globals(), "outlines_core")
     json_schema = LazyLoader("json_schema", globals(), "outlines_core.json_schema")
-
-# Python 3.11+ sre_parse and sre_constants
-# are deprecated, so we must import them from re
-if sys.version_info >= (3, 11):
-    # Hack to get around pre-commit regex module rule
-    # because going through re is the only way to get sre_parse
-    # and sre_constants in Python 3.11+
-    _re = importlib.import_module("re")
-    sre_parse = _re._parser
-    sre_constants = _re._constants
-else:
-    import sre_constants
-    import sre_parse
 
 
 @dataclass
@@ -82,7 +66,7 @@ class OutlinesBackend(StructuredOutputBackend):
         elif request_type == StructuredOutputOptions.REGEX:
             regex = grammar_spec
         elif request_type == StructuredOutputOptions.CHOICE:
-            choices = ast.literal_eval(grammar_spec)
+            choices = json.loads(grammar_spec)
             choices = [regex_escape(c) for c in choices]
             regex = "(" + "|".join(choices) + ")"
         else:
@@ -99,14 +83,6 @@ class OutlinesBackend(StructuredOutputBackend):
             vocab_size=self.vocab_size,
             eos_token_id=self.vocabulary.inner.get_eos_token_id(),
             guide=oc.Guide(index, max_rollback=max_rollback_tokens),
-        )
-
-    def allocate_token_bitmask(self, max_num_seqs: int) -> torch.Tensor:
-        return torch.full(
-            (max_num_seqs, (self.vocab_size + 31) // 32),
-            -1,
-            dtype=torch.int32,
-            pin_memory=PIN_MEMORY,
         )
 
     def destroy(self):
@@ -213,9 +189,9 @@ def validate_structured_output_request_outlines(params: SamplingParams):
 
     so_params = params.structured_outputs
 
-    if so_params.regex:
+    if so_params.regex is not None:
         validate_regex_is_buildable(so_params.regex)
-    elif so_params.json:
+    elif so_params.json is not None:
         if isinstance(so_params.json, str):
             try:
                 # make sure schema is valid json
@@ -251,30 +227,45 @@ def validate_structured_output_request_outlines(params: SamplingParams):
             "Outlines structured outputs backend "
             "does not support grammar specifications"
         )
+    elif so_params.structural_tag:
+        raise VLLMValidationError(
+            "Outlines structured outputs backend "
+            "does not support structural_tag specifications"
+        )
+    else:
+        raise VLLMValidationError(
+            "Outlines structured outputs backend "
+            "does not support this structured outputs specification"
+        )
+
+
+_CONSUMERS = (_parser.LITERAL, _parser.NOT_LITERAL, _parser.IN, _parser.ANY)
+_REPEATS = (_parser.MAX_REPEAT, _parser.MIN_REPEAT, _parser.POSSESSIVE_REPEAT)
 
 
 def _prefix_needs_context(parsed) -> bool:
     """Return True if there's a look-around/anchor before any consumer."""
 
-    def subpattern_consumes(parsed) -> bool:
-        """Return True if subpattern can consume at least one character."""
+    def always_consumes(parsed) -> bool:
+        """Return True if every match of the subpattern consumes a character."""
         tokens = parsed.data if hasattr(parsed, "data") else parsed
         for ttype, tval in tokens:
-            # literal, character class, or dot always consumes
-            if ttype in (sre_parse.LITERAL, sre_parse.IN, sre_parse.ANY):
+            # literal, negated literal, character class, or dot always consumes
+            if ttype in _CONSUMERS:
                 return True
-            # quantified subpattern: check inner pattern
-            elif ttype == sre_parse.MAX_REPEAT:
-                _, mx, sub = tval
-                if mx != 0 and subpattern_consumes(sub):
+            # quantified subpattern (greedy, lazy or possessive): consumes
+            # only if it must repeat at least once and the inner pattern does
+            elif ttype in _REPEATS:
+                mn, _, sub = tval
+                if mn > 0 and always_consumes(sub):
                     return True
-            # alternation: if any branch consumes, the whole does
-            elif ttype == sre_parse.BRANCH:
+            # alternation: consumes only if every branch does
+            elif ttype == _parser.BRANCH:
                 _, branches = tval
-                if any(subpattern_consumes(br) for br in branches):
+                if all(always_consumes(br) for br in branches):
                     return True
             # grouped subpattern: recurse into its contents
-            elif ttype == sre_parse.SUBPATTERN and subpattern_consumes(tval[3]):
+            elif ttype == _parser.SUBPATTERN and always_consumes(tval[3]):
                 return True
         # No consumers, return False
         return False
@@ -282,41 +273,35 @@ def _prefix_needs_context(parsed) -> bool:
     tokens = parsed.data if hasattr(parsed, "data") else parsed
     for ttype, tval in tokens:
         # Direct anchors or look-around
-        if ttype == sre_parse.AT or ttype in (
-            sre_constants.ASSERT,
-            sre_constants.ASSERT_NOT,
-        ):
+        if ttype == _parser.AT or ttype in (_constants.ASSERT, _constants.ASSERT_NOT):
             return True
 
         # Nested subpattern: check
-        if ttype == sre_parse.SUBPATTERN:
+        if ttype == _parser.SUBPATTERN:
             # tval: (group, add_flags, del_flags, subpattern)
             if _prefix_needs_context(tval[3]):
                 return True
-            if subpattern_consumes(tval[3]):
+            if always_consumes(tval[3]):
                 return False
 
         # if any branch has a prefix anchor => True,
-        # else if at least one branch consumes => prefix ends => False
-        elif ttype == sre_parse.BRANCH:
-            saw_consumer = False
+        # else if every branch consumes => prefix ends => False
+        elif ttype == _parser.BRANCH:
             for br in tval[1]:
                 if _prefix_needs_context(br):
                     return True
-                if subpattern_consumes(br):
-                    saw_consumer = True
-            if saw_consumer:
+            if all(always_consumes(br) for br in tval[1]):
                 return False
 
         # Immediate consumer tokens
-        elif ttype in (sre_parse.LITERAL, sre_parse.IN, sre_parse.ANY):
+        elif ttype in _CONSUMERS:
             return False
 
-        # if subpattern has anchor => True, if it can consume => stop
-        elif ttype == sre_parse.MAX_REPEAT:
+        # if subpattern has anchor => True, if it must consume => stop
+        elif ttype in _REPEATS:
             if _prefix_needs_context(tval[2]):
                 return True
-            if subpattern_consumes(tval[2]):
+            if tval[0] > 0 and always_consumes(tval[2]):
                 return False
 
     return False
@@ -327,26 +312,28 @@ def _check_unsupported(parsed) -> None:
     tokens = parsed.data if hasattr(parsed, "data") else parsed
     for ttype, tval in tokens:
         # backreference
-        if ttype in (sre_parse.GROUPREF, sre_parse.GROUPREF_EXISTS):
+        if ttype in (_parser.GROUPREF, _parser.GROUPREF_EXISTS):
             raise ValueError("Backreferences are unsupported.")
 
         # look-around assertion
-        elif ttype in (sre_constants.ASSERT, sre_constants.ASSERT_NOT):
+        elif ttype in (_constants.ASSERT, _constants.ASSERT_NOT):
             raise ValueError("Look-Around assertion are unsupported.")
 
         # unicode word boundaries
-        elif ttype == sre_parse.AT:
-            if tval in (sre_constants.AT_BOUNDARY, sre_constants.AT_NON_BOUNDARY):
+        elif ttype == _parser.AT:
+            if tval in (_constants.AT_BOUNDARY, _constants.AT_NON_BOUNDARY):
                 raise ValueError("Unicode word boundaries are unsupported.")
 
-        elif ttype == sre_parse.BRANCH:
+        elif ttype == _parser.BRANCH:
             # tval is (None, branches)
             for branch in tval[1]:
                 _check_unsupported(branch)
 
-        # tval is (min, max, subpattern)
-        elif ttype == sre_parse.MAX_REPEAT:
-            _check_unsupported(tval[2])
+        else:
+            nested = tval if isinstance(tval, tuple) else (tval,)
+            for sub in nested:
+                if isinstance(sub, _parser.SubPattern):
+                    _check_unsupported(sub)
 
 
 def validate_regex_is_buildable(pattern: str) -> None:
@@ -357,9 +344,9 @@ def validate_regex_is_buildable(pattern: str) -> None:
     https://docs.rs/regex-automata/latest/regex_automata/dfa/trait.Automaton.html#method.universal_start_state
     """
     try:
-        parsed = sre_parse.parse(pattern)
+        parsed = _parser.parse(pattern)
 
-    except sre_constants.error as e:
+    except _constants.error as e:
         raise VLLMValidationError(f"Error parsing regex: {e}") from e
 
     try:

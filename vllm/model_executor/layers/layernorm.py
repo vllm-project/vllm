@@ -9,11 +9,14 @@ import torch.nn.functional as F
 # Import kernels
 import vllm.kernels  # noqa: F401
 from vllm import envs, ir
-from vllm.logger import init_logger
+from vllm.kernels.triton.fused_add_layer_norm import (
+    MAX_FUSED_LAYER_NORM_SIZE,
+    fused_add_layer_norm,
+)
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.determinism.batch_invariant import rms_norm_batch_invariant
-
-logger = init_logger(__name__)
+from vllm.model_executor.utils import set_weight_attrs
+from vllm.utils.torch_utils import direct_register_custom_op
 
 
 def poly_norm(
@@ -50,8 +53,9 @@ class RMSNorm(CustomOp):
         var_hidden_size: int | None = None,
         has_weight: bool = True,
         dtype: torch.dtype | None = None,
+        enforce_enable: bool = False,
     ) -> None:
-        super().__init__()
+        super().__init__(enforce_enable=enforce_enable)
 
         self.hidden_size = hidden_size
         self.variance_epsilon = eps
@@ -63,6 +67,9 @@ class RMSNorm(CustomOp):
         self.weight = torch.ones(hidden_size, dtype=weight_dtype)
         if self.has_weight:
             self.weight = nn.Parameter(self.weight)
+            # Dummy weights keep norms neutral: random ones would shrink every
+            # activation and skew data-dependent kernels (e.g. sparse top-k).
+            set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
 
         # When has_weight=False, pass weight=None so implementations that
         # support a weightless path can skip the per-channel multiply.
@@ -98,18 +105,29 @@ class RMSNorm(CustomOp):
         x: torch.Tensor,
         residual: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        pass_weight = self.pass_weight_add if residual is not None else self.pass_weight
+        weight = self.weight.data if pass_weight else None
         if envs.VLLM_BATCH_INVARIANT:
             assert self.variance_size_override is None, (
                 "Batch invariance is not supported for variance_size_override"
             )
-            pass_weight = (
-                self.pass_weight_add if residual is not None else self.pass_weight
-            )
             return rms_norm_batch_invariant(
-                x,
-                self.weight.data if pass_weight else None,
-                self.variance_epsilon,
-                residual=residual,
+                x, weight, self.variance_epsilon, residual=residual
+            )
+
+        # VLLM_COMPILE sets global IR priority to "native" for Inductor;
+        # eager enforce_enable callers (e.g. ViTs) invoke vllm_c directly.
+        if (
+            self._enforce_enable
+            and self.variance_size_override is None
+            and (weight is None or weight.dtype == x.dtype)
+        ):
+            if residual is None:
+                return ir.ops.rms_norm.impls["vllm_c"].impl_fn(
+                    x, weight, self.variance_epsilon
+                )
+            return ir.ops.fused_add_rms_norm.impls["vllm_c"].impl_fn(
+                x, residual, weight, self.variance_epsilon
             )
 
         return self.forward_native(x, residual)
@@ -154,6 +172,7 @@ class GemmaRMSNorm(CustomOp):
     ) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.zeros(hidden_size))
+        set_weight_attrs(self.weight, {"dummy_weight_value": 0.0})
         self.variance_epsilon = eps
 
     def forward_native(
@@ -215,8 +234,10 @@ class GemmaRMSNorm(CustomOp):
 class LayerNorm(CustomOp):
     """Standard (mean-centered) LayerNorm.
 
-    Drop-in for a bare `nn.LayerNorm` that dispatches to a fused XPU kernel
-    when one is available, and to the native implementation otherwise.
+    Drop-in for a bare `nn.LayerNorm` that supports optional fused LayerScale
+    and residual addition (`forward(x, residual=..., scale=...)`), dispatching
+    to a fused Triton kernel on CUDA/ROCm and to a fused XPU kernel when
+    available.
 
     Normalization runs in the wider of the input and parameter dtypes and the
     result is cast back to the input dtype, so `dtype=torch.float32` gives an
@@ -230,8 +251,9 @@ class LayerNorm(CustomOp):
         elementwise_affine: bool = True,
         bias: bool = True,
         dtype: torch.dtype | None = None,
+        enforce_enable: bool = False,
     ) -> None:
-        super().__init__()
+        super().__init__(enforce_enable=enforce_enable)
         self.normalized_shape = (hidden_size,)
         self.eps = eps
         weight_dtype = dtype or torch.get_default_dtype()
@@ -239,30 +261,66 @@ class LayerNorm(CustomOp):
         self.bias: nn.Parameter | None = None
         if elementwise_affine:
             self.weight = nn.Parameter(torch.ones(hidden_size, dtype=weight_dtype))
+            set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
             if bias:
                 self.bias = nn.Parameter(torch.zeros(hidden_size, dtype=weight_dtype))
+                set_weight_attrs(self.bias, {"dummy_weight_value": 0.0})
 
     def _compute_dtype(self, x: torch.Tensor) -> torch.dtype:
         if self.weight is None:
             return x.dtype
         return torch.promote_types(x.dtype, self.weight.dtype)
 
-    def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_native(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        scale: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if scale is not None:
+            x = x * scale
+        if residual is not None:
+            x = x + residual
+            residual = x
         compute_dtype = self._compute_dtype(x)
         if compute_dtype != x.dtype:
-            return F.layer_norm(
+            normed = F.layer_norm(
                 x.to(compute_dtype),
                 self.normalized_shape,
                 self.weight,
                 self.bias,
                 self.eps,
             ).type_as(x)
-        return F.layer_norm(x, self.normalized_shape, self.weight, self.bias, self.eps)
+        else:
+            normed = F.layer_norm(
+                x, self.normalized_shape, self.weight, self.bias, self.eps
+            )
+        if residual is None:
+            return normed
+        return normed, residual
 
-    def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
-        return self.forward_native(x)
+    def forward_cuda(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        scale: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if (
+            residual is not None
+            and not envs.VLLM_BATCH_INVARIANT
+            and self.normalized_shape[0] <= MAX_FUSED_LAYER_NORM_SIZE
+        ):
+            return fused_add_layer_norm(
+                x, residual, self.weight, self.bias, self.eps, scale=scale
+            )
+        return self.forward_native(x, residual, scale)
 
-    def forward_xpu(self, x: torch.Tensor) -> torch.Tensor:
+    def forward_xpu(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None = None,
+        scale: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         import vllm._xpu_ops  # noqa: F401 registers torch.ops.vllm.xpu_layer_norm
 
         if (
@@ -273,12 +331,19 @@ class LayerNorm(CustomOp):
             # takes the native path.
             or self._compute_dtype(x) != x.dtype
         ):
-            return self.forward_native(x)
+            return self.forward_native(x, residual, scale)
+        if scale is not None:
+            x = x * scale
+        if residual is not None:
+            x = x + residual
+            residual = x
         # empty_like preserves x's strides, but the kernel requires a
         # contiguous out (unlike x, which it can handle non-contiguous).
         out = torch.empty(x.shape, device=x.device, dtype=x.dtype)
         torch.ops.vllm.xpu_layer_norm(out, x, self.weight, self.bias, self.eps)
-        return out
+        if residual is None:
+            return out
+        return out, residual
 
     def extra_repr(self) -> str:
         return f"hidden_size={self.normalized_shape[0]}, eps={self.eps}"
@@ -328,6 +393,7 @@ class RMSNormGated(CustomOp):
         self.eps = eps
         self.activation = activation
         self.weight = nn.Parameter(torch.empty(hidden_size, **factory_kwargs))
+        set_weight_attrs(self.weight, {"dummy_weight_value": 1.0})
         self.register_parameter("bias", None)
         self.group_size = group_size
         self.norm_before_gate = norm_before_gate
@@ -350,13 +416,13 @@ class RMSNormGated(CustomOp):
         """Pure-PyTorch RMS normalization with optional gating.
 
         This static method contains the full native logic so that both
-        ``forward_native`` and ``MatcherRMSNormGated`` (used by the
+        `forward_native` and `MatcherRMSNormGated` (used by the
         compilation pattern matcher) can share the same implementation.
 
         If *z* is not None and *norm_before_gate* is True:
-            ``out = rms_norm(x) * act(z)``
+            `out = rms_norm(x) * act(z)`
         If *z* is not None and *norm_before_gate* is False:
-            ``out = rms_norm(x * act(z))``
+            `out = rms_norm(x * act(z))`
         """
         x = x.float()
         weight = weight.float()
@@ -404,22 +470,61 @@ class RMSNormGated(CustomOp):
     def forward_cuda(
         self, x: torch.Tensor, z: torch.Tensor | None = None
     ) -> torch.Tensor:
-        from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
-            rmsnorm_fn,
-        )
-
-        return rmsnorm_fn(
+        return torch.ops.vllm.fla_rms_norm_gated(
             x,
+            z,
             self.weight,
-            self.bias,
-            z=z,
-            eps=self.eps,
-            group_size=self.group_size,
-            norm_before_gate=self.norm_before_gate,
-            activation=self.activation,
+            self.eps,
+            self.group_size,
+            self.norm_before_gate,
+            self.activation,
         )
 
     def forward_xpu(
         self, x: torch.Tensor, z: torch.Tensor | None = None
     ) -> torch.Tensor:
         return self.forward_cuda(x, z)
+
+
+def _fla_rms_norm_gated(
+    x: torch.Tensor,
+    z: torch.Tensor | None,
+    weight: torch.Tensor,
+    eps: float,
+    group_size: int | None,
+    norm_before_gate: bool,
+    activation: str,
+) -> torch.Tensor:
+    from vllm.third_party.flash_linear_attention.ops.layernorm_guard import (
+        rmsnorm_fn,
+    )
+
+    return rmsnorm_fn(
+        x,
+        weight,
+        None,
+        z=z,
+        eps=eps,
+        group_size=group_size,
+        norm_before_gate=norm_before_gate,
+        activation=activation,
+    )
+
+
+def _fla_rms_norm_gated_fake(
+    x: torch.Tensor,
+    z: torch.Tensor | None,
+    weight: torch.Tensor,
+    eps: float,
+    group_size: int | None,
+    norm_before_gate: bool,
+    activation: str,
+) -> torch.Tensor:
+    return x.new_empty(x.shape)
+
+
+direct_register_custom_op(
+    op_name="fla_rms_norm_gated",
+    op_func=_fla_rms_norm_gated,
+    fake_impl=_fla_rms_norm_gated_fake,
+)

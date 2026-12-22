@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import hashlib
 import os
+import sys
+import tempfile
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +29,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-@dataclass
+@dataclass(slots=True)
 class MMMeta:
     mm_hash: str
     num_token: int
@@ -70,7 +73,7 @@ class ECExampleConnector(ECConnectorBase):
         """Start loading the cache from the connector into vLLM's encoder cache.
 
         This method loads the encoder cache based on metadata provided by the scheduler.
-        It is called before `_gather_mm_embeddings` for the EC Connector. For EC,
+        It is called before `gather_mm_embeddings` for the EC Connector. For EC,
         the `encoder_cache` and `mm_hash` are stored in `kwargs`.
 
         Args:
@@ -95,15 +98,26 @@ class ECExampleConnector(ECConnectorBase):
         device = current_platform.device_type
         if current_platform.is_cuda_alike():
             device = f"{device}:{current_platform.current_device()}"
+        use_proc_fd = sys.platform == "linux" and os.path.isdir("/proc/self/fd")
         # Load the EC for each mm data
         for mm_data in metadata.mm_datas:
             if mm_data.mm_hash in encoder_cache:
                 continue
-            filename = self._generate_filename_debug(mm_data.mm_hash)
+            filename = self._generate_filename_debug(
+                mm_data.mm_hash, create_folder=False
+            )
             with gpu_sync_allowed():
-                ec_cache = safetensors.torch.load_file(filename, device=device)[
-                    "ec_cache"
-                ]
+                fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(fd, "rb") as cache_file:
+                    if use_proc_fd:
+                        # Keep the fd alive while safetensors maps the opened file.
+                        fd_path = f"/proc/self/fd/{cache_file.fileno()}"
+                        ec_cache = safetensors.torch.load_file(fd_path, device=device)[
+                            "ec_cache"
+                        ]
+                    else:
+                        ec_cache = safetensors.torch.load(cache_file.read())["ec_cache"]
+                        ec_cache = ec_cache.to(device)
             encoder_cache[mm_data.mm_hash] = ec_cache
             logger.debug("Success load encoder cache for hash %s", mm_data.mm_hash)
 
@@ -123,27 +137,33 @@ class ECExampleConnector(ECConnectorBase):
         # Return if it is PD Instance
         if not self.is_producer:
             return
-        filename = self._generate_filename_debug(mm_hash)
+        try:
+            filename = self._generate_filename_debug(mm_hash)
+        except ValueError:
+            logger.warning("Skipping encoder cache save for unsafe mm_hash %r", mm_hash)
+            return
         ec_cache = encoder_cache[mm_hash]
         with gpu_sync_allowed():
             tensors = {"ec_cache": ec_cache.detach().cpu()}
-        safetensors.torch.save_file(tensors, filename)
+        # Publish by replacing the directory entry without opening it for writing.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(filename)) as tmpdir:
+            temporary_path = os.path.join(tmpdir, os.path.basename(filename))
+            safetensors.torch.save_file(tensors, temporary_path)
+            os.replace(temporary_path, filename)
         logger.debug("Save cache successful for mm_hash %s", mm_hash)
 
     def has_cache_item(
         self,
         identifier: str,
     ) -> bool:
-        """Check if cache exist externally for the media.
-
-        Args:
-            identifier (str): the identifier of the media.
-
-        Returns:
-            Bool indicate that media exists in cache or not
-
-        """
-        return self._found_match_for_mm_data(identifier)
+        """Return whether this connector can load the item from shared storage."""
+        try:
+            return self.is_consumer and self._found_match_for_mm_data(identifier)
+        except ValueError:
+            logger.warning(
+                "Skipping encoder cache lookup for unsafe mm_hash %r", identifier
+            )
+            return False
 
     def update_state_after_alloc(
         self,
@@ -152,11 +172,13 @@ class ECExampleConnector(ECConnectorBase):
     ) -> None:
         """Update ECConnector state after encoder cache allocation."""
         mm_hash = request.mm_features[index].identifier
-        # Only load cache if it is consumer and cache exists
-        if not self.is_consumer or not self.has_cache_item(mm_hash):
+        if not self.has_cache_item(mm_hash):
             return
         num_encoder_token = request.get_num_encoder_embeds(index)
         self._mm_datas_need_loads[mm_hash] = num_encoder_token
+
+    def cancel_pending_load(self, identifier: str) -> bool:
+        return self._mm_datas_need_loads.pop(identifier, None) is not None
 
     def build_connector_meta(
         self,
@@ -202,7 +224,7 @@ class ECExampleConnector(ECConnectorBase):
 
     def _found_match_for_mm_data(self, mm_hash) -> bool:
         """Check if the cache is hit for the request."""
-        filename = self._generate_filename_debug(mm_hash)
+        filename = self._generate_filename_debug(mm_hash, create_folder=False)
         return os.path.exists(filename)
 
     def _generate_foldername_debug(
@@ -214,16 +236,27 @@ class ECExampleConnector(ECConnectorBase):
         If `create_folder` is True (default) the directory is created
         recursively the first time it is needed.
         """
-        foldername = os.path.join(self._storage_path, mm_hash)
+        storage_root = os.path.realpath(self._storage_path)
+        digest = hashlib.sha256(mm_hash.encode("utf-8", "surrogatepass")).hexdigest()
+        cache_key = f"id-{digest}"
+        foldername = os.path.realpath(os.path.join(storage_root, cache_key))
+        if os.path.commonpath((storage_root, foldername)) != storage_root:
+            raise ValueError("Generated encoder-cache path escapes shared_storage_path")
         if create_folder:
             os.makedirs(foldername, exist_ok=True)
         return foldername
 
-    def _generate_filename_debug(self, mm_hash: str) -> str:
+    def _generate_filename_debug(
+        self,
+        mm_hash: str,
+        create_folder: bool = True,
+    ) -> str:
         """Return the full path of the safetensors file for this mm_hash.
-        Ensures the parent directory exists because
-        `_generate_foldername_debug` is called with its default
-        (`create_folder=True`).
+        If `create_folder` is True (default) the parent directory is created.
         """
-        foldername = self._generate_foldername_debug(mm_hash)  # <- folder auto-created
-        return os.path.join(foldername, "encoder_cache.safetensors")
+        foldername = self._generate_foldername_debug(mm_hash, create_folder)
+        # Use a new basename so old cache files are never reused.
+        path = os.path.join(foldername, "encoder_cache.v2.safetensors")
+        if os.path.islink(path):
+            raise ValueError("Encoder-cache file must not be a symlink")
+        return path
