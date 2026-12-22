@@ -66,13 +66,16 @@ def start_reload(model: torch.nn.Module) -> None:
 
 
 def finish_reload(
-    model: torch.nn.Module, model_config: ModelConfig, device: torch.device
+    model: torch.nn.Module,
+    model_config: ModelConfig,
+    device: torch.device,
+    allow_partial: bool = False,
 ) -> None:
     """Complete the weight update `start_reload` began."""
     global _weight_update_active
     _weight_update_active = False
     if reloads_directly(model):
-        finish_direct_reload(model, model_config, device)
+        finish_direct_reload(model, model_config, device, allow_partial)
     else:
         finalize_layerwise_reload(model, model_config)
     maybe_rewrap_lora(model)
