@@ -76,15 +76,12 @@ def _hadamard128(x):
     return x * 0.08838834764831845  # 1/sqrt(128)
 
 
-# Fused Hadamard-128 rotation and FP8 quantization of the index query: the kernel of
-# nvidia/ops/kpool_compress.py, storing the platform's FP8.
+# Fused Hadamard-128 rotation and FP8 quantization of the index query.
 
 
 @triton.jit
 def _fwht_stage(x, N: tl.constexpr, GROUPS: tl.constexpr, STRIDE: tl.constexpr):
-    # One FWHT butterfly stage on a flat tensor of N = GROUPS*2*STRIDE elems;
-    # same construction as _hadamard128_stage but with a parametric N so it can
-    # process BLOCK_R rows at once.
+    # One FWHT butterfly stage on a flat tensor of N = GROUPS*2*STRIDE elems.
     x3 = tl.reshape(x, (GROUPS, 2, STRIDE))
     x3 = tl.trans(x3, 0, 2, 1)
     a, b = tl.split(x3)
@@ -116,9 +113,7 @@ def _fwht_quant_kernel(
         q_ptr + rows[:, None] * 128 + offs[None, :], mask=rmask[:, None], other=0.0
     ).to(tl.float32)
 
-    # Flatten so each row's 128 lanes stay contiguous: every stage's
-    # (GROUPS, 2, STRIDE) tiling has 2*STRIDE dividing 128, so pairs never
-    # straddle a row boundary. GROUPS of each stage scales by BLOCK_R.
+    # Flatten so each row's 128 lanes stay contiguous (2*STRIDE divides 128).
     N: tl.constexpr = BLOCK_R * 128
     x = tl.reshape(x, (N,))
     x = _fwht_stage(x, N, BLOCK_R * 64, 1)
