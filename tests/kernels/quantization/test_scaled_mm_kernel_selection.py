@@ -636,6 +636,108 @@ def test_register_oot_linear_kernel(platform_mock):
     )
 
 
+@pytest.mark.parametrize(
+    ("prepend", "backend", "expected_auto", "expected_emulation"),
+    [
+        (False, None, "base", "base"),
+        (True, None, "sub", "base"),
+        (False, "emulation", "base", "base"),
+        (True, "emulation", "sub", "sub"),
+    ],
+)
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_register_linear_kernel_prepend_and_backend(
+    platform_mock,
+    monkeypatch,
+    prepend,
+    backend,
+    expected_auto,
+    expected_emulation,
+):
+    """Subclass registration requires both `prepend=True` and `backend=...`
+    to beat its base class under both `auto` and explicit `--linear-backend`."""
+    from vllm.model_executor.kernels import linear as linear_mod
+
+    class BaseKernel(OOTInt8LinearKernel):
+        pass
+
+    class SubKernel(BaseKernel):
+        pass
+
+    expected_cls = {"base": BaseKernel, "sub": SubKernel}
+    platform_mock._enum = PlatformEnum.OOT
+    monkeypatch.setitem(
+        linear_mod._POSSIBLE_INT8_KERNELS, PlatformEnum.OOT, [BaseKernel]
+    )
+    monkeypatch.setitem(
+        linear_mod._LINEAR_BACKEND_KERNEL_MAP,
+        "emulation",
+        {*linear_mod._LINEAR_BACKEND_KERNEL_MAP["emulation"], BaseKernel},
+    )
+
+    register_linear_kernel(
+        SubKernel, PlatformEnum.OOT, "int8", prepend=prepend, backend=backend
+    )
+
+    for linear_backend, expected_key in (
+        ("auto", expected_auto),
+        ("emulation", expected_emulation),
+    ):
+        cfg = VllmConfig(kernel_config=KernelConfig(linear_backend=linear_backend))
+        with set_current_vllm_config(cfg):
+            kernel = init_int8_linear_kernel(True, True, True, "module")
+        assert type(kernel) is expected_cls[expected_key]
+
+
+def test_register_linear_kernel_validation_and_idempotency(monkeypatch):
+    """Invalid inputs fail atomically; valid prepends are LIFO and idempotent."""
+    from vllm.model_executor.kernels import linear as linear_mod
+
+    class BaseKernel(OOTInt8LinearKernel):
+        pass
+
+    class FirstKernel(OOTInt8LinearKernel):
+        pass
+
+    class SecondKernel(OOTInt8LinearKernel):
+        pass
+
+    candidates = [BaseKernel]
+    emulation_set = {BaseKernel}
+    cutlass_set: set[type] = set()
+    monkeypatch.setitem(linear_mod._POSSIBLE_INT8_KERNELS, PlatformEnum.OOT, candidates)
+    monkeypatch.setitem(
+        linear_mod._LINEAR_BACKEND_KERNEL_MAP, "emulation", emulation_set
+    )
+    monkeypatch.setitem(linear_mod._LINEAR_BACKEND_KERNEL_MAP, "cutlass", cutlass_set)
+
+    for bad_backend in ("auto", "nonexistent_backend", []):
+        with pytest.raises(ValueError):
+            register_linear_kernel(
+                FirstKernel,
+                PlatformEnum.OOT,
+                "int8",
+                prepend=True,
+                backend=bad_backend,
+            )
+        assert candidates == [BaseKernel]
+        assert emulation_set == {BaseKernel}
+        assert cutlass_set == set()
+
+    register_linear_kernel(
+        FirstKernel,
+        PlatformEnum.OOT,
+        "int8",
+        prepend=True,
+        backend=("emulation", "cutlass"),
+    )
+    register_linear_kernel(SecondKernel, PlatformEnum.OOT, "int8", prepend=True)
+    register_linear_kernel(FirstKernel, PlatformEnum.OOT, "int8", prepend=True)
+
+    assert candidates == [SecondKernel, FirstKernel, BaseKernel]
+    assert FirstKernel in emulation_set and FirstKernel in cutlass_set
+
+
 class OOTFp8BlockLinearKernel(Fp8BlockLinearKernel):
     @classmethod
     def is_supported(
