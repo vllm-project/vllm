@@ -571,6 +571,9 @@ class Mistral5Model(nn.Module):
             fuse_wide_ar = warmup_fused_allreduce_wide_residual(
                 hidden_size=config.hidden_size,
                 num_streams=self.num_residual_streams,
+                stream_dtype=torch.float32
+                if self.residual_in_fp32
+                else vllm_config.model_config.dtype,
                 has_mxfp8=vllm_config.quant_config is not None,
             )
 
