@@ -600,10 +600,12 @@ def test_d_node_request_finished_delays_block_free():
     FakeNixlWrapper,
 )
 def test_d_node_releases_blocks_without_transfer_flags(dist_init):
-    """D-node releases held blocks after the TTL even if kv_transfer_params
-    has neither do_remote_prefill nor do_remote_decode."""
+    """D-node holds blocks until the TTL and then releases them, even if
+    kv_transfer_params has neither do_remote_prefill nor do_remote_decode."""
+    ttl = 60
     vllm_config = create_vllm_config(
-        kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG | {"decoder_kv_blocks_ttl": 0},
+        kv_connector_extra_config=BIDIR_KV_EXTRA_CONFIG
+        | {"decoder_kv_blocks_ttl": ttl},
     )
     scheduler = create_scheduler(vllm_config)
     connector, _ = _make_connector_with_fake_worker(do_handshake=False)
@@ -619,6 +621,14 @@ def test_d_node_releases_blocks_without_transfer_flags(dist_init):
     so = scheduler.schedule()
     _do_load_kv(connector, so.kv_connector_metadata)
     done_sending, _ = connector.get_finished(finished_req_ids=set())
+    assert not done_sending
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    assert manager.req_to_blocks[req.request_id]
+
+    with patch("time.perf_counter", return_value=time.perf_counter() + ttl):
+        so = scheduler.schedule()
+        _do_load_kv(connector, so.kv_connector_metadata)
+        done_sending, _ = connector.get_finished(finished_req_ids=set())
     scheduler.update_from_output(
         so, create_model_runner_output(reqs=[], finished_sending=done_sending)
     )
