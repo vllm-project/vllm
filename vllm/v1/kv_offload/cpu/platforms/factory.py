@@ -19,6 +19,7 @@ class UnsupportedRuntime(DeviceRuntime):
         device_to_cpu: bool,
         host_memory_is_pinned: bool,
         page_sizes: Sequence[int],
+        canonical_layout: bool = False,
     ) -> CopyEngine:
         raise RuntimeError(
             f"CPU offloading is not implemented for {current_platform.device_name}"
