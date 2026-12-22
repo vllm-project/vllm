@@ -135,3 +135,27 @@ def test_colmodernvbert_device_normalize(
         name_0="cpu_normalize",
         name_1="device_normalize",
     )
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_colmodernvbert_scoped_normalize_kwargs(
+    colmodernvbert_model, image_assets, flag
+):
+    """Normalization flags in `images_kwargs` must not make the HF processor
+    normalize pixels that the vision tower normalizes again."""
+    inputs = colmodernvbert_model.get_inputs(
+        [""],
+        images=[image_assets[0].pil_image],
+    )
+    images_kwargs = {"do_rescale": flag, "do_normalize": flag}
+    scoped_inputs = [
+        {**prompt, "mm_processor_kwargs": {"images_kwargs": images_kwargs}}
+        for prompt in inputs
+    ]
+
+    check_embeddings_close(
+        embeddings_0_lst=colmodernvbert_model.token_embed(inputs)[0].tolist(),
+        embeddings_1_lst=colmodernvbert_model.token_embed(scoped_inputs)[0].tolist(),
+        name_0="default",
+        name_1="scoped_kwargs",
+    )
