@@ -188,10 +188,11 @@ class MLAFuser(StackedFuser):
             if q_b_proj is None:
                 return None
             claimed_linears |= {q_a_proj.target, q_b_proj.target}
-            # A DSA indexer is the non-linear consumer of the query latent.
+            # A DSA indexer is the non-linear consumer of the query latent, either as it
+            # leaves its norm or as `q_b_proj` reads it, e.g. scaled.
             indexers = [
                 node
-                for node in q_a_layernorm.users
+                for node in q_a_layernorm.users | q_b_proj.args[0].users
                 if node.op == "call_module" and not is_linear(node, module)
             ]
             if len(indexers) > 1:

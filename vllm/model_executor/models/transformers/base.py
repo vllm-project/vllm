@@ -861,51 +861,26 @@ class Base(
             if any(arch_configs[i].is_deepseek_mla for i in full_layers):
                 model_arch_config.is_deepseek_mla = False
         layer_types = getattr(text_config, "layer_types", None)
-        if full_layers and self.model_config.use_mla:
-            if self.vllm_config.kv_transfer_config is not None:
-                raise ValueError(
-                    "KV connectors aren't supported for an MLA model whose layers "
-                    f"{full_layers} use full attention."
-                )
-            if layer_types and "indexed_attention" in layer_types:
-                raise ValueError(
-                    "Sparse attention isn't supported for an MLA model whose layers "
-                    f"{full_layers} use full attention."
-                )
-
-        # index_topk indicates that this is a DeepSeek Sparse Attention (DSA) model
-        if (index_topk := getattr(text_config, "index_topk", None)) is not None:
-            from vllm.model_executor.models.transformers.dsa import (
-                TOPK_SELECTOR_ATTR,
-                TopkSelector,
-            )
-            from vllm.platforms import current_platform
-            from vllm.v1.attention.backends.mla.index_group import (
-                SparseMLAIndexGroupBuilder,
-                get_sparse_mla_index_group_max_rows,
-            )
-
-            if any(c is not MLAAttention for c in attn_classes.values()):
-                raise ValueError(
-                    "DeepSeek Sparse Attention requires every attention layer to fuse "
-                    "as MLA, but `MLAFuser` did not."
-                )
-            # Written by each indexer and read by every sparse MLA layer after it
-            topk_indices_buffer = torch.empty(
-                self.vllm_config.scheduler_config.max_num_batched_tokens,
-                index_topk,
-                dtype=torch.int32,
-                device=current_platform.device_type,
-            )
-            index_group_builder = SparseMLAIndexGroupBuilder(
-                topk_indices_buffer,
-                get_sparse_mla_index_group_max_rows(self.vllm_config),
+        if (
+            full_layers
+            and self.model_config.use_mla
+            and self.vllm_config.kv_transfer_config is not None
+        ):
+            raise ValueError(
+                "KV connectors aren't supported for an MLA model whose layers "
+                f"{full_layers} use full attention."
             )
 
         logits_soft_cap = getattr(text_config, "attn_logit_softcapping", None)
 
-        seen_indexer = False
-        for i, attn_cls in attn_classes.items():
+        def is_indexed(i: int) -> bool:
+            return bool(layer_types) and layer_types[i] == "indexed_attention"
+
+        # Shared by the DeepSeek Sparse Attention (DSA) layers
+        topk_buffers = None
+        # DSA layers come last, as they may set their KV cache dtype for the whole model
+        for i in sorted(attn_classes, key=is_indexed):
+            attn_cls = attn_classes[i]
             attn_prefix, attn_fuser = self.attention_fusers[i]
             attn_module = self.get_submodule(attn_prefix)
             arch_config = arch_configs[i]
@@ -948,39 +923,51 @@ class Base(
                     kv_b_proj=attn_module.get_submodule(mla_fuser.kv_b_proj_name),
                     sliding_window=sliding_window,
                 )
-                if index_topk is not None:
+                if is_indexed(i):
+                    from vllm.model_executor.models.transformers.dsa import (
+                        TopkBuffers,
+                        TopkSelector,
+                    )
+
                     # Layers without an indexer reuse the previous indexer's top-k
                     indexer = None
                     if (indexer_name := mla_fuser.indexer_name) is not None:
                         hf_indexer = attn_module.get_submodule(indexer_name)
-                        if not hasattr(hf_indexer, TOPK_SELECTOR_ATTR):
+                        if (selector := getattr(hf_indexer, "selector", None)) is None:
                             raise ValueError(
-                                f"{type(hf_indexer).__name__} has no "
-                                f"`{TOPK_SELECTOR_ATTR}` for vLLM to replace. It "
-                                "may need a newer version of Transformers."
+                                f"{type(hf_indexer).__name__} has no `selector` for "
+                                "vLLM to replace. It may need a newer version of "
+                                "Transformers."
                             )
-                        selector_prefix = f"{attn_prefix}.{indexer_name}"
-                        selector_prefix += f".{TOPK_SELECTOR_ATTR}"
-                        topk_selector = TopkSelector(
+                        if topk_buffers is None:
+                            topk_buffers = TopkBuffers(
+                                self.vllm_config, text_config, selector
+                            )
+                        indexer = hf_indexer.selector = TopkSelector(
+                            selector,
                             self.vllm_config,
                             text_config,
-                            topk_indices_buffer,
-                            prefix=maybe_prefix(prefix, selector_prefix),
+                            topk_buffers,
+                            prefix=maybe_prefix(
+                                prefix, f"{attn_prefix}.{indexer_name}.selector"
+                            ),
                         )
-                        setattr(hf_indexer, TOPK_SELECTOR_ATTR, topk_selector)
-                        indexer = topk_selector.sparse_attn_indexer
-                        seen_indexer = True
-                    if not seen_indexer:
+                    if topk_buffers is None:
                         raise ValueError(
-                            f"Layer {i} ({attn_prefix}) has no indexer before it to "
-                            "provide its top-k, but `index_topk` is set. The "
-                            "Transformers model may not implement DSA."
+                            f"Layer {i} ({attn_prefix}) is an `indexed_attention` "
+                            "layer, but `MLAFuser` found no indexer in it or before it "
+                            "on this pipeline rank to provide its top-k."
                         )
                     kwargs.update(
                         use_sparse=True,
                         indexer=indexer,
-                        topk_indices_buffer=topk_indices_buffer,
-                        index_group_builder=index_group_builder,
+                        topk_indices_buffer=topk_buffers.attention_input,
+                        index_group_builder=topk_buffers.index_group_builder,
+                    )
+                elif mla_fuser.indexer_name is not None:
+                    raise ValueError(
+                        f"Layer {i} ({attn_prefix}) has a DSA indexer, but the config "
+                        "doesn't list it as `indexed_attention` in `layer_types`."
                     )
             else:
                 kwargs.update(
@@ -1037,6 +1024,12 @@ class Base(
         attn_prefix, attn_fuser = self.attention_fusers[layer_idx]
         if any(isinstance(fuser, MLAFuser) for fuser in self.fusers[attn_prefix]):
             return MLAAttention
+        if layer_type == "indexed_attention":
+            raise ValueError(
+                f"Layer {layer_idx} uses `{layer_type}`, which the Transformers "
+                "modeling backend only supports with MLA, but "
+                f"{attn_fuser.source_cls} did not fuse as MLA."
+            )
         arch_config = self.model_config.model_arch_config[layer_idx]
         if self.model_config.use_mla and arch_config.is_deepseek_mla:
             logger.warning_once(

@@ -551,6 +551,14 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             if kv_cache_spec.dtype == torch.uint8
             else kv_cache_spec.dtype
         )
+        index_kpool = int(getattr(hf_config, "index_kpool", 1) or 1)
+        # Without pooling the buffer is exactly as wide as the longest selection, which
+        # is more than `index_topk` if the layers also attend a sliding window
+        index_topk = (
+            topk_indices_buffer.shape[1]
+            if index_kpool == 1
+            else int(hf_config.index_topk)
+        )
         hisparse = vllm_config.attention_config.hisparse_config is not None
         make_state = functools.partial(
             _SM90State,
@@ -562,8 +570,8 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
             kv_lora_rank=impl.kv_lora_rank,
             qk_rope_head_dim=impl.qk_rope_head_dim,
             sm_scale=impl.scale,
-            index_topk=int(hf_config.index_topk),
-            index_kpool=int(getattr(hf_config, "index_kpool", 1) or 1),
+            index_topk=index_topk,
+            index_kpool=index_kpool,
         )
         self.state = make_state()
         self.prefill_state = (
@@ -617,7 +625,8 @@ class FlashInferMLASparseSM90Builder(FlashInferMLASparseMetadataBuilder):
         everything (valid == context); longer contexts keep the top
         `index_topk` pool-expanded tokens plus the trailing incomplete
         pool (valid == `index_topk + context % index_kpool`). Both match
-        the count of non -1 entries the convert kernel produces.
+        the count of non -1 entries the convert kernel produces. The state's
+        `index_topk` includes the sliding window of layers which have one.
 
         With `seq_lens_cpu_upper_bound` (optimistic under async spec
         decode) returns sync-free upper bounds, which the plan clamps on

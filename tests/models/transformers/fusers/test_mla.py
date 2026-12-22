@@ -151,6 +151,23 @@ def test_interface_without_rope():
     assert self_attn.forward.call_args.args[2].shape == (3, 1, 0)
 
 
+@pytest.mark.parametrize("model_type", ["deepseek_v32", "axk2", "dots3_note_text"])
+def test_discovers_dsa_indexer(model_type: str):
+    """`q_b_proj` reads the query latent like the indexer (DeepSeek-V3.2), after a cat
+    (A.X-K2), or both read it scaled (Dots3 Note)."""
+    from transformers import AutoConfig, AutoModel
+
+    try:
+        config = AutoConfig.for_model(model_type, num_hidden_layers=1)
+    except ValueError:
+        pytest.skip(f"The installed transformers has no {model_type!r} model")
+    with torch.device("meta"):
+        attn = AutoModel.from_config(config).layers[0].self_attn
+    fuser = MLAFuser.match(trace(attn), attn)
+    assert isinstance(fuser, MLAFuser)
+    assert fuser.indexer_name == "indexer"
+
+
 class _Norm(nn.Module):
     """A real RMSNorm computation: `match` verifies chain norms via `RMSNormFuser`."""
 

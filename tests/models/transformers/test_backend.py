@@ -11,6 +11,7 @@ from collections.abc import Container
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -52,7 +53,7 @@ from vllm.model_executor.model_loader.reload import (
     start_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.transformers import base, causal
+from vllm.model_executor.models.transformers import base, causal, dsa
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
@@ -80,11 +81,13 @@ from vllm.model_executor.parameter import (
     PerTensorScaleParameter,
     RowvLLMParameter,
 )
+from vllm.models.kimi_k3.common.dsa_cache import KimiK3IndexerMetadataBuilder
 from vllm.platforms import current_platform
 from vllm.transformers_utils.model_arch_config_convertor import (
     ModelArchConfigConvertorBase,
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm.v1.worker.utils import AttentionGroup
 
 from ...conftest import HfRunner, VllmRunner
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
@@ -439,13 +442,13 @@ def test_mla(vllm_runner: type[VllmRunner], example_prompts: list[str]) -> None:
 
 @pytest.fixture(scope="module")
 def tiny_dsa_path(tmp_path_factory) -> str:
-    """A random GLM-MoE-DSA with GLM-5's attention geometry, which the sparse MLA
-    kernels need, and an `index_topk` small enough for prompts to exceed it."""
+    """A random GLM-MoE-DSA with GLM-5's attention geometry and `index_topk`, which the
+    SM120 sparse MLA kernel needs."""
     from transformers import AutoTokenizer, GlmMoeDsaConfig
     from transformers.models.glm_moe_dsa import modeling_glm_moe_dsa
 
-    if not hasattr(modeling_glm_moe_dsa, "GlmMoeDsaIndexerTopkSelector"):
-        pytest.skip("Transformers has no DSA indexer `topk_selector`")
+    if not hasattr(modeling_glm_moe_dsa, "GlmMoeDsaIndexerSelector"):
+        pytest.skip("Transformers has no DSA indexer `selector`")
 
     tokenizer = AutoTokenizer.from_pretrained("hf-internal-testing/llama-tokenizer")
     config = GlmMoeDsaConfig(
@@ -458,7 +461,7 @@ def tiny_dsa_path(tmp_path_factory) -> str:
         num_experts_per_tok=2,
         first_k_dense_replace=1,
         q_lora_rank=256,
-        index_topk=128,
+        index_topk=2048,
         # HF always interleaves the indexer RoPE, native only if GLM-5 says so
         indexer_rope_interleave=True,
         # Native only creates `e_score_correction_bias` for `noaux_tc`, like GLM-5
@@ -489,13 +492,13 @@ def test_dsa(
     from vllm.model_executor.layers.attention import MLAAttention
     from vllm.model_executor.models.transformers.dsa import TopkSelector
 
-    # About 1000 tokens, so the indexer keeps only one key in eight
+    # About 8000 tokens, so the indexer keeps only one key in four
     rotations = [example_prompts[i:] + example_prompts[:i] for i in range(4)]
-    prompts = [" ".join(rotation * 6) for rotation in rotations]
+    prompts = [" ".join(rotation * 48) for rotation in rotations]
     args = (prompts, 32, 5)
     # Sparse MLA backends only support 64-token blocks
     kwargs: dict[str, Any] = {
-        "max_model_len": 2048,
+        "max_model_len": 16384,
         "enforce_eager": True,
         "block_size": 64,
     }
@@ -519,6 +522,104 @@ def test_dsa(
         name_0="native",
         name_1="transformers",
     )
+
+
+def test_dsa_follows_layer_types(monkeypatch):
+    """Only `indexed_attention` layers are sparse. The ones without an indexer read the
+    top-k of the indexer before them, and the others keep the requested cache dtype."""
+    cache_config = SimpleNamespace(cache_dtype="auto")
+
+    class FakeMLAAttention(SimpleNamespace):
+        def __init__(self, use_sparse=False, **kwargs):
+            super().__init__(use_sparse=use_sparse, **kwargs)
+            self.kv_cache_dtype = cache_config.cache_dtype
+            if use_sparse:
+                cache_config.cache_dtype = "fp8_ds_mla"
+
+    dims = dict(
+        kv_lora_rank=8, qk_nope_head_dim=4, qk_rope_head_dim=4, v_head_dim=8, kv_b=None
+    )
+    modules = {}
+    for name in ("full", "dense", "shared"):
+        indexer = SimpleNamespace(selector="hf")
+        modules[name] = module = SimpleNamespace(**dims, indexer=indexer)
+        module.get_submodule = partial(getattr, module)
+    fuser = partial(MLAFuser, "", "q_proj", None, None, None, "", "", "kv_b", None)
+    text_config = SimpleNamespace(
+        layer_types=["indexed_attention", "full_attention", "indexed_attention"]
+    )
+    stub = SimpleNamespace(
+        text_config=text_config,
+        attention_fusers={
+            i: (name, SimpleNamespace(scale=lambda _: 1.0))
+            for i, name in enumerate(modules)
+        },
+        fusers={
+            "full": [fuser(indexer_name="indexer")],
+            "dense": [fuser()],
+            "shared": [fuser()],
+        },
+        get_submodule=modules.__getitem__,
+        model_config=MagicMock(),
+        parallel_config=None,
+        cache_config=cache_config,
+        quant_config=None,
+        vllm_config=None,
+        _get_attn_cls=lambda layer_idx: FakeMLAAttention,
+        _pp_indices=lambda: (0, 3),
+    )
+    buffers = SimpleNamespace(attention_input="buffer", index_group_builder=None)
+    monkeypatch.setattr(base, "MLAAttention", FakeMLAAttention)
+    monkeypatch.setattr(dsa, "TopkBuffers", lambda *args: buffers)
+    monkeypatch.setattr(dsa, "TopkSelector", lambda *args, **kwargs: "vllm")
+    Base._create_attention_instances(stub)
+
+    full, dense, shared = (module.attn for module in modules.values())
+    assert [full.use_sparse, dense.use_sparse, shared.use_sparse] == [True, False, True]
+    assert (full.indexer, shared.indexer) == ("vllm", None)
+    assert full.topk_indices_buffer == shared.topk_indices_buffer == "buffer"
+    assert [m.indexer.selector for m in modules.values()] == ["vllm", "hf", "hf"]
+    assert dense.kv_cache_dtype == "auto"
+
+    # Not sparse by its type, but it would drop what its indexer selects
+    stub.fusers["dense"] = [fuser(indexer_name="indexer")]
+    with pytest.raises(ValueError, match="has a DSA indexer"):
+        Base._create_attention_instances(stub)
+
+
+def test_dsa_keys_split_packed_blocks():
+    """The indexer kernels read 64-token blocks, other layers may need larger ones."""
+    cache = object.__new__(dsa.IndexerCache)
+    cache.cache_config = SimpleNamespace(block_size=256)
+    cache.head_dim, cache.dtype = 132, torch.uint8
+    group = SimpleNamespace(
+        kernel_block_size=64,
+        kv_cache_spec=cache.get_kv_cache_config(None).spec,
+        backend=cache.get_attn_backend(),
+    )
+    # Other layers' pages fill the rest of each block
+    kv_cache = torch.arange(3 * 512).repeat_interleave(132).view(3, 1, 512, 132)
+    kv_cache = kv_cache[:, :, :256]
+    pages = AttentionGroup.map_kv_cache_to_kernel_blocks(group, kv_cache)
+    assert group.kernel_block_stride == 8
+    assert torch.equal(pages[8:12].flatten(0, 2), kv_cache[1].flatten(0, 1))
+    assert group.backend.get_builder_cls() is KimiK3IndexerMetadataBuilder
+
+
+def test_dsa_appends_window(monkeypatch):
+    """The sparse MLA layers read the top-k followed by the window. The slots for keys
+    before the start of the request stay unused."""
+    metadata = SimpleNamespace(positions=torch.tensor([0, 2, 9]))
+    context = SimpleNamespace(attn_metadata={"k_cache": metadata})
+    monkeypatch.setattr(dsa, "get_forward_context", lambda: context)
+    topk_indices = torch.tensor([[-1, -1], [-1, -1], [4, 0]], dtype=torch.int32)
+    out = torch.empty(3, 6, dtype=torch.int32)
+    dsa.append_window(topk_indices, out, "k_cache")
+    assert out.tolist() == [
+        [-1, -1, 0, -1, -1, -1],
+        [-1, -1, 2, 1, 0, -1],
+        [4, 0, 9, 8, 7, 6],
+    ]
 
 
 @multi_gpu_test(num_gpus=2)
@@ -1057,6 +1158,18 @@ def test_attention_dispatch_is_required():
         Base._get_attn_cls(model, 0)
 
 
+def test_indexed_attention_without_mla_is_rejected():
+    """Full attention would be silently wrong past the top-k."""
+    model = SimpleNamespace(
+        text_config=SimpleNamespace(layer_types=["indexed_attention"]),
+        attention_fusers={0: ("attn", SimpleNamespace(source_cls="Attention"))},
+        fusers={"attn": []},
+        _is_bidirectional=False,
+    )
+    with pytest.raises(ValueError, match="only supports with MLA"):
+        Base._get_attn_cls(model, 0)
+
+
 class RecordedAttention(Attention):
     """Records what the backend builds it with."""
 
@@ -1071,6 +1184,7 @@ class RecordedMLAAttention(MLAAttention):
     def __init__(self, **kwargs):
         nn.Module.__init__(self)
         self.v_head_dim = kwargs["v_head_dim"]
+        self.use_sparse = False
 
     def forward(self, q, kv_c_normed, k_pe, output_shape=None, *args, **kwargs):
         self.latent_shape = kv_c_normed.shape
@@ -1151,9 +1265,7 @@ def test_attention_class_is_chosen_per_layer(
             assert attention.attn.kwargs["num_kv_heads"] == 4
 
 
-@pytest.mark.parametrize(
-    "feature", ["Decode context parallelism", "KV connectors", "Sparse attention"]
-)
+@pytest.mark.parametrize("feature", ["Decode context parallelism", "KV connectors"])
 def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
     """These could be silently wrong for a model with both kinds of layers."""
     monkeypatch.setattr(base, "Attention", RecordedAttention)
@@ -1161,8 +1273,6 @@ def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
     backend = build_mla_backend([512, 1024, 512, 1024])
     if feature == "KV connectors":
         backend.vllm_config.kv_transfer_config = KVTransferConfig()
-    elif feature == "Sparse attention":
-        backend.text_config.layer_types = ["indexed_attention"] * NUM_LAYERS
     else:
         backend.parallel_config.decode_context_parallel_size = 2
 
