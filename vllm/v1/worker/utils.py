@@ -542,18 +542,22 @@ def select_common_block_size(
     backends: list[type[AttentionBackend]],
     kv_cache_specs: Sequence[KVCacheSpec | None] | None = None,
     layer_names: Sequence[list[str]] | None = None,
+    require_divisible: bool = True,
 ) -> int:
-    """Select a block size that is supported by all backends and is a factor of
-    kv_manager_block_size.
+    """Select a block size that is supported by all backends.
 
     If kv_manager_block_size is supported by all backends, return it directly.
-    Otherwise, return the max supported size.
+    Otherwise, return the max supported size dividing kv_manager_block_size
+    (or up to kv_manager_block_size when require_divisible is False).
 
     Args:
         kv_manager_block_size: Block size of KV cache.
         backends: List of attention backend classes.
         kv_cache_specs: Per-backend cache specs for spec-specific constraints.
         layer_names: Per-backend layer names for layer-specific constraints.
+        require_divisible: When True, fallback candidates must divide
+            kv_manager_block_size. Set False when replacing the block size
+            rather than subdividing existing blocks.
 
     Returns:
         The selected block size.
@@ -582,7 +586,12 @@ def select_common_block_size(
         size
         for sizes in supported_sizes
         for size in sizes
-        if isinstance(size, int) and kv_manager_block_size % size == 0
+        if isinstance(size, int)
+        and (
+            kv_manager_block_size % size == 0
+            if require_divisible
+            else size <= kv_manager_block_size
+        )
     }
 
     for size in sorted(candidates, reverse=True):
