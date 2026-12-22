@@ -405,7 +405,7 @@ def test_deepgemm_prefix_sum_leaves_unused_capacity_untouched(n, k):
             assert torch.all(output[[0, 128]] != 91)
 
 
-def run_single_case(m, n, k, topk, num_experts, block_size):
+def run_single_case(m, n, k, topk, num_experts, block_size, *, provide_a1_scale=True):
     """Run one (M,N,K) configuration on a single GPU and assert DeepGEMM ==
     Triton baseline within tolerance.
     """
@@ -414,7 +414,9 @@ def run_single_case(m, n, k, topk, num_experts, block_size):
         .clamp_min_(-1)
         .clamp_max_(1)
     )
-    _, a1_scale = per_token_group_quant_fp8(tokens_bf16, block_size[1])
+    a1_scale = None
+    if provide_a1_scale:
+        _, a1_scale = per_token_group_quant_fp8(tokens_bf16, block_size[1])
 
     # expert weight tensors
     w1, w2, w1_s, w2_s = make_block_quant_fp8_weights(num_experts, n, k, block_size)
@@ -468,6 +470,29 @@ def run_single_case(m, n, k, topk, num_experts, block_size):
     )
     diff = calc_diff(out_deepgemm, out_triton)
     assert diff < 0.001, f"Diff exceeded 1%: {diff}"
+
+
+def test_deepgemm_deferred_input_quant(workspace_init):
+    from unittest.mock import patch
+
+    import vllm.model_executor.layers.fused_moe.deep_gemm_utils as dg
+    from vllm.platforms import current_platform
+    from vllm.utils.deep_gemm import is_deep_gemm_e8m0_used
+
+    if not (
+        current_platform.is_device_capability_family(100) and is_deep_gemm_e8m0_used()
+    ):
+        pytest.skip("Requires SM10.x with DeepGEMM E8M0")
+
+    torch.manual_seed(0)
+    with patch.object(dg, "ep_scatter", wraps=dg.ep_scatter) as scatter:
+        run_single_case(128, 1024, 512, 2, 8, BLOCK_SIZE, provide_a1_scale=False)
+
+    scatter.assert_called_once()
+    kwargs = scatter.call_args.kwargs
+    assert kwargs["recv_x"].dtype == torch.bfloat16
+    assert kwargs["recv_x_scale"] is None
+    assert kwargs["pack_fp32_ue8m0"]
 
 
 @pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires deep_gemm kernels")
