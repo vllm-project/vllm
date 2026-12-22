@@ -25,7 +25,7 @@ use crate::protocol::dtype::ModelDtype;
 use crate::protocol::handshake::EngineCoreReadyResponse;
 use crate::protocol::lora::LoraRequest;
 use crate::protocol::request::EngineCoreRequest;
-use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel};
+use crate::protocol::utility::{CheckpointState, PauseMode, SleepLevel, WeightUpdateState};
 use crate::runtime::{BackgroundShutdownRuntime, build_zmq_runtime};
 use crate::transport::{self, ConnectedEngine};
 
@@ -1045,15 +1045,24 @@ impl EngineCoreClient {
         Ok(())
     }
 
-    /// Finish the current weight update.
-    pub async fn finish_weight_update(&self) -> Result<()> {
-        self.collective_rpc(
-            "finish_weight_update",
-            None,
-            Vec::<JsonValue>::new(),
-            BTreeMap::<String, JsonValue>::new(),
-        )
-        .await?;
+    /// Finish the current weight update on every engine and, once all have
+    /// finished, commit `weight_version`, if given, on each. Repeating a
+    /// successful finish of this version does nothing.
+    pub async fn finish_weight_update(&self, weight_version: Option<&str>) -> Result<()> {
+        // Fails if any engine fails, so no engine commits a version another
+        // one did not finish.
+        self.inner
+            .call_utility::<(), _>(
+                "finish_weight_update",
+                (weight_version,),
+                Some(self.inner.readiness().recheck_after_call()),
+            )
+            .await?;
+        if let Some(weight_version) = weight_version {
+            self.inner
+                .call_utility::<(), _>("commit_weight_version", (weight_version,), None)
+                .await?;
+        }
         Ok(())
     }
 
@@ -1066,6 +1075,24 @@ impl EngineCoreClient {
     /// Return the committed weight version agreed on by every connected engine.
     pub async fn get_weight_version(&self) -> Result<String> {
         self.call_utility_consensus("get_weight_version", ()).await
+    }
+
+    /// Return the committed weight version and the worst state weight updates
+    /// left any connected engine in. Each engine reads both in one call.
+    pub async fn get_weight_info(&self) -> Result<(String, WeightUpdateState)> {
+        let infos: Vec<(String, WeightUpdateState)> =
+            self.call_utility("get_weight_info", ()).await?;
+        if !infos.iter().map(|(version, _)| version).all_equal() {
+            return Err(Error::InconsistentUtilityResults {
+                method: "get_weight_info".to_string(),
+                values: format!("{infos:?}"),
+            });
+        }
+        let state = infos.iter().map(|(_, state)| *state).max();
+        // `engine_count >= 1` is enforced during startup handshake so `infos`
+        // must be non-empty.
+        let (version, _) = infos.into_iter().next().unwrap();
+        Ok((version, state.unwrap()))
     }
 
     /// Check that every engine can run the model now, as Python's

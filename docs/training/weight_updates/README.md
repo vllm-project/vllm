@@ -1,5 +1,11 @@
 # Weight Updates and Weight Transfer
 
+`/health_generate` reports not ready while weights are `incomplete` or
+`poisoned`, or while a finished update is waiting for its version to commit.
+This check also applies when the caller omitted `/pause`. Always pause and
+drain generation before updating weights, finish the full update, and call
+`/resume` only after every engine has committed the expected version.
+
 vLLM provides a pluggable weight update system for synchronizing model weights from a training process to the inference engine during reinforcement learning (RL) workflows. This covers **transport** (moving tensors from trainer to workers), **reloading** (writing weights into the running model in place or layerwise with online quantization), and **verification**.
 
 ## Quick Routing Guide
@@ -221,12 +227,12 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 | -------- | ------ | ----------- |
 | `/init_weight_transfer_engine` | POST | Initialize the weight transfer engine with backend-specific info |
 | `/stage_weights` | POST | Prepare the next version while serving; returns when staging is done ([Staging](engines/staging.md)) |
-| `/start_weight_update` | POST | Start a weight update |
+| `/start_weight_update` | POST | Start a weight update; a start while an update is open abandons that update, as a failed `/update_weights` would, and starts again |
 | `/update_weights` | POST | Transfer a batch of weights with backend-specific metadata |
-| `/finish_weight_update` | POST | Finish the update and optionally commit its `weight_version` |
+| `/finish_weight_update` | POST | Finish the update and optionally commit its `weight_version`; repeating a successful finish of this version is a no-op |
 | `/shutdown_weight_transfer_engine` | POST | Release the transfer channel without stopping inference |
 | `/update_weight_version` | POST | Update `weight_version` without changing model weights |
-| `/weight_info` | GET | Get the latest committed weight version |
+| `/weight_info` | GET | Get the latest committed weight version and the weight update `state` |
 | `/pause` | POST | Pause generation before weight sync to handle inflight requests |
 | `/resume` | POST | Resume generation after weight sync |
 | `/is_paused` | GET | Whether generation is paused |
@@ -237,9 +243,11 @@ When running vLLM as an HTTP server, the following endpoints are available for w
 
 !!! warning
     If `/update_weights` fails, the model is left mid-reload while `/health`
-    stays 200, and `/finish_weight_update` is rejected. Before generating again,
-    resend a full `/start_weight_update` → `/update_weights` →
+    stays 200, and `/finish_weight_update` is rejected. `/weight_info` then
+    reports the `state` `poisoned`. Before generating again, restart the
+    server, or resend a full `/start_weight_update` → `/update_weights` →
     `/finish_weight_update` (see [#57854](https://github.com/vllm-project/vllm/pull/57854)).
+    Only a restart is known to repair every failure.
 
 The Rust frontend's optional gRPC `Control` service exposes the same pause, sleep, weight-transfer, and weight-version lifecycle for trusted sidecars. The `ServerInfo.rl_capabilities` response reports whether weight transfer and sleep mode were configured. Backend-specific `init_info` and `update_info` remain JSON metadata; model tensors continue to move over the configured NCCL, IPC, sparse-NCCL, or sharded-RDT transport.
 
