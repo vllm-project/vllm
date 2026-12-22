@@ -51,7 +51,7 @@ from vllm.model_executor.model_loader.reload import (
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.transformers import causal
-from vllm.model_executor.models.transformers.base import VLLM_ATTN_ATTR, Base
+from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
     probe_output_head,
@@ -59,10 +59,7 @@ from vllm.model_executor.models.transformers.causal import (
     to_output_head,
 )
 from vllm.model_executor.models.transformers.fusers import AttentionFuser
-from vllm.model_executor.models.transformers.fusers.attention import (
-    VLLM_ATTN_IMPL,
-    VLLM_MLA_ATTN_IMPL,
-)
+from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -168,12 +165,7 @@ def check_implementation(
         ("vllm/Ilama-3.2-1B", "auto", None, True),
         ("allenai/OLMoE-1B-7B-0924", "transformers", {"QKVFuser": 1}, False),  # MoE
         # Merges the heads by the shape of the attention output
-        (
-            "openai-community/gpt2",
-            "transformers",
-            {"GLUFuser": 0, "QKVFuser": 0},
-            False,
-        ),
+        ("openai-community/gpt2", "transformers", {}, False),
     ],
 )
 def test_models(
@@ -1048,31 +1040,17 @@ def test_attention_scale_rejects_unresolvable_expression():
         fuser.scale(Attention())
 
 
-class EchoQueryAttention(nn.Module):
-    """Stand-in for vLLM's attention layers that returns each head's query."""
-
-    def __init__(self, v_head_dim: int):
-        super().__init__()
-        self.v_head_dim = v_head_dim
-
-    def forward(self, query, *args, output_shape=None):
-        if output_shape is None:  # `Attention`, at the query head size
-            return query
-        return query[..., : self.v_head_dim].reshape(output_shape)  # `MLAAttention`
-
-
 @pytest.mark.parametrize(
-    "impl,v_head_dim",
-    [(VLLM_ATTN_IMPL, 16), (VLLM_ATTN_IMPL, 8), (VLLM_MLA_ATTN_IMPL, 8)],
+    "impl,out_dim,v_head_dim", [("vllm", 16, 16), ("vllm", 16, 8), ("vllm_mla", 8, 8)]
 )
-def test_attention_output_is_per_head(impl: str, v_head_dim: int):
+def test_attention_output_is_per_head(impl: str, out_dim: int, v_head_dim: int):
     """Like eager, the interfaces return `[batch, tokens, heads, v_head_dim]`."""
-    query = torch.randn(1, 4, 5, 16)  # [batch, heads, tokens, head_dim]
-    value = torch.randn(1, 4, 5, v_head_dim)
-    module = nn.Module()
-    setattr(module, VLLM_ATTN_ATTR, EchoQueryAttention(v_head_dim))
+    query, value = torch.randn(1, 4, 5, 16), torch.randn(1, 4, 5, v_head_dim)
+    per_head = torch.randn(1, 5, 4, out_dim)  # what vLLM's attention layer computes
+    module = SimpleNamespace(attn=SimpleNamespace(v_head_dim=v_head_dim))
+    module.attn.forward = lambda *args, **kwargs: per_head.view(5, -1)
     output, _ = ALL_ATTENTION_FUNCTIONS[impl](module, query, query, value, None)
-    torch.testing.assert_close(output, query.transpose(1, 2)[..., :v_head_dim])
+    torch.testing.assert_close(output, per_head[..., :v_head_dim])
 
 
 class _ImageOnlyMRoPEModel:
