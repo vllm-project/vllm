@@ -32,6 +32,7 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     EngineCoreReadyResponse,
     EngineCoreRequest,
+    KVCacheGroupMetadata,
 )
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.core_client import (
@@ -51,9 +52,9 @@ from vllm.v1.pool.late_interaction import (
 from ...distributed.conftest import MockSubscriber
 from ...utils import create_new_process_for_each_test
 
-if not current_platform.is_cuda_alike():
+if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
     pytest.skip(
-        reason="V1 currently only supported on CUDA-alike platforms.",
+        reason="V1 currently only supported on CUDA-alike and XPU platforms",
         allow_module_level=True,
     )
 
@@ -103,18 +104,27 @@ def _reload_core_client_module():
     return importlib.reload(module)
 
 
-def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
-    timeout_value = 654
-    monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", str(timeout_value))
+# The launcher aborts startup if an engine exits, so engine startup has no
+# deadline unless VLLM_ENGINE_READY_TIMEOUT_S is set.
+@pytest.mark.parametrize(
+    ("timeout_value", "expected_poll_timeout"), [(654, 654_000), (None, None)]
+)
+def test_mp_client_uses_env_timeout(
+    monkeypatch: pytest.MonkeyPatch, timeout_value, expected_poll_timeout
+):
+    if timeout_value is None:
+        monkeypatch.delenv("VLLM_ENGINE_READY_TIMEOUT_S", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", str(timeout_value))
 
     # Ensure that the environment variable is loaded if caching is enabled
     _reload_envs_module()
     core_client_mod = _reload_core_client_module()
 
-    poll_timeouts: list[int] = []
+    poll_timeouts: list[int | None] = []
 
     class ShadowSocket:
-        def poll(self, timeout: int) -> int:
+        def poll(self, timeout: int | None) -> int:
             # Capture the timeout value for each poll call
             poll_timeouts.append(timeout)
             return 1
@@ -170,15 +180,14 @@ def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
         asyncio_mode=False,
         vllm_config=vllm_config,
         executor_class=object,
-        log_stats=False,
+        collect_stats=False,
         client_addresses={
             "input_address": "inproc://input",
             "output_address": "inproc://output",
         },
     )
     try:
-        # timeout_value is in seconds, but poll receives milliseconds
-        assert poll_timeouts == [timeout_value * 1000]
+        assert poll_timeouts == [expected_poll_timeout]
     finally:
         client.shutdown()
 
@@ -230,17 +239,34 @@ def test_dplb_weight_checksums_gather_every_engine():
     client = _make_dplb_client(num_engines=2)
 
     async def call_utility(method, *args, engine):
-        assert (method, args) == ("compute_weight_checksums", ())
+        assert (method, args) == ("compute_weight_checksums", ("both",))
         return [{f"dp{engine[0]}:tp{tp}:w": "x"} for tp in (0, 1)]
 
-    client._call_utility_async = call_utility
-    workers = asyncio.run(client.compute_weight_checksums_async())
+    client._call_utility_async = call_utility  # type: ignore[method-assign]
+    workers = asyncio.run(client.compute_weight_checksums_async("both"))
     assert [key for worker in workers for key in worker] == [
         "dp0:tp0:w",
         "dp0:tp1:w",
         "dp1:tp0:w",
         "dp1:tp1:w",
     ]
+
+
+def test_dplb_collective_rpc_gathers_every_engine():
+    client = _make_dplb_client(num_engines=2)
+
+    async def call_utility(method, *args, engine):
+        assert (method, args) == (
+            "collective_rpc",
+            ("weight_checker_conflict", None, ("both", True), None),
+        )
+        return [None] if engine == client.core_engines[0] else ["conflict"]
+
+    client._call_utility_async = call_utility  # type: ignore[method-assign]
+    results = asyncio.run(
+        client.collective_rpc_async("weight_checker_conflict", args=("both", True))
+    )
+    assert results == [None, "conflict"]
 
 
 def test_dplb_late_interaction_sticky_routing():
@@ -320,7 +346,7 @@ async def test_dplb_scale_down_routes_after_stale_stats_snapshot():
         pause_started.set()
         await asyncio.Future()
 
-    client._call_utility_async = pause_scheduler
+    client._call_utility_async = pause_scheduler  # type: ignore[method-assign]
 
     with (
         zmq.asyncio.Context() as ctx,
@@ -353,7 +379,9 @@ async def test_dplb_scale_down_routes_after_stale_stats_snapshot():
             )
             assert chosen == client.core_engines[0]
         finally:
-            tasks = [client.resources.stats_update_task]
+            stats_update_task = client.resources.stats_update_task
+            assert stats_update_task is not None
+            tasks = [stats_update_task]
             if scale_task is not None:
                 tasks.append(scale_task)
             for task in tasks:
@@ -422,7 +450,7 @@ def test_dplb_streaming_session_abort_goes_to_all_engines(final_sent: bool):
     async def abort_requests(request_ids, engine):
         sent[engine] = request_ids
 
-    client._abort_requests = abort_requests
+    client._abort_requests = abort_requests  # type: ignore[method-assign]
 
     chunk = make_request(SamplingParams(max_tokens=1))
     chunk.resumable = True
@@ -455,6 +483,7 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
 
     client = object.__new__(MPClient)
     client._effective_attention_block_sizes = set()
+    client._kv_cache_groups = []
     client.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=16, num_gpu_blocks=0),
         model_config=SimpleNamespace(max_model_len=8192),
@@ -463,6 +492,12 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
     client.stats_update_address = None
     client.coordinator_input_address = None
     client.coordinator_output_address = None
+    groups = [
+        KVCacheGroupMetadata(group_idx=0, kind="full_attention", block_size=4224),
+        KVCacheGroupMetadata(
+            group_idx=1, kind="sliding_window", block_size=1056, sliding_window=4096
+        ),
+    ]
 
     payload = msgspec.msgpack.encode(
         EngineCoreReadyResponse(
@@ -486,6 +521,7 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
             coord_store_port=1234,
             coordinator_input_address="tcp://127.0.0.1:1235",
             coordinator_output_address="tcp://127.0.0.1:1236",
+            kv_cache_groups=groups,
         )
     )
     fields = msgspec.msgpack.decode(payload)
@@ -495,6 +531,7 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
         fields["effective_attention_block_size"] = effective_size
     client._apply_ready_response(msgspec.msgpack.encode(fields))
     assert client.vllm_config.cache_config.block_size == 1056
+    assert client.get_kv_cache_group_metadata() == groups
     cache_config = client.vllm_config.cache_config
     assert cache_config.effective_attention_block_size == effective_size
 
@@ -509,6 +546,11 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
     assert client.vllm_config.parallel_config._coord_store_port == 1234
     assert client.coordinator_input_address == "tcp://127.0.0.1:1235"
     assert client.coordinator_output_address == "tcp://127.0.0.1:1236"
+
+    # DP engines must agree on the group layout.
+    fields["kv_cache_groups"] = fields["kv_cache_groups"][:1]
+    with pytest.raises(AssertionError, match="different KV cache groups"):
+        client._apply_ready_response(msgspec.msgpack.encode(fields))
 
 
 def test_apply_ready_response_syncs_mamba_block_size():
@@ -825,7 +867,7 @@ def test_engine_core_client(
                 asyncio_mode=False,
                 vllm_config=vllm_config,
                 executor_class=executor_class,
-                log_stats=False,
+                collect_stats=False,
             )
 
         MAX_TOKENS = 20
@@ -916,7 +958,7 @@ async def test_engine_core_client_asyncio(
                 asyncio_mode=True,
                 vllm_config=vllm_config,
                 executor_class=executor_class,
-                log_stats=True,
+                collect_stats=True,
             )
 
         try:
@@ -1016,7 +1058,7 @@ async def test_engine_core_client_util_method_custom_return(
                 asyncio_mode=True,
                 vllm_config=vllm_config,
                 executor_class=executor_class,
-                log_stats=True,
+                collect_stats=True,
             )
 
         try:
@@ -1064,7 +1106,7 @@ async def test_engine_core_client_util_method_custom_dict_return(
                 asyncio_mode=True,
                 vllm_config=vllm_config,
                 executor_class=executor_class,
-                log_stats=True,
+                collect_stats=True,
             )
 
         try:
@@ -1121,7 +1163,7 @@ async def test_engine_core_client_util_method_nested_structures(
                 asyncio_mode=True,
                 vllm_config=vllm_config,
                 executor_class=executor_class,
-                log_stats=True,
+                collect_stats=True,
             )
 
         try:
@@ -1230,7 +1272,7 @@ async def test_engine_core_client_future_utility_async(
                 asyncio_mode=True,
                 vllm_config=vllm_config,
                 executor_class=executor_class,
-                log_stats=True,
+                collect_stats=True,
             )
 
         try:
@@ -1288,7 +1330,7 @@ def test_kv_cache_events(
             asyncio_mode=False,
             vllm_config=vllm_config,
             executor_class=executor_class,
-            log_stats=False,
+            collect_stats=False,
         )
     endpoint = publisher_config.endpoint.replace("*", "127.0.0.1")
     subscriber = MockSubscriber(
@@ -1371,7 +1413,7 @@ async def test_kv_cache_events_dp(
             asyncio_mode=True,
             vllm_config=vllm_config,
             executor_class=executor_class,
-            log_stats=False,
+            collect_stats=False,
         )
     await asyncio.sleep(1)
 
@@ -1469,7 +1511,7 @@ def test_startup_failure(monkeypatch: pytest.MonkeyPatch):
             asyncio_mode=True,
             vllm_config=vllm_config,
             executor_class=executor_class,
-            log_stats=True,
+            collect_stats=True,
         )
 
     assert "Engine core initialization failed" in str(e_info.value)
@@ -1506,13 +1548,14 @@ def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPat
         mock_executor.determine_available_memory.return_value = [1024 * 1024 * 1024]
         mock_executor.initialize_from_config.return_value = None
         mock_executor.supports_draft_weight_updates.return_value = False
+        mock_executor.supported_tasks = ("generate",)
 
         return mock_executor
 
     mock_executor_class.side_effect = create_mock_executor
 
     with monkeypatch.context() as m:
-        m.setenv("CUDA_VISIBLE_DEVICES", "")  # No CUDA devices
+        m.setenv(current_platform.device_control_env_var, "")  # No CUDA devices
 
         from vllm.v1.engine.utils import EngineZmqAddresses
 
@@ -1537,7 +1580,7 @@ def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPat
             local_client=True,
             handshake_address="tcp://127.0.0.1:12345",
             executor_class=mock_executor_class,
-            log_stats=False,
+            collect_stats=False,
             engine_index=0,
         )
 

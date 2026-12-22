@@ -169,7 +169,12 @@ class IPCWeightTransferEngine(
         consumer, self._packed_consumer = self._packed_consumer, None
         if consumer is not None:
             consumer.close()  # raises if the transfer was cut short
-        finish_reload(self.model, self.model_config, self.device)
+        finish_reload(
+            self.model,
+            self.model_config,
+            self.device,
+            allow_partial=self.config.allow_partial_updates,
+        )
 
     def receive_weights(self, update_info: IPCWeightTransferUpdateInfo) -> None:
         """Receive weights from the trainer via CUDA IPC handles and load them.
@@ -299,6 +304,7 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
             packed=init_info.packed,
             packed_buffer_size_bytes=init_info.packed_buffer_size_bytes,
         )
+        engine._apply_pause_config(init_info)
         # IPC needs no data-plane rendezvous. The sender ships the must-agree
         # `packed` flag so the worker decodes exactly as this trainer encodes.
         if engine.is_sender:
@@ -308,13 +314,14 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
     def send_weights(self) -> None:
         assert self.source is not None
         source = self.source
-        if self.is_sender:
-            self.client.start_weight_update()
-        # Unpacked returns strong refs to its IPC-shared copies; they must stay
-        # alive across `finish_weight_update` too.
-        weight_refs = self._send(source)
-        if self.is_sender:
-            self.client.finish_weight_update()
+        with self._pause_for_update():
+            if self.is_sender:
+                self.client.start_weight_update()
+            # Unpacked returns strong refs to its IPC-shared copies; they must
+            # stay alive across `finish_weight_update` too.
+            weight_refs = self._send(source)
+            if self.is_sender:
+                self.client.finish_weight_update()
         self._post_send_sync()
         del weight_refs
 
@@ -342,7 +349,6 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
         gathered: list[list[dict[str, tuple]] | None] = [None] * world_size
         torch.distributed.all_gather_object(gathered, handles)
         torch.distributed.barrier()
-        torch.accelerator.synchronize()
 
         if self.is_sender:
             merged: list[dict[str, tuple]] = []
@@ -396,6 +402,8 @@ class IPCTrainerWeightTransferEngine(TrainerWeightTransferEngine[IPCTrainerInitI
             _, ipc_args = reduce_tensor(weight)
             ipc_handles.append({self.gpu_uuid: ipc_args})
 
+        # The worker reads over IPC, outside this stream's ordering.
+        torch.accelerator.synchronize()
         ipc_handles = self._all_gather_and_merge_handles(ipc_handles)
         self._do_send(
             names=names,

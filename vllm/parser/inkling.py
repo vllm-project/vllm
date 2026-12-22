@@ -48,7 +48,7 @@ from vllm.parser.engine.parser_engine_config import (
     ParserState,
     Transition,
 )
-from vllm.parser.utils import extract_json_member_object
+from vllm.parser.utils import extract_json_member_object, json_member_value_extender
 from vllm.renderers.inkling_encoding import (
     AUDIO_END,
     CONTENT_AUDIO_INPUT,
@@ -118,6 +118,9 @@ def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
         # No args value yet (streaming) or none at all (treat as empty).
         return "" if partial else "{}"
     return span
+
+
+_inkling_arg_value_extender = functools.partial(json_member_value_extender, key="args")
 
 
 @functools.cache
@@ -244,6 +247,8 @@ def inkling_config() -> ParserEngineConfig:
         token_id_terminals={},
         transitions=transitions,
         arg_converter=_inkling_arg_converter,
+        arg_value_extender=_inkling_arg_value_extender,
+        arg_member_key="args",
         stream_arg_deltas=True,
         tool_args_json=True,
         strip_trailing_reasoning_whitespace=True,
@@ -263,6 +268,9 @@ class InklingParser(ParserEngine):
         **kwargs,
     ) -> None:
         kwargs.setdefault("parser_engine_config", inkling_config())
+        self._continue_final_message = (kwargs.get("chat_template_kwargs") or {}).get(
+            "continue_final_message"
+        )
         super().__init__(tokenizer, tools, **kwargs)
         # Inkling2 spells <|content_xml|> natively and has no audio tokens.
         # Its prompts end between messages: the model opens its own turn.
@@ -297,10 +305,12 @@ class InklingParser(ParserEngine):
             for token in (MESSAGE_MODEL, CONTENT_TEXT, CONTENT_THINKING, END_MESSAGE)
         )
         prefix = None
-        if isinstance(request, ChatCompletionRequest) and (
-            request.continue_final_message and request.messages
-        ):
-            prefix = continuation_prefix(request.messages[-1])
+        if isinstance(request, ChatCompletionRequest) and request.messages:
+            continue_final_message = self._continue_final_message
+            if continue_final_message is None:
+                continue_final_message = request.continue_final_message
+            if continue_final_message:
+                prefix = continuation_prefix(request.messages[-1])
         if prefix:
             raise ValueError(
                 "Inkling JSON response formats cannot continue a nonempty "
