@@ -741,7 +741,8 @@ def test_marlin_workspace_without_manager(monkeypatch):
     assert torch.count_nonzero(first) == 0
 
 
-def test_model_cleanup(dist_init, default_vllm_config):
+@pytest.mark.parametrize("restore", [False, True])
+def test_model_cleanup(dist_init, default_vllm_config, restore):
     layer = QKVParallelLinear(2, 3, 4)
     assert layer.weight.weight_loader.__self__ is layer
     info = LayerReloadingInfo(
@@ -753,6 +754,10 @@ def test_model_cleanup(dist_init, default_vllm_config):
         WeakKeyDictionary()
     )
     mock_info_dict[layer] = info
+    if restore:
+        restore_layer_on_meta(layer, info)
+        materialize_layer(layer, info)
+        assert layer.weight.weight_loader.__self__ is layer
     layer_ref = ref(layer)
 
     del layer

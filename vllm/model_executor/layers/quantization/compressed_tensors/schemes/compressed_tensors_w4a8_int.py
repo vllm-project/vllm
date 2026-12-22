@@ -131,7 +131,6 @@ class CompressedTensorsW4A8Int(CompressedTensorsScheme):
         else:
             weight_scale = ChannelQuantScaleParameter(output_dim=0, **weight_scale_args)
 
-        layer.register_parameter("weight_packed", weight)
         layer.register_parameter("weight_scale", weight_scale)
 
         self.kernel = kernel_type(
@@ -142,6 +141,9 @@ class CompressedTensorsW4A8Int(CompressedTensorsScheme):
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        # The checkpoint supplies one weight. Bind its runtime alias after
+        # materialization so a layerwise reload packs the freshly loaded data.
+        layer.register_parameter("weight_packed", layer.weight)
         self.kernel.process_weights_after_loading(layer)
 
     def apply_weights(
