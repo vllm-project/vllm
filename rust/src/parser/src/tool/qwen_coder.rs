@@ -397,9 +397,12 @@ fn parameter_value<'i>(input: &mut &'i str, recover: bool) -> ModalResult<&'i st
         if recover {
             // Only retry an unbalanced list. Recover at a new line, keeping
             // the newline for the caller's model-specific trimming rules.
-            if let Some(pos) = text.find("\n<parameter=") {
-                *input = &start[pos + 1..];
-                return Ok(&start[..pos + 1]);
+            for (pos, _) in text.match_indices('\n') {
+                let next = &start[pos + 1..];
+                if next.trim_start_matches([' ', '\t']).starts_with(PARAMETER_START) {
+                    *input = next;
+                    return Ok(&start[..pos + 1]);
+                }
             }
         } else {
             depth += text.matches(PARAMETER_START).count();
@@ -1128,6 +1131,25 @@ mod tests {
             serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
             json!({ "city": "Dallas", "state": "TX", "unit": "fahrenheit" })
         );
+    }
+
+    #[test]
+    fn qwen_coder_recovers_indented_parameter_after_missing_end() {
+        for indent in ["  ", "\t"] {
+            let call = MISSING_CLOSING_TAG_OUTPUT
+                .replace("<parameter=state>", &format!("{indent}<parameter=state>"));
+            let chunks = split_by_chars(&call, 7);
+            for output in [
+                parser().parse_complete(&call).unwrap(),
+                collect_stream(&mut parser(), &chunks),
+            ] {
+                assert_eq!(output.calls().len(), 1);
+                assert_eq!(
+                    serde_json::from_str::<Value>(&output.calls()[0].arguments).unwrap(),
+                    json!({ "city": "Dallas", "state": "TX", "unit": "fahrenheit" })
+                );
+            }
+        }
     }
 
     #[test]
