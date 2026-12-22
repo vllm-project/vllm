@@ -665,8 +665,7 @@ class DFlashQwen3Model(nn.Module):
         )
         self.has_separate_mask_embedding = False
 
-        # The embedding table is usually the target's. Drafts trained on scaled
-        # rows of it (e.g. some for Gemma targets) set this factor.
+        # Set by drafts trained on scaled rows of the target's embedding table
         self.input_embedding_scale = float(
             drafter_config.get(
                 "input_embedding_scale",
