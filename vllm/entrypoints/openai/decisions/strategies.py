@@ -14,7 +14,7 @@ import random
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache, cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, TypeVar
@@ -54,9 +54,10 @@ from vllm.multimodal.media import (
     MediaIO,
     VideoMediaIO,
 )
+from vllm.multimodal.processing import cached_encode
 from vllm.outputs import RequestOutput
 from vllm.pooling_params import PoolingParams
-from vllm.renderers import ChatParams, TokenizeParams, merge_kwargs
+from vllm.renderers import RawChatParams, TokenizeParams, filter_unset_kwargs
 from vllm.renderers.inputs.preprocess import extract_prompt_components
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import MAX_LOGPROB_TOKEN_IDS, SamplingParams
@@ -66,12 +67,14 @@ from vllm.utils.async_utils import make_async
 from vllm.utils.math_utils import round_up
 from vllm.v1.core.sched.prefix_lm_scheduler import PREFIX_LM_LEN, prefix_lm_salt
 
-from . import slot_prompt
+from . import knowline, slot_prompt
 from .kanana_images import kanana_fit_image
 from .question_types import (
     LABELS,
     QUESTION_TYPES,
     Question,
+    QuestionType,
+    ScoreQuestion,
     StructuredDecisionError,
     label_softmax,
 )
@@ -106,9 +109,9 @@ class ReadContext:
 class DecisionLimits:
     max_questions: int
     max_options: int
-    #: Whether a read scores each option by its label's token, so a question
-    #: has at most as many options as its type has labels.
+    #: Whether the question type's label set limits the number of options.
     labeled: bool = True
+    max_score_levels: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,20 +134,28 @@ class QuestionRead:
     slot: JointSlot | None = None
 
 
+def _read_template_kwargs(kwargs: dict[str, Any] | None) -> dict[str, Any]:
+    if filter_unset_kwargs(kwargs, unset_values=(None,)).get("enable_thinking"):
+        raise StructuredDecisionError(
+            "a read is the reply's first token, so thinking must be off"
+        )
+    return {
+        **(kwargs or {}),
+        "enable_thinking": False,
+        "add_generation_prompt": True,
+        "continue_final_message": False,
+    }
+
+
 class ReadPromptRequest(OpenAIBaseModel):
     """Chat options for one read, ending at the generation prompt so the label
-    is the reply's first token. Thinking is off unless the request enables it."""
+    is the reply's first token."""
 
     chat_template_kwargs: dict[str, Any] | None = None
     cache_salt: str | None = None
 
-    def build_chat_params(self) -> ChatParams:
-        return ChatParams(
-            chat_template_kwargs=merge_kwargs(
-                merge_kwargs({"enable_thinking": False}, self.chat_template_kwargs),
-                dict(add_generation_prompt=True, continue_final_message=False),
-            ),
-        )
+    def build_chat_params(self) -> RawChatParams:
+        return RawChatParams(chat_template_kwargs=self.chat_template_kwargs)
 
     def build_tok_params(self, model_config: ModelConfig) -> TokenizeParams:
         return TokenizeParams(
@@ -165,6 +176,7 @@ class ReadStrategy(ABC):
     modalities: frozenset[str] = frozenset()
     #: Whether read_joint answers several questions from one canvas.
     joint_reads: bool = False
+    question_types: Mapping[str, QuestionType] = QUESTION_TYPES
 
     def __init__(self, context: ReadContext):
         self.context = context
@@ -186,8 +198,8 @@ class ReadStrategy(ABC):
     @abstractmethod
     def limits(self) -> DecisionLimits: ...
 
-    def render_state(self, state: Any) -> str:
-        """The request's state as the model reads it."""
+    def render_state(self, state: Any) -> Any:
+        """Render the state in the format this strategy consumes."""
         return state_text(state)
 
     def num_requests(self, questions: list[Question], joint: bool = False) -> int:
@@ -218,6 +230,50 @@ class ReadStrategy(ABC):
     ) -> list[QuestionRead]:
         """Like read, with questions sharing canvases. Only if joint_reads."""
         raise NotImplementedError
+
+    async def _warm_shared_prefix(
+        self,
+        prompts: Sequence[Sequence[int]],
+        request_id: str,
+        *,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None,
+        trace_headers: Mapping[str, str] | None,
+        data_parallel_rank: int | None,
+        extra_args: dict[str, Any] | None = None,
+    ) -> None:
+        """Prefill the tokens every question starts with, before the reads.
+
+        The reads share the state only through the prefix cache. Reads that
+        start together cannot reuse each other's recurrent state, so on hybrid
+        models each of them would prefill the state again. Attention-only
+        models share the blocks within a step and skip this.
+        """
+        engine_client = self.context.engine_client
+        if (
+            len(prompts) < 2
+            or not engine_client.model_config.is_hybrid
+            or not engine_client.vllm_config.cache_config.enable_prefix_caching
+        ):
+            return
+        shared = common_prefix_len(prompts)
+        if shared < MIN_WARM_PREFIX_TOKENS:
+            return
+        generator = engine_client.generate(
+            tokens_input(list(prompts[0][:shared]), cache_salt=cache_salt),
+            # The warm-up output is discarded.
+            SamplingParams(
+                max_tokens=1, temperature=0.0, extra_args=extra_args, detokenize=False
+            ),
+            f"{request_id}-prefix",
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=priority,
+            data_parallel_rank=data_parallel_rank,
+        )
+        async for _ in generator:
+            pass
 
     @abstractmethod
     async def read(
@@ -320,19 +376,14 @@ class NextTokenStrategy(ReadStrategy):
     def _generation_prompt(self) -> list[int]:
         """A chat prompt's ids up to the generation prompt, with thinking off."""
         context, tokenizer = self.context, self._tokenizer()
-        params = context.online_renderer.renderer.resolve_chat_params(
-            ChatParams(
-                chat_template_kwargs={
-                    "add_generation_prompt": True,
-                    "tokenize": True,
-                    "return_dict": False,
-                    "enable_thinking": False,
-                },
+        probe_chat_params = context.online_renderer.renderer.resolve_chat_params(
+            RawChatParams(
+                chat_template_kwargs=_read_template_kwargs({"tokenize": True})
             ),
         )
         probe = tokenizer.apply_chat_template(
             [{"role": "user", "content": "x"}],
-            **(params.chat_template_kwargs | {"chat_template": params.chat_template}),
+            **probe_chat_params.get_apply_chat_template_kwargs(),
         )
         if isinstance(probe, str):
             probe = tokenizer.encode(probe, add_special_tokens=False)
@@ -378,12 +429,9 @@ class NextTokenStrategy(ReadStrategy):
     def _read_request(
         self, chat_template_kwargs: dict[str, Any] | None, cache_salt: str | None = None
     ) -> ReadPromptRequest:
-        if (chat_template_kwargs or {}).get("enable_thinking"):
-            raise StructuredDecisionError(
-                "a read is the reply's first token, so thinking must be off"
-            )
         return ReadPromptRequest(
-            chat_template_kwargs=chat_template_kwargs, cache_salt=cache_salt
+            chat_template_kwargs=_read_template_kwargs(chat_template_kwargs),
+            cache_salt=cache_salt,
         )
 
     async def _render(
@@ -401,47 +449,6 @@ class NextTokenStrategy(ReadStrategy):
             ctx.engine_client.model_config, engine_input
         ).token_ids
         return engine_input, list(prompt_ids or [])
-
-    async def _warm_shared_prefix(
-        self,
-        prompts: Sequence[Sequence[int]],
-        request_id: str,
-        *,
-        lora_request: LoRARequest | None,
-        priority: int,
-        cache_salt: str | None,
-        trace_headers: Mapping[str, str] | None,
-        data_parallel_rank: int | None,
-        extra_args: dict[str, Any] | None = None,
-    ) -> None:
-        """Prefill the tokens every question starts with, before the reads.
-
-        The reads share the state only through the prefix cache. Reads that
-        start together cannot reuse each other's recurrent state, so on hybrid
-        models each of them would prefill the state again. Attention-only
-        models share the blocks within a step and skip this.
-        """
-        engine_client = self.context.engine_client
-        if (
-            len(prompts) < 2
-            or not engine_client.model_config.is_hybrid
-            or not engine_client.vllm_config.cache_config.enable_prefix_caching
-        ):
-            return
-        shared = common_prefix_len(prompts)
-        if shared < MIN_WARM_PREFIX_TOKENS:
-            return
-        generator = engine_client.generate(
-            tokens_input(list(prompts[0][:shared]), cache_salt=cache_salt),
-            SamplingParams(max_tokens=1, temperature=0.0, extra_args=extra_args),
-            f"{request_id}-prefix",
-            lora_request=lora_request,
-            trace_headers=trace_headers,
-            priority=priority,
-            data_parallel_rank=data_parallel_rank,
-        )
-        async for _ in generator:
-            pass
 
     async def _prompts(
         self,
@@ -806,6 +813,18 @@ class LiquidStrategy(NextTokenStrategy):
     # runner.py bounds every picture at 1024 x 1024 pixels before the processor.
     max_image_pixels = 1024 * 1024
 
+    def limits(self) -> DecisionLimits:
+        # Scheme 2 uses AA, AB, ... above 26 instead of two-digit codes.
+        scheme = getattr(
+            self.context.engine_client.model_config.hf_config, "d1_codes", 1
+        )
+        return DecisionLimits(
+            max_questions=64,
+            max_options=len(LABELS) if scheme == 2 else 100,
+            labeled=False,
+            max_score_levels=len(ScoreQuestion.label_set),
+        )
+
     def render_state(self, state: Any) -> str:
         if state is None:
             return ""
@@ -816,18 +835,19 @@ class LiquidStrategy(NextTokenStrategy):
     def _single_tokens(self, texts: Sequence[str]) -> list[int]:
         ids: list[int] = []
         for text in texts:
-            encoded = self._tokenizer().encode(text, add_special_tokens=False)
+            encoded = cached_encode(self._tokenizer(), text, add_special_tokens=False)
             if len(encoded) == 1 and encoded[0] not in ids:
                 ids.append(encoded[0])
         return ids
 
     @staticmethod
     def _codes(question: Question) -> list[str]:
-        """A choice's codes are A to Z, or the option names when those are
-        already single letters."""
+        """Use letter names directly, otherwise A–Z or two-digit codes."""
         names = [o.name.strip() for o in question.options]
         if all(len(n) == 1 and n.isalpha() for n in names):
             return names
+        if len(names) > len(LABELS):
+            return [f"{i:02d}" for i in range(len(names))]
         return list(question.labels)
 
     def _label_groups(self, question: Question) -> list[list[int]]:
@@ -1031,7 +1051,9 @@ class JointSchemaStrategy(ReadStrategy):
             prompt["cache_salt"] = cache_salt
         renderer = self.context.online_renderer.renderer
         try:
-            engine_input = await renderer.process_for_engine_async(prompt, time.time())
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
+            )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
         assert engine_input["type"] == "multimodal"
@@ -1183,7 +1205,8 @@ class JointSchemaStrategy(ReadStrategy):
 
 
 class ClefFlashStrategy(JointSchemaStrategy):
-    """Clef-Flash's joint schema prompt with Qwen3.5 image/video processing."""
+    """Clef-Flash's and Clef-2's joint schema prompt, with their backbone's
+    image/video processing."""
 
     modalities = frozenset({"image", "video"})
     MAX_LENGTH = 16384
@@ -1196,7 +1219,20 @@ class ClefFlashStrategy(JointSchemaStrategy):
         self, media: Mapping[str, Sequence[str]], cache_salt: str | None
     ) -> MultiModalInput:
         connector = self._connector
-        video_io = VideoMediaIO(ImageMediaIO(), num_frames=-1, fps=self.VIDEO_FPS)
+        renderer = self.context.online_renderer.renderer
+        mm_processor = renderer.mm_processor
+        limits = (
+            mm_processor.info.get_video_frame_limits()
+            if media.get("video") and mm_processor is not None
+            else {}
+        )
+        video_io = VideoMediaIO(
+            ImageMediaIO(),
+            num_frames=-1,
+            fps=self.VIDEO_FPS,
+            video_backend="qwen3_vl",
+            **limits,
+        )
         try:
             images, videos = await asyncio.gather(
                 asyncio.gather(
@@ -1226,10 +1262,8 @@ class ClefFlashStrategy(JointSchemaStrategy):
         if cache_salt is not None:
             prompt["cache_salt"] = cache_salt
         try:
-            engine_input = (
-                await self.context.online_renderer.renderer.process_for_engine_async(
-                    prompt, time.time()
-                )
+            engine_input = await renderer.process_for_engine_async(
+                prompt, time.time(), skip_mm_cache=True
             )
         except ValueError as e:
             raise StructuredDecisionError(f"media: {e}") from e
@@ -1981,7 +2015,7 @@ class NemotronDecisionStrategy(ReadStrategy):
         data_parallel_rank: int | None = None,
         read_kwargs: dict[str, Any] | None = None,
     ) -> list[QuestionRead]:
-        if instructions or chat_template_kwargs:
+        if instructions or filter_unset_kwargs(chat_template_kwargs):
             raise StructuredDecisionError(
                 "this model reads the checkpoint's own prompt, so it takes no "
                 "instructions or chat_template_kwargs"
@@ -2191,7 +2225,8 @@ class SlotLMStrategy(NextTokenStrategy):
         media: Mapping[str, Sequence[str]] | None = None,
         data_parallel_rank: int | None = None,
     ) -> list[QuestionRead]:
-        fixed = chat_template_kwargs in (None, {}, {"enable_thinking": False})
+        kwargs = filter_unset_kwargs(chat_template_kwargs)
+        fixed = kwargs in ({}, {"enable_thinking": False})
         if instructions or not fixed:
             raise StructuredDecisionError(
                 "this model reads a fixed prompt, so it takes no instructions "
@@ -2910,7 +2945,182 @@ class KananaVDecideStrategy(ReadStrategy):
         return reads
 
 
+class KnowLineStrategy(ReadStrategy):
+    """KnowLine checkpoints: each question is one read scored at the
+    reply's first token through `logprob_token_ids`."""
+
+    TWICE_MAX_TOKENS = 3000
+
+    question_types: Mapping[str, QuestionType]
+
+    def __init__(self, context: ReadContext):
+        super().__init__(context)
+        renderer = context.online_renderer.renderer
+        self.tokenizer = renderer.get_tokenizer()
+        # Encode long requests on the renderer pool to keep the event loop responsive.
+        self._render_prompts = make_async(
+            knowline.render_prompts, executor=renderer._executor
+        )
+        model_config = context.engine_client.model_config
+        config = model_config.hf_config.knowline_config
+        if not isinstance(config, dict):
+            raise ValueError(f"knowline_config must be a dict, got {config!r}")
+        cut = config.get("twice_max_tokens", self.TWICE_MAX_TOKENS)
+        if isinstance(cut, bool) or not isinstance(cut, int) or cut < 0:
+            raise ValueError(
+                "knowline_config.twice_max_tokens must be a non-negative "
+                f"int, got {cut!r}"
+            )
+        try:
+            self.labels, label_ids = knowline.discover_labels(
+                self.tokenizer, self._template_kwargs(None)
+            )
+        except Exception as e:
+            # Startup disables the endpoints on ValueError.
+            raise ValueError(f"KnowLine label discovery failed: {e}") from e
+        self.label_token = dict(zip(self.labels, label_ids))
+        self.question_types = knowline.knowline_question_types(self.labels)
+        self.twice_max_tokens = cut
+        logger.info("KnowLine strategy: twice_max_tokens=%d", cut)
+        self.max_model_len = model_config.max_model_len
+
+    def limits(self) -> DecisionLimits:
+        return DecisionLimits(
+            max_questions=knowline.MAX_QUESTIONS, max_options=len(self.labels)
+        )
+
+    def render_state(self, state: Any) -> Any:
+        return state
+
+    def _template_kwargs(
+        self, chat_template_kwargs: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        kwargs = _read_template_kwargs(chat_template_kwargs)
+        kwargs["tokenize"] = False
+        renderer = self.context.online_renderer.renderer
+        template_chat_params = renderer.resolve_chat_params(
+            RawChatParams(chat_template_kwargs=kwargs)
+        )
+        return template_chat_params.get_apply_chat_template_kwargs()
+
+    def _as_trained(self, question: Question) -> Question:
+        """Use the trained labels and options for OpenAI decisions questions."""
+        if isinstance(
+            question.type,
+            (knowline.KnowLineChoice, knowline.KnowLineNoul, knowline.KnowLineScore),
+        ):
+            return question
+        if question.type.name == "noul":
+            qtype = self.question_types["noul"]
+            options = tuple(qtype.parse_options(question.id, None))
+        elif question.type.name == "score":
+            qtype = self.question_types["score"]
+            options = tuple(
+                qtype.parse_options(question.id, [o.text for o in question.options])
+            )
+        else:
+            qtype = question.type
+            options = question.options
+        return replace(
+            question,
+            type=qtype,
+            options=options,
+            labels=tuple(self.labels[: len(options)]),
+        )
+
+    async def read(
+        self,
+        questions: list[Question],
+        instructions: str | None,
+        state: Any,
+        *,
+        request_id: str,
+        chat_template_kwargs: dict[str, Any] | None,
+        lora_request: LoRARequest | None,
+        priority: int,
+        cache_salt: str | None = None,
+        trace_headers: Mapping[str, str] | None = None,
+        media: Mapping[str, Sequence[str]] | None = None,
+        data_parallel_rank: int | None = None,
+    ) -> list[QuestionRead]:
+        if instructions:
+            raise StructuredDecisionError(
+                "this model reads a fixed prompt, so it takes no instructions"
+            )
+        questions = [self._as_trained(q) for q in questions]
+        rendered = await self._render_prompts(
+            self.tokenizer,
+            state,
+            questions,
+            template_kwargs=self._template_kwargs(chat_template_kwargs),
+            twice_max_tokens=self.twice_max_tokens,
+            max_model_len=self.max_model_len,
+        )
+        engine_inputs: list[EngineInput] = []
+        params: list[SamplingParams] = []
+        label_groups: list[list[int]] = []
+        for q, prompt_ids in zip(questions, rendered):
+            ids = [self.label_token[label] for label in q.labels]
+            if len(prompt_ids) + 1 > self.max_model_len:
+                raise StructuredDecisionError(
+                    f"question {q.id!r}: the prompt must fit "
+                    f"{self.max_model_len - 1} tokens, got {len(prompt_ids)}"
+                )
+            engine_inputs.append(tokens_input(prompt_ids, cache_salt=cache_salt))
+            params.append(
+                SamplingParams(
+                    max_tokens=1,
+                    temperature=0.0,
+                    logprob_token_ids=ids,
+                    detokenize=False,
+                )
+            )
+            label_groups.append(ids)
+        await self._warm_shared_prefix(
+            rendered,
+            request_id,
+            lora_request=lora_request,
+            priority=priority,
+            cache_salt=cache_salt,
+            trace_headers=trace_headers,
+            data_parallel_rank=data_parallel_rank,
+        )
+        reads = await next_token_label_reads(
+            self.context.engine_client,
+            engine_inputs,
+            params,
+            request_id,
+            lora_request=lora_request,
+            trace_headers=trace_headers,
+            priority=priority,
+            data_parallel_rank=data_parallel_rank,
+        )
+        return [
+            self._question_read(r.result, ids, r.logprobs)
+            for ids, r in zip(label_groups, reads)
+        ]
+
+    @staticmethod
+    def _question_read(
+        result: RequestOutput, ids: list[int], logprobs: list[float]
+    ) -> QuestionRead:
+        if not any(math.isfinite(lp) for lp in logprobs):
+            raise GenerationError("no finite label logprob")
+        token_ids = result.outputs[0].token_ids
+        read = QuestionRead(
+            probs=label_softmax(logprobs),
+            label_mass=sum(math.exp(lp) for lp in logprobs),
+            argmax_is_label=len(token_ids) > 0 and token_ids[0] in ids,
+        )
+        read.input_tokens = len(result.prompt_token_ids or ())
+        read.output_tokens = len(token_ids)
+        read.cached_tokens = result.num_cached_tokens or 0
+        read.cache_write_tokens = result.num_cache_creation_tokens or 0
+        return read
+
+
 READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
+    "Clef2ForJointSchema": ClefFlashStrategy,
     "ClefFlashForJointSchema": ClefFlashStrategy,
     "ClefOmniForJointSchema": JointSchemaStrategy,
     "D3ForSequenceClassification": D3Strategy,
@@ -2932,13 +3142,31 @@ READ_STRATEGIES: dict[str, type[ReadStrategy]] = {
 # label_mass sums the labels' full-vocabulary probabilities. The logprobs modes
 # return those probabilities. The logits modes return raw logits instead.
 LOGPROBS_MODES = frozenset({"raw_logprobs", "processed_logprobs"})
+KNOWLINE_ARCHITECTURES = frozenset(
+    {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"}
+)
+
+
+def has_knowline_marker(model_config: ModelConfig) -> bool:
+    hf_config = getattr(model_config, "hf_config", None)
+    return getattr(hf_config, "knowline_config", None) is not None
 
 
 def select_read_strategy(
     model_config: ModelConfig, supported_tasks: Sequence[SupportedTask]
 ) -> type[ReadStrategy]:
     """Raise ValueError when the model cannot serve structured decisions."""
-    strategy = READ_STRATEGIES.get(model_config.architecture)
+    strategy: type[ReadStrategy] | None
+    if has_knowline_marker(model_config):
+        # The checkpoint shares its architecture with the stock model.
+        if model_config.architecture not in KNOWLINE_ARCHITECTURES:
+            raise ValueError(
+                "knowline_config is set, but the KnowLine format serves only "
+                f"{sorted(KNOWLINE_ARCHITECTURES)}, not {model_config.architecture}"
+            )
+        strategy = KnowLineStrategy
+    else:
+        strategy = READ_STRATEGIES.get(model_config.architecture)
     if strategy is None:
         raise ValueError(
             "The structured decisions API does not support "

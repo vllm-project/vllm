@@ -3,6 +3,7 @@
 """Shared compiled-cache bundling and installation helpers."""
 
 import io
+import json
 import tarfile
 from pathlib import Path, PurePosixPath
 
@@ -16,6 +17,16 @@ def _safe_path(value: str) -> PurePosixPath:
     if not path.parts or path.is_absolute() or ".." in path.parts:
         raise ValueError(f"unsafe cache path: {value!r}")
     return path
+
+
+def _relocate_group(data: bytes, directory: Path) -> bytes:
+    """Point a Triton group's files at the directory it is installed in."""
+    group = json.loads(data)
+    group["child_paths"] = {
+        name: str(directory / _safe_path(PurePosixPath(path).name))
+        for name, path in group["child_paths"].items()
+    }
+    return json.dumps(group).encode()
 
 
 def _bundle(roots: dict[str, Path]) -> bytes | None:
@@ -36,6 +47,7 @@ def _bundle(roots: dict[str, Path]) -> bytes | None:
                     not path.is_file()
                     or path.is_symlink()
                     or path.name.endswith((".lock", ".tmp"))
+                    or path.parent.name.startswith("tmp.pid_")
                     or any(other in path.parents for other in nested_roots)
                 ):
                     continue
@@ -74,8 +86,13 @@ def _install(bundle: bytes, roots: dict[str, Path]) -> None:
         for member, destination in verified:
             extracted = archive.extractfile(member)
             assert extracted is not None
+            data = extracted.read()
+            if member.name.startswith("triton-cache/") and destination.name.startswith(
+                "__grp__"
+            ):
+                data = _relocate_group(data, destination.parent)
             atomic_write_bytes(
                 destination,
-                extracted.read(),
+                data,
                 mtime_ns=int(member.mtime * 1e9),
             )

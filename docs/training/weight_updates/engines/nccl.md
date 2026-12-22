@@ -92,7 +92,7 @@ once every transfer has drained.
 | `packed` | `True` | Use packed broadcasting |
 | `packed_buffer_size_bytes` | 1 GiB | Packed buffer size |
 | `packed_num_buffers` | 2 | Number of rotating buffers (double/triple buffering) |
-| `use_load_plan` | `False` | Use a pre-recorded load plan for direct reload (requires direct reload and refuses online quantization; see [Direct Weight Reload](../direct_reload.md#refused-configurations)) |
+| `use_load_plan` | `False` | Use a pre-recorded load plan for direct reload (requires direct reload and refuses online quantization; see [Direct Weight Reload](../direct_reload.md#known-limitations)) |
 
 `packed` defaults to `True` here. The worker-side default is `False`, but it only
 applies when no trainer ships a value — which, on this path, never happens.
@@ -266,6 +266,14 @@ inference rank receives the same checkpoint-global patch, then the model's nativ
 Tensor parallelism is supported and does not have to match the trainer's layout.
 Pipeline-parallel behavior is not covered by the current sparse NCCL GPU test.
 
+!!! warning
+    Sparse patches are written into live weights and are only correct when each runtime weight still holds its checkpoint values at checkpoint positions. Most violations are not detected and silently corrupt weights.
+
+    - **Repacked or quantized weights.** Layers whose post-load processing reorders, pads, repacks or quantizes weights (FlashInfer, AITER, CPU and XPU MoE backends, quantized checkpoints, online quantization) are not supported; use dense NCCL.
+    - **Weight loaders.** Each patched parameter's loader must end in one same-shaped floating-point `Tensor.copy_` of the loaded values; loaders that transform the stored parameter, combine elements, or write by slice assignment corrupt unchanged elements.
+    - **Patch format.** Indices are `int32`, so elements at flat index 2**31 or above cannot be patched; values must be floating point and not NaN.
+    - **Density.** Above roughly 20% of elements changed, dense NCCL is faster.
+
 Sparse is a **delta** backend: each call supplies replacement patches rather
 than a stable stream of the model's parameters. The engine therefore takes no
 `WeightSource`; patches go straight to `send_weights(patches)`, and an empty
@@ -314,7 +322,7 @@ for patches in patch_chunks:
 client.finish_weight_update()
 ```
 
-Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 MiB (a larger patch travels alone). Workers validate and apply each batch before receiving the next, so an invalid batch fails after earlier ones landed. Checkpoint application still uses `O(N)` staging through the native loader, and the caller owns export/diff state and restart or reseed after a partial failure.
+Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 MiB (a larger patch travels alone). Workers validate and apply each batch before receiving the next, so an invalid batch fails after earlier ones landed. By default, checkpoint application uses `O(N)` NaN staging through the native loader; pass `use_load_plan=True` with checkpoint `metadata` on `SparseNCCLTrainerInitInfo` to build a `LoadPlan` once at the first update and scatter received entries directly into live rank-local storage (skipping foreign EP experts and other PP stages without staging full checkpoint tensors). It requires direct reload without EPLB and the constraints in the warning above. The caller owns export/diff state and restart or reseed after a partial failure.
 
 [`rlhf_sparse_nccl.py`](../../../../examples/rl/rlhf_sparse_nccl.py) demonstrates per-expert checkpoint patches with a Qwen3 MoE TP2/EP2 engine.
 
@@ -324,9 +332,14 @@ Sparse NCCL sends only `O(nnz)` indices and values, in batches of at most 512 Mi
   [Broadcasting ranks](#broadcasting-ranks).
 - **Full tensors on the wire.** Each broadcaster materializes its parameters in full and
   every worker receives all of it, whatever its tensor-parallel shard. For
-  large or expert-parallel models, see [sharded RDT](sharded_rdt.md) or
+  large or expert-parallel models, see the [sharded engine](sharded.md) or
   [NCCL M2N](m2n.md).
 - Sparse NCCL's pipeline-parallel behavior is untested.
+- Sparse NCCL doesn't support quantized checkpoints.
+- **Sparse updates need copy-based weight loaders.** Unchanged elements are
+  staged as NaN and kept by the loader's final `Tensor.copy_`; a loader that
+  writes another way stores the NaN markers. A loader that transforms the
+  incoming weight first (`transformed_weight_loader`) must keep NaN as NaN.
 
 ## Examples
 

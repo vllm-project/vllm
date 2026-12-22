@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for spawn_new_process_for_each_test decorator."""
+"""Tests for per-test subprocess decorators."""
 
 import os
 import sys
@@ -9,7 +9,10 @@ from pathlib import Path
 import pytest
 import torch
 
-from tests.utils import spawn_new_process_for_each_test
+from tests.utils import (
+    create_new_process_for_each_test,
+    spawn_new_process_for_each_test,
+)
 from vllm.utils.torch_utils import available_cpu_count
 
 pytest_plugins = ["pytester"]
@@ -41,6 +44,15 @@ def test_spawn_decorator_reports_skip(pytester):
     )
     result.assert_outcomes(skipped=1)
     result.stdout.fnmatch_lines(["SKIPPED *intentional skip"])
+
+
+def test_fork_decorator_reports_skip():
+    @create_new_process_for_each_test("fork")
+    def skip_in_child():
+        pytest.skip("intentional skip")
+
+    with pytest.raises(pytest.skip.Exception, match="intentional skip"):
+        skip_in_child()
 
 
 @spawn_new_process_for_each_test
