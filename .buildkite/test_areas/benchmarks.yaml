@@ -11,6 +11,7 @@ steps:
   - vllm/
   - "!vllm/distributed/kv_transfer/"
   - rust/
+  - benchmarks/kv_offload/benchmark_tiering.py
   - tests/benchmarks/
   working_dir: "/vllm-workspace/"
   commands:
