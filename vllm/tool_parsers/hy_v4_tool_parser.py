@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.parse import unquote
 
 import regex as re
+from openai.types.responses import FunctionTool
 
 import vllm.envs as envs
 from vllm.entrypoints.generate.base.protocol import (
@@ -21,7 +22,10 @@ from vllm.entrypoints.generate.base.protocol import (
     FunctionCall,
     ToolCall,
 )
-from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+)
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils import make_tool_call_id
@@ -1187,13 +1191,24 @@ def build_tool_extractor(
 
 
 def _tools_to_plain(tools) -> list[ToolSchema] | None:
-    """Convert tool-schema objects into plain dicts for the extractor."""
+    """Convert tool-schema objects into plain dicts for the extractor.
+
+    Chat Completions nests the schema under `tool.function`; the Responses
+    API puts `name` and `parameters` directly on a `FunctionTool`. Other
+    Responses tool types (e.g. built-in or custom tools) are not function
+    schemas and are skipped.
+    """
     if not tools:
         return None
-    return [
-        ToolSchema(name=t.function.name, parameters=t.function.parameters)
-        for t in tools
-    ]
+    plain: list[ToolSchema] = []
+    for t in tools:
+        if isinstance(t, ChatCompletionToolsParam):
+            plain.append(
+                ToolSchema(name=t.function.name, parameters=t.function.parameters)
+            )
+        elif isinstance(t, FunctionTool):
+            plain.append(ToolSchema(name=t.name, parameters=t.parameters))
+    return plain or None
 
 
 class HYV4ToolParser(ToolParser):

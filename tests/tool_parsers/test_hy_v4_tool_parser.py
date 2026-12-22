@@ -187,3 +187,39 @@ def test_whitespace_argument_state_resets_between_calls(suffix, chunking):
         suffix,
         chunking,
     )
+
+
+@pytest.mark.parametrize("api", ["chat_completions", "responses"])
+def test_responses_function_tools_reach_the_extractor(api):
+    """Responses `FunctionTool`s carry `name`/`parameters` at the top level,
+    not under `.function`; both APIs must yield the same schema (#76736)."""
+    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+
+    parameters = {"type": "object", "properties": {"count": {"type": "integer"}}}
+    if api == "responses":
+        request = ResponsesRequest(
+            model="test-model",
+            input="hi",
+            tools=[
+                {"type": "web_search"},  # not a function schema; skipped
+                {"type": "function", "name": "record", "parameters": parameters},
+            ],
+        )
+    else:
+        request = ChatCompletionRequest(
+            model="test-model",
+            messages=[],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "record", "parameters": parameters},
+                }
+            ],
+        )
+    parser = HYV4ToolParser(_StubTokenizer(""), tools=request.tools)
+    output = f"<tool_calls>{_tool_call([('count', '7')], '')}</tool_calls>"
+    result = parser.extract_tool_calls(output, request)
+    assert result.tools_called
+    assert [tc.function.name for tc in result.tool_calls] == ["record"]
+    # The integer type only applies if the schema reached the extractor.
+    assert json.loads(result.tool_calls[0].function.arguments) == {"count": 7}
