@@ -1679,6 +1679,11 @@ class Platform:
         return None
 
     @classmethod
+    def reserve_nixl_kv_transfer_cores(cls) -> bool:
+        """Whether to reserve CPU cores for NIXL KV transfers."""
+        return False
+
+    @classmethod
     def check_max_model_len(cls, max_model_len: int) -> int:
         """Check max_model_len for the current platform."""
         return max_model_len
