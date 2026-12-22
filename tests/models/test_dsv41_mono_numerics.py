@@ -58,16 +58,18 @@ HC = 4
 DRAFT_ROUTING = (128, 3)  # a DSpark draft layer's routed experts and picks
 # `test_mono_fast_build_matches_main_942`'s steps, as (requests, tokens a
 # request, compress ratio): one and two rows, the widest step of one token tile
-# in every ratio and the first step past it, 9 and 11 rows (one and three
-# tokens in the attention back's second token group), full tiles and a row more, the
-# widest step of one FP4 group an ug task (`runner.UG_ONE_GROUP_ROWS_942`), both
-# sides of 24 rows, the widest step; and the widths of a DSpark draft layer's
-# FFN launch at one and two requests (5 rows a request). Each runs on this many
-# inputs.
+# in every ratio and the first step past it, 8, 9 and 11 rows (the attention
+# back's first token group full, then one and three tokens in its second), full
+# tiles and a row more, 17 rows (two tiles and five tokens, the last one in the
+# back's third token group), the widest step of one FP4 group an ug task
+# (`runner.UG_ONE_GROUP_ROWS_942`), both sides of 24 rows, 36 rows (the graph
+# width a step of five requests is padded to), the widest step; and the widths
+# of a DSpark draft layer's FFN launch at one and two requests (5 rows a
+# request). Each runs on this many inputs.
 EXACT_STEPS = (
     (1, 1, 2), (2, 1, 2), (1, 5, 2), (1, 6, 0), (1, 6, 1), (1, 6, 2), (7, 1, 2),
-    (9, 1, 2), (2, 5, 2), (11, 1, 2), (2, 6, 2), (13, 1, 2), (3, 6, 2), (4, 6, 2),
-    (5, 5, 2), (7, 6, 2),
+    (8, 1, 2), (9, 1, 2), (2, 5, 2), (11, 1, 2), (2, 6, 2), (13, 1, 2), (17, 1, 2),
+    (3, 6, 2), (4, 6, 2), (5, 5, 2), (6, 6, 2), (7, 6, 2),
 )  # fmt: skip
 EXACT_INPUTS = int(os.environ.get("DSV41_MONO_EXACT_INPUTS", "4"))
 # More steps of that test, on key lists that the indexer's selection ops wrote
