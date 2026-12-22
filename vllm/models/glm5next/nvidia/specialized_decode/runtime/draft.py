@@ -75,7 +75,7 @@ class SpecializedDraft(LayerStages):
             from ..indexer import IndexerStage
 
             for layer in self.layers:
-                IndexerStage(layer.self_attn.indexer)
+                IndexerStage(layer.self_attn)
         if self.policy.enabled("dsa_attn"):
             from ..dsa_attention import DsaAttentionStage
 

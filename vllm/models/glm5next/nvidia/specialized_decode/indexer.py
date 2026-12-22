@@ -20,6 +20,7 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
+from vllm.models.deepseek_v32.nvidia.glm53_decode.fp8 import DecodeWeights
 from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
 from .cutedsl.host import (
@@ -495,12 +496,22 @@ class IndexerStage:
     stock module, and every call outside a planned step runs the stock forward.
     """
 
-    def __init__(self, indexer):
+    def __init__(self, attention):
+        indexer = attention.indexer
         if indexer.rope_dim != 0:
             raise ValueError("the fused indexer path assumes a NoPE indexer")
         self.indexer = indexer
         self.stock = indexer.forward
         self.projection = IndexerProjection(indexer)
+
+        def repack():
+            proj = IndexerProjection(indexer)
+            return proj.weight, proj.fused_weight
+
+        # run after the indexer refreshes wk_weights_proj.
+        cached = self.projection.weight, self.projection.fused_weight
+        attention.indexer_weights = DecodeWeights()
+        attention.indexer_weights.repack = repack, cached
         # The SM100 MQA logits take BF16 head weights: writing them in BF16
         # saves the stock FP32 -> BF16 cast kernel, bit for bit.
         self.weights_dtype = (

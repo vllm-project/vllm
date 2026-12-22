@@ -31,6 +31,8 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64, Uint32
 
+from vllm.models.deepseek_v32.nvidia.glm53_decode.fp8 import DecodeWeights
+
 from .cutedsl.host import (
     stream,
     to_cute,
@@ -463,6 +465,7 @@ class DsaAttentionStage:
         self.q_size = w.q_lora_rank
         self.w_uk = mla.W_UK_T  # [N, P, L]
         self.w_uv = mla.W_UV.contiguous()  # [N, L, V]
+        attention.decode_weights = DecodeWeights((mla.W_UV, self.w_uv))
         # Token counts whose W_UV runs as the CuTe GEMV; cuBLAS's bmm otherwise.
         self.value_up_tokens = value_up_tokens
         self.stock = w.forward
