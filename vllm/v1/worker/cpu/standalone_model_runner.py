@@ -197,6 +197,7 @@ class StandaloneCPUModelRunner(LoRAModelRunnerMixin):
         if self.use_pp:
             self.pp_handler = PPHandler(
                 max_num_reqs=self.max_num_reqs,
+                decode_stagger=self.vllm_config.pp_decode_stagger,
                 device=device,
             )
 

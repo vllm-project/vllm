@@ -118,7 +118,12 @@ from vllm.config.parallel import (
     ExpertPlacementStrategy,
 )
 from vllm.config.scheduler import SchedulerPolicy
-from vllm.config.utils import get_field, is_runtime_default, replace
+from vllm.config.utils import (
+    get_field,
+    get_from_deprecated_env_if_set,
+    is_runtime_default,
+    replace,
+)
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
 from vllm.logger import configure_logging_if_needed, init_logger, suppress_logging
@@ -607,6 +612,7 @@ class EngineArgs:
         SchedulerConfig.long_prefill_token_threshold_adaptive
     )
     pp_microbatch_min_tokens: int = SchedulerConfig.pp_microbatch_min_tokens
+    pp_decode_microbatching: bool = SchedulerConfig.pp_decode_microbatching
     enable_prefill_progress: bool = SchedulerConfig.enable_prefill_progress
     max_num_seqs: int | None = None
     max_num_active_seqs: int | None = SchedulerConfig.max_num_active_seqs
@@ -1848,6 +1854,10 @@ class EngineArgs:
             **scheduler_kwargs["pp_microbatch_min_tokens"],
         )
         scheduler_group.add_argument(
+            "--pp-decode-microbatching",
+            **scheduler_kwargs["pp_decode_microbatching"],
+        )
+        scheduler_group.add_argument(
             "--enable-prefill-progress",
             **scheduler_kwargs["enable_prefill_progress"],
         )
@@ -2830,6 +2840,14 @@ class EngineArgs:
         assert model_config.max_model_len is not None, (
             "max_model_len must be set by this point"
         )
+        pp_decode_microbatching = self.pp_decode_microbatching
+        if current_platform.is_xpu() and get_from_deprecated_env_if_set(
+            "VLLM_XPU_PP_MICROBATCH",
+            removal_version="v0.37.0",
+            field_name="--no-pp-decode-microbatching",
+        ):
+            pp_decode_microbatching &= envs.VLLM_XPU_PP_MICROBATCH
+
         scheduler_config = SchedulerConfig(
             runner_type=model_config.runner_type,
             max_num_batched_tokens=self.max_num_batched_tokens,
@@ -2853,6 +2871,7 @@ class EngineArgs:
                 self.long_prefill_token_threshold_adaptive
             ),
             pp_microbatch_min_tokens=self.pp_microbatch_min_tokens,
+            pp_decode_microbatching=pp_decode_microbatching,
             enable_prefill_progress=self.enable_prefill_progress,
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,

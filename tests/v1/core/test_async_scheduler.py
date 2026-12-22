@@ -580,11 +580,15 @@ def test_no_steps_past_max_tokens_with_deep_batch_queue(
     assert num_steps == max_tokens
 
 
+@pytest.mark.parametrize("decode_stagger", [1, 3])
 @pytest.mark.parametrize("num_spec", [0, 3])
-def test_kv_pressure_preemption_with_inflight_output(num_spec: int):
+def test_kv_pressure_preemption_with_inflight_output(
+    num_spec: int, decode_stagger: int
+):
     """KV-pressure preemption of requests with in-flight async output.
 
-    PP=3 + async scheduling (batch queue of 4), a block pool small enough
+    PP=3 + async scheduling (batch queue of 4), with decode microbatching
+    (stagger 3) and without it (stagger 1), a block pool small enough
     that decodes contend and preempt mid-flight, and staggered arrivals so
     the batch queue actually pipelines. A preempted request's in-flight steps
     still return: their tokens must be delivered exactly once, their stale
@@ -598,6 +602,7 @@ def test_kv_pressure_preemption_with_inflight_output(num_spec: int):
     """
     max_tokens = 24
     scheduler = _create_async_pp_scheduler(num_spec)
+    scheduler.decode_stagger = decode_stagger
     requests = create_requests(
         num_requests=8, num_tokens=8, max_tokens=max_tokens, ignore_eos=True
     )

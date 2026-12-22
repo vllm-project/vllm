@@ -278,7 +278,7 @@ class PPTransportWorker:
 
         try:
             tp_rank = get_tp_group().rank_in_group
-            handler = PPHandler(4, 0, torch.device("cuda"))
+            handler = PPHandler(4, 0, pp_size, torch.device("cuda"))
             model = SimpleNamespace(
                 make_empty_intermediate_tensors=make_empty_intermediate_tensors_factory(
                     ["hidden_states"],

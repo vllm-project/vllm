@@ -380,6 +380,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.pp_handler = PPHandler(
                 max_num_reqs=self.max_num_reqs,
                 num_speculative_steps=self.num_speculative_steps,
+                decode_stagger=self.vllm_config.pp_decode_stagger,
                 device=self.device,
             )
 
@@ -1390,7 +1391,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     def update_pp_decode_requests(self, has_forward: bool = True):
         # For non-last PP ranks, update decode requests with sampler output from
-        # the prior step in which they were scheduled (pp_size steps ago).
+        # the prior step in which they were scheduled (pp_decode_stagger steps ago).
         if self.pp_handler is not None:
             outputs = self.pp_handler.get_prev_sampled_outputs(has_forward)
             if outputs is not None:
@@ -2438,7 +2439,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.postprocess_num_computed_tokens(input_batch)
             if not all_decode_next:
                 # Might contain non-final prefill chunks, which will be scheduled
-                # in the immediate next step (rather than in pp_size steps).
+                # in the immediate next step (rather than in pp_decode_stagger steps).
                 self.model_state.postprocess_state(input_batch.idx_mapping, 0)
 
             # Post-step KV connector related operations.

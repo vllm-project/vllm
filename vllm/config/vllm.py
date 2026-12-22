@@ -700,6 +700,15 @@ class VllmConfig:
         return pp_size
 
     @property
+    def pp_decode_stagger(self) -> int:
+        """Steps from one decode of a request to its next with async scheduling.
+        Non-last PP stages apply a step's sampled tokens this many steps later.
+        """
+        if self.scheduler_config.pp_decode_microbatching:
+            return self.parallel_config.pipeline_parallel_size
+        return 1
+
+    @property
     def max_in_flight_tokens(self) -> int:
         # Upper bound on tokens that are scheduled but not yet settled (freed):
         # every concurrent batch may hold up to a full `max_num_batched_tokens`.

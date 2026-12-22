@@ -46,14 +46,14 @@ def compute_need_sampled_mask(input_batch: InputBatch) -> np.ndarray | None:
 class PPHandler:
     """Synchronize sampled tokens from the last pipeline rank on CPU."""
 
-    def __init__(self, max_num_reqs: int, device: torch.device):
+    def __init__(self, max_num_reqs: int, decode_stagger: int, device: torch.device):
         pp_group = get_pp_group()
         self.is_last_rank = pp_group.is_last_rank
         self.last_rank = pp_group.last_rank
         self.device = device
 
         self.queue: deque[PendingRecv | None] = (
-            deque() if self.is_last_rank else deque([None] * pp_group.world_size)
+            deque() if self.is_last_rank else deque([None] * decode_stagger)
         )
         self.req_idx_gen_np = np.zeros(max_num_reqs, dtype=np.int32)
         self.broadcast_group = get_pp_broadcast_group().device_group
