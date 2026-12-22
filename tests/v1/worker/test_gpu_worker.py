@@ -149,6 +149,7 @@ def _loading_worker(monkeypatch, load_model, release_weight_page_cache=False):
         model_runner=SimpleNamespace(
             load_model=load_model, intermediate_tensors=None, pp_handler=None
         ),
+        model_share_engine=None,
         _maybe_get_memory_pool_context=lambda **kwargs: nullcontext(),
         _scoped_allocator_max_split=lambda **kwargs: nullcontext(),
         _external_weight_charges=ExternalWeightCharges(),
