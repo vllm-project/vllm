@@ -63,8 +63,9 @@ ROUTES = AmdKernelsRoutes(
 
 def relu2_row_skip_refusals(vllm_config) -> list[str]:
     """Why `AmdKernelsConfig.ergo_relu2_row_skip` cannot run in this deployment
-    (every reason; none when it is off). The re-laid w2 has one reader, the
-    `moe_experts` route, so every MoE call must take it."""
+    (every reason; none when it is off). Only the `moe_experts` route and the
+    fused-EP prefill read the re-laid w2, so every other MoE call must take the
+    route."""
     kc = vllm_config.kernel_config
     akr = kc.amd_kernels
     if not akr.ergo_relu2_row_skip:
@@ -81,20 +82,19 @@ def relu2_row_skip_refusals(vllm_config) -> list[str]:
             "ergo_relu2_row_skip and monokernel exclude each other: the monokernel "
             "reads the routed w2 in AITER's layout"
         )
-    if akr.ergo_fused_ep_prefill:
-        reasons.append(
-            "ergo_relu2_row_skip and ergo_fused_ep_prefill exclude each other: "
-            "fused EP reads the routed w2 in AITER's layout"
-        )
     pc = vllm_config.parallel_config
     if not pc.enable_expert_parallel:
         reasons.append("ergo_relu2_row_skip needs expert parallelism")
     if pc.enable_eplb:
-        # the route's fixed slot map would miss EPLB's rebalancing
-        reasons.append("ergo_relu2_row_skip: no EPLB")
+        reasons.append(
+            "ergo_relu2_row_skip and EPLB exclude each other: the route's fixed "
+            "slot map would miss the rebalancing"
+        )
     if vllm_config.weight_transfer_config is not None:
-        # transferred weights arrive in AITER's layout
-        reasons.append("ergo_relu2_row_skip: no weight transfer")
+        reasons.append(
+            "ergo_relu2_row_skip and weight transfer exclude each other: "
+            "transferred weights arrive in AITER's layout"
+        )
     return reasons
 
 
@@ -621,8 +621,11 @@ class AkrFusedEp:
             _fused_ep_runtimes[key] = rt
         mod = importlib.import_module(type(rt).__module__)
         qc = experts.quant_config
+        # w2 in the layout the experts route left it in
+        rows = moe.akr_experts is not None and moe.akr_experts.w2_rows
+        layout = {"w2_rows": True} if rows else {}
         weights = mod.ExpertWeights.from_shuffled(
-            routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale
+            routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale, **layout
         )
         max_tokens = int(getattr(mod, "MAX_TOKENS", 1024))
         norm_scale = ep.all_gather(

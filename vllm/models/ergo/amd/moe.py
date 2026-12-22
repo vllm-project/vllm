@@ -172,6 +172,9 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
     """AITER MXFP4 experts handing one unweighted GEMM2 row per route to the
     post-GEMM2 hook."""
 
+    # w2 is in the amd_kernels row layout (`ergo_relu2_row_skip`)
+    w2_relaid = False
+
     def apply(
         self,
         output: torch.Tensor,
@@ -191,6 +194,12 @@ class ErgoAiterMxfp4Experts(AiterMxfp4Experts):
         apply_router_weight_on_input: bool,
     ):
         num_tokens, top_k = topk_ids.shape
+        if self.w2_relaid:
+            raise RuntimeError(
+                "ergo_relu2_row_skip: AITER's experts cannot read the re-laid w2, "
+                f"and the amd_kernels route declined {num_tokens} rows; turn the "
+                "option off"
+            )
         if not self._uses_post_gemm2_hook(num_tokens):
             return super().apply(
                 output,
@@ -312,7 +321,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.eps = config.rms_norm_eps
         parallel_config = vllm_config.parallel_config
         # `AmdKernelsConfig.ergo_relu2_row_skip`: w2 re-laid at load for the
-        # experts route, its only reader
+        # experts route and the fused-EP prefill, its only readers
         self.relu2_row_skip = vllm_config.kernel_config.amd_kernels.ergo_relu2_row_skip
         self.max_step_rows = vllm_config.scheduler_config.max_num_batched_tokens
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
@@ -487,7 +496,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         ):
             raise RuntimeError(
                 "Weight reload is unsupported with the Ergo amd_kernels MoE routes; "
-                'disable them with {"amd_kernels": {"enabled": false}}'
+                'disable them with {"amd_kernels": {"enabled": false}} (and '
+                "without ergo_relu2_row_skip)"
             )
 
     def process_weights_after_loading(self) -> None:
@@ -517,7 +527,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                 )
         experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
-        self._check_w2_rows()
+        self._check_w2_rows(experts)
 
     def _prepare_amd_kernels(self, experts) -> None:
         if self.tp_experts or self.is_sequence_parallel:
@@ -549,6 +559,7 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             self.overlap_shared = self.akr_experts is not None and ROUTES.on(
                 "shared_overlap"
             )
+            self._check_w2_rows(experts)  # before fused EP's collective set-up
         if (
             run_fused_ep
             and reason is None
@@ -563,30 +574,23 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
                     prefer_mxfp8=self.use_fused_ep_shared_mxfp8,
                 )
 
-    def _check_w2_rows(self) -> None:
-        """`ergo_relu2_row_skip`: the route took this layer's experts, and w2
-        is in the row layout (the startup checks cover the deployment; this
-        covers the layer)."""
+    def _check_w2_rows(self, experts) -> None:
+        """`ergo_relu2_row_skip`: the route took this layer's experts and re-laid
+        w2, which `experts` (the stock path) then cannot read. The startup checks
+        cover the deployment; this covers the layer."""
         if not self.relu2_row_skip:
             return
-        if self.akr_experts is None:
+        if self.akr_experts is None or not self.akr_experts.w2_rows:
             raise ValueError(
                 "ergo_relu2_row_skip: the amd_kernels moe_experts route does not "
-                "serve this layer's experts (see the route's log line)"
+                "serve this layer's experts for steps of --max-num-batched-tokens "
+                "(its log line has the reason); turn the option off"
             )
+        experts.w2_relaid = True
         logger.info_once(
             "ergo_relu2_row_skip: the routed w2 is re-laid for the amd_kernels "
             "experts route"
         )
-
-    def _refuse_stock_experts(self, x: torch.Tensor) -> None:
-        """`ergo_relu2_row_skip`: only the amd_kernels route reads the re-laid
-        w2, so rows it declined cannot take the stock experts."""
-        if self.relu2_row_skip:
-            raise RuntimeError(
-                "ergo_relu2_row_skip: the amd_kernels experts route declined "
-                f"{tuple(x.shape)} {x.dtype} rows; no other path reads the re-laid w2"
-            )
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -748,13 +752,11 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
             if self.akr_experts is not None and self.akr_experts.serves(x_full):
                 routed, shared = self._forward_amd_kernels(x_full, router_logits)
             else:
-                self._refuse_stock_experts(x_full)
                 shared = self._shared_expert(x_full)
                 routed = self.experts(hidden_states=x_full, router_logits=router_logits)
             return sp_reduce_scatter_fp32(routed), sp_reduce_scatter_fp32(shared)
         if self.akr_experts is not None and self.akr_experts.serves(x):
             return self._forward_amd_kernels(x)
-        self._refuse_stock_experts(x)
         shared = self._shared_expert(x)
         # The hook swaps the partial shared row for the reduced one.
         self._tp_shared = shared if self.tp_experts else None

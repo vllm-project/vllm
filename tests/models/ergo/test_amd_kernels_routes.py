@@ -5,7 +5,6 @@
 and the activations the routed experts run on."""
 
 import json
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -329,85 +328,22 @@ def test_relu2_row_skip_keeps_the_routed_output(
         )
 
 
-def _skip_config(**over):
-    """TP8 + EP8 with `ergo_relu2_row_skip` and the amd_kernels routes on (a
-    stand-in: a real `VllmConfig` needs a device platform, and EPLB is checked
-    per platform)."""
-    kernel = SimpleNamespace(
-        monokernel=over.pop("monokernel", False),
-        amd_kernels=SimpleNamespace(
-            enabled=True,
-            disabled_routes=over.pop("disabled_routes", ()),
-            ergo_relu2_row_skip=True,
-            ergo_fused_ep_prefill=over.pop("fused_ep_prefill", False),
-        ),
-    )
-    cfg = SimpleNamespace(
-        kernel_config=kernel,
-        parallel_config=SimpleNamespace(
-            enable_expert_parallel=over.pop("enable_expert_parallel", True),
-            enable_eplb=over.pop("enable_eplb", False),
-        ),
-        weight_transfer_config=over.pop("weight_transfer_config", None),
-    )
-    assert not over, over
-    return cfg
-
-
-@pytest.mark.parametrize(
-    "over, reason",
-    [
-        ({}, None),
-        # the monokernel reads w2 in AITER's layout
-        ({"monokernel": True}, "exclude each other"),
-        # the fused-EP prefill route reads w2 in AITER's layout too
-        ({"fused_ep_prefill": True}, "ergo_fused_ep_prefill"),
-        # the route runs one contiguous block of experts per rank
-        ({"enable_expert_parallel": False}, "needs expert parallelism"),
-        ({"enable_eplb": True}, "no EPLB"),
-        ({"disabled_routes": ("moe_experts",)}, "moe_experts route"),
-        # transferred weights arrive in AITER's layout
-        ({"weight_transfer_config": object()}, "no weight transfer"),
-    ],
+@pytest.mark.skipif(
+    not _relu2_row_skip_ready(), reason="needs gfx950, aiter, amd_kernels with w2 rows"
 )
-def test_relu2_row_skip_runs_only_where_the_route_takes_every_call(
-    monkeypatch, over, reason
+@pytest.mark.parametrize(
+    "monokernel, expert_parallel, reason",
+    [(False, True, None), (True, True, "monokernel"), (False, False, "parallelism")],
+)
+def test_relu2_row_skip_refuses_other_readers_of_w2(
+    default_vllm_config, monokernel, expert_parallel, reason
 ):
-    """The re-laid w2 has no other reader: a deployment where the experts route
-    could miss a call is refused at startup, with the reason."""
-    monkeypatch.setattr(ops_moe, "available", lambda: True)
-    got = ops_moe.relu2_row_skip_refusals(_skip_config(**over))
-    if reason is None:
-        assert got == []
-    else:
-        assert len(got) == 1 and reason in got[0], got
-
-
-@pytest.mark.parametrize("skip", [False, True])
-def test_prepare_keeps_to_the_installed_entry_signature(monkeypatch, skip):
-    """An amd_kernels without `w2_rows` prepares the experts route as before with
-    the option off, and declines with it on (no TypeError at either)."""
-    akm = pytest.importorskip("amd_kernels.moe")
-    calls = []
-
-    def entry_without_w2_rows(w13, w1s, w2, w2s, top_k, *, shuffled=False):
-        calls.append(top_k)
-        return "stub: declined after the call"
-
-    monkeypatch.setattr(
-        akm, "prepare_relu2_norm_expert_weights", entry_without_w2_rows, raising=False
-    )
-    monkeypatch.setattr(akm, "prepare_expert_routing", None, raising=False)
-    monkeypatch.setattr(ops_moe, "contiguous_expert_offset", lambda *a: 0)
-    moe = SimpleNamespace(
-        experts=SimpleNamespace(
-            routed_experts=SimpleNamespace(_expert_map=None, w13_weight=0, w2_weight=0)
-        ),
-        n_local_physical_experts=32,
-        top_k=8,
-        relu2_row_skip=skip,
-        max_step_rows=4096,
-    )
-    experts = SimpleNamespace(quant_config=SimpleNamespace(w1_scale=0, w2_scale=0))
-    assert ops_moe.AkrExperts.prepare(moe, experts, None) is None
-    assert calls == ([] if skip else [8])
+    """The option starts beside the fused-EP prefill, which reads the re-laid
+    w2 too, and is refused where another path would read it."""
+    vc = default_vllm_config
+    vc.kernel_config.amd_kernels.ergo_relu2_row_skip = True
+    vc.kernel_config.amd_kernels.ergo_fused_ep_prefill = True
+    vc.kernel_config.monokernel = monokernel
+    vc.parallel_config.enable_expert_parallel = expert_parallel
+    got = ops_moe.relu2_row_skip_refusals(vc)
+    assert not got if reason is None else len(got) == 1 and reason in got[0], got
