@@ -207,6 +207,9 @@ def qwen4_mega_moe_deployment_unsupported_reasons(
     offload = vllm_config.offload_config
     if offload.prefetch.offload_group_size > 0 or offload.uva.cpu_offload_gb > 0:
         reasons.append("CPU weight offloading")
+    # The workspace keeps the memory of peer GPUs mapped: no process checkpoints.
+    if model_config.checkpoint_prepare_on_startup:
+        reasons.append("--checkpoint-prepare-on-startup")
     # bf16 atomics sum the expert partials, and the kernel variants follow the
     # batch size.
     if envs.VLLM_BATCH_INVARIANT:

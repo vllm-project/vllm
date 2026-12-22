@@ -100,7 +100,7 @@ vllm serve nvidia/Qwen3.8-Flash-Next-NVFP4 -dp 4 -tp 1 --enable-expert-parallel
 - Tensor, pipeline and prefill context parallel size 1.
 - Routed experts with the model's MoE geometry (hidden size 2560, intermediate size 640, 512 experts, top-10) that run as stored in the ModelOpt NVFP4 checkpoint (W4A4, so no `--quantization-config` that requantizes them or overrides their activation quantization).
 - bfloat16 activations.
-- No LoRA, micro-batching (dual batch overlap or `--ubatch-size` > 1), elastic EP, CPU weight offloading (`--cpu-offload-gb` or `--offload-group-size`), `VLLM_BATCH_INVARIANT=1` or `VLLM_USE_LOCALITY_DOMAINS=1`.
+- No LoRA, micro-batching (dual batch overlap or `--ubatch-size` > 1), elastic EP, CPU weight offloading (`--cpu-offload-gb` or `--offload-group-size`), `--checkpoint-prepare-on-startup`, `VLLM_BATCH_INVARIANT=1` or `VLLM_USE_LOCALITY_DOMAINS=1`.
 - Linear expert placement and no redundant EPLB experts, whether set by `num_redundant_experts` or by an `initial_placement` plan in `--eplb-config`.
 - `--all2all-backend` unset or `allgather_reducescatter`, and no `--all2all-timeout-seconds`.
 
@@ -112,7 +112,7 @@ The backend's workspace grows with `--max-num-batched-tokens`, and the KV cache 
 
 The output is not bitwise reproducible from run to run, even for the same batch, because the kernel adds up the expert outputs with bf16 atomics in a varying order. In our measurements of one MoE layer, 1000 runs of the same batch differed from the first run by up to about 5e-3 per output row (relative L2). For reproducible output, use another `--moe-backend`, for example `flashinfer_trtllm`.
 
-Process checkpoints (`/checkpoint/prepare` or `--checkpoint-prepare-on-startup`) are refused with this backend; use another `--moe-backend` to take them.
+Process checkpoints (`/checkpoint/prepare`) are refused with this backend; use another `--moe-backend` to take them.
 
 ## Benchmarking with dummy weights
 

@@ -405,6 +405,7 @@ _EXTERNAL_LB = {
 _EXTERNAL_LAUNCHER = {"distributed_executor_backend": "external_launcher"}
 _LOCALITY_DOMAINS = {"env": {"VLLM_USE_LOCALITY_DOMAINS": "1"}}
 _W4A16 = _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "W4A16_NVFP4"))
+_CHECKPOINT = {"enable_sleep_mode": True, "checkpoint_prepare_on_startup": True}
 
 
 @pytest.mark.parametrize(
@@ -515,6 +516,8 @@ _W4A16 = _quantization(_mixed_precision(_QWEN4_EXP_LAYERS, "W4A16_NVFP4"))
             {"offload_config": OffloadConfig(uva=UVAOffloadConfig(cpu_offload_gb=4))},
             ("CPU weight offloading",),
         ),
+        (_CHECKPOINT, ("--checkpoint-prepare-on-startup",)),
+        ({**_CHECKPOINT, "auto": True}, ("--checkpoint-prepare-on-startup",)),
     ],
 )
 def test_deployment_requirements(
@@ -545,6 +548,10 @@ def test_deployment_requirements(
             skip_tokenizer_init=True,
             hf_overrides=change.pop("hf_overrides", {}),
             quantization_config=change.pop("quantization_config", None),
+            enable_sleep_mode=change.pop("enable_sleep_mode", False),
+            checkpoint_prepare_on_startup=change.pop(
+                "checkpoint_prepare_on_startup", False
+            ),
         )
     capability = change.pop("capability", DeviceCapability(10, 0))
     multi_node_nvlink = change.pop("multi_node_nvlink", False)
