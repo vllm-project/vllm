@@ -56,6 +56,7 @@ ARG EFA_INSTALLER_SHA256=83993044fa4df3dc2f8b5c2f7051d61b9689441be023a2c92ea51d3
 ARG BUILD_BASE_IMAGE=pytorch/manylinux2_28-builder:cuda13.2-9f3983c9d680f3cc243dfa0524efcb881be7869e
 # Using cuda base image with minimal dependencies necessary for JIT compilation (FlashInfer, DeepGEMM, EP kernels)
 ARG FINAL_BASE_IMAGE=nvidia/cuda:${CUDA_VERSION}-base-ubuntu${UBUNTU_VERSION}
+ARG RUST_FRONTEND_BASE_IMAGE=ubuntu:${UBUNTU_VERSION}
 
 # By parameterizing the Deadsnakes repository URL, we allow third-party to use
 # their own mirror. When doing so, we don't benefit from the transparent
@@ -362,6 +363,38 @@ RUN --mount=type=bind,source=.git,target=.git \
     SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" \
     python3 tools/build_rust.py --stamp vllm/vllm-rs
 #################### RUST BUILD IMAGE ####################
+
+FROM scratch AS rust-frontend-binary
+COPY --from=rust-build /workspace/vllm/vllm-rs /vllm-rs
+
+FROM ${RUST_FRONTEND_BASE_IMAGE} AS vllm-rust-frontend
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates ffmpeg libturbojpeg libwebp7 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 2000 --gid 0 --create-home vllm \
+    && install -d -o vllm -g root -m 0775 /home/vllm/.cache/huggingface \
+    && chmod -R g+rwX /home/vllm
+RUN ffmpeg -version && ffprobe -version \
+    && ldconfig -p | grep -Fq libturbojpeg.so.0 \
+    && ldconfig -p | grep -Fq libwebp.so.7
+COPY --chmod=0755 --from=rust-frontend-binary /vllm-rs /usr/local/bin/vllm-rs
+COPY LICENSE /usr/share/doc/vllm/LICENSE
+ARG VLLM_BUILD_COMMIT
+ARG VLLM_BUILD_PIPELINE
+ARG VLLM_BUILD_URL
+ARG VLLM_IMAGE_TAG
+LABEL org.opencontainers.image.source="https://github.com/vllm-project/vllm" \
+      org.opencontainers.image.revision="${VLLM_BUILD_COMMIT:-unknown}" \
+      org.opencontainers.image.version="${VLLM_IMAGE_TAG:-local/vllm-rust-frontend:dev}" \
+      ai.vllm.build.pipeline="${VLLM_BUILD_PIPELINE:-local}" \
+      ai.vllm.build.url="${VLLM_BUILD_URL}" \
+      ai.vllm.image.tag="${VLLM_IMAGE_TAG:-local/vllm-rust-frontend:dev}"
+ENV HOME=/home/vllm
+USER 2000:0
+WORKDIR /home/vllm
+EXPOSE 8000
+ENTRYPOINT ["vllm-rs"]
+CMD ["--help"]
 
 #################### BUILD DEPS IMAGE ####################
 # Share build requirements between csrc-build and build.

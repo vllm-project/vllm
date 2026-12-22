@@ -74,6 +74,19 @@ steps:
         - exit_status: -10  # Agent was lost
           limit: 2
 
+  - label: ":docker: Standalone Rust frontend image"
+    key: rust-frontend-image
+    depends_on: [image-build]
+    timeout_in_minutes: 60
+    source_file_dependencies:
+      - docker/Dockerfile
+      - .dockerignore
+      - LICENSE
+      - .buildkite/image_build/image_build.yaml
+      - .buildkite/image_build/image_build_rust_frontend.sh
+    commands:
+      - bash .buildkite/image_build/image_build_rust_frontend.sh "$IMAGE_TAG"
+
   - label: ":docker: Build CPU image"
     key: image-build-cpu
     depends_on: []
