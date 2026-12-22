@@ -12,15 +12,15 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.qwen4_dspine2 import Qwen4DSpine2DraftModel
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.utils.import_utils import resolve_obj_by_qualname
-from vllm.v1.worker.gpu.spec_decode.dspine.common import check_dspine_lm_head
-from vllm.v1.worker.gpu.spec_decode.dspine.config import DSpineSpeculatorConfig
-from vllm.v1.worker.gpu.spec_decode.dspine.qwen4 import (
-    DSpine2Speculator,
-    _full_vocab_weight,
-)
-from vllm.v1.worker.gpu.spec_decode.dspine.qwen4_config import (
+from vllm.v1.worker.gpu.spec_decode.dspine.config import (
     DSpine2SpeculatorConfig,
-    parse_dspine2_config,
+    DSpineSpeculatorConfig,
+)
+from vllm.v1.worker.gpu.spec_decode.dspine.speculator import (
+    DSpine2Speculator,
+    DSpineSpeculator,
+    _full_vocab_weight,
+    check_dspine_lm_head,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     _resolve_checkpoint_config_class,
@@ -127,7 +127,7 @@ def test_dspine_checkpoint_dispatch(method, second):
     cls.apply_options(spec)
     config = cls(spec)
     worker_cls = resolve_obj_by_qualname(config.speculator_class)
-    assert (worker_cls is DSpine2Speculator) is second
+    assert worker_cls is (DSpine2Speculator if second else DSpineSpeculator)
     assert config.parallel_drafting and config.uses_aux_hidden_states
     assert not config.supports_watermarking
     assert config.projects_context_kv is not second
@@ -147,28 +147,34 @@ def test_dspine_lm_head_must_allow_direct_weight_reads():
         check_dspine_lm_head(SimpleNamespace(quant_method=object()))
 
 
-def test_parse_dspine2_config_and_aux_layers():
-    parsed = parse_dspine2_config(SimpleNamespace(**_draft_config()))
-    assert parsed["aux_layers"] == (20, 24, 28, 32, 34, 36, 38)
-    assert parsed["qsa_target_layers"] == (23, 27, 31, 35, 39)
-    assert parsed["gdn_layer_map"] == (None, None, 34, 34, 38)
+def test_dspine2_aux_layers():
+    config = DSpine2SpeculatorConfig
+    assert config.aux_layers == (20, 24, 28, 32, 34, 36, 38)
+    assert config.qsa_layers == (23, 27, 31, 35, 39)
+    assert config.gdn_layer_map == (None, None, 34, 34, 38)
 
 
-def test_parse_dspine2_config_rejects_wrong_version_and_layers():
+@pytest.mark.parametrize(
+    ("section", "key", "value", "error"),
+    [
+        ("dspine2_config", "version", 1, "version 2"),
+        (
+            "dspine2_config",
+            "qsa_target_layers",
+            [23, 27, 31, 35, 38],
+            "qsa_target_layers",
+        ),
+        ("dflash_config", "block_size", 16, "block_size conflicts"),
+        ("dflash_config", "zero_draft_kv", False, "zero_draft_kv"),
+        ("dspine2_config", "enable_qsp_bridge", "false", "enable_qsp_bridge"),
+        ("dspine2_config", "num_proposals", 7.5, "num_proposals"),
+    ],
+)
+def test_dspine2_rejects_invalid_checkpoint(section, key, value, error):
     bad = _draft_config()
-    bad["dspine2_config"]["version"] = 1
-    with pytest.raises(ValueError, match="version 2"):
-        parse_dspine2_config(SimpleNamespace(**bad))
-
-    bad = _draft_config()
-    bad["dspine2_config"]["qsa_target_layers"] = [23, 27, 31, 35, 38]
-    with pytest.raises(ValueError, match="qsa_target_layers"):
-        parse_dspine2_config(SimpleNamespace(**bad))
-
-    bad = _draft_config()
-    bad["dflash_config"]["block_size"] = 16
-    with pytest.raises(ValueError, match="block_size conflicts"):
-        parse_dspine2_config(SimpleNamespace(**bad))
+    bad[section][key] = value
+    with pytest.raises(ValueError, match=error):
+        DSpine2SpeculatorConfig._validate_checkpoint(SimpleNamespace(**bad))
 
 
 def test_adapt_draft_config_injects_hc_mix_and_aux_layers():
@@ -261,14 +267,9 @@ def test_full_vocab_weight_reconstructs_tp2_shards():
             assert dim == 0
             return torch.cat((tensor, other), dim=0)
 
-    full = _full_vocab_weight(
-        FakeModule(),
-        local,
-        vocab_size=12,
-        device=torch.device("cpu"),
-        tp_size=2,
-        tp_group=FakeGroup(),
-    )
+    module = FakeModule()
+    module.weight = local
+    full = _full_vocab_weight(module, 12, FakeGroup())
     torch.testing.assert_close(
         full, torch.cat((local[:5], other[:5], local[5:], other[5:]))
     )
@@ -327,9 +328,8 @@ def test_b8_commits_only_verified_rows(offset):
     spec = object.__new__(DSpine2Speculator)
     spec.device = torch.device("cpu")
     spec.max_num_reqs = 8
-    spec.cfg = {"hidden_size": 1}
-    spec._h_prev = torch.zeros(9, 1)
-    spec._aux_prev = torch.zeros(9, 5, 1)
+    spec.hidden_size = 1
+    spec.num_speculative_steps = 7
     spec._bnd = {lid: torch.zeros(9, 3, 1) for lid in (34, 38)}
     spec._bnd_valid = torch.zeros(9, 3, dtype=torch.bool)
     spec._gdn_layers = {
@@ -351,9 +351,9 @@ def test_b8_commits_only_verified_rows(offset):
 
     def capture(**kwargs):
         seen.update(kwargs)
-        return torch.zeros(8, 7, dtype=torch.long)
+        return torch.zeros(8, 7, dtype=torch.long), None
 
-    spec._run_draft = capture
+    spec.model = SimpleNamespace(forward_draft_step=capture)
     spec.propose(
         batch,
         {"34": md, "38": md},
@@ -370,11 +370,32 @@ def test_b8_commits_only_verified_rows(offset):
     last = torch.arange(8) * 9
     assert seen["anc_tok"].tolist() == idx.tolist()
     assert seen["anc_pos"].tolist() == list(range(offset + 1, offset + 9))
-    assert seen["qsa_counts"][23].tolist() == seen["anc_pos"].tolist()
+    assert seen["qsa_sel_counts"][23].tolist() == seen["anc_pos"].tolist()
     assert seen["h_prev"][:, 0].tolist() == last.tolist()
     assert seen["gdn_state_slots"][34].tolist() == (last + 1).tolist()
     assert seen["gdn_bnd_valid"][0].tolist() == [False, False, True]
     assert seen["gdn_bnd_x"][38][:, -1, 0].tolist() == (last + 6).tolist()
+    # A padded row and an unfinished prefill must not produce tokens. Only
+    # the prefill row can advance request history.
+    before = spec._bnd[34].clone()
+    batch.idx_mapping = idx.clone()
+    batch.idx_mapping[0] = -1
+    result = spec.propose(
+        batch,
+        {"34": md, "38": md},
+        {},
+        rows,
+        [rows + 100 + i for i in range(7)],
+        torch.tensor([1, 0, 1, 1, 1, 1, 1, 1]),
+        idx,
+        torch.arange(8)[:, None],
+        None,
+        None,
+        None,
+    )
+    assert (result[:2] == -1).all() and (result[2:] == 0).all()
+    torch.testing.assert_close(spec._bnd[34][7], before[7])
+    assert spec._bnd[34][6, -1, 0].item() == 113
     spec.add_request(7, None)
     assert not spec._bnd_valid[7].any()
 
@@ -425,3 +446,47 @@ def test_qsa_cannot_substitute_indexer_group_for_missing_main_cache():
     )
     with pytest.raises(ValueError, match="QSA layer 23"):
         spec.set_attn(None, config, None, None, None, [])
+
+
+def test_gdn_history_keeps_only_committed_rows_across_chunks():
+    spec = object.__new__(DSpine2Speculator)
+    spec.device = torch.device("cpu")
+    spec.hidden_size = 1
+    spec._bnd = {lid: torch.zeros(3, 3, 1) for lid in (34, 38)}
+    spec._bnd_valid = torch.zeros(3, 3, dtype=torch.bool)
+    idx = torch.tensor([1, 0])
+    rows = torch.arange(10).float()[:, None]
+    taps = [rows + 10 * i for i in range(7)]
+    spec._update_gdn_history(idx, torch.tensor([2, 6]), torch.tensor([3, 2]), taps)
+    assert spec._bnd_valid[0].tolist() == [False, True, True]
+    spec._update_gdn_history(
+        idx.flip(0), torch.tensor([8, 9]), torch.tensor([1, 0]), taps
+    )
+    assert spec._bnd[34][0, :, 0].tolist() == [45, 46, 48]
+    assert spec._bnd[38][1, :, 0].tolist() == [60, 61, 62]
+    assert spec._bnd_valid[:2].all()
+    spec.reset_state()
+    assert not spec._bnd_valid.any()
+    assert not spec._bnd[34].any()
+
+
+def test_original_dspine_uses_the_transition_head():
+    spec = object.__new__(DSpineSpeculator)
+    spec.shared_head_dtype = None
+    spec.num_speculative_steps = spec.top_k = 2
+    spec.num_query_per_req = 3
+    spec.sample_indices = torch.tensor([1, 2, 4, 5])
+    spec.input_buffers = SimpleNamespace(input_ids=torch.tensor([7, 0, 0, 9, 0, 0]))
+    hidden = torch.arange(12).reshape(6, 2)
+
+    def score(ids, features, anchors):
+        assert anchors.tolist() == [7, 9]
+        torch.testing.assert_close(features, ids + 10)
+        return features
+
+    spec.model = SimpleNamespace(
+        compute_candidates=lambda rows: (rows, None), compute_transition_scores=score
+    )
+    ids, scores = spec._prepare_candidates((hidden, hidden + 10), 2)
+    torch.testing.assert_close(ids.flatten(0, 1), hidden[spec.sample_indices])
+    torch.testing.assert_close(scores, ids + 10)

@@ -1775,7 +1775,7 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                     f"methods on this platform: {sorted(supported_methods)}"
                 )
             if spec_config.method == "dflash":
-                from vllm.v1.worker.gpu.spec_decode.dspine.qwen4_config import (
+                from vllm.v1.worker.gpu.spec_decode.dspine.config import (
                     DSpine2SpeculatorConfig,
                 )
 

@@ -13,9 +13,8 @@ from torch import nn
 
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.v1.worker.gpu.spec_decode.dspine.qwen4_config import (
+from vllm.v1.worker.gpu.spec_decode.dspine.config import (
     DSpine2SpeculatorConfig,
-    parse_dspine2_config,
 )
 
 
@@ -103,7 +102,7 @@ def _dflash_conv_finish(
     return out
 
 
-def _expected_weight_keys(cfg: dict[str, Any]) -> set[str]:
+def _expected_weight_keys() -> set[str]:
     keys: set[str] = {
         "aux_fusion.down.weight",
         "aux_fusion.up.weight",
@@ -187,7 +186,7 @@ def _expected_weight_keys(cfg: dict[str, Any]) -> set[str]:
                 f"{p}.qsa_reader.v_proj.weight",
             }
         )
-    for i, mode in enumerate(cfg["gdn_modes"]):
+    for i, mode in enumerate(DSpine2SpeculatorConfig.gdn_modes):
         if mode == "none":
             continue
         p = f"layers.{i}"
@@ -249,16 +248,15 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self.draft_model_config = vllm_config.speculative_config.draft_model_config
         assert self.draft_model_config is not None
         self.hf_config = self.draft_model_config.hf_config
-        self.cfg = parse_dspine2_config(self.hf_config)
-        self.block_size = int(self.cfg["block_size"])
-        self.num_proposals = int(self.cfg["num_proposals"])
-        self.hidden_size = int(self.cfg["hidden_size"])
-        self.vocab_size = int(self.cfg["vocab_size"])
+        self.block_size = self.speculator_config_class.block_size
+        self.num_proposals = self.block_size - 1
+        self.hidden_size = self.hf_config.hidden_size
+        self.vocab_size = self.hf_config.vocab_size
         self.eps = float(getattr(self.hf_config, "rms_norm_eps", 1e-6))
         self.rope_theta = float(getattr(self.hf_config, "rope_theta", 10_000_000.0))
         self._raw_state: dict[str, torch.Tensor] = {}
         self._packed = False
-        self._expected_keys = _expected_weight_keys(self.cfg)
+        self._expected_keys = _expected_weight_keys()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded: set[str] = set()
@@ -474,8 +472,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
             ).contiguous()
 
             gdn: dict[str, Any] | None = None
-            mode = self.cfg["gdn_modes"][li]
-            target_lid = self.cfg["gdn_layer_map"][li]
+            mode = self.speculator_config_class.gdn_modes[li]
+            target_lid = self.speculator_config_class.gdn_layer_map[li]
             if mode != "none" and target_lid is not None:
                 gp = f"{p}.gdn_reader"
                 cp = f"{p}.clsm_gate"
@@ -555,7 +553,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
 
             self.layers.append(
                 {
-                    "qsa_lid": int(self.cfg["qsa_target_layers"][li]),
+                    "qsa_lid": self.speculator_config_class.qsa_layers[li],
                     "in_norm_w": raw[f"{p}.input_layernorm.weight"]
                     .to(torch.bfloat16)
                     .contiguous(),
@@ -1357,7 +1355,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
 
         h_raw = hn
         p1_logits = F.linear(h_raw.reshape(n_rows, hidden), self.lm_head_w)
-        p1_cand_ids = self._fast_vocab_topk(p1_logits, 1024).view(c, bsz, 1024)
+        k = self.speculator_config_class.pass1_topk
+        p1_cand_ids = self._fast_vocab_topk(p1_logits, k).view(c, bsz, k)
 
         # Greedy CausalTailCorrector walk.
         cur_tok = anc_tok.long()
