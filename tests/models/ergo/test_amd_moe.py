@@ -142,27 +142,37 @@ def test_aiter_mxfp4_matches_triton_experts(
     _assert_close(outputs["TritonExperts"], outputs[aiter_experts], mean_gap=mean_gap)
 
 
-_reduce_scatters = {"attention": 0, "moe": 0}
+_calls = {"attention": 0, "moe": 0, "pull": 0}
 
 
-def _count_reduce_scatters(model) -> None:
+def _count_calls(model) -> None:
     """Counts this worker's `sp_reduce_scatter_fp32` calls in Ergo's attention and
-    in its MoE from here on."""
+    in its MoE, and its Ulysses peer-pull exchanges to heads, from here on."""
     from vllm.models.ergo.amd import attention, moe
 
     for name, module in (("attention", attention), ("moe", moe)):
-        _reduce_scatters[name] = 0
+        _calls[name] = 0
         reduce_scatter = module.sp_reduce_scatter_fp32
 
         def counted(x: torch.Tensor, name=name, reduce_scatter=reduce_scatter):
-            _reduce_scatters[name] += 1
+            _calls[name] += 1
             return reduce_scatter(x)
 
         module.sp_reduce_scatter_fp32 = counted
+    _calls["pull"] = 0
+    exchange = model.model.layers[0].attention.ulysses_exchange
+    if exchange is not None:
+        to_heads = exchange.to_heads
+
+        def pulled(x: torch.Tensor) -> torch.Tensor:
+            _calls["pull"] += 1
+            return to_heads(x)
+
+        exchange.to_heads = pulled
 
 
-def _num_reduce_scatters(model) -> dict[str, int]:
-    return dict(_reduce_scatters)
+def _num_calls(model) -> dict[str, int]:
+    return dict(_calls)
 
 
 def _ulysses_weights_built(model) -> bool:
@@ -206,7 +216,8 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
     without Ulysses attention, decode the same captured in CUDA graphs as run
     eagerly (with Ulysses prefill above the captured sizes), a weight reload
     refills the Ulysses weights, and steps below `ULYSSES_MIN_TOKENS` keep the
-    all-gather and reduce-scatter."""
+    all-gather and reduce-scatter. Ulysses attention exchanges through the
+    symmetric-memory peer pull."""
     # `apply_model` sends a function to the workers.
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
@@ -260,17 +271,18 @@ def test_sequence_parallel_matches_all_reduce(vllm_runner, tmp_path: Path, monke
                 continue
             if not below_min:
                 llm.llm.apply_model(partial(_set_ulysses_min_tokens, min_tokens=0))
-            llm.llm.apply_model(_count_reduce_scatters)
+            llm.llm.apply_model(_count_calls)
             outputs[arm] = _prompt_logprobs(llm.llm.generate(prompts, SAMPLING_PARAMS))
             (out,) = llm.llm.generate([odd], first_token)[0].outputs
             first[arm] = (out.token_ids[0], out.logprobs[0][out.token_ids[0]])
-            calls = llm.llm.apply_model(_num_reduce_scatters)
+            calls = llm.llm.apply_model(_num_calls)
             assert len(calls) == 2, calls
             attention_sharded = min_tokens > 0 and (ulysses == "off" or below_min)
             for n in calls:
                 assert (n["moe"] > 0) is (min_tokens > 0), calls
                 assert (n["attention"] > 0) is attention_sharded, calls
             if ulysses == "full" and not below_min:
+                assert all(n["pull"] > 0 for n in calls), calls
                 refilled = llm.llm.collective_rpc(_reload_refills_ulysses_weights)
                 assert refilled == [True] * 2, refilled
     ref_token, ref = first["all_reduce"]
@@ -360,6 +372,85 @@ def test_sp_reduce_scatter_fp32_rounds_once(monkeypatch, tp_size: int, aiter: bo
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", str(int(aiter)))
     monkeypatch.setenv("VLLM_ROCM_USE_AITER_CUSTOM_AR", "1")
     multi_process_parallel(monkeypatch, tp_size, 1, _sp_reduce_scatter_fp32_rank)
+
+
+class _SkewedBarrier:
+    """A symmetric-memory handle whose barrier, when `late`, delays this rank's
+    next pull on the GPU."""
+
+    def __init__(self, handle) -> None:
+        self.handle, self.late = handle, False
+
+    def barrier(self) -> None:
+        self.handle.barrier()
+        if self.late:
+            torch.cuda._sleep(1_000_000)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _ulysses_peer_pull_rank(monkeypatch, tp_size, pp_size, rank, port) -> None:
+    from tests.utils import init_test_distributed_environment
+    from vllm.distributed import ensure_model_parallel_initialized
+    from vllm.models.ergo.amd import attention
+    from vllm.models.ergo.amd.ops.ulysses_exchange import UlyssesExchange
+    from vllm.utils.math_utils import cdiv
+
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        device = torch.device("cuda", rank)
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        g = torch.Generator(device).manual_seed(rank)
+        max_tokens = 128 * tp_size
+        # Larger steps before smaller ones leave stale rows past the step's
+        # tokens in the buffer; most sizes pad the last rank.
+        sizes = (max_tokens, max_tokens - 3, 5, 16 * tp_size + 1, 1, 37)
+        sizes += (16 * tp_size, max_tokens - tp_size)
+        # Ergo's widths a rank.
+        qkv_cols, o_cols = 10240 // tp_size, 8192 // tp_size
+        exchange = UlyssesExchange.build(max_tokens, qkv_cols, o_cols, torch.bfloat16)
+        assert exchange is not None
+        barrier = _SkewedBarrier(exchange.handle)
+        m.setattr(exchange, "handle", barrier)
+        exchanged = []
+        for layer, num_tokens in enumerate(sizes):
+            rows = cdiv(num_tokens, tp_size)
+            if layer % tp_size == rank:
+                # This layer's inputs arrive late on one rank.
+                torch.cuda._sleep(1_000_000)
+            # Another rank reads late, after its barriers.
+            barrier.late = (layer + 1) % tp_size == rank
+            x = torch.randn(
+                rows, tp_size * qkv_cols, generator=g, device=device
+            ).bfloat16()
+            heads = exchange.to_heads(x)
+            attn_out = torch.randn(
+                num_tokens, o_cols, generator=g, device=device
+            ).bfloat16()
+            exchanged.append((x, heads, attn_out, exchange.to_tokens(attn_out, rows)))
+        for x, heads, attn_out, tokens in exchanged:
+            rows = x.shape[0]
+            torch.testing.assert_close(
+                heads, attention._to_heads(x, None), atol=0, rtol=0
+            )
+            torch.testing.assert_close(
+                tokens, attention._to_tokens(attn_out, rows, None), atol=0, rtol=0
+            )
+
+
+@pytest.mark.parametrize(
+    "tp_size", [pytest.param(n, marks=multi_gpu_marks(num_gpus=n)) for n in (2, 4, 8)]
+)
+@pytest.mark.timeout(600)
+def test_ulysses_peer_pull_matches_rccl(monkeypatch, tp_size: int):
+    """The Ulysses exchanges' symmetric-memory peer pull returns RCCL's outputs
+    bit for bit, padding rows included, over alternating QKV and O exchanges
+    with stale rows in its buffer and rank skew (GPU sleeps inject the skew)
+    both before the inputs are staged and between a barrier and the pull it
+    releases."""
+    multi_process_parallel(monkeypatch, tp_size, 1, _ulysses_peer_pull_rank)
 
 
 @gfx950_only

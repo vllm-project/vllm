@@ -53,6 +53,7 @@ from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.moe import ROUTES as moe_routes
 from .ops.norm import AllReduceBoundary, residual_norm
+from .ops.ulysses_exchange import UlyssesExchange
 
 logger = init_logger(__name__)
 
@@ -347,6 +348,9 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         self.ulysses_prefill = self.plan.ulysses_min is not None
         for layer in self.layers:
             layer.attention.ulysses = self.ulysses_prefill
+        # Built once, after the first load: a reload keeps it.
+        self.ulysses_exchange_built = False
+        self.use_ubatching = parallel_config.use_ubatching
         self.vocab_table = None
         self.use_vocab_table = ROUTES.on("ergo_vocab_embed")
         if self.use_vocab_table and not replicated_vocab_table_enabled():
@@ -370,6 +374,21 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
             logger.info_once(
                 "Ergo Ulysses prefill: full QKV/O weights %.2f GiB.", nbytes / 2**30
             )
+            if self.use_ubatching:
+                # Microbatched steps use RCCL, and the profile run is not
+                # microbatched: RCCL's buffers must exist at KV sizing.
+                logger.info_once("Ergo Ulysses exchanges use RCCL: DBO.")
+            elif not self.ulysses_exchange_built:
+                self.ulysses_exchange_built = True
+                attn = self.layers[0].attention
+                exchange = UlyssesExchange.build(
+                    self.max_num_tokens,
+                    attn.q_size + 2 * attn.kv_size,
+                    attn.q_size,
+                    attn.ulysses_weights[0].dtype,
+                )
+                for layer in self.layers:
+                    layer.attention.ulysses_exchange = exchange
         if self.plan.fused_ep_min is None:
             for layer in self.layers:
                 if isinstance(layer.feed_forward, ErgoMoE):

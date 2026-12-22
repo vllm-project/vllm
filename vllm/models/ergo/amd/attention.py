@@ -26,6 +26,7 @@ from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from ..configs import ErgoConfig
 from .akr_attention import ErgoAttentionKernels, decode_only
 from .ops.sequence_parallel import sp_reduce_scatter_fp32
+from .ops.ulysses_exchange import UlyssesExchange
 
 # Smaller token-sharded steps all-gather and reduce-scatter around attention:
 # Ulysses only gets ahead from about 3k tokens at TP8 on MI355X.
@@ -113,6 +114,7 @@ class ErgoAttention(nn.Module):
         self.ulysses = False
         self.ulysses_min_tokens = ULYSSES_MIN_TOKENS
         self.ulysses_weights: tuple[torch.Tensor, torch.Tensor] | None = None
+        self.ulysses_exchange: UlyssesExchange | None = None
 
     def process_weights_after_loading(self) -> None:
         if self.ulysses:
@@ -147,12 +149,18 @@ class ErgoAttention(nn.Module):
             and num_tokens >= self.ulysses_min_tokens
         ):
             qkv_weight, o_weight = self.ulysses_weights
-            qkv = _to_heads(torch.ops.vllm.rocm_unquantized_gemm(x, qkv_weight))
+            # Decided the same on every rank: the peer pull's barriers pair up.
+            exchange = self.ulysses_exchange
+            if exchange is not None and not exchange.applies(num_tokens):
+                exchange = None
+            qkv = _to_heads(
+                torch.ops.vllm.rocm_unquantized_gemm(x, qkv_weight), exchange
+            )
             qkv = qkv[:num_tokens]
             self.qk_norm_rope(qkv, positions)
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             return torch.ops.vllm.rocm_unquantized_gemm(
-                _to_tokens(self.attn(q, k, v), x.shape[0]), o_weight
+                _to_tokens(self.attn(q, k, v), x.shape[0], exchange), o_weight
             )
         if sequence_parallel:
             x = sp_all_gather(x)[:num_tokens]
@@ -184,17 +192,25 @@ class ErgoAttention(nn.Module):
         )
 
 
-def _to_heads(x: torch.Tensor) -> torch.Tensor:
+def _to_heads(x: torch.Tensor, exchange: UlyssesExchange | None) -> torch.Tensor:
     """`[rows, tp * cols]` `sp_shard` rows, columns grouped by owning rank ->
-    `[tp * rows, cols]`: every token's columns of the current rank, padding last."""
+    `[tp * rows, cols]`: every token's columns of the current rank, padding last.
+    Through `exchange`'s peer pull where given, else RCCL."""
+    if exchange is not None:
+        return exchange.to_heads(x)
     tp = get_tensor_model_parallel_world_size()
     send = x.view(x.shape[0], tp, -1).transpose(0, 1).contiguous()
     return _all_to_all(send).flatten(0, 1)
 
 
-def _to_tokens(x: torch.Tensor, rows: int) -> torch.Tensor:
+def _to_tokens(
+    x: torch.Tensor, rows: int, exchange: UlyssesExchange | None
+) -> torch.Tensor:
     """`[num_tokens, cols]` -> `[rows, tp * cols]`: the current rank's `sp_shard`
-    rows with every rank's columns, in rank order."""
+    rows with every rank's columns, in rank order. Through `exchange`'s peer pull
+    where given, else RCCL."""
+    if exchange is not None:
+        return exchange.to_tokens(x, rows)
     tp = get_tensor_model_parallel_world_size()
     x = torch.nn.functional.pad(x, (0, 0, 0, rows * tp - x.shape[0]))
     send = x.view(tp, rows, -1).contiguous()
