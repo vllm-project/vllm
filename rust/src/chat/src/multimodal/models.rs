@@ -52,6 +52,11 @@ pub(crate) fn register_builtin(registry: &mut MultimodalRegistry) {
     ] {
         registry.set_default_item_limit(model_type, MmModality::Video, 32);
     }
+
+    // The seconds each temporal grid of the clip spans, which scale Qwen2.5-VL's
+    // temporal M-RoPE positions. Qwen2-VL, EXAONE 4.5 and Qwen-Omni read the key
+    // too but keep their default: Python sends them none, or that value.
+    registry.rename_video_metadata("qwen2_5_vl", "video_second_per_grid", "second_per_grid_ts");
 }
 
 /// OpenAI CLIP normalization stats, the default of HF image processors.
