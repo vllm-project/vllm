@@ -172,12 +172,9 @@ def _verify_mma(S, x, dt, A, B, C):
     # Token j contributes (C_i . B_j) * exp(g_i - g_j) * dt_j * x_j to i >= j.
     causal = t[:, None] >= t[None, :]
     decay = tl.exp(tl.where(causal, g[:, None] - g[None, :], -float("inf")))
-    # As in GDN ReplaySSM, retain the FP32 state's residual in a second
-    # BF16 product. B and C are already BF16.
-    hi = S.to(tl.bfloat16)
-    lo = (S - hi.to(tl.float32)).to(tl.bfloat16)
     cb = tl.dot(C, tl.trans(B))
-    cs = tl.dot(C, tl.trans(hi), tl.dot(C, tl.trans(lo)))
+    # Use TF32x3 to reduce rounding error in the FP32 state projection.
+    cs = tl.dot(C.to(tl.float32), tl.trans(S), input_precision="tf32x3")
     out = tl.exp(g)[:, None] * cs
     out += tl.sum((cb * decay)[:, :, None] * dt_x[None, :, :], axis=1)
 
