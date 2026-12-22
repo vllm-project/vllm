@@ -109,33 +109,40 @@ def _check_outputs(dtype: torch.dtype) -> None:
                     assert torch.equal(scales, want_scales.view(-1))
 
 
-def _check_reduction(dtype: torch.dtype) -> None:
-    """Back-to-back boundaries in replayed graphs: each writes twice the all-reduced
-    update, bit for bit, whatever the previous ones left in the mailboxes."""
-    inf = torch.full((STREAMS,), torch.inf, device="cuda")
-    reads = [
-        (torch.zeros(STREAMS, device="cuda"), torch.ones(HIDDEN).cuda().bfloat16())
-    ]
+def _check_order(dtype: torch.dtype) -> None:
+    """Boundaries chained in replayed graphs as in a model: each reads the streams of
+    the one before, and every other one all-reduces the norm that it wrote. Each adds
+    its all-reduced update to its streams, bit for bit."""
+    zeros = torch.zeros(STREAMS, device="cuda")
+    reads = [(zeros, torch.ones(HIDDEN, device="cuda").bfloat16())]
+    # Write and retention weights of one; one read, stored in BF16.
+    args = None, zeros, zeros + torch.inf, 1.0, reads, (False, True, *[False] * 4)
+
+    def chain(streams, partials):
+        links = []
+        for x in partials:
+            for _ in range(2):
+                out, normed, *_ = _boundary(streams, x, *args)
+                links.append((streams, x, out))
+                streams, x = out, normed
+        return links
+
     graphs = []
     for rows in ROWS:
         streams = _randn(rows, STREAMS * HIDDEN, seed=rows).to(dtype)
-        partials = [_partial(rows, seed) for seed in range(8)]
-        graph, outputs = torch.cuda.CUDAGraph(), []
-        run = lambda x, s=streams: _boundary(
-            s, x, None, inf, -inf, 1.0, reads, (False, True, *[False] * 4)
-        )
-        run(partials[0])
+        partials = [_partial(rows, seed) for seed in range(4)]
+        chain(streams, partials)
+        graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            for x in partials:
-                outputs.append(run(x)[0])
-        graphs.append((graph, streams, partials, outputs))
+            links = chain(streams, partials)
+        graphs.append((graph, partials, links))
     for step in range(200):
-        for graph, _, partials, outputs in graphs:
+        for graph, partials, links in graphs:
             for x in partials:
                 x.copy_(x.roll(1 + step, dims=1))
             graph.replay()
-            for x, out in zip(partials, outputs, strict=True):
-                want = 2 * _all_reduced(x).repeat(1, STREAMS)
+            for streams, x, out in links:
+                want = streams.float() + _all_reduced(x).float().repeat(1, STREAMS)
                 assert torch.equal(out, want.to(dtype))
 
 
@@ -147,7 +154,7 @@ def _worker(rank: int, port: str, dtype: torch.dtype) -> None:
         hidden_size=HIDDEN, num_streams=STREAMS, stream_dtype=dtype
     )
     _check_outputs(dtype)
-    _check_reduction(dtype)
+    _check_order(dtype)
     cleanup_dist_env_and_memory()
 
 
