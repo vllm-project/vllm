@@ -532,7 +532,7 @@ def test_deep_gemm_mega_moe_load_plan_is_direct_and_matches_cold_start(
 
 
 @requires_sm90_mega_moe_on_sm90
-@pytest.mark.parametrize("weight_format", [MEGA_MOE_MXFP4, MEGA_MOE_NVFP4])
+@pytest.mark.parametrize("weight_format", [MXFP4, MEGA_MOE_NVFP4])
 def test_deep_gemm_mega_moe_layerwise_reload_waits_for_the_last_tensor(
     weight_format,
 ):
