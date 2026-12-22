@@ -15,11 +15,12 @@ from vllm.model_executor.parameter import (
     BasevLLMParameter,
     ChannelQuantScaleParameter,
     GroupQuantScaleParameter,
+    ModelWeightParameter,
     PackedvLLMParameter,
 )
 from vllm.triton_utils import tl, triton
 
-__all__ = ["CompressedTensorsEmbeddingWNA16Int"]
+__all__ = ["CompressedTensorsEmbeddingWNA16Int", "CompressedTensorsEmbeddingMxfp4"]
 
 
 @triton.jit
@@ -167,4 +168,74 @@ class CompressedTensorsEmbeddingWNA16Int(QuantizeMethodBase):
     def apply(self, layer: torch.nn.Module, *args, **kwargs) -> torch.Tensor:
         raise NotImplementedError(
             "CompressedTensorsEmbeddingWNA16Int supports embedding lookup only"
+        )
+
+
+class CompressedTensorsEmbeddingMxfp4(QuantizeMethodBase):
+    """MXFP4-packed embedding (E2M1 weights + E8M0 per-32 group scales).
+
+    The packed table (`weight_packed` uint8 [vocab, hidden // 2] and
+    `weight_scale` uint8 [vocab, hidden // 32]) is dequantized once after
+    loading into a dense `weight` parameter of `params_dtype`; lookups are
+    then plain `F.embedding` over the materialized table.
+    """
+
+    def __init__(self, weight_quant: QuantizationArgs):
+        self.group_size = weight_quant.group_size or 32
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        weight_loader = extra_weight_attrs["weight_loader"]
+        vocab_pp = sum(output_partition_sizes)
+        hidden = input_size_per_partition
+        layer.hidden_size = hidden
+        assert hidden % self.group_size == 0, (
+            f"hidden={hidden} is not divisible by MXFP4 group_size={self.group_size}"
+        )
+        weight_packed = ModelWeightParameter(
+            data=torch.empty(vocab_pp, hidden // 2, dtype=torch.uint8),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        weight_scale = GroupQuantScaleParameter(
+            data=torch.empty(vocab_pp, hidden // self.group_size, dtype=torch.uint8),
+            input_dim=1,
+            output_dim=0,
+            weight_loader=weight_loader,
+        )
+        layer.register_parameter("weight_packed", weight_packed)
+        layer.register_parameter("weight_scale", weight_scale)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from vllm.model_executor.layers.quantization.utils.mxfp4_utils import (
+            dequantize_mxfp4_e8m0,
+        )
+
+        weight = dequantize_mxfp4_e8m0(
+            layer.weight_packed.data,
+            layer.weight_scale.data,
+            layer.params_dtype,
+        )
+        del layer._parameters["weight_packed"]
+        del layer._parameters["weight_scale"]
+        layer.register_parameter(
+            "weight",
+            torch.nn.Parameter(weight.contiguous(), requires_grad=False),
+        )
+
+    def embedding(self, layer: torch.nn.Module, input_: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.embedding(input_, layer.weight)
+
+    def apply(self, layer: torch.nn.Module, *args, **kwargs) -> torch.Tensor:
+        raise NotImplementedError(
+            "CompressedTensorsEmbeddingMxfp4 supports embedding lookup only"
         )
