@@ -3119,7 +3119,7 @@ def test_amd_ngram_embedding_matches_reference(
     torch.testing.assert_close(output.float(), expected.float(), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("backend", ["nvidia", "amd", "xpu"])
+@pytest.mark.parametrize("backend", ["nvidia", "amd", "xpu", "cpu"])
 def test_ple_layer_reserves_no_speculative_state_blocks(backend: str) -> None:
     # Every backend's spec-decode conv keeps the draft rows in the widened
     # window of the running block, so no layer variant may reserve draft blocks.
