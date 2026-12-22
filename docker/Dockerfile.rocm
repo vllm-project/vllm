@@ -208,7 +208,7 @@ RUN --mount=type=tmpfs,target=/tmp/lmcache-wheel \
 
 # DeepEP build stage. The stack sets ROCSHMEM_DIR via the TheRock SDK.
 FROM dev AS build_deepep
-ARG DEEPEP_BRANCH="0f63d3e9"
+ARG DEEPEP_BRANCH="e38ca42b"
 ARG DEEPEP_REPO="https://github.com/ROCm/DeepEP.git"
 ARG DEEPEP_NIC="cx7"
 
