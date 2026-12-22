@@ -28,13 +28,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     TransferResult,
 )
-from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.engines.base import (
-    CopyBatch,
-    CopyEngine,
-    CopyShutdownError,
-    CopyStream,
-)
+from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
@@ -508,13 +502,13 @@ class CopyPlanner:
         num_cpu_blocks = len(cpu_blocks)
 
         group_sources: list[np.ndarray] | None = None
-        if not self.device_to_cpu and isinstance(cpu_spec, CPULoadStoreSpec):
-            if cpu_spec.source_tps is not None:
-                group_sources = self._group_source_tps(
-                    cpu_spec.source_tps,
-                    device_ptrs.group_block_counts,
-                    device_ptrs.block_indices,
-                )
+        source_tps = getattr(cpu_spec, "source_tps", None)
+        if not self.device_to_cpu and source_tps is not None:
+            group_sources = self._group_source_tps(
+                source_tps,
+                device_ptrs.group_block_counts,
+                device_ptrs.block_indices,
+            )
 
         cpu_offset = 0
         op_idx = 0
@@ -620,9 +614,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
             return False
 
         source_tps = (
-            cpu_spec.source_tps
-            if not self.device_to_cpu and isinstance(cpu_spec, CPULoadStoreSpec)
-            else None
+            None if self.device_to_cpu else getattr(cpu_spec, "source_tps", None)
         )
         if source_tps is not None:
             if not self._frags_per_block:
@@ -810,13 +802,6 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         the rest. A backend that runs transfers out of submission order
         cannot rely on this.
         """
-        if self._fatal is not None:
-            for transfer in reversed(self._transfers):
-                if transfer.job_id in job_ids:
-                    transfer.failed = True
-                    transfer.num_bytes = 0
-                    return
-            return
         for transfer in reversed(self._transfers):
             if transfer.job_id in job_ids:
                 try:
@@ -847,22 +832,20 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
                     len(self._transfers) - 1,
                 )
                 if isinstance(e, RuntimeError):
-                    # The remaining transfers may still touch the rows.
-                    sync_error = e
+                    self._transfers.clear()
                 else:
                     self._fatal = e
+                sync_error = e
                 break
             self._transfers.popleft()
 
         if self._fatal is not None:
             raise self._fatal
-        if sync_error is not None:
-            raise CopyShutdownError(
-                "copy direction could not be quiesced; keeping its memory"
-            ) from sync_error
         self._job_transfers.clear()
         self._stream_pool.clear()
         self._buffer_pool.clear()
+        if sync_error is not None:
+            raise sync_error
         self._engine.close()
 
 
