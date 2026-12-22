@@ -1688,8 +1688,7 @@ def test_breakable_cudagraph_platform_default(
 
 @pytest.mark.parametrize("is_transformers_backend", [False, True])
 def test_breakable_cudagraph_default_for_compressed_attention(is_transformers_backend):
-    """The Transformers backend needs breakable graphs for these models, whatever their
-    architecture is called."""
+    """The Transformers backend needs breakable graphs, whatever the architecture."""
     model_config = SimpleNamespace(
         architectures=["SomeForCausalLM"],
         hf_text_config=SimpleNamespace(

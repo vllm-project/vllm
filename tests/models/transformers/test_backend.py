@@ -1263,8 +1263,7 @@ class RecordedCompressedAttention(CompressedAttention):
 
 @pytest.fixture
 def compressed_backend(monkeypatch) -> Base:
-    """A backend on DeepSeek-V4 with its attention built, whose weights are mapped by
-    `hf_to_vllm_mapper`."""
+    """A backend on DeepSeek-V4 with its attention built."""
     layer_types = ["sliding_attention", "heavily_compressed_attention"] * 2
     hf_model = build_model("deepseek_v4", layer_types=layer_types)
     config = hf_model.config
