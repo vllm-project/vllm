@@ -15,6 +15,7 @@
 //! - `sha256` and `sha256_cbor`:
 //!   <https://github.com/vllm-project/vllm/blob/main/vllm/utils/hashing.py>
 
+use std::cell::Cell;
 use std::ptr;
 
 use foreign_types::ForeignType;
@@ -156,11 +157,21 @@ impl PromptBlockHasher {
         if num_blocks == 0 {
             return Some(Vec::new());
         }
-        let mut ctx = MdCtx::new().ok()?;
-        ctx.digest_init(Md::sha256()).ok()?;
+        thread_local! {
+            static SHA256: Cell<Option<MdCtx>> = const { Cell::new(None) };
+        }
+        // Only cache a clean context after the whole chain succeeds.
+        let mut ctx = match SHA256.take() {
+            Some(ctx) => ctx,
+            None => {
+                let mut ctx = MdCtx::new().ok()?;
+                ctx.digest_init(Md::sha256()).ok()?;
+                ctx
+            }
+        };
         let mut key = Vec::new();
         let mut parent = self.none_hash.clone();
-        (0..num_blocks)
+        let hashes = (0..num_blocks)
             .map(|index| {
                 let start = index * self.block_size;
                 let end = start + self.block_size;
@@ -181,23 +192,24 @@ impl PromptBlockHasher {
                     }
                 }
                 ctx.digest_update(&key).ok()?;
-                finish_block(&mut ctx, &mut parent, index + 1 < num_blocks).ok()?;
+                finish_block(&mut ctx, &mut parent).ok()?;
                 Some(BlockHash(parent.clone()))
             })
-            .collect()
+            .collect::<Option<Vec<_>>>()?;
+        SHA256.set(Some(ctx));
+        Some(hashes)
     }
 }
 
-/// Keep the provider digest across blocks. MdCtx::digest_final resets the
-/// context, forcing another provider lookup on OpenSSL 3.
-fn finish_block(ctx: &mut MdCtx, parent: &mut Vec<u8>, has_next: bool) -> Result<(), ErrorStack> {
+/// Restart SHA-256 for the next block or request. MdCtx::digest_final
+/// resets the context, forcing another provider lookup on OpenSSL 3.
+fn finish_block(ctx: &mut MdCtx, parent: &mut Vec<u8>) -> Result<(), ErrorStack> {
     parent.resize(ctx.size(), 0);
     // SAFETY: parent has room for the active digest. A null digest reuses
     // that algorithm after a successful EVP_DigestFinal_ex.
     unsafe {
         if openssl_sys::EVP_DigestFinal_ex(ctx.as_ptr(), parent.as_mut_ptr(), ptr::null_mut()) != 1
-            || (has_next
-                && openssl_sys::EVP_DigestInit_ex(ctx.as_ptr(), ptr::null(), ptr::null_mut()) != 1)
+            || openssl_sys::EVP_DigestInit_ex(ctx.as_ptr(), ptr::null(), ptr::null_mut()) != 1
         {
             return Err(ErrorStack::get());
         }
@@ -531,11 +543,12 @@ mod tests {
 
     #[test]
     fn token_id_beyond_i32_is_left_to_the_engine() {
-        let tokens = vec![1, 0x8000_0000];
-        assert_eq!(
-            hasher("sha256", 2, 0).hash_request(&request(tokens.clone())),
-            None
-        );
+        let pickle = hasher("sha256", 2, 0);
+        let valid = request(vec![1, 2]);
+        let expected = pickle.hash_request(&valid).unwrap();
+        let tokens = vec![1, 2, 3, 0x8000_0000];
+        assert_eq!(pickle.hash_request(&request(tokens.clone())), None);
+        assert_eq!(pickle.hash_request(&valid), Some(expected));
         // CBOR encodes every u32 directly.
         assert!(hasher("sha256_cbor", 2, 0).hash_request(&request(tokens)).is_some());
     }
