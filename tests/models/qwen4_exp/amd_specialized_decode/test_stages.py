@@ -1146,25 +1146,18 @@ def _check_gated_delta_net(harness, sh, rows, pads, out):
         assert rel(harness.exchange_y(rows, 0), y_r) < GDN_OUT_RTOL
 
 
-def _gdn_weights(gen):
-    """Random GDN weights of one TP2 rank: (kernel tensors by name, the
-    reference's dequantized weights)."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        BA,
-        CONV_DIM,
-        HIDDEN,
-        NV,
-        QKVZ,
-        VALUE_DIM,
-    )
+def _gdn_weights(sh, gen):
+    """Random GDN weights of one rank of shard `sh`: (kernel tensors by name,
+    the reference's dequantized weights)."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
 
-    wq_data, wq_scale, wq = mxfp4(QKVZ, HIDDEN, gen, 115, 121)
-    wba = (torch.randn(BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
-    wconv = (torch.randn(CONV_DIM, 1, 4, generator=gen) * 0.5).to(torch.bfloat16)
-    a_log = torch.randn(NV, generator=gen) * 0.5
-    dt_bias = (torch.randn(NV, generator=gen) * 0.5).to(torch.bfloat16)
+    wq_data, wq_scale, wq = mxfp4(sh.QKVZ, HIDDEN, gen, 115, 121)
+    wba = (torch.randn(sh.BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
+    wconv = (torch.randn(sh.CONV_DIM, 1, 4, generator=gen) * 0.5).to(torch.bfloat16)
+    a_log = torch.randn(sh.NV, generator=gen) * 0.5
+    dt_bias = (torch.randn(sh.NV, generator=gen) * 0.5).to(torch.bfloat16)
     normw = (1 + torch.randn(128, generator=gen) * 0.1).to(torch.bfloat16)
-    wo_data, wo_scale, wo = mxfp4(HIDDEN, VALUE_DIM, gen, 116, 121)
+    wo_data, wo_scale, wo = mxfp4(HIDDEN, sh.VALUE_DIM, gen, 116, 121)
     dev = dict(
         wq_data=wq_data,
         wq_scale=wq_scale.T.contiguous(),
@@ -1187,30 +1180,30 @@ def _gdn_weights(gen):
     )
 
 
-def _gdn_step(harness, rows, w, x, st_idx, conv_state, ssm):
+def _gdn_step(harness, sh, rows, w, x, st_idx, conv_state, ssm):
     """One GDN launch (no out_proj) of rows `x` on state slots `st_idx`,
     updating `conv_state` and `ssm` in place (their slot strides as they
-    come) -> the gated-norm core [rows, VALUE_DIM] bf16."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import VALUE_DIM
+    come) -> the gated-norm core [rows, sh.VALUE_DIM] bf16."""
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import gdn
 
     # A new epoch a step: the tagged hand-offs of the resident widths and the
     # exchange tag carry the epoch, so a second launch on the same buffers
     # must not see the first launch's tags as ready.
     harness.epoch[0] += 1
-    qkv_words, ba_words, core_words = gdn.handoff_words(rows)
+    qkv_words, ba_words, core_words = gdn.handoff_words(sh, rows)
     qkv = torch.zeros(qkv_words, dtype=torch.int32, device="cuda")
-    z = torch.zeros(rows, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
+    z = torch.zeros(rows, sh.VALUE_DIM, dtype=torch.bfloat16, device="cuda")
     ba = torch.zeros(ba_words, device="cuda")
     core = torch.zeros(core_words, dtype=torch.int32, device="cuda")
     part = torch.zeros(
-        max(gdn.proj_plan().partial_words(rows), gdn.out_plan().partial_words(rows)),
+        max(
+            gdn.proj_plan(sh).partial_words(rows),
+            gdn.out_plan(sh.VALUE_DIM).partial_words(rows),
+        ),
         device="cuda",
     )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-
     harness.mbox_t.zero_()
-    _gdn_kernel(shard(2), rows, False, conv_state.stride(0), ssm.stride(0))(
+    _gdn_kernel(sh, rows, False, conv_state.stride(0), ssm.stride(0))(
         x.data_ptr(),
         *[
             w[n].data_ptr()
@@ -1241,32 +1234,28 @@ def _gdn_step(harness, rows, w, x, st_idx, conv_state, ssm):
     )
     torch.accelerator.synchronize()
     assert harness.health[0].item() == 0
-    if core_words == rows * VALUE_DIM:  # tagged (bf16 pair, tag) pairs
-        core = core.view(rows, VALUE_DIM // 2, 2)[:, :, 0].contiguous()
-    return core.view(torch.bfloat16).view(rows, VALUE_DIM)
+    if core_words == rows * sh.VALUE_DIM:  # tagged (bf16 pair, tag) pairs
+        core = core.view(rows, sh.VALUE_DIM // 2, 2)[:, :, 0].contiguous()
+    return core.view(torch.bfloat16).view(rows, sh.VALUE_DIM)
 
 
-def _padded_states(slots, gen, pad_conv, pad_ssm):
+def _padded_states(sh, slots, gen, pad_conv, pad_ssm):
     """GDN conv and recurrent states of `slots` slots laid out as vLLM binds
     them with prefix caching: each slot padded past its size (the Mamba page
     padded to the attention page), so slot strides exceed the slot size. The
     padding is filled with a marker the kernels must not touch."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        CONV_DIM,
-        NV,
-    )
-
-    conv_raw = torch.full((slots, 3 * CONV_DIM + pad_conv), 7.0).to(torch.bfloat16)
-    ssm_raw = torch.full((slots, NV * 128 * 128 + pad_ssm), 7.0)
-    conv = conv_raw[:, : 3 * CONV_DIM].view(slots, 3, CONV_DIM)
-    ssm = ssm_raw[:, : NV * 128 * 128].view(slots, NV, 128, 128)
-    conv.copy_(torch.randn(slots, 3, CONV_DIM, generator=gen).to(torch.bfloat16))
-    ssm.copy_(torch.randn(slots, NV, 128, 128, generator=gen) * 0.05)
+    conv_dim, nv = sh.CONV_DIM, sh.NV
+    conv_raw = torch.full((slots, 3 * conv_dim + pad_conv), 7.0).to(torch.bfloat16)
+    ssm_raw = torch.full((slots, nv * 128 * 128 + pad_ssm), 7.0)
+    conv = conv_raw[:, : 3 * conv_dim].view(slots, 3, conv_dim)
+    ssm = ssm_raw[:, : nv * 128 * 128].view(slots, nv, 128, 128)
+    conv.copy_(torch.randn(slots, 3, conv_dim, generator=gen).to(torch.bfloat16))
+    ssm.copy_(torch.randn(slots, nv, 128, 128, generator=gen) * 0.05)
     return conv_raw, ssm_raw, conv, ssm
 
 
-@pytest.mark.parametrize("rows", [1, 4, 16, 32, 128])
-def test_gated_delta_net_prefix_cache_boundary(harness, rows):
+@pytest.mark.parametrize("tp, rows", tp_cases([1, 4, 16, 32, 128], (1, 4, 16, 32, 128)))
+def test_gated_delta_net_prefix_cache_boundary(harness, tp, rows):
     """GDN prefix caching (`--enable-prefix-caching`) across a block boundary,
     on slots padded as vLLM pads them. Step 1 decodes every row on its old
     block's slot. vLLM's pre-forward copy then moves each state to the new
@@ -1275,10 +1264,14 @@ def test_gated_delta_net_prefix_cache_boundary(harness, rows):
     steps of the float64 reference end, the old slots still hold the state
     after step 1 (the cached prefix), and no other slot or padding changed.
     The last row of two or more is a graph pad row (slot 0) in both steps."""
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
+        HIDDEN,
+        shard,
+    )
 
+    sh = shard(tp)
     gen = torch.Generator().manual_seed(5)
-    w, (wq, wba, wconv, a_log, dt_bias, normw, wo) = _gdn_weights(gen)
+    w, (wq, wba, wconv, a_log, dt_bias, normw, wo) = _gdn_weights(sh, gen)
     slots = 2 * rows + 9
     perm = torch.randperm(slots - 1, generator=gen)[: 2 * rows] + 1
     old_idx = perm[:rows].to(torch.int32)
@@ -1286,7 +1279,7 @@ def test_gated_delta_net_prefix_cache_boundary(harness, rows):
     pads = [rows - 1] if rows > 1 else []
     old_idx[pads] = 0
     new_idx[pads] = 0
-    conv_raw, ssm_raw, conv, ssm = _padded_states(slots, gen, 96, 1024)
+    conv_raw, ssm_raw, conv, ssm = _padded_states(sh, slots, gen, 96, 1024)
     x1 = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
     x2 = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
 
@@ -1307,7 +1300,7 @@ def test_gated_delta_net_prefix_cache_boundary(harness, rows):
     ssm_d = ssm_raw_d[:, : ssm[0].numel()].view(ssm.shape)
     old_d, new_d = old_idx.cuda(), new_idx.cuda()
 
-    core1 = _gdn_step(harness, rows, w, x1.cuda(), old_d, conv_d, ssm_d)
+    core1 = _gdn_step(harness, sh, rows, w, x1.cuda(), old_d, conv_d, ssm_d)
     live = [r for r in range(rows) if r not in pads]
     o, n = old_idx[live].long(), new_idx[live].long()
     assert rel(core1, core1_r) < 1e-2
@@ -1320,7 +1313,7 @@ def test_gated_delta_net_prefix_cache_boundary(harness, rows):
     ssm_d[new_d[live]] = ssm_d[old_d[live]]
     after1_conv, after1_ssm = conv_raw_d.clone(), ssm_raw_d.clone()
 
-    core2 = _gdn_step(harness, rows, w, x2.cuda(), new_d, conv_d, ssm_d)
+    core2 = _gdn_step(harness, sh, rows, w, x2.cuda(), new_d, conv_d, ssm_d)
     assert rel(core2, core2_r) < 1e-2
     assert rel(conv_d[n], cs2_r[o]) < 1e-2
     assert rel(ssm_d[n], ss2_r[o]) < 1e-2
@@ -2041,7 +2034,7 @@ def test_unsupported_rejects_batch_invariant(monkeypatch):
             hf_text_config=text_cfg,
         ),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=L.TP,
+            tensor_parallel_size=2,
             pipeline_parallel_size=1,
             data_parallel_size=1,
             enable_expert_parallel=False,
@@ -2093,7 +2086,7 @@ def test_unsupported_allows_gdn_prefix_caching(monkeypatch, prefix_caching):
             hf_text_config=text_cfg,
         ),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=L.TP,
+            tensor_parallel_size=2,
             pipeline_parallel_size=1,
             data_parallel_size=1,
             enable_expert_parallel=False,
@@ -2815,22 +2808,13 @@ def _two_sided_gemm(harness) -> dict:
     }
 
 
-def _two_sided_gdn(harness) -> dict:
+def _two_sided_gdn(harness, sh) -> dict:
     from aiter import gemm_a4w4, per_1x32_f4_quant_hip
 
     from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
         causal_conv1d_update,
     )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import (
-        BA,
-        CONV_DIM,
-        HIDDEN,
-        KEY_DIM,
-        NK,
-        NV,
-        QKVZ,
-        VALUE_DIM,
-    )
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import HIDDEN
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import gdn
     from vllm.third_party.flash_linear_attention.ops.fused_recurrent import (
         fused_recurrent_gated_delta_rule,
@@ -2840,16 +2824,16 @@ def _two_sided_gdn(harness) -> dict:
     gen = torch.Generator().manual_seed(12)
     slots = rows + 9
     x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
-    wq_data, wq_scale, wq = mxfp4(QKVZ, HIDDEN, gen, 115, 121)
-    wba = (torch.randn(BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
-    wconv = (torch.randn(CONV_DIM, 1, 4, generator=gen) * 0.5).to(torch.bfloat16)
-    a_log = torch.randn(NV, generator=gen) * 0.5
-    dt_bias = (torch.randn(NV, generator=gen) * 0.5).to(torch.bfloat16)
+    wq_data, wq_scale, wq = mxfp4(sh.QKVZ, HIDDEN, gen, 115, 121)
+    wba = (torch.randn(sh.BA, HIDDEN, generator=gen) * 0.02).to(torch.bfloat16)
+    wconv = (torch.randn(sh.CONV_DIM, 1, 4, generator=gen) * 0.5).to(torch.bfloat16)
+    a_log = torch.randn(sh.NV, generator=gen) * 0.5
+    dt_bias = (torch.randn(sh.NV, generator=gen) * 0.5).to(torch.bfloat16)
     normw = (1 + torch.randn(128, generator=gen) * 0.1).to(torch.bfloat16)
-    wo_data, wo_scale, wo = mxfp4(HIDDEN, VALUE_DIM, gen, 116, 121)
+    wo_data, wo_scale, wo = mxfp4(HIDDEN, sh.VALUE_DIM, gen, 116, 121)
     st_idx = (torch.randperm(slots - 1, generator=gen)[:rows] + 1).to(torch.int32)
-    conv_state = torch.randn(slots, 3, CONV_DIM, generator=gen).to(torch.bfloat16)
-    ssm = torch.randn(slots, NV, 128, 128, generator=gen) * 0.05
+    conv_state = torch.randn(slots, 3, sh.CONV_DIM, generator=gen).to(torch.bfloat16)
+    ssm = torch.randn(slots, sh.NV, 128, 128, generator=gen) * 0.05
 
     _, _, _, _, _, y_exact = ref.gated_delta_net(
         x, wq, wba, wconv, a_log, dt_bias, normw, wo, st_idx, conv_state, ssm, EPS
@@ -2874,19 +2858,20 @@ def _two_sided_gdn(harness) -> dict:
             ssm=ssm,
         ).items()
     }
-    qkv_words, ba_words, core_words = gdn.handoff_words(rows)
+    qkv_words, ba_words, core_words = gdn.handoff_words(sh, rows)
     qkv = torch.zeros(qkv_words, dtype=torch.int32, device="cuda")
-    z = torch.zeros(rows, VALUE_DIM, dtype=torch.bfloat16, device="cuda")
+    z = torch.zeros(rows, sh.VALUE_DIM, dtype=torch.bfloat16, device="cuda")
     ba = torch.zeros(ba_words, device="cuda")
     core = torch.zeros(core_words, dtype=torch.int32, device="cuda")
     part = torch.zeros(
-        max(gdn.proj_plan().partial_words(rows), gdn.out_plan().partial_words(rows)),
+        max(
+            gdn.proj_plan(sh).partial_words(rows),
+            gdn.out_plan(sh.VALUE_DIM).partial_words(rows),
+        ),
         device="cuda",
     )
-    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
-
     harness.mbox_t.zero_()
-    _gdn_kernel(shard(2), rows, True)(
+    _gdn_kernel(sh, rows, True)(
         *[
             d[n].data_ptr()
             for n in (
@@ -2937,21 +2922,23 @@ def _two_sided_gdn(harness) -> dict:
     s_ba = xd @ wba.cuda().T
     s_cs = conv_state.cuda().transpose(1, 2).contiguous()
     s_conv_out = causal_conv1d_update(
-        s_qkvz[:, :CONV_DIM],
+        s_qkvz[:, : sh.CONV_DIM],
         s_cs,
         wconv.squeeze(1).cuda(),
         None,
         "silu",
         conv_state_indices=st_idx.cuda(),
     )
-    sq = s_conv_out[:, :KEY_DIM].view(1, rows, NK, 128)
-    sk = s_conv_out[:, KEY_DIM : 2 * KEY_DIM].view(1, rows, NK, 128)
-    sv = s_conv_out[:, 2 * KEY_DIM :].view(1, rows, NV, 128)
-    s_beta = torch.sigmoid(s_ba[:, :NV].float()).view(1, rows, NV)
+    sq = s_conv_out[:, : sh.KEY_DIM].view(1, rows, sh.NK, 128)
+    sk = s_conv_out[:, sh.KEY_DIM : 2 * sh.KEY_DIM].view(1, rows, sh.NK, 128)
+    sv = s_conv_out[:, 2 * sh.KEY_DIM :].view(1, rows, sh.NV, 128)
+    s_beta = torch.sigmoid(s_ba[:, : sh.NV].float()).view(1, rows, sh.NV)
     s_g = (
         -torch.exp(a_log.cuda().float())
-        * torch.nn.functional.softplus(s_ba[:, NV:].float() + dt_bias.cuda().float())
-    ).view(1, rows, NV)
+        * torch.nn.functional.softplus(
+            s_ba[:, sh.NV :].float() + dt_bias.cuda().float()
+        )
+    ).view(1, rows, sh.NV)
     s_ssm = ssm.cuda().clone()
     cu_seqlens = torch.arange(rows + 1, dtype=torch.int32, device="cuda")
     s_core, _ = fused_recurrent_gated_delta_rule(
@@ -2966,9 +2953,9 @@ def _two_sided_gdn(harness) -> dict:
         ssm_state_indices=st_idx.cuda(),
         use_qk_l2norm_in_kernel=True,
     )
-    so = s_core.view(rows, NV, 128).float()
+    so = s_core.view(rows, sh.NV, 128).float()
     so_n = so * torch.rsqrt((so * so).mean(-1, keepdim=True) + EPS) * normw.cuda()
-    sz = s_qkvz[:, CONV_DIM:].view(rows, NV, 128)
+    sz = s_qkvz[:, sh.CONV_DIM :].view(rows, sh.NV, 128)
     s_core_gated = (so_n * torch.sigmoid(sz.float())).to(torch.bfloat16).view(rows, -1)
     cq, cs = per_1x32_f4_quant_hip(s_core_gated, shuffle=True)
     stock_y = gemm_a4w4(
@@ -2990,7 +2977,7 @@ def _two_sided_gdn(harness) -> dict:
     }
 
 
-def _two_sided_moe(harness, rows: int) -> dict:
+def _two_sided_moe(harness, sh, rows: int) -> dict:
     from aiter import ActivationType, QuantType
     from aiter.fused_moe import fused_moe
 
@@ -2998,17 +2985,17 @@ def _two_sided_moe(harness, rows: int) -> dict:
         E_ALL,
         EXPERTS,
         HIDDEN,
-        RI,
         SLOTS,
         TOPK,
     )
     from vllm.models.qwen4_exp.amd.specialized_decode.wide.stages import moe
 
+    rip = RIP[sh.TP]
     gen = torch.Generator().manual_seed(20 + rows)
     x = torch.randn(rows, HIDDEN, generator=gen).to(torch.bfloat16)
     w_gate = (torch.randn(E_ALL, HIDDEN, generator=gen) * 0.05).to(torch.bfloat16)
-    w13, w13s, w13d = _expert_weights(gen, E_ALL, 2 * RIP, HIDDEN, RI, HIDDEN)
-    w2, w2s, w2d = _expert_weights(gen, E_ALL, HIDDEN, RIP, HIDDEN, RI)
+    w13, w13s, w13d = _expert_weights(gen, E_ALL, 2 * rip, HIDDEN, sh.RI, HIDDEN)
+    w2, w2s, w2d = _expert_weights(gen, E_ALL, HIDDEN, rip, HIDDEN, sh.RI)
 
     d = {
         n: v.cuda()
@@ -3022,7 +3009,7 @@ def _two_sided_moe(harness, rows: int) -> dict:
     mpart2 = torch.zeros(rows * SLOTS, HIDDEN, device="cuda")
     flags = torch.zeros(rows * SLOTS, dtype=torch.int32, device="cuda")
     harness.mbox_t.zero_()
-    _moe_kernel(rows, "bf16")(
+    _moe_kernel(sh, rows, "bf16")(
         *[d[n].data_ptr() for n in ("x", "w_gate", "w13", "w13s", "w2", "w2s")],
         part.data_ptr(),
         route.data_ptr(),
@@ -3049,8 +3036,8 @@ def _two_sided_moe(harness, rows: int) -> dict:
         w2d,
         EXPERTS,
         TOPK,
-        RI,
-        RIP,
+        sh.RI,
+        rip,
         ids=ids.long(),
         ws=ws.double(),
     )
@@ -3069,7 +3056,7 @@ def _two_sided_moe(harness, rows: int) -> dict:
         quant_type=QuantType.per_1x32,
         w1_scale=d["w13s"].view(torch.float8_e8m0fnu),
         w2_scale=d["w2s"].view(torch.float8_e8m0fnu),
-        intermediate_pad=RIP - RI,
+        intermediate_pad=rip - sh.RI,
     )
 
     mono_err = row_rel_l2(mono_y, exact_y)
@@ -3159,12 +3146,15 @@ def test_two_sided_numerics_report(harness, monkeypatch, tp):
     """Two-sided `mono` vs `stock vLLM/AITER` vs `exact float64` comparison
     across dense MXFP4 GEMM, GDN, MoE (small and wide), and QSA sparse
     attention, saving durable Markdown and JSON reports."""
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide.layout import shard
+
     monkeypatch.setenv("AITER_BYPASS_TUNE_CONFIG", "1")
+    sh = shard(tp)
     rows = [
         _two_sided_gemm(harness),
-        _two_sided_gdn(harness),
-        _two_sided_moe(harness, 8),
-        _two_sided_moe(harness, 32),
+        _two_sided_gdn(harness, sh),
+        _two_sided_moe(harness, sh, 8),
+        _two_sided_moe(harness, sh, 32),
         _two_sided_qsa_attn(),
     ]
     for r in rows:

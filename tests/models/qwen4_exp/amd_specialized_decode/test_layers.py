@@ -41,6 +41,7 @@ pytest.importorskip("aiter")
 from tests.models.qwen4_exp.amd_specialized_decode import reference as ref  # noqa: E402
 from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L  # noqa: E402
 
+SH = L.shard(2)  # this file tests TP2
 CAPTURE_WIDTHS = [1, 5, 8, 16, 48]
 T2_EXACT_RTOL = 7e-2  # 3-layer TP2 worst-row rel L2 vs exact f64 (meas <=5.5e-2)
 T2_TWO_SIDED_SLACK = 1.05  # mono error <= 1.05x stock error vs exact f64
@@ -120,7 +121,7 @@ def _make_vllm_config(capture_sizes: list[int]):
         )
     )
     cfg = VllmConfig(
-        parallel_config=ParallelConfig(tensor_parallel_size=L.TP),
+        parallel_config=ParallelConfig(tensor_parallel_size=SH.TP),
         cache_config=CacheConfig(
             enable_prefix_caching=False,
             mamba_ssm_cache_dtype="float32",
@@ -206,11 +207,11 @@ def _init_weights(model: torch.nn.Module, seed: int = 42, rank: int = 0) -> None
                 elif name.endswith("routed_experts.w13_weight"):
                     val = torch.randn(param.shape, generator=g, device="cpu") * 0.02
                     rip = param.shape[1] // 2
-                    val[:, L.RI : rip] = 0.0
-                    val[:, rip + L.RI :] = 0.0
+                    val[:, SH.RI : rip] = 0.0
+                    val[:, rip + SH.RI :] = 0.0
                 elif name.endswith("routed_experts.w2_weight"):
                     val = torch.randn(param.shape, generator=g, device="cpu") * 0.02
-                    val[:, :, L.RI :] = 0.0
+                    val[:, :, SH.RI :] = 0.0
                 else:
                     val = torch.randn(param.shape, generator=g, device="cpu") * 0.02
                 param.copy_(val.to(dtype=param.dtype, device=param.device))
@@ -239,7 +240,7 @@ def _bind_test_caches(
                 torch.randn(
                     slots,
                     L.CONV_TAPS - 1,
-                    L.CONV_DIM,
+                    SH.CONV_DIM,
                     generator=g_sharded,
                     dtype=torch.bfloat16,
                 ).to(dev)
@@ -248,7 +249,7 @@ def _bind_test_caches(
             ssm = (
                 torch.randn(
                     slots,
-                    L.NV,
+                    SH.NV,
                     L.GDN_DV,
                     L.GDN_DK,
                     generator=g_sharded,
@@ -622,7 +623,7 @@ def _ref_model_f64(
             )
             page = kv_s.shape[2]
             hd = L.QSA_DIM
-            attn_out = torch.zeros(rows, L.QSA_HEADS // L.TP, hd, dtype=torch.float64)
+            attn_out = torch.zeros(rows, L.QSA_HEADS // SH.TP, hd, dtype=torch.float64)
             kv_cpu = kv_s.cpu().double().clone()
             ms_cpu = main_m.slot_mapping.cpu()
             for r in range(rows):
@@ -673,7 +674,7 @@ def _ref_model_f64(
         w13d, w2d = _dequant_moe_weights(layer.mlp.experts.routed_experts)
         moe_fn = ref.exact_moe if exact_activations else ref.moe
         y_mlp_loc, _, _ = moe_fn(
-            mixed_m, w_gate, w13d, w2d, L.EXPERTS, L.TOPK, L.RI, rip
+            mixed_m, w_gate, w13d, w2d, L.EXPERTS, L.TOPK, SH.RI, rip
         )
         ym_d = y_mlp_loc.to(dev)
         dist.all_reduce(ym_d, group=tp_group)
