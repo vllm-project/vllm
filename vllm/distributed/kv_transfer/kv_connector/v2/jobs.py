@@ -88,10 +88,6 @@ class KVTransferJobs:
         self._finished_loads: set[str] = set()
         self._failed_loads: set[str] = set()
 
-    @property
-    def last_step(self) -> int:
-        return self._step
-
     def bind(self, channel: "EngineChannel") -> None:
         self._channel = channel
 

@@ -322,54 +322,34 @@ class OffloadingStoreConnector(KVStoreConnector):
                     return None
                 group_hits.append(hits)
 
-            trimmed = [
-                [(k, pos) for k, pos in hits if pos <= full_limit]
-                for hits in group_hits
-            ]
+            keys: list[OffloadKey] = []
+            positions: list[int] = []
+            position_map: dict[OffloadKey, int] = {}
+            for hits in group_hits:
+                for key, pos in hits:
+                    if pos > full_limit:
+                        break
+                    keys.append(key)
+                    positions.append(pos)
+                    position_map[key] = pos
+            if not keys:
+                return None
             if self._chunks_being_loaded and any(
-                key in self._chunks_being_loaded for hits in trimmed for key, _ in hits
+                key in self._chunks_being_loaded for key in keys
             ):
                 return LookupOutcome(num_matched_tokens=None)
 
-            chosen_end = 0
-            chosen_keys: list[OffloadKey] = []
-            chosen_positions: list[int] = []
-            chosen_ctx: ReqContext | None = None
-            candidate = full_limit
-            while candidate > local_hit_tokens:
-                keys: list[OffloadKey] = []
-                positions: list[int] = []
-                position_map: dict[OffloadKey, int] = {}
-                for hits in trimmed:
-                    for key, pos in hits:
-                        if pos > candidate:
-                            break
-                        keys.append(key)
-                        positions.append(pos)
-                        position_map[key] = pos
-                if keys:
-                    commit_ctx = _make_req_context(request, position_map)
-                    if (
-                        self._manager.commit_hits(keys, positions, commit_ctx)
-                        is not None
-                    ):
-                        chosen_end = candidate
-                        chosen_keys = keys
-                        chosen_positions = positions
-                        chosen_ctx = commit_ctx
-                        break
-                candidate -= self._hit_alignment
-
-            if chosen_end <= local_hit_tokens or not chosen_keys or chosen_ctx is None:
+            commit_ctx = _make_req_context(request, position_map)
+            if self._manager.commit_hits(keys, positions, commit_ctx) is None:
                 return None
 
-            matched = chosen_end - local_hit_tokens
+            matched = full_limit - local_hit_tokens
             hit_sources = {CacheHitSource.HOST: matched}
             self._pending_loads[request.request_id] = _LoadPlan(
-                end_tokens=chosen_end,
-                keys=chosen_keys,
-                positions=chosen_positions,
-                ctx=chosen_ctx,
+                end_tokens=full_limit,
+                keys=keys,
+                positions=positions,
+                ctx=commit_ctx,
             )
             return LookupOutcome(
                 num_matched_tokens=matched,
@@ -459,7 +439,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         request: RequestInfo,
         block_hashes: Sequence[BlockHash],
         resolve_blocks: Callable[[], GPUBlocks],
-        num_computed_tokens: int,
         *,
         drain: bool,
     ) -> list[JobSpec]:
@@ -469,7 +448,7 @@ class OffloadingStoreConnector(KVStoreConnector):
 
         req_id = request.request_id
         limit = min(
-            num_computed_tokens,
+            request.num_computed_tokens,
             request.num_tokens,
             len(block_hashes) * self._tokens_per_hash,
         )
@@ -610,13 +589,11 @@ class OffloadingStoreConnector(KVStoreConnector):
         request: RequestInfo,
         block_hashes: Sequence[BlockHash],
         resolve_blocks: Callable[[], GPUBlocks],
-        num_computed_tokens: int,
     ) -> list[JobSpec]:
         return self._offer_saves(
             request,
             block_hashes,
             resolve_blocks,
-            num_computed_tokens,
             drain=False,
         )
 
@@ -625,7 +602,6 @@ class OffloadingStoreConnector(KVStoreConnector):
         request: RequestInfo,
         block_hashes: Sequence[BlockHash],
         resolve_blocks: Callable[[], GPUBlocks],
-        num_computed_tokens: int,
     ) -> list[JobSpec]:
         req_id = request.request_id
         self.cancel_load_plan(req_id)
@@ -633,7 +609,6 @@ class OffloadingStoreConnector(KVStoreConnector):
             request,
             block_hashes,
             resolve_blocks,
-            num_computed_tokens,
             drain=True,
         )
         self._next_chunk_idx.pop(req_id, None)

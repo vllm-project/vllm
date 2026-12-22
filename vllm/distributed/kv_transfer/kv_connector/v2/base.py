@@ -139,11 +139,11 @@ class KVStoreConnector(ABC):
         request: RequestInfo,
         block_hashes: Sequence["BlockHash"],
         resolve_blocks: Callable[[], GPUBlocks],
-        num_computed_tokens: int,
     ) -> list[JobSpec]:
-        """Offer computed GPU KV to the store; return jobs for accepted keys.
-        `resolve_blocks` materializes the request's GPU block table lazily so
-        steps with no eligible chunks avoid copying block IDs."""
+        """Offer computed GPU KV (up to `request.num_computed_tokens`) to the
+        store; return jobs for accepted keys. `resolve_blocks` materializes the
+        request's GPU block table lazily so steps with no eligible chunks avoid
+        copying block IDs."""
 
     @abstractmethod
     def on_transfers_done(self, finished: Sequence[FinishedJob]) -> None:
@@ -154,7 +154,6 @@ class KVStoreConnector(ABC):
         request: RequestInfo,
         block_hashes: Sequence["BlockHash"],
         resolve_blocks: Callable[[], GPUBlocks],
-        num_computed_tokens: int,
     ) -> list[JobSpec]:
         """Handle request completion before its blocks are freed and return any
         final save jobs (whose GPU blocks stay pinned by core until done)."""

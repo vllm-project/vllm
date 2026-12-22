@@ -28,10 +28,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.distributed.kv_transfer.kv_connector.v2.channel import EngineChannel
-    from vllm.v1.core.kv_cache_manager import (
-        KVCacheBlocks,
-        KVCacheManager,
-    )
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
@@ -90,13 +87,12 @@ class KVConnectorV2:
             self._stores.keys(), block_pools, device_pool=kv_cache_manager.block_pool
         )
 
-        # Per-request active load provider (store name) and its lookup outcome.
-        self._load_store: dict[str, str] = {}
+        # Unconsumed load plan created during this schedule() pass:
+        # request_id -> store_name. Popped on prepare_load() or cancelled at
+        # schedule end.
+        self._pending_load_store: dict[str, str] = {}
+        # Per-request loaded group IDs kept until the load completes.
         self._loaded_groups: dict[str, tuple[int, ...]] = {}
-        self._hit_sources: dict[str, dict] = {}
-        # Requests with a load plan created during this schedule() pass that
-        # have not yet been consumed by prepare_load().
-        self._planned_loads: set[str] = set()
         # Load jobs prepared during schedule() to dispatch at the end of the pass.
         self._pending_load_jobs: list[JobSpec] = []
         # Step number begun for the current schedule() pass, if already started.
@@ -129,49 +125,38 @@ class KVConnectorV2:
             if outcome.num_matched_tokens is None:
                 return outcome
             if outcome.num_matched_tokens > 0:
-                self._load_store[req_id] = name
+                self._pending_load_store[req_id] = name
                 self._loaded_groups[req_id] = outcome.loaded_group_ids
-                if outcome.hit_sources is not None:
-                    self._hit_sources[req_id] = dict(outcome.hit_sources)
-                self._planned_loads.add(req_id)
                 return outcome
         return None
 
     def get_loaded_group_ids(self, request_id: str) -> tuple[int, ...]:
         return self._loaded_groups.get(request_id, ())
 
-    def get_hit_sources(self, request_id: str) -> dict | None:
-        return self._hit_sources.get(request_id)
-
     def cancel_load_plan(self, request_id: str) -> None:
-        self._planned_loads.discard(request_id)
-        store_name = self._load_store.pop(request_id, None)
+        store_name = self._pending_load_store.pop(request_id, None)
         self._loaded_groups.pop(request_id, None)
-        self._hit_sources.pop(request_id, None)
         if store_name is not None:
             self._stores[store_name].cancel_load_plan(request_id)
 
     def prepare_load(
         self,
         request: "Request",
-        blocks: "KVCacheBlocks",
         num_local_tokens: int,
         num_external_tokens: int,
     ) -> None:
         """Prepare load jobs for `request` after GPU slots are allocated."""
         req_id = request.request_id
-        self._planned_loads.discard(req_id)
         if num_external_tokens <= 0:
             self.cancel_load_plan(req_id)
             return
-        store_name = self._load_store.get(req_id)
+        store_name = self._pending_load_store.pop(req_id, None)
         if store_name is None:
             raise RuntimeError(
                 f"No V2 KV load plan for request {req_id} "
                 f"with {num_external_tokens} external tokens"
             )
-        block_ids_by_group = blocks.get_block_ids()
-        gpu_blocks = _gpu_blocks_from_ids(block_ids_by_group)
+        gpu_blocks = _gpu_blocks_from_ids(self._kv_cache_manager.get_block_ids(req_id))
         specs = self._stores[store_name].prepare_load(
             req_id, gpu_blocks, num_local_tokens, num_external_tokens
         )
@@ -225,8 +210,8 @@ class KVConnectorV2:
 
         # Cancel any load plans created in this pass whose requests were
         # skipped or deferred before GPU allocation.
-        if self._planned_loads:
-            for req_id in list(self._planned_loads):
+        if self._pending_load_store:
+            for req_id in list(self._pending_load_store):
                 self.cancel_load_plan(req_id)
 
         # Offer newly computed KV for scheduled requests (lazy block resolution
@@ -243,12 +228,7 @@ class KVConnectorV2:
             )
             for store in self._stores.values():
                 specs.extend(
-                    store.prepare_save(
-                        info,
-                        request.block_hashes,
-                        resolve_blocks,
-                        num_computed_after,
-                    )
+                    store.prepare_save(info, request.block_hashes, resolve_blocks)
                 )
 
         self.jobs.dispatch(specs, step=step)
@@ -258,11 +238,7 @@ class KVConnectorV2:
     ) -> None:
         self._stores[connector].on_transfers_done(finished)
 
-    def on_request_finished(
-        self,
-        request: "Request",
-        block_ids: tuple[list[int], ...],
-    ) -> None:
+    def on_request_finished(self, request: "Request") -> None:
         """Offer a finished request's final KV to stores before its blocks are
         freed. Dispatched save jobs pin their own GPU blocks until done."""
         req_id = request.request_id
@@ -270,31 +246,29 @@ class KVConnectorV2:
         hashed_tokens = len(request.block_hashes) * self._hash_block_size
         num_computed = min(request.num_computed_tokens, hashed_tokens)
         info = _make_request_info(request, num_computed_tokens=num_computed)
-        resolve_blocks = self._lazy_gpu_blocks(lambda: block_ids)
+        resolve_blocks = self._lazy_gpu_blocks(
+            lambda: self._kv_cache_manager.get_block_ids_for_computed_tokens(
+                request_id=req_id,
+                num_computed_tokens=request.num_computed_tokens,
+            )
+        )
 
         final_specs: list[JobSpec] = []
         for store in self._stores.values():
             final_specs.extend(
-                store.on_request_finished(
-                    info,
-                    request.block_hashes,
-                    resolve_blocks,
-                    num_computed,
-                )
+                store.on_request_finished(info, request.block_hashes, resolve_blocks)
             )
         if final_specs:
             # Final saves read KV produced by the last dispatched step.
-            self.jobs.dispatch(final_specs, step=self.jobs.last_step)
+            self.jobs.dispatch(final_specs)
 
     def cancel_loads(self, request_id: str) -> None:
         self.cancel_load_plan(request_id)
         self.jobs.cancel_loads(request_id)
 
     def clear_load_state(self, request_id: str) -> None:
-        self._planned_loads.discard(request_id)
-        self._load_store.pop(request_id, None)
+        self._pending_load_store.pop(request_id, None)
         self._loaded_groups.pop(request_id, None)
-        self._hit_sources.pop(request_id, None)
 
     def take_outcomes(self) -> TransferOutcomes | None:
         finished_loads, failed_loads = self.jobs.take_outcomes(
@@ -310,10 +284,6 @@ class KVConnectorV2:
     def num_cancelled_inflight_loads(self) -> int:
         return self.jobs.num_cancelled_inflight_loads()
 
-    def can_wait_for_reports(self) -> bool:
-        """Whether the engine can sleep waiting on worker transfer reports."""
-        return self.jobs.has_jobs()
-
     def has_pending_work(self) -> bool:
         return self.jobs.has_jobs()
 
@@ -322,7 +292,7 @@ class KVConnectorV2:
         return (
             not self.has_pending_work()
             and not self._pending_load_jobs
-            and not self._planned_loads
+            and not self._pending_load_store
         )
 
     def reset_cache(self) -> bool:
@@ -330,10 +300,8 @@ class KVConnectorV2:
         job or pending load plan is still active."""
         if not self.can_reset_cache():
             return False
-        self._load_store.clear()
+        self._pending_load_store.clear()
         self._loaded_groups.clear()
-        self._hit_sources.clear()
-        self._planned_loads.clear()
         ok = True
         for store in self._stores.values():
             ok = store.reset_cache() and ok

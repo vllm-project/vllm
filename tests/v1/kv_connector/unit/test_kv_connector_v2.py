@@ -98,7 +98,6 @@ class _Store(KVStoreConnector):
         request,
         block_hashes,
         resolve_blocks,
-        num_computed_tokens,
     ) -> list[JobSpec]:
         return []
 
@@ -106,7 +105,7 @@ class _Store(KVStoreConnector):
         self.events.append([(done.job.job_id, done.ok) for done in finished])
 
     def on_request_finished(
-        self, request, block_hashes, resolve_blocks, num_computed_tokens
+        self, request, block_hashes, resolve_blocks
     ) -> list[JobSpec]:
         specs = list(self.finish_specs)
         self.finish_specs = []
@@ -657,7 +656,7 @@ def test_in_flight_store_keeps_engine_active_without_empty_steps(tmp_path):
 
         assert store.events == [[(job.job_id, True)]]
         assert block.ref_cnt == 0
-        assert not kv_v2.can_wait_for_reports()
+        assert not kv_v2.has_pending_work()
         assert not scheduler.has_requests()
         assert scheduler.reset_prefix_cache()
     finally:
@@ -758,7 +757,6 @@ def test_aborted_async_load_clears_computed_tokens(tmp_path):
         scheduler.add_request(req)
         req.status = RequestStatus.WAITING_FOR_REMOTE_KVS
         req.num_computed_tokens = 32
-        scheduler._kv_transfer_req_ids.add(req.request_id)
         [blk] = pool.get_new_blocks(1)
         kv_v2.jobs.dispatch([_load([blk.block_id], request_id=req.request_id)])
         [job] = _recv(worker).jobs
@@ -809,7 +807,10 @@ def test_coordinator_finish_pins_and_load_plan_guards(tmp_path):
         store_a.finish_specs = [
             _save([req_blocks[0]], request_id=req.request_id, connector="a")
         ]
+        spy = Mock(wraps=scheduler.kv_cache_manager.get_block_ids_for_computed_tokens)
+        scheduler.kv_cache_manager.get_block_ids_for_computed_tokens = spy
         scheduler.finish_requests([req.request_id], RequestStatus.FINISHED_STOPPED)
+        assert spy.call_count == 0
         [save_job] = _recv(worker).jobs
         assert req.request_id not in scheduler.requests
         assert not kv_v2.can_reset_cache()
@@ -841,9 +842,8 @@ def test_coordinator_finish_pins_and_load_plan_guards(tmp_path):
         )
         assert kv_v2.lookup_external_hit(req_empty, 0, 32) is not None
         store_a.load_specs = []
-        blocks = scheduler.kv_cache_manager.empty_kv_cache_blocks
         with pytest.raises(RuntimeError, match="returned no load jobs"):
-            kv_v2.prepare_load(req_empty, blocks, 0, 16)
+            kv_v2.prepare_load(req_empty, 0, 16)
     finally:
         worker.close()
         channel.close()
@@ -925,7 +925,6 @@ def test_v2_offloading_store_chunked_load_and_max_load_tokens(tmp_path):
             info,
             hashes,
             lambda: GPUBlocks([GroupBlocks(0, 0, [1, 2, 3, 4])]),
-            num_computed_tokens=64,
         )
         assert len(save_specs) == 1
         assert not store.reset_cache()
@@ -1031,7 +1030,7 @@ def test_v2_offloading_prompt_only_and_failed_load_cursor_reset(tmp_path):
             resolved_calls += 1
             return GPUBlocks([GroupBlocks(0, 0, [1, 2, 3, 4])])
 
-        specs = store.prepare_save(prefill_info, hashes, resolve_blocks, 32)
+        specs = store.prepare_save(prefill_info, hashes, resolve_blocks)
         assert len(specs) == 1
         assert resolved_calls == 1
         job = TransferJob(
@@ -1044,7 +1043,7 @@ def test_v2_offloading_prompt_only_and_failed_load_cursor_reset(tmp_path):
         decode_info = RequestInfo(
             request_id="r1", num_prompt_tokens=32, num_tokens=64, num_computed_tokens=64
         )
-        assert store.prepare_save(decode_info, hashes, resolve_blocks, 64) == []
+        assert store.prepare_save(decode_info, hashes, resolve_blocks) == []
         assert resolved_calls == 1
 
         # A failed CPU load resets the save cursor advanced in prepare_load()
@@ -1073,9 +1072,7 @@ def test_v2_offloading_prompt_only_and_failed_load_cursor_reset(tmp_path):
         )
         # Recompute with a fresh hash (no reset_cache) still offers chunk 0.
         new_hashes = [BlockHash(f"n{i}".encode()) for i in range(4)]
-        assert (
-            len(store.prepare_save(recompute_info, new_hashes, resolve_blocks, 32)) == 1
-        )
+        assert len(store.prepare_save(recompute_info, new_hashes, resolve_blocks)) == 1
     finally:
         store.shutdown()
 
@@ -1123,6 +1120,7 @@ def test_concurrent_shared_prefix_deduplicates_v2_cpu_load(tmp_path):
         scheduler.add_request(req_b)
         out1 = scheduler.schedule()
         assert out1.total_num_scheduled_tokens == 0
+        assert not out1.has_pending_kv_transfers
         load_jobs = _recv(worker).jobs
         assert len(load_jobs) == 1
         assert load_jobs[0].is_load
@@ -1139,7 +1137,7 @@ def test_concurrent_shared_prefix_deduplicates_v2_cpu_load(tmp_path):
         scheduler.apply_kv_transfer_reports()
         out2 = scheduler.schedule()
         assert out2.num_scheduled_tokens == {"req_a": 1, "req_b": 1}
-        assert not scheduler.kv_v2.can_wait_for_reports()
+        assert not scheduler.kv_v2.has_pending_work()
         blocks_a = scheduler.kv_cache_manager.get_block_ids("req_a")[0]
         blocks_b = scheduler.kv_cache_manager.get_block_ids("req_b")[0]
         assert len(blocks_a) == 5 and len(blocks_b) == 5
