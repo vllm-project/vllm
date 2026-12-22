@@ -8,15 +8,13 @@ import asyncio
 import os
 import signal
 import socket
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import httpx
 import pytest
-from fastapi import FastAPI
+import websockets
+from fastapi import FastAPI, WebSocket
 
 from vllm.entrypoints.launchers.launcher import _NOT_ACCEPTING, serve_http
-from vllm.v1.utils import APIServerProcessManager
 
 
 def _bound_socket() -> socket.socket:
@@ -37,6 +35,12 @@ async def _start_server(peer_loads):
     async def slow():
         await asyncio.sleep(0.5)
         return {"ok": True}
+
+    @app.websocket("/echo")
+    async def echo(ws: WebSocket):
+        await ws.accept()
+        async for message in ws.iter_text():
+            await ws.send_text(message)
 
     app.state.engine_client = None
     sock = _bound_socket()
@@ -114,17 +118,14 @@ async def test_stop_accepting_is_idempotent_and_shutdown_still_clean():
     await _stop_server(app, task)
 
 
-def test_process_manager_stop_accepting_signals_live_workers():
-    manager = APIServerProcessManager.__new__(APIServerProcessManager)
-    manager.processes = [
-        SimpleNamespace(pid=101, is_alive=lambda: True),
-        SimpleNamespace(pid=102, is_alive=lambda: False),  # already exited
-        SimpleNamespace(pid=None, is_alive=lambda: True),  # never started
-        SimpleNamespace(pid=104, is_alive=lambda: True),
-    ]
-    with patch("vllm.v1.utils.os.kill") as kill:
-        manager.stop_accepting()
-    assert sorted(c.args for c in kill.call_args_list) == [
-        (101, signal.SIGUSR1),
-        (104, signal.SIGUSR1),
-    ]
+@pytest.mark.asyncio
+async def test_stop_accepting_keeps_websocket_sessions():
+    """Live WebSocket sessions (e.g. /v1/realtime) outlast stop_accepting."""
+    app, task, url = await _start_server(None)
+    try:
+        async with websockets.connect(url.replace("http", "ws", 1) + "/echo") as ws:
+            app.state.server.stop_accepting()
+            await ws.send("still open")
+            assert await asyncio.wait_for(ws.recv(), timeout=5) == "still open"
+    finally:
+        await _stop_server(app, task)

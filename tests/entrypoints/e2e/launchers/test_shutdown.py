@@ -84,6 +84,7 @@ def _wait_for_server_exit(proc: subprocess.Popen, timeout: float) -> None:
 class ShutdownState:
     got_503: bool = False
     got_500: bool = False
+    # Requests completed (not aborted) after SIGTERM.
     requests_after_sigterm: int = 0
     aborted_requests: int = 0
     connection_errors: int = 0
@@ -109,11 +110,10 @@ async def _concurrent_request_loop(
                     prompt="Write a story: ",
                     max_tokens=200,
                 )
-                if sigterm_sent is not None and sigterm_sent.is_set():
-                    state.requests_after_sigterm += 1
-                # Check if any choice has finish_reason='abort'
                 if any(choice.finish_reason == "abort" for choice in response.choices):
                     state.aborted_requests += 1
+                elif sigterm_sent is not None and sigterm_sent.is_set():
+                    state.requests_after_sigterm += 1
             except openai.APIStatusError as e:
                 if e.status_code == 503:
                     state.got_503 = True
