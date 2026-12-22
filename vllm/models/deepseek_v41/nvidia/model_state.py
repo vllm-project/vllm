@@ -34,7 +34,7 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata
+from vllm.v1.worker.gpu.pcp_manager import PCPBatchMetadata, with_pcp_segment_limit
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -450,8 +450,11 @@ class DeepseekV41ModelState(DefaultModelState):
             assert model_specific_attn_metadata is None
             model_specific_attn_metadata = ReplayAttnMetadata(replay_start)
         if input_batch.pcp is not None and not for_capture:
-            model_specific_attn_metadata = input_batch.pcp.with_segment_limit(
-                model_specific_attn_metadata, CompressorMetadataBuilder, cudagraph_mode
+            model_specific_attn_metadata = with_pcp_segment_limit(
+                input_batch.pcp,
+                model_specific_attn_metadata,
+                CompressorMetadataBuilder,
+                cudagraph_mode,
             )
         attn_metadata = self._build_attn_metadata(
             input_batch,
