@@ -1218,9 +1218,9 @@ class Scheduler(SchedulerInterface):
                 and request.lora_request.lora_int_id not in scheduled_loras
             )
 
-        # Whether the waiting requests are being scheduled: None until the
-        # step first looks for one, False once it can schedule no more.
-        waiting_open: bool | None = None
+        # Whether the step is admitting waiting requests: None until it first
+        # looks for one, False once it can admit no more.
+        admission_open: bool | None = None
         # Cleared by a chunk that found the KV cache exhausted, if the policy
         # lets waiting requests go before chunks.
         admit_waiting = True
@@ -1838,8 +1838,10 @@ class Scheduler(SchedulerInterface):
                 )
             return ScheduleResult.SCHEDULED
 
-        def open_waiting() -> None:
-            nonlocal waiting_open
+        def begin_admission() -> None:
+            """Decide whether this step admits waiting requests, and prepare
+            their queues if it does."""
+            nonlocal admission_open
             # Record the LoRAs of all running requests, including those not
             # scheduled in this step, which can join a later batch.
             if self.lora_config:
@@ -1851,13 +1853,13 @@ class Scheduler(SchedulerInterface):
                 assert len(scheduled_loras) <= self.lora_config.max_loras
                 if self.ec_connector is not None:
                     self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
-            waiting_open = (
+            admission_open = (
                 admit_waiting
                 and not preempted_reqs
                 and self._pause_state != PauseState.PAUSED_ALL
             )
             if (
-                waiting_open
+                admission_open
                 and self.ordering.refreshes_queues
                 and not defer_prefills
                 and token_budget > 0
@@ -1868,9 +1870,11 @@ class Scheduler(SchedulerInterface):
                     self.waiting, self.async_kv_waiting, self.kv_holding_waiting
                 )
 
-        def finish_waiting() -> None:
-            nonlocal waiting_open, capacity_bound
-            waiting_open = False
+        def end_admission() -> None:
+            """Admit no more waiting requests in this step, and put those it
+            skipped back on their queues."""
+            nonlocal admission_open, capacity_bound
+            admission_open = False
             # re-queue requests skipped in this pass ahead of older skipped items.
             if step_skipped_kv_holding:
                 self.kv_holding_waiting.prepend_requests(step_skipped_kv_holding)
@@ -1891,9 +1895,9 @@ class Scheduler(SchedulerInterface):
             """The waiting queue whose head is tried next, setting `loads_only`
             for it. None once the step can schedule no more waiting requests."""
             nonlocal loads_only
-            if waiting_open is None:
-                open_waiting()
-            if not waiting_open:
+            if admission_open is None:
+                begin_admission()
+            if not admission_open:
                 return None
             # Paused streaming sessions (WAITING_FOR_STREAMING_REQ) are not
             # in `running` but still hold a model-runner request slot.
@@ -1916,7 +1920,7 @@ class Scheduler(SchedulerInterface):
                 # only, which take neither until their KV has arrived.
                 request_queue = self.async_kv_waiting
             if not request_queue:
-                finish_waiting()
+                end_admission()
                 return None
             return request_queue
 
@@ -1926,7 +1930,7 @@ class Scheduler(SchedulerInterface):
         while True:
             chunk = chunk_ready()
             request_queue = None
-            if not (chunk and (chunks_first or waiting_open is False)):
+            if not (chunk and (chunks_first or admission_open is False)):
                 request_queue = next_waiting_queue()
             if request_queue is None and not chunk:
                 break
@@ -1946,7 +1950,7 @@ class Scheduler(SchedulerInterface):
                 if not chunk_first:
                     result = schedule_waiting_request(request_queue, loads_only)
                     if result is ScheduleResult.STOP:
-                        finish_waiting()
+                        end_admission()
                     continue
 
             request = running_prefills.pop_request()
@@ -1958,8 +1962,8 @@ class Scheduler(SchedulerInterface):
                     # Out of KV blocks for a running request: admit no more.
                     stopped_on_kv = True
                     admit_waiting = False
-            if waiting_open and (preempted_reqs or not admit_waiting):
-                finish_waiting()
+            if admission_open and (preempted_reqs or not admit_waiting):
+                end_admission()
 
         if not defer_prefills:
             if capacity_bound is not None and not preempted_reqs:
