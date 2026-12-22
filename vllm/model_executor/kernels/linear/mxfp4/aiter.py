@@ -35,6 +35,8 @@ def _asm_fp4_scale_swizzle_supported(weight_scale: torch.Tensor) -> bool:
 class AiterMxfp4LinearKernel(MxFp4LinearKernel):
     """AITER-based native MXFP4 GEMM kernel for ROCm."""
 
+    backend = "aiter"
+
     def __init__(self, config: MxFp4LinearLayerConfig) -> None:
         super().__init__(config)
         self.asm_gemm_supported = rocm_aiter_ops.is_asm_fp4_gemm_supported()
@@ -78,9 +80,15 @@ class AiterMxfp4LinearKernel(MxFp4LinearKernel):
             return False, "only supports MXFP4 dynamic activation"
         return True, None
 
+    @classmethod
+    def supports_batch_invariance(cls) -> bool:
+        return True
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        # Use preshuffled ASM (P) and Triton (D) GEMM when tuned in aiter
-        if self.asm_gemm_supported:
+        # Use preshuffled ASM (P) and Triton (D) GEMM when tuned in aiter.
+        # gemm_a4w4 picks its kernel by M (ROCm/aiter#8901), so batch
+        # invariance stays on the Triton GEMM until it can be told not to.
+        if self.asm_gemm_supported and not envs.VLLM_BATCH_INVARIANT:
             n, k_bytes = layer.weight.shape
             self.use_asm_gemm = rocm_aiter_ops.is_asm_fp4_gemm_tuned(
                 n, k_bytes

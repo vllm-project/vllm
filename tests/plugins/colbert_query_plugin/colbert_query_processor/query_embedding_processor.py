@@ -90,7 +90,7 @@ class ColBERTQueryEmbeddingProcessor(
             if isinstance(item, str):
                 yield tokenizer.encode(item, add_special_tokens=False)
             else:
-                yield list(cast(list[int], item))
+                yield list(item)
 
     def _build_query_prompt(
         self,

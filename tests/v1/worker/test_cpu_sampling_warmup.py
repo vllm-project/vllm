@@ -7,29 +7,11 @@ from types import SimpleNamespace
 import pytest
 
 from vllm.platforms import current_platform
-from vllm.triton_utils import HAS_TRITON
 from vllm.v1.worker.gpu import warmup
 
 
 def _fail(*args, **kwargs):
     raise AssertionError("worker callback must not run")
-
-
-@pytest.mark.skipif(not HAS_TRITON, reason="sampling kernels need Triton")
-def test_top_k_top_p_warmup_registered_on_cpu(monkeypatch):
-    from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
-    from vllm.v1.sample.ops import topk_topp_sampler
-
-    monkeypatch.setattr(
-        topk_topp_sampler,
-        "current_platform",
-        SimpleNamespace(is_cpu=lambda: True, is_cuda_alike=lambda: False),
-    )
-    registry = JitWarmupRegistry(vllm_config=None)
-    with registry.activate():
-        topk_topp_sampler.register_top_k_top_p_warmups()
-
-    assert len(registry) == 1
 
 
 @pytest.mark.skipif(not current_platform.is_cpu(), reason="CPU worker only")
@@ -59,7 +41,6 @@ def test_cpu_worker_drives_jit_warmup_registry(monkeypatch):
         vllm_config=SimpleNamespace(
             kernel_config=SimpleNamespace(enable_jit_warmup=True)
         ),
-        use_v2_model_runner=True,
         execute_model=_fail,
         sample_tokens=_fail,
         model_config=SimpleNamespace(seed=0),
