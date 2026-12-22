@@ -105,7 +105,7 @@ def sparse_mla_decode(
     )
     if not covered("sparse_mla_decode", sparse_mla_decode_blocker(*args)):
         return False
-    sparse_mla_decode(*args)
+    sparse_mla_decode(*args, p_terms=st.mla_p_terms)
     return True
 
 
@@ -159,8 +159,10 @@ def wo_a_wo_b(layer, attn_out: QuantizedActivation) -> torch.Tensor | None:
 def post_load(model, draft: bool) -> None:
     from amd_kernels.gemm import prepare_mxfp8_grouped_gemm
 
+    from vllm.config import get_current_vllm_config
     from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 
+    p_terms = get_current_vllm_config().kernel_config.amd_kernels.sparse_mla_p_terms
     states = []
     for layer in model.modules():
         if not isinstance(layer, DeepseekV41ROCMAiterMLAAttention) or layer.akr is None:
@@ -171,6 +173,7 @@ def post_load(model, draft: bool) -> None:
             and layer._plain_fp8_kv
             and layer._use_aiter_sparse_mla
         )
+        st.mla_p_terms = p_terms
         w = getattr(layer.wo_a, "weight_preshuffled", None)
         scale = getattr(layer.wo_a, "weight_scale", None)
         if ROUTES.on("wo_a") and w is not None and scale is not None:
@@ -198,8 +201,9 @@ def post_load(model, draft: bool) -> None:
                 )
         states.append(st)
     logger.info(
-        "amd_kernels attention: sparse_mla on %d, wo_a on %d of %d layers",
+        "amd_kernels attention: sparse_mla on %d (p_terms %d), wo_a on %d of %d layers",
         sum(bool(st.sparse_mla) for st in states),
+        p_terms,
         sum(st.wo_a is not None for st in states),
         len(states),
     )

@@ -353,6 +353,13 @@ class AmdKernelsConfig:
     compress ratio; a layer whose bound exceeds the kernel's limit stays on the
     stock indexer."""
 
+    sparse_mla_p_terms: int = Field(default=2, ge=1, le=2)
+    """DeepSeek-V4.1 `sparse_mla` route: e4m3 terms of the softmax
+    probabilities in the P x V product. 2 (default): a high and a residual
+    term (cosine >= 0.99999 against an fp64 reference). 1: one e4m3 term,
+    the numerics of AITER's sparse MLA decode (cosine ~0.9997), ~9-10% faster
+    at 432-720 rows per rank."""
+
     ergo_replicated_vocab_table: bool = False
     """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
     every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the
