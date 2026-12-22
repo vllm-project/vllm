@@ -152,6 +152,15 @@ def _full_vocab_weight(
     return gathered.index_select(0, indices)
 
 
+def qsa_page_indices(
+    physical: torch.Tensor, valid: torch.Tensor, num_pages: int, page_size: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return safe gather indices and a broadcast mask for invalid KV rows."""
+    page = physical // page_size
+    invalid = ~valid | (page < 0) | (page >= num_pages)
+    return page.clamp(0, num_pages - 1), physical % page_size, invalid[..., None, None]
+
+
 class DSpine2Speculator(DraftModelSpeculator):
     """DSpine with Qwen4 target-state reads and a causal tail corrector."""
 
@@ -315,13 +324,8 @@ class DSpine2Speculator(DraftModelSpeculator):
     def capture(self) -> None:
         return
 
-    def _gdn_state_slots(
-        self,
-        md: Any,
-        committed: torch.Tensor,
-        commit_row: torch.Tensor,
-        num_reqs: int,
-    ) -> torch.Tensor:
+    def _gdn_state_slots(self, md: Any, committed: torch.Tensor) -> torch.Tensor:
+        num_reqs = len(committed)
         spec = getattr(md, "spec_state_indices_tensor", None)
         other = getattr(md, "non_spec_state_indices_tensor", None)
         if spec is None or not spec.numel():
@@ -341,7 +345,7 @@ class DSpine2Speculator(DraftModelSpeculator):
                 slot = torch.where(mask, spec[spec_row, col], other[other_row])
         if slot.shape[0] < num_reqs:
             slot = torch.nn.functional.pad(slot, (0, num_reqs - slot.shape[0]))
-        return slot.int().clamp_min(0).masked_fill(~commit_row, 0)
+        return slot.int().clamp_min(0).masked_fill(committed == 0, 0)
 
     def _normalize_qsa_positions(
         self, raw_groups: torch.Tensor, committed_len: torch.Tensor
@@ -400,13 +404,10 @@ class DSpine2Speculator(DraftModelSpeculator):
             or cache.shape[-1] != 2 * attn.head_dim
         ):
             raise ValueError("Expected QSA cache [pages, heads, tokens, K+V].")
-        page_size = cache.shape[2]
-        page = physical // page_size
-        valid = valid & (page >= 0) & (page < cache.shape[0])
-        rows = cache.transpose(1, 2)[
-            page.clamp(0, cache.shape[0] - 1), physical % page_size
-        ]
-        rows.masked_fill_(~valid[..., None, None], 0)
+        page, token, mask = qsa_page_indices(
+            physical, valid, cache.shape[0], cache.shape[2]
+        )
+        rows = cache.transpose(1, 2)[page, token].masked_fill_(mask, 0)
         return rows[..., : attn.head_dim], rows[..., attn.head_dim :]
 
     def _profile_draft(self, n: int) -> torch.Tensor:
@@ -520,8 +521,8 @@ class DSpine2Speculator(DraftModelSpeculator):
         committed_len = (
             input_batch.seq_lens[:num_reqs].long() - num_rejected[:num_reqs]
         ).clamp_min(0)
-        commit_row = (idx >= 0) & (c_rows > 0)
-        should_draft = commit_row & (num_sampled[:num_reqs] > 0)
+        c_rows.masked_fill_(idx < 0, 0)
+        should_draft = (c_rows > 0) & (num_sampled[:num_reqs] > 0)
 
         qsa_positions, qsa_counts = {}, {}
         for lid in self._qsa_layer_ids:
@@ -538,18 +539,14 @@ class DSpine2Speculator(DraftModelSpeculator):
                 raise RuntimeError(
                     f"Missing target GDN metadata for layer {lid} ({gdn.prefix})."
                 )
-            gdn_state_slots[lid] = self._gdn_state_slots(
-                md, c_rows, commit_row, num_reqs
-            )
+            gdn_state_slots[lid] = self._gdn_state_slots(md, c_rows)
             cache = getattr(gdn, "kv_cache", None)
             if not isinstance(cache, (tuple, list)) or len(cache) < 2:
                 raise RuntimeError(f"Missing GDN state pool for layer {lid}.")
             gdn_ssm_pools[lid] = cache[1]
 
         # Advance prefill history too, but only after validating both GDN layers.
-        self._update_gdn_history(
-            state_idx, last_rows, c_rows.masked_fill(~commit_row, 0), aux_hidden_states
-        )
+        self._update_gdn_history(state_idx, last_rows, c_rows, aux_hidden_states)
         anc_tok = (
             last_sampled[idx.clamp_min(0)]
             .reshape(num_reqs)

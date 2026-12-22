@@ -442,7 +442,7 @@ def test_full_vocab_weight_reconstructs_tp2_shards():
 def test_cuda_bf16_qsa_reader_reads_physical_rows():
     spec = object.__new__(DSpine2Speculator)
     spec.device = torch.device("cpu")
-    table = torch.tensor([[1, 2], [0, -1]], dtype=torch.int32)
+    table = torch.tensor([[1, 2, 3], [0, -1, 0]], dtype=torch.int32)
     spec.block_tables = SimpleNamespace(input_block_tables=[table], block_sizes=[2])
     spec._kv_group_by_qsa_lid = {23: 0}
     cache = (
@@ -455,12 +455,12 @@ def test_cuda_bf16_qsa_reader_reads_physical_rows():
     )
     spec._qsa_layers = {23: attn}
     reader = spec._make_qsa_kv_reader(2)
-    pos = torch.tensor([[1, 2, -1, 4, 3], [0, 1, 2, 3, 4]], dtype=torch.int32)
-    k, v = reader(23, pos, torch.tensor([4, 5], dtype=torch.int32))
+    pos = torch.tensor([[1, 2, -1, 4, 6, 3], [0, 1, 2, 3, 4, 5]], dtype=torch.int32)
+    k, v = reader(23, pos, torch.tensor([5, 6], dtype=torch.int32))
     rows = torch.cat((k, v), dim=-1)
     torch.testing.assert_close(rows[0, 0], cache[1, 1])
     torch.testing.assert_close(rows[0, 1], cache[2, 0])
-    # Negative and out-of-table positions, count padding and reserved pages.
+    # Negative, out-of-pool and out-of-table positions, padding and page zero.
     assert not rows[0, 2:].any()
     assert not rows[1].any()
 
@@ -478,9 +478,7 @@ def test_draft_mlp_keeps_fp32_activation():
 def test_gdn_spec_only_metadata_can_omit_padded_rows():
     spec = object.__new__(DSpine2Speculator)
     md = SimpleNamespace(spec_state_indices_tensor=torch.tensor([[7, 8], [11, 12]]))
-    slots = spec._gdn_state_slots(
-        md, torch.tensor([2, 1, 0]), torch.tensor([True, True, False]), 3
-    )
+    slots = spec._gdn_state_slots(md, torch.tensor([2, 1, 0]))
     assert slots.tolist() == [8, 11, 0]
 
 
@@ -534,12 +532,7 @@ def test_gdn_mixed_batch_uses_backend_mask_and_committed_column():
         spec_state_indices_tensor=torch.arange(1, 17).reshape(2, 8),
         non_spec_state_indices_tensor=torch.tensor([20, 21]),
     )
-    slots = spec._gdn_state_slots(
-        md,
-        torch.tensor([50, 8, 0, 1]),
-        torch.tensor([True, True, False, True]),
-        4,
-    )
+    slots = spec._gdn_state_slots(md, torch.tensor([50, 8, 0, 1]))
     assert slots.tolist() == [20, 8, 0, 9]
 
 
