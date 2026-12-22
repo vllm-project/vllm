@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
     is_mamba_prefix_caching_group,
     resolve_kv_cache_block_sizes,
 )
@@ -430,6 +431,26 @@ class _VllmReqContext(ReqContext):
         return self._key_index.get_prefix_keys(end_token)
 
 
+class LoadPlanInputs(NamedTuple):
+    """What a committed load plan was computed from; a change re-plans."""
+
+    num_computed_tokens: int
+    max_num_new_tokens: int | None
+    max_load_tokens: int | None
+    num_block_hashes: int
+    # Catches hashes a streaming turn replaced without changing their count.
+    last_block_hash: BlockHash | None
+
+
+class CommittedLoadPlan(NamedTuple):
+    """A committed load that waits for its keys to become readable."""
+
+    keys: tuple[OffloadKey, ...]
+    # Each key's end-token position, parallel to `keys`.
+    positions: tuple[int, ...]
+    inputs: LoadPlanInputs
+
+
 @dataclass(slots=True)
 class RequestGroupState:
     offload_keys: Sequence[OffloadKey]
@@ -535,6 +556,9 @@ class RequestOffloadState:
     # A load for this request failed; all its later lookups, including after
     # preemption, skip the offloaded cache so a faulting load is not retried.
     load_failed: bool = False
+    # Committed again instead of re-walked while its inputs hold; dropped once
+    # the load is prepared or the plan is released.
+    committed_plan: CommittedLoadPlan | None = None
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
@@ -590,6 +614,16 @@ class RequestOffloadState:
 
     def freeze_context(self) -> None:
         self.finished_context = self.make_req_context()
+
+    def load_plan_inputs(self, max_num_new_tokens: int | None) -> LoadPlanInputs:
+        hashes = self.req.block_hashes
+        return LoadPlanInputs(
+            num_computed_tokens=self.num_locally_computed_tokens,
+            max_num_new_tokens=max_num_new_tokens,
+            max_load_tokens=self.max_load_tokens,
+            num_block_hashes=len(hashes),
+            last_block_hash=hashes[-1] if hashes else None,
+        )
 
     def make_req_context(
         self, load_tier_filter: TierFilter | None = None
