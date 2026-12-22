@@ -848,6 +848,8 @@ class Base(
             # Layers which aren't MLA by config say nothing about other pipeline ranks
             if any(arch_configs[i].is_deepseek_mla for i in full_layers):
                 model_arch_config.is_deepseek_mla = False
+
+        logits_soft_cap = getattr(text_config, "attn_logit_softcapping", None)
         layer_types = getattr(text_config, "layer_types", None)
         if full_layers and self.model_config.use_mla:
             if self.vllm_config.kv_transfer_config is not None:
@@ -860,8 +862,6 @@ class Base(
                     "Sparse attention isn't supported for an MLA model whose layers "
                     f"{full_layers} use full attention."
                 )
-
-        logits_soft_cap = getattr(text_config, "attn_logit_softcapping", None)
 
         for i, attn_cls in attn_classes.items():
             attn_prefix, attn_fuser = self.attention_fusers[i]
