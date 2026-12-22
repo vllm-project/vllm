@@ -171,6 +171,9 @@ class QuarkW4A8_MXFP4_FP8(QuarkScheme):
         # For fused modules (QKV), take the max scale
         if input_scale.numel() != 1:
             input_scale = input_scale.max()
+        if current_platform.is_fp8_fnuz():
+            # Checkpoint scales map to 448, but vLLM clamps e4m3fnuz to 224.
+            input_scale = input_scale * 2
 
         replace_parameter(
             layer, "input_scale", torch.tensor(input_scale, dtype=torch.float32)
