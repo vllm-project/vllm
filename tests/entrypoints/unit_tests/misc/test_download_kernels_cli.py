@@ -174,7 +174,7 @@ def test_download_kernels_skips_without_flashinfer(monkeypatch: pytest.MonkeyPat
                 find_spec("flashinfer") is None, reason="requires FlashInfer"
             ),
         ),
-        (["collect-env", "--help"], "usage: vllm collect-env"),
+        (["collect-env", "--help"], "Start collecting environment information."),
     ],
     ids=["download-kernels", "collect-env"],
 )
