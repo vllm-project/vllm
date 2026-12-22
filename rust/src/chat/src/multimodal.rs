@@ -262,6 +262,8 @@ struct ResolvedMultimodalSpec {
     /// differs from the per-modality default (e.g. `"patches"` for
     /// DeepSeek-V4.1 images).
     encoder_input_key: Option<String>,
+    /// Metadata sent under another key than the processor's, on the CPU.
+    renamed_metadata: HashMap<String, String>,
 }
 
 impl ResolvedMultimodalSpec {
@@ -272,6 +274,7 @@ impl ResolvedMultimodalSpec {
             field_layouts: raw.encoder_field_layouts_for(modality),
             keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
+            renamed_metadata: HashMap::new(),
         }
     }
 
@@ -663,6 +666,7 @@ impl MultimodalModelInfo {
             model_spec,
             preprocessor_config,
             video_preprocessor_config,
+            registry,
         )?;
         let audio = Self::resolve_audio_lane(&context, model_spec, &audio_preprocessor_config)?;
 
@@ -787,6 +791,7 @@ impl MultimodalModelInfo {
         raw_spec: &'static dyn ModelProcessorSpec,
         preprocessor_config: PreProcessorConfig,
         video_preprocessor_config: PreProcessorConfig,
+        registry: &MultimodalRegistry,
     ) -> Result<(Option<VisionModalitySupport>, Option<VisionModalitySupport>)> {
         // Warn and disable the modality if the placeholder resolution fails.
         let resolve_placeholder =
@@ -835,7 +840,10 @@ impl MultimodalModelInfo {
                         Modality::Video,
                     )?
                     .map(|processor| VisionModalitySupport {
-                        spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Video),
+                        spec: ResolvedMultimodalSpec {
+                            renamed_metadata: registry.renamed_video_metadata(&context.metadata()),
+                            ..ResolvedMultimodalSpec::new(raw_spec, Modality::Video)
+                        },
                         placeholder,
                         processor,
                         config: video_preprocessor_config,
@@ -1127,7 +1135,7 @@ fn new_media_connector(config: MediaConnectorConfig) -> Result<MediaConnector> {
         // The connector finishes the build (forcing its redirect policy
         // and DNS resolver). llm-multimodal enables no reqwest TLS
         // backend; this workspace's `native-tls` feature provides it.
-        reqwest_0_13::Client::builder().user_agent(format!("vLLM/{}", vllm_build_info::VERSION)),
+        reqwest_0_13::Client::builder().user_agent(format!("vLLM/{}", vllm_build_info::version())),
         config,
     )?)
 }
@@ -3612,7 +3620,7 @@ mod tests {
             .await
             .unwrap();
 
-        let expected = format!("vLLM/{}", vllm_build_info::VERSION);
+        let expected = format!("vLLM/{}", vllm_build_info::version());
         assert_eq!(server.join().unwrap().as_deref(), Some(expected.as_str()));
     }
 }
