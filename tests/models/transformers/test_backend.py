@@ -10,6 +10,7 @@ from collections import Counter
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -47,7 +48,11 @@ from vllm.model_executor.model_loader.reload import (
     start_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.transformers import causal
+from vllm.model_executor.models.transformers import (
+    causal,
+    vllm_attention_forward,
+    vllm_mla_attention_forward,
+)
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
@@ -398,6 +403,17 @@ def test_sinks(hf_runner: type[HfRunner], vllm_runner: type[VllmRunner]) -> None
     assert sinks.keys() == expected.keys()
     for i, sink in sinks.items():
         torch.testing.assert_close(sink, expected[i].cpu())
+
+
+@pytest.mark.parametrize(
+    "forward", [vllm_attention_forward, vllm_mla_attention_forward]
+)
+def test_per_head_mask_is_rejected(forward):
+    """A mask per head holds a bias that vLLM's attention would drop."""
+    module = SimpleNamespace(attn=MagicMock(v_head_dim=4))
+    states = torch.zeros(1, 2, 3, 4)
+    with pytest.raises(ValueError, match="passes an attention mask per head"):
+        forward(module, states, states, states, torch.zeros(1, 2, 3, 3))
 
 
 def test_mla(vllm_runner: type[VllmRunner], example_prompts: list[str]) -> None:
