@@ -95,11 +95,18 @@ def fake_repo(tmp_path, monkeypatch):
     """A tree standing in for the checkout, with an empty allowlist.
 
     `tmp_path` is outside any git checkout, so the walk takes the filesystem
-    fallback the CI test images rely on.
+    fallback rather than `git ls-files`.
+
+    Both trees the check reads are created empty, because a checkout always
+    has them: the check now refuses to walk a directory that is not there
+    rather than reading it as empty, so a fixture without them would be
+    testing a tree no contributor can produce.
     """
     monkeypatch.setattr(checker, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(checker, "ALLOWLIST_PATH", tmp_path / "allowlist.txt")
     _write(tmp_path, "allowlist.txt", "")
+    (tmp_path / checker.MODELS_PREFIX).mkdir(parents=True)
+    (tmp_path / checker.TESTS_PREFIX).mkdir(parents=True)
     return tmp_path
 
 
@@ -789,8 +796,37 @@ def test_a_malformed_allowlist_fails_even_when_coverage_is_complete(fake_repo, c
 # --------------------------------------------------------------------------- #
 # The real tree
 # --------------------------------------------------------------------------- #
+#
+# These read the checkout itself, and the CI test image is not one: the
+# `vllm-test` stage of `docker/Dockerfile.cpu` ships `tests/` and `tools/` but
+# no source tree and no repo-root config, so there is nothing here for them to
+# walk. They are skipped there and run everywhere a full checkout exists - a
+# contributor's machine, and any job that checks the repo out.
+#
+# This does not leave the real tree unchecked in CI. The hook itself runs on
+# every PR in the `pre-commit` GitHub job, against a full checkout, and that is
+# where a broken walk fails loudly: it would report all nine allowlisted
+# packages as deleted. What is skipped here is a second opinion on that, not
+# the enforcement.
 
 
+def _needs(*paths: str) -> pytest.MarkDecorator:
+    """Skip unless every one of `paths` exists in this checkout."""
+    missing = sorted(path for path in paths if not (REPO_ROOT / path).exists())
+    return pytest.mark.skipif(
+        bool(missing),
+        reason=(
+            f"{', '.join(missing)} not in this checkout: the CI test image "
+            "ships tests/ and tools/ only (docker/Dockerfile.cpu, vllm-test)"
+        ),
+    )
+
+
+needs_the_source_tree = _needs(checker.MODELS_PREFIX)
+needs_the_repo_config = _needs(".pre-commit-config.yaml")
+
+
+@needs_the_source_tree
 def test_the_walk_still_finds_every_known_package():
     # A subset, not an equality: a new AMD package landing with its adapter
     # must not fail here. Losing one would retire a gap silently.
@@ -813,6 +849,7 @@ def test_the_allowlist_only_ever_shrinks():
     )
 
 
+@needs_the_source_tree
 def test_no_package_contains_another():
     # A fold bug that returned an ancestor (`vllm/models/minimax_m3/amd`, or
     # worse `vllm/models`) would let one allowlist line excuse many packages.
@@ -823,6 +860,7 @@ def test_no_package_contains_another():
         assert not any(package.startswith(f"{other}/") for other in packages)
 
 
+@needs_the_source_tree
 def test_the_walk_ignores_the_test_tree_mirrors():
     for mirror in TEST_TREE_MIRRORS:
         assert (REPO_ROOT / mirror / "__init__.py").is_file(), (
@@ -832,22 +870,26 @@ def test_the_walk_ignores_the_test_tree_mirrors():
     assert not [p for p in discover_packages() if p.startswith("tests/")]
 
 
+@needs_the_source_tree
 def test_the_walk_is_deterministic():
     assert discover_packages() == discover_packages()
     assert discover_packages() == sorted(discover_packages())
 
 
+@needs_the_source_tree
 def test_every_allowlist_entry_names_a_real_package():
     allowlisted, _ = load_allowlist(checker.ALLOWLIST_PATH)
 
     assert allowlisted <= set(discover_packages())
 
 
+@needs_the_source_tree
 def test_the_real_tree_is_green(capsys):
     assert run_check() == 0
     assert "pending" in capsys.readouterr().out
 
 
+@needs_the_source_tree
 def test_the_contract_self_test_is_not_counted_as_a_model():
     # `TestSyntheticDecode` in the contract's own self-test is a real
     # `DecodeNumerics` subclass that runs against a synthetic decode. It lives
@@ -861,6 +903,7 @@ def test_the_contract_self_test_is_not_counted_as_a_model():
     assert covered == set()
 
 
+@needs_the_repo_config
 def test_the_pre_commit_trigger_covers_every_declaring_test():
     # The hook's `files:` is narrowed to tests/models/ and tests/tools/ so it
     # stays quiet for the ~2300 test files under tests/v1/, tests/entrypoints/

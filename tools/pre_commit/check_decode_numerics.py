@@ -93,13 +93,32 @@ _NESTING_STATEMENTS: tuple[type[ast.AST], ...] = tuple(
 )
 
 
+class MissingTree(RuntimeError):
+    """A directory this gate has to read is not in this checkout."""
+
+
 def _tracked(prefix: str) -> list[str]:
     """Every tracked `.py` file under `prefix`, as repo-relative paths.
 
     Prefers `git ls-files` so local scratch files are never flagged, and falls
-    back to a filesystem walk for the CI test images, which bake in the tree
-    with no `.git`.
+    back to a filesystem walk where there is no `.git` to ask.
+
+    Raises `MissingTree` when `prefix` is not on disk, rather than returning no
+    paths. Both readers are silent about an absent directory - `git ls-files`
+    on one exits 0 with no output, and `Path.rglob` yields nothing - so an
+    empty result means either "nothing here" or "not here at all", and only the
+    first of those is a fact about the repository. The vLLM CI test image is
+    the case that matters: it ships `tests/` and `tools/` but not `vllm/`, and
+    reading that as an empty source tree reported all nine allowlisted packages
+    as deleted instead of saying the tree was not there.
     """
+    root = REPO_ROOT / prefix
+    if not root.is_dir():
+        raise MissingTree(
+            f"{prefix} is not in this checkout ({REPO_ROOT}), so there is "
+            "nothing to walk. This gate reads the source tree, so it needs a "
+            "full checkout rather than a test image."
+        )
     try:
         tracked = subprocess.run(
             ["git", "-C", str(REPO_ROOT), "ls-files", prefix],
@@ -109,7 +128,6 @@ def _tracked(prefix: str) -> list[str]:
         ).stdout
         paths = tracked.splitlines()
     except (OSError, subprocess.CalledProcessError):
-        root = REPO_ROOT / prefix
         paths = [p.relative_to(REPO_ROOT).as_posix() for p in root.rglob("*.py")]
     return sorted(path for path in paths if path.endswith(".py"))
 
@@ -556,7 +574,13 @@ def run_check() -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.parse_args(argv)
-    return run_check()
+    try:
+        return run_check()
+    except MissingTree as exc:
+        # One line rather than a traceback: the hook's output is read by
+        # someone who was committing something else.
+        print(f"error: {exc}")
+        return 1
 
 
 if __name__ == "__main__":
