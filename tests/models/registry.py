@@ -676,6 +676,9 @@ _EMBEDDING_EXAMPLE_MODELS = {
         "nomic-ai/nomic-embed-text-v2-moe", trust_remote_code=True
     ),
     "Qwen2Model": _HfExamplesInfo("vllm/Qwen2-7B-Instruct-embed-base"),
+    "Qwen3_5TextModel": _HfExamplesInfo(
+        "buddhist-nlp/mitra-qwen35-2b-embedder-sentence-alignment"
+    ),
     "RobertaModel": _HfExamplesInfo("sentence-transformers/stsb-roberta-base-v2"),
     "RobertaForMaskedLM": _HfExamplesInfo("sentence-transformers/all-roberta-large-v1"),
     "VoyageQwen3BidirectionalEmbedModel": _HfExamplesInfo("voyageai/voyage-4-nano"),
@@ -848,6 +851,10 @@ _AUTOMATIC_CONVERTED_MODELS = {
             "classifier_from_token": ["no", "yes"],
             "is_original_qwen3_reranker": True,
         },
+    ),
+    "Qwen3_5TextForSequenceClassification": _HfExamplesInfo(
+        "vllm/Qwen3.5-0.8B-text-only",
+        hf_overrides={"architectures": ["Qwen3_5TextForSequenceClassification"]},
     ),
 }
 
