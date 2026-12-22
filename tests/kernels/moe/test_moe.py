@@ -3062,6 +3062,19 @@ def test_unquantized_bf16_flashinfer_trtllm_backend(
     assert close.float().mean() > 0.925
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("peak", [0.0, 3.0])
+def test_dynamic_per_tensor_int8_scale(dtype, peak):
+    x = torch.tensor([[-peak, 0.0], [peak / 4, peak]], device="cuda", dtype=dtype)
+    q, scale = moe_kernel_quantize_input(x, None, torch.int8, False)
+    expected_scale = torch.tensor(
+        max(peak / 127, 1e-10), device=x.device, dtype=torch.float32
+    )
+    torch.testing.assert_close(scale, expected_scale, rtol=0, atol=0)
+    expected = (x.float() / expected_scale).round().to(torch.int8)
+    torch.testing.assert_close(q, expected)
+
+
 @pytest.mark.skipif(
     not current_platform.is_cuda_alike(), reason="requires CUDA or ROCm"
 )
