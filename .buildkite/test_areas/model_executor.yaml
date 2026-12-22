@@ -100,6 +100,7 @@ steps:
   - vllm/config/
   - vllm/device_allocator/
   - vllm/model_executor/layers/fused_moe/
+  - vllm/model_executor/layers/mamba/ops/ssd_chunk_scan.py
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/models/gpt_oss.py
   - vllm/model_executor/models/qwen3_moe.py
