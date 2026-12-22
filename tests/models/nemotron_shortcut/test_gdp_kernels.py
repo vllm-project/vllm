@@ -432,6 +432,31 @@ def test_prefill_replay_raises_on_a_call_it_cannot_map(monkeypatch):
     assert not gdp_prefill_fast._REPLAYS
 
 
+def test_prefill_without_frost_uses_current_offsets(monkeypatch):
+    """The FlashInfer call receives the current offsets for the same layout."""
+    import flashinfer.gdp_prefill as prefill
+
+    monkeypatch.setattr(gdp_prefill_fast, "uses_cake", lambda: False)
+    monkeypatch.setattr(gdp_prefill_fast, "_SEEN", set())
+    monkeypatch.setattr(gdp_prefill_fast, "_REPLAYS", {})
+
+    def run(*args, cu_seqlens_cpu, **kwargs):
+        return cu_seqlens_cpu, kwargs["initial_state"]
+
+    monkeypatch.setattr(prefill, "chunk_gated_delta_product", run)
+    q = torch.empty(8, 1, KEY, device="cuda", dtype=torch.bfloat16)
+    v = torch.empty(8, 1, VALUE, device="cuda", dtype=q.dtype)
+    g = torch.empty(8, 1, device="cuda")
+    state = torch.empty(2, 1, VALUE, KEY, device="cuda")
+    for boundary in (1, 3, 7):
+        starts = torch.tensor([0, boundary, 8], device="cpu", dtype=torch.int32)
+        seen, _ = gdp_prefill_fast.gdp_prefill(
+            q, q, v, g, g, 1, state, starts.to(q.device), cu_seqlens_cpu=starts
+        )
+        assert seen is starts
+    assert list(gdp_prefill_fast._REPLAYS.values()) == [gdp_prefill_fast._NO_FROST]
+
+
 def test_prefill_replay_records_a_built_plan_only():
     """A call that ran its cuDNN plan for the first time (cuDNN builds the
     plan's launch in that run) gives no replay: the layout is recorded on its
@@ -614,7 +639,7 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
             [torch.arange(lo, hi, device=device) for lo, hi in token_ranges]
         )
         lens = [hi - lo for lo, hi in token_ranges]
-        cu = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], device=device)
+        cu_cpu = torch.tensor([0, *lens], device="cpu").cumsum(0, dtype=torch.int32)
         out, last = gdp_prefill_fast.gdp_prefill(
             q.index_select(0, index),
             k.index_select(0, index).flatten(0, 1),
@@ -623,7 +648,8 @@ def test_split_prefill_matches_two_passes(lengths, offsets, phase_ordered):
             beta.index_select(0, index).flatten(0, 1),
             n,
             init,
-            cu.to(torch.int32),
+            cu_cpu.to(device),
+            cu_seqlens_cpu=cu_cpu,
         )
         return index, out, last
 

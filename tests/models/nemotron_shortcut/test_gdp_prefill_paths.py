@@ -308,3 +308,5 @@ def test_checkpoint_split_shared_by_interleaved_groups():
     assert gdp._gdp_checkpoint_split(group, device) is first
     assert other.cu_seqlens_1.tolist() == [0, 100, 228, 258]
     assert first.cu_seqlens_1.tolist() == [0, 100, 164, 194]
+    torch.testing.assert_close(first.cu_seqlens_1_cpu, first.cu_seqlens_1.cpu())
+    torch.testing.assert_close(first.cu_seqlens_2_cpu, first.cu_seqlens_2.cpu())
