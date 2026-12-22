@@ -3529,7 +3529,7 @@ mod tests {
                 text: "world".to_string(),
             },
         ];
-        assert!(info.validate_mm_limits(&parts).is_ok());
+        info.validate_mm_limits(&parts).unwrap();
     }
 
     #[test]
@@ -3537,7 +3537,7 @@ mod tests {
         let info = qwen3_vl_info();
 
         let at_limit: Vec<_> = std::iter::repeat_with(image_url_part).take(999).collect();
-        assert!(info.validate_mm_limits(&at_limit).is_ok());
+        info.validate_mm_limits(&at_limit).unwrap();
 
         let over_limit: Vec<_> = std::iter::repeat_with(image_url_part).take(1_000).collect();
         let error = info.validate_mm_limits(&over_limit).unwrap_err();
@@ -3554,7 +3554,7 @@ mod tests {
             MmLimitSpec::Count(2000),
         )]));
         let parts: Vec<_> = std::iter::repeat_with(image_url_part).take(2000).collect();
-        assert!(info.validate_mm_limits(&parts).is_ok());
+        info.validate_mm_limits(&parts).unwrap();
 
         let over: Vec<_> = std::iter::repeat_with(image_url_part).take(2001).collect();
         let error = info.validate_mm_limits(&over).unwrap_err();
@@ -3568,7 +3568,7 @@ mod tests {
     fn validate_mm_limits_enforces_configured_limit_at_the_boundary() {
         let info =
             qwen3_vl_info_with_limits(HashMap::from([(MmModality::Image, MmLimitSpec::Count(1))]));
-        assert!(info.validate_mm_limits(&[image_url_part()]).is_ok());
+        info.validate_mm_limits(&[image_url_part()]).unwrap();
 
         let error = info.validate_mm_limits(&[image_url_part(), image_url_part()]).unwrap_err();
         assert_eq!(
@@ -3608,7 +3608,7 @@ mod tests {
             },
         )]));
 
-        assert!(info.validate_mm_limits(&[image_url_part(), image_url_part()]).is_ok());
+        info.validate_mm_limits(&[image_url_part(), image_url_part()]).unwrap();
 
         let over_default: Vec<_> = std::iter::repeat_with(image_url_part).take(1_000).collect();
         let error = info.validate_mm_limits(&over_default).unwrap_err();
@@ -3642,7 +3642,7 @@ mod tests {
             qwen3_vl_info(),
             qwen3_vl_info_with_limits(HashMap::from([(MmModality::Video, count_less_options)])),
         ] {
-            assert!(info.validate_mm_limits(&videos(32)).is_ok());
+            info.validate_mm_limits(&videos(32)).unwrap();
             let error = info.validate_mm_limits(&videos(33)).unwrap_err();
             assert_eq!(
                 error.to_report_string(),
@@ -3652,7 +3652,7 @@ mod tests {
 
         let configured =
             qwen3_vl_info_with_limits(HashMap::from([(MmModality::Video, MmLimitSpec::Count(64))]));
-        assert!(configured.validate_mm_limits(&videos(64)).is_ok());
+        configured.validate_mm_limits(&videos(64)).unwrap();
 
         // The default follows the checkpoint's architecture, not a path that
         // happens to select the `qwen3_vl` spec.
@@ -3677,7 +3677,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert!(path_matched.validate_mm_limits(&videos(999)).is_ok());
+        path_matched.validate_mm_limits(&videos(999)).unwrap();
     }
 
     fn parse_limits(json: &str) -> MmLimitPerPrompt {
@@ -3695,7 +3695,7 @@ mod tests {
 
     #[test]
     fn limit_map_rejects_keys_python_does_not_accept() {
-        assert!(serde_json::from_str::<MmLimitPerPrompt>(r#"{"image_embeds": 1}"#).is_err());
+        serde_json::from_str::<MmLimitPerPrompt>(r#"{"image_embeds": 1}"#).unwrap_err();
     }
 
     /// Managed mode forwards this map back to Python as JSON, where

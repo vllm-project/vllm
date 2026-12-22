@@ -188,7 +188,7 @@ mod tests {
         assert_eq!(rejections(&admission), (2, 0));
 
         drop(first);
-        assert!(admission.admit(2, 1).is_ok());
+        admission.admit(2, 1).unwrap();
         drop(second);
     }
 
@@ -206,7 +206,7 @@ mod tests {
 
         first[0].observe_output(&EngineCoreOutput::default());
         assert_eq!(counts(&admission), (2, 6));
-        assert!(admission.admit(1, 1).is_ok());
+        admission.admit(1, 1).unwrap();
         drop(second);
     }
 

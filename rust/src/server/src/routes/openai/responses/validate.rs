@@ -152,7 +152,7 @@ mod tests {
     #[test]
     fn store_true_without_background_is_accepted() {
         let request = serde_json::from_value(json!({"input": "hello", "store": true})).unwrap();
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
@@ -177,14 +177,14 @@ mod tests {
     fn spaces_between_special_tokens_false_is_accepted() {
         let mut request = base_request();
         request.spaces_between_special_tokens = false;
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
     fn max_tool_calls_is_accepted_without_builtin_tools() {
         let mut request = base_request();
         request.echo.max_tool_calls = Some(1);
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
@@ -192,7 +192,7 @@ mod tests {
         let mut request = base_request();
         request.previous_input_messages = Some(vec![]);
 
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 
     #[test]
@@ -204,6 +204,6 @@ mod tests {
             "text": {"verbosity": "low"},
         }))
         .unwrap();
-        assert!(validate_request(&request).is_ok());
+        validate_request(&request).unwrap();
     }
 }

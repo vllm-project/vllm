@@ -404,8 +404,8 @@ mod tests {
         let int = parser("int", json!({}));
         assert_eq!(int.parse(" 42\n").unwrap(), json!(42));
         assert_eq!(int.parse("-1_000").unwrap(), json!(-1000));
-        assert!(int.parse("1__0").is_err());
-        assert!(int.parse("4.2").is_err());
+        int.parse("1__0").unwrap_err();
+        int.parse("4.2").unwrap_err();
 
         let float = parser("float", json!({}));
         assert_eq!(float.parse("1.5").unwrap(), json!(1.5));
@@ -447,7 +447,7 @@ mod tests {
                 "struct_value": {"foo": "bar"},
             })
         );
-        assert!(json.parse("{a:\u{1}}").is_err());
+        json.parse("{a:\u{1}}").unwrap_err();
     }
 
     #[test]
@@ -455,7 +455,7 @@ mod tests {
         let json = parser("json", json!({"allow_non_json": true}));
         assert_eq!(json.parse(" celsius \n").unwrap(), json!("celsius"));
         assert_eq!(json.parse(" [1, 2] ").unwrap(), json!([1, 2]));
-        assert!(parser("json", json!({})).parse("celsius").is_err());
+        parser("json", json!({})).parse("celsius").unwrap_err();
     }
 
     #[test]

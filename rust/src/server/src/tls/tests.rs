@@ -390,13 +390,13 @@ async fn plain_get(addr: &str, path: &str) -> std::io::Result<String> {
 fn builds_from_combined_pem() {
     // Key omitted: it is read from the combined cert+key file.
     let certs = TestCerts::generate();
-    assert!(tls::build_server_config(&build_tls(&certs, "server_combined.pem", None)).is_ok());
+    tls::build_server_config(&build_tls(&certs, "server_combined.pem", None)).unwrap();
 }
 
 #[test]
 fn rejects_missing_cert_file() {
     let certs = TestCerts::generate();
-    assert!(tls::build_server_config(&build_tls(&certs, "does_not_exist.pem", None)).is_err());
+    tls::build_server_config(&build_tls(&certs, "does_not_exist.pem", None)).unwrap_err();
 }
 
 #[test]
@@ -404,7 +404,7 @@ fn accepts_valid_cipher_list() {
     let certs = TestCerts::generate();
     let mut cfg = build_tls(&certs, "server.pem", Some("server.key"));
     cfg.ciphers = Some("ECDHE-ECDSA-AES256-GCM-SHA384".to_string());
-    assert!(tls::build_server_config(&cfg).is_ok());
+    tls::build_server_config(&cfg).unwrap();
 }
 
 #[test]
@@ -412,7 +412,7 @@ fn rejects_invalid_cipher_list() {
     let certs = TestCerts::generate();
     let mut cfg = build_tls(&certs, "server.pem", Some("server.key"));
     cfg.ciphers = Some("THIS-IS-NOT-A-CIPHER".to_string());
-    assert!(tls::build_server_config(&cfg).is_err());
+    tls::build_server_config(&cfg).unwrap_err();
 }
 
 #[test]
@@ -420,7 +420,7 @@ fn rejects_mismatched_cert_and_key() {
     // check_private_key must reject a key that does not match the certificate.
     let certs = TestCerts::generate();
     let tls = build_tls(&certs, "client.pem", Some("server.key"));
-    assert!(tls::build_server_config(&tls).is_err());
+    tls::build_server_config(&tls).unwrap_err();
 }
 
 #[tokio::test]

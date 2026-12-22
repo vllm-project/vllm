@@ -277,7 +277,7 @@ fn normalized_reasoning_respects_harmony_capability_and_deployment_effort() {
         .chat_options
         .template_kwargs
         .insert("thinking".into(), serde_json::json!(false));
-    assert!(renderer.render(&request).is_err());
+    renderer.render(&request).unwrap_err();
 }
 
 #[test]

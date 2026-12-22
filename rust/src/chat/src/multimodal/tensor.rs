@@ -378,7 +378,7 @@ mod tests {
                 ProtocolKwargValue::Int(512),
             ])
         );
-        assert!(image_sizes.batched_wire_value_at(2).is_err());
+        image_sizes.batched_wire_value_at(2).unwrap_err();
 
         let token_counts = KwargValue::from_model_specific(
             ModelSpecificValue::IntVec(vec![276, 400]),
@@ -395,7 +395,7 @@ mod tests {
             scalar.batched_wire_value_at(0).unwrap(),
             ProtocolKwargValue::Int(7)
         );
-        assert!(scalar.batched_wire_value_at(1).is_err());
+        scalar.batched_wire_value_at(1).unwrap_err();
     }
 
     #[test]

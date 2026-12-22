@@ -212,11 +212,11 @@ mod tests {
     #[test]
     fn rejects_empty_and_nonfinite() {
         let processor = MuseSparkAudioProcessor::default();
-        assert!(processor.preprocess_decoded_clips(vec![decoded(0, 24_000)]).is_err());
+        processor.preprocess_decoded_clips(vec![decoded(0, 24_000)]).unwrap_err();
         let bad = DecodedAudio {
             samples: vec![f32::NAN],
             sample_rate: 24_000,
         };
-        assert!(processor.preprocess_decoded_clips(vec![bad]).is_err());
+        processor.preprocess_decoded_clips(vec![bad]).unwrap_err();
     }
 }

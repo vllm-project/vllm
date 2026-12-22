@@ -189,6 +189,7 @@ zeromq = { version = "0.7.0", default-features = false, features = [
 ] }
 
 [workspace.lints.clippy]
+assertions_on_result_states = "warn"
 too_many_arguments = "allow"
 
 # Partial matching and match-time options for the `hf` parser

@@ -852,8 +852,8 @@ mod tests {
         let parse = |depth| {
             parser().parse_complete(&build_tool_block(&[("convert", nested_element(depth))]))
         };
-        assert!(parse(MAX_PARSER_RECURSION_DEPTH).is_ok());
-        assert!(parse(MAX_PARSER_RECURSION_DEPTH + 1).is_err());
+        parse(MAX_PARSER_RECURSION_DEPTH).unwrap();
+        parse(MAX_PARSER_RECURSION_DEPTH + 1).unwrap_err();
     }
 
     #[test]
@@ -1173,7 +1173,7 @@ mod tests {
         let mut parser = parser();
         let body = element("note", &format!("text {}", element("child", "value")));
 
-        assert!(parser.parse_complete(&build_tool_block(&[("create_order", body)])).is_err());
+        parser.parse_complete(&build_tool_block(&[("create_order", body)])).unwrap_err();
     }
 
     #[test]
@@ -1210,7 +1210,7 @@ mod tests {
             ))
             .unwrap();
 
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
     }
 
     #[test]
@@ -1252,7 +1252,7 @@ mod tests {
         let mut parser = parser();
         parser.parse_into(partial, &mut ToolParserOutput::default()).unwrap();
 
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
     }
 
     #[test]
