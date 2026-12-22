@@ -1029,8 +1029,7 @@ def test_get_mrope_input_positions_omits_unsupported_grid_kwargs():
 
 
 def test_multimodal_decoder_embeds_input_ids():
-    """Embeddings made outside of the decoder go stale in piecewise CUDA graphs,
-    which replay the address of the decoder's input at capture."""
+    """Embeddings made outside of the decoder go stale in piecewise CUDA graphs."""
     sizes = dict(hidden_size=32, intermediate_size=32, num_hidden_layers=1)
     config = AutoConfig.for_model(
         "llava",
