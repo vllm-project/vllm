@@ -348,7 +348,7 @@ class AnthropicServingMessages(OpenAIServingChat):
         """
         if not chat_template:
             return True
-        markers = ("SYSA", "USRA", "ASTA", "SYSB", "USRB")
+        markers = ("vllmsysa", "vllmusra", "vllmasta", "vllmsysb", "vllmusrb")
         try:
             env = jinja2.sandbox.ImmutableSandboxedEnvironment(
                 trim_blocks=True,
@@ -365,7 +365,8 @@ class AnthropicServingMessages(OpenAIServingChat):
                 ],
                 add_generation_prompt=False,
             )
-            positions = [rendered.find(marker) for marker in markers]
+            rendered_lower = rendered.lower()
+            positions = [rendered_lower.find(marker) for marker in markers]
             return -1 in positions or any(
                 prev >= curr for prev, curr in zip(positions, positions[1:])
             )
