@@ -426,6 +426,88 @@ mod tests {
     }
 
     #[test]
+    fn qwen3_literal_think_after_visible_text() {
+        for (prompt, prefix, expected_reasoning) in [
+            (&[][..], "", ""),
+            (&[256, 257][..], "", ""),
+            (&[256][..], "work</think>", "work"),
+            (&[][..], "<think>work</think>", "work"),
+        ] {
+            for split in [false, true] {
+                let mut parser = qwen3_parser(&[], false);
+                parser.initialize(prompt).unwrap();
+                let text = format!("{prefix}The model writes <think> before its reasoning.");
+                let chunks = if split {
+                    vec![
+                        prefix,
+                        "The model writes ",
+                        "<think>",
+                        " before its reasoning.",
+                    ]
+                } else {
+                    vec![text.as_str()]
+                };
+                let mut content = String::new();
+                let mut reasoning = String::new();
+                for event in collect(&mut parser, &chunks).events {
+                    match event {
+                        UnifiedParserEvent::Text(piece) => content.push_str(&piece.text),
+                        UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
+                        UnifiedParserEvent::ToolCall(_) => panic!("unexpected tool call"),
+                    }
+                }
+                assert_eq!(reasoning, expected_reasoning);
+                assert_eq!(content, "The model writes <think> before its reasoning.");
+            }
+        }
+    }
+
+    #[test]
+    fn qwen3_literal_think_inside_tool_arguments() {
+        let tools = test_tools();
+        let call_start = r#"<tool_call>
+{"name":"get_weather","arguments":{"location":"a "#;
+        let call_end = r#" b"}}
+</tool_call>"#;
+        for (prompt, prefix, expected_reasoning) in [
+            (&[][..], "", ""),
+            (&[256, 257][..], "", ""),
+            (&[256][..], "work", "work"),
+            (&[][..], "<think>work</think>", "work"),
+        ] {
+            for split in [false, true] {
+                let mut parser = qwen3_parser(&tools, true);
+                parser.initialize(prompt).unwrap();
+                let text = format!("{prefix}{call_start}<think>{call_end}");
+                let chunks = if split {
+                    vec![prefix, call_start, "<think>", call_end]
+                } else {
+                    vec![text.as_str()]
+                };
+                let mut name = None;
+                let mut arguments = String::new();
+                let mut reasoning = String::new();
+                for event in collect(&mut parser, &chunks).events {
+                    match event {
+                        UnifiedParserEvent::ToolCall(call) => {
+                            name = name.or(call.name);
+                            arguments.push_str(&call.arguments);
+                        }
+                        UnifiedParserEvent::Reasoning(piece) => reasoning.push_str(&piece.text),
+                        UnifiedParserEvent::Text(piece) => panic!("unexpected text {piece:?}"),
+                    }
+                }
+                assert_eq!(name.as_deref(), Some("get_weather"));
+                assert_eq!(reasoning, expected_reasoning);
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+                    serde_json::json!({"location":"a <think> b"})
+                );
+            }
+        }
+    }
+
+    #[test]
     fn combined_parser_emits_reasoning_and_text() {
         let tokenizer = Arc::new(tokenizer());
         let reasoning = Qwen3ReasoningParser::create(ReasoningParserContext {

@@ -29,6 +29,7 @@ impl Qwen3ReasoningParser {
                 .with_after_start("\n")
                 .with_before_end("\n")
                 .with_after_end("\n\n")
+                .with_initial_reasoning_only()
                 .with_implicit_ends(tool_call_start)
                 .build()?,
         })
