@@ -97,6 +97,9 @@ def _assert_q_gather_matches_reference(
         * actual.element_size()
     )
     assert remaining_storage_bytes >= required_storage_bytes
+    # DirectDCPQGatherWorkspace reuses one final_query buffer per ubatch, so
+    # all ranks must finish reading `actual` before the next gather or replay.
+    dist.barrier()
 
 
 def _distributed_run(fn, world_size: int, extra_env: dict[str, str]) -> None:
