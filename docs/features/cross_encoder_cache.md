@@ -77,9 +77,13 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `store_max_pending_items` | unset (`None`) | Optional positive limit on pending publications per Encoder. Omitted or `null` means no item-count limit; the byte budget still applies. |
 | `store_read_buffer_bytes` | `134217728` (128 MiB) | Registered CPU read capacity per Encoder. Must be positive. |
 
-Reads use GET directly: a missing object is reported by GET and falls back to
-encoding. Reads start on demand when the Scheduler considers a request;
-request arrival does not initiate speculative Store reads.
+Reads start on demand when the Scheduler considers a request. Before submitting
+each background GET, the Worker synchronously checks object existence. A missing
+object skips GET and read-buffer allocation; its negative result is reported in
+the current Worker feedback, allowing the Scheduler to roll back the reservation.
+The query blocks the Worker submission thread until it returns and adds a
+metadata query to hits. Eviction after a positive query still falls back through
+the normal GET-miss path. Request arrival does not initiate speculative reads.
 Publication still checks whether an immutable object already exists to avoid
 redundant PUTs.
 
