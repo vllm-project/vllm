@@ -165,6 +165,33 @@ class Mailbox:
             a, i * 2, fx.Vector.from_elements(vals, fx.Int32), _SCOPE_CM[a.space]
         )
 
+    def load(self, specs):
+        """One round of `poll`'s loads of `specs` (all of one space), not
+        waited on: -> (the value words as `poll` returns them, whether any of
+        their tags is stale). The caller polls again what was stale. Not for
+        a dual-copy region (`enable_dual`), whose copy `poll` picks."""
+        assert len({a.space for a, _, _ in specs}) == 1
+        assert all(self._dx(a) is None for a, _, _ in specs)
+        ws = [
+            fx.Vector(
+                bo.buffer_load(
+                    rsrc(a.value),
+                    fx.Int32(i) * 2,
+                    vec_width=2 * n,
+                    dtype=T.i32,
+                    cache_modifier=_SCOPE_CM[a.space],
+                )
+            )
+            for a, i, n in specs
+        ]
+        outs, stale = [], None
+        for w, (_, _, n) in zip(ws, specs):
+            outs.append([w[2 * q] for q in range(n)])
+            for q in range(n):
+                bad = w[2 * q + 1] != self.tag
+                stale = bad if stale is None else stale | bad
+        return outs, stale
+
     def poll(self, specs, batch=POLL_MAX, mixed=False, between=None):
         """Batched poll of pairs `specs` = [(Addr, pair index, npairs in {1, 2})],
         all of one space.

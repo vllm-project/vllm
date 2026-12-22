@@ -558,9 +558,20 @@ def fused_slice_k1(c, task):
     rspecs = [(fused["red"], dense_pair(src, t, s, col), 2) for src in range(nred)]
     mspecs = [(fused["mix"], t * MIX + 2 * k, 2) for k in range(MIX // 2)]
     if live & (tid < n):
-        got = fused["poll"](rspecs + mspecs, nred + MIX // 2, True)
-        mixes = fused_mixes([w for p in got[nred:] for w in p])
-        reduce_slice_quad(c, tk, t, col, got[:nred], rw, *mixes, out=fused["out"])
+        # one round of both groups' loads, as a poll's first; past it a group
+        # polls again only while one of its own tags is stale. K2's gate put
+        # the mixes long before its MoE, so the rounds that wait on the TP
+        # partials load those alone (a pair with this K2's tag is final)
+        vr, rstale = fused["load"](rspecs)
+        vm, mstale = fused["load"](mspecs)
+        wr = [w for p in vr for w in p]
+        wm = [w for p in vm for w in p]
+        if rstale:
+            wr = [w for p in fused["poll"](rspecs, nred) for w in p]
+        if mstale:
+            wm = [w for p in fused["poll"](mspecs, MIX // 2) for w in p]
+        got = [wr[2 * i : 2 * i + 2] for i in range(nred)]
+        reduce_slice_quad(c, tk, t, col, got, rw, *fused_mixes(wm), out=fused["out"])
     return slice_fn_loads_k1(c, task)
 
 

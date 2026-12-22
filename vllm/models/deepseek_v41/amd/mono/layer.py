@@ -2648,6 +2648,7 @@ def build_mono_k2k1(key: MonoBuild, nkey: MonoBuild):
                 "mix": sreg(B["scratch"], layout["fmix"][0], "fmix"),
                 "red": preg(B["sym"] + par, ffn_off, "ffn"),
                 "poll": k2mb.poll,
+                "load": k2mb.load,
                 "out": B["pend"],
             }
             _k1_body(
