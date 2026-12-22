@@ -574,7 +574,7 @@ class Mistral5Model(nn.Module):
                 stream_dtype=torch.float32
                 if self.residual_in_fp32
                 else vllm_config.model_config.dtype,
-                has_mxfp8=vllm_config.quant_config is not None,
+                has_mxfp8=getattr(vllm_config.quant_config, "mxfp8_linears", False),
             )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
