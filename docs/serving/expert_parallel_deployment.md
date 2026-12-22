@@ -19,15 +19,14 @@ Before using EP, you need to install the necessary dependencies. We are actively
 Builds using NCCL < 2.31 require the same NCCL version at runtime. Rebuild
 DeepEP after changing that version.
 
-### DeepEP GIN barrier patch diagnostics
+### DeepEP source for CUDA builds
 
-`tools/ep_kernels/install_python_libraries.sh` automatically applies the GIN
-barrier visibility patch to pinned DeepEP 2.1 (`a56d6156`). It reports when the patch
-is already applied, warns when another DeepEP revision causes it to skip the
-patch, and aborts the build if application fails. A skip warning means this
-vendored fix was not applied; check that your chosen DeepEP revision contains
-the equivalent ordering fixes. Use a fresh build workspace before retrying a
-failed application.
+The CUDA installer uses a pinned commit from the
+[vLLM DeepEP fork](https://github.com/vllm-project/DeepEP/tree/vllm-dev).
+The fork carries the GIN barrier ordering and CUDA 13.5 JIT symbol fixes,
+along with CUDA toolkit and manylinux header compatibility changes.
+To build a different fork revision, pass `--deepep-ref <commit>` and use a
+fresh `--workspace` if the existing checkout is at a different revision.
 
 ### Backend Selection Guide
 
