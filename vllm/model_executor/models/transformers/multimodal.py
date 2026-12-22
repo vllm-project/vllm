@@ -29,7 +29,6 @@ import transformers
 from torch.nn.utils.rnn import pad_sequence
 
 import vllm.envs as envs
-from vllm.compilation.decorators import should_torch_compile_mm_encoder
 from vllm.config.utils import getattr_iter
 from vllm.inputs import MultiModalDataBuiltins, MultiModalDataDict
 from vllm.logger import init_logger
@@ -65,7 +64,6 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d, token_ids_to_tensor
 
 from .base import Base
-from .utils import infer_dynamic_arg_dims
 
 if TYPE_CHECKING:
     from transformers import BatchFeature, PreTrainedModel
@@ -136,11 +134,6 @@ class MultiModalProcessingInfo(BaseProcessingInfo):
     @cached_property
     def _is_video_model(self) -> bool:
         if not hasattr(self.get_hf_processor(), "video_processor"):
-            return False
-        try:
-            Base.check_version("5.18.0", "video inputs")
-        except ImportError as e:
-            logger.info_once("%s, so video inputs are disabled.", e)
             return False
         num_frames = self._get_min_video_frames()
         side = _MIN_DUMMY_SIDE
@@ -619,12 +612,22 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         hf_inputs = super()._get_hf_mm_inputs(mm_items, hf_kwargs)
         hf_data = hf_inputs.hf_data
 
-        if "videos" not in hf_data or not self.info._video_needs_metadata:
+        if "videos" not in hf_data:
             return hf_inputs
 
         videos = hf_data["videos"]
         assert isinstance(videos, Sequence)
-        videos, metadata = zip(*videos)
+        if self.info._video_needs_metadata:
+            videos, metadata = zip(*videos)
+        else:
+            # The parser keeps the metadata on the side when the processor
+            # does not sample frames; the fps it carries is still needed.
+            metadata = getattr(mm_items.get("video"), "metadata", None)
+            if not isinstance(metadata, list) or any(item is None for item in metadata):
+                return hf_inputs
+            # Do not resample frames the loader already chose.
+            metadata = [{**item, "do_sample_frames": False} for item in metadata]
+
         hf_data["videos"] = list(videos)
         hf_data["video_metadata"] = [
             {k: v for k, v in item.items() if k != "do_sample_frames"}
@@ -863,9 +866,11 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         itself is to process it by itself.
         """
         audios = mm_data.get("audio")
-        if not isinstance(audios, Iterable) or not audios:
+        if not isinstance(audios, Iterable):
             return
         audios = list(audios)
+        if not audios:
+            return
         tensors = {
             key: value
             for key in self._get_modality_field_names("audio")
@@ -1049,7 +1054,10 @@ class MultiModalProcessor(BaseMultiModalProcessor[MultiModalProcessingInfo]):
         self, mm_data: Mapping[str, object], mm_kwargs: Mapping[str, object]
     ) -> list[int] | None:
         """Ask the HF processor how many rows of image data each image produces."""
-        if not isinstance(images := mm_data.get("images"), Iterable) or not images:
+        if not isinstance(images := mm_data.get("images"), Iterable):
+            return None
+        images = list(images)
+        if not images:
             return None
         if mm_kwargs:
             Base.check_version("5.23.0", "per-request image processor kwargs")
@@ -1405,42 +1413,6 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
                 stack.enter_context(tower)
             yield
 
-    def _decorate_for_torch_compile(self):
-        """Decorate the model's decoder and encoder classes to indicate to vLLM
-        that they support torch compile if `can_enable_torch_compile` and
-        `should_torch_compile_mm_encoder` are True respectively.
-        """
-        super()._decorate_for_torch_compile()
-        # Decorate the encoder model classes to support torch compile if needed
-        if self.compilation_config.compile_mm_encoder:
-            encoder_classes = self._pre_trained_model_classes.encoders
-            if not encoder_classes:
-                raise ValueError(
-                    "Unable to infer any encoder classes from the model. "
-                    "You must either: update the model so that "
-                    "https://huggingface.co/docs/transformers/en/main_classes/model#transformers.PreTrainedModel.get_encoder"
-                    " can detect the encoders correctly, or remove "
-                    "'compile_mm_encoder'."
-                )
-            logger.warning_once(
-                "Multimodal encoder compilation with the Transformers modeling backend "
-                "is an experimental feature. It relies on:\n"
-                "- The encoder being torch compilable.\n"
-                "- The encoder's non-tensor inputs being type hinted, because "
-                "unannotated inputs are assumed to be tensors.\n"
-                "- The 0-th dimension of all tensor inputs to the encoder being the "
-                "dynamic dimension (e.g. sequence length, number of patches).\n"
-                "Please report any issues you encounter to help us improve it."
-            )
-            # One encoder can serve several modalities, and must only be decorated once
-            for encoder_cls in dict.fromkeys(encoder_classes.values()):
-                self._decorate_cls_for_torch_compile(
-                    cls=encoder_cls,
-                    dynamic_arg_dims=infer_dynamic_arg_dims(encoder_cls),
-                    enable_if=should_torch_compile_mm_encoder,
-                    is_encoder=True,
-                )
-
     def get_language_model(self) -> torch.nn.Module:
         """Transformers modeling backend multimodal classes do not contain a separate
         vLLM language model class. Therefore, in order to return a language model vLLM
@@ -1525,7 +1497,7 @@ class MultiModalMixin(SupportsMultiModal, SupportsMRoPE, Base):
 
     def _get_modality_embeddings(self, modality: str) -> Callable[..., Any]:
         # The flat `get_*_embeddings` return all items' rows in one tensor. Models
-        # without them (Transformers < 5.26) only have the `get_*_features`
+        # without them (Transformers < 5.28) only have the `get_*_features`
         names = (f"get_{modality}_embeddings", f"get_{modality}_features")
         return getattr_iter(self.model, names)
 

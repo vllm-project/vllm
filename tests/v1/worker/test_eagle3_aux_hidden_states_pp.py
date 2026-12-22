@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from vllm.distributed import parallel_state
+from vllm.model_executor.models import interfaces
 from vllm.model_executor.models.interfaces import EagleModelMixin
 from vllm.model_executor.models.mimo import MiMoModel
 from vllm.models.minimax_m3.nvidia import model as minimax_m3
@@ -157,6 +158,39 @@ def test_last_stage_missing_its_own_taps_fails(monkeypatch):
         handler.add_upstream_aux_hidden_states(received, torch.zeros(1))
 
 
+@pytest.mark.parametrize(
+    ("aux_dtype", "expected"),
+    [
+        (torch.float32, torch.float32),  # taps from a wider residual stream
+        (None, torch.bfloat16),  # undeclared: model dtype
+    ],
+)
+def test_aux_buffers_use_declared_dtype(monkeypatch, aux_dtype, expected):
+    """The receive buffers take the decoder's declared aux dtype, whatever the
+    dtype of the model's own intermediate tensors."""
+    keys = ("aux_hidden_states_0", "aux_hidden_states_1")
+    decoder = SimpleNamespace(
+        aux_hidden_state_dtype=aux_dtype, config=SimpleNamespace(hidden_size=16)
+    )
+    monkeypatch.setattr(interfaces, "get_eagle_decoder", lambda model: decoder)
+
+    def make_empty(batch_size, dtype, device):
+        return IntermediateTensors(
+            {"hidden_states": torch.zeros(batch_size, 16, dtype=dtype)}
+        )
+
+    handler = PPHandler.__new__(PPHandler)
+    handler.device = torch.device("cpu")
+    handler.relay_positions = False
+    handler.upstream_aux_keys = keys
+    target = SimpleNamespace(make_empty_intermediate_tensors=make_empty)
+    tensors = handler.allocate_intermediate_tensors(target, torch.bfloat16, 4, 0)
+    assert tensors["hidden_states"].dtype == torch.bfloat16
+    for key in keys:
+        assert tensors[key].dtype == expected
+        assert tensors[key].shape == (4, 16)
+
+
 def test_mimo_does_not_inherit_aux_hidden_state_pp_support():
     inner = MiMoModel.__new__(MiMoModel)
     target = SimpleNamespace(model=inner)
@@ -288,6 +322,9 @@ def _pp_aux_state(value):
     return torch.full((2, 6144), float(value), device="cpu")
 
 
+_PP_POSITIONS = torch.arange(2)
+
+
 def _pp_handler(target):
     """The runner's aux relay for the stage that was built last."""
     handler = PPHandler.__new__(PPHandler)
@@ -301,7 +338,7 @@ def _pp_handler(target):
 def test_minimax_pp2_preserves_ordered_global_aux_taps(minimax_pp_stage, taps):
     first, first_target = minimax_pp_stage(0, 3, taps)
     sent = _pp_handler(first_target).relay_aux_hidden_states(
-        None, first(None, None, None, _pp_aux_state(7))
+        None, first(None, _PP_POSITIONS, None, _pp_aux_state(7))
     )
     last, target = minimax_pp_stage(3, 6, taps)
     reserved = _pp_handler(target).allocate_intermediate_tensors(
@@ -309,7 +346,7 @@ def test_minimax_pp2_preserves_ordered_global_aux_taps(minimax_pp_stage, taps):
     )
     assert set(sent.tensors) == set(reserved.tensors)
     output, aux = _pp_handler(target).add_upstream_aux_hidden_states(
-        sent, last(None, None, sent)
+        sent, last(None, _PP_POSITIONS, sent)
     )
     torch.testing.assert_close(output, _pp_aux_state(_expected_aux_value(6)))
     for hidden, tap in zip(aux, taps, strict=True):
@@ -319,7 +356,7 @@ def test_minimax_pp2_preserves_ordered_global_aux_taps(minimax_pp_stage, taps):
 def test_minimax_stage_not_sending_its_aux_slot_fails_relay(minimax_pp_stage):
     first, target = minimax_pp_stage(0, 3, (0, 3, 6))
     handler = _pp_handler(target)
-    sent = first(None, None, None, _pp_aux_state(7))
+    sent = first(None, _PP_POSITIONS, None, _pp_aux_state(7))
     del sent.tensors["aux_hidden_states_1"]
     with pytest.raises(RuntimeError, match="aux_hidden_states_1"):
         handler.relay_aux_hidden_states(None, sent)
@@ -328,7 +365,7 @@ def test_minimax_stage_not_sending_its_aux_slot_fails_relay(minimax_pp_stage):
 @pytest.mark.parametrize("taps", [(), (0, 3, 6)])
 def test_minimax_pp1_output_and_aux_taps(minimax_pp_stage, taps):
     model, _ = minimax_pp_stage(0, 6, taps, world_size=1)
-    output = model(None, None, None, _pp_aux_state(7))
+    output = model(None, _PP_POSITIONS, None, _pp_aux_state(7))
     if taps:
         output, aux = output
         for hidden, tap in zip(aux, taps, strict=True):
@@ -338,7 +375,7 @@ def test_minimax_pp1_output_and_aux_taps(minimax_pp_stage, taps):
 
 def test_minimax_pp2_without_aux_keeps_hidden_and_residual_transport(minimax_pp_stage):
     first, _ = minimax_pp_stage(0, 3, ())
-    sent = first(None, None, None, _pp_aux_state(7))
+    sent = first(None, _PP_POSITIONS, None, _pp_aux_state(7))
     assert set(sent.tensors) == {"hidden_states", "residual"}
     torch.testing.assert_close(sent["hidden_states"], _pp_aux_state(30))
     torch.testing.assert_close(sent["residual"], _pp_aux_state(43))
@@ -346,7 +383,7 @@ def test_minimax_pp2_without_aux_keeps_hidden_and_residual_transport(minimax_pp_
     assert set(
         target.make_empty_intermediate_tensors(12, torch.bfloat16, "cpu").tensors
     ) == {"hidden_states", "residual"}
-    output = last(None, None, sent)
+    output = last(None, _PP_POSITIONS, sent)
     torch.testing.assert_close(output, _pp_aux_state(_expected_aux_value(6)))
 
 
@@ -356,7 +393,7 @@ def test_minimax_aux_taps_follow_deferred_tp_all_reduce(minimax_pp_stage, taps):
     the final norm all-reduces it, so aux taps must read the reduced stream."""
     model, _ = minimax_pp_stage(0, 6, taps, world_size=1, deferred_all_reduce=True)
     assert model.fuse_final_norm_allreduce
-    output, aux = model(None, None, None, _pp_aux_state(7))
+    output, aux = model(None, _PP_POSITIONS, None, _pp_aux_state(7))
     for hidden, tap in zip(aux, taps, strict=True):
         torch.testing.assert_close(hidden, _pp_aux_state(_expected_aux_value(tap)))
     torch.testing.assert_close(output, _pp_aux_state(_expected_aux_value(6)))
