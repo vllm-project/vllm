@@ -814,6 +814,10 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        # Started in the step that sends them, so no started load is left
+        # queued in the connector for a cache reset between steps.
+        if self.deferred_loads:
+            self._drain_deferred_loads()
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -2749,7 +2753,6 @@ class Scheduler(SchedulerInterface):
         if self.defer_block_free and scheduler_output.total_num_scheduled_tokens > 0:
             self.processed_step_seq += 1
             self._drain_deferred_frees()
-            self._drain_deferred_loads()
 
         perf_stats: PerfStats | None = None
         if self.perf_metrics and self.perf_metrics.is_enabled():
@@ -3830,6 +3833,22 @@ class Scheduler(SchedulerInterface):
                     ),
                 )
 
+    def _cancel_deferred_loads(self) -> None:
+        """Recompute deferred async loads, whose KV a connector reset may drop.
+
+        Nothing was read, so this is not a load failure and recomputes under
+        any kv_load_failure_policy.
+        """
+        for request_id in self.deferred_loads:
+            request = self.requests[request_id]
+            request.num_computed_tokens = 0
+            self._refresh_queued_workload(request)
+            self.failed_recving_kv_req_ids.add(request_id)
+            self._finish_kv_recv(request)
+            if self.kv_checksum is not None:
+                self.kv_checksum.cancel_recv(request_id)
+        self.deferred_loads.clear()
+
     def get_num_unfinished_requests(self) -> int:
         if self._pause_state == PauseState.PAUSED_ALL:
             return 0
@@ -3943,6 +3962,9 @@ class Scheduler(SchedulerInterface):
             )
             return True
 
+        # Any connector reset, even a partial or unreported one, may drop the
+        # KV a deferred load was promised; recomputing is always safe.
+        self._cancel_deferred_loads()
         if self.connector.reset_cache() is False:
             return False
 
@@ -4259,6 +4281,12 @@ class Scheduler(SchedulerInterface):
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
 
+    def _finish_kv_recv(self, request: Request) -> None:
+        """Let a request waiting for remote KV be promoted next schedule()."""
+        self._kv_transfer_req_ids.discard(request.request_id)
+        self.finished_recving_kv_req_ids.add(request.request_id)
+        self._set_kv_fetch_stage(request, KV_FETCH_COMPLETED_WAITING)
+
     def _can_start_waiting(self, request: Request) -> bool:
         """Whether `_handle_blocked_waiting_request` and the stale-output guard
         would let `request` proceed, without promoting it."""
@@ -4327,11 +4355,9 @@ class Scheduler(SchedulerInterface):
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
             assert req_id in self.requests
-            self._kv_transfer_req_ids.discard(req_id)
             req = self.requests[req_id]
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-                self.finished_recving_kv_req_ids.add(req_id)
-                self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
+                self._finish_kv_recv(req)
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._aborted_kv_loads.discard(req_id)
