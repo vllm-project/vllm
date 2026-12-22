@@ -942,12 +942,15 @@ def test_invalidate_peer_during_open_segment_does_not_cache_stale_handle(
 ) -> None:
     in_open = threading.Event()
     release_open = threading.Event()
+    opened_handles: list[Segment] = []
     closed_handles: list[Segment] = []
     seen_handles: list[Segment] = []
+    errors: list[Exception] = []
 
     class SlowOpenEngine(Engine):
         def open_segment(self, peer: str) -> Segment:
             seg = super().open_segment(peer)
+            opened_handles.append(seg)
             if len(self.opened) == 1:
                 in_open.set()
                 assert release_open.wait(timeout=2.0)
@@ -966,9 +969,13 @@ def test_invalidate_peer_during_open_segment_does_not_cache_stale_handle(
     monkeypatch.setitem(sys.modules, "tent", fake_tent_module(SlowOpenEngine))
     backend = make_backend()
 
-    t1 = threading.Thread(
-        target=backend.transfer, args=("peer", TransferOp.WRITE, two_ranges())
-    )
+    def run() -> None:
+        try:
+            backend.transfer("peer", TransferOp.WRITE, two_ranges())
+        except Exception as error:
+            errors.append(error)
+
+    t1 = threading.Thread(target=run)
     t1.start()
     assert in_open.wait(timeout=2.0)
 
@@ -978,11 +985,87 @@ def test_invalidate_peer_during_open_segment_does_not_cache_stale_handle(
 
     # The stale handle opened across invalidate_peer must not stay cached.
     assert "peer" not in backend._segments
-    assert closed_handles == [seen_handles[0]]
+    assert errors and isinstance(errors[0], StalePeerError)
+    assert seen_handles == []
+    assert closed_handles == opened_handles
 
     backend.transfer("peer", TransferOp.WRITE, two_ranges())
     assert backend._engine.opened == ["peer", "peer"]
-    assert seen_handles[1] is not seen_handles[0]
+    assert len(seen_handles) == 1
+    assert seen_handles[0] is not opened_handles[0]
+
+
+def test_post_open_stale_release_keeps_fast_path_lease_alive(monkeypatch) -> None:
+    close_started = threading.Event()
+    release_close = threading.Event()
+    dma_started = threading.Event()
+    release_dma = threading.Event()
+    dma_done = threading.Event()
+    target_closed_while_dma = False
+
+    class BlockingCloseEngine(Engine):
+        def close_segment(self, segment: Segment) -> None:
+            nonlocal target_closed_while_dma
+            if segment.peer == "evicted":
+                close_started.set()
+                assert release_close.wait(timeout=2.0)
+            elif segment.peer == "peer" and not dma_done.is_set():
+                target_closed_while_dma = True
+            super().close_segment(segment)
+
+        def transfer_sync_arrays(
+            self, src, dst, lengths, target_id, opcode, timeout_ms: int = 0
+        ):
+            if target_id.peer == "peer":
+                dma_started.set()
+                assert release_dma.wait(timeout=2.0)
+                dma_done.set()
+            return np.asarray([Status.COMPLETED] * len(src), dtype=np.uint8)
+
+    monkeypatch.setitem(sys.modules, "tent", fake_tent_module(BlockingCloseEngine))
+    backend = TentTransferBackend(
+        hostname="127.0.0.1",
+        protocol="tcp",
+        device_name="",
+        max_cached_segments=1,
+    )
+    backend._engine.statuses = [Status.COMPLETED] * 2
+    backend.transfer("evicted", TransferOp.WRITE, two_ranges())
+    valid = True
+    first_errors: list[Exception] = []
+    second_errors: list[Exception] = []
+
+    def run(errors: list[Exception]) -> None:
+        try:
+            backend.transfer_sync_arrays(
+                "peer",
+                TransferOp.WRITE,
+                np.asarray([1], dtype=np.uint64),
+                np.asarray([2], dtype=np.uint64),
+                np.asarray([16], dtype=np.uint64),
+                is_valid=lambda: valid,
+            )
+        except Exception as error:
+            errors.append(error)
+
+    first = threading.Thread(target=run, args=(first_errors,))
+    first.start()
+    assert close_started.wait(timeout=2.0)
+    second = threading.Thread(target=run, args=(second_errors,))
+    second.start()
+    assert dma_started.wait(timeout=2.0)
+
+    valid = False
+    backend.invalidate_peer("peer")
+    release_dma.set()
+    release_close.set()
+    first.join(timeout=2.0)
+    second.join(timeout=2.0)
+
+    assert len(first_errors) == 1
+    assert isinstance(first_errors[0], StalePeerError)
+    assert second_errors == []
+    assert not target_closed_while_dma
 
 
 def test_lru_evicts_and_closes_idle_segments_above_capacity(engine) -> None:

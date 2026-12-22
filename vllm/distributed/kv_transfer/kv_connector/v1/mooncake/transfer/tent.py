@@ -415,7 +415,7 @@ class TentTransferBackend(TransferBackend):
     ) -> None:
         """Atomically lease a live entry for the upcoming TENT submission.
 
-        ``invalidate_peer`` uses the same lock.  Whichever operation acquires
+        `invalidate_peer` uses the same lock.  Whichever operation acquires
         the lock first is the linearization point: an invalidation that wins
         makes this call fail before DMA, while an already-started submission
         keeps its lease until the engine returns.
@@ -631,15 +631,14 @@ class TentTransferBackend(TransferBackend):
 
     def _retire_unsubmitted_entry(self, entry: _SegmentEntry) -> None:
         with self._segment_lock:
-            if self._segments.get(entry.peer) is entry:
-                del self._segments[entry.peer]
-            entry.retired = True
-            entry.invalidated = True
-            entry.inflight = 0
-            if not entry.closed:
-                entry.closed = True
-            self._closing_peers[entry.peer] = entry
-        self._finish_closing(entry)
+            stale = self._closing_segments or (
+                self._peer_generations.get(entry.peer, 0) != entry.generation
+            )
+        self._release_segment(
+            entry,
+            invalidate=stale,
+            pin_until_shutdown=False,
+        )
 
     def _release_segment(
         self,
