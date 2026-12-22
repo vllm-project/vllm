@@ -40,11 +40,10 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
     """Layer `i`'s launch at `s` rows against the stock layer and the routed
     reference -> its outputs and the cache it wrote into."""
     from vllm.config import get_current_vllm_config
-    from vllm.distributed import tensor_model_parallel_all_reduce
+    from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
     from vllm.forward_context import set_forward_context
     from vllm.models.ergo.amd.ops.norm import residual_norm
 
-    tp, rank = mono.tp_size, mono.rank
     layer, nxt = model.layers[i], model.layers[i + 1]
     moe = layer.feed_forward
     eps = layer.post_attention_norm.variance_epsilon
@@ -77,7 +76,7 @@ def _layer_checks(mono, model, experts, inp, i, s, kv, tag):
         # in float64; an intermediate within an fp32 accumulation error of an
         # e4m3 rounding boundary may round the other way, one in ~1e5. Both
         # stay well under 2^-8 of the routed output.
-        routed = M.routed_reference(view, moe, experts[i], tp, rank, eps)
+        routed = M.routed_reference(view, moe, experts[i], get_tp_group(), eps)
         shared = moe._shared_expert(view["x"])
         if not moe.shared_down_proj.reduce_results:
             shared = tensor_model_parallel_all_reduce(shared)
