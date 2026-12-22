@@ -155,7 +155,11 @@ from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_m
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
-from .gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
+from .gpu.warmup import (
+    preserve_serving_state,
+    run_kv_cache_sizing_warmup,
+    warmup_kernels,
+)
 from .utils import request_memory
 
 logger = init_logger(__name__)
@@ -698,6 +702,17 @@ class Worker(WorkerBase):
             ):
                 yield
 
+        # Fingerprint before loading: model init and process_weights_after_loading
+        # may mutate cache_config or hf_config.quantization_config.
+        if (
+            not load_dummy_weights
+            and self.vllm_config.model_share_config is not None
+            and self.vllm_config.model_share_config.export
+        ):
+            self.model_share_engine = ModelShareEngine.from_config(
+                self.vllm_config, export=True
+            )
+
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model(
                 load_dummy_weights=load_dummy_weights,
@@ -745,14 +760,7 @@ class Worker(WorkerBase):
                 self.model_runner.get_model(),
             )
 
-        if (
-            not load_dummy_weights
-            and self.vllm_config.model_share_config is not None
-            and self.vllm_config.model_share_config.export
-        ):
-            self.model_share_engine = ModelShareEngine.from_config(
-                self.vllm_config, export=True
-            )
+        if self.model_share_engine is not None and not load_dummy_weights:
             self.model_share_engine.share(self.model_runner.get_model())
 
         # Preserve parallel weight loading, then use serving's thread count
@@ -1232,21 +1240,22 @@ class Worker(WorkerBase):
             assert kv_cache is not None
             # The blocks warmup_kernels committed hold garbage and can take
             # nearly all the memory warmup may commit: release them, so the
-            # sizing steps run beside only the blocks they address.
+            # sizing steps and capture run beside only the null block.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
-            run_kv_cache_sizing_warmup(
-                self.model_runner, self.execute_model, self.sample_tokens
-            )
+            # Blocks committed for the steps' prompts would take the memory they
+            # measure, so their KV goes to the null block.
+            with preserve_serving_state(self.model_runner):
+                run_kv_cache_sizing_warmup(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
             kv_cache.record_transient_peak()
             active_peak_tracker.reset(peak_tracker_token)
-            if not self.model_config.enforce_eager:
-                # Warmup's blocks hold garbage and capture addresses only the
-                # null block: release them so the graphs fit (encoder graphs
-                # can take GiBs). extend_kv_cache commits the size measured
-                # after capture.
-                kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+            # Sliding-window attention loads the null block under mask, where a
+            # NaN would still propagate: remap it to drop the steps' KV.
+            kv_cache.release_physical()
+            kv_cache.recommit()
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
