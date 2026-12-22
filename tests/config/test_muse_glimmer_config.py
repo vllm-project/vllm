@@ -73,3 +73,25 @@ def test_sliding_window_backend_default(
 
     per_kind = vllm_config.attention_config.backend_per_kind
     assert {kind: backend.name for kind, backend in per_kind.items()} == expected
+
+
+@pytest.mark.parametrize(
+    "cache_dtype,expected", [("auto", []), ("bfloat16", ["TRITON_ATTN"])]
+)
+def test_compressed_tensors_kv_cache_scheme(monkeypatch, cache_dtype, expected) -> None:
+    hf_config = MuseGlimmerConfig(architectures=["MuseGlimmerForConditionalGeneration"])
+    hf_config.quantization_config = {
+        "quant_method": "compressed-tensors",
+        "format": "float-quantized",
+        "config_groups": {},
+        "kv_cache_scheme": {"num_bits": 8, "type": "float", "strategy": "tensor"},
+    }
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda cap: cap == 86)
+    vllm_config = create_test_vllm_config(
+        model_config=create_test_model_config(hf_config),
+        cache_config=CacheConfig(cache_dtype=cache_dtype),
+    )
+
+    per_kind = vllm_config.attention_config.backend_per_kind
+    assert [backend.name for backend in per_kind.values()] == expected
