@@ -454,7 +454,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.use_aiter_allreduce
             and aiter_ar_comm is not None
             and not aiter_ar_comm.disabled
-            and aiter_ar_comm.should_custom_ar(input_)
+            and aiter_ar_comm.aiter_ca.should_custom_plain_ar(input_)
         ):
             out = aiter_ar_comm.custom_all_reduce(input_)
             assert out is not None
