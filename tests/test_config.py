@@ -148,6 +148,7 @@ def test_dspark_adaptive_verification_separates_graph_cache():
         # Per-tensor FP8 is refused for the Muse Spark draft.
         ("MuseSparkDSparkModel", "quantization", "fp8"),
         ("MuseSparkDSparkModel", "quantization", "fp8_per_tensor"),
+        ("DSparkV41DraftModel", "target_lm_head_quantization", "fp8"),
     ],
 )
 def test_dspark_refuses_unsupported_draft_quantization(architecture, field, value):
@@ -170,6 +171,51 @@ def test_dspark_refuses_unsupported_draft_quantization(architecture, field, valu
     )
     setattr(spec, field, value)
     with pytest.raises(ValueError, match=field):
+        DSparkSpeculatorConfig.apply_options(spec)
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "gfx950", "elastic_ep", "accepted"),
+    [
+        (2, True, False, True),
+        (1, True, False, False),
+        (4, True, False, False),
+        (2, False, False, False),
+        (2, True, True, False),
+    ],
+)
+def test_dspark_target_lm_head_quantization_needs_tp2_on_gfx950(
+    monkeypatch, tp_size, gfx950, elastic_ep, accepted
+):
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda capability: capability == ((9, 5) if gfx950 else (9, 4)),
+    )
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type="dspark"),
+        architectures=["DSparkV41DraftModel"],
+        dtype=torch.bfloat16,
+        head_dtype=torch.bfloat16,
+    )
+    spec = SimpleNamespace(
+        draft_model_config=model_config,
+        target_model_config=model_config,
+        target_parallel_config=SimpleNamespace(
+            tensor_parallel_size=tp_size, enable_elastic_ep=elastic_ep
+        ),
+        dspark_draft_topk=None,
+        use_confidence_head=None,
+        quantization=None,
+        draft_lm_head_quantization=QuantizationConfigArgs(
+            lm_head="fp8_per_channel"
+        ).lm_head,
+        target_lm_head_quantization="fp8",
+        num_speculative_tokens=7,
+    )
+    refusal = pytest.raises(ValueError, match="target_lm_head_quantization")
+    with nullcontext() if accepted else refusal:
         DSparkSpeculatorConfig.apply_options(spec)
 
 
@@ -1581,6 +1627,15 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("DeepseekV32MTPModel", "rocm", True),
         ("GlmMoeDsaForCausalLM", "cuda", True),
         ("GlmMoeDsaForCausalLM", "rocm", True),
+        ("BailingMoeV3ForCausalLM", "cuda", True),
+        ("BailingMoeV3ForCausalLM", "rocm", True),
+        ("BailingMoeV3ForCausalLM", "cpu", False),
+        ("BailingMoeV3VLForConditionalGeneration", "cuda", True),
+        ("BailingMoeV3VLForConditionalGeneration", "rocm", True),
+        ("BailingMoeV3VLForConditionalGeneration", "cpu", False),
+        ("BailingMoeV3MTPModel", "cuda", True),
+        ("BailingMoeV3MTPModel", "rocm", True),
+        ("BailingMoeV3MTPModel", "cpu", False),
         ("Glm5NextForCausalLM", "cuda", True),
         ("Glm5NextForConditionalGeneration", "cuda", True),
         ("Glm5NextMTPModel", "cuda", True),
@@ -1593,7 +1648,7 @@ def test_dsa_models_default_to_breakable_cudagraph(
         ("Qwen4ExpMTP", "cuda", True),
         ("Qwen4ExpMTP", "rocm", True),
         ("Qwen3_5ForConditionalGeneration", "rocm", True),
-        # CPU captures no CUDA graphs; BCG would only disable torch.compile.
+        # CPU captures no CUDA graphs; BCG only disables torch.compile.
         ("DeepseekV32ForCausalLM", "cpu", False),
         ("Qwen4ExpForCausalLM", "cpu", False),
         ("Qwen4MoeForConditionalGeneration", "cpu", False),
@@ -5563,6 +5618,10 @@ def test_scheduler_config_init():
     with pytest.raises(AttributeError):
         # InitVar does not become an attribute
         print(SchedulerConfig.default_factory().max_model_len)
+
+
+def test_prefill_progress_is_off_by_default():
+    assert SchedulerConfig.default_factory().enable_prefill_progress is False
 
 
 def test_eplb_num_redundant_experts_default():

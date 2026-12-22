@@ -35,6 +35,11 @@ requires_nvfp4 = pytest.mark.skipif(
     not current_platform.is_cuda(), reason="nvfp4 needs a CUDA W4A16 kernel"
 )
 NVFP4 = pytest.param("nvfp4_weight_only", marks=requires_nvfp4)
+# ROCm's FP8 W8A16 kernel dequantizes, which weight-only PTPC rejects.
+requires_cuda_w8a16 = pytest.mark.skipif(
+    not current_platform.is_cuda(), reason="FP8 W8A16 needs a CUDA kernel"
+)
+FP8_WEIGHT_ONLY = {"weight": "fp8_per_channel_static", "activation": None}
 
 
 def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
@@ -50,7 +55,7 @@ def _target_head(monkeypatch, seed: int = 0) -> ParallelLMHead:
     return head.to("cuda", torch.bfloat16)
 
 
-def _copy(head: ParallelLMHead, quantization: str) -> ParallelLMHead:
+def _copy(head: ParallelLMHead, quantization: str | dict) -> ParallelLMHead:
     """`quantized_lm_head_copy` with a `quantization_config.draft_lm_head`."""
     spec = QuantizationConfigArgs(lm_head=quantization).lm_head
     assert spec is not None
@@ -66,6 +71,8 @@ def _tensors(module: torch.nn.Module) -> dict[str, torch.Tensor]:
     ("quantization", "max_rel_err", "min_top1"),
     [
         ("fp8_per_channel", 0.05, 0.9),
+        # Weight-only (W8A16).
+        pytest.param(FP8_WEIGHT_ONLY, 0.05, 0.9, marks=requires_cuda_w8a16),
         pytest.param("nvfp4_weight_only", 0.15, 0.75, marks=requires_nvfp4),
         # Mixed-precision kernels, which need the copy's weight layout.
         ("int8_per_channel_static", 0.05, 0.9),
@@ -94,6 +101,32 @@ def test_tracks_bf16_head_through_logits_processor(
     top1 = (out.argmax(-1) == ref.argmax(-1)).float().mean().item()
     assert rel_err < max_rel_err
     assert top1 > min_top1
+
+
+@requires_cuda
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="a ROCm model")
+def test_dsv41_target_logits_run_on_the_draft_fp8_copy(
+    default_vllm_config, dist_init, monkeypatch
+):
+    from vllm.models.deepseek_v41.amd.model import DeepseekV41LLMForCausalLM
+
+    target = object.__new__(DeepseekV41LLMForCausalLM)
+    torch.nn.Module.__init__(target)
+    target.lm_head = _target_head(monkeypatch)
+    target.logits_processor = LogitsProcessor(VOCAB)
+    hidden = torch.randn(12, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    bf16 = target.logits_processor(target.lm_head, hidden)
+    assert torch.equal(target.compute_logits(hidden), bf16)
+
+    drafter = torch.nn.Module()
+    drafter.lm_head = _copy(target.lm_head, "fp8_per_channel")
+    target.use_quantized_lm_head(drafter.lm_head)
+
+    fp8 = target.logits_processor(drafter.lm_head, hidden)
+    assert not torch.equal(fp8, bf16)
+    assert torch.equal(target.compute_logits(hidden), fp8)
+    assert torch.equal(target.compute_logits_local(hidden)[:, :VOCAB], fp8)
+    assert drafter.lm_head not in target.modules()
 
 
 @requires_cuda
