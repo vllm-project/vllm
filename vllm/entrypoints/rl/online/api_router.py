@@ -27,6 +27,7 @@ def engine_client(request: Request) -> EngineClient:
 
 
 router = APIRouter()
+WeightHashAlgorithm = Literal["sha256", "blake3"]
 
 
 @router.post("/pause")
@@ -224,14 +225,24 @@ async def finish_weight_update(
     raw_request: Request,
     weight_version: Annotated[str | None, Body(embed=True)] = None,
     baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
+    hash_algorithm: Annotated[WeightHashAlgorithm | None, Body(embed=True)] = None,
+    baseline_hash_algorithm: Annotated[
+        WeightHashAlgorithm | None, Body(embed=True)
+    ] = None,
 ):
     """Finish the weight update; with a baseline, also compare the weights."""
     client = engine_client(raw_request)
+    if baseline is not None:
+        _validate_baseline_algorithm(hash_algorithm, baseline_hash_algorithm)
     with weight_operation_metrics().record("finish"):
         await client.finish_weight_update(weight_version)
     content: dict[str, Any] = {"message": "Weight update finished"}
     if baseline is not None:
-        content |= _compare(await _weight_checksums(client), baseline)
+        content |= _compare(
+            await _weight_checksums(client, hash_algorithm=hash_algorithm), baseline
+        )
+    if hash_algorithm is not None:
+        content["hash_algorithm"] = hash_algorithm
     return JSONResponse(content=content)
 
 
@@ -256,6 +267,10 @@ async def weight_checker(
     action: Annotated[Literal["checksum", "reset", "compare"], Body(embed=True)],
     baseline: Annotated[dict[str, str] | None, Body(embed=True)] = None,
     model: Annotated[WeightCheckerModel, Body(embed=True)] = "target",
+    hash_algorithm: Annotated[WeightHashAlgorithm | None, Body(embed=True)] = None,
+    baseline_hash_algorithm: Annotated[
+        WeightHashAlgorithm | None, Body(embed=True)
+    ] = None,
 ) -> JSONResponse:
     """Checksum, reset, or compare model weights against a baseline."""
     client = engine_client(raw_request)
@@ -264,6 +279,8 @@ async def weight_checker(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="action='compare' requires a 'baseline' object",
         )
+    if action == "compare":
+        _validate_baseline_algorithm(hash_algorithm, baseline_hash_algorithm)
     if model != "target":
         # Check every worker before any of them changes its weights.
         reset = action == "reset"
@@ -276,18 +293,40 @@ async def weight_checker(
         await client.collective_rpc("reset_weights", args=(model,))
         return JSONResponse(content={"status": "reset"})
 
-    checksums = await _weight_checksums(client, model)
+    checksums = await _weight_checksums(client, model, hash_algorithm)
     if action == "checksum":
-        return JSONResponse(content={"checksums": checksums})
-    assert baseline is not None
-    return JSONResponse(content=_compare(checksums, baseline))
+        content: dict[str, Any] = {"checksums": checksums}
+    else:
+        assert baseline is not None
+        content = _compare(checksums, baseline)
+    if hash_algorithm is not None:
+        content["hash_algorithm"] = hash_algorithm
+    return JSONResponse(content=content)
+
+
+def _validate_baseline_algorithm(
+    hash_algorithm: WeightHashAlgorithm | None,
+    baseline_hash_algorithm: WeightHashAlgorithm | None,
+) -> None:
+    if (hash_algorithm or "sha256") != (baseline_hash_algorithm or "sha256"):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="hash_algorithm must match baseline_hash_algorithm",
+        )
 
 
 async def _weight_checksums(
-    client: EngineClient, model: WeightCheckerModel = "target"
+    client: EngineClient,
+    model: WeightCheckerModel = "target",
+    hash_algorithm: WeightHashAlgorithm | None = None,
 ) -> dict[str, str]:
     checksums: dict[str, str] = {}
-    for worker_checksums in await client.compute_weight_checksums(model):
+    workers = (
+        await client.compute_weight_checksums(model, "blake3")
+        if hash_algorithm == "blake3"
+        else await client.compute_weight_checksums(model)
+    )
+    for worker_checksums in workers:
         if duplicates := checksums.keys() & worker_checksums.keys():
             raise HTTPException(
                 status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value,

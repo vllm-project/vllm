@@ -1247,8 +1247,11 @@ class EngineCore:
     def execute_dummy_batch(self):
         self.model_executor.execute_dummy_batch()
 
-    def compute_weight_checksums(self, model: str = "target") -> list[dict[str, str]]:
-        return self.collective_rpc("compute_weight_checksums", args=(model,))
+    def compute_weight_checksums(
+        self, model: str = "target", hash_algorithm: str = "sha256"
+    ) -> list[dict[str, str]]:
+        args = (model,) if hash_algorithm == "sha256" else (model, hash_algorithm)
+        return self.collective_rpc("compute_weight_checksums", args=args)
 
     def add_lora(self, lora_request: LoRARequest) -> bool:
         return self.model_executor.add_lora(lora_request)

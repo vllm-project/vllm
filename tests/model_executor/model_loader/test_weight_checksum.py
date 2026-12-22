@@ -43,6 +43,94 @@ def test_digests_cover_every_parameter():
     }
 
 
+def test_blake3_weight_metadata_and_legacy_sha256():
+    model = nn.Module()
+    model.w = nn.Parameter(torch.arange(8, dtype=torch.int32), requires_grad=False)
+    sha = compute_tensor_digests(model)
+    before = compute_tensor_digests(model, "blake3")
+    assert sha == compute_tensor_digests(model, "sha256")
+    assert before != sha
+    model.w = nn.Parameter(model.w.reshape(2, 4), requires_grad=False)
+    assert before != compute_tensor_digests(model, "blake3")
+    model.w = nn.Parameter(model.w.view(torch.float32), requires_grad=False)
+    shape_digest = compute_tensor_digests(model, "blake3")
+    model.w = nn.Parameter(model.w.view(torch.int32), requires_grad=False)
+    assert shape_digest != compute_tensor_digests(model, "blake3")
+    with pytest.raises(ValueError, match="Unsupported weight checksum algorithm"):
+        compute_tensor_digests(model, "invalid")
+
+
+@pytest.mark.parametrize("algorithm", ["sha256", "blake3"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(), reason="GPU required"
+            ),
+        ),
+    ],
+)
+def test_digest_singleton_with_nonunit_stride(algorithm, dtype, device):
+    model = nn.Module()
+    model.w = nn.Parameter(torch.arange(10, dtype=dtype, device=device)[::2][1:2])
+    assert model.w.is_contiguous() and model.w.stride() == (2,)
+    expected = nn.Module()
+    expected.w = nn.Parameter(torch.tensor([2], dtype=dtype))
+    assert compute_tensor_digests(model, algorithm) == compute_tensor_digests(
+        expected, algorithm
+    )
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="GPU weight checksum kernel required"
+)
+@pytest.mark.parametrize("size", [0, 63, 1024, 1025, (128 << 20) - 64, (256 << 20) + 3])
+def test_blake3_cuda_matches_cpu(size):
+    model = nn.Module()
+    model.w = nn.Parameter(
+        torch.randint(0, 256, (size,), device="cuda", dtype=torch.uint8),
+        requires_grad=False,
+    )
+    model.noncontiguous = nn.Parameter(
+        torch.arange(24.0, device="cuda").view(4, 6)[:, ::2]
+    )
+    gpu = compute_tensor_digests(model, "blake3")
+    assert gpu == compute_tensor_digests(model.cpu(), "blake3")
+    if size:
+        model.w.view(-1)[-1] ^= 1
+        assert gpu["w"] != compute_tensor_digests(model.cuda(), "blake3")["w"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU required")
+@pytest.mark.parametrize(
+    "size, expected",
+    [
+        (0, "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"),
+        (64, "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98"),
+        (1024, "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7"),
+        (1025, "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"),
+        (3073, "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3"),
+    ],
+)
+def test_blake3_known_answer(size, expected):
+    # Official BLAKE3 test vectors use input[i] = i % 251.
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.model_loader.weight_checksum_blake3 import _workspace_bytes
+
+    data = torch.tensor(
+        [i % 251 for i in range(size)], dtype=torch.uint8, device="cuda"
+    )
+    metadata = torch.empty(0, dtype=torch.uint8, device="cpu")
+    workspace = torch.empty(_workspace_bytes(size), dtype=torch.uint8, device="cuda")
+    output = torch.empty(32, dtype=torch.uint8, device="cuda")
+    ops.blake3_weight_checksum(data, metadata, workspace, output)
+    assert output.cpu().numpy().tobytes().hex() == expected
+
+
 def test_zero_weights_changes_every_parameter_and_no_buffer():
     model = _Model()
     before = compute_tensor_digests(model)
@@ -168,7 +256,8 @@ def test_weight_checker_conflict(model, reset, kwargs, expected):
         assert conflict is not None and expected in conflict
 
 
-def test_checksums_and_reset_select_models(monkeypatch):
+@pytest.mark.parametrize("algorithm", ["sha256", "blake3"])
+def test_checksums_and_reset_select_models(monkeypatch, algorithm):
     group = SimpleNamespace(rank_in_group=0)
     for name in ("get_tp_group", "get_pp_group", "get_pcp_group"):
         monkeypatch.setattr(worker_weight_checker, name, lambda: group)
@@ -182,7 +271,17 @@ def test_checksums_and_reset_select_models(monkeypatch):
         # Dense DP resets data_parallel_rank to 0 in each engine.
         pc.reconfigure_for_independent_dp_rank()
         worker = _make_worker(target, draft, parallel_config=pc)
-        keys.append(sorted(worker.compute_weight_checksums("both")))
+        both = worker.compute_weight_checksums("both", algorithm)
+        target_digests = worker.compute_weight_checksums("target", algorithm)
+        draft_digests = worker.compute_weight_checksums("draft", algorithm)
+        assert both == target_digests | draft_digests
+        assert set(target_digests.values()) == set(
+            compute_tensor_digests(target, algorithm).values()
+        )
+        assert set(draft_digests.values()) == set(
+            compute_tensor_digests(draft, algorithm).values()
+        )
+        keys.append(sorted(both))
     assert keys == [
         [f"dp{r}:pp0:pcp0:tp0:weight", f"draft:dp{r}:pp0:pcp0:tp0:weight"]
         for r in (0, 1)
@@ -190,9 +289,9 @@ def test_checksums_and_reset_select_models(monkeypatch):
 
     # A non-last PP stage holds no draft.
     stage = _make_worker(target, None)
-    assert stage.compute_weight_checksums("both") == stage.compute_weight_checksums(
-        "target"
-    )
+    assert stage.compute_weight_checksums(
+        "both", algorithm
+    ) == stage.compute_weight_checksums("target", algorithm)
 
     _make_worker(target, draft).reset_weights("draft")
     assert draft.weight.eq(0).all() and target.weight.eq(1).all()

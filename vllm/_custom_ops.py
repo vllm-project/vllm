@@ -14,6 +14,16 @@ from vllm.utils.flashinfer import (
 
 current_platform.import_kernels()
 
+
+def blake3_weight_checksum(
+    data: torch.Tensor,
+    metadata: torch.Tensor,
+    workspace: torch.Tensor,
+    output: torch.Tensor,
+) -> None:
+    torch.ops._C.blake3_weight_checksum(data, metadata, workspace, output)
+
+
 if TYPE_CHECKING:
 
     def register_fake(fn):

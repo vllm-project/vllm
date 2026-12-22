@@ -269,6 +269,18 @@ def test_dplb_collective_rpc_gathers_every_engine():
     assert results == [None, "conflict"]
 
 
+def test_dplb_blake3_weight_checksums_gather_every_engine():
+    client = _make_dplb_client(num_engines=2)
+
+    async def call_utility(method, *args, engine):
+        assert (method, args) == ("compute_weight_checksums", ("both", "blake3"))
+        return [{f"dp{engine[0]}:w": "x"}]
+
+    client._call_utility_async = call_utility  # type: ignore[method-assign]
+    workers = asyncio.run(client.compute_weight_checksums_async("both", "blake3"))
+    assert workers == [{"dp0:w": "x"}, {"dp1:w": "x"}]
+
+
 def test_dplb_late_interaction_sticky_routing():
     client = _make_dplb_client()
 

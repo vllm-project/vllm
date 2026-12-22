@@ -1552,10 +1552,11 @@ class AsyncMPClient(MPClient):
         return [status for workers in per_engine for status in workers]
 
     async def compute_weight_checksums_async(
-        self, model: str = "target"
+        self, model: str = "target", hash_algorithm: str = "sha256"
     ) -> list[dict[str, str]]:
+        args = (model,) if hash_algorithm == "sha256" else (model, hash_algorithm)
         per_engine = await self.call_utility_all_async(
-            "compute_weight_checksums", model
+            "compute_weight_checksums", *args
         )
         return [worker for workers in per_engine for worker in workers]
 

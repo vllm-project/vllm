@@ -10,7 +10,10 @@ use serde_json::Value as JsonValue;
 use vllm_metrics::METRICS;
 
 use crate::error::{ApiError, invalid_request};
-use crate::routes::weight_checker::{WeightCheckerModel, mismatches, weight_checksums};
+use crate::routes::weight_checker::{
+    WeightCheckerModel, WeightHashAlgorithm, mismatches, validate_baseline_hash_algorithm,
+    weight_checksums,
+};
 use crate::state::AppState;
 use crate::utils::Json;
 use crate::utils::utility_call_error;
@@ -29,6 +32,8 @@ pub(crate) struct UpdateWeightsRequest {
 pub(crate) struct FinishWeightUpdateRequest {
     weight_version: Option<String>,
     baseline: Option<BTreeMap<String, String>>,
+    hash_algorithm: Option<WeightHashAlgorithm>,
+    baseline_hash_algorithm: Option<WeightHashAlgorithm>,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +53,8 @@ pub(crate) struct FinishWeightUpdateResponse {
     matched: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mismatches: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hash_algorithm: Option<WeightHashAlgorithm>,
 }
 
 #[derive(Serialize)]
@@ -170,6 +177,9 @@ pub async fn finish_weight_update(
 ) -> Result<Json<FinishWeightUpdateResponse>, ApiError> {
     // HTTPVLLMWeightSyncClient omits the body when no field is supplied.
     let request = body.map(|Json(request)| request).unwrap_or_default();
+    if request.baseline.is_some() {
+        validate_baseline_hash_algorithm(request.hash_algorithm, request.baseline_hash_algorithm)?;
+    }
 
     let client = state.engine_core_client();
     let _recorder = METRICS.api_server.record_weight_operation("finish");
@@ -185,7 +195,12 @@ pub async fn finish_weight_update(
     }
     let mismatches = match request.baseline {
         Some(baseline) => Some(mismatches(
-            &weight_checksums(client, WeightCheckerModel::Target).await?,
+            &weight_checksums(
+                client,
+                WeightCheckerModel::Target,
+                request.hash_algorithm.unwrap_or_default(),
+            )
+            .await?,
             &baseline,
         )),
         None => None,
@@ -195,6 +210,7 @@ pub async fn finish_weight_update(
         message: "Weight update finished",
         matched: mismatches.as_ref().map(Vec::is_empty),
         mismatches,
+        hash_algorithm: request.hash_algorithm,
     }))
 }
 
