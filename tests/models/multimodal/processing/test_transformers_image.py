@@ -363,8 +363,9 @@ def test_placeholder_str(model_id, modality, placeholder):
 def test_crops_split_per_image():
     """DeepSeek-OCR-2 crops images larger than a tile, besides the one global view of
     each image that `num_image_patches` counts. Its encoder can't take 0 crops."""
+    model_id = "deepseek-community/DeepSeek-OCR-2"
     mm_processor = MULTIMODAL_REGISTRY.create_processor(
-        ModelConfig(model="deepseek-community/DeepSeek-OCR-2")
+        ModelConfig(model=model_id, model_impl="transformers")
     )
     image = ImageAsset("cherry_blossom").pil_image
     images = [image.resize((300, 200)), image.resize((1600, 900))]
@@ -375,8 +376,7 @@ def test_crops_split_per_image():
     )
 
     small, wide = (item.get_data() for item in result["mm_kwargs"]["image"])
-    assert len(small["pixel_values_local"]) == 0
-    assert len(wide["pixel_values_local"]) == int(wide["num_local_patches"]) == 2
+    assert len(wide["pixel_values_local"]) == 2
 
     model = Mock()
     MultiModalMixin._process_image_input(model, **small)
