@@ -12,6 +12,9 @@ from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
+    from vllm.model_executor.layers.mamba.checkpoint import (
+        MambaPrefillCheckpointExporter,
+    )
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 logger = init_logger(__name__)
@@ -49,8 +52,8 @@ class _QwenGDNWarmupConfig:
     state_stride_token: int
     state_dtype: torch.dtype
     fused_spec_decode: bool = False
-    # The FlashInfer prefill takes exp(g) straight from fused_post_conv_prep.
-    post_conv_g_exp: bool = False
+    flashinfer_prefill: bool = False
+    checkpoint_exporter: "MambaPrefillCheckpointExporter | None" = None
     # (ssm_state, d, k, g) of a ReplaySSM layer; the strides are constexpr.
     replayssm_cache: tuple[torch.Tensor, ...] | None = None
     # (state, d, k, g, ring_start, num_committed) of a ReplaySSM layer that
@@ -157,7 +160,9 @@ def _qwen_gdn_warmup_config(
             fused_spec_decode=bool(
                 getattr(layer, "enable_fused_gdn_spec_decode", False)
             ),
-            post_conv_g_exp=getattr(layer, "gdn_prefill_backend", None) == "flashinfer",
+            flashinfer_prefill=getattr(layer, "gdn_prefill_backend", None)
+            == "flashinfer",
+            checkpoint_exporter=getattr(layer, "_checkpoint_exporter", None),
             replayssm_cache=replayssm_cache,
             replayssm_verify=(
                 (
@@ -273,7 +278,7 @@ def _warm_fused_post_conv_kernel(
             config.k,
             config.v,
             apply_l2norm=True,
-            output_g_exp=config.post_conv_g_exp,
+            output_g_exp=config.flashinfer_prefill,
         )
         if current_platform.is_rocm():
             # g and beta of AITER's fused GDN prefill.
@@ -399,6 +404,9 @@ def _warm_replayssm_decode_kernel(
     """Compile the ReplaySSM decode kernel for every launch config the request
     count can select, with both `mixed_qkv` layouts serving passes: the packed
     QKVZ view (pure decode) and the contiguous slice (mixed batches)."""
+    from vllm.model_executor.layers.mamba.ops.gdn_replayssm import (
+        reset_gdn_replay_cursors,
+    )
     from vllm.model_executor.layers.mamba.ops.replayssm_config import (
         get_replayssm_config,
     )
@@ -408,6 +416,16 @@ def _warm_replayssm_decode_kernel(
 
     assert config.replayssm_cache is not None
     ssm_state, d_cache, k_cache, g_cache = config.replayssm_cache
+    if config.replayssm_verify is None:
+        # Standard decode resets the request cursor after prefill.
+        reset_gdn_replay_cursors[(1,)](
+            torch.empty(1, dtype=torch.int32, device=device),
+            torch.ones(1, dtype=torch.int32, device=device),
+            torch.zeros(1, dtype=torch.int64, device=device),
+            1,
+            1,
+        )
+
     ring_len = d_cache.shape[2]
     # The largest request count per launch config: with one row,
     # `.contiguous()` keeps the packed stride and misses the mixed-batch layout.
@@ -588,9 +606,9 @@ def _warm_gdn_replayssm_conv_update_kernel(
 
 
 def _warm_state_gather_scatter_kernels(
-    device: torch.device, config: "_QwenGDNWarmupConfig"
+    device: torch.device, config: "_QwenGDNWarmupConfig", x_dtype: torch.dtype
 ) -> None:
-    """Compile the gather/scatter dtype variants serving hits."""
+    """Warm GDN state transfers, including prefix checkpoint export."""
     from vllm.model_executor.layers.mamba.ops.gather_initial_states import (
         gather_initial_states,
     )
@@ -610,6 +628,21 @@ def _warm_state_gather_scatter_kernels(
         # AITER's fused GDN prefill stages the state rows in bf16.
         staged = gather_initial_states(state, idx, has, dtype=torch.bfloat16)
         scatter_states(state, staged, idx)
+    if config.checkpoint_exporter is not None:
+        from vllm.model_executor.layers.mamba.checkpoint import (
+            MambaPrefillCheckpointMetadata,
+        )
+
+        # A zero offset masks both stores. FlashInfer supplies a row map.
+        config.checkpoint_exporter.export(
+            MambaPrefillCheckpointMetadata(checkpoint_offsets=idx, state_indices=idx),
+            raw_qkv=torch.empty((1, config.conv_dim), dtype=x_dtype, device=device),
+            conv_state=config.conv_state,
+            cu_seqlens=torch.zeros(2, dtype=torch.int32, device=device),
+            recurrent_checkpoint=state,
+            recurrent_state=state,
+            recurrent_rows=idx.long() if config.flashinfer_prefill else None,
+        )
 
 
 def _synchronize_device(device: torch.device) -> None:
@@ -649,7 +682,7 @@ def qwen_triton_warmup(
             _warm_replayssm_decode_kernel(
                 device, gdn_config, model_config.dtype, runner.max_num_reqs
             )
-    _warm_state_gather_scatter_kernels(device, gdn_config)
+    _warm_state_gather_scatter_kernels(device, gdn_config, model_config.dtype)
     # ROCm runs the Triton port of the fused MTP decode kernel.
     spec_config = runner.speculative_config
     if (
