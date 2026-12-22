@@ -1539,15 +1539,19 @@ class _TailBackedSlidingWindowManager(SlidingWindowManager):
         return super().pop_blocks_for_free(request_id)
 
     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
-        # The request span bounds short prompts; in-flight tails bound long ones.
+        # The unallocated span bounds short or nearly-complete requests;
+        # in-flight tails bound long ones, crediting only blocks held alone.
         assert self.max_admission_blocks_per_request is not None
         blocks = self.req_to_blocks.get(request_id, ())
         start = self._num_null_prefix_blocks.get(request_id, 0)
-        num_held_blocks = sum(not blocks[i].is_null for i in range(start, len(blocks)))
-        num_required_blocks = min(
-            cdiv(num_tokens, self.block_size), self.max_admission_blocks_per_request
+        num_recyclable_blocks = sum(
+            not blocks[i].is_null and blocks[i].ref_cnt == 1
+            for i in range(start, len(blocks))
         )
-        return max(num_required_blocks - num_held_blocks, 0)
+        return min(
+            max(cdiv(num_tokens, self.block_size) - len(blocks), 0),
+            max(self.max_admission_blocks_per_request - num_recyclable_blocks, 0),
+        )
 
     def get_num_blocks_to_allocate(
         self,

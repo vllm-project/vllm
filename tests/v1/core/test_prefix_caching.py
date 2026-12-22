@@ -8143,6 +8143,100 @@ def test_sparse_swa_load_backs_the_rows_before_its_hit():
     )
 
 
+@pytest.mark.parametrize(
+    ("extra_tokens", "chunk_size", "free_budget"),
+    [
+        # Long continuation past the cap: pin the pool to the reported
+        # reservation; shared blocks do not return when skipped, so chunked
+        # prefill fails if the reservation credited them.
+        (48, 8, None),
+        # Short continuation: only 1 unallocated block remains; full-sequence
+        # admission must still succeed with 1 free block despite shared blocks.
+        (4, 4, 1),
+    ],
+    ids=["long-shared-under-cap", "short-shared-tail"],
+)
+def test_sparse_swa_reservation_accounts_for_shared_blocks(
+    extra_tokens: int, chunk_size: int, free_budget: int | None
+):
+    """A tail-backed SWA request's reservation covers its remaining chunked
+    prefill when its held blocks are shared, without over-reserving past its
+    unallocated span."""
+    block_size = 4
+    spec = {"num_kv_heads": 1, "head_size": 1, "dtype": torch.float32}
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(
+                ["conv"],
+                SparseSlidingWindowManager.layer_config(
+                    AttentionSpec(block_size=block_size, **spec),
+                    sliding_window=12,
+                    max_in_flight_steps=1,
+                ),
+            )
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=512,
+        max_in_flight_tokens=8,
+        enable_caching=True,
+        hash_block_size=block_size,
+        retention_interval=0,
+    )
+
+    # Keep `warm` alive so its cached window blocks have ref_cnt == 1, then
+    # become shared (ref_cnt == 2) when `req` adopts the 36-token prefix hit.
+    prefix = list(range(36))
+    warm = make_request("warm", prefix + [999], block_size, sha256)
+    assert manager.allocate_slots(warm, warm.num_prompt_tokens) is not None
+    warm.num_computed_tokens = warm.num_prompt_tokens
+    manager.new_step_starts()
+
+    req = make_request(
+        "req",
+        prefix + list(range(1000, 1000 + extra_tokens)),
+        block_size,
+        sha256,
+    )
+    computed_blocks, num_hit, _ = manager.get_computed_blocks(req)
+    assert num_hit == len(prefix)
+    # Adopt the shared prefix hit as a parked load (0 new tokens).
+    assert (
+        manager.allocate_slots(
+            req,
+            0,
+            num_new_computed_tokens=num_hit,
+            new_computed_blocks=computed_blocks,
+            full_sequence_must_fit=True,
+        )
+        is not None
+    )
+    req.num_computed_tokens = num_hit
+
+    budget = (
+        manager.get_request_remaining_blocks(req)
+        if free_budget is None
+        else free_budget
+    )
+    pool = manager.block_pool
+    filler = pool.get_new_blocks(pool.get_num_free_blocks() - budget)
+    try:
+        while req.num_computed_tokens < req.num_prompt_tokens:
+            step = min(chunk_size, req.num_prompt_tokens - req.num_computed_tokens)
+            assert (
+                manager.allocate_slots(req, step, full_sequence_must_fit=True)
+                is not None
+            )
+            req.num_computed_tokens += step
+    finally:
+        pool.free_blocks(filler)
+        manager.free(req)
+        manager.free(warm)
+
+
 def test_kv_cache_manager_encapsulation_helpers():
     null_blk = KVCacheBlock(block_id=0, is_null=True)
     hashed_0 = KVCacheBlock(block_id=1)
