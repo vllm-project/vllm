@@ -15,6 +15,7 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID, get_dcp_local_seq_lens
 from vllm.v1.attention.ops import pcp as attention_pcp
 from vllm.v1.worker.gpu import cp_utils as gpu_cp_utils
 from vllm.v1.worker.gpu import pcp_manager as pcp_manager_module
+from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers, set_dummy_context
@@ -274,6 +275,70 @@ def test_partition_padding_is_derived_from_batch_descriptor(
 
     assert local_batch.num_tokens_after_padding == expected_tokens
     assert local_batch.num_reqs_after_padding == expected_reqs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU kernels")
+@pytest.mark.parametrize("rank", [0, 1])
+def test_partition_adaptive_decode(rank):
+    """A split request attends only through the last token of its local slice."""
+    device = torch.device("cuda")
+    blocks = BlockTables([16], 4, 16, [1], device)
+    for i in range(4):
+        blocks.append_block_ids(i, ([i + 1],), overwrite=True)
+    blocks.apply_staged_writes()
+    manager = PCPManager(
+        2, rank, device, True, 4, 16, blocks, adaptive_verification=True
+    )
+    # The CPU spreads eight tokens evenly. The GPU admits [1, 4, 1, 2].
+    batch = InputBatch.make_dummy(4, 8, InputBuffers(4, 16, device), max_query_len=4)
+    batch.num_scheduled_tokens[:] = 4
+    batch.num_draft_tokens_per_req = np.full(4, 3, dtype=np.int32)
+    batch.num_draft_tokens = 4
+    batch.input_ids.copy_(torch.arange(8, device=device))
+    batch.positions.copy_(torch.tensor([1, 3, 4, 5, 6, 8, 10, 11], device=device))
+    batch.query_start_loc.copy_(torch.tensor([0, 1, 5, 6, 8], device=device))
+    batch.seq_lens.copy_(torch.tensor([2, 7, 9, 12], device=device))
+    batch.seq_lens_cpu_upper_bound[:] = torch.tensor([5, 7, 12, 14])
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 6, 4, max_query_len=4)
+    local = manager.partition_batch(batch, desc)
+    (table,), slots = manager.prepare_attn(local)
+    assert local.input_ids[:4].tolist() == list(range(4 * rank, 4 * rank + 4))
+    assert local.is_padding.tolist() == [False] * 4 + [True] * 2
+    assert local.query_start_loc.tolist() == ([0, 1, 4, 4, 4], [0, 1, 2, 4, 4])[rank]
+    assert local.seq_lens.tolist() == ([2, 6, 0, 0], [7, 9, 12, 0])[rank]
+    live_blocks = ([1, 2], [2, 3, 4])[rank]
+    assert table[: len(live_blocks), 0].tolist() == live_blocks
+    pad = [PAD_SLOT_ID] * 2
+    assert slots[0].tolist() == [17, 35, 36, 37, *pad, 38, 56, 74, 75, *pad]
+    assert manager.global_batch.query_start_loc.tolist() == [0, 1, 5, 6, 8]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs GPU kernels")
+def test_adaptive_decode_empty_rank_has_no_kv_writes():
+    device = torch.device("cuda")
+    blocks = BlockTables([16], 4, 16, [1], device)
+    blocks.append_block_ids(0, ([1],), overwrite=True)
+    blocks.apply_staged_writes()
+    manager = PCPManager(
+        4,
+        3,
+        device,
+        True,
+        4,
+        16,
+        blocks,
+        adaptive_verification=True,
+        moe_gathers_tokens=True,
+    )
+    batch = InputBatch.make_dummy(1, 1, InputBuffers(4, 16, device), max_query_len=4)
+    batch.num_scheduled_tokens[:] = 4
+    desc = BatchExecutionDescriptor(CUDAGraphMode.FULL, 2, 2, max_query_len=4)
+    local = manager.partition_batch(batch, desc)
+    assert local.num_tokens == 0
+    assert local.query_start_loc.tolist() == [0, 0, 0]
+    assert local.seq_lens.tolist() == [0, 0]
+    assert local.is_padding.tolist() == [False] + [True] * 7
+    assert manager.prepare_slot_mappings()[0].tolist() == [16] + [PAD_SLOT_ID] * 7
 
 
 def test_dummy_draft_does_not_reuse_previous_graph_batch():

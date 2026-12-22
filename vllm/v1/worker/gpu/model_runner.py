@@ -1540,7 +1540,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             if self.adaptive_verification is not None:
                 num_toks = self.adaptive_verification.get_num_tokens(
-                    num_scheduled_tokens, num_draft_tokens_np, idx_mapping_np
+                    num_scheduled_tokens,
+                    num_draft_tokens_np,
+                    idx_mapping_np,
+                    has_prefill=has_prefill,
                 )
 
         prefill_runs_as_decode_np = None
@@ -1648,8 +1651,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         # Get query_start_loc.
-        # num_reqs_padded is None for PIECEWISE graphs (no request padding needed)
-        num_reqs_padded = batch_desc.num_reqs or num_reqs
+        # A PCP graph describes a local shard. Sampling still needs every request.
+        num_reqs_padded = max(num_reqs, batch_desc.num_reqs or 0)
         query_start_loc_np = np.empty(self.max_num_reqs + 1, dtype=np.int32)
         query_start_loc_np[0] = 0
         np.cumsum(num_scheduled_tokens_np, out=query_start_loc_np[1 : num_reqs + 1])
@@ -2012,9 +2015,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # A query-length bound alone would admit a short prefill.
                 max_query_len = None
             if self.pcp_manager is not None:
-                num_toks = self.pcp_manager.get_num_tokens_for_dispatch(
-                    batch_req_state.num_scheduled_tokens,
-                    batch_req_state.is_prefilling_np,
+                num_reqs, num_toks = self.pcp_manager.get_batch_size_for_dispatch(
+                    batch_req_state
                 )
 
         num_active_loras = 0
