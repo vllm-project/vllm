@@ -2171,3 +2171,437 @@ def test_eagle2_5_vl_encoder_cudagraph(dist_init, tmp_path):
             with gpu_sync_allowed():
                 last_model.mlp1[1].to("cpu")
             assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+@pytest.mark.core_model
+def test_phi3v_token_count_formula() -> None:
+    """Processed Phi-3.5-Vision image sizes map to the expected token counts."""
+    from vllm.model_executor.models.phi3v import (
+        _phi3v_crop_count,
+        _phi3v_max_crops,
+        _phi3v_num_output_tokens,
+    )
+
+    expected = {
+        (336, 336): (2, 313),
+        (336, 672): (3, 457),
+        (672, 336): (3, 469),
+        (672, 672): (5, 757),
+    }
+    # A 1x6 local grid needs 7 crops and exactly 1033 tokens.
+    assert _phi3v_max_crops(1024) == _phi3v_max_crops(1032) == 6
+    assert _phi3v_max_crops(1033) == 7
+    assert _phi3v_max_crops(457 + 469) >= 6
+    for (height, width), (crops, tokens) in expected.items():
+        assert _phi3v_max_crops(tokens) == crops
+        assert _phi3v_crop_count(height, width) == crops
+        assert _phi3v_num_output_tokens(height, width) == tokens
+        # One global view plus one crop per 336x336 cell, at least 144 output
+        # tokens per crop, so budget // 144 bounds the crops in a batch.
+        assert 144 * crops <= tokens
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_phi3v_encoder_cudagraph(dist_init, tmp_path):
+    """Verify Phi3V vision-tower encoder graph capture, replay parity,
+    outside-the-graph HD transform, fallbacks, and buffer isolation."""
+    import json
+
+    import torch
+
+    from vllm.config import (
+        CompilationConfig,
+        ModelConfig,
+        VllmConfig,
+        set_current_vllm_config,
+    )
+    from vllm.distributed.parallel_state import graph_capture
+    from vllm.model_executor.models.phi3v import (
+        Phi3HDImageEmbedding,
+        Phi3VForCausalLM,
+        _phi3v_crop_count,
+    )
+    from vllm.triton_utils import HAS_TRITON
+    from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+    from vllm.utils.torch_utils import set_default_torch_dtype
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+    from vllm.v1.worker.encoder_cudagraph import EncoderCudaGraphManager
+
+    cfg_dir = tmp_path / "phi3v_tiny"
+    cfg_dir.mkdir()
+    (cfg_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "phi3",
+                "architectures": ["Phi3VForCausalLM"],
+                "vocab_size": 1024,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 4,
+                "max_position_embeddings": 4096,
+                # layer_idx=0 keeps a single CLIP layer; shapes and the HD
+                # transform stay identical to the full 23-layer tower.
+                "img_processor": {
+                    "image_dim_out": 1024,
+                    "model_name": "openai/clip-vit-large-patch14-336",
+                    "num_img_tokens": 144,
+                    "layer_idx": 0,
+                },
+                "embd_layer": {
+                    "hd_transform_order": "sub_glb",
+                    "use_hd_transform": True,
+                    "with_learnable_separator": True,
+                },
+            }
+        )
+    )
+    hidden_size = 256
+    device = torch.device(current_platform.device_type, 0)
+    dtype = torch.bfloat16
+    budgets = [512, 757, 1024]
+
+    def build(attn_backend: str):
+        vllm_cfg = VllmConfig(
+            model_config=ModelConfig(
+                str(cfg_dir),
+                dtype="bfloat16",
+                max_model_len=4096,
+                skip_tokenizer_init=True,
+                mm_encoder_attn_backend=attn_backend,
+            ),
+            compilation_config=CompilationConfig(
+                cudagraph_mm_encoder=True,
+                encoder_cudagraph_token_budgets=budgets,
+                encoder_cudagraph_max_vision_items_per_batch=2,
+            ),
+        )
+        with set_current_vllm_config(vllm_cfg), set_default_torch_dtype(dtype):
+            m = Phi3VForCausalLM(vllm_config=vllm_cfg).to(device).eval()
+        torch.manual_seed(0)
+        for name, param in m.named_parameters():
+            if "norm" in name and param.ndim == 1:
+                param.data.zero_() if "bias" in name else param.data.fill_(1.0)
+            else:
+                param.data.normal_(std=0.02)
+        return m, vllm_cfg
+
+    def make_batch(sizes: list[tuple[int, int]], seed: int) -> dict:
+        """Build padded pixel_values like the HF processor, NaN in padding."""
+        crops = [_phi3v_crop_count(h, w) for h, w in sizes]
+        max_crops = max(crops)
+        gen = torch.Generator(device=device).manual_seed(seed)
+        pixel_values = torch.randn(
+            (len(sizes), max_crops, 3, 336, 336),
+            generator=gen,
+            device=device,
+            dtype=dtype,
+        )
+        for i, num_crops in enumerate(crops):
+            if num_crops < max_crops:
+                # Padded crop slots must never reach the graph or the output.
+                pixel_values[i, num_crops:] = float("nan")
+        # image_sizes stays on CPU, matching keep_on_cpu in the processor.
+        image_sizes = torch.tensor(sizes, dtype=torch.int64)
+        return {"pixel_values": pixel_values, "image_sizes": image_sizes}
+
+    backends = ["TORCH_SDPA"]
+    default_backend = current_platform.get_vit_attn_backend(head_size=64, dtype=dtype)
+    if default_backend != AttentionBackendEnum.TORCH_SDPA:
+        backends.append(default_backend.name)
+    if HAS_TRITON and AttentionBackendEnum.TRITON_ATTN.name not in backends:
+        supported = current_platform.get_supported_vit_attn_backends()
+        if AttentionBackendEnum.TRITON_ATTN in supported:
+            backends.append(AttentionBackendEnum.TRITON_ATTN.name)
+
+    with torch.inference_mode():
+        # Eager shapes: 336x672 -> 457 rows, 672x336 -> 469 rows.
+        sdpa_m, _ = build("TORCH_SDPA")
+        eager = sdpa_m.embed_multimodal(**make_batch([(336, 672), (672, 336)], 7))
+        assert [tuple(t.shape) for t in eager] == [
+            (457, hidden_size),
+            (469, hidden_size),
+        ]
+        assert sdpa_m.get_max_frames_per_video() == 0
+        cfg = sdpa_m.get_encoder_cudagraph_config()
+        assert cfg.modalities == ["image"]
+        assert cfg.buffer_keys == ["pixel_values"]
+        assert cfg.out_hidden_size == hidden_size
+        assert cfg.max_frames_per_video == 0
+
+        last_model = None
+        max_error = 0.0
+        for backend in backends:
+            m, vllm_cfg = build(backend)
+            last_model = m
+            assert m.get_encoder_cudagraph_config().modalities == ["image"]
+            mgr = EncoderCudaGraphManager(
+                vllm_config=vllm_cfg, device=device, dtype=dtype, model=m
+            )
+            assert mgr.token_budgets == budgets
+            assert mgr.max_batch_size == 2
+            assert mgr.get_num_graphs_to_capture() == len(budgets)
+            assert mgr.supports_modality("image")
+            assert not mgr.supports_modality("video")
+            assert not mgr.supports_batch("image", {"image_embeds": torch.empty(0)})
+            with graph_capture(device=device):
+                mgr.capture(graph_pool=current_platform.graph_pool_handle())
+            assert mgr.is_captured()
+            assert sorted(mgr.budget_graphs["default"]) == budgets
+
+            retained: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+            def check(
+                kwargs: dict,
+                *,
+                hits: int,
+                misses: int,
+                expected_tokens: list[int],
+                mgr=mgr,
+                m=m,
+                retained=retained,
+            ) -> list[torch.Tensor]:
+                nonlocal max_error
+                before = mgr.get_cumulative_stats()
+                actual = mgr.execute(kwargs)
+                after = mgr.get_cumulative_stats()
+                assert after["graph_hits"] - before["graph_hits"] == hits, (
+                    expected_tokens,
+                    after,
+                )
+                assert after["graph_misses"] - before["graph_misses"] == misses, (
+                    expected_tokens,
+                    after,
+                )
+                eager_kwargs = dict(kwargs)
+                if not isinstance(eager_kwargs["image_sizes"], torch.Tensor):
+                    eager_kwargs["image_sizes"] = torch.tensor(
+                        eager_kwargs["image_sizes"], dtype=torch.int64
+                    )
+                reference = m.embed_multimodal(**eager_kwargs)
+                assert len(actual) == len(reference) == len(expected_tokens)
+                for out, ref, tokens in zip(
+                    actual, reference, expected_tokens, strict=True
+                ):
+                    assert out.shape == ref.shape == (tokens, hidden_size)
+                    assert torch.isfinite(out).all()
+                    assert ref.abs().max() > 0
+                    error = (out - ref).abs().max().item()
+                    max_error = max(max_error, error)
+                    torch.testing.assert_close(out, ref, rtol=0.016, atol=0.016)
+                # Earlier outputs must not alias the shared graph buffers.
+                for out, snapshot in retained:
+                    torch.testing.assert_close(out, snapshot, rtol=0, atol=0)
+                retained.extend((out, out.clone()) for out in actual)
+                return actual
+
+            # 1) Single image: 3 crops, 457 tokens -> budget 512 (3 crop slots).
+            out_1x2 = check(
+                make_batch([(336, 672)], 11),
+                hits=1,
+                misses=0,
+                expected_tokens=[457],
+            )
+
+            # 2) Batch [336x672, 672x336]: 457 + 469 = 926 <= 1024, 2 items.
+            #    The manager reorders descending (469 first) and scatters back.
+            check(
+                make_batch([(336, 672), (672, 336)], 23),
+                hits=2,
+                misses=0,
+                expected_tokens=[457, 469],
+            )
+
+            # 3) Padded graph replay: 313 + 457 = 770 <= 1024; the NaN padded
+            #    crops are dropped before replay, same as in eager fallback.
+            check(
+                make_batch([(336, 336), (336, 672)], 29),
+                hits=2,
+                misses=0,
+                expected_tokens=[313, 457],
+            )
+
+            # 4) [336x336, 672x672]: 313 + 757 = 1070 > 1024 -> eager fallback
+            #    per item; the padded NaN crops of image 0 are dropped.
+            check(
+                make_batch([(336, 336), (672, 672)], 37),
+                hits=0,
+                misses=2,
+                expected_tokens=[313, 757],
+            )
+
+            # 5) Three 336x336 images: 939 tokens <= 1024 but item count 3 > 2.
+            check(
+                make_batch([(336, 336)] * 3, 41),
+                hits=0,
+                misses=3,
+                expected_tokens=[313, 313, 313],
+            )
+
+            # 6) Recovery and shared-buffer tail isolation: exact 757-token graph
+            #    (5 crops), then a small image in the 3-crop budget graph.
+            out_big = check(
+                make_batch([(672, 672)], 53),
+                hits=1,
+                misses=0,
+                expected_tokens=[757],
+            )
+            out_small = check(
+                make_batch([(336, 336)], 59),
+                hits=1,
+                misses=0,
+                expected_tokens=[313],
+            )
+
+            # 7) Same 3-crop bucket as step 1 with fresh pixels: replay copies
+            #    the new input and does not mutate step 1's output.
+            out_1x2_new = check(
+                make_batch([(336, 672)], 61),
+                hits=1,
+                misses=0,
+                expected_tokens=[457],
+            )
+            assert not torch.allclose(
+                out_1x2_new[0].float(), out_1x2[0].float(), atol=1e-2
+            )
+            assert not torch.allclose(
+                out_small[0].float(), out_big[0].float()[:313], atol=1e-2
+            )
+
+            # 8) image_sizes as a Python list (pre-batching form) hits the graph
+            #    and also exercises the eager fallback.
+            list_single = make_batch([(336, 336)], 67)
+            check(
+                {
+                    "pixel_values": list_single["pixel_values"],
+                    "image_sizes": [[336, 336]],
+                },
+                hits=1,
+                misses=0,
+                expected_tokens=[313],
+            )
+            list_over = make_batch([(336, 336)] * 3, 71)
+            check(
+                {
+                    "pixel_values": list_over["pixel_values"],
+                    "image_sizes": [[336, 336]] * 3,
+                },
+                hits=0,
+                misses=3,
+                expected_tokens=[313, 313, 313],
+            )
+
+            # 9) Precomputed embeddings and empty input bypass the encoder.
+            embeds = torch.randn((1, 5, hidden_size), device=device, dtype=dtype)
+            bypass = m.embed_multimodal(image_embeds=embeds)
+            assert torch.equal(bypass[0], embeds[0])
+            assert len(m.embed_multimodal()) == 0
+
+            # 10) pack_valid_crops drops padded slots exactly.
+            padded = make_batch([(336, 336), (672, 672)], 73)
+            packed = Phi3HDImageEmbedding.pack_valid_crops(
+                padded["pixel_values"], padded["image_sizes"]
+            )
+            assert packed.shape == (2 + 5, 3, 336, 336)
+            assert torch.isfinite(packed).all()
+
+        # Non-UVA CPU-offloaded tower weights are not graph-safe.
+        if last_model is not None:
+            with gpu_sync_allowed():
+                tower = last_model.vision_embed_tokens.img_processor.vision_model
+                tower.encoder.layers[0].to("cpu")
+            assert last_model.get_encoder_cudagraph_config().modalities == []
+
+
+def _check_phi3v_encoder_outputs(worker, image_sizes):
+    """Run processed images through the real Phi3V encoder graph manager."""
+    import torch
+    from PIL import Image
+
+    from vllm.multimodal import MULTIMODAL_REGISTRY
+
+    runner = worker.model_runner
+    manager = runner.model_state.encoder_runner.cudagraph_manager
+    assert manager is not None and manager.is_captured()
+    assert list(manager.token_budgets) == [512, 1024]
+    assert manager.max_batch_size == 2
+
+    processor = MULTIMODAL_REGISTRY.create_processor(runner.model_config)
+    prompt = (
+        "<|user|>\n<|image_1|>\n<|image_2|>\n"
+        "What is in this image?<|end|>\n<|assistant|>\n"
+    )
+    images = [
+        Image.new("RGB", (width, height), color=(30 + 40 * i, 90, 180))
+        for i, (width, height) in enumerate(image_sizes)
+    ]
+    processed = processor(
+        prompt,
+        mm_items=processor.info.parse_mm_data({"image": images}),
+        hf_processor_mm_kwargs={},
+    )
+    kwargs = processed["mm_kwargs"].get_data(device=runner.device)
+    assert kwargs["image_sizes"].shape == (2, 2)
+    assert kwargs["pixel_values"].shape == (2, 5, 3, 336, 336)
+
+    with torch.inference_mode():
+        before = manager.get_cumulative_stats()
+        actual = manager.execute(kwargs)
+        after = manager.get_cumulative_stats()
+        reference = runner.model.embed_multimodal(**kwargs)
+    assert after["graph_hits"] - before["graph_hits"] == 2
+    assert after["graph_misses"] - before["graph_misses"] == 0
+
+    max_error = 0.0
+    for out, ref in zip(actual, reference, strict=True):
+        assert out.shape == ref.shape and torch.isfinite(out).all()
+        max_error = max(max_error, (out.float() - ref.float()).abs().max().item())
+        torch.testing.assert_close(out, ref, rtol=0.016, atol=0.016)
+    return {
+        "rows": [tuple(t.shape) for t in actual],
+        "max_error": max_error,
+        "stats": after,
+    }
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Skip if not cuda or rocm"
+)
+def test_phi3v_encoder_cudagraph_outputs(vllm_runner, monkeypatch):
+    """Real Phi-3.5-Vision config and processor: the HD transform runs
+    outside the graph and both processed images replay vs. eager parity."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    with vllm_runner(
+        "microsoft/Phi-3.5-vision-instruct",
+        mm_encoder_only=True,
+        trust_remote_code=True,
+        load_format="dummy",
+        dtype="float16",
+        max_model_len=4096,
+        max_num_seqs=1,
+        enable_prefix_caching=False,
+        limit_mm_per_prompt={"image": 2},
+        compilation_config={
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [512, 1024],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+    ) as model:
+        results = model.llm.collective_rpc(
+            partial(
+                _check_phi3v_encoder_outputs,
+                image_sizes=[(672, 336), (336, 672)],
+            )
+        )
+    for result in results:
+        # Processed sizes are [336, 672] -> 457 rows and [672, 336] -> 469 rows.
+        assert result["rows"] == [(457, 3072), (469, 3072)]
+        assert result["stats"]["graph_hits"] == 2
+        assert result["stats"]["graph_misses"] == 0

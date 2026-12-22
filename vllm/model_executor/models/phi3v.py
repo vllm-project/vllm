@@ -15,8 +15,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Annotated, Any, Literal, TypeAlias
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
 
 import regex as re
 import torch
@@ -61,6 +61,7 @@ from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from .clip import CLIPVisionModel
 from .interfaces import (
     MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
     SupportsMultiModal,
     SupportsPP,
     SupportsQuant,
@@ -74,8 +75,40 @@ from .utils import (
     maybe_prefix,
 )
 
+if TYPE_CHECKING:
+    from vllm.v1.worker.encoder_cudagraph_defs import (
+        EncoderCudaGraphCaptureInputs,
+        EncoderCudaGraphConfig,
+        EncoderCudaGraphReplayBuffers,
+        EncoderItemSpec,
+    )
+
 # Cannot find the following 2 numbers from hf config.
 _IMAGE_TOKEN_ID = 32044
+
+_PHI3V_CROP_SIZE = 336
+_PHI3V_PATCHES_PER_CROP = 576
+_PHI3V_GLOBAL_TOKENS = 12 * (12 + 1)
+
+
+def _phi3v_max_crops(token_budget: int) -> int:
+    # Each image needs 144 tokens per crop, 12 newlines for the global
+    # view, at least 12 local newlines and one separator. Subtract this
+    # minimum overhead once to bound any nonempty batch.
+    return max(1, (token_budget - 25) // 144)
+
+
+def _phi3v_crop_count(height: int, width: int) -> int:
+    """Valid crops of one image: one global view plus the local grid."""
+    return 1 + (height // _PHI3V_CROP_SIZE) * (width // _PHI3V_CROP_SIZE)
+
+
+def _phi3v_num_output_tokens(height: int, width: int) -> int:
+    """Rows ``hd_feature_transform`` emits for one processed image size."""
+    h_crop = height // _PHI3V_CROP_SIZE
+    w_crop = width // _PHI3V_CROP_SIZE
+    return 12 * h_crop * (12 * w_crop + 1) + 1 + _PHI3V_GLOBAL_TOKENS
+
 
 CLIP_VIT_LARGE_PATCH14_336_CONFIG = CLIPVisionConfig(
     dropout=0.0,
@@ -332,6 +365,41 @@ class Phi3HDImageEmbedding(nn.Module):
         ).reshape(num_images, -1, hid_dim)
         return image_features_hd_newline
 
+    @staticmethod
+    def _image_sizes_to_cpu(image_sizes) -> torch.Tensor:
+        if isinstance(image_sizes, torch.Tensor):
+            return image_sizes.detach().to("cpu", torch.long)
+        return torch.tensor(image_sizes, dtype=torch.long)
+
+    @staticmethod
+    def crop_counts_from_sizes(image_sizes: torch.Tensor) -> list[int]:
+        return [_phi3v_crop_count(int(h), int(w)) for h, w in image_sizes.tolist()]
+
+    @staticmethod
+    def output_token_counts_from_sizes(image_sizes: torch.Tensor) -> list[int]:
+        return [
+            _phi3v_num_output_tokens(int(h), int(w)) for h, w in image_sizes.tolist()
+        ]
+
+    @staticmethod
+    def pack_valid_crops(
+        pixel_values: torch.Tensor | list[torch.Tensor],
+        image_sizes: torch.Tensor,
+    ) -> torch.Tensor:
+        """Pack each image's valid crops, dropping padded crop slots."""
+        crop_counts = Phi3HDImageEmbedding.crop_counts_from_sizes(image_sizes)
+        if not crop_counts:
+            if isinstance(pixel_values, list):
+                if not pixel_values:
+                    return torch.zeros(
+                        (0, 3, _PHI3V_CROP_SIZE, _PHI3V_CROP_SIZE),
+                        dtype=torch.get_default_dtype(),
+                    )
+                return pixel_values[0][:0]
+            return pixel_values[:0]
+        parts = [pixel_values[i][:c] for i, c in enumerate(crop_counts)]
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
+
 
 class Phi3VProcessingInfo(BaseProcessingInfo):
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
@@ -528,7 +596,9 @@ class Phi3VMultiModalProcessor(BaseMultiModalProcessor[Phi3VProcessingInfo]):
     info=Phi3VProcessingInfo,
     dummy_inputs=Phi3VDummyInputsBuilder,
 )
-class Phi3VForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant):
+class Phi3VForCausalLM(
+    nn.Module, SupportsMultiModal, SupportsEncoderCudaGraph, SupportsPP, SupportsQuant
+):
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
             "model.vision_embed_tokens.wte": "embed_tokens",
@@ -631,6 +701,168 @@ class Phi3VForCausalLM(nn.Module, SupportsMultiModal, SupportsPP, SupportsQuant)
             return []
         vision_embeddings = self._process_image_input(image_input)
         return vision_embeddings
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def get_max_frames_per_video(self) -> int:
+        return 0
+
+    def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        out_hidden_size = int(self.config.hidden_size)
+        embed = self.vision_embed_tokens
+        if embed is None or embed.img_processor is None:
+            return EncoderCudaGraphConfig(
+                modalities=[], buffer_keys=[], out_hidden_size=out_hidden_size
+            )
+
+        layers = embed.img_processor.vision_model.encoder.layers
+        has_dynamic_fp8 = any(
+            bool(getattr(layer.self_attn.attn, "_fp8_dynamic_scale", False))
+            for layer in layers
+        )
+        # Non-UVA CPU offloading stages temporary H2D copies per call.
+        weights_on_accelerator = all(p.device.type != "cpu" for p in embed.parameters())
+        # The fixed-length CLIP tower has no cu_seqlens, so TORCH_SDPA takes
+        # the batched SDPA path without host sync.
+        graph_safe = len(layers) > 0 and weights_on_accelerator and not has_dynamic_fp8
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if graph_safe else [],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+            max_frames_per_video=0,
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        min_budget = _phi3v_num_output_tokens(_PHI3V_CROP_SIZE, _PHI3V_CROP_SIZE)
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+        )
+        return min_budget, max(min_budget, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list["EncoderItemSpec"]:
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        sizes = self.vision_embed_tokens._image_sizes_to_cpu(mm_kwargs["image_sizes"])
+        crop_counts = self.vision_embed_tokens.crop_counts_from_sizes(sizes)
+        output_tokens = self.vision_embed_tokens.output_token_counts_from_sizes(sizes)
+        return [
+            EncoderItemSpec(
+                input_size=crops * _PHI3V_PATCHES_PER_CROP,
+                output_tokens=out_tokens,
+            )
+            for crops, out_tokens in zip(crop_counts, output_tokens)
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        image_sizes = mm_kwargs["image_sizes"]
+        if isinstance(image_sizes, torch.Tensor):
+            selected_sizes: Any = image_sizes[indices]
+        else:
+            selected_sizes = [image_sizes[i] for i in indices]
+        if isinstance(pixel_values, list):
+            selected_pixels: Any = [pixel_values[i] for i in indices]
+        else:
+            selected_pixels = pixel_values[indices]
+        return {"pixel_values": selected_pixels, "image_sizes": selected_sizes}
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> "EncoderCudaGraphCaptureInputs":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        del max_batch_size, max_frames_per_batch, dtype, path, axis_keys
+        num_crops = _phi3v_max_crops(token_budget)
+        pixel_values = torch.zeros(
+            (num_crops, 3, _PHI3V_CROP_SIZE, _PHI3V_CROP_SIZE),
+            device=device,
+            dtype=self.vision_embed_tokens.img_processor.dtype,
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixel_values})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> "EncoderCudaGraphReplayBuffers":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        del max_batch_size, max_frames_per_batch, path
+        embed = self.vision_embed_tokens
+        sizes = embed._image_sizes_to_cpu(mm_kwargs["image_sizes"])
+        packed = embed.pack_valid_crops(mm_kwargs["pixel_values"], sizes)
+        target_dtype = embed.img_processor.dtype
+        if packed.dtype != target_dtype:
+            packed = packed.to(target_dtype)
+        return EncoderCudaGraphReplayBuffers(values={"pixel_values": packed})
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        return self.vision_embed_tokens.get_img_features(values["pixel_values"])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        embed = self.vision_embed_tokens
+        sizes = embed._image_sizes_to_cpu(mm_kwargs["image_sizes"])
+        packed = embed.pack_valid_crops(mm_kwargs["pixel_values"], sizes)
+        return embed.get_img_features(packed)
+
+    def postprocess_encoder_output(
+        self,
+        outputs: dict[str, torch.Tensor],
+        indices: list[int],
+        per_item_out_tokens: list[int],
+        dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+        clone: bool = False,
+        batch_mm_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        del per_item_out_tokens
+        assert batch_mm_kwargs is not None
+        embed = self.vision_embed_tokens
+        sizes = embed._image_sizes_to_cpu(batch_mm_kwargs["image_sizes"])
+        crop_counts = embed.crop_counts_from_sizes(sizes)
+        features = outputs["default"]
+        offset = 0
+        for k, idx in enumerate(indices):
+            num_crops = crop_counts[k]
+            image_features = features[offset : offset + num_crops].unsqueeze(0)
+            offset += num_crops
+            projected = embed.hd_feature_transform(image_features, sizes[k : k + 1])
+            dest[idx] = projected[0]
 
     def embed_input_ids(
         self,

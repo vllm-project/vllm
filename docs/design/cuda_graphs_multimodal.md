@@ -35,6 +35,7 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `Mistral3ForConditionalGeneration` | `Mistral 3` | ✅︎ | ❌︎ | ❌︎ |
 | `NemotronParseForConditionalGeneration` | `Nemotron-Parse` | ✅︎ | ❌︎ | ❌︎ |
 | `PaddleOCRVLForConditionalGeneration` | `PaddleOCR-VL` | ✅︎ | ❌︎ | ❌︎ |
+| `Phi3VForCausalLM` | `Phi-3.5-Vision` | ✅︎ | ❌︎ | ❌︎ |
 | `Phi4ForCausalLMV` | `Phi-4-reasoning-vision` | ✅︎ | ❌︎ | ❌︎ |
 | `PixtralForConditionalGeneration` | `Pixtral`, Mistral-format `Mistral 3` | ✅︎ | ❌︎ | ❌︎ |
 | `Qwen2VLForConditionalGeneration` | `Qwen2-VL` | ✅︎ | ✅︎ | ❌︎ |
@@ -45,6 +46,14 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `Step3VLForConditionalGeneration` | `Step3-VL` | ✅︎ | ❌︎ | ✅︎ |
 | `MiniCPMV` | `MiniCPMV2.5` | ✅︎ | ❌︎ | ❌︎ |
 | `MiniCPMV` | `MiniCPMV2.6`, `MiniCPMV4.0` | ✅︎ | ✅︎ | ❌︎ |
+
+For `Phi3VForCausalLM`, only the CLIP vision tower runs in the graph. The HD transform uses each image's actual layout outside the graph.
+For a processed image of size `336h × 336w`, the tower processes `1 + h*w` crops and the HD transform emits `144*h*w + 12*h + 157` tokens.
+For example, 336×672 and 672×336 both need three crops but produce 457 and 469 tokens respectively.
+
+When setting `encoder_cudagraph_token_budgets`, include common HD output lengths to limit padding.
+For example, adding 757 to `[512, 1024]` lets a single 672×672 image replay with five crop slots instead of six.
+Each additional budget costs capture time and graph memory.
 
 Audio encoders use the same manager and protocol:
 
