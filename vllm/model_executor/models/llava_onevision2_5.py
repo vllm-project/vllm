@@ -143,12 +143,9 @@ class LlavaOnevision2_5MultiModalDataParser(LlavaOnevision2MultiModalDataParser)
             return frames, metadata
 
         path = _validate_video_source(metadata[_CODEC_VIDEO_MARKER], self.model_config)
-        version = _codec_file_version(path)
-        if metadata.get(_CODEC_VERSION, version) != version:
-            raise ValueError(f"Codec video changed while preparing the request: {path}")
         return frames, {
             _CODEC_VIDEO_MARKER: path,
-            _CODEC_VERSION: version,
+            _CODEC_VERSION: _codec_file_version(path),
         }
 
 
