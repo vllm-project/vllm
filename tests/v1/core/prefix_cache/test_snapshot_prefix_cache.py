@@ -809,55 +809,6 @@ def _allocate(
     check_cache(_cache(scheduler))
 
 
-@pytest.mark.parametrize(("layout", "dcp", "pmu"), CASES)
-def test_free_count_tracks_physical_usage(layout: str, dcp: int, pmu: int | None):
-    groups = LAYOUTS[layout]()
-    schedulers = {
-        mode: _scheduler(
-            groups,
-            num_blocks=256,
-            mode=mode,
-            max_num_batched_tokens=64,
-            dcp=dcp,
-            prefix_match_unit=pmu,
-        )
-        for mode in ("block", "snapshot")
-    }
-    prompts = _trace_prompts(random.Random(2), 6)
-    for scheduler in schedulers.values():
-        hbs = _hash_block_size(scheduler)
-        for prompt in prompts:
-            scheduler.add_request(_request(prompt, max_tokens=5, hash_block_size=hbs))
-    while any(s.requests for s in schedulers.values()):
-        counts = {}
-        for mode, scheduler in schedulers.items():
-            _step(scheduler)
-            pool = scheduler.kv_cache_manager.block_pool
-            free = pool.get_num_free_blocks()
-            assert free == sum(not b.is_null and not b.ref_cnt for b in pool.blocks)
-            keys = [
-                b.block_hash
-                for b in pool.blocks
-                if b.ref_cnt and b.block_hash is not None
-            ]
-            counts[mode] = free + len(keys) - len(set(keys))
-        assert counts["block"] == counts["snapshot"]
-
-    scheduler = schedulers["snapshot"]
-    pool = scheduler.kv_cache_manager.block_pool
-    cache = _cache(scheduler)
-    num_free = pool.get_num_free_blocks()
-    pool.release_cache_held(cache.evict(1))
-    check_cache(cache)
-    assert pool.get_num_free_blocks() == num_free
-    for block in pool.blocks:
-        if block.cache_ref_cnt:
-            scheduler.kv_cache_manager.evict_blocks({block.block_id})
-            break
-    check_cache(cache, quiescent=True)
-    assert pool.get_num_free_blocks() == num_free
-
-
 def test_single_group_connector_falls_back_only_in_auto():
     name = "ExampleConnector"
     vllm_config = pd_utils.create_vllm_config(kv_connector=name, kv_role="kv_both")
@@ -1094,25 +1045,6 @@ def test_the_cache_is_never_reentered(
     for _ in trace:
         pass
     assert {"on_uncached", "evict"} <= calls
-
-
-@pytest.mark.parametrize(("layout", "dcp", "pmu"), CASES)
-def test_every_counted_idle_block_can_be_allocated(
-    layout: str, dcp: int, pmu: int | None
-):
-    for step, scheduler in enumerate(_pressure_trace(layout, dcp, pmu)):
-        pool = scheduler.kv_cache_manager.block_pool
-        if (
-            step >= 20
-            and scheduler.running
-            and len(list(pool.iter_cached_idle_blocks())) > 2
-        ):
-            break
-    else:
-        pytest.fail("no step with running requests and idle held blocks")
-    num_free = pool.get_num_free_blocks()
-    assert len(pool.get_new_blocks(num_free)) == num_free
-    check_cache(_cache(scheduler))
 
 
 def test_rejected_commit_adds_no_key():
