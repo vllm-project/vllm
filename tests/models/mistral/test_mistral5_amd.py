@@ -211,7 +211,39 @@ def test_mtp_embeddings_are_resolved_before_rank_local_projection(tp_size, preco
     draft = Mistral5MTP.__new__(Mistral5MTP)
     torch.nn.Module.__init__(draft)
     draft.model = RankLocalModel()
+    draft._draft_embeds = torch.empty_like(embeds)
     result = draft(input_ids, torch.arange(2), hidden, embeds if precomputed else None)
     expected_events = [] if precomputed else ["embedding collective"]
     assert events == [*expected_events, "compiled projection"]
     torch.testing.assert_close(result, hidden[:, -(16 // tp_size) :])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU graph")
+def test_text_only_mtp_graph_replay_reads_updated_embeddings():
+    class GraphModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.graph = torch.cuda.CUDAGraph()
+            self.output = None
+
+        def embed_input_ids(self, ids):
+            return ids.float().unsqueeze(1).expand(-1, 8).contiguous()
+
+        def forward(self, hidden_states, inputs_embeds):
+            if self.output is None:
+                with torch.cuda.graph(self.graph):
+                    self.output = hidden_states + inputs_embeds
+            self.graph.replay()
+            return self.output
+
+    draft = Mistral5MTP.__new__(Mistral5MTP)
+    torch.nn.Module.__init__(draft)
+    draft.model = GraphModel()
+    draft._draft_embeds = torch.empty((4, 8), device="cuda")
+    hidden = torch.ones((2, 8), device="cuda")
+    positions = torch.arange(2, device="cuda")
+    for ids in ([2, 3], [7, 11]):
+        input_ids = torch.tensor(ids, device="cuda")
+        out = draft(input_ids, positions, hidden)
+        expected = hidden + input_ids[:, None]
+        torch.testing.assert_close(out, expected)

@@ -919,6 +919,7 @@ def make_moe_config(config: Config, vllm_config: VllmConfig) -> FusedMoEConfig:
         ),
         activation_situ_beta=config.activation_situ_beta,
         activation_situ_linear_beta=config.activation_situ_linear_beta,
+        activation_clamped_relu2_limit=config.activation_clamped_relu2_limit,
         swiglu_limit=config.swiglu_limit,
         swiglu_alpha=config.swiglu_alpha,
         swiglu_beta=config.swiglu_beta,

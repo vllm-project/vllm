@@ -1012,20 +1012,18 @@ def test_mistral5_quantization_config(make_params: Any, mxfp8_linears: bool):
         adapt_config_dict(unpacked, defaults={})
 
 
-@pytest.mark.parametrize("rocm", [False, True])
 @pytest.mark.parametrize(
     ("make_params", "mxfp8_linears"),
     [(_mistral5_nano_params, True), (_mistral5_flash_params, False)],
 )
 def test_mistral5_published_checkpoint_quantization(
-    monkeypatch: pytest.MonkeyPatch, rocm: bool, make_params: Any, mxfp8_linears: bool
+    monkeypatch: pytest.MonkeyPatch, make_params: Any, mxfp8_linears: bool
 ):
     from vllm.transformers_utils import config as config_mod
 
     params = make_params()
     params["dtype"] = "bfloat16"
     params["max_position_embeddings"] = params["max_seq_len"]
-    monkeypatch.setattr(current_platform, "is_rocm", lambda: rocm)
     monkeypatch.setattr(
         config_mod, "_download_mistral_config_file", lambda *_args: params
     )

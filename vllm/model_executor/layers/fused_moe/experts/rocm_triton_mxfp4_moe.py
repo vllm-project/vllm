@@ -30,7 +30,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["NUM_ROUTES"])
 def _expert_gemm(
     A,
     A_SCALE,

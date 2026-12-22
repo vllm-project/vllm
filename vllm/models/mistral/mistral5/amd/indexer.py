@@ -380,7 +380,7 @@ def _bf16_indexer_logits(
     TILE: tl.constexpr,
     SPLITS: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     token = token_start + row
     req = tl.load(requests + token)
     if req < 0:

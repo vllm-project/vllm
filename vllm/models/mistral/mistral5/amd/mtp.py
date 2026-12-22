@@ -346,6 +346,18 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
             vllm_config.model_config = target_model_config
             vllm_config.quant_config = target_quant_config
 
+        cudagraph_mode = vllm_config.compilation_config.cudagraph_mode
+        if cudagraph_mode is not None and cudagraph_mode.has_piecewise_cudagraphs():
+            # Piecewise graph replay reads the embedding from its capture address.
+            self._draft_embeds = torch.empty(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                draft_hf_config.hidden_size,
+                dtype=target_model_config.dtype,
+                device=current_platform.device_type,
+            )
+        else:
+            self._draft_embeds = None
+
         # Unquantized placeholder replaced by `load_eagle_model` with target lm_head.
         self.lm_head = ParallelLMHead(
             draft_hf_config.vocab_size,
@@ -383,11 +395,14 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
         hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        # TP shards of the input projection can discard the entire embedding
-        # tensor. Keep the vocabulary embedding all-reduce outside the compiled
-        # model so a rank cannot eliminate it as dead code while others call it.
         if inputs_embeds is None:
+            # Keep the embedding all-reduce outside the compiled model: some TP
+            # ranks don't consume the embeddings in the input projection.
             inputs_embeds = self.embed_input_ids(input_ids)
+            if self._draft_embeds is not None:
+                embeds = self._draft_embeds[: inputs_embeds.shape[0]]
+                embeds.copy_(inputs_embeds)
+                inputs_embeds = embeds
         return self.model(hidden_states, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:

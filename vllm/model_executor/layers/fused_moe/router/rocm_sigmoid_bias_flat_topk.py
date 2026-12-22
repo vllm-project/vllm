@@ -75,7 +75,12 @@ def _sigmoid_bias_flat_topk_kernel(
     # NaN logits (e.g. padded CUDA-graph rows) must not win selection: like
     # AITER's '>'-based scan, treat them as score 0.
     s = tl.where(s == s, s, 0.0)
-    sc = x + b if BIAS_ON_LOGITS else s + b
+    if BIAS_ON_LOGITS:
+        sc = x + b
+        # Keep NaNs behind finite experts in both the max and packed-key paths.
+        sc = tl.where(sc == sc, sc, float("-inf"))
+    else:
+        sc = s + b
     is_padding = tl.load(is_padding_ptr + pid) if HAS_PADDING else False
 
     w_row = topk_weights_ptr + pid.to(tl.int64) * stride_wm

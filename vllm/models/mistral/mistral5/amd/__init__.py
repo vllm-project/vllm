@@ -8,14 +8,11 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 
-def verify_device(vllm_config: "VllmConfig | None" = None) -> None:
+def verify_device(vllm_config: "VllmConfig") -> None:
     from vllm.platforms.rocm import on_gfx950
 
     if not on_gfx950():
         raise NotImplementedError("Mistral 5 on ROCm requires gfx950.")
-    if vllm_config is None:
-        return
-
     parallel = vllm_config.parallel_config
     if parallel.pipeline_parallel_size > 1:
         # Shared DSA indices live in a stage-local buffer.

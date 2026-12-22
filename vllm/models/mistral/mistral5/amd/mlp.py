@@ -12,14 +12,9 @@ from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelL
 from vllm.model_executor.layers.quantization import QuantizationConfig
 
 
-def clamped_relu2(
-    x: torch.Tensor, clamp_scale: float, *, round_clamp: bool = False
-) -> torch.Tensor:
+def clamped_relu2(x: torch.Tensor, clamp_scale: float) -> torch.Tensor:
     """Apply the tanh clamp, then ReLU squared (not a hard clamp or gated op)."""
     clamped = clamp_scale * torch.tanh(x.float() / clamp_scale)
-    if round_clamp:
-        # Routed experts have a BF16 rounding point before the square.
-        clamped = clamped.to(x.dtype).float()
     return clamped.relu().square().to(x.dtype)
 
 

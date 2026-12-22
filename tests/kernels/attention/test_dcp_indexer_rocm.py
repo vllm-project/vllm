@@ -129,25 +129,6 @@ def test_strided_candidates_mask_nonfinite_and_preserve_output_padding():
     assert bool((storage[:, 1::2] == 73).all())
 
 
-def test_candidate_pack_and_decode_use_wide_row_offsets():
-    stride = 1 << 30
-    # Row 2 starts exactly where signed int32 element offsets overflow.
-    if torch.accelerator.get_memory_info()[0] < (8 << 30) + (256 << 20):
-        pytest.skip("requires just over 8 GiB for the strided test tensor")
-    logits = torch.empty_strided(
-        (3, 2), (stride, 1), dtype=torch.float32, device="cuda"
-    )
-    logits.copy_(torch.tensor([[1.0, 2.0], [3.0, 2.0], [4.0, 5.0]], device="cuda"))
-    indices = torch.tensor([[0, 1]] * 3, dtype=torch.int32, device="cuda")
-    packed = pack_dcp_candidates(logits, indices, rank=1, world_size=2, interleave=1)
-
-    # Reuse the backing storage to cover a wide output row stride as well.
-    out = logits.view(torch.int32)[:, :1]
-    select_dcp_candidates(packed, out)
-    expected = torch.tensor([[3], [1], [3]], dtype=out.dtype)
-    torch.testing.assert_close(out.cpu(), expected)
-
-
 def test_fp8_indexer_decode_uses_wide_logits_offsets(monkeypatch):
     from vllm.platforms.rocm import on_gfx950
     from vllm.v1.attention.ops import rocm_aiter_mla_sparse

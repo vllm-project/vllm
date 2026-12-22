@@ -75,12 +75,15 @@ def sigmoid_bias_routing(
         keys = scores
     elif bias_space == "logit":
         keys = logits + router_biases.float()
+        keys = torch.where(keys.isnan(), -torch.inf, keys)
+        scores = torch.where(scores.isnan(), 0.0, scores)
     else:
         keys = scores + router_biases.float()
     # Match the checkpoint router's lower-expert-ID tie break.
     ids = torch.argsort(keys, dim=-1, descending=True, stable=True)[:, :topk]
     weights = scores.gather(-1, ids)
-    weights = weights / weights.sum(dim=-1, keepdim=True) * routed_scale
+    weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+    weights = weights * routed_scale
     ids = ids.to(torch.int32)
     if is_padding is not None:
         weights = weights.masked_fill(is_padding[:, None], 0.0)
@@ -107,8 +110,6 @@ class MistralLatentMoE(nn.Module):
         latent_size = config.moe_latent_size
         num_experts = config.n_routed_experts
         clamp_scale = config.activation_tanh_clamp_scale
-        self.latent_size = latent_size
-        self.hidden_size = hidden_size
 
         self.shortcut_wide_residual = (
             WideResidualReadout(config.num_residual_streams)

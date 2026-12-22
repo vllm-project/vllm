@@ -7,7 +7,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.kernels.moe.modular_kernel_tools import common as moe_tools
 from tests.kernels.moe.utils import make_dummy_moe_config
+from vllm.config import VllmConfig
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
     RocmTritonMxfp4Mxfp8Experts,
@@ -117,16 +119,34 @@ def test_mxfp4_kernel_creation_runs_standard_validation(mock_gfx950):
         make_mxfp4_moe_kernel(quant, moe, RocmTritonMxfp4Mxfp8Experts, BACKEND)
 
 
-@pytest.mark.parametrize("round_clamp", [False, True])
-def test_tanh_clamped_squared_relu(round_clamp):
+def test_modular_harness_propagates_clamp_limit(monkeypatch):
+    moe = _clamped_moe_config()
+    monkeypatch.setattr(moe_tools, "get_tensor_model_parallel_world_size", lambda: 1)
+    group = SimpleNamespace(world_size=1)
+    monkeypatch.setattr(moe_tools, "get_pcp_group", lambda: group)
+    monkeypatch.setattr(moe_tools, "get_dp_group", lambda: group)
+    config = moe_tools.Config(
+        Ms=4,
+        K=96,
+        N=96,
+        E=4,
+        topks=2,
+        dtype=torch.bfloat16,
+        quant_config=None,
+        prepare_finalize_type=moe_tools.mk.FusedMoEPrepareAndFinalizeModular,
+        fused_experts_type=RocmTritonMxfp4Mxfp8Experts,
+        world_size=1,
+        activation=moe.activation,
+    )
+    moe_config = moe_tools.make_moe_config(config, VllmConfig())
+    assert moe_config.activation_clamped_relu2_limit == 16.0
+
+
+def test_tanh_clamped_squared_relu():
     x = torch.linspace(-48, 48, 257).bfloat16()
     clamped = 16.0 * torch.tanh(x.float() / 16.0)
-    if round_clamp:
-        clamped = clamped.bfloat16()
     expected = clamped.clamp_min(0).square().bfloat16()
-    torch.testing.assert_close(
-        clamped_relu2(x, 16.0, round_clamp=round_clamp), expected
-    )
+    torch.testing.assert_close(clamped_relu2(x, 16.0), expected)
     assert clamped_relu2(x, 16.0)[-1] < 16**2
     assert clamped_relu2(x, 16.0)[0] == 0
 
@@ -161,6 +181,24 @@ def test_router_bias_selects_but_does_not_weight(bias_space, device):
     torch.testing.assert_close(weights[:2], 2.5 * scores / scores.sum(-1, keepdim=True))
     assert ids[-1].tolist() == [-1, -1]
     assert weights[-1].tolist() == [0.0, 0.0]
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_logit_bias_router_nan_does_not_win_tie(device):
+    if device == "cuda" and not current_platform.is_rocm():
+        pytest.skip("requires ROCm")
+    logits = torch.tensor([[float("nan"), 1.0, 1.0, 1.0]], device=device)
+    weights, ids = sigmoid_bias_routing(
+        logits,
+        logits,
+        2,
+        True,
+        router_biases=torch.zeros(4, device=logits.device),
+        bias_space="logit",
+        routed_scale=1.0,
+    )
+    assert ids.tolist() == [[1, 2]]
+    torch.testing.assert_close(weights, torch.full_like(weights, 0.5))
 
 
 @pytest.mark.parametrize("tp", [2, 4])
