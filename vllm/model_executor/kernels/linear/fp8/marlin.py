@@ -32,6 +32,8 @@ class MarlinFp8LinearKernel(Fp8LinearKernel):
     Leverages the Marlin kernel for fast weight-only FP8 quantization.
     """
 
+    backend = "marlin"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None

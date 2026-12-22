@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""What the layer math in `specialized_decode/reference.py` is supposed to be,
-checked against properties rather than against a second implementation.
+"""Check the format encodings and layer math in `specialized_decode/reference.py`
+against their definitions and properties.
 
 The reference needs checking too, but not against other code. Comparing it to
 a kernel is circular, since the kernel is what it exists to measure, and
@@ -47,6 +47,16 @@ def _close(got: torch.Tensor, want: torch.Tensor, scale: float = 1.0) -> None:
         f"off by up to {(off / ulps).max().item():.1f} units of "
         f"{torch.finfo(F64).eps:.3e} x the value, at {off.argmax().item()}"
     )
+
+
+# ---------------------------------------------------------------- formats
+def test_e8m0_decodes_all_scale_bytes() -> None:
+    codes = torch.arange(256, dtype=torch.uint8)
+    expected = torch.tensor(
+        [math.ldexp(1.0, exponent) for exponent in range(-127, 128)] + [math.nan],
+        dtype=F64,
+    )
+    torch.testing.assert_close(R.e8m0(codes), expected, rtol=0, atol=0, equal_nan=True)
 
 
 # ---------------------------------------------------------------- reductions

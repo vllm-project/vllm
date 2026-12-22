@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import functools
 import json
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import MISSING, asdict, dataclass, fields, is_dataclass
@@ -2279,6 +2280,19 @@ class EngineArgs:
         )
         return SpeculativeConfig(**self.speculative_config)
 
+    def _resolve_visible_device_ids(self) -> list[int] | None:
+        """Positions of --device-ids in the device-control env var, if known."""
+        if not self.device_ids:
+            return None
+        visible_ids = current_platform.get_visible_device_ids()
+        if not visible_ids:
+            return None
+        if all(i in visible_ids for i in self.device_ids):
+            return [visible_ids.index(cast(str, i)) for i in self.device_ids]
+        if all(isinstance(i, int) for i in self.device_ids):
+            return cast(list[int], self.device_ids)
+        return None
+
     def _resolve_device_ids(self) -> list[int] | None:
         if not self.device_ids:
             return None
@@ -2291,6 +2305,17 @@ class EngineArgs:
         if len(set(ids)) != len(ids):
             raise ValueError(f"--device-ids must not contain duplicates: {ids}")
         if all(isinstance(i, str) for i in ids):
+            env_var = current_platform.device_control_env_var
+            if (
+                any(cast(str, i).startswith("MIG-") for i in ids)
+                and not os.environ.get(env_var)
+                and current_platform.device_count() > 1
+            ):
+                # The slot of a MIG device does not tell which GPU it is on.
+                raise ValueError(
+                    f"Set {env_var} to select MIG devices by UUID on a machine "
+                    "with several GPUs."
+                )
             physical_ids = [
                 current_platform.device_control_id_to_physical_device_id(i)
                 for i in cast(list[str], ids)
@@ -2306,8 +2331,9 @@ class EngineArgs:
         else:
             raise ValueError("--device-ids must not mix integer IDs and UUIDs")
 
-        # Different UUID prefixes can identify the same physical GPU.
-        if len(set(physical_ids)) != len(physical_ids):
+        # ROCm UUID prefixes can alias one GPU. CUDA MIG slices can
+        # legitimately share a physical ID.
+        if current_platform.is_rocm() and len(set(physical_ids)) != len(physical_ids):
             raise ValueError(
                 f"--device-ids resolve to duplicates: {ids} -> {physical_ids}"
             )
@@ -2760,6 +2786,7 @@ class EngineArgs:
             _api_process_count=self._api_process_count,
             _api_process_rank=self._api_process_rank,
             assigned_physical_gpu_ids=self._resolve_device_ids(),
+            assigned_visible_device_ids=self._resolve_visible_device_ids(),
             enable_fault_tolerance=self.enable_fault_tolerance,
             fault_tolerance_config=self.fault_tolerance_config,
             numa_bind=self.numa_bind,
