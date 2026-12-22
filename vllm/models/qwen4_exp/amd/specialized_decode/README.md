@@ -36,10 +36,10 @@ VLLM_ROCM_USE_AITER=1 vllm serve <Qwen4-35B-A3B> --monokernel \
   [--quantization mxfp4 --quantization-config '{"linear":{"weight":null,"activation":null}}']
 ```
 
-A step serves at most 16 rows (`MAX_ROWS` in `runtime.py`): 16 requests without MTP, 4 with
+A step serves at most 16 rows (`MAX_ROWS` in `runtime/mono.py`): 16 requests without MTP, 4 with
 3 draft tokens. At 32 rows (8 requests under MTP3) the stock path measured faster.
 
-Unsupported deployments fail at startup and list every reason (`runtime.unsupported`):
+Unsupported deployments fail at startup and list every reason (`runtime.mono.unsupported`):
 
 - TP/PP/DP > 1, EP, sequence-parallel HC;
 - ReplaySSM;
@@ -52,7 +52,7 @@ Unsupported deployments fail at startup and list every reason (`runtime.unsuppor
 ## Layout
 
 ```text
-runtime.py   refusals, weight views, launch plan, the planned step's forward
+runtime/mono.py  refusals, weight views, launch plan, the planned step's forward
 mono/
   config.py  Qwen4-35B geometry, MonoBuild (the build key of a launch)
   layout.py  compile-time geometry, pointer-table slots, scratch mailbox layout
