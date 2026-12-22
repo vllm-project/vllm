@@ -255,11 +255,23 @@ class Qwen4ExpDecoderLayer(nn.Module):
         else:
             raise ValueError(f"Invalid layer_type {layer_type}")
 
-        self.mlp = Qwen4ExpSparseMoeBlock(
-            vllm_config=vllm_config,
-            prefix=f"{prefix}.mlp",
-            reduce_results=not self.use_hc_sequence_parallel,
-        )
+        if int(getattr(config, "num_experts", 0) or 0) > 1:
+            self.mlp = Qwen4ExpSparseMoeBlock(
+                vllm_config=vllm_config,
+                prefix=f"{prefix}.mlp",
+                reduce_results=not self.use_hc_sequence_parallel,
+            )
+        else:
+            # Dense Qwen4: plain SwiGLU MLP (gate/up/down projections).
+            from vllm.model_executor.models.qwen3 import Qwen3MLP
+
+            self.mlp = Qwen3MLP(
+                hidden_size=config.hidden_size,
+                intermediate_size=config.intermediate_size,
+                hidden_act=getattr(config, "hidden_act", "silu"),
+                quant_config=quant_config,
+                prefix=f"{prefix}.mlp",
+            )
 
         hc_config = HyperConnectionConfig(
             hc_count=config.hc_count,
@@ -340,7 +352,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, attn_out, injection
         )
-        if self.use_sequence_parallel:
+        if self.use_sequence_parallel and isinstance(
+            self.mlp, Qwen4ExpSparseMoeBlock
+        ):
             # MoE consumes local tokens and returns complete local outputs.
             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
         else:
@@ -348,12 +362,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 block_input = sp_all_gather(block_input)[: positions.shape[-1]]
             mlp_out = self.mlp(block_input)
             if self.use_hc_sequence_parallel:
-                assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
-                reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
-                # Only sum partial outputs. Reduced outputs already include all ranks.
-                mlp_out = (
-                    sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
-                )
+                if isinstance(self.mlp, Qwen4ExpSparseMoeBlock):
+                    reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
+                    # Only sum partial outputs. Reduced outputs already include all ranks.
+                    mlp_out = (
+                        sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
+                    )
+                else:
+                    # Dense parallel MLP returns replicated full-token outputs in
+                    # HC sequence-parallel mode; re-shard the token axis.
+                    mlp_out = sp_shard(mlp_out)
         if captured_aux is not None:
             return hidden_states, mlp_out, injection, captured_aux
         return hidden_states, mlp_out, injection
