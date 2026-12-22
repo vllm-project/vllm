@@ -72,7 +72,6 @@ def test_settings_outside_kv_keep_identity(kwargs):
     "kwargs",
     [
         {"cache_dtype": "fp8"},
-        {"cache_dtype": "fp8", "kv_cache_dtype_skip_layers": ["0"]},
         {"model_kwargs": {"dtype": "float32"}},
         {"model_kwargs": {"max_model_len": 1024}},
         {"model_kwargs": {"quantization": "fp8_per_tensor"}},
@@ -85,6 +84,11 @@ def test_settings_outside_kv_keep_identity(kwargs):
 )
 def test_settings_that_change_kv_change_identity(kwargs):
     assert _identity(**kwargs) != _identity()
+
+
+def test_kv_cache_dtype_skip_layers_change_identity():
+    fp8 = _identity(cache_dtype="fp8")
+    assert _identity(cache_dtype="fp8", kv_cache_dtype_skip_layers=["0"]) != fp8
 
 
 def test_kv_roles_keep_multimodal_identity():
