@@ -1841,6 +1841,11 @@ def test_knowline_prompt_matches_the_checkpoint(knowline_tokenizer):
             "Two days ago, and it was a gift.\n\nEvaluate",
         ),
         ("m.role != 'user'", "[user]-\n  role: system"),
+        (
+            "m.role not in ['user', 'assistant'] or "
+            "(not loop.first and m.role == messages[loop.index0 - 1].role)",
+            "[user]-\n  role: system",
+        ),
     ],
 )
 def test_knowline_template_fallback(knowline_tokenizer, condition, expected):
@@ -1857,6 +1862,25 @@ def test_knowline_template_fallback(knowline_tokenizer, condition, expected):
         text = knowline_tokenizer.decode(ids)
         assert expected in text and text.endswith("<assistant>Answer:")
         assert text.count("Question: Answer using the options below.") == count
+
+
+def test_knowline_template_fallback_merges_earlier_user_turns(knowline_tokenizer):
+    template = (
+        "{% for m in messages %}"
+        "{% if not loop.first and m.role == messages[loop.index0 - 1].role %}"
+        "{{ raise_exception('consecutive roles') }}{% endif %}"
+        "[{{ m.role }}]{{ m.content }}\n{% endfor %}<assistant>"
+    )
+    chat = [
+        {"role": "user", "content": "first"},
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "reply"},
+    ]
+    q = knowline_question("noul")
+    [ids] = render_knowline(knowline_tokenizer, chat, [q], 0, chat_template=template)
+    text = knowline_tokenizer.decode(ids)
+    assert "[user]first\n\nsecond\n[assistant]reply\n[user]Evaluate" in text
+    assert text.endswith("<assistant>Answer:")
 
 
 def test_knowline_reads_twice_at_the_shared_state_bound(knowline_tokenizer):
