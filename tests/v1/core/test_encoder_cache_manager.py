@@ -687,24 +687,16 @@ def test_uncommitted_eviction_preserves_reusable_output():
     assert any(isinstance(event, ECRemoved) for event in manager.take_events())
 
 
-def test_preempted_load_rollback_preserves_other_request_reference():
-    """Only an unshared pending target may release its reserved capacity."""
+def test_load_rollback_preserves_other_request_reference():
+    """An allocation shared with another request cannot be rolled back."""
     manager = EncoderCacheManager(4, enable_events=True)
     owner = _store_cache_request("owner", "shared-image", 4)
     sharer = _store_cache_request("sharer", "shared-image", 4)
     manager.allocate(owner, 0)
     assert manager.check_and_update_cache(sharer, 0)
-    cancelled = []
-
-    def cancel(identifier):
-        cancelled.append(identifier)
-        return True
-
-    manager.rollback_pending_loads(owner, cancel)
-    assert cancelled == []
+    assert not manager.try_rollback_allocations(owner, [0])
     assert manager.get_cached_num_encoder_embeds(sharer, 0) == 4
     manager.free(sharer)
-    manager.rollback_pending_loads(owner, cancel)
-    assert cancelled == ["shared-image"]
+    assert manager.try_rollback_allocations(owner, [0])
     assert manager.num_free_slots == manager.num_freeable_slots == 4
     assert manager.get_cached_num_encoder_embeds(owner, 0) is None

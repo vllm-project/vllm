@@ -612,6 +612,44 @@ def test_store_loads_capacity_prefix_then_retries_deferred_picture(
     assert manager.num_freeable_slots == 16
 
 
+@pytest.mark.parametrize("cancel_owner", [False, True])
+@pytest.mark.parametrize("hit", [False, True])
+def test_shared_store_load_survives_one_request_cancellation(
+    store_admission_scheduler, cancel_owner, hit
+):
+    """One reservation covers both waiters and remains safe across cancellation."""
+    from vllm.v1.outputs import ECConnectorOutput
+
+    scheduler, manager = store_admission_scheduler
+    owner = _store_request("owner", {"a": SPEC})
+    sharer = _store_request("sharer", {"a": SPEC})
+    assert not scheduler.ensure_cache_available(owner, 0)
+    loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
+    assert len(loads) == 1
+    assert not scheduler.ensure_cache_available(sharer, 0)
+    assert not scheduler.build_connector_meta(_empty_store_step()).store_loads
+    assert manager.num_free_slots == 14  # Not charged twice.
+    assert manager.get_cached_num_encoder_embeds(sharer, 0) is None
+    cancelled, survivor = (owner, sharer) if cancel_owner else (sharer, owner)
+    scheduler.request_finished(cancelled)
+    manager.free(cancelled)
+    assert manager.num_freeable_slots == 14
+    scheduler.update_connector_output(
+        ECConnectorOutput(
+            ec_connector_worker_meta=ECMooncakeWorkerMetadata(
+                store_read_results={} if hit else dict.fromkeys(loads, False),
+                store_copy_done=set(loads) if hit else set(),
+            )
+        )
+    )
+    assert scheduler.ensure_cache_available(survivor, 0)
+    assert manager.get_cached_num_encoder_embeds(survivor, 0) == (2 if hit else None)
+    assert not manager.get_cached_input_ids(cancelled)
+    scheduler.request_finished(survivor)
+    manager.free(survivor)
+    assert manager.num_freeable_slots == 16
+
+
 @pytest.mark.parametrize("result", [0, -1700, -800])
 @pytest.mark.parametrize("partial", [False, True])
 def test_shared_put_pool_keeps_bytes_until_both_readers_finish(result, partial):

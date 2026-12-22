@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -120,9 +120,7 @@ class EncoderCacheManager:
     def _has_other_references(self, request: Request, mm_hash: str) -> bool:
         return any(req_id != request.request_id for req_id in self.cached[mm_hash])
 
-    def try_rollback_allocations(
-        self, request: Request, input_ids: list[int], *, invalidate: bool = True
-    ) -> bool:
+    def try_rollback_allocations(self, request: Request, input_ids: list[int]) -> bool:
         """Undo unexecuted allocations if no other request depends on them."""
         cancelled = dict.fromkeys(request.mm_features[i].identifier for i in input_ids)
         if any(self._has_other_references(request, mm_hash) for mm_hash in cancelled):
@@ -137,28 +135,11 @@ class EncoderCacheManager:
             del self.num_embeds_by_hash[mm_hash]
             self._pending.discard(mm_hash)
             # Also invalidate any connector state created by the allocation.
-            if invalidate and mm_hash not in self.freed:
+            if mm_hash not in self.freed:
                 self.freed.append(mm_hash)
 
         self._discard_events(ECStored, cancelled.keys())
         return True
-
-    def rollback_pending_loads(
-        self, request: Request, cancel_pending_load: Callable[[str], bool]
-    ) -> None:
-        """Cancel this step's connector loads that have no surviving references."""
-        cancelled = []
-        for input_id in self.get_cached_input_ids(request):
-            mm_hash = request.mm_features[input_id].identifier
-            if not self._has_other_references(request, mm_hash) and cancel_pending_load(
-                mm_hash
-            ):
-                cancelled.append(input_id)
-        if cancelled:
-            rolled_back = self.try_rollback_allocations(
-                request, cancelled, invalidate=False
-            )
-            assert rolled_back
 
     def _discard_events(
         self, event_type: type[ECStored] | type[ECRemoved], hashes: Collection[str]
