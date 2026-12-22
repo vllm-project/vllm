@@ -437,7 +437,8 @@ def test_weight_cache_daemon_builds_a_drafter_under_the_draft_prefix(
     server.device_index = server.global_rank = 0
     server.world_size = server.tp_size = server.pp_size = 1
     server.distributed_init_method = "unused"
-    server.serves_model, server.warmup_caches = True, []
+    server.serves_model = True
+    server.model_share = SimpleNamespace(pull_before_load=lambda: None)
     server.vllm_config, server.is_draft = None, is_draft
     server.role = "draft" if is_draft else "target"
     server.get_model = lambda: matching_name("lm_head")
