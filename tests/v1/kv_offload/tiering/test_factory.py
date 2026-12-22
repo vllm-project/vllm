@@ -138,26 +138,27 @@ def test_register_new_tier_type(tier_type):
     assert tier.cache_hit_source is CacheHitSource.HOST
 
 
-class _EventsTier(ExampleSecondaryTierManager):
-    """Example tier that passes `enable_kv_events` to the base class."""
+class _BaseOnlyTier(ExampleSecondaryTierManager):
+    """Base-only double: `__init__` runs the base class and skips the Example tier."""
 
     def __init__(self, **kwargs):
         SecondaryTierManager.__init__(self, **kwargs)
 
 
-def test_events_require_global_kv_events_flag():
+@pytest.mark.parametrize("global_flag, events", [(False, None), (True, [])])
+def test_events_require_global_kv_events_flag(global_flag, events):
     """Tier-level opt-in alone is not enough; the global flag gates events."""
     parent_ctx, offloading_spec = _make_mock_args()
     offloading_spec.kv_events_config = OffloadingKVEventsConfig(
-        enable_kv_cache_events=False, self_describing_kv_events=False
+        enable_kv_cache_events=global_flag, self_describing_kv_events=False
     )
-    SecondaryTierFactory._registry["events"] = lambda: _EventsTier
+    SecondaryTierFactory._registry["base_only"] = lambda: _BaseOnlyTier
 
     tier = SecondaryTierFactory.create_secondary_tier(
-        {"type": "events", "enable_kv_events": True}, parent_ctx, offloading_spec
+        {"type": "base_only", "enable_kv_events": True}, parent_ctx, offloading_spec
     )
 
-    assert tier.events is None
+    assert tier.events == events
 
 
 # ---------------------------------------------------------------------------

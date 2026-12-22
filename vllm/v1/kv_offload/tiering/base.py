@@ -347,7 +347,7 @@ class SecondaryTierManager(ABC):
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         enable_kv_events: bool = False,
-        locality: Locality | None = None,
+        locality: Locality | str | None = None,
     ) -> None:
         """Args:
         offloading_spec: Offloading configuration.
@@ -371,7 +371,7 @@ class SecondaryTierManager(ABC):
         )
         self._block_size_bytes: int = self._primary_kv_view.strides[0]
         self.tier_type = tier_type
-        self.locality = locality
+        self.locality = Locality(locality) if locality is not None else None
         if enable_kv_events:
             assert self.medium is not None
             self.events = []
@@ -494,9 +494,10 @@ class SecondaryTierManager(ABC):
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         """Take KV events for storage state owned by this tier."""
-        if self.events is not None:
-            yield from self.events
-            self.events.clear()
+        if self.events is None:
+            return ()
+        events, self.events = self.events, []
+        return events
 
     def _add_stored_event(
         self,

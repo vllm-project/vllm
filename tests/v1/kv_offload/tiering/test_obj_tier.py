@@ -420,6 +420,12 @@ def lookup_and_wait(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("locality", ["local", ""])
+def test_invalid_locality_raises_at_construction(locality, make_tier):
+    with pytest.raises(ValueError, match="Locality"):
+        make_tier(locality=locality)
+
+
 @pytest.mark.parametrize("async_init", [False, True])
 def test_failed_descriptor_setup_releases_primary_registration(monkeypatch, async_init):
     from vllm.v1.kv_offload.tiering.obj import manager as obj_module

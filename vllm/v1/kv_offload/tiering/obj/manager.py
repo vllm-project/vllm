@@ -154,7 +154,7 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         prefix: str = "",
         io_threads: int = 4,
         enable_kv_events: bool = False,
-        locality: Locality | None = None,
+        locality: Locality | str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         client: str = "nixl-obj",

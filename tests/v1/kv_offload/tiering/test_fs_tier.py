@@ -391,6 +391,20 @@ def test_invalid_path_raises_at_construction():
         )
 
 
+@pytest.mark.parametrize("locality", ["local", ""])
+def test_invalid_locality_raises_at_construction(tmp_path, locality):
+    tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
+
+    with pytest.raises(ValueError, match="Locality"):
+        FileSystemTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(memoryview(tensor.numpy())),
+            tier_type="fs",
+            root_dir=str(tmp_path),
+            locality=locality,
+        )
+
+
 def test_factory_forwards_locality_to_fs_tier(tmp_path):
     tensor = _page_aligned_zero_tensor(4, _BLOCK_ELEMENTS)
     tier = SecondaryTierFactory.create_secondary_tier(
