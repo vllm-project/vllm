@@ -40,7 +40,7 @@ mark_present()).
 import queue
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
@@ -58,14 +58,18 @@ class LookupPhase(Enum):
     RESOLVED = auto()  # A final verdict has been applied to the state.
 
 
+class LookupHit:
+    """A positive probe with tier-specific data valid for this generation."""
+
+    __slots__ = ()
+
+
 @dataclass(slots=True)
 class LookupState:
     generation: int
     phase: LookupPhase = LookupPhase.PENDING
-    # None while pending/in flight; True if the key is known to exist (a probe
-    # found it, or this instance stored it); False if absent or explicitly
-    # marked missing after a failed load.
-    result: bool | None = None
+    # A local store replaces any probe-specific location with True.
+    result: bool | LookupHit | None = None
     request_ids: set[str] = field(default_factory=set)  # requests asking for the lookup
 
 
@@ -115,7 +119,7 @@ class AsyncLookupManager(ABC):
         # Each item is a list of (key, generation) pairs and the parallel hits.
         # SimpleQueue is explicitly thread-safe for one writer / one reader.
         self._pending_results: queue.SimpleQueue[
-            tuple[list[tuple[OffloadKey, int]], list[bool]]
+            tuple[list[tuple[OffloadKey, int]], Sequence[bool | LookupHit]]
         ] = queue.SimpleQueue()
         self._need_to_drain: bool = False
 
@@ -129,13 +133,13 @@ class AsyncLookupManager(ABC):
     @abstractmethod
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    ) -> Iterable[bool | LookupHit]:
         """Check whether a batch of blocks exist in this tier.
 
         Called from the worker thread — must be synchronous and must not
         touch the primary tier or scheduler state.
 
-        Returns a list parallel to keys: True if present, False if not.
+        Return True or a LookupHit for each present key, False for a miss.
         Any other length is a tier bug and fails the engine.
         """
         ...
@@ -165,7 +169,7 @@ class AsyncLookupManager(ABC):
             self._lookup_batch.append((key, req_context, state.generation))
         state.request_ids.add(req_id)
         self._req_keys.setdefault(req_id, set()).add(key)
-        return state.result
+        return True if isinstance(state.result, LookupHit) else state.result
 
     def flush(self) -> None:
         """Post this step's accumulated keys to the worker thread.
