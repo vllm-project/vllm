@@ -15,7 +15,7 @@ MODELS = [
         # <start_of_image> and <end_of_image> are image layout tokens, and
         # <start_of_turn>, <end_of_turn>, user and model are chat turn tokens.
         ignore_token_ids=[255999, 256000, 105, 106, 2364, 4368],
-        hf_ppl=14.923247337341309,
+        hf_ppl=15.069947242736816,
     ),
     GenerateModelInfo(
         "google/gemma-4-E2B-it",
@@ -23,7 +23,7 @@ MODELS = [
         # <|image> and <image|> are image layout tokens, and
         # <|turn>, <turn|>, user and model are chat turn tokens.
         ignore_token_ids=[255999, 258882, 105, 106, 2364, 4368],
-        hf_ppl=36.6115837097168,
+        hf_ppl=36.12159729003906,
     ),
 ]
 

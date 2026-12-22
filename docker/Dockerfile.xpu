@@ -26,18 +26,17 @@ COPY tools/build_rust.sh tools/build_rust.sh
 ENV CARGO_BUILD_JOBS=4
 
 # Build with a stable version so this target snapshot is keyed only by Rust
-# inputs. The child stage below relinks the crates that embed the exact version.
+# inputs. The child stage below stamps the exact version into the binary.
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0+docker.cache" bash tools/build_rust.sh
 
-# Relink with the exact Git-derived package version.
+# Stamp the exact Git-derived package version into the cached binary.
 FROM rust-build-cache AS rust-build
 
-RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
-    --mount=type=cache,target=/root/.cargo/git,sharing=locked \
-    --mount=type=bind,source=.git,target=.git \
-    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" bash tools/build_rust.sh
+RUN --mount=type=bind,source=.git,target=.git \
+    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" \
+    python3 tools/build_rust.py --stamp vllm/vllm-rs
 
 FROM ubuntu:24.04 AS vllm-base
 
@@ -178,7 +177,7 @@ FROM vllm-base AS ucx-nixl-build
 # Pinned for ze_ipc (openucx/ucx#11218).
 # TODO: switch to a UCX release tag (aligned with NIXL's UCX_REF) once it includes ze_ipc.
 ARG UCX_VERSION=90c8961021dcf72357e076845857d7a235e2bb88
-ARG NIXL_VERSION=v1.5.2
+ARG NIXL_VERSION=v1.6.0
 
 # Build-time only: compiler, autotools, and verbs dev headers
 RUN apt-get update -y && apt-get install -y --no-install-recommends \
@@ -218,7 +217,7 @@ ENV UV_COMPILE_BYTECODE=1
 
 # Must match the ucx-nixl-build stage above: ARG does not cross stages, so a stale
 # value here installs a meta package that disagrees with the wheel built there.
-ARG NIXL_VERSION=v1.5.2
+ARG NIXL_VERSION=v1.6.0
 
 # Copy compiled UCX runtime libraries and the pre-built NIXL wheel.
 # No compiler or autotools are installed in this stage.
