@@ -283,6 +283,28 @@ def test_hit_cut_short_inside_a_block_loads_the_shortest_key_holding_it(
     assert block_ids == [1, 2, 3]
 
 
+@pytest.mark.parametrize("prompt_end_mamba_held", [False, True])
+def test_prompt_end_mamba_state_preserves_earlier_sub_block_hit(prompt_end_mamba_held):
+    """Storing a Mamba state at the prompt end does not drop an earlier
+    sub-block hit backed by the full-attention block ending at the prompt
+    end."""
+    kv_cache_config = make_kv_cache_config(
+        16, mamba_enabled=True, enable_prefix_caching=True
+    )
+    kv_cache_config.cache_hit_alignment_tokens = 8
+    held = {(0, 16), (1, 8)}
+    if prompt_end_mamba_held:
+        held.add((1, 16))
+    store = HeldKeysStore(held)
+    planner = _planner(store, kv_cache_config, prefix_match_unit=8)
+    request = create_request(num_tokens=16, block_size=8)
+
+    assert planner.get_num_new_matched_tokens(request, 0) == (8, True)
+    keys, block_ids = _load_keys(planner, request, _blocks([1], [2]), num_tokens=8)
+    assert keys == [(0, 0, 16), (1, 0, 8)]
+    assert block_ids == [1, 2]
+
+
 def test_group_keeping_a_longer_hit_loads_only_the_shared_hit():
     """A group whose hit search keeps a longer prefix (the HiSparse host
     tier) loads only the blocks of the hit every group shares."""
