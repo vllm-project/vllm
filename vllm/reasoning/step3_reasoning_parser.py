@@ -69,6 +69,10 @@ class Step3ReasoningParser(ReasoningParser):
         - 'abc' goes to reasoning
         - 'xyz' goes to content
         """
+        if self.think_end_token_id in previous_token_ids:
+            # </think> already seen in previous text, everything is content
+            return DeltaMessage(content=delta_text)
+
         # Skip single special token
         if len(delta_token_ids) == 1 and delta_token_ids[0] == self.think_end_token_id:
             return None
@@ -79,12 +83,9 @@ class Step3ReasoningParser(ReasoningParser):
             reasoning = delta_text[:end_index]
             content = delta_text[end_index + len(self.think_end_token) :]
             return DeltaMessage(
-                reasoning=reasoning,
-                content=content if content else None,
+                reasoning=reasoning or None,
+                content=content or None,
             )
-        elif self.think_end_token_id in previous_token_ids:
-            # </think> already seen in previous text, everything is content
-            return DeltaMessage(content=delta_text)
         else:
             # No </think> seen yet, everything is reasoning
             return DeltaMessage(reasoning=delta_text)
