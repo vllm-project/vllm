@@ -1774,14 +1774,30 @@ def test_gdn_canonical_obj_reports_writer_tp():
     )
     try:
         assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
-        reader.submit_load(make_job(2, keys, [1, 0]))
+        other = ReqContext(req_id="other-reader")
+        assert [reader.lookup(k, other) for k in keys] == [LookupResult.HIT] * 2
+        reader.on_request_finished(_CTX)
+        reader.submit_load(make_job(2, keys, [1, 0], req_context=other))
         (result,) = drain(reader)
         assert result.success
         assert result.source_tps == {k: 2 for k in keys}
         assert torch.equal(reader_tensor[[1, 0]], payload)
 
-        # The TP4 engine stores the same block in its own layout; the next load
-        # reads that page and no longer reports a foreign writer TP.
+        # The last reader releases its lookup. A load without that probe must
+        # use the local object, even if the foreign object still exists.
+        reader.on_request_finished(other)
+        for k in keys:
+            shared_objects[reader._file_mapper.get_file_name(k)] = bytes(chunk_bytes)
+        reader.submit_load(make_job(5, keys, [0, 1]))
+        (result,) = drain(reader)
+        assert result.success and result.source_tps is None
+        assert not reader_tensor.any()
+
+        # A successful local store also supersedes a live foreign probe.
+        for k in keys:
+            del shared_objects[reader._file_mapper.get_file_name(k)]
+        assert lookup_and_wait(reader, keys) == [LookupResult.HIT] * 2
+        reader_tensor[:] = payload
         reader.submit_store(make_job(3, keys, [0, 1]))
         (store_result,) = drain(reader)
         assert store_result.success
