@@ -196,12 +196,17 @@ def _num_compiled_gdn_verify_kernels() -> int:
 @pytest.mark.skipif(not current_platform.is_cuda_alike(), reason="CUDA is required")
 @pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("num_spec_tokens", [3, 7])
-@pytest.mark.parametrize("verify_norm", [False, True])
-# (16, 32) and Qwen3.8-Flash-Next's per-rank heads at TP=2, where the packed and
-# contiguous BA row strides (48 and 24) specialize differently.
-@pytest.mark.parametrize(("h", "hv"), [(16, 32), (8, 24)])
+@pytest.mark.parametrize(
+    "h,hv,verify_norm",
+    [
+        (16, 32, False),
+        # Flash-Next TP=2: BA strides 48 and 24 specialize differently. Only
+        # CUDA also needs the packed layout with the gated norm.
+        (8, 24, current_platform.is_cuda()),
+    ],
+)
 def test_qwen_gdn_replayssm_verify_warmup_covers_every_variant(
-    state_dtype: torch.dtype, num_spec_tokens: int, verify_norm: bool, h: int, hv: int
+    state_dtype: torch.dtype, num_spec_tokens: int, h: int, hv: int, verify_norm: bool
 ) -> None:
     """After the warmup, ReplaySSM verify at any request count with either
     `mixed_qkv` layout and contiguous or strided slot indices compiles nothing:
@@ -292,7 +297,8 @@ def test_qwen_gdn_replayssm_verify_warmup_covers_every_variant(
                 scale=k**-0.5,
                 output_gate=output_gate,
                 norm_weight=torch.ones(v, dtype=torch.bfloat16, device=device),
-                norm_activation=config.norm_activation,
+                # The swish alias must reuse the warmed silu specialization.
+                norm_activation="swish",
                 norm_before_gate=config.norm_before_gate,
             )
     torch.accelerator.synchronize(device)

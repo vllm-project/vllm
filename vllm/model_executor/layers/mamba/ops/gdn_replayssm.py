@@ -780,6 +780,13 @@ def gdn_replayssm_verify(
     assert g_cache.shape[1:] == (HV, R) and g_cache.stride()[1:] == (R, 1)
     assert d_cache.dtype == k_cache.dtype and g_cache.dtype == torch.float32
     assert ring_start.dim() == 1 and num_committed.dim() == 1
+    if output_gate is not None:
+        assert norm_weight is not None and norm_weight.shape == (V,)
+        assert output_gate.shape == (out.shape[0], HV * V)
+        assert output_gate.stride(-1) == 1 and norm_weight.stride(-1) == 1
+        if norm_activation == "swish":
+            norm_activation = "silu"
+        assert norm_activation in ("silu", "sigmoid")
 
     head_tiles = num_requests * HV
     state_fp32 = state.dtype == torch.float32
@@ -787,11 +794,6 @@ def gdn_replayssm_verify(
     variant = gdn_replayssm_verify_variant(num_requests, HV, K, V, T, state_fp32)
     # The norm reduces over the head, so a program must own all of it.
     fuse_norm = output_gate is not None and variant[1] == V
-    if fuse_norm:
-        assert norm_weight is not None and norm_weight.shape == (V,)
-        assert output_gate.shape == (out.shape[0], HV * V)
-        assert output_gate.stride(-1) == 1 and norm_weight.stride(-1) == 1
-        assert norm_activation in ("silu", "swish", "sigmoid")
     args = (
         mixed_qkv,
         b,
@@ -1068,6 +1070,8 @@ def gdn_replayssm_materialize(
     GPU knows.
     """
     num_layers, max_num_reqs = src_slots.shape
+    assert 0 <= num_reqs <= max_num_reqs
+    assert num_reqs <= active_request_indices.shape[0]
     if num_reqs == 0 or num_layers == 0:
         return
     block_v = min(head_v_dim, 64)

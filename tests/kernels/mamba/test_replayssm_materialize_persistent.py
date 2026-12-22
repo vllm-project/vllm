@@ -41,6 +41,21 @@ ACTIVE = {
 # program loop over many items.
 NUM_PROGRAMS = [None, 1, 5]
 
+# (Mamba2, state dtype, ring dtype). Mamba2's rings hold the input dtype.
+DTYPES = [
+    (False, torch.float32, torch.float32),
+    (False, torch.float32, torch.bfloat16),
+    (False, torch.bfloat16, torch.bfloat16),
+    (False, torch.bfloat16, torch.float32),
+    (False, torch.float16, torch.float16),
+    (False, torch.float16, torch.float32),
+    (True, torch.float32, torch.float32),
+    (True, torch.float32, torch.bfloat16),
+    (True, torch.bfloat16, torch.bfloat16),
+    (True, torch.float16, torch.float16),
+    (True, torch.float16, torch.bfloat16),
+]
+
 
 def _materializer(mamba2, device, num_layers, state_dtype, ring_dtype, num_slots):
     """Random per-layer states and rings, and the launch that publishes into
@@ -128,23 +143,15 @@ def _plan(device, ring_len):
     return src, dst, ring_start, prefix_len
 
 
-@pytest.mark.parametrize("num_programs", NUM_PROGRAMS)
-@pytest.mark.parametrize("pattern", list(ACTIVE))
 @pytest.mark.parametrize(
-    "mamba2,state_dtype,ring_dtype",
+    "mamba2,state_dtype,ring_dtype,pattern,num_programs",
     [
-        (False, torch.float32, torch.float32),
-        (False, torch.float32, torch.bfloat16),
-        (False, torch.bfloat16, torch.bfloat16),
-        (False, torch.bfloat16, torch.float32),
-        (False, torch.float16, torch.float16),
-        (False, torch.float16, torch.float32),
-        # Mamba2's rings hold the input dtype.
-        (True, torch.float32, torch.float32),
-        (True, torch.float32, torch.bfloat16),
-        (True, torch.bfloat16, torch.bfloat16),
-        (True, torch.float16, torch.float16),
-        (True, torch.float16, torch.bfloat16),
+        (mamba2, state, ring, pattern, n)
+        for mamba2, state, ring in DTYPES
+        for pattern in ACTIVE
+        for n in NUM_PROGRAMS
+        # Sweep scheduling in bf16; cover other dtypes with holes and a loop.
+        if state == ring == torch.bfloat16 or (pattern, n) == ("some", 5)
     ],
 )
 def test_materialize_matches_publishing_each_request_alone(

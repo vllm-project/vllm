@@ -1786,12 +1786,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 and torch.cuda.is_current_stream_capturing(),
             )
 
-        use_fused_gdn_spec_decode = self.replayssm_verify_norm or (
+        use_packed_fused_norm = self.replayssm_verify_norm or (
             self.enable_fused_gdn_spec_decode
             and hidden_states.dtype == torch.bfloat16
             and self.norm.weight.dtype in (torch.bfloat16, torch.float32)
         )
-        if use_fused_gdn_spec_decode:
+        if use_packed_fused_norm:
             # Uninitialized like the non-fused path below.
             core_attn_out = torch.empty(
                 (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim),

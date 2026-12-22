@@ -462,21 +462,22 @@ def test_fused_model_path_matches_reference(
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA fused norm path.")
 @pytest.mark.parametrize(
-    "draft_tokens,expected_normed",
+    "query_lens,expected_normed",
     [
         # 17 * HV > 128 selects a whole-head tile even in the mixed cases.
-        pytest.param([NUM_SPEC] * 17, True, id="mtp"),
-        pytest.param([NUM_SPEC] * 2, False, id="mtp-narrow"),
-        pytest.param([NUM_SPEC] * 17 + [-1], False, id="spec-prefix"),
-        pytest.param([NUM_SPEC, -1] + [NUM_SPEC] * 16, False, id="interleaved"),
-        pytest.param([-1], False, id="prefill"),
+        pytest.param([SPEC_TOKENS] * 17, True, id="mtp"),
+        pytest.param([SPEC_TOKENS] * 2, False, id="mtp-narrow"),
+        pytest.param([SPEC_TOKENS] * 17 + [64], False, id="spec-prefix"),
+        pytest.param([SPEC_TOKENS, 64] + [SPEC_TOKENS] * 16, False, id="interleaved"),
+        pytest.param([64], False, id="prefill"),
+        pytest.param([1], False, id="non-spec-decode"),
     ],
 )
 @torch.inference_mode()
 def test_replayssm_fused_norm_dispatch_matches_separate_norm(
     dist_init,
     monkeypatch,
-    draft_tokens: list[int],
+    query_lens: list[int],
     expected_normed: bool,
 ) -> None:
     """ReplaySSM forward must select the packed op and norm each row once."""
@@ -521,7 +522,7 @@ def test_replayssm_fused_norm_dispatch_matches_separate_norm(
         vllm_config=vllm_config,
         device=device,
     )
-    query_lens = [64 if n < 0 else n + 1 for n in draft_tokens]
+    draft_tokens = [NUM_SPEC if n == SPEC_TOKENS else -1 for n in query_lens]
     batch = BatchSpec(seq_lens=[n + 32 for n in query_lens], query_lens=query_lens)
     common = create_common_attn_metadata(
         batch, spec.block_size, device, arange_block_indices=True
@@ -583,8 +584,13 @@ def test_replayssm_fused_norm_dispatch_matches_separate_norm(
 
     assert len(packed_outputs) == 1
     assert launched.count("_gdn_replayssm_verify_kernel") == (NUM_SPEC in draft_tokens)
+    if query_lens == [1]:
+        assert launched.count("fused_recurrent_gated_delta_rule_replayssm_kernel") == 1
     assert launched.count("layer_norm_fwd_kernel") == (0 if expected_normed else 1)
-    torch.testing.assert_close(packed_outputs[0], ref, atol=3e-2, rtol=3e-2)
+    if expected_normed:
+        torch.testing.assert_close(packed_outputs[0], ref)
+    else:
+        torch.testing.assert_close(packed_outputs[0], ref, atol=0, rtol=0)
 
 
 @pytest.mark.skipif(

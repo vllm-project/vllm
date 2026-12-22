@@ -606,6 +606,8 @@ def replayssm_materialize(
     depend on how many requests are active, which only the GPU knows.
     """
     num_layers, max_num_reqs = src_slots.shape
+    assert 0 <= num_reqs <= max_num_reqs
+    assert num_reqs <= active_request_indices.shape[0]
     if num_reqs == 0 or num_layers == 0:
         return
     block_size_m = min(triton.next_power_of_2(dim), 16)
