@@ -29,6 +29,7 @@ from vllm.v1.fault_tolerance.utils import FaultToleranceRequest, FaultToleranceR
 from vllm.v1.kv_hints import KvHintsEnvelope
 
 if TYPE_CHECKING:
+    from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
     from vllm.v1.engine import PauseMode
 
 
@@ -226,9 +227,13 @@ class EngineClient(ABC):
         ...
 
     @abstractmethod
-    async def checkpoint_prepare(self, mode: "PauseMode" = "wait") -> str | None:
+    async def checkpoint_prepare(
+        self, mode: "PauseMode" = "wait", release_weights: bool = False
+    ) -> str | None:
         """Drain with `mode`, then release what a checkpoint must not contain.
-        Returns why the engine cannot prepare, with nothing changed, or None."""
+        With `release_weights`, also release model weights (reloaded on
+        restore). Returns why the engine cannot prepare, with nothing changed,
+        or None."""
         ...
 
     @abstractmethod
@@ -309,7 +314,9 @@ class EngineClient(ABC):
         """Perform a collective RPC call to the given path."""
         raise NotImplementedError
 
-    async def compute_weight_checksums(self) -> list[dict[str, str]]:
+    async def compute_weight_checksums(
+        self, model: "WeightCheckerModel" = "target"
+    ) -> list[dict[str, str]]:
         """Return rank-qualified weight digests from every worker of every engine."""
         raise NotImplementedError
 
@@ -339,6 +346,10 @@ class EngineClient(ABC):
 
     async def shutdown_weight_transfer_engine(self) -> None:
         """Release the trainer connection without shutting down inference."""
+        raise NotImplementedError
+
+    async def stage_weights(self, request: WeightTransferUpdateRequest) -> None:
+        """Stage the next version while serving; returns when staging is done."""
         raise NotImplementedError
 
     async def start_weight_update(self) -> None:

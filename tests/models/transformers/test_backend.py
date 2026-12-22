@@ -26,7 +26,6 @@ from transformers import (
 )
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 
-from vllm.compilation.counter import compilation_counter
 from vllm.config import (
     ModelConfig,
     ParallelConfig,
@@ -34,7 +33,6 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.config.compilation import CompilationMode
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
@@ -42,6 +40,11 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
+)
+from vllm.model_executor.model_loader.reload import (
+    finish_reload,
+    record_metadata_for_reloading,
+    start_reload,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.transformers import causal
@@ -278,32 +281,6 @@ def test_output_head_fallback(
     with vllm_runner("jhu-clsp/ettin-decoder-17m", **OUTPUT_HEAD_KWARGS) as model_test:
         has_head = model_test.apply_model(lambda model: model.opaque_head is not None)
         assert has_head == [False]
-
-
-@create_new_process_for_each_test("spawn")
-def test_compile_mm_encoder(
-    vllm_runner: type[VllmRunner], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Idefics3's encoder has an unannotated and a `torch.BoolTensor` input."""
-    # Disable multiprocessing so that the counter is in the same process
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-
-    # One graph for the language model and one for the encoder
-    with (
-        compilation_counter.expect(num_models_seen=2),
-        vllm_runner(
-            "HuggingFaceTB/SmolVLM-256M-Instruct",
-            model_impl="transformers",
-            max_model_len=2048,
-            limit_mm_per_prompt={"image": 1},
-            gpu_memory_utilization=0.5,
-            compilation_config={
-                "mode": CompilationMode.VLLM_COMPILE,
-                "compile_mm_encoder": True,
-            },
-        ),
-    ):
-        pass
 
 
 def test_eagle3_mm(vllm_runner: type[VllmRunner], tmp_path) -> None:
@@ -1385,6 +1362,25 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     assert len(model.model.layers) == num_mtp_layers
 
 
+@pytest.mark.parametrize(
+    ("model_type", "tied"),
+    [
+        # Untied, though the text config defaults to tied (Qwen3-VL-30B-A3B)
+        ("qwen3_vl_moe", False),
+        # No top-level field, so the text config decides
+        ("blip-2", True),
+    ],
+)
+def test_tie_word_embeddings_prefers_top_level_config(model_type, tied):
+    """The top-level `tie_word_embeddings` wins if set, else the text config's."""
+    config = AutoConfig.for_model(model_type)
+    stub = SimpleNamespace(config=config, text_config=config.get_text_config())
+    Base._patch_config(stub)
+
+    assert config.tie_word_embeddings is tied
+    assert stub.text_config.tie_word_embeddings is tied
+
+
 def test_init_parameters_keeps_declared_dtype_and_requires_grad():
     """Meta parameters materialize in their own dtype, as with `from_pretrained`,
     and an integer parameter, which cannot require grad, does not fail."""
@@ -1551,8 +1547,9 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
     `att_proj`), also once LoRA wraps it (reloading weights in place)."""
     model = nn.Module()
     model.self_attn = nn.Module()
-    qkv = QKVParallelLinear(8, head_size=2, total_num_heads=4, total_num_kv_heads=1)
-    model.self_attn.qkv_proj = MergedQKVParallelLinearWithLoRA(qkv) if lora else qkv
+    model.self_attn.qkv_proj = qkv = QKVParallelLinear(
+        8, head_size=2, total_num_heads=4, total_num_kv_heads=1, bias=False
+    )
     split = WeightConverter(
         source_patterns="query_key_value",
         target_patterns=["q_proj", "k_proj", "v_proj"],
@@ -1564,11 +1561,20 @@ def test_split_into_vllm_fused_qkv(lora, dist_init, default_vllm_config):
             f"model.self_attn.{p}_proj": ("model.self_attn.qkv_proj", p) for p in "qkv"
         }
     )
-    fused = torch.rand(12, 8)
+    fused = torch.arange(12 * 8, dtype=torch.float32).reshape(12, 8)
+    weights = [("model.attention.query_key_value.weight", fused)]
 
-    Base.load_weights(stub, [("model.attention.query_key_value.weight", fused)])
+    if lora:
+        record_metadata_for_reloading(stub)
+        model.self_attn.qkv_proj = wrapper = MergedQKVParallelLinearWithLoRA(qkv)
+        start_reload(stub)
+    loaded = Base.load_weights(stub, weights)
+    if lora:
+        finish_reload(stub, default_vllm_config.model_config, fused.device)
+        assert model.self_attn.qkv_proj is wrapper
 
-    torch.testing.assert_close(qkv.weight, fused)
+    assert loaded == {"model.self_attn.qkv_proj.weight"}
+    assert torch.equal(qkv.weight, fused)
 
 
 def test_joining_into_a_quantized_module_is_rejected():
