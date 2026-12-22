@@ -18,6 +18,10 @@ saying why.
 `VLLM_RELOAD_MODE=direct` raises an error for those refusals instead, except
 where noted; `VLLM_RELOAD_MODE=layerwise` turns direct reload off.
 
+With `--moe-backend deep_gemm_mega_moe` and `--enable-eplb`, a checkpoint
+reload after a rebalance updates every replica in its current expert slot.
+Keep the placement fixed during the reload. Load plans do not support EPLB.
+
 The [Support Matrix](#support-matrix) lists what is supported, in progress
 and refused. To make a model, layer, quant method or kernel reload-safe, see
 [Reload-Safe Weights](../../contributing/model/weight_reload.md).
@@ -116,8 +120,7 @@ Under `auto`, a refused configuration falls back to layerwise reload and logs
 | Feature | `--load-format ipc_cache` (weights already in runtime layout) | **Falls back** in both modes | |
 | Kernel | Humming kernels chosen inside other quant methods, when Humming is installed: on Hopper INT4 MoE, NVFP4 and MXFP4 weight-only linear and MoE (gpt-oss MXFP4 MoE excepted), MXFP8, and INT4 linear that Machete cannot run; on every CUDA GPU W8A16 FP8, MXFP6, and NVFP4 W4A16 linear with `VLLM_BATCH_INVARIANT=1`; `--linear-backend humming` / `--moe-backend humming` | **Reload raises** in finish (e.g. `KeyError: 'weight_scale_inv'`) | [#72626](https://github.com/vllm-project/vllm/pull/72626) |
 | Kernel | NVFP4 TRT-LLM MoE experts (MiniMax-M3, Step-5) | Values are correct, but two kernel constants (`_gemm1_*_unfolded`) are reallocated on every reload | [#72546](https://github.com/vllm-project/vllm/pull/72546) |
-| Parallelism | EPLB, after a rebalance | **Incorrect after reload**, silently: experts are written to their cold-start slots | [#71474](https://github.com/vllm-project/vllm/pull/71474) |
-| Parallelism | EPLB with DeepGEMM MegaMoE experts | **Incorrect after reload**, silently, as above | [#71474](https://github.com/vllm-project/vllm/pull/71474) (refuses it) |
+| Parallelism | EPLB after a rebalance with backends other than DeepGEMM MegaMoE | **Incorrect after reload**, silently: experts are written to their cold-start slots | [#71474](https://github.com/vllm-project/vllm/pull/71474) |
 | Load plan | A rank that reloads layerwise, EPLB, or online quantization | **Refused at engine init** by the NCCL engine with `use_load_plan`, [sharded](engines/sharded.md) (`sharded_rdt`, `sharded_nixl`), `nccl_m2n` and `sparse_disk` | |
 | Load plan | A name whose loader does more than view and copy | Sent through `load_weights` for that name, still a direct reload; see [Load Plans](../../contributing/model/weight_reload.md#load-plans) | |
 | Load plan | Models whose sparse-attention indexer's `wk` and `weights_proj` share one storage: DeepSeek-V3.2, GLM-5.x (GLM-5.3-Flash included), HY-V4, dots3 | **Reload raises** at finish (completeness check) | [#69074](https://github.com/vllm-project/vllm/pull/69074) |
