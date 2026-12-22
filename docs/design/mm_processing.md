@@ -131,6 +131,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `nemotron-omni`            | `NemotronH_Omni_Reasoning_V3`                 | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` |
 | `nemotron-parse`           | `NemotronParseForConditionalGeneration`       | `nvidia/NVIDIA-Nemotron-Parse-2.0`, etc.              |
 | `opencua`                  | `OpenCUAForConditionalGeneration`             | `xlangai/OpenCUA-7B`                                  |
+| `openvla`                  | `OpenVLAForActionPrediction`                  | `openvla/openvla-7b`                                  |
 | `phi-4-reasoning-vision`   | `Phi4ForCausalLMV`                            | `microsoft/Phi-4-reasoning-vision-15B`                |
 | `qwen2-vl`                 | `Qwen2VLForConditionalGeneration`             | `Qwen/Qwen2-VL-2B-Instruct`, etc.                     |
 | `qwen2.5-omni`             | `Qwen2_5OmniThinkerForConditionalGeneration`  | `Qwen/Qwen2.5-Omni-3B`, etc.                          |
@@ -143,6 +144,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 | `qwen4-exp`                | `Qwen4ExpForConditionalGeneration`            | `Qwen/Qwen3.8-Flash-Next`                             |
 | `r-4b`                     | `RForConditionalGeneration`                   | `vllm/R-4B`                                           |
 | `siglip`                   | `SiglipModel`                                 | `google/siglip-base-patch16-224`, etc.                |
+| `siglip2-naflex`           | `Siglip2Model`                                | `google/siglip2-base-patch16-naflex`, etc.            |
 | `skyworkr1v`               | `SkyworkR1VChatModel`                         | `Skywork/Skywork-R1V-38B`                             |
 | `smolvlm`                  | `SmolVLMForConditionalGeneration`             | `HuggingFaceTB/SmolVLM2-2.2B-Instruct`, etc.          |
 | `step-vl`                  | `StepVLForConditionalGeneration`              | `stepfun-ai/Step3-VL-10B`                             |
