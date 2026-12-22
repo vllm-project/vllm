@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
+from bisect import bisect_right
 from enum import IntEnum
+from itertools import pairwise
 
 import msgspec
 
@@ -23,6 +26,49 @@ class TransferRegion(msgspec.Struct, frozen=True, array_like=True):
     row_offset: int = 0
     span_offsets: tuple[int, ...] = ()
     views: SerializedLayerMetaTensors = msgspec.field(default_factory=dict)
+
+    @property
+    def contiguous(self) -> bool:
+        return not self.span_offsets
+
+    @property
+    def row(self) -> tuple[int, int]:
+        """Start and stride of the block row containing this layer."""
+        return self.base_addr - self.row_offset, self.block_stride
+
+    def validate_views(self) -> None:
+        if not self.views:
+            raise ValueError(f"Missing or incompatible TP views for {self.layer_name}")
+        offsets = self.span_offsets or (0,)
+        size, remainder = divmod(self.page_size, len(offsets))
+        if (
+            remainder
+            or not 0 < size <= self.block_stride
+            or offsets[0] != 0
+            or any(b - a < size for a, b in pairwise(offsets))
+        ):
+            raise ValueError(f"Invalid page spans for {self.layer_name}")
+        limit = offsets[-1] + size
+        for offset, shape, strides in self.views.values():
+            if (
+                len(shape) < 2
+                or len(shape) != len(strides)
+                or shape[0] != 1
+                or min(shape) <= 0
+                or min(strides) < 0
+                or math.prod(shape) > self.page_size
+                or offset < 0
+                or offset + sum((d - 1) * s for d, s in zip(shape, strides)) >= limit
+            ):
+                raise ValueError(f"Invalid TP view for {self.layer_name}")
+
+    def address(self, offset: int, size: int) -> int:
+        """Resolve a byte range without crossing a gap between page spans."""
+        if offsets := self.span_offsets:
+            start = offsets[bisect_right(offsets, offset) - 1]
+            if offset + size > start + self.page_size // len(offsets):
+                raise ValueError(f"TP slice outside page spans for {self.layer_name}")
+        return self.base_addr + offset
 
 
 class MooncakeXferMetadata(

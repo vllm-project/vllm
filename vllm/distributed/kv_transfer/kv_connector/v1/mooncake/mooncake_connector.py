@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
-import math
 import os
 import queue
 import resource
@@ -193,10 +192,22 @@ class BlockCopy(NamedTuple):
     src_stride: int
     dst_stride: int
 
+    @classmethod
+    def from_range(
+        cls, src: TransferRegion, dst: TransferRegion, byte_range: tuple[int, int, int]
+    ) -> "BlockCopy":
+        src_offset, dst_offset, size = byte_range
+        return cls(
+            src.address(src_offset, size),
+            dst.address(dst_offset, size),
+            size,
+            src.block_stride,
+            dst.block_stride,
+        )
+
 
 _GroupPair = tuple[int, int]
 _GroupCopies = dict[tuple[_GroupPair, ...], list[BlockCopy]]
-_ByteRange = tuple[int, int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +236,7 @@ class _TransferLayout:
         for region in meta.regions:
             if region.layer_name in layers:
                 raise ValueError("Duplicate layer in Mooncake peer layout")
-            _validate_views(region)
+            region.validate_views()
             layers[region.layer_name] = region
         return cls(
             (meta.remote_tp_size, meta.remote_tp_rank),
@@ -239,28 +250,6 @@ class _TransferLayout:
         if self.local_views is not None:
             return self.local_views[region.layer_name]
         return deserialize_layer_meta_tensors(region.views)
-
-
-def _validate_views(region: TransferRegion) -> None:
-    if not region.views:
-        raise ValueError(f"Missing or incompatible TP views for {region.layer_name}")
-    offsets = region.span_offsets or (0,)
-    size, remainder = divmod(region.page_size, len(offsets))
-    if remainder or not 0 < size <= region.block_stride or offsets[0] != 0:
-        raise ValueError(f"Invalid page spans for {region.layer_name}")
-    limit = offsets[-1] + size
-    for offset, shape, strides in region.views.values():
-        if (
-            len(shape) < 2
-            or len(shape) != len(strides)
-            or shape[0] != 1
-            or min(shape) <= 0
-            or min(strides) < 0
-            or math.prod(shape) > region.page_size
-            or offset < 0
-            or offset + sum((d - 1) * s for d, s in zip(shape, strides)) >= limit
-        ):
-            raise ValueError(f"Invalid TP view for {region.layer_name}")
 
 
 def _contiguous_runs(
@@ -281,17 +270,15 @@ def _tp_slices(
     dst: TransferRegion,
     producer: _TransferLayout,
     consumer: _TransferLayout,
-) -> list[_ByteRange]:
+) -> list[BlockCopy]:
     """Pair one layer in producer order for both writes and reads."""
     p_size, p_rank = producer.tp
     d_size, d_rank = consumer.tp
     if src.views.keys() != dst.views.keys():
         raise ValueError(f"Missing or incompatible TP views for {src.layer_name}")
-    whole = not (src.span_offsets or dst.span_offsets) and src.views == dst.views
+    whole = src.contiguous and dst.contiguous and src.views == dst.views
     if (whole or p_size == d_size) and src.page_size != dst.page_size:
         raise ValueError(f"Page length mismatch for {src.layer_name}")
-    if whole and p_size == d_size:
-        return [(0, 0, src.page_size)]
 
     pairs = pair_shards(
         producer.views_for(src),
@@ -300,50 +287,27 @@ def _tp_slices(
         consumer.views_for(dst),
         d_size,
         receiving=False,
-    )
-    if d_rank not in pairs:
+    ).get(d_rank)
+    if not pairs:
         return []
-    if whole:
-        # Include padding after choosing the replica responsible for this rank.
-        return [(0, 0, src.page_size)]
-    ranges = contiguous_byte_ranges(pairs[d_rank])
-    for region, index in ((src, 0), (dst, 1)):
-        offsets = region.span_offsets
-        if not offsets:
-            continue
-        length = region.page_size // len(offsets)
-        for span in ranges:
-            offset = span[index]
-            if not any(
-                start <= offset and offset + span[2] <= start + length
-                for start in offsets
-            ):
-                raise ValueError(f"TP slice outside page spans for {region.layer_name}")
-    return ranges
+    # Identical contiguous pages include padding after replica selection.
+    ranges = [(0, 0, src.page_size)] if whole else contiguous_byte_ranges(pairs)
+    return [BlockCopy.from_range(src, dst, span) for span in ranges]
 
 
 def _coalesce_copies(
-    layers: Iterable[tuple[TransferRegion, TransferRegion, list[_ByteRange]]],
+    layers: Iterable[tuple[TransferRegion, TransferRegion, list[BlockCopy]]],
 ) -> _GroupCopies:
     """Merge adjacent bytes within each group pair, then identical copies."""
-    rows: dict[tuple, list[_ByteRange]] = defaultdict(list)
-    for src, dst, ranges in layers:
-        groups = (src.group_index, dst.group_index)
-        key = (
-            groups,
-            src.block_stride,
-            dst.block_stride,
-            src.base_addr - src.row_offset,
-            dst.base_addr - dst.row_offset,
-        )
-        rows[key].extend(
-            (src.base_addr + a, dst.base_addr + b, size) for a, b, size in ranges
-        )
+    rows: dict[tuple, list[BlockCopy]] = defaultdict(list)
+    for src, dst, copies in layers:
+        pair = (src.group_index, dst.group_index)
+        rows[pair, src.row, dst.row].extend(copies)
 
     owners: dict[BlockCopy, list[_GroupPair]] = defaultdict(list)
-    for (pair, src_stride, dst_stride, _, _), row in rows.items():
-        for a, b, size in coalesce_byte_ranges(sorted(row)):
-            copy = BlockCopy(a, b, size, src_stride, dst_stride)
+    for (pair, _, _), row in rows.items():
+        for merged in coalesce_byte_ranges(sorted(row)):
+            copy = BlockCopy(*merged)
             if pair not in owners[copy]:
                 owners[copy].append(pair)
     by_group: _GroupCopies = defaultdict(list)
@@ -2622,6 +2586,8 @@ class MooncakeConnectorWorker:
         splits = self._resolve_physical_blocks_per_group(kv_caches)
         layers: dict[str, TransferRegion] = {}
         local_views: dict[str, dict[str, torch.Tensor]] = {}
+        # Packed rows start at pool offset zero. Other spans start their own segment.
+        segment_starts = {(s.pool, s.offset) for s in memory.segments}
         skip_host = config.hisparse_shared_host_pool and (
             self.tp_rank != get_hisparse_host_leader_rank(self.vllm_config)
         )
@@ -2652,29 +2618,19 @@ class MooncakeConnectorWorker:
             for name, (offset, shape, strides) in serialized.items():
                 strides = tuple(0 if n == 1 else s for n, s in zip(shape, strides))
                 serialized[name] = offset, shape, strides
-            row_offset = 0
-            if span.length < span.block_stride:
-                row_offset = next(
-                    span.offset - segment.offset
-                    for segment in memory.segments
-                    if segment.pool == pool
-                    and segment.block_stride == span.block_stride
-                    and segment.offset <= span.offset
-                    and span.offset + span.length <= segment.offset + segment.length
-                )
             region = TransferRegion(
                 layer_name=layer_name,
                 base_addr=memory.address(span),
                 block_stride=span.block_stride // kernel_blocks,
                 page_size=length // kernel_blocks,
                 group_index=group_index,
-                row_offset=row_offset,
+                row_offset=0 if (pool, span.offset) in segment_starts else span.offset,
                 span_offsets=tuple(s.offset - span.offset for s in page_spans)
                 if len(page_spans) > 1
                 else (),
                 views=serialized,
             )
-            _validate_views(region)
+            region.validate_views()
             layers[layer_name] = region
 
         registered = {
@@ -3666,21 +3622,10 @@ class MooncakeConnectorWorker:
                 raise ValueError("Recurrent states currently require equal TP sizes")
             if meta.cache_specs.get(name) != self._cache_specs[name]:
                 raise ValueError(f"Incompatible cache semantics for {name}")
-            ranges = _tp_slices(src, dst, producer, consumer)
-            if ranges:
+            copies = _tp_slices(src, dst, producer, consumer)
+            if copies:
                 layers[name] = LayerTransfer(
-                    dst.group_index,
-                    producer.splits[src.group_index],
-                    [
-                        BlockCopy(
-                            src.base_addr + a,
-                            dst.base_addr + b,
-                            size,
-                            src.block_stride,
-                            dst.block_stride,
-                        )
-                        for a, b, size in ranges
-                    ],
+                    dst.group_index, producer.splits[src.group_index], copies
                 )
         return layers
 

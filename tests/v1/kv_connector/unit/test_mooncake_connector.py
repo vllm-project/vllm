@@ -1174,7 +1174,7 @@ def _region(
 def _test_plan(local, remote, splits=(1,), mamba=()):
     copies = _coalesce_copies(
         [
-            (src, dst, [(0, 0, src.page_size)])
+            (src, dst, [BlockCopy.from_range(src, dst, (0, 0, src.page_size))])
             for src, dst in zip(local, remote, strict=True)
         ],
     )
@@ -3074,20 +3074,19 @@ def test_tp_shared_mla_copies_largest_payload(p_tp, d_tp):
 def test_partial_shard_and_replica_keep_separate_block_ids():
     """A partial copy cannot use the IDs of a group that copies the full row."""
     src, dst = _region(0, block_stride=1024), _region(4096, block_stride=1024)
+    shard = BlockCopy(512, 4096, 512, 1024, 1024)
+    replica = BlockCopy(0, 4096, 1024, 1024, 1024)
     copies = _coalesce_copies(
         [
-            (src, dst, [(512, 0, 512)]),
+            (src, dst, [shard]),
             (
                 msgspec.structs.replace(src, group_index=1),
                 msgspec.structs.replace(dst, group_index=1),
-                [(0, 0, 1024)],
+                [replica],
             ),
         ],
     )
-    assert copies == {
-        ((0, 0),): [BlockCopy(512, 4096, 512, 1024, 1024)],
-        ((1, 1),): [BlockCopy(0, 4096, 1024, 1024, 1024)],
-    }
+    assert copies == {((0, 0),): [shard], ((1, 1),): [replica]}
 
 
 @pytest.mark.cpu_test
@@ -3264,20 +3263,26 @@ def test_tp_packed_mla_coalesces_blocks(d_tp, head_size):
 def test_tp_slicing_validates_peer_views_before_copy(remote_tp_size):
     name = "model.layers.0.self_attn"
     spec = AttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16
+        block_size=16, num_kv_heads=2, head_size=32, dtype=torch.float16
     )
-    worker = _tp_worker([make_kv_cache_group([name], spec)], KVCacheLayout.LBHNC, 1)
+    worker = _tp_worker([make_kv_cache_group([name], spec)], KVCacheLayout.LHBNC, 1)
     meta = worker._build_xfer_metadata({}, include_regions=True)
     meta.remote_tp_size = remote_tp_size
     assert worker._prepare_transfer_plan(meta).by_group
     (region,) = meta.regions
+    _, second = region.span_offsets
     for pull in (False, True):
         meta.regions = [msgspec.structs.replace(region, views={})]
         with pytest.raises(ValueError, match="Missing or incompatible TP views"):
             worker._prepare_transfer_plan(meta, is_pull=pull)
-        views = {"": (spec.page_size_bytes, (1, 1), (1, 1))}
+        views = {"": (second + region.block_stride, (1, 1), (1, 1))}
         meta.regions = [msgspec.structs.replace(region, views=views)]
         with pytest.raises(ValueError, match="Invalid TP view"):
+            worker._prepare_transfer_plan(meta, is_pull=pull)
+
+        # The second head starts in the gap before its advertised span.
+        meta.regions = [msgspec.structs.replace(region, span_offsets=(0, second + 1))]
+        with pytest.raises(ValueError, match="outside page spans"):
             worker._prepare_transfer_plan(meta, is_pull=pull)
 
 
