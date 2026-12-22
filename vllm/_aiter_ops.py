@@ -442,11 +442,11 @@ def _rocm_aiter_fused_moe_impl(
     if envs.VLLM_BATCH_INVARIANT and rocm_aiter_ops.fused_moe_is_batch_invariant(
         quant_method
     ):
-        # AITER's batch-invariant fused MoE (gfx942) for BF16 weights: one
-        # kernel pipeline at every token count and a fixed-order sum over a
-        # token's routes, so a token's output bits do not depend on the rest of
-        # its batch. AITER raises NotImplementedError for what the mode does
-        # not cover.
+        # AITER's batch-invariant fused MoE (gfx942), for BF16 weights and for
+        # FP8 weights with block or per-channel scales: one kernel pipeline at
+        # every token count and a fixed-order sum over a token's routes, so a
+        # token's output bits do not depend on the rest of its batch. AITER
+        # raises NotImplementedError for what the mode does not cover.
         extra_kwargs["deterministic"] = True
         # The mode only accepts the preshuffled weight layout, which is how
         # these weights are stored after loading.
@@ -3386,12 +3386,14 @@ class rocm_aiter_ops:
         """Whether AITER's fused MoE has a batch-invariant mode for weights of
         this `aiter.QuantType` on this GPU.
 
-        gfx942 only: BF16 weights (https://github.com/ROCm/aiter/pull/10041).
+        gfx942 only: BF16 weights (https://github.com/ROCm/aiter/pull/10041),
+        and FP8 weights with one scale per 128x128 block or per output channel
+        (https://github.com/ROCm/aiter/pull/9944).
         """
         from vllm.platforms.rocm import on_gfx942
 
-        # QuantType: No.
-        return on_gfx942() and int(quant_method) in (0,)
+        # QuantType: No, per_Token, per_1x128, per_128x128.
+        return on_gfx942() and int(quant_method) in (0, 2, 4, 5)
 
     @classmethod
     @functools.cache

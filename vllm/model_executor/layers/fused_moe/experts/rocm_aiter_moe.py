@@ -751,6 +751,13 @@ class AiterFp8BlockExperts(AiterExperts):
     _SUPPORTS_ROUTER_WEIGHT_ON_INPUT = False
 
     @staticmethod
+    def _supports_batch_invariance() -> bool:
+        # See `_rocm_aiter_fused_moe_impl`.
+        return rocm_aiter_ops.fused_moe_is_batch_invariant(
+            AiterQuantType.BLOCK_128x128
+        )
+
+    @staticmethod
     def _supports_quant_scheme(
         weight_key: QuantKey | None,
         activation_key: QuantKey | None,
@@ -782,6 +789,12 @@ class AiterFp8ChannelExperts(AiterExperts):
     activation scale."""
 
     _AITER_QUANT_TYPE = AiterQuantType.PER_TOKEN
+
+    @staticmethod
+    def _supports_batch_invariance() -> bool:
+        # See `_rocm_aiter_fused_moe_impl`. The tkw1 route of `apply` has no
+        # batch-invariant mode and refuses the flag.
+        return rocm_aiter_ops.fused_moe_is_batch_invariant(AiterQuantType.PER_TOKEN)
 
     @staticmethod
     def _supports_quant_scheme(
@@ -829,6 +842,13 @@ class AiterFp8ChannelExperts(AiterExperts):
             )
 
         # tkw1 applies topk_weights to FC1's output instead of FC2's.
+        import vllm.envs as envs
+
+        if envs.VLLM_BATCH_INVARIANT:
+            raise NotImplementedError(
+                "AITER's tkw1 MoE kernel (router weight on the input) has no "
+                "batch-invariant mode."
+            )
         assert (
             expert_tokens_meta is None or expert_tokens_meta.expert_num_tokens is None
         ), "AITER tkw1 kernel does not support `num_local_tokens`"
