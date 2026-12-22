@@ -23,10 +23,12 @@ def make_install(prefix: Path) -> Path:
     site = prefix / "lib" / "site-packages"
     (site / "vllm" / "sub").mkdir(parents=True)
     (site / "vllm-0.1.dist-info").mkdir()
+    (site / "vllm.libs").mkdir()
     (prefix / "bin").mkdir()
     (site / "vllm" / "__init__.py").write_text("a")
     (site / "vllm" / "sub" / "x.py").write_text("b")
     (site / "vllm" / "_C.abi3.so").write_text("native")
+    (site / "vllm.libs" / "libdep.so").write_text("bundled")
     (site / "vllm" / "vllm-rs").write_text("rust")
     (site / "vllm" / "_rust_frontend.abi3.so").write_text("rust-ext")
     (site / "vllm" / "link.py").symlink_to("__init__.py")
@@ -34,6 +36,7 @@ def make_install(prefix: Path) -> Path:
     (prefix / "bin" / "vllm").write_text("console script")
     (site / "vllm-0.1.dist-info" / "RECORD").write_text(
         "vllm/__init__.py,sha256=x,1\n../../bin/vllm,sha256=y,2\n"
+        "vllm.libs/libdep.so,sha256=z,3\n"
     )
     return site
 
@@ -58,6 +61,9 @@ def test_split_moves_each_file_to_its_group(tmp_path):
     assert tree_path(out, "python", third_party / "wrapper.py").is_file()
     pkg = site / "vllm"
     assert tree_path(out, "native", pkg / "_C.abi3.so").read_text() == "native"
+    # RECORD entries outside vllm/ and the dist-info are split too.
+    libdep = site / "vllm.libs" / "libdep.so"
+    assert tree_path(out, "native", libdep).read_text() == "bundled"
     assert tree_path(out, "rust", pkg / "vllm-rs").read_text() == "rust"
     rust_ext = pkg / "_rust_frontend.abi3.so"
     assert tree_path(out, "rust", rust_ext).read_text() == "rust-ext"

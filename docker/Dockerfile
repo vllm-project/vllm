@@ -540,6 +540,8 @@ WORKDIR /workspace
 
 # Copy pre-built csrc wheel directly
 COPY --from=csrc-build /workspace/dist /precompiled-wheels
+# Exclude .git (~362 MB) so it is not exported in the mode=max cache
+# layer on every commit; the RUNs below bind-mount .git when needed.
 COPY --exclude=.git . .
 
 # Drop the pre-built Rust artifacts into the source tree. setup.py detects
@@ -1173,10 +1175,10 @@ COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
 RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
     --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
     --mount=type=cache,target=/opt/uv/cache \
-    uv pip freeze --system | grep -v '^vllm[ =]' | sort > /tmp/deps-before.txt \
+    uv pip freeze --system > /tmp/deps-before.txt \
     && /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/vllm-dist/*.whl \
-    && uv pip freeze --system | grep -v '^vllm[ =]' | sort > /tmp/deps-after.txt \
-    && if ! diff /tmp/deps-before.txt /tmp/deps-after.txt; then \
+    && uv pip freeze --system > /tmp/deps-after.txt \
+    && if ! grep -v '^vllm[ =]' /tmp/deps-after.txt | diff /tmp/deps-before.txt -; then \
         echo "Installing the vLLM wheel changed the test dependencies above;" \
              "add them to requirements/test/cuda.in and recompile the lock" >&2; \
         exit 1; \

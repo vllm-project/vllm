@@ -51,12 +51,12 @@ def installed_paths(site: Path, dist_infos: list[Path]) -> list[str]:
 
     Returns:
         Every file and symlink under vllm/ and the dist-info directories,
-        plus the console scripts RECORD lists outside site-packages
-        (e.g. "../../../bin/vllm").
+        plus everything RECORD lists elsewhere (e.g. "../../../bin/vllm").
 
     """
     paths = []
-    for top in [site / "vllm", *dist_infos]:
+    tops = [site / "vllm", *dist_infos]
+    for top in tops:
         # os.walk does not descend into symlinked directories; move the link.
         for dirpath, dirnames, filenames in os.walk(top):
             here = Path(dirpath)
@@ -68,7 +68,7 @@ def installed_paths(site: Path, dist_infos: list[Path]) -> list[str]:
     for dist_info in dist_infos:
         with open(dist_info / "RECORD", newline="") as record:
             for row in csv.reader(record):
-                if row and row[0].startswith("../"):
+                if row and site / Path(row[0]).parts[0] not in tops:
                     paths.append(row[0])
     return paths
 
