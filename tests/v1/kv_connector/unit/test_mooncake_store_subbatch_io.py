@@ -26,6 +26,8 @@ from .test_mooncake_store_worker import _patch_worker_runtime
 
 MooncakeStoreService = store_service.MooncakeStoreService
 
+pytestmark = pytest.mark.skip_global_cleanup
+
 
 class _MemoryStore:
     def __init__(self, pb: Any = None, gb: Any = None) -> None:
@@ -247,7 +249,7 @@ def test_replicate_config_slicing_concurrent(pybind_style: bool) -> None:
 
 def test_real_mooncake_replicate_config_subbatch_slicing() -> None:
     """Validate `_slice_replicate_config` on real `mooncake.store.ReplicateConfig`."""
-    ms = pytest.importorskip("mooncake.store")
+    ms = pytest.importorskip("mooncake.store", exc_type=ImportError)
     store = _MemoryStore(pb=threading.Barrier(3, timeout=5.0))
     svc = MooncakeStoreService(store, io_subbatch_size=2, io_workers=3)
     try:
