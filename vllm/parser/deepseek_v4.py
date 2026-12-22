@@ -107,9 +107,7 @@ def _finite_float(value: str) -> float:
 
 
 # parse_constant also receives Python's non-standard NaN and infinity tokens.
-_FINITE_JSON = json.JSONDecoder(
-    parse_float=_finite_float, parse_constant=_finite_float
-)
+_FINITE_JSON = json.JSONDecoder(parse_float=_finite_float, parse_constant=_finite_float)
 
 
 def _dsml_arg_converter(
