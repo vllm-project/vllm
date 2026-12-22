@@ -523,6 +523,61 @@ async def test_online_renderer_tool_search_output_follows_template(
         assert content == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_choice", "enable_auto_tools", "expected_message"),
+    [
+        ("required", False, "--tool-call-parser"),
+        ({"type": "function", "name": "lookup"}, False, "--tool-call-parser"),
+        ("auto", False, "--enable-auto-tool-choice"),
+    ],
+    ids=["required", "named_function", "auto_without_auto_tools"],
+)
+async def test_online_renderer_rejects_tool_choice_without_parser(
+    tool_choice, enable_auto_tools, expected_message
+):
+    renderer = _new_online_renderer()
+    renderer.use_harmony = False
+    renderer.enable_auto_tools = enable_auto_tools
+    renderer.enable_prompt_token_ids = False
+    renderer.model_config = MockModelConfig()
+    renderer.renderer.is_mistral_tokenizer = False
+    renderer.preprocess_chat = AsyncMock(return_value=([], [tokens_input([1, 2])]))
+    request = ResponsesRequest(
+        input="look up the weather",
+        tools=[
+            {
+                "type": "function",
+                "name": "lookup",
+                "description": "Look up a value",
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ],
+        tool_choice=tool_choice,
+    )
+
+    result = await renderer.render_responses(request)
+
+    assert isinstance(result, ErrorResponse)
+    assert result.error.param == "tool_choice"
+    assert expected_message in result.error.message
+
+
+@pytest.mark.asyncio
+async def test_online_renderer_allows_tool_free_request_without_parser():
+    renderer = _new_online_renderer()
+    renderer.use_harmony = False
+    renderer.enable_auto_tools = False
+    renderer.model_config = MockModelConfig()
+    renderer.renderer.is_mistral_tokenizer = False
+    renderer.preprocess_chat = AsyncMock(return_value=([], [tokens_input([1, 2])]))
+    request = ResponsesRequest(input="hello", tools=[], tool_choice="auto")
+
+    result = await renderer.render_responses(request)
+
+    assert not isinstance(result, ErrorResponse)
+
+
 _REUSED_IDS = [10, 20, 30]
 _IMAGE_PART = {
     "type": "input_image",
