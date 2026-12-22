@@ -311,10 +311,10 @@ def test_infer_dynamic_arg_dims():
     """Unannotated and tensor arguments are dynamic, unless a non-`None` default
     means they are passed as a plain value (e.g. Gemma 4's `logits_to_keep=0`)."""
 
-    class Encoder(nn.Module):
+    class Decoder(nn.Module):
         def forward(
             self,
-            pixel_values,
+            input_ids,
             position_ids: torch.Tensor,
             mask: torch.BoolTensor | None = None,
             grid: tuple[int, int] = (1, 1),
@@ -325,9 +325,8 @@ def test_infer_dynamic_arg_dims():
         ):
             pass
 
-    dynamic = ("pixel_values", "position_ids", "mask")
-    assert infer_dynamic_arg_dims(Encoder) == dict.fromkeys(dynamic, 0)
-    assert infer_dynamic_arg_dims(Encoder, dim=1) == dict.fromkeys(dynamic, 1)
+    dynamic = ("input_ids", "position_ids", "mask")
+    assert infer_dynamic_arg_dims(Decoder) == dict.fromkeys(dynamic, 1)
 
 
 def test_hybrid_attention(vllm_runner: type[VllmRunner]) -> None:
