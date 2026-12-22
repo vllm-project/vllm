@@ -19,7 +19,10 @@ from vllm.model_executor.models.lightonocr import (
     LightOnOCRForConditionalGeneration,
     LightOnOCRProcessingInfo,
 )
-from vllm.model_executor.models.mistral3 import Mistral3HFEncoderInfo
+from vllm.model_executor.models.mistral3 import (
+    Mistral3HFEncoderInfo,
+    Mistral3ProcessingInfo,
+)
 from vllm.model_executor.models.pixtral import (
     PixtralHFEncoderInfo,
     pixtral_patch_embed,
@@ -299,10 +302,13 @@ def test_mistral_tokenizer_dummy_image_inputs_cover_encoder_profile():
     assert isinstance(ctx.tokenizer, MistralTokenizer)
 
     processor = MULTIMODAL_REGISTRY.create_processor(model_config)
+    processing_info = processor.info
+    assert isinstance(processing_info, Mistral3ProcessingInfo)
+
     dummy_inputs = processor.get_dummy_mm_inputs({"image": 1})
     image_placeholders = dummy_inputs["mm_placeholders"]["image"]
-    image_size = processor.info.get_image_size_with_most_features()
-    expected_tokens = processor.info.get_num_image_tokens(
+    image_size = processing_info.get_image_size_with_most_features()
+    expected_tokens = processing_info.get_num_image_tokens(
         image_width=image_size.width,
         image_height=image_size.height,
     )
