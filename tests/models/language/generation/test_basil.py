@@ -13,6 +13,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.basil import (
     BasilBackbone,
     BasilDecodeStates,
+    BasilNoise,
     BasilSampler,
     block_ranges,
 )
@@ -89,7 +90,8 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     preemption, then emits the block and the next block starts as noise."""
     cl, dim = 4, 8
     config = BasilConfig(vocab_size=16, dim=dim, block_size=cl)
-    states = BasilDecodeStates(2, config, 1, torch.float32, torch.device("cpu"))
+    states = BasilDecodeStates(2, config, 1, 64, torch.float32, torch.device("cpu"))
+    states.noise.add_request(1, 0, [1, 1, 1, 5], 0)
     draft_tokens = torch.zeros(2, cl, dtype=torch.int64)
     sigmas = []
 
@@ -105,6 +107,7 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     sampler = BasilSampler(compute_logits, norm, states, draft_tokens)
     # The request in slot 1 is prefilled alone, then decodes in row 0 while
     # slot 0 is prefilled in row 1.
+    states.noise.add_seeds(np.array([1]))
     sampler.step(torch.empty(0, dim), np.array([1]), np.array([0]))
     noise = states.canvas[1].clone()
     assert torch.equal(draft_tokens[1], noise)
@@ -112,6 +115,7 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
     expected = noise.clone()
     for k in range(valid):
         slots, num_logits = np.array([1, 0]), np.array([valid, 0])
+        states.noise.add_seeds(slots)
         sampled, num_sampled = sampler.step(latents, slots, num_logits)
         assert num_sampled.tolist() == [0, 0]
         expected[valid - 1 - k] = 10 + valid - 1 - k
@@ -119,7 +123,9 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
         assert torch.equal(draft_tokens[1], expected)
         latent_kept = k < valid - 1
         assert torch.allclose(states.loophole[1, :valid], norm(latents) * latent_kept)
-    clean = states.clean_noise(states.seed[[1] * valid], torch.arange(valid))
+    clean = states.noise.clean_noise(
+        torch.tensor([1] * valid), cl + torch.arange(valid)
+    )
     assert torch.equal(canvas_noise(states, [1], valid, dim), clean)
     sampled, num_sampled = sampler.step(latents, np.array([1]), np.array([valid]))
     assert num_sampled.tolist() == [valid]
@@ -133,17 +139,18 @@ def test_stepwise_sampler_freezes_one_token_per_pass(eager_sampler, valid):
 def test_seeded_noise_follows_the_request_not_the_batch(eager_sampler):
     """A request's starting tokens and loop noise come from its seed and
     prompt, whatever slot it takes and whatever else decodes beside it;
-    another prompt or no seed draws other noise, of variance 1/dim."""
+    another prompt or no seed draws other noise."""
     cl, dim = 4, 8
     config = BasilConfig(vocab_size=1000, dim=dim, block_size=cl)
 
     def first_pass(requests):
-        states = BasilDecodeStates(4, config, 1, torch.float32, torch.device("cpu"))
+        states = BasilDecodeStates(4, config, 1, 64, torch.float32, torch.device("cpu"))
         draft_tokens = torch.zeros(4, cl, dtype=torch.int64)
         sampler = BasilSampler(None, None, states, draft_tokens)
         for slot, (seed, prompt) in requests.items():
-            states.add_request(slot, seed, prompt, 0)
+            states.noise.add_request(slot, seed, prompt, 0)
         slots = np.array(list(requests))
+        states.noise.add_seeds(slots)
         sampler.step(torch.empty(0, dim), slots, np.zeros(len(slots)))
         noise = canvas_noise(states, slots, cl, dim).view(len(slots), cl, dim)
         return {s: (draft_tokens[s].clone(), noise[i]) for i, s in enumerate(slots)}
@@ -156,10 +163,82 @@ def test_seeded_noise_follows_the_request_not_the_batch(eager_sampler):
         assert not torch.equal(other[0], alone[0])
         assert not torch.equal(other[1], alone[1])
 
-    states = BasilDecodeStates(1, config, 1, torch.float32, torch.device("cpu"))
-    keys = torch.arange(4096)
-    noise = states.loop_noise(torch.zeros_like(keys), keys, keys % cl) * dim**0.5
-    assert noise.mean().abs() < 0.03 and (noise.std() - 1).abs() < 0.02
+
+def test_seeds_draw_the_reference_noise(eager_sampler):
+    """A seed draws what it draws in Basil's reference engine. Expected values:
+    its `derive_block_seed` for this padded prompt in cuRAND's Philox generator,
+    which a CUDA `torch.Generator` runs."""
+    config = BasilConfig()
+    noise = BasilNoise(1, config, 33, 128, torch.float32, torch.device("cpu"))
+    prompt = BasilDiffusionOptions().pad_prompt(list(range(100, 170)), config)
+    noise.add_request(0, 42, prompt, 0)
+    noise.add_seeds(np.array([0]))
+    start = noise.start_tokens(torch.tensor([0]), torch.tensor([3]))[0, :6]
+    assert start.tolist() == [20212, 33523, 59905, 18076, 64626, 21062]
+    # Denoising step 17 and the clean pass of block 3, and prompt block 1's.
+    block = torch.tensor([3, 3, 3, 3, 1, 1])
+    step = torch.tensor([17, 17, 32, 32, 32, 32])
+    pos = torch.tensor([0, 31] * 3)
+    rows = noise.loop_noise(torch.zeros_like(pos), block, step, pos)
+    corners = torch.cat([rows[::2, :2], rows[1::2, -2:]], dim=1) * config.dim**0.5
+    expected = [
+        [0.74140263, 0.27730560, 1.34688151, 0.62373459],
+        [0.92921698, -1.13529086, -0.81497216, -1.73024893],
+        [-0.58170599, -0.91292888, 0.19258998, 0.79214960],
+    ]
+    torch.testing.assert_close(corners, torch.tensor(expected))
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Compares CUDA's generator")
+def test_noise_matches_a_cuda_generator():
+    """The compiled noise of a batch of blocks is what the reference draws from
+    one CUDA `torch.Generator` per block, up to a rare last-bit rounding."""
+    cuda, config = torch.device("cuda"), BasilConfig()
+    cl, dim, num_blocks = config.block_size, config.dim, 64
+    noise = BasilNoise(1, config, 33, num_blocks * cl, torch.bfloat16, cuda)
+    noise.seeds.random_(0, 2**63 - 1)
+    pos = torch.arange(num_blocks * cl, device=cuda)
+    rows = noise.clean_noise(torch.zeros_like(pos), pos).view(num_blocks, cl, dim)
+    blocks = torch.arange(num_blocks, device=cuda)
+    start = noise.start_tokens(torch.zeros_like(blocks), blocks)
+    generator = torch.Generator(cuda)
+    for block in range(num_blocks):
+        generator.manual_seed(int(noise.seeds[0, block, -1]))
+        expected = torch.randint(
+            0, config.vocab_size, (1, cl), generator=generator, device=cuda
+        )
+        assert torch.equal(start[block], expected[0])
+        generator.manual_seed(int(noise.seeds[0, block, cl]))
+        expected = torch.empty_like(rows[block]).normal_(
+            0, dim**-0.5, generator=generator
+        )
+        assert (rows[block] != expected).float().mean() < 1e-3
+        # One bf16 step, and float32 rounding of the angle where its sine is near 0.
+        torch.testing.assert_close(rows[block], expected, rtol=2**-7, atol=2**-24)
+
+
+@pytest.mark.parametrize("num_canvases", [1, 8])
+def test_seeds_are_ready_for_the_fastest_decode(eager_sampler, num_canvases):
+    """A block's seeds are on the device before a pass reads them, even when
+    every guess is right and blocks finish in as few passes as they can."""
+    config = BasilConfig(vocab_size=64, dim=8)
+    cl, width = config.block_size, num_canvases * config.block_size
+    cpu = torch.device("cpu")
+    states = BasilDecodeStates(1, config, num_canvases, 256, torch.float32, cpu)
+    draft_tokens = torch.zeros(1, width, dtype=torch.int64)
+    logits = torch.diag(1.0 + torch.arange(64))[:cl].repeat(num_canvases, 1)
+    norm = nn.LayerNorm(8, bias=False)
+    sampler = BasilSampler(lambda *_: logits, norm, states, draft_tokens)
+    states.noise.add_request(0, 0, [5] * cl, 0)
+    slot, num_passes = np.array([0]), 0
+    states.noise.add_seeds(slot)
+    sampler.step(torch.empty(0, 8), slot, np.array([0]))
+    while states.block[0] < 6:
+        assert states.noise.seeds[0, states.block[0]].all()
+        states.noise.add_seeds(slot)
+        sampler.step(torch.zeros(width, 8), slot, np.array([width]))
+        num_passes += 1
+    assert num_passes == 5 * states.noise.min_passes
 
 
 @pytest.mark.parametrize(
@@ -187,18 +266,22 @@ def test_lossless_sampler_matches_stepwise(eager_sampler, num_logits):
     def decode(num_canvases, num_logits):
         config = BasilConfig(vocab_size=vocab, dim=vocab, block_size=cl)
         cpu = torch.device("cpu")
-        states = BasilDecodeStates(num_reqs, config, num_canvases, torch.float32, cpu)
+        states = BasilDecodeStates(
+            num_reqs, config, num_canvases, 64, torch.float32, cpu
+        )
         width = num_canvases * cl
         draft_tokens = torch.zeros(num_reqs, width, dtype=torch.int64)
         norm = nn.LayerNorm(vocab, bias=False)
         sampler = BasilSampler(compute_logits, norm, states, draft_tokens)
         for slot in range(num_reqs):
-            states.add_request(slot, slot, [slot], 0)
+            states.noise.add_request(slot, slot, [slot], 0)
+        states.noise.add_seeds(np.arange(num_reqs))
         sampler.step(torch.empty(0, vocab), np.arange(num_reqs), np.zeros(num_reqs))
         blocks: dict[int, list[int]] = {}
         num_passes = 0
         while len(blocks) < num_reqs:
             slots = np.array([s for s in range(num_reqs) if s not in blocks])
+            states.noise.add_seeds(slots)
             canvases = draft_tokens[slots].view(len(slots), num_canvases, cl)
             latents = torch.cat(
                 [torch.cat([model(c) for c in cs])[:num_logits] for cs in canvases]
