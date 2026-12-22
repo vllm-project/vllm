@@ -273,6 +273,7 @@ class Scheduler(SchedulerInterface):
         # Waiting requests that are deferred, i.e. were skipped by the scheduling
         # scan or enqueued in a blocked status.
         self.deferred_waiting: set[Request] = set()
+        self._coalescing_started: dict[str, int] = {}
         self.running: list[Request] = []
 
         # The request IDs that are finished in between the previous and the
@@ -812,6 +813,40 @@ class Scheduler(SchedulerInterface):
             num_new_tokens = end - num_computed_tokens
         return max(num_new_tokens, 0)
 
+    def _coalescing_key(
+        self, request: Request
+    ) -> tuple[int, bytes, tuple[int, ...]] | None:
+        if (
+            request.prompt_token_ids is None
+            or request.prompt_embeds is not None
+            or request.has_encoder_inputs
+            or request.lora_request is not None
+            or request.resumable
+            or request.num_preemptions
+            or request.num_output_tokens
+        ):
+            return None
+        blocks, tail = divmod(request.num_prompt_tokens, self.hash_block_size)
+        if not blocks or len(request.block_hashes) < blocks:
+            return None
+        # The chained block hash uses the same namespace as prefix caching.
+        suffix = tuple(request.prompt_token_ids[-tail:]) if tail else ()
+        return request.num_prompt_tokens, request.block_hashes[blocks - 1], suffix
+
+    def _add_coalescing_leader(
+        self,
+        request: Request,
+        computed: int,
+        scheduled: int,
+        leaders: set[tuple[int, bytes, tuple[int, ...]]],
+    ) -> None:
+        # At least the final prompt token must still be evaluated on a hit.
+        cacheable = (request.num_prompt_tokens - 1) // self.block_size * self.block_size
+        if computed + scheduled < cacheable:
+            key = self._coalescing_key(request)
+            if key is not None:
+                leaders.add(key)
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
@@ -1192,6 +1227,26 @@ class Scheduler(SchedulerInterface):
         if self.lora_config and self.ec_connector is not None:
             self.ec_connector.set_waiting_lora_blocked(waiting_lora_blocked)
 
+        hold_steps = self.scheduler_config.prefill_coalescing_max_steps
+        coalescing_leaders: set[tuple[int, bytes, tuple[int, ...]]] | None = None
+        if (
+            hold_steps
+            and self.waiting
+            and self.cache_config.enable_prefix_caching
+            and self.policy == SchedulingPolicy.FCFS
+            and self.connector is None
+            and not self.has_mamba_layers
+            and not self.is_encoder_decoder
+        ):
+            coalescing_leaders = set()
+            for leader in scheduled_running_reqs:
+                self._add_coalescing_leader(
+                    leader,
+                    leader.num_computed_tokens,
+                    num_scheduled_tokens[leader.request_id],
+                    coalescing_leaders,
+                )
+
         # Next, schedule the WAITING requests.
         stopped_on_kv = bool(preempted_reqs)
         if not preempted_reqs and self._pause_state != PauseState.PAUSED_ALL:
@@ -1253,6 +1308,20 @@ class Scheduler(SchedulerInterface):
 
                 request = request_queue.peek_request()
                 request_id = request.request_id
+
+                if (
+                    coalescing_leaders
+                    and request_queue is self.waiting
+                    and request.status == RequestStatus.WAITING
+                    and not request.num_computed_tokens
+                    and self._coalescing_key(request) in coalescing_leaders
+                ):
+                    first = self._coalescing_started.setdefault(
+                        request_id, self.current_step
+                    )
+                    if self.current_step - first < hold_steps:
+                        skip_request(request_queue)
+                        continue
 
                 ready_to_schedule = self._handle_blocked_waiting_request(request)
                 if not ready_to_schedule:
@@ -1805,6 +1874,11 @@ class Scheduler(SchedulerInterface):
                 ):
                     raise RuntimeError(f"Invalid request status: {request.status}")
                 scheduled_new_reqs.append(request)
+                if coalescing_leaders is not None:
+                    self._coalescing_started.pop(request_id, None)
+                    self._add_coalescing_leader(
+                        request, num_computed_tokens, num_new_tokens, coalescing_leaders
+                    )
 
                 if self.lora_config and request.lora_request:
                     scheduled_loras.add(request.lora_request.lora_int_id)
@@ -3705,6 +3779,7 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        self._coalescing_started.pop(request.request_id, None)
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)

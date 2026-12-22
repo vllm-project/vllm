@@ -102,6 +102,11 @@ class SchedulerConfig:
     **Experimental**: this option may be changed or removed in a future release.
     """
 
+    prefill_coalescing_max_steps: int = Field(default=0, ge=0)
+    """Maximum scheduling steps a waiting request may defer its chunked
+    prefill while an identical prompt builds reusable local KV. Applies to
+    FCFS with prefix caching. Zero disables this experimental policy."""
+
     long_prefill_token_threshold: int = Field(default=0, ge=0)
     """For chunked prefill, a request is considered long if the prompt is
     longer than this number of tokens. 0 disables the cap (default).

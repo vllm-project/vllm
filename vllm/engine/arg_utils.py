@@ -602,6 +602,7 @@ class EngineArgs:
     kv_cache_host_pinned: bool = CacheConfig.kv_cache_host_pinned
     max_num_batched_tokens: int | None = None
     max_num_scheduled_tokens: int | None = None
+    prefill_coalescing_max_steps: int = SchedulerConfig.prefill_coalescing_max_steps
     long_prefill_token_threshold: int = SchedulerConfig.long_prefill_token_threshold
     long_prefill_token_threshold_adaptive: bool = (
         SchedulerConfig.long_prefill_token_threshold_adaptive
@@ -1836,6 +1837,10 @@ class EngineArgs:
             **scheduler_kwargs["max_num_queued_tokens"],
         )
         scheduler_group.add_argument(
+            "--prefill-coalescing-max-steps",
+            **scheduler_kwargs["prefill_coalescing_max_steps"],
+        )
+        scheduler_group.add_argument(
             "--long-prefill-token-threshold",
             **scheduler_kwargs["long_prefill_token_threshold"],
         )
@@ -2824,6 +2829,7 @@ class EngineArgs:
             is_encoder_decoder=model_config.is_encoder_decoder,
             policy=self.scheduling_policy,
             scheduler_cls=self.scheduler_cls,
+            prefill_coalescing_max_steps=self.prefill_coalescing_max_steps,
             long_prefill_token_threshold=self.long_prefill_token_threshold,
             long_prefill_token_threshold_adaptive=(
                 self.long_prefill_token_threshold_adaptive

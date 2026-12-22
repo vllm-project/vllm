@@ -366,6 +366,83 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     assert not scheduler.running
 
 
+@pytest.mark.parametrize("hold_steps,expected", [(0, 3520), (4, 2368), (12, 1072)])
+def test_cold_chunked_prefill_coalescing(hold_steps: int, expected: int):
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=2048,
+        max_model_len=2048,
+        long_prefill_token_threshold=96,
+    )
+    scheduler.scheduler_config.prefill_coalescing_max_steps = hold_steps
+    matching = create_requests(4, 1024, max_tokens=1, same_prompt=True)
+    independent = create_requests(1, 31, max_tokens=1, req_ids=["independent"])[0]
+    for request in (*matching, independent):
+        scheduler.add_request(request)
+
+    implementation = scheduler.schedule
+    trace: list[dict[str, int]] = []
+
+    def schedule():
+        output = implementation()
+        trace.append(output.num_scheduled_tokens.copy())
+        return output
+
+    scheduler.schedule = schedule
+    PipelinedEngine(scheduler, queue_size=2).run()
+
+    assert independent.request_id in trace[0]
+    matching_ids = {request.request_id for request in matching}
+    if hold_steps:
+        assert matching_ids.intersection(trace[0]) == {matching[0].request_id}
+    computed = sum(
+        n for step in trace for rid, n in step.items() if rid in matching_ids
+    )
+    assert computed == expected
+    assert all(request.num_output_tokens == 1 for request in (*matching, independent))
+    assert not scheduler._coalescing_started
+
+
+def test_prefill_coalescing_keeps_cache_salts_separate():
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=2048,
+        long_prefill_token_threshold=96,
+    )
+    scheduler.scheduler_config.prefill_coalescing_max_steps = 12
+    first, second = create_requests(2, 1024, max_tokens=1, same_prompt=True)
+    second.cache_salt = "independent-namespace"
+    second.block_hashes.clear()
+    second.update_block_hashes()
+    for request in (first, second):
+        scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert set(output.num_scheduled_tokens) == {first.request_id, second.request_id}
+    assert not scheduler._coalescing_started
+
+
+def test_prefill_coalescing_releases_follower_when_leader_finishes_early():
+    scheduler = create_scheduler(
+        async_scheduling=True,
+        enable_prefix_caching=True,
+        max_num_batched_tokens=2048,
+        long_prefill_token_threshold=96,
+    )
+    scheduler.scheduler_config.prefill_coalescing_max_steps = 12
+    leader, follower = create_requests(2, 1024, max_tokens=1, same_prompt=True)
+    for request in (leader, follower):
+        scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert set(first.num_scheduled_tokens) == {leader.request_id}
+    scheduler.update_from_output(first, _make_model_runner_output(first))
+    scheduler.finish_requests(leader.request_id, RequestStatus.FINISHED_ABORTED)
+    next_step = scheduler.schedule()
+    assert follower.request_id in next_step.num_scheduled_tokens
+    assert not scheduler._coalescing_started
+
+
 class PipelinedEngine:
     """Drive a real AsyncScheduler like EngineCore.step_with_batch_queue:
     schedule until the batch queue is full, then process the oldest step's
