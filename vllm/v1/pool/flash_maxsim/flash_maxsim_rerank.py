@@ -5,48 +5,41 @@
 The kernel reads doc embeddings directly from a packed [total_tokens, d]
 tensor using per-doc (offset, length) pairs — no padding, no per-doc
 tensors, no materialised [B, Lq, Ld] similarity tensor.
-
-Entry point:
-  flash_maxsim_rerank_direct(Q, batch_tensor, doc_offsets, doc_lengths, max_ld)
-      doc_offsets[i] = start token index of doc i in batch_tensor.
-      doc_lengths[i] = number of tokens in doc i.
-      Docs can be scattered (non-contiguous) in the batch tensor.
 """
+
+from functools import cache
 
 import torch
 
 from vllm.triton_utils import tl, triton
-
-from ._common import _get_configs, _next_pow2, _prune_configs
-
-
-def _round_to_bucket(x):
-    """Round up to nearest bucket: 32, 64, 128, 256, 512, 1024, 2048, 4096."""
-    for b in [32, 64, 128, 256, 512, 1024, 2048, 4096]:
-        if x <= b:
-            return b
-    return _next_pow2(x)
+from vllm.utils.math_utils import next_power_of_2
 
 
-# Kernel: shared Q, scattered D via (offset, length) per doc
+@cache
+def _smem_budget(device: int) -> int:
+    props = triton.runtime.driver.active.utils.get_device_properties(device)
+    return int(props["max_shared_mem"])
 
 
-@triton.autotune(
-    configs=_get_configs(),
-    key=["Lq_bucket", "max_Ld_bucket", "d_pad"],
-    prune_configs_by={"early_config_prune": _prune_configs},
-)
-@triton.jit
+def _rerank_config(d: int, smem_budget: int) -> tuple[int, int, int]:
+    """Choose one tile per embedding width and device, independent of lengths."""
+    d_pad = next_power_of_2(max(d, 16))
+    for bq, bd in ((32, 64), (32, 32), (16, 32)):
+        # On Turing, Triton reserves twice the fp16 input tile footprint.
+        if (bq + bd) * d_pad * 4 <= smem_budget:
+            return d_pad, bq, bd
+    # Try the smallest tile even if the conservative estimate exceeds the budget.
+    return d_pad, 16, 16
+
+
+@triton.jit(do_not_specialize=["Lq"])
 def _maxsim_rerank_kernel(
     Q_ptr,
     D_ptr,
     doc_offsets_ptr,
     doc_lengths_ptr,
     scores_ptr,
-    B,
     Lq,
-    Lq_bucket: tl.constexpr,
-    max_Ld_bucket: tl.constexpr,
     d: tl.constexpr,
     d_pad: tl.constexpr,
     stride_q_t,
@@ -58,13 +51,10 @@ def _maxsim_rerank_kernel(
 ):
     """One program per doc. Q shared (read from same location). D scattered."""
     pid = tl.program_id(0)
-    if pid >= B:
-        return
 
     # Each doc has its own offset and length in the batch tensor.
     # int64: (d_start + d_off) * stride overflows int32 past ~16.7M batch
-    # tokens (same widen-on-load as the pairs kernel below; the host-side
-    # offsets tensor stays int32, which indexes any realistic batch).
+    # tokens. The host-side offsets tensor stays int32.
     d_start = tl.load(doc_offsets_ptr + pid).to(tl.int64)
     d_len = tl.load(doc_lengths_ptr + pid).to(tl.int32)
 
@@ -73,7 +63,7 @@ def _maxsim_rerank_kernel(
     score_acc = tl.zeros([], dtype=tl.float32)
 
     # Q is shared — always read from start of Q_ptr
-    for q_blk in tl.static_range(0, Lq_bucket, BLOCK_Q):
+    for q_blk in range(0, Lq, BLOCK_Q):
         q_off = q_blk + tl.arange(0, BLOCK_Q)
         q_valid = q_off < Lq
 
@@ -85,7 +75,7 @@ def _maxsim_rerank_kernel(
 
         m = tl.full([BLOCK_Q], float("-inf"), dtype=tl.float32)
 
-        for d_blk in range(0, max_Ld_bucket, BLOCK_D):
+        for d_blk in range(0, d_len, BLOCK_D):
             d_off = d_blk + tl.arange(0, BLOCK_D)
             d_valid = d_off < d_len
 
@@ -107,23 +97,30 @@ def _maxsim_rerank_kernel(
     tl.store(scores_ptr + pid, score_acc)
 
 
-# Internal helper
+def flash_maxsim_rerank_direct(
+    Q: torch.Tensor,
+    batch_tensor: torch.Tensor,
+    doc_offsets: torch.Tensor,
+    doc_lengths: torch.Tensor,
+    max_seqlen_d: int | None = None,
+) -> torch.Tensor:
+    """Return one fp32 MaxSim score per document for a query of shape `[Lq, d]`.
 
-
-def _run_rerank_kernel(Q, D_tensor, doc_offsets, doc_lengths, max_seqlen_d):
-    """Common kernel launch for both rerank and rerank_direct."""
+    Each program reads its token offset and length in the packed
+    `[total_tokens, d]` tensor. `max_seqlen_d` is accepted for compatibility.
+    """
+    assert Q.dim() == 2, f"Q must be 2D [Lq, d], got {Q.dim()}D"
+    assert batch_tensor.dim() == 2, (
+        f"batch_tensor must be 2D, got {batch_tensor.dim()}D"
+    )
+    assert Q.shape[1] == batch_tensor.shape[1]
     assert Q.is_cuda, f"Q must be on CUDA, got {Q.device}"
-    assert D_tensor.is_cuda, f"D must be on CUDA, got {D_tensor.device}"
+    assert batch_tensor.is_cuda, f"D must be on CUDA, got {batch_tensor.device}"
     Lq, d = Q.shape
     B = doc_offsets.shape[0]
-    d_pad = _next_pow2(max(d, 16))
 
     Q = Q.contiguous().half()
-    # D_tensor is NOT copied — kernel reads from it directly
-    if not D_tensor.is_contiguous():
-        D_tensor = D_tensor.contiguous()
-    if D_tensor.dtype != torch.float16:
-        D_tensor = D_tensor.half()
+    D_tensor = batch_tensor.contiguous().half()
 
     doc_offsets = doc_offsets.to(torch.int32).contiguous()
     doc_lengths = doc_lengths.to(torch.int32).contiguous()
@@ -132,73 +129,32 @@ def _run_rerank_kernel(Q, D_tensor, doc_offsets, doc_lengths, max_seqlen_d):
     if B == 0:
         return scores
 
+    d_pad, block_q, block_d = _rerank_config(d, _smem_budget(Q.get_device()))
+
     # Pad Q dimension if needed (Q is small, safe to copy).
     # D is NOT padded — the kernel uses k_mask to handle d < d_pad.
-    # This preserves zero-copy: D_tensor is read in-place.
     if d < d_pad:
         Q_pad = torch.zeros(Lq, d_pad, device=Q.device, dtype=Q.dtype)
         Q_pad[:, :d] = Q
     else:
         Q_pad = Q
-    D_pad = D_tensor
-
-    Lq_bucket = _round_to_bucket(Lq)
-    max_ld_bucket = _round_to_bucket(max_seqlen_d)
 
     _maxsim_rerank_kernel[(B,)](
         Q_pad,
-        D_pad,
+        D_tensor,
         doc_offsets,
         doc_lengths,
         scores,
-        B,
         Lq,
-        Lq_bucket,
-        max_ld_bucket,
         d,
         d_pad,
         Q_pad.stride(0),
         Q_pad.stride(1),
-        D_pad.stride(0),
-        D_pad.stride(1),
+        D_tensor.stride(0),
+        D_tensor.stride(1),
+        BLOCK_Q=block_q,
+        BLOCK_D=block_d,
+        num_warps=4 if block_q == 32 else 2,
+        num_stages=2,
     )
     return scores
-
-
-# Public API
-
-
-def flash_maxsim_rerank_direct(
-    Q: torch.Tensor,
-    batch_tensor: torch.Tensor,
-    doc_offsets: torch.Tensor,
-    doc_lengths: torch.Tensor,
-    max_seqlen_d: int,
-) -> torch.Tensor:
-    """TRUE zero-copy: score query against docs scattered in a batch tensor.
-
-    The kernel reads doc embeddings directly from batch_tensor at the
-    positions specified by doc_offsets. No torch.stack, no torch.cat,
-    no copy of any kind. The batch tensor is the model's output.
-
-    Memory for doc scoring: 0 bytes additional.
-
-    Args:
-        Q: [Lq, d] — single query embedding (from cache)
-        batch_tensor: [total_tokens, d] — the model's projected output tensor.
-            Contains ALL requests' tokens (queries + docs + others).
-        doc_offsets: [B] int32 — start token index of each doc in batch_tensor
-        doc_lengths: [B] int32 — number of tokens per doc
-        max_seqlen_d: int — max(doc_lengths)
-
-    Returns:
-        scores: [B] float32 — one MaxSim score per document
-
-    """
-    assert Q.dim() == 2, f"Q must be 2D [Lq, d], got {Q.dim()}D"
-    assert batch_tensor.dim() == 2, (
-        f"batch_tensor must be 2D, got {batch_tensor.dim()}D"
-    )
-    assert Q.shape[1] == batch_tensor.shape[1]
-
-    return _run_rerank_kernel(Q, batch_tensor, doc_offsets, doc_lengths, max_seqlen_d)
