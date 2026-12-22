@@ -121,6 +121,14 @@ class EplbCommunicator(ABC):
     def set_stream(self, stream: torch.Stream | None) -> None:
         self._stream = stream
 
+    def record_buffer_consumed(self) -> None:  # noqa: B027
+        """Called right after the copies out of the expert buffer are queued.
+
+        Backends whose receives are not stream-ordered (e.g. NIXL) record an
+        event here and wait for it before writing into the buffer again.
+        Default is a no-op.
+        """
+
     def _log_initialized(self) -> None:
         if is_local_first_rank():
             logger.info("Initialized EPLB communicator: %s.", self.__class__.__name__)
@@ -392,6 +400,7 @@ class NixlEplbCommunicator(EplbCommunicator):
         # Per-rank expert_id -> physical row; set by set_transfer_context.
         self._expert_to_src_row: list[dict[int, int]] | None = None
         self._layer_idx: int | None = None
+        self._buffer_consumed_event: torch.Event | None = None
         self.set_stream(None)
 
         self._cuda_device_id = int(self._device.index or 0)
@@ -464,8 +473,9 @@ class NixlEplbCommunicator(EplbCommunicator):
         uid = uuid.uuid4().hex[:8]
         return f"eplb-{self._rank}{pp_suffix}-{uid}"
 
-    def set_stream(self, stream: torch.Stream | None) -> None:
-        self._stream = stream
+    def record_buffer_consumed(self) -> None:
+        self._buffer_consumed_event = torch.Event()
+        self._buffer_consumed_event.record()
 
     def add_send(
         self,
@@ -488,13 +498,12 @@ class NixlEplbCommunicator(EplbCommunicator):
             f"pending transfers from layer {self._layer_idx}; "
             f"execute() was not called after previous add_recv() calls"
         )
-        # NIXL READs bypass device streams; wait for pending copies out of
-        # the receive buffer before add_recv overwrites it.
-        if current_platform.is_rocm():
+        # NIXL READs bypass device streams; wait for the copies out of the
+        # receive buffer before add_recv overwrites it.
+        if self._buffer_consumed_event is not None:
             with gpu_sync_allowed():
-                torch.accelerator.current_stream().synchronize()
-                if self._stream is not None:
-                    self._stream.synchronize()
+                self._buffer_consumed_event.synchronize()
+            self._buffer_consumed_event = None
         self._layer_idx = layer_idx
         n = self._num_local_experts
         rank_experts = old_indices[: self._world_size * n].reshape(self._world_size, n)
