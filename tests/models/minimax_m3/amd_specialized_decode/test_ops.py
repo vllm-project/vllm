@@ -599,7 +599,6 @@ def test_gfx942_copy_is_the_gfx950_layout(weights):
         convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
     )
     from vllm.models.minimax_m3.amd.specialized_decode.runtime.weights import (
-        GFX942_COPY_LAYOUT,
         gfx942_expert_copy,
     )
 
@@ -608,7 +607,6 @@ def test_gfx942_copy_is_the_gfx950_layout(weights):
     copy = gfx942_expert_copy(raw.w13, raw.s13, raw.w2, raw.s2)
     after = (raw.w13, raw.s13, raw.w2, raw.s2)
     assert all(torch.equal(a, b) for a, b in zip(before, after))
-    assert copy.layout == GFX942_COPY_LAYOUT
 
     def param(t):
         return torch.nn.Parameter(t.clone(), requires_grad=False)
@@ -631,7 +629,7 @@ def test_gfx942_copy_is_the_gfx950_layout(weights):
         want = torch.where(low, want & 0xF0, want)
         want = torch.where(high, want & 0x0F, want)
         assert torch.equal(got, want)
-    assert copy.negative_zeros == negative_zeros > 0
+    assert negative_zeros > 0, "the raw weights hold -0"
     # the fixture's tensors are this copy
     assert torch.equal(copy.w13.view(torch.uint8), weights.w13.view(torch.uint8))
     assert torch.equal(copy.w2.view(torch.uint8), weights.w2.view(torch.uint8))
@@ -674,8 +672,8 @@ def test_gfx942_dequant_matches_reference():
     reference's FP32 value (`_reference.dequant_mxfp4`), on weights without
     -0 as the runtime's copy holds them; against the raw weights (with -0)
     every value is equal."""
-    from vllm.models.minimax_m3.amd.specialized_decode.runtime.weights import (
-        _drop_negative_zero_,
+    from vllm.models.deepseek_v41.amd.mono.weights942 import (
+        fp4_drop_negative_zero_,
     )
 
     _writable_flydsl_cache()
@@ -699,7 +697,7 @@ def test_gfx942_dequant_matches_reference():
     )
 
     words = raw.clone()
-    assert _drop_negative_zero_(words) == int(
+    assert fp4_drop_negative_zero_(words) == int(
         ((raw & 0x0F) == 0x08).sum() + ((raw & 0xF0) == 0x80).sum()
     )
     out = torch.zeros(n * 16, dtype=torch.int32, device=dev)

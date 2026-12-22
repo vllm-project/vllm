@@ -26,9 +26,6 @@ O_K = 2048
 EXPERTS = 129
 INTER = 768
 
-# gfx942: the layout of the experts' copy the launch reads (`mono/a16w4.py`):
-# the `AITER_MXFP4_MXFP4` post-load layout gfx950 serves from, without -0.
-GFX942_COPY_LAYOUT = "aiter-mxfp4-shuffle16x16+e8m0-shuffle/no-negative-zero"
 # the only CDNA3 GPU the launch is validated on; MI325X, MI308X and the other
 # gfx942 GPUs stay refused
 GFX942_DEVICE = "AMD_Instinct_MI300X"
@@ -96,30 +93,13 @@ def _require(condition: bool, message: str) -> None:
 
 @dataclass(frozen=True, slots=True)
 class Gfx942ExpertCopy:
-    """gfx942: a layer's experts as the launch reads them (`gfx942_expert_copy`)."""
+    """gfx942: a layer's experts as the launch reads them (`gfx942_expert_copy`):
+    the `AITER_MXFP4_MXFP4` post-load layout gfx950 serves from, without -0."""
 
-    layout: str
     w13: torch.Tensor
     s13: torch.Tensor
     w2: torch.Tensor
     s2: torch.Tensor
-    negative_zeros: int
-
-
-def _drop_negative_zero_(codes: torch.Tensor) -> int:
-    """Every -0 nibble (0x8) of packed e2m1 bytes := +0, in place. Returns how
-    many changed. A -0 weight and a +0 weight give the same products."""
-    flat = codes.view(-1)
-    changed = 0
-    step = 1 << 28
-    for i in range(0, flat.numel(), step):
-        part = flat[i : i + step]
-        low = (part & 0x0F) == 0x08
-        high = (part & 0xF0) == 0x80
-        changed += int(low.sum()) + int(high.sum())
-        part.copy_(torch.where(low, part & 0xF0, part))
-        part.copy_(torch.where(high, part & 0x0F, part))
-    return changed
 
 
 def gfx942_expert_copy(
@@ -139,10 +119,13 @@ def gfx942_expert_copy(
     where gfx950's fused shared expert is).
 
     Two things differ from gfx950's tensors, for the gfx942 `dequant`
-    (`mono/a16w4.py`): every -0 weight is +0, and scale codes outside
-    `GFX942_SCALE_CODES` are refused."""
+    (`mono/a16w4.py`): every -0 weight is +0 (the same products), and scale
+    codes outside `GFX942_SCALE_CODES` are refused."""
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
         convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
+    )
+    from vllm.models.deepseek_v41.amd.mono.weights942 import (
+        fp4_drop_negative_zero_,
     )
 
     from ..mono.a16w4 import GFX942_SCALE_CODES
@@ -167,7 +150,8 @@ def gfx942_expert_copy(
             f"on gfx942 requires E8M0 expert scale codes {first} through {last}; "
             f"the {name} scales hold {low} through {high}",
         )
-    negative_zeros = _drop_negative_zero_(w13_c.data) + _drop_negative_zero_(w2_c.data)
+    fp4_drop_negative_zero_(w13_c.data)
+    fp4_drop_negative_zero_(w2_c.data)
     w13_m, w2_m, s13_m, s2_m, _, _ = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
         mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
         layer=torch.nn.Module(),
@@ -177,12 +161,10 @@ def gfx942_expert_copy(
         w2_weight_scale=s2_c,
     )
     return Gfx942ExpertCopy(
-        layout=GFX942_COPY_LAYOUT,
         w13=w13_m,
         s13=s13_m,
         w2=w2_m,
         s2=s2_m,
-        negative_zeros=negative_zeros,
     )
 
 
@@ -336,9 +318,8 @@ def _gfx942_copy(layer_id: int, moe, experts) -> Gfx942ExpertCopy:
         f"layer {layer_id}: {str(copy).removeprefix('--monokernel ').rstrip('.')}",
     )
     _require(
-        isinstance(copy, Gfx942ExpertCopy) and copy.layout == GFX942_COPY_LAYOUT,
-        f"layer {layer_id} has no gfx942 copy of its MXFP4 experts in the "
-        f"{GFX942_COPY_LAYOUT} layout",
+        isinstance(copy, Gfx942ExpertCopy),
+        f"layer {layer_id} has no gfx942 copy of its MXFP4 experts",
     )
     assert isinstance(copy, Gfx942ExpertCopy)
     return copy

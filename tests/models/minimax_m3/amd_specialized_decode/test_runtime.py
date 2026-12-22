@@ -463,12 +463,10 @@ def _layer_gfx942():
     w2 = _parameter((EXPERTS, HIDDEN, INTER // 2), torch.float4_e2m1fn_x2)
     w13.is_shuffled = w2.is_shuffled = True
     moe.mono_gfx942 = mono_weights.Gfx942ExpertCopy(
-        layout=mono_weights.GFX942_COPY_LAYOUT,
         w13=w13,
         s13=_parameter((EXPERTS, 2 * INTER, HIDDEN // 32), torch.uint8),
         w2=w2,
         s2=_parameter((EXPERTS, HIDDEN, INTER // 32), torch.uint8),
-        negative_zeros=0,
     )
     return layer
 
@@ -504,11 +502,6 @@ GFX942_WEIGHT_REFUSALS = {
         _shared_kernel(x).config, "activation_quant_key", kMxfp4Dynamic
     ),
     "no gfx942 copy": lambda x: delattr(x.block_sparse_moe, "mono_gfx942"),
-    "layout": lambda x: setattr(
-        x.block_sparse_moe,
-        "mono_gfx942",
-        mono_weights.Gfx942ExpertCopy("other", *[None] * 4, negative_zeros=0),
-    ),
     "scale codes 1 through 247": lambda x: setattr(
         x.block_sparse_moe,
         "mono_gfx942",
@@ -621,9 +614,7 @@ def _modules(layer):
 def _fake_copy(w13, s13, w2, s2, shared):
     """`gfx942_expert_copy`'s inputs, the shared expert appended, unconverted."""
     cat = [torch.cat([t, last[None]]) for t, last in zip((w13, s13, w2, s2), shared)]
-    return mono_weights.Gfx942ExpertCopy(
-        mono_weights.GFX942_COPY_LAYOUT, *cat, negative_zeros=0
-    )
+    return mono_weights.Gfx942ExpertCopy(*cat)
 
 
 @pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 2, 0)])
@@ -792,13 +783,9 @@ def test_load_hook_is_installed_on_gfx942_fused_layers_only(monkeypatch):
     assert "process_weights_after_loading" not in vars(routed.quant_method)
 
 
-def test_gfx942_copy_checks_scale_codes_and_drops_negative_zero():
-    """The copy refuses E8M0 codes its FP4 conversion does not reproduce
-    (before converting anything), and -0 nibbles become +0 in place."""
-    codes = torch.tensor([0x80, 0x08, 0x88, 0x18, 0x81, 0x00, 0xF7], dtype=torch.uint8)
-    assert mono_weights._drop_negative_zero_(codes) == 6
-    assert codes.tolist() == [0x00, 0x00, 0x00, 0x10, 0x01, 0x00, 0xF7]
-
+def test_gfx942_copy_checks_scale_codes():
+    """The copy refuses E8M0 codes its FP4 conversion does not reproduce,
+    before converting anything."""
     weight = torch.zeros(2, 32, 32, dtype=torch.uint8)
     good = torch.full((2, 32, 2), 120, dtype=torch.uint8)
     for bad_code in (0, 248, 255):
