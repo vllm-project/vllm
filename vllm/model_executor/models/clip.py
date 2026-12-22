@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from functools import cached_property
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import torch
 import torch.nn as nn
@@ -54,7 +54,11 @@ from vllm.multimodal.processing import (
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
-from .interfaces import MultiModalEmbeddings, SupportsMultiModal
+from .interfaces import (
+    MultiModalEmbeddings,
+    SupportsEncoderCudaGraph,
+    SupportsMultiModal,
+)
 from .interfaces_base import default_pooling_type
 from .utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from .vision import (
@@ -65,6 +69,14 @@ from .vision import (
     is_vit_use_data_parallel,
     resolve_visual_encoder_outputs,
 )
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.encoder_cudagraph_defs import (
+        EncoderCudaGraphCaptureInputs,
+        EncoderCudaGraphConfig,
+        EncoderCudaGraphReplayBuffers,
+        EncoderItemSpec,
+    )
 
 
 class CLIPImagePixelInputs(TensorSchema):
@@ -776,7 +788,9 @@ class CLIPVisionModel(nn.Module):
     info=CLIPProcessingInfo,
     dummy_inputs=CLIPDummyInputsBuilder,
 )
-class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
+class CLIPEmbeddingModel(
+    nn.Module, SupportsMultiModal, SupportsEncoderCudaGraph, SupportsQuant
+):
     is_pooling_model = True
     supports_mm_device_do_normalize = True
 
@@ -996,6 +1010,167 @@ class CLIPEmbeddingModel(nn.Module, SupportsMultiModal, SupportsQuant):
         return merge_dual_encoder_text_and_vision(
             text_features, vision_embeds, self._mm_token_mask
         )
+
+    # -- SupportsEncoderCudaGraph protocol methods --
+
+    def _encoder_cudagraph_token_counts(self) -> tuple[int, int] | None:
+        pooling_type = self.pooler_config.seq_pooling_type
+        if pooling_type is None:
+            return None
+        try:
+            strategy = _get_vision_feature_select_strategy(pooling_type)
+        except ValueError:
+            return None
+
+        vision_config = self.config.vision_config
+        num_input_tokens = (
+            vision_config.image_size // vision_config.patch_size
+        ) ** 2 + 1
+        num_output_tokens = get_num_selected_vision_tokens(num_input_tokens, strategy)
+        return num_input_tokens, num_output_tokens
+
+    def get_max_frames_per_video(self) -> int:
+        return 0
+
+    def get_encoder_cudagraph_config(self) -> "EncoderCudaGraphConfig":
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderCudaGraphConfig
+
+        out_hidden_size = int(self.projection_dim)
+        if self._encoder_cudagraph_token_counts() is None:
+            return EncoderCudaGraphConfig(
+                modalities=[], buffer_keys=[], out_hidden_size=out_hidden_size
+            )
+
+        layers = self.vision_model.encoder.layers
+        has_dynamic_fp8 = any(
+            bool(getattr(layer.self_attn.attn, "_fp8_dynamic_scale", False))
+            for layer in layers
+        )
+        # Non-UVA CPU offloading stages temporary H2D copies per call.
+        weights_on_accelerator = all(
+            p.device.type != "cpu" for p in self.vision_model.parameters()
+        )
+        # CLIP attention runs on fixed-length batches with no cu_seqlens, so
+        # TORCH_SDPA takes the batched SDPA path without host sync.
+        graph_safe = len(layers) > 0 and weights_on_accelerator and not has_dynamic_fp8
+        return EncoderCudaGraphConfig(
+            modalities=["image"] if graph_safe else [],
+            buffer_keys=["pixel_values"],
+            out_hidden_size=out_hidden_size,
+            max_frames_per_video=0,
+        )
+
+    def get_encoder_cudagraph_budget_range(
+        self,
+        vllm_config: VllmConfig,
+    ) -> tuple[int, int]:
+        counts = self._encoder_cudagraph_token_counts()
+        assert counts is not None
+        _, output_tokens = counts
+        max_budget = min(
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            vllm_config.model_config.max_model_len,
+            vllm_config.scheduler_config.max_num_seqs * output_tokens,
+        )
+        return output_tokens, max(output_tokens, max_budget)
+
+    def get_encoder_cudagraph_item_specs(
+        self,
+        mm_kwargs: dict[str, Any],
+    ) -> list["EncoderItemSpec"]:
+        from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
+
+        counts = self._encoder_cudagraph_token_counts()
+        assert counts is not None
+        input_tokens, output_tokens = counts
+        pixel_values = mm_kwargs["pixel_values"]
+        return [
+            EncoderItemSpec(input_size=input_tokens, output_tokens=output_tokens)
+            for _ in range(len(pixel_values))
+        ]
+
+    def select_encoder_cudagraph_items(
+        self,
+        mm_kwargs: dict[str, Any],
+        indices: list[int],
+    ) -> dict[str, Any]:
+        pixel_values = mm_kwargs["pixel_values"]
+        if isinstance(pixel_values, list):
+            return {"pixel_values": [pixel_values[i] for i in indices]}
+        if indices == list(range(pixel_values.shape[0])):
+            return {"pixel_values": pixel_values}
+        return {"pixel_values": pixel_values[indices]}
+
+    def _encoder_cudagraph_input_dtype(self) -> torch.dtype:
+        input_dtype = self.input_norm.input_dtype
+        if input_dtype is None:
+            mm_config = self.multimodal_config
+            if mm_config is not None and mm_config.mm_device_do_normalize:
+                input_dtype = torch.uint8
+        return input_dtype or self.vision_model.dtype
+
+    def prepare_encoder_cudagraph_capture_inputs(
+        self,
+        token_budget: int,
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        path: str = "default",
+        axis_keys: tuple[Hashable, ...] | None = None,
+    ) -> "EncoderCudaGraphCaptureInputs":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphCaptureInputs,
+        )
+
+        del max_frames_per_batch, dtype, path, axis_keys
+        counts = self._encoder_cudagraph_token_counts()
+        assert counts is not None
+        _, output_tokens = counts
+        num_images = min(max_batch_size, max(1, token_budget // output_tokens))
+        image_size = self.config.vision_config.image_size
+        pixel_values = torch.zeros(
+            (num_images, 3, image_size, image_size),
+            device=device,
+            dtype=self._encoder_cudagraph_input_dtype(),
+        )
+        return EncoderCudaGraphCaptureInputs(values={"pixel_values": pixel_values})
+
+    def prepare_encoder_cudagraph_replay_buffers(
+        self,
+        mm_kwargs: dict[str, Any],
+        max_batch_size: int,
+        max_frames_per_batch: int,
+        path: str = "default",
+    ) -> "EncoderCudaGraphReplayBuffers":
+        from vllm.v1.worker.encoder_cudagraph_defs import (
+            EncoderCudaGraphReplayBuffers,
+        )
+
+        del max_batch_size, max_frames_per_batch, path
+        return EncoderCudaGraphReplayBuffers(
+            values={"pixel_values": mm_kwargs["pixel_values"]}
+        )
+
+    def _encode_image_tokens(self, pixel_values: torch.Tensor) -> torch.Tensor:
+        pixel_values = self.input_norm(pixel_values, self.vision_model.dtype)
+        return self.get_image_features(pixel_values).flatten(0, 1)
+
+    def encoder_cudagraph_forward(
+        self,
+        values: dict[str, torch.Tensor],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        return self._encode_image_tokens(values["pixel_values"])
+
+    def encoder_eager_forward(
+        self,
+        mm_kwargs: dict[str, Any],
+        path: str = "default",
+    ) -> torch.Tensor:
+        del path
+        return self._encode_image_tokens(mm_kwargs["pixel_values"])
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]):
         loader = AutoWeightsLoader(
