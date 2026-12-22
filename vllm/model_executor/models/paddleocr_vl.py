@@ -38,10 +38,7 @@ from transformers.modeling_outputs import (
 )
 from transformers.utils import torch_int
 
-from vllm.compilation.decorators import (
-    should_torch_compile_mm_encoder,
-    support_torch_compile,
-)
+from vllm import _custom_ops as ops
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalDummyOptions
 from vllm.distributed import parallel_state
@@ -51,6 +48,7 @@ from vllm.model_executor.layers.attention import (
     MMEncoderAttention,
 )
 from vllm.model_executor.layers.conv import Conv2dLayer
+from vllm.model_executor.layers.layernorm import LayerNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -79,6 +77,7 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdate,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
@@ -519,25 +518,6 @@ class SiglipVisionEmbeddings(nn.Module):
             )
 
 
-def all_gather_interleave(local_tensor: torch.Tensor, hidden_size: int, tp_size: int):
-    """All-gather the input tensor interleavely across model parallel group."""
-    import torch.distributed as dist
-
-    gathered_tensors = [torch.zeros_like(local_tensor) for _ in range(tp_size)]
-    dist.all_gather(
-        gathered_tensors, local_tensor, group=parallel_state.get_tp_group().device_group
-    )
-
-    gathered_tensors_split = [
-        torch.split(tensor, hidden_size // tp_size, -1) for tensor in gathered_tensors
-    ]
-    ordered_tensors = [
-        tensor for pair in zip(*gathered_tensors_split) for tensor in pair
-    ]
-    result_tensor = torch.cat(ordered_tensors, dim=-1)
-    return result_tensor
-
-
 class SiglipAttention(nn.Module):
     """SigLIP vision attention adapted from Qwen2.5-VisionAttention."""
 
@@ -588,27 +568,7 @@ class SiglipAttention(nn.Module):
         )
 
     def split_qkv(self, qkv: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        seq_len, bs, _ = qkv.shape
-        if self.tp_size > 1:
-            qkv = all_gather_interleave(qkv, self.qkv_proj.hidden_size, self.tp_size)
-
-        q, k, v = qkv.chunk(3, dim=2)
-
-        if self.tp_size > 1:
-            splitter = partial(
-                dist_utils.split_tensor_along_last_dim, num_partitions=self.tp_size
-            )
-            q = splitter(q)[self.tp_rank]
-            k = splitter(k)[self.tp_rank]
-            v = splitter(v)[self.tp_rank]
-
-        new_shape = (
-            seq_len,
-            bs,
-            self.num_attention_heads_per_partition,
-            self.hidden_size_per_attention_head,
-        )
-        q, k, v = (x.view(*new_shape) for x in (q, k, v))
+        q, k, v = qkv.split([qkv.size(-1) // 3] * 3, dim=-1)
         return q, k, v
 
     def forward(
@@ -618,15 +578,30 @@ class SiglipAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor | None,
         max_seqlen: torch.Tensor | None,
+        rope_positions: torch.Tensor | None = None,
+        rope_cos_sin: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Keep (b, s, d) into qkv_proj: dual-stream LoRA treats ndim=3 as
         # (batch, seq, hidden) and uses size(1) as num_tokens. Feeding
         # (s, b, d) would allocate a 1-token LoRA buffer when b==1.
         qkv, _ = self.qkv_proj(hidden_states)
-        qkv = rearrange(qkv, "b s d -> s b d")
-        q, k, v = self.split_qkv(qkv)
-        q, k, v = (rearrange(t, "s b h d -> b s h d") for t in (q, k, v))
+        head_dim = self.hidden_size_per_attention_head
+        if (
+            rope_positions is not None
+            and rope_cos_sin is not None
+            and qkv.is_contiguous()
+            and qkv.device == rope_cos_sin.device
+            and qkv.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            q, k, v = self.split_qkv(qkv.squeeze(0))
+            ops.rotary_embedding(rope_positions, q, k, head_dim, rope_cos_sin, True)
+            rotary_pos_emb = None
+        else:
+            q, k, v = self.split_qkv(qkv)
 
+        heads = self.num_attention_heads_per_partition
+        shape = (*hidden_states.shape[:2], heads, head_dim)
+        q, k, v = (t.view(shape) for t in (q, k, v))
         if rotary_pos_emb is not None:
             qk_concat = torch.cat([q, k], dim=0)
             qk_rotated = self.apply_rotary_emb(
@@ -672,15 +647,6 @@ class SigLIPRotaryEmbedding(nn.Module):
         return freqs
 
 
-@support_torch_compile(
-    dynamic_arg_dims={
-        "hidden_states": 1,
-        "cu_seqlens": 0,
-        "rotary_pos_emb": 0,
-    },
-    enable_if=should_torch_compile_mm_encoder,
-    is_encoder=True,
-)
 class SiglipEncoderLayer(nn.Module):
     def __init__(
         self,
@@ -690,7 +656,9 @@ class SiglipEncoderLayer(nn.Module):
     ):
         super().__init__()
         self.embed_dim = config.hidden_size
-        self.layer_norm1 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
+        self.layer_norm1 = LayerNorm(
+            self.embed_dim, eps=config.layer_norm_eps, enforce_enable=True
+        )
         self.self_attn = SiglipAttention(
             embed_dim=config.hidden_size,
             num_heads=config.num_attention_heads,
@@ -698,7 +666,9 @@ class SiglipEncoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.self_attn",
         )
-        self.layer_norm2 = nn.LayerNorm(self.embed_dim, eps=config.layer_norm_eps)
+        self.layer_norm2 = LayerNorm(
+            self.embed_dim, eps=config.layer_norm_eps, enforce_enable=True
+        )
         self.mlp = SiglipMLP(
             config,
             quant_config=quant_config,
@@ -712,6 +682,8 @@ class SiglipEncoderLayer(nn.Module):
         cu_seqlens: torch.Tensor,
         rotary_pos_emb: torch.Tensor | None,
         max_seqlen: torch.Tensor | None,
+        rope_positions: torch.Tensor | None = None,
+        rope_cos_sin: torch.Tensor | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
 
@@ -721,12 +693,11 @@ class SiglipEncoderLayer(nn.Module):
             cu_seqlens=cu_seqlens,
             rotary_pos_emb=rotary_pos_emb,
             max_seqlen=max_seqlen,
+            rope_positions=rope_positions,
+            rope_cos_sin=rope_cos_sin,
         )
 
-        hidden_states = residual + hidden_states
-
-        residual = hidden_states
-        hidden_states = self.layer_norm2(hidden_states)
+        hidden_states, residual = self.layer_norm2(hidden_states, residual=residual)
         hidden_states = self.mlp(hidden_states)
 
         hidden_states = residual + hidden_states
@@ -763,6 +734,11 @@ class SiglipEncoder(nn.Module):
             ]
         )
         self.rotary_pos_emb = SigLIPRotaryEmbedding(head_dim // 2)
+        self.use_packed_rope = current_platform.is_cuda() and self.attn_backend in (
+            AttentionBackendEnum.FLASH_ATTN,
+            AttentionBackendEnum.TRITON_ATTN,
+            AttentionBackendEnum.TORCH_SDPA,
+        )
 
     @staticmethod
     def flatten_list(image_grid_thw):
@@ -809,6 +785,19 @@ class SiglipEncoder(nn.Module):
         max_grid_size = max(max(h, w) for _, h, w in flatten_image_grid_thw)
         rope_emb_max_grid = self.rotary_pos_emb(max_grid_size)
         rotary_pos_emb = rope_emb_max_grid[pids].flatten(1)
+        rope_positions = rope_cos_sin = None
+        if (
+            self.use_packed_rope
+            and not torch.is_grad_enabled()
+            and inputs_embeds.is_cuda
+            and inputs_embeds.device == rotary_pos_emb.device
+            and inputs_embeds.size(0) == 1
+            and 0 < inputs_embeds.size(1) == rotary_pos_emb.size(0)
+        ):
+            # Match ApplyRotaryEmb: promote to FP32 after evaluating cos/sin.
+            cos, sin = rotary_pos_emb.cos(), rotary_pos_emb.sin()
+            rope_cos_sin = torch.cat((cos, sin), -1).float()
+            rope_positions = torch.arange(rotary_pos_emb.size(0), device=device)
 
         if cu_seqlens is None:
             raise ValueError("cu_seqlens cannot be None for SiglipEncoder.")
@@ -837,6 +826,8 @@ class SiglipEncoder(nn.Module):
                 cu_seqlens=cu_seqlens,
                 rotary_pos_emb=rotary_pos_emb,
                 max_seqlen=max_seqlen,
+                rope_positions=rope_positions,
+                rope_cos_sin=rope_cos_sin,
             )
         return hidden_states
 
