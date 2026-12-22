@@ -111,6 +111,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
     HiSparseHostManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
@@ -9785,6 +9786,110 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_loaded=(*((0, i) for i in range(6)), (1, 23)),
         expected_stored=((0, 6), (0, 7), (1, 31)),
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize(
+    (
+        "blocks_per_chunk",
+        "num_speculative_tokens",
+        "fa_block",
+        "draft_block",
+        "fa_stop",
+        "fa_loaded",
+        "draft_run1",
+        "draft_loaded",
+        "draft_run2",
+    ),
+    [
+        # Stored from chunk 69; a full window before the hit needs [68, 100).
+        pytest.param(
+            1, 1, 16, 4, 25, 25, (69, 101), (69, 100), ((100, 101),), id="bpc1-mixed"
+        ),
+        # The request reads from block 69, in the stored chunk 34.
+        pytest.param(
+            2, 7, 4, 4, 100, 100, (68, 100), (68, 100), (), id="bpc2-chunk-stored"
+        ),
+        # Block 68 is null, so chunk 34 is not stored and the hit ends below it.
+        pytest.param(
+            2,
+            1,
+            4,
+            4,
+            100,
+            68,
+            (70, 100),
+            (0, 0),
+            ((70, 100),),
+            id="bpc2-chunk-not-stored",
+        ),
+    ],
+)
+def test_dflash_tail_anchored_offload_lookup(
+    request_runner,
+    async_scheduling: bool,
+    blocks_per_chunk: int,
+    num_speculative_tokens: int,
+    fa_block: int,
+    draft_block: int,
+    fa_stop: int,
+    fa_loaded: int,
+    draft_run1: tuple[int, int],
+    draft_loaded: tuple[int, int],
+    draft_run2: tuple[tuple[int, int], ...],
+):
+    """A hit needs only the drafter's stored tail, not a full window before it."""
+
+    def grp_blocks(group: int, rng: tuple[int, int]) -> tuple:
+        return tuple((group, i) for i in range(*rng))
+
+    spec_kwargs: dict[str, Any] = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    # 5 past the hit boundary (400); up to 4 past, the full window is stored.
+    prompt = list(range(405))
+    runner = request_runner(
+        block_size=draft_block,
+        num_gpu_blocks=256,
+        blocks_per_chunk=blocks_per_chunk,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full"], AttentionSpec(block_size=fa_block, **spec_kwargs)
+            ),
+            make_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(
+                    AttentionSpec(block_size=draft_block, **spec_kwargs),
+                    sliding_window=128,
+                    num_speculative_tokens=num_speculative_tokens,
+                    max_in_flight_steps=1,
+                ),
+            ),
+        ],
+    )
+    stored_keys: set[OffloadKey] = set()
+
+    def store(keys, *_, **__):
+        stored_keys.update(keys)
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = store
+    runner.new_request(token_ids=prompt)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=grp_blocks(0, (0, fa_stop)) + grp_blocks(1, draft_run1),
+    )
+
+    runner.scheduler.reset_prefix_cache()
+    runner.manager.lookup.side_effect = lambda key, req_context, **_: (
+        LookupResult.HIT if key in stored_keys else LookupResult.MISS
+    )
+    runner.new_request(token_ids=prompt)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=grp_blocks(0, (0, fa_loaded)) + grp_blocks(1, draft_loaded),
+        expected_stored=grp_blocks(0, (fa_loaded, fa_stop))
+        + tuple(b for rng in draft_run2 for b in grp_blocks(1, rng)),
     )
 
 
