@@ -138,6 +138,19 @@ def test_omnievie_vision_matches_reference_in_mixed_batches(dist_init, dtype) ->
     torch.testing.assert_close(actual, expected, atol=tolerance, rtol=tolerance)
     torch.testing.assert_close(actual, singles, atol=0, rtol=0)
 
+    single_meta = encoder.prepare_encoder_metadata([[1, 4, 6]])
+    assert single_meta["cu_seqlens"] is None
+
+    video_meta = encoder.prepare_encoder_metadata([[3, 4, 6]])
+    assert video_meta["cu_seqlens"] is not None
+    assert video_meta["cu_seqlens"].device.type == "cpu"
+    assert video_meta["cu_seqlens"].dtype == torch.int32
+    assert video_meta["cu_seqlens"].tolist() == [0, 24, 48, 72]
+    for key in ("pos_embeds", "rotary_pos_emb_cos", "rotary_pos_emb_sin"):
+        torch.testing.assert_close(
+            video_meta[key], single_meta[key].repeat(3, 1), atol=0, rtol=0
+        )
+
 
 @pytest.mark.core_model
 @pytest.mark.parametrize(
