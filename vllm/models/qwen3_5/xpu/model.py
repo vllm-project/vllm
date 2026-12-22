@@ -129,6 +129,18 @@ if TYPE_CHECKING:
     from .specialized_decode.moe import FusedMoeDecode
 
 
+def _residual_sp_min_tokens(vllm_config: VllmConfig) -> int:
+    # SP stays off up to the largest graph capture size so captured graphs
+    # never see a sharded stream.
+    compilation_config = vllm_config.compilation_config
+    max_graph_tokens = (
+        compilation_config.max_cudagraph_capture_size or 0
+        if compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+        else 0
+    )
+    return max(envs.VLLM_RESIDUAL_SP_MIN_TOKENS, max_graph_tokens + 1)
+
+
 def _residual_sp_enabled(vllm_config: VllmConfig) -> bool:
     """Whether the residual stream may be sharded across TP ranks."""
     parallel_config = vllm_config.parallel_config
@@ -151,6 +163,12 @@ def _residual_sp_enabled(vllm_config: VllmConfig) -> bool:
 
 class Qwen3_5SparseMoeBlock(Qwen3NextSparseMoeBlock):
     _decode: "FusedMoeDecode | None" = None
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        if self.replicate_shared_expert and not self.is_sequence_parallel:
+            # Reduce routed outputs before adding the replicated shared output.
+            self.experts.moe_config.skip_final_all_reduce = False
 
     @property
     def _xpu_moe_shared_fused_plan(self) -> "XpuFusedMoeWithSharedExpert | None":
@@ -332,7 +350,7 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             )
 
     def _moe(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self.use_attn_reduce_scatter_for_moe:
+        if self.use_attn_reduce_scatter_for_moe and is_residual_sp_active():
             return self.mlp(hidden_states, already_sequence_parallel=True)
         # Without a final all-reduce, `experts` leaves a TP partial.
         partial = self.mlp.experts.moe_config.skip_final_all_reduce
@@ -350,6 +368,20 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         positions: torch.Tensor,
         **kwargs: object,
     ):
+        # DP+EP SP-MoE always hands this layer a token shard, but the fused
+        # residual-SP path (and thus this layer's internal gather/scatter)
+        # only runs when `is_residual_sp_active()`'s guards (LoRA, graph
+        # capture, ...) allow it. When they don't, gather to the full batch
+        # once here, run the plain TP path, and shard the result back.
+        needs_fallback_sp = (
+            self.use_attn_reduce_scatter_for_moe and not is_residual_sp_active()
+        )
+        if needs_fallback_sp:
+            full_num_tokens = get_full_num_tokens()
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            if residual is not None:
+                residual = sp_all_gather(residual)[:full_num_tokens]
+
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
@@ -363,6 +395,9 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             hidden_states = self.self_attn(
                 hidden_states=hidden_states, positions=positions
             )
+        if needs_fallback_sp:
+            # The attention modules were built with reduce_results=False.
+            hidden_states = tensor_model_parallel_all_reduce(hidden_states)
         if self.layer_scale:
             hidden_states = hidden_states * (
                 self.attn_layer_scale.to(hidden_states.dtype)[0] + 1
@@ -381,6 +416,10 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
                 if hidden_states.ndim == 2
                 else self.ffn_layer_scale.to(hidden_states.dtype) + 1
             )
+
+        if needs_fallback_sp:
+            hidden_states = sp_shard(hidden_states)
+            residual = sp_shard(residual)
         return hidden_states, residual
 
 
@@ -428,17 +467,7 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
         parallel_config = vllm_config.parallel_config
-        compilation_config = vllm_config.compilation_config
-        # SP stays off up to the largest graph capture size so captured graphs
-        # never see a sharded stream.
-        max_graph_tokens = (
-            compilation_config.max_cudagraph_capture_size or 0
-            if compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-            else 0
-        )
-        self.residual_sp_min_tokens = max(
-            envs.VLLM_RESIDUAL_SP_MIN_TOKENS, max_graph_tokens + 1
-        )
+        self.residual_sp_min_tokens = _residual_sp_min_tokens(vllm_config)
         self.use_sequence_parallel_moe = getattr(
             self.layers[self.start_layer], "use_attn_reduce_scatter_for_moe", False
         )
@@ -503,8 +532,12 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             self.residual_sp_min_tokens,
         )
         use_sequence_parallel = self.use_sequence_parallel_moe or residual_sp_active
+        # `residual_sp_active` stays the guarded, TP-only flag the attention
+        # and MLP modules fuse their AG-GEMM/GEMM-RS on; it must not fold in
+        # `use_sequence_parallel_moe`, which carries none of those guards (see
+        # the fallback gather/shard in `Qwen3_5DecoderLayer.forward`).
         get_forward_context().additional_kwargs.update(
-            residual_sp_active=use_sequence_parallel, full_num_tokens=full_num_tokens
+            residual_sp_active=residual_sp_active, full_num_tokens=full_num_tokens
         )
 
         if get_pp_group().is_first_rank:

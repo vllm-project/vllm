@@ -38,6 +38,32 @@ MOE_HF_OVERRIDES = {
 def test_sp_matches_tp_generation(model_id: str, hf_overrides: dict):
     """TP+SP matches TP. Chunked prefill splits the prompt into a chunk long
     enough for the fused AG+GEMM and a shorter, odd-length one that is not."""
+    _compare_sp_with_tp(model_id, hf_overrides, ["--tensor-parallel-size", "2"])
+
+
+@pytest.mark.skipif(not current_platform.is_xpu(), reason="Qwen3.5 SP is XPU-only.")
+@multi_gpu_test(num_gpus=4)
+def test_sp_matches_tp_generation_dp_ep_moe():
+    """With DP+EP sequence-parallel MoE the layers always get a token shard;
+    without residual SP they gather it and run the plain TP path."""
+    _compare_sp_with_tp(
+        MOE_MODEL_ID,
+        MOE_HF_OVERRIDES,
+        [
+            "--tensor-parallel-size",
+            "2",
+            "--data-parallel-size",
+            "2",
+            "--enable-expert-parallel",
+        ],
+        # Greedy tokens from dummy weights hide a missing all-reduce.
+        method="generate_close",
+    )
+
+
+def _compare_sp_with_tp(
+    model_id: str, hf_overrides: dict, parallel_args: list, method: str = "generate"
+):
     model_info = _HfExamplesInfo(model_id)
     model_info.check_transformers_version(on_fail="skip")
     model_info.check_available_online(on_fail="skip")
@@ -54,8 +80,7 @@ def test_sp_matches_tp_generation(model_id: str, hf_overrides: dict):
         "--enforce-eager",
         "--gpu-memory-utilization",
         "0.5",
-        "--tensor-parallel-size",
-        "2",
+        *parallel_args,
         "--distributed-executor-backend",
         "mp",
         *(["--hf-overrides", json.dumps(hf_overrides)] if hf_overrides else []),
@@ -67,7 +92,7 @@ def test_sp_matches_tp_generation(model_id: str, hf_overrides: dict):
             {"VLLM_RESIDUAL_SP_MIN_TOKENS": "0"},
             {"VLLM_RESIDUAL_SP_MIN_TOKENS": "1"},
         ],
-        method="generate",
+        method=method,
         prompt="Summarize: " + "The quick brown fox jumps over the lazy dog. " * 260,
     )
 

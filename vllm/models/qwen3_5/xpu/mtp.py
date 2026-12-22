@@ -34,9 +34,16 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
     sequence_parallel_chunk,
 )
+from vllm.models.common.ops.sequence_parallel import is_sequence_parallel_active
 from vllm.sequence import IntermediateTensors
 
-from .model import Qwen3_5DecoderLayer, Qwen3_5Model, Qwen3_5RMSNorm
+from .model import (
+    Qwen3_5DecoderLayer,
+    Qwen3_5Model,
+    Qwen3_5RMSNorm,
+    _residual_sp_enabled,
+    _residual_sp_min_tokens,
+)
 from .specialized_decode.hooks import initialize_specialized_decode
 
 
@@ -101,6 +108,8 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
             for idx in range(self.num_mtp_layers)
         )
         vllm_config.quant_config = original_quant
+        self.residual_sp_min_tokens = _residual_sp_min_tokens(vllm_config)
+        self.use_residual_sequence_parallel = _residual_sp_enabled(vllm_config)
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
@@ -148,8 +157,14 @@ class Qwen3_5MultiTokenPredictor(nn.Module):
         if mtp_layer.use_attn_reduce_scatter_for_moe:
             assert hidden_states.shape[0] == positions.shape[-1]
             hidden_states = sequence_parallel_chunk(hidden_states)
+            residual_sp_active = is_sequence_parallel_active(
+                self.use_residual_sequence_parallel,
+                positions.shape[-1],
+                self.residual_sp_min_tokens,
+            )
             get_forward_context().additional_kwargs.update(
-                residual_sp_active=True, full_num_tokens=positions.shape[-1]
+                residual_sp_active=residual_sp_active,
+                full_num_tokens=positions.shape[-1],
             )
             assert residual is None
         hidden_states, residual = mtp_layer(
