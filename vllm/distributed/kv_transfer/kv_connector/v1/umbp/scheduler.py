@@ -15,6 +15,7 @@ from typing import Any, cast
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_events import BlockRemoved, BlockStored, KVCacheEvent
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVLoadRange
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
@@ -90,26 +91,6 @@ def _decode_lazy_block_hash(
     group_id = get_group_id(block_hash_with_group)
     block_hash = get_block_hash(block_hash_with_group)
     return group_id, block_hash, codec.key(block_hash, group_id)
-
-
-def _free_to_cached_front(pool: BlockPool, block_ids: Sequence[int]) -> None:
-    """Free blocks so they are the first cached blocks the pool evicts.
-
-    Core keeps uncached blocks at the front of the free queue, to be reused
-    first. `evict_first` alone would put these blocks ahead of them and drop a
-    prefix-cache hit while empty blocks are still free.
-    """
-    queue = pool.free_block_queue
-    uncached = 0
-    for block in queue.iter_blocks_after(None):
-        if block.block_hash is not None:
-            break
-        uncached += 1
-    front = queue.popleft_n(uncached)
-    pool.free_blocks(
-        (pool.blocks[block_id] for block_id in block_ids), evict_first=True
-    )
-    queue.prepend_n(front)
 
 
 @dataclass(slots=True)
@@ -718,6 +699,34 @@ class UMBPStoreConnectorScheduler:
 
     def _reset_lookup_coordinator(self) -> None:
         self._lookup_pool.clear_lookup()
+
+    @property
+    def supports_load_range(self) -> bool:
+        groups = self.kv_cache_config.kv_cache_groups
+        return (
+            self.enable_lookup
+            and self.kv_cache_config.prefix_cacheable_group_ids == (0,)
+            and len(groups) == 1
+            and issubclass(groups[0].manager_cls, FullAttentionManager)
+        )
+
+    def update_state_after_alloc_for_range(
+        self, request: Request, blocks: KVCacheBlocks, load_range: KVLoadRange
+    ) -> None:
+        """Load only the part of the lookup hit inside `load_range`. A range
+        ending inside a block loads that block's whole object; D recomputes
+        the tokens past the range."""
+        num_tokens = load_range.num_tokens
+        if num_tokens:
+            spec = self._load_specs[request.request_id]
+            block_size = self.group_block_sizes[0]
+            end = min(
+                cdiv(load_range.end_token, block_size) * block_size,
+                spec.external_tokens,
+            )
+            self._load_specs[request.request_id] = LoadSpec(load_range.start_token, end)
+            num_tokens = end - load_range.start_token
+        self.update_state_after_alloc(request, blocks, num_tokens)
 
     def update_state_after_alloc(
         self,
@@ -1851,7 +1860,14 @@ class UMBPStoreConnectorScheduler:
                 )
                 if event.lazy_window_block_ids:
                     # These were picked because they were next to be evicted.
-                    _free_to_cached_front(pool, event.lazy_window_block_ids)
+                    window_blocks = [
+                        pool.blocks[block_id]
+                        for block_id in event.lazy_window_block_ids
+                    ]
+                    pool.free_blocks(window_blocks)
+                    pool.deprioritize_blocks(
+                        b for b in window_blocks if b.block_hash is not None
+                    )
             if self.enable_kv_cache_events:
                 self._queue_event_objects(event)
         self._reconcile_kv_events()

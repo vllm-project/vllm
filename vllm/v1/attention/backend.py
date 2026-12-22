@@ -436,6 +436,14 @@ class CommonAttentionMetadata:
 
     causal: bool | torch.Tensor = True
 
+    pcp_partitioned: bool = False
+    """Whether this forward's query tokens are partitioned across PCP ranks.
+    If True, slot_mapping covers the PCP-gathered rows in rank-major order and
+    PCP forward paths gather their KV-cache inputs before writing. False for
+    rank-local forwards, including draft decodes on PCP workers. This
+    describes the runtime forward layout only; the physical PCP topology lives
+    in ParallelConfig."""
+
     # Needed by FastPrefillAttentionBuilder
     logits_indices_padded: torch.Tensor | None = None
     num_logits_indices: int | None = None
@@ -531,49 +539,6 @@ class CommonAttentionMetadata:
             self.query_start_loc, buffer, num_mapped_tokens, num_output_tokens
         )
         return self._token_to_req_indices_cache[:num_tokens]
-
-    # TODO(lucas): remove once we have FULL-CG spec-decode support
-    def unpadded(
-        self, num_actual_tokens: int, num_actual_reqs: int
-    ) -> "CommonAttentionMetadata":
-        maybe_slice_reqs = lambda x: x[:num_actual_reqs] if x is not None else None
-        return CommonAttentionMetadata(
-            query_start_loc=self.query_start_loc[: num_actual_reqs + 1],
-            query_start_loc_cpu=self.query_start_loc_cpu[: num_actual_reqs + 1],
-            seq_lens=self.seq_lens[:num_actual_reqs],
-            num_reqs=num_actual_reqs,
-            num_actual_tokens=num_actual_tokens,
-            max_query_len=self.max_query_len,
-            max_seq_len=self.max_seq_len,
-            block_table_tensor=self.block_table_tensor[:num_actual_reqs],
-            slot_mapping=self.slot_mapping[:num_actual_tokens],
-            causal=self.causal[:num_actual_reqs]
-            if isinstance(self.causal, torch.Tensor)
-            else self.causal,
-            logits_indices_padded=self.logits_indices_padded,
-            num_logits_indices=self.num_logits_indices,
-            max_logits_per_req=self.max_logits_per_req,
-            encoder_seq_lens=maybe_slice_reqs(self.encoder_seq_lens),
-            encoder_seq_lens_cpu=maybe_slice_reqs(self.encoder_seq_lens_cpu),
-            dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
-            dcp_local_seq_lens_cpu_upper_bound=maybe_slice_reqs(
-                self.dcp_local_seq_lens_cpu_upper_bound
-            ),
-            seq_lens_cpu_upper_bound=maybe_slice_reqs(self.seq_lens_cpu_upper_bound),
-            is_prefilling=maybe_slice_reqs(self.is_prefilling),
-            req_idx=maybe_slice_reqs(self.req_idx),
-            rswa_prefix_lens=maybe_slice_reqs(self.rswa_prefix_lens),
-            mamba_prefill_checkpoints=(
-                {
-                    row: ckpt
-                    for row, ckpt in self.mamba_prefill_checkpoints.items()
-                    if row < num_actual_reqs
-                }
-                or None
-                if self.mamba_prefill_checkpoints is not None
-                else None
-            ),
-        )
 
 
 M = TypeVar("M")
@@ -1065,6 +1030,7 @@ class MLAAttentionImpl(AttentionImplBase[T], Generic[T]):
     """MLA attention implementation with forward_mqa and forward_mha methods."""
 
     supports_pcp: bool = True
+    use_shardq: bool = False
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
         return 656

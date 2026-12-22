@@ -555,7 +555,18 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 JobResult(job_id=job_metadata.job_id, success=True)
             )
             return
-        op_handle = self._kvcr.deposit(blocks)
+        try:
+            op_handle = self._kvcr.deposit(blocks)
+        except Exception:
+            logger.warning(
+                "KVCR deposit submission failed for job %d",
+                job_metadata.job_id,
+                exc_info=True,
+            )
+            self._finished_jobs.append(
+                JobResult(job_id=job_metadata.job_id, success=False)
+            )
+            return
         self._jobs_by_op[op_handle] = (
             job_metadata,
             len(blocks),
@@ -615,7 +626,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 (
                     pos
                     for key in job.keys
-                    if (pos := ctx.get_offload_key_position(key)) is not None
+                    if (pos := job.positions.get(key)) is not None
                 ),
                 default=-1,
             )
@@ -638,6 +649,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
             )
         for contexts, end_token in completed_prefixes:
             # Include earlier resident keys, even when only the tail transferred.
+            # TODO(#68678): Get prefix keys without ReqContext's key index.
             if len(contexts) == 1:
                 keys = contexts[0].get_prefix_keys(end_token)
             else:
