@@ -30,6 +30,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
 )
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
+from vllm.v1.attention.backends.utils import compute_causal_conv1d_metadata
 
 from .utils import build, make_config
 
@@ -48,7 +49,9 @@ def _forward_context(dist_init, workspace_init):
         yield
 
 
-def _mixer(heads: int, num_householder: int = 2) -> NemotronShortcutGDPMixer:
+def _mixer(
+    heads: int, num_householder: int = 2, prefix: str = "gdp"
+) -> NemotronShortcutGDPMixer:
     config = make_config(
         gdp_num_heads=heads,
         gdp_num_groups=heads,
@@ -56,7 +59,7 @@ def _mixer(heads: int, num_householder: int = 2) -> NemotronShortcutGDPMixer:
         gdp_key_head_dim=KEY,
         gdp_num_householder=num_householder,
     )
-    return build(lambda: NemotronShortcutGDPMixer(config, prefix="gdp"))
+    return build(lambda: NemotronShortcutGDPMixer(config, prefix=prefix))
 
 
 def _normalize(x: torch.Tensor, dtype: torch.dtype = torch.float32) -> torch.Tensor:
@@ -297,6 +300,119 @@ def test_fp16_decode_replay_skips_padded_rows(width):
     assert torch.isfinite(out).all() and not out[width:].count_nonzero()
     assert not state[0].count_nonzero() and not state[width + 1 :].count_nonzero()
     assert state[width].count_nonzero()
+
+
+@pytest.mark.parametrize(
+    "prefill_dtype,cache_dtype", [("float32", "float16"), ("float16", "float32")]
+)
+def test_mixed_prefill_state_handoff(prefill_dtype, cache_dtype):
+    """The decode slot contains the prefill checkpoint in the cache dtype."""
+    cfg = get_current_vllm_config()
+    cfg.cache_config.enable_prefix_caching = True
+    cfg.additional_config = {"gdp_prefill_state_dtype": prefill_dtype}
+    cfg.cache_config.mamba_ssm_cache_dtype = cache_dtype
+    mixer = _mixer(4, num_householder=3).bfloat16()
+    cfg.cache_config.mamba_ssm_cache_dtype = prefill_dtype
+    reference = _mixer(4, num_householder=3, prefix="gdp_reference").bfloat16()
+    cfg.cache_config.mamba_ssm_cache_dtype = cache_dtype
+
+    device = mixer.A_log.device
+    conv = torch.randn(5, mixer.conv_dim, 3, device=device, dtype=torch.bfloat16)
+    if not is_conv_state_dim_first():
+        conv = conv.transpose(-1, -2).contiguous()
+    cache_type = getattr(torch, cache_dtype)
+    state = torch.randn(5, mixer.num_heads, VALUE, KEY, device=device) * 0.1
+    state = state.to(cache_type)
+    mixer.kv_cache = (conv.clone(), state.clone())
+    reference.kv_cache = (conv.clone(), state.to(getattr(torch, prefill_dtype)))
+    slots = torch.tensor([3, 1], device=device, dtype=torch.int32)
+    starts = torch.tensor([0, 11, 17], dtype=torch.int32, device="cpu")
+    nums, batch_ptr, chunk_offsets = compute_causal_conv1d_metadata(
+        starts, device=device
+    )
+    prefill = GDNAttentionMetadata(
+        2,
+        17,
+        0,
+        0,
+        0,
+        0,
+        17,
+        has_initial_state=torch.tensor([True, False], device=device),
+        non_spec_query_start_loc=starts.to(device),
+        non_spec_query_start_loc_cpu=starts,
+        non_spec_state_indices_tensor=slots,
+        nums_dict=nums,
+        batch_ptr=batch_ptr,
+        token_chunk_offset_ptr=chunk_offsets,
+    )
+    if prefill_dtype == "float32" and not current_platform.is_device_capability(90):
+        assert mixer.get_cache_checkpoint_alignment() == 1
+        prefill.checkpoint = MambaPrefillCheckpointMetadata(
+            checkpoint_offsets=torch.tensor([5, 0], device=device, dtype=torch.int32),
+            state_indices=torch.tensor([2, 0], device=device, dtype=torch.int32),
+            offsets=[5, 0],
+            query_lens=[11, 6],
+        )
+
+    def run(layer, metadata, inputs):
+        out = torch.empty(
+            metadata.num_actual_tokens,
+            mixer.num_heads,
+            VALUE,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        with set_forward_context({layer.prefix: metadata}, cfg):
+            torch.ops.vllm.nemotron_shortcut_gdp(
+                *(x.clone() for x in inputs), out, layer.prefix
+            )
+        return out
+
+    inputs = [
+        torch.randn(19, width, device=device, dtype=torch.bfloat16)
+        for width in (
+            mixer.conv_dim,
+            mixer.num_householder * mixer.num_heads,
+            mixer.num_heads,
+        )
+    ]
+    prefill_inputs = [x[:17] for x in inputs]
+    actual = run(mixer, prefill, prefill_inputs)
+    expected = run(reference, prefill, prefill_inputs)
+    torch.testing.assert_close(actual, expected)
+    actual_conv, actual_state = mixer.kv_cache
+    expected_conv, expected_state = reference.kv_cache
+    torch.testing.assert_close(actual_conv, expected_conv, rtol=0, atol=0)
+    if cache_type == torch.float32:
+        # Every selected row has been through the FP16 prefill store.
+        torch.testing.assert_close(
+            actual_state[slots], actual_state[slots].half().float(), rtol=0, atol=0
+        )
+    exported = torch.tensor(
+        [3, 1, 2] if prefill.checkpoint is not None else [3, 1], device=device
+    )
+    torch.testing.assert_close(
+        actual_state[exported], expected_state[exported].to(cache_type)
+    )
+    torch.testing.assert_close(actual_state[::4], state[::4], rtol=0, atol=0)
+
+    decode = GDNAttentionMetadata(
+        0,
+        0,
+        2,
+        2,
+        0,
+        0,
+        2,
+        non_spec_query_start_loc=torch.arange(3, device=device, dtype=torch.int32),
+        non_spec_state_indices_tensor=slots,
+    )
+    decode_inputs = [x[17:] for x in inputs]
+    actual = run(mixer, decode, decode_inputs)
+    mixer.kv_cache = (expected_conv, expected_state.to(cache_type))
+    expected = run(mixer, decode, decode_inputs)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("heads", [4, 24])

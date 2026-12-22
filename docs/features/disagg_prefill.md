@@ -52,6 +52,19 @@ Now supports 9 types of connectors:
   --kv-transfer-config '{"kv_connector":"FlexKVConnectorV1","kv_role":"kv_both"}'
   ```
 
+### Nemotron Shortcut GDP state precision
+
+Configure the recurrent cache with `--mamba-ssm-cache-dtype` on both workers.
+To run FP32 prefill with FP16 decode state, set `--mamba-ssm-cache-dtype float16`
+on both and pass `--additional-config '{"gdp_prefill_state_dtype":"float32"}'`
+to the prefill worker. The prefill kernel sees FP32 state and stores each
+completed checkpoint in the FP16 cache with round-to-nearest-even. Decode,
+offload, and transfer use that cache representation, and subsequent prefill
+chunks read from it in the configured prefill dtype.
+
+The prefill option also accepts `float16` or `auto`. The default, `auto`, uses
+the recurrent cache dtype.
+
 ## Benchmarking long-prefix prefill
 
 `PrefillBenchConnector` fills a synthetic KV prefix so a fixed prompt suffix can attend to a long context.

@@ -231,11 +231,21 @@ def gdp_prefill(
     # decay in linear space, whose neutral value is 1.
     g = decay.exp() if gates is None else gates[0]
     beta_flat = beta.flatten(0, 1).float() if gates is None else gates[1].flatten(0, 1)
-    if slots is not None or current_platform.is_device_capability(90):
+    if (
+        slots is not None
+        or initial_state.dtype == torch.float16
+        or current_platform.is_device_capability(90)
+    ):
         from flashinfer.gdp_prefill import chunk_gated_delta_product
 
         assert cu_seqlens_cpu is not None
         read, write = slots or (None, None)
+        output_state = None
+        if slots is not None:
+            output_state = initial_state
+        elif initial_state.dtype == torch.float16:
+            # CAKE's implicit dense output is FP32.
+            output_state = torch.empty_like(initial_state)
         return chunk_gated_delta_product(
             q=query,
             k=key.flatten(0, 1),
@@ -252,7 +262,7 @@ def gdp_prefill(
             cu_seqlens_cpu=cu_seqlens_cpu,
             state_indices=read,
             output_state_indices=write,
-            output_state=initial_state if slots is not None else None,
+            output_state=output_state,
             **_rounding(initial_state, philox_rounds),
         )
     return gdp_prefill_fast.gdp_prefill(
@@ -669,7 +679,21 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         fp16_state = (
             cache_config or vllm_config.cache_config
         ).mamba_ssm_cache_dtype == "float16"
-        if fp16_state and not (
+        additional = vllm_config.additional_config
+        prefill_dtype = (
+            additional.get("gdp_prefill_state_dtype", "auto")
+            if isinstance(additional, dict)
+            else "auto"
+        )
+        if prefill_dtype not in ("auto", "float16", "float32"):
+            raise ValueError("gdp_prefill_state_dtype must be auto, float16 or float32")
+        self.prefill_state_dtype = (
+            None if prefill_dtype == "auto" else getattr(torch, prefill_dtype)
+        )
+        fp16_prefill = prefill_dtype == "float16" or (
+            prefill_dtype == "auto" and fp16_state
+        )
+        if (fp16_state or fp16_prefill) and not (
             self.philox_rounds == 0 or 5 <= self.philox_rounds <= 16
         ):
             raise ValueError(
@@ -706,7 +730,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         # at the checkpoint instead of exporting an intermediate cuDNN state.
         self._single_pass = (
             vllm_config.cache_config.enable_prefix_caching
-            and not fp16_state
+            and not fp16_prefill
             and not current_platform.is_device_capability(90)
         )
         if self._single_pass:
@@ -1399,7 +1423,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 ).sigmoid()
             has_initial_state = attn_metadata.has_initial_state
             assert has_initial_state is not None
-            if ssm_state.dtype == torch.float16:
+            prefill_dtype = self.prefill_state_dtype or ssm_state.dtype
+            if prefill_dtype == ssm_state.dtype == torch.float16:
                 core_out, _ = gdp_prefill(
                     query,
                     key,
@@ -1434,6 +1459,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     ),
                 )
                 initial_state.masked_fill_(fill_mask, 0)
+            # The persistent pool is already in decode/transfer format. Cast
+            # just this chunk's rows for the prefill kernel.
+            initial_state = initial_state.to(prefill_dtype)
             checkpoint = attn_metadata.checkpoint if self._exports_checkpoints else None
             split = (
                 _gdp_checkpoint_split(checkpoint, query.device)
@@ -1476,6 +1504,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 out,
                 gates=gates,
                 cu_seqlens_cpu=attn_metadata.non_spec_query_start_loc_cpu,
+                philox_rounds=self.philox_rounds,
             )
             # The final-state scatter in one PDL launch, else index_put_.
             if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_state)):
