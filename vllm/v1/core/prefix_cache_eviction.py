@@ -65,7 +65,7 @@ class SnapshotLRU:
             node.last_use = self.clock
 
     def prefer_replay(self, tip: Snapshot, alignment: int) -> None:
-        """Break a tie between the two windows of a fresh aligned prompt."""
+        """Break a tie between the two windows of an aligned prompt."""
         parent = tip.parent
         if (
             parent is not None
