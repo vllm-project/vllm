@@ -2678,6 +2678,35 @@ def test_priority_running_prefill_continues_when_no_request_slot_is_free():
     assert scheduler.running == [low]
 
 
+def test_priority_running_prefill_goes_before_kv_loads_when_no_slot_is_free():
+    """With no request slot free, a waiting request can only start loading its
+    KV. A running prefill of lower priority goes first even so, and the load
+    leaves out the blocks of a shared prefix that its chunk computes."""
+    scheduler, low = _priority_scheduler_with_running_prefill(
+        max_num_seqs=1,
+        enable_prefix_caching=True,
+        use_kv_connector=mock_kv(matched_tokens=0, is_async=False),
+    )
+    scheduler.scheduler_config.max_num_inflight_kv_loads = 1
+    (high,) = create_requests(1, num_tokens=200, req_ids=["high"])
+    high.priority = 0
+    local_hits = []
+
+    def match(request, num_local_tokens):
+        local_hits.append(num_local_tokens)
+        return 160 - num_local_tokens, True
+
+    assert scheduler.connector is not None
+    scheduler.connector.may_load_async = lambda request: True
+    scheduler.connector.get_num_new_matched_tokens = match
+    scheduler.add_request(high)
+
+    assert _step(scheduler) == {"low": 32}
+    assert high.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    # The chunk of this step included.
+    assert local_hits == [48 + 32]
+
+
 def test_prefill_progress_reports_nothing_when_disabled():
     """A scheduler created with reporting off emits no progress."""
     scheduler = create_scheduler(max_num_batched_tokens=16, max_model_len=256)
