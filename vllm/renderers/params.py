@@ -206,7 +206,7 @@ class RawChatParams(_BaseChatParams):
                     f"{name} must be a boolean, null, or 'auto'.", parameter=name
                 )
 
-        if kwargs.get("continue_final_message"):
+        if kwargs.setdefault("continue_final_message", False):
             if kwargs.get("add_generation_prompt"):
                 raise VLLMValidationError(
                     "Cannot set both `continue_final_message` and "

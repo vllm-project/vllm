@@ -22,6 +22,8 @@ from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams, RawChatParams
 from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 
+_DEFAULT_FLAGS = {"add_generation_prompt": True, "continue_final_message": False}
+
 # ============================================================================
 # Renderer construction
 # ============================================================================
@@ -530,12 +532,12 @@ class TestResolveChatParamsTemplateKwargs:
         resolved = _call_resolve(make_renderer(), request)
 
         assert isinstance(resolved, ChatParams)
-        assert resolved.chat_template_kwargs == {"add_generation_prompt": True}
+        assert resolved.chat_template_kwargs == _DEFAULT_FLAGS
         assert resolved.add_generation_prompt is True
         assert resolved.continue_final_message is False
         kwargs = resolved.get_apply_chat_template_kwargs()
         assert kwargs["add_generation_prompt"] is True
-        assert "continue_final_message" not in kwargs
+        assert kwargs["continue_final_message"] is False
 
     def test_flags_use_merged_kwargs(self, make_renderer) -> None:
         defaults = {"add_generation_prompt": True, "continue_final_message": True}
@@ -583,7 +585,7 @@ class TestResolveChatParamsTemplateKwargs:
         assert resolved.continue_final_message is continue_final
         kwargs = resolved.get_apply_chat_template_kwargs()
         assert kwargs["add_generation_prompt"] is add_prompt
-        assert kwargs.get("continue_final_message", False) is continue_final
+        assert kwargs["continue_final_message"] is continue_final
 
     @pytest.mark.parametrize("value", [None, "auto"])
     def test_unset_generation_defaults(self, make_renderer, value) -> None:
@@ -591,7 +593,7 @@ class TestResolveChatParamsTemplateKwargs:
         config = _make_config(default_chat_template_kwargs=defaults)
         renderer = make_renderer(chat_template_config=config)
         resolved = _call_resolve(renderer, RawChatParams())
-        assert resolved.chat_template_kwargs == {"add_generation_prompt": True}
+        assert resolved.chat_template_kwargs == _DEFAULT_FLAGS
 
     @pytest.mark.parametrize(
         "name", ["add_generation_prompt", "continue_final_message"]
@@ -682,7 +684,7 @@ class TestResolveChatParamsTemplateKwargs:
             renderer,
             _make_chat_params(chat_template_kwargs={"mode": value}),
         )
-        assert resolved.chat_template_kwargs == {"add_generation_prompt": True}
+        assert resolved.chat_template_kwargs == _DEFAULT_FLAGS
 
 
 class TestResolveChatParamsMMProcessorKwargs:

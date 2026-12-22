@@ -19,6 +19,8 @@ from vllm.renderers.hf import HfRenderer
 from vllm.renderers.params import RawChatParams
 from vllm.renderers.types import ChatTemplateConfig
 
+_DEFAULT_FLAGS = {"add_generation_prompt": True, "continue_final_message": False}
+
 
 def _make_renderer(model_dir: Path) -> HfRenderer:
     GPT2Config(architectures=["GPT2LMHeadModel"]).save_pretrained(model_dir)
@@ -127,8 +129,8 @@ class TestChatRequestValidation:
 class TestDefaults:
     """An omitted request effort inherits defaults without deriving thinking."""
 
-    def test_no_effort_or_defaults_leaves_only_generation_prompt(self, renderer):
-        assert _call_resolve(renderer) == {"add_generation_prompt": True}
+    def test_no_effort_or_defaults_leaves_only_generation_flags(self, renderer):
+        assert _call_resolve(renderer) == _DEFAULT_FLAGS
 
     def test_no_effort_inherits_unmapped_server_defaults(self, renderer):
         defaults = {"reasoning_effort": "low", "enable_thinking": False}
@@ -138,12 +140,12 @@ class TestDefaults:
                 reasoning_effort_map={"low": "high"},
             )
         )
-        assert _call_resolve(renderer) == {**defaults, "add_generation_prompt": True}
+        assert _call_resolve(renderer) == {**defaults, **_DEFAULT_FLAGS}
 
     @pytest.mark.parametrize(("effort", "thinking"), [("none", False), ("low", True)])
     def test_unmapped_request_effort_derives_thinking(self, renderer, effort, thinking):
         assert _call_resolve(renderer, effort=effort) == {
-            "add_generation_prompt": True,
+            **_DEFAULT_FLAGS,
             "reasoning_effort": effort,
             "enable_thinking": thinking,
         }
@@ -168,7 +170,7 @@ class TestMappingPrecedence:
         assert _call_resolve(
             renderer, effort="low", kwargs={"reasoning_effort": "medium"}
         ) == {
-            "add_generation_prompt": True,
+            **_DEFAULT_FLAGS,
             "reasoning_effort": "none",
             "enable_thinking": False,
         }
@@ -178,7 +180,7 @@ class TestMappingPrecedence:
             ChatTemplateConfig(reasoning_effort_map={"low": "none"})
         )
         assert _call_resolve(renderer, kwargs={"reasoning_effort": "low"}) == {
-            "add_generation_prompt": True,
+            **_DEFAULT_FLAGS,
             "reasoning_effort": "low",
         }
 
@@ -189,7 +191,7 @@ class TestMappingPrecedence:
         assert _call_resolve(
             renderer, effort="high", kwargs={"reasoning_effort": "medium"}
         ) == {
-            "add_generation_prompt": True,
+            **_DEFAULT_FLAGS,
             "reasoning_effort": "medium",
             "enable_thinking": True,
         }
