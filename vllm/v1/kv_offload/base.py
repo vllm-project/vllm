@@ -122,8 +122,9 @@ class ReqContext:
     num_prompt_tokens: int | None = None
     # Number of prompt and output tokens, excluding speculative tokens.
     num_tokens: int | None = None
-    # End-token position for each key in this request, for managers that need
-    # the request's whole prefix rather than the keys of one call.
+    # End-token position for each key in this request, so managers can recover
+    # prefix order even when store calls arrive out of order (for example, SWA
+    # backfills).
     _offload_key_positions: dict[OffloadKey, int] = field(
         default_factory=dict, repr=False, compare=False, kw_only=True
     )
@@ -249,9 +250,7 @@ class OffloadingEvent:
 class CompletedTransfer:
     """A store or load job that every worker has finished."""
 
-    keys: Sequence[OffloadKey]
-    # The positions given to prepare_store() or prepare_load() for `keys`.
-    positions: Sequence[int]
+    keys: Collection[OffloadKey]
     req_context: ReqContext
     # The trigger given to prepare_store(), or None for a load.
     trigger: StoreTrigger | None
@@ -427,10 +426,7 @@ class OffloadingManager(ABC):
 
     @abstractmethod
     def commit_hits(
-        self,
-        keys: Sequence[OffloadKey],
-        positions: Sequence[int],
-        req_context: ReqContext,
+        self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         """Commit to reading `keys` after a converged `lookup`.
 
@@ -450,7 +446,6 @@ class OffloadingManager(ABC):
 
         Args:
             keys: Every key the load will read.
-            positions: each key's end-token position, parallel to `keys`.
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
@@ -464,8 +459,7 @@ class OffloadingManager(ABC):
     @abstractmethod
     def prepare_load(
         self,
-        keys: Sequence[OffloadKey],
-        positions: Sequence[int],
+        keys: Collection[OffloadKey],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
         """Prepare the given blocks to be read.
@@ -475,7 +469,6 @@ class OffloadingManager(ABC):
 
         Args:
             keys: the keys identifying the blocks.
-            positions: as for commit_hits().
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
@@ -488,8 +481,7 @@ class OffloadingManager(ABC):
     @abstractmethod
     def prepare_store(
         self,
-        keys: Sequence[OffloadKey],
-        positions: Sequence[int],
+        keys: Collection[OffloadKey],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
@@ -501,7 +493,6 @@ class OffloadingManager(ABC):
 
         Args:
             keys: the keys identifying the blocks.
-            positions: as for commit_hits().
             req_context: per-request context (e.g. kv_transfer_params).
             trigger: why the connector asks for the store.
             drain: whether the store continues a finished request's tail. A
