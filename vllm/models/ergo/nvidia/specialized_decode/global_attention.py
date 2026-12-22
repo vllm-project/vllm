@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Ergo BF16-Q FP8-KV global verify-decode attention (SM100/103 tcgen05 kind::f16).
 
-One request verifying q_tokens <= 10 tokens, 8 query heads sharing one KV head of 128,
-paged FP8 E4M3 K|V. Query rows (token * 8 + head, <= 80) sit on MMA M / TMEM
+Requests each verifying q_tokens <= 10 tokens, 8 query heads sharing one KV head
+of 128, paged FP8 E4M3 K|V. Query rows (token * 8 + head, <= 80) sit on MMA M / TMEM
 lanes, so each softmax thread owns one row: row max and sum stay thread-local.
 
 16 warps, setmaxnreg 224 / 120 / 120 / 48 per warpgroup:
@@ -13,10 +13,12 @@ lanes, so each softmax thread owns one row: row max and sum stay thread-local.
   - warps 12..15: 13 TMA K, 14 TMA V, 15 MMA, 12 idle.
 SMEM: 2 x 32 KB FP8 ring + 2 x 32 KB BF16 K + 2 x 32 KB BF16 V (192 KB).
 
-One CTA per SM splits the 128-key tiles (the first total_tiles % CTAs take one
-more). Each CTA stages its rows' normalized partials (FP16) and LSEs (FP32) in
-SMEM, and the softmax warps write them to the workspace; a PDL-chained merge
-kernel, one CTA per (token, head) row, merges every CTA's partial of its row.
+One CTA per SM; each request takes consecutive CTAs in proportion to its
+128-key tiles (see _split), which split them (the first tiles % CTAs take one
+more); one request compiles without that split. Each CTA stages its rows'
+normalized partials (FP16) and LSEs (FP32) in SMEM, and the softmax warps write
+them to the workspace; a PDL-chained merge kernel, one CTA per (token, head)
+row, merges its request's CTAs' partials.
 K/V slots >= seq_len are zeroed before dequant, so FP8 NaN never reaches
 0 * NaN.
 """
@@ -65,6 +67,7 @@ from vllm.models.muse_spark.nvidia.specialized_decode.cutedsl.common.primitives 
 HEADS = 8
 HEAD_DIM = 128
 MAX_QT = 10
+MAX_REQS = 32  # one per lane (_split)
 TILE = 128
 FP8_STAGES = 2  # 32 KB each (K | V)
 K_STAGES = 2  # 32 KB BF16 each
@@ -142,7 +145,7 @@ class ErgoGlobalAttnKernel:
         v_scale: Float32,
         stream: cuda.CUstream,
     ):
-        assert q.shape[0] == self.q_tokens and q.shape[1] == HEADS * HEAD_DIM
+        assert q.shape[1] == HEADS * HEAD_DIM
         assert kv.shape[2] == TILE and kv.shape[3] == 2 * HEAD_DIM
         kv_tmap = create_tensor_map_tiled(
             kv.iterator.toint(),
@@ -163,7 +166,7 @@ class ErgoGlobalAttnKernel:
             min_blocks_per_mp=1,
         )
         self.merge_kernel(seq_lens, out, workspace, v_scale).launch(
-            grid=(self.q_rows, 1, 1),
+            grid=(self.q_rows, seq_lens.shape[0], 1),
             block=(32 * MERGE_WARPS, 1, 1),
             stream=stream,
             use_pdl=True,
@@ -184,11 +187,20 @@ class ErgoGlobalAttnKernel:
         warp = cute.arch.warp_idx()
         lane = cute.arch.lane_idx()
 
-        seq_len = seq_lens[0]
+        MULTI_REQS = seq_lens.shape[0] > 1
+        if const_expr(MULTI_REQS):
+            req, first_cta, num_ctas, seq_len = self._split(seq_lens, cta_idx)
+        else:
+            req, first_cta, num_ctas = Int32(0), Int32(0), Int32(self.num_ctas)
+            seq_len = seq_lens[0]
         total_tiles = (seq_len + TILE - 1) // TILE
+        cta = cta_idx - first_cta
+        active = total_tiles
+        if const_expr(MULTI_REQS):
+            active = cutlass.min(num_ctas, total_tiles)
         # Every active CTA has at least one tile; the rest exit (an exiting CTA
         # counts as a PDL trigger).
-        if cta_idx >= total_tiles:
+        if cta >= active:
             nvvm.exit()
 
         alloc = cutlass.memory.SmemAllocator()
@@ -227,15 +239,15 @@ class ErgoGlobalAttnKernel:
         # The first total_tiles % num_ctas CTAs take one extra tile, so the
         # PDL-gated last tile (on the last CTA) never waits behind an extra one.
         # With fewer tiles than CTAs, CTA i takes tile i.
-        base_t = total_tiles // Int32(self.num_ctas)
-        rem_t = total_tiles % Int32(self.num_ctas)
+        base_t = total_tiles // num_ctas
+        rem_t = total_tiles % num_ctas
         first_tile = Int32(0)
         num_tiles = Int32(0)
-        if cta_idx < rem_t:
-            first_tile = cta_idx * (base_t + Int32(1))
+        if cta < rem_t:
+            first_tile = cta * (base_t + Int32(1))
             num_tiles = base_t + Int32(1)
         else:
-            first_tile = rem_t * (base_t + Int32(1)) + (cta_idx - rem_t) * base_t
+            first_tile = rem_t * (base_t + Int32(1)) + (cta - rem_t) * base_t
             num_tiles = base_t
 
         if warp == Int32(IDLE_WARP):
@@ -275,7 +287,7 @@ class ErgoGlobalAttnKernel:
         # K and V each: FP8 ring full / empty, then BF16 stage full / empty.
         k_mbars = (fp8_k_full_mbar, fp8_k_empty_mbar, k_full_mbar, k_empty_mbar)
         v_mbars = (fp8_v_full_mbar, fp8_v_empty_mbar, v_full_mbar, v_empty_mbar)
-        tma_args = (ring, kv_tmap, block_table, num_tiles, first_tile, new_from)
+        tma_args = (ring, kv_tmap, block_table, req, num_tiles, first_tile, new_from)
         dequant_args = (ring, lane, num_tiles, first_tile, seq_len)
         if warp == Int32(TMA_K_WARP):
             cute.arch.setmaxregister_decrease(REG_TMA_MMA)
@@ -323,6 +335,13 @@ class ErgoGlobalAttnKernel:
         else:
             cute.arch.setmaxregister_increase(REG_SOFTMAX)
             cute.arch.griddepcontrol_wait()
+            # The merge's table entry, after the wait: the previous launch's
+            # merge may still be reading the table.
+            if const_expr(MULTI_REQS):  # noqa: SIM102
+                if (cta == Int32(0)) & (thread_idx == Int32(0)):
+                    meta = self._meta(workspace)
+                    meta[0, req] = first_cta
+                    meta[1, req] = num_ctas
             cute.arch.barrier(barrier_id=BAR_TMEM, number_of_threads=tmem_bar_threads)
             tcgen05.fence_after_thread_sync()
             softmax_mbars = (q_full_mbar, s_full_mbar, p_lo_full_mbar, p_hi_full_mbar)
@@ -331,6 +350,7 @@ class ErgoGlobalAttnKernel:
                 stage,
                 s_tmem_base[0],
                 q,
+                req,
                 warp,
                 lane,
                 num_tiles,
@@ -370,6 +390,46 @@ class ErgoGlobalAttnKernel:
         # kernel start measured 0.4 us slower at 8K.
         cute.arch.griddepcontrol_launch_dependents()
 
+    @cute.jit
+    def _split(self, seq_lens, cta):
+        """Request r takes min(tiles_r, ceil(tiles_r * slots / tiles))
+        consecutive CTAs, with slots = num_ctas - reqs + 1 so that they fit.
+        Returns this CTA's (request, its first CTA, its CTAs, seq_len); CTAs is
+        0 for an idle CTA. Lane r takes request r, so seq_lens is one load."""
+        lane = cute.arch.lane_idx()
+        reqs = seq_lens.shape[0]
+        seq_len = Int32(0)
+        if lane < reqs:
+            seq_len = seq_lens[lane]
+        tiles = (seq_len + TILE - 1) // TILE
+        total = cutlass.max(cute.arch.warp_reduction_sum(tiles), Int32(1))
+        slots = Int32(self.num_ctas) - reqs + Int32(1)
+        n = cutlass.min(tiles, (tiles * slots + total - 1) // total)
+        end = n  # inclusive prefix sum over lanes
+        for k in cutlass.range_constexpr(5):
+            v = cute.arch.shuffle_sync_up(end, 1 << k)
+            end += cutlass.select_(lane >= Int32(1 << k), v, Int32(0))
+        first = end - n
+        hit = cute.arch.vote_ballot_sync((cta >= first) & (cta < end))
+        # The one lane that hit (lane 0 with n = 0 if none did).
+        req = cutlass.max(Int32(31) - Int32(cute.arch.clz(hit)), Int32(0))
+        n = cutlass.select_(hit != Int32(0), n, Int32(0))
+        # Uniform registers: these stay live through every warp role.
+        uniform = cute.arch.make_warp_uniform
+        n = uniform(cute.arch.shuffle_sync(n, req))
+        first = uniform(cute.arch.shuffle_sync(first, req))
+        seq_len = uniform(cute.arch.shuffle_sync(seq_len, req))
+        return uniform(req), first, n, seq_len
+
+    @cute.jit
+    def _meta(self, workspace):
+        """(first CTA, CTAs) per request, after the partials."""
+        return cute.make_tensor(
+            cute.recast_ptr(workspace.iterator, dtype=Int32)
+            + HEADS * self.num_ctas * MAX_QT * SLOT_BYTES // 4,
+            cute.make_layout((2, MAX_REQS), stride=(MAX_REQS, 1)),
+        )
+
     # --- Merge kernel: one CTA per (token, head) row ----------------------------------
 
     @cute.kernel
@@ -379,7 +439,7 @@ class ErgoGlobalAttnKernel:
         through L2 since other SMs wrote them), then warp 0 merges the 16 warp
         results through SMEM."""
         thread_idx, _, _ = cute.arch.thread_idx()
-        row, _, _ = cute.arch.block_idx()
+        row, req, _ = cute.arch.block_idx()
         # Not warp_idx(): its make_warp_uniform cost 3 registers and ~0.3 us here.
         warp = thread_idx >> 5
         lane = thread_idx & 31
@@ -388,8 +448,15 @@ class ErgoGlobalAttnKernel:
         # 0.4-0.9 us faster per layer than triggering after the wait or at the end.
         cute.arch.griddepcontrol_launch_dependents()
         cute.arch.griddepcontrol_wait()
-        total_tiles = (seq_lens[0] + TILE - 1) // TILE
-        n = cutlass.min(Int32(self.num_ctas), total_tiles)
+        MULTI_REQS = seq_lens.shape[0] > 1
+        if const_expr(MULTI_REQS):
+            meta = self._meta(workspace)
+            first_cta = meta[0, req]
+            # An empty request has no CTA to write its entry.
+            n = cutlass.select_(seq_lens[req] > Int32(0), meta[1, req], Int32(0))
+        else:
+            first_cta = Int32(0)
+            n = cutlass.min(Int32(self.num_ctas), (seq_lens[0] + TILE - 1) // TILE)
         parts = cute.make_tensor(
             cute.recast_ptr(workspace.iterator, dtype=Float32),
             cute.make_layout((SLOT_F, self.q_rows, self.num_ctas)),
@@ -403,10 +470,9 @@ class ErgoGlobalAttnKernel:
         for k in cutlass.range_constexpr(per_warp):
             c = warp + Int32(MERGE_WARPS * k)
             if c < n:
-                lses[k] = Float32(
-                    cute.arch.load(rows[None, c].iterator + LSE_F, Float32, cop="cg")
-                )
-                ptr = cute.recast_ptr(rows[None, c].iterator, dtype=Float16)
+                col = rows[None, first_cta + c].iterator
+                lses[k] = Float32(cute.arch.load(col + LSE_F, Float32, cop="cg"))
+                ptr = cute.recast_ptr(col, dtype=Float16)
                 v = cute.arch.load(
                     ptr + 4 * lane, ir.VectorType.get([4], Float16.mlir_type), cop="cg"
                 )
@@ -448,6 +514,8 @@ class ErgoGlobalAttnKernel:
                 tot > Float32(0.0), cute.arch.rcp_approx(tot) * v_scale, Float32(0.0)
             )
             token = row // HEADS
+            if const_expr(MULTI_REQS):
+                token += req * Int32(self.q_tokens)
             head = row % HEADS
             dst = cute.local_tile(
                 out[token, None], (4,), (head * (HEAD_DIM // 4) + lane,)
@@ -458,7 +526,16 @@ class ErgoGlobalAttnKernel:
 
     @cute.jit
     def _tma_loop(
-        self, ring, kv_tmap, block_table, num_tiles, first_tile, new_from, mbars, kv
+        self,
+        ring,
+        kv_tmap,
+        block_table,
+        req,
+        num_tiles,
+        first_tile,
+        new_from,
+        mbars,
+        kv,
     ) -> None:
         full_mbar, empty_mbar = mbars[0], mbars[1]  # the FP8 ring's
         tmap_addr = kv_tmap.get_ptr().toint()
@@ -472,7 +549,7 @@ class ErgoGlobalAttnKernel:
             mbar = full_mbar + s
             if i >= FP8_STAGES:
                 cute.arch.mbarrier_wait(empty_mbar + s, ((i // FP8_STAGES) - 1) & 1)
-            row = block_table[0, tile] * TILE
+            row = block_table[req, tile] * TILE
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive_and_expect_tx(mbar, TILE * HEAD_DIM)
                 tma_load_2d(
@@ -696,6 +773,7 @@ class ErgoGlobalAttnKernel:
         parts,
         tbase,
         q,
+        req,
         warp,
         lane,
         num_tiles,
@@ -714,8 +792,10 @@ class ErgoGlobalAttnKernel:
 
         # This thread's Q row (token * heads + head) as BF16 pairs into
         # TMEM columns [tmem_q, tmem_q + 64) of its lane: QK's A operand.
+        q_elems = self.q_rows * HEAD_DIM
         q_by_row = cute.make_tensor(
-            q.iterator, cute.make_layout((self.q_rows, HEAD_DIM), stride=(HEAD_DIM, 1))
+            q.iterator + cute.assume(req * q_elems, divby=q_elems),
+            cute.make_layout((self.q_rows, HEAD_DIM), stride=(HEAD_DIM, 1)),
         )
         # Every Q byte is read once: skip L1.
         g2r = cute.make_copy_atom(
@@ -883,7 +963,7 @@ def _workspace(device: int, num_ctas: int) -> torch.Tensor:
     """FP16 partials and FP32 LSEs [row, cta], sized for MAX_QT tokens. Shared
     by all launches on the device, which therefore must not run concurrently
     (the decode graph runs its global layers one after another on one stream)."""
-    nbytes = HEADS * num_ctas * MAX_QT * SLOT_BYTES
+    nbytes = HEADS * num_ctas * MAX_QT * SLOT_BYTES + 2 * MAX_REQS * 4
     return torch.zeros(nbytes, dtype=torch.uint8, device=device)
 
 
@@ -908,17 +988,21 @@ def unsupported(kv_cache: torch.Tensor, q_tokens: int, heads: int) -> str | None
     return None
 
 
-def compile_global_attn(q_tokens: int, num_ctas: int | None = None):
+def compile_global_attn(q_tokens: int, reqs: int, num_ctas: int | None = None):
     """num_ctas: one per SM by default (a single wave)."""
     device = torch.accelerator.current_device_index()
-    return _compile(q_tokens, num_ctas or _sm_count(device), device)
+    return _compile(q_tokens, reqs, num_ctas or _sm_count(device), device)
 
 
 @cache
-def _compile(q_tokens: int, num_ctas: int, device: int):
+def _compile(q_tokens: int, reqs: int, num_ctas: int, device: int):
+    """One variant per request count (static shapes): a CUDA graph's count is
+    fixed, and one request then compiles without the cross-request split."""
     assert_not_capturing("Ergo global attention")
     width = HEADS * HEAD_DIM
-    rows = make_fake_tensor(BFloat16, (q_tokens, width), (width, 1), assumed_align=32)
+    rows = make_fake_tensor(
+        BFloat16, (reqs * q_tokens, width), (width, 1), assumed_align=32
+    )
     row_bytes = 2 * HEAD_DIM
     kv = make_fake_tensor(
         Uint8,
@@ -932,10 +1016,8 @@ def _compile(q_tokens: int, num_ctas: int, device: int):
         ErgoGlobalAttnKernel(num_ctas, q_tokens, ld_red),
         rows,
         kv,
-        make_fake_tensor(
-            Int32, (cute.sym_int32(), cute.sym_int32()), (cute.sym_int64(), 1)
-        ),
-        make_fake_tensor(Int32, (cute.sym_int32(),), (cute.sym_int64(),)),
+        make_fake_tensor(Int32, (reqs, cute.sym_int32()), (cute.sym_int64(), 1)),
+        make_fake_tensor(Int32, (reqs,), (cute.sym_int64(),)),
         rows,
         make_fake_tensor(Uint8, (cute.sym_int32(),), (1,), assumed_align=16),
         Float32(1.0),
@@ -956,15 +1038,18 @@ def ergo_global_attn(
     v_scale: float,
     num_ctas: int | None = None,
 ) -> torch.Tensor:
-    """One request of q.shape[0] tokens: q and out [q_tokens, heads * head_dim] BF16
-    contiguous (q 32B-aligned), kv_cache [pages, 1, 128, 2 * head_dim] FP8
-    (tightly packed across pages), block_table [reqs, pages] int32, seq_lens
-    [reqs] int32. Launches on one device share a workspace (allocated by
+    """Reqs = seq_lens.shape[0] requests of q_tokens = q.shape[0] / reqs tokens
+    each: q and out [reqs * q_tokens, heads * head_dim] BF16 contiguous (q
+    32B-aligned), kv_cache [pages, 1, 128, 2 * head_dim] FP8 (tightly packed
+    across pages), block_table [reqs, pages] int32, seq_lens [reqs] int32
+    (reqs <= MAX_REQS). Launches on one device share a workspace (allocated by
     compile_global_attn) and must not run concurrently. Under PDL, seq_lens,
     block_table, and historical KV (< seq_len - q_tokens) must be stable before
     launch; q and the final q_tokens KV rows are gated by griddepcontrol_wait."""
     num_ctas = num_ctas or _sm_count(q.device.index)
-    kernel = _compile(q.shape[0], num_ctas, q.device.index)
+    reqs = seq_lens.shape[0]
+    assert 1 <= reqs <= min(MAX_REQS, num_ctas) and q.shape[0] % reqs == 0
+    kernel = _compile(q.shape[0] // reqs, reqs, num_ctas, q.device.index)
     kernel(
         q,
         kv_cache.view(torch.uint8),
