@@ -1206,17 +1206,13 @@ class RoutedExperts(PluggableLayer):
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
     ) -> list[tuple[str, str, int, str]]:
-        """Build the expert mapping, detecting the LoRA `base_layer.` prefix by
-        scanning `model`'s parameters.
+        """Build the expert mapping.
 
         Legacy entry point for models that still hand-roll `load_weights`; the
         `RoutedExperts` weight loader uses `get_expert_mapping` instead, which
         matches plain checkpoint names whatever the LoRA wrapping.
         See `build_expert_params_mapping` for the returned tuple format.
         """
-        has_base_layer = any(".base_layer." in n for n, _ in model.named_parameters())
-        prefix = "base_layer." if has_base_layer else ""
-        # These loaders index ``params_dict[full_name]``, so both sides get it.
         mapping = RoutedExperts.build_expert_params_mapping(
             ckpt_gate_proj_name,
             ckpt_down_proj_name,
@@ -1224,8 +1220,6 @@ class RoutedExperts(PluggableLayer):
             num_experts,
             num_redundant_experts,
             routed_experts_prefix,
-            lora_base_layer_prefix=prefix,
-            lora_base_layer_prefix_on_param_name=prefix,
         )
 
         # All MoE layers of a model share the same FSE and quantization setup.
@@ -1244,8 +1238,6 @@ class RoutedExperts(PluggableLayer):
         num_experts: int,
         num_redundant_experts: int = 0,
         routed_experts_prefix: str = "routed_experts",
-        lora_base_layer_prefix: str = "",
-        lora_base_layer_prefix_on_param_name: str = "",
         include_fused: bool = False,
         is_gated: bool = True,
     ) -> list[tuple[str, str, int, str]]:
@@ -1260,10 +1252,6 @@ class RoutedExperts(PluggableLayer):
             ckpt_up_proj_name: Name of up projection in checkpoint
             num_experts: Number of logical (non-redundant) experts
             num_redundant_experts: Number of redundant experts
-            lora_base_layer_prefix: LoRA `base_layer.` prefix for the
-                `weight_name` (checkpoint) side
-            lora_base_layer_prefix_on_param_name: same, for the `param_name`
-                side (`make_expert_params_mapping` indexes live names)
             include_fused: Prepend the fused pre-fused-checkpoint entries
             is_gated: Whether w13 holds gate and up (gated activation) or a
                 single up projection. Selects the fused checkpoint layout.
@@ -1293,10 +1281,8 @@ class RoutedExperts(PluggableLayer):
         if routed_experts_prefix != "":
             routed_experts_prefix = f"{routed_experts_prefix}."
 
-        w13 = (
-            f"experts.{lora_base_layer_prefix_on_param_name}{routed_experts_prefix}w13_"
-        )
-        w2 = f"experts.{lora_base_layer_prefix_on_param_name}{routed_experts_prefix}w2_"
+        w13 = f"experts.{routed_experts_prefix}w13_"
+        w2 = f"experts.{routed_experts_prefix}w2_"
 
         fused_mapping = []
         if include_fused:
@@ -1334,10 +1320,7 @@ class RoutedExperts(PluggableLayer):
                 fused_mapping.extend(
                     (
                         w13,
-                        (
-                            f"experts.{physical_to_logical_map[expert_id]}."
-                            f"{gate_up}.{lora_base_layer_prefix}"
-                        ),
+                        f"experts.{physical_to_logical_map[expert_id]}.{gate_up}.",
                         expert_id,
                         shard_id,
                     )
@@ -1349,7 +1332,7 @@ class RoutedExperts(PluggableLayer):
             # (param_name, weight_name, expert_id, shard_id)
             (
                 w13 if weight_name in [ckpt_gate_proj_name, ckpt_up_proj_name] else w2,
-                f"experts.{physical_to_logical_map[expert_id]}.{weight_name}.{lora_base_layer_prefix}",
+                f"experts.{physical_to_logical_map[expert_id]}.{weight_name}.",
                 expert_id,
                 shard_id,
             )

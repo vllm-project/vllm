@@ -29,28 +29,39 @@ use vllm_text::{TextRequest, TextRequestProcessor};
 
 use super::*;
 use crate::config::ApiServerOptions;
+use crate::grpc::pb;
 use crate::routes::build_router;
 use crate::routes::tests::sse_json_payloads;
 
 /// The worker's gRPC server, with `worker` as its text backend and `script`
-/// as its engine, serving `vllm.Control` only with `serve_control`, and a
-/// `GrpcLlm` that generates on it.
+/// as its engine, which reports `ready`, serving `vllm.Control` only with
+/// `serve_control`, and a `GrpcLlm` that generates on it.
 async fn remote_llm<F>(
     worker: FakeTextBackend,
+    ready: EngineCoreReadyResponse,
     serve_control: bool,
     script: F,
 ) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (inference, control, engine_health, engine_task) = setup_grpc_service_with_engine_script(
-        b"engine-remote-llm",
-        default_ready_response(),
-        Arc::new(worker),
-        None,
-        script,
-    )
-    .await;
+    remote_llm_on_engine(b"engine-remote-llm", worker, ready, serve_control, script).await
+}
+
+/// [`remote_llm`] with the worker's engine at `engine_id`.
+async fn remote_llm_on_engine<F>(
+    engine_id: impl Into<EngineId>,
+    worker: FakeTextBackend,
+    ready: EngineCoreReadyResponse,
+    serve_control: bool,
+    script: F,
+) -> (GrpcLlm, tokio::task::JoinHandle<()>, MockEngineTask)
+where
+    F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
+{
+    let (inference, control, engine_health, engine_task) =
+        setup_grpc_service_with_engine_script(engine_id, ready, Arc::new(worker), None, script)
+            .await;
     let (channel, server_task) = start_grpc_test_server(
         inference,
         serve_control.then_some(control),
@@ -59,7 +70,12 @@ where
     )
     .await;
     let llm = GrpcLlm::new(channel, NonZeroU32::new(1024).unwrap());
-    // `GrpcLlm` turns ready once it knows whether the worker has a tokenizer.
+    wait_ready(&llm).await;
+    (llm, server_task, engine_task)
+}
+
+/// `GrpcLlm` turns ready once it knows whether the worker has a tokenizer.
+async fn wait_ready(llm: &GrpcLlm) {
     tokio::time::timeout(
         Duration::from_secs(10),
         llm.subscribe_readiness().wait_for(|r| *r),
@@ -67,7 +83,6 @@ where
     .await
     .expect("the worker turns serving")
     .expect("readiness channel");
-    (llm, server_task, engine_task)
 }
 
 /// A local `EngineCoreLlm` backed by a mock engine that runs `script`.
@@ -138,6 +153,7 @@ where
     let (remote_tx, remote_request) = tokio::sync::oneshot::channel();
     let (remote, server_task, engine_task) = remote_llm(
         worker,
+        default_ready_response(),
         true,
         serve_request(make_script(), |req| remote_tx.send(req).unwrap()),
     )
@@ -192,7 +208,8 @@ async fn remote_llm_app<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (llm, server_task, engine_task) = remote_llm(worker, true, script).await;
+    let (llm, server_task, engine_task) =
+        remote_llm(worker, default_ready_response(), true, script).await;
     (frontend_app(llm), server_task, engine_task)
 }
 
@@ -494,7 +511,8 @@ async fn post_matching_local(
         local_tx.send(request).unwrap()
     }))
     .await;
-    let mut local = post_json(app, uri, &body).await;
+    // Dropping the app drops the engine client, which can lose a pending abort.
+    let mut local = post_json(app.clone(), uri, &body).await;
     finish_engine(engine_task).await;
 
     let [remote_request, local_request] = [remote_request.await, local_request.await]
@@ -590,6 +608,7 @@ async fn remote_llm_request_ends_with_the_worker_stop_string_finish_without_cont
 async fn request_ends_with_the_worker_stop_string_finish(serve_control: bool) {
     let (llm, server_task, engine_task) = remote_llm(
         FakeTextBackend::default(),
+        default_ready_response(),
         serve_control,
         serve_request(hello_until_aborted, drop),
     )
@@ -739,8 +758,11 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
     ];
     let (received_tx, mut received) = tokio::sync::mpsc::unbounded_channel();
     let num_requests = cases.len();
-    let (llm, server_task, engine_task) =
-        remote_llm(FakeTextBackend::default(), true, move |dealer, push| {
+    let (llm, server_task, engine_task) = remote_llm(
+        FakeTextBackend::default(),
+        default_ready_response(),
+        true,
+        move |dealer, push| {
             boxed_test_future(async move {
                 for _ in 0..num_requests {
                     let request = decode_add_request(&recv_engine_message(dealer).await);
@@ -758,8 +780,9 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
                     received_tx.send(request).expect("test receives the request");
                 }
             })
-        })
-        .await;
+        },
+    )
+    .await;
     let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
 
     for (sent, parsed) in cases {
@@ -778,6 +801,51 @@ async fn remote_llm_forwards_structured_outputs_and_stream_interval() {
         assert_eq!(structured_outputs.params, parsed.unwrap_or(sent));
         assert_eq!(request.reasoning_ended, Some(false));
     }
+    engine_task.await.expect("mock engine task");
+    server_task.abort();
+}
+
+/// `GrpcLlm` sends a request's data-parallel rank to the worker, which routes
+/// by it and rejects a rank none of its engines has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_pins_the_data_parallel_rank_on_the_worker() {
+    let (llm, server_task, engine_task) = remote_llm_on_engine(
+        EngineId::from_engine_index(3),
+        FakeTextBackend::default(),
+        default_ready_response(),
+        true,
+        |dealer, push| {
+            boxed_test_future(async move {
+                let request = recv_add_request(dealer).await;
+                hel_until_length(dealer, push, request.request_id).await;
+            })
+        },
+    )
+    .await;
+    let processor = TextRequestProcessor::new(Arc::new(FakeTextBackend::default()), 1024);
+    let request = |data_parallel_rank| {
+        let mut request = TextRequest::for_test();
+        request.data_parallel_rank = data_parallel_rank;
+        processor.prepare(request).expect("prepare request").generate_request
+    };
+
+    let error = match llm.generate(request(Some(0))).await {
+        Ok(_) => panic!("rank 0 is not on the worker"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, vllm_llm::Error::RemoteInvalidRequest { message }
+            if message.contains("connected ranks: [3]")),
+        "{error}"
+    );
+
+    let outputs = llm.generate(request(Some(3))).await.expect("generate on rank 3");
+    let output = outputs.collect_output().await.expect("collect output");
+    assert_eq!(
+        output.token_ids,
+        [u32::from(b'h'), u32::from(b'e'), u32::from(b'l')]
+    );
     engine_task.await.expect("mock engine task");
     server_task.abort();
 }
@@ -1189,4 +1257,359 @@ async fn remote_llm_engine_error_reaches_the_client() {
           }
         ]"#]]
     .assert_eq(&pretty(&json!(summary)));
+}
+
+/// An engine error mid-stream ends a streaming `/v1/responses` with
+/// `response.failed`. A local engine reports the usage and that the model
+/// failed. Over `GrpcLlm` the worker turns the error into a gRPC status, so
+/// the usage never arrives and the message differs. Pinned here as the current
+/// behavior.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_responses_stream_engine_error_differs_from_local() {
+    let body = json!({"model": "test-model", "input": "hello", "stream": true});
+    let (app, server_task, engine_task) = remote_llm_app(
+        FakeTextBackend::default(),
+        serve_request(h_then_engine_error, drop),
+    )
+    .await;
+    let (_, remote) = post_json(app, "/v1/responses", &body).await;
+    finish_engine(engine_task).await;
+    server_task.abort();
+    let (app, engine_task) = local_app(serve_request(h_then_engine_error, drop)).await;
+    let (_, local) = post_json(app, "/v1/responses", &body).await;
+    finish_engine(engine_task).await;
+
+    let [remote, local] = [remote, local].map(|events| {
+        let last = events.as_array().and_then(|e| e.last()).expect("events").clone();
+        let response = &last["response"];
+        json!({
+            "type": last["type"],
+            "status": response["status"],
+            "usage": response["usage"],
+            "error": response["error"],
+        })
+    });
+    expect![[r#"
+        {
+          "remote": {
+            "type": "response.failed",
+            "status": "failed",
+            "usage": null,
+            "error": {
+              "code": "server_error",
+              "message": "The response stream failed before generation completed."
+            }
+          },
+          "local": {
+            "type": "response.failed",
+            "status": "failed",
+            "usage": {
+              "input_tokens": 5,
+              "input_tokens_details": {
+                "cached_tokens": 2,
+                "cache_write_tokens": 3,
+                "input_tokens_per_turn": [],
+                "cached_tokens_per_turn": []
+              },
+              "output_tokens": 1,
+              "output_tokens_details": {
+                "reasoning_tokens": 0,
+                "tool_output_tokens": 0,
+                "output_tokens_per_turn": [],
+                "tool_output_tokens_per_turn": []
+              },
+              "total_tokens": 6
+            },
+            "error": {
+              "code": "server_error",
+              "message": "The model failed to generate a response."
+            }
+          }
+        }"#]]
+    .assert_eq(&pretty(&json!({"remote": remote, "local": local})));
+}
+
+/// What `ScriptedInference` answers `GenerateStream` with: a status before the
+/// stream starts, or the stream's frames.
+type ScriptedFrames = Result<Vec<Result<pb::GenerateResponse, Status>>, Status>;
+
+/// A `vllm.Inference` that answers every `GenerateStream` with the same frames,
+/// for worker statuses that the real worker does not produce on demand.
+struct ScriptedInference(ScriptedFrames);
+
+#[tonic::async_trait]
+impl pb::inference_server::Inference for ScriptedInference {
+    type GenerateStreamStream =
+        futures::stream::Iter<std::vec::IntoIter<Result<pb::GenerateResponse, Status>>>;
+
+    async fn generate(
+        &self,
+        _request: tonic::Request<pb::GenerateRequest>,
+    ) -> Result<tonic::Response<pb::GenerateResponse>, Status> {
+        Err(Status::unimplemented("GrpcLlm only calls GenerateStream"))
+    }
+
+    async fn generate_stream(
+        &self,
+        _request: tonic::Request<pb::GenerateRequest>,
+    ) -> Result<tonic::Response<Self::GenerateStreamStream>, Status> {
+        Ok(tonic::Response::new(futures::stream::iter(self.0.clone()?)))
+    }
+}
+
+/// A serving worker with only `ScriptedInference`, and an HTTP frontend that
+/// generates on it through `GrpcLlm`.
+async fn scripted_worker_app(
+    frames: ScriptedFrames,
+) -> (axum::Router, tokio::task::JoinHandle<()>) {
+    let (reporter, health) = health_reporter();
+    reporter
+        .set_service_status("vllm.Inference", tonic_health::ServingStatus::Serving)
+        .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind grpc listener");
+    let address = listener.local_addr().expect("local addr");
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    let server_task = tokio::spawn(async move {
+        let _reporter = reporter;
+        TonicServer::builder()
+            .add_service(health)
+            .add_service(InferenceServer::new(ScriptedInference(frames)))
+            .serve_with_incoming(incoming)
+            .await
+            .expect("grpc server");
+    });
+    let llm = GrpcLlm::from_url(format!("http://{address}"), NonZeroU32::new(1024).unwrap())
+        .expect("worker url");
+    wait_ready(&llm).await;
+    (frontend_app(llm), server_task)
+}
+
+/// The worker's prompt frame for "hello", then one frame with the token "h".
+fn prompt_and_h_frames() -> Vec<Result<pb::GenerateResponse, Status>> {
+    vec![
+        Ok(pb::GenerateResponse {
+            prompt_info: Some(pb::PromptInfo {
+                num_prompt_tokens: 5,
+                token_ids: b"hello".map(u32::from).into(),
+                ..Default::default()
+            }),
+            outputs: None,
+            prefill_progress: None,
+        }),
+        Ok(pb::GenerateResponse {
+            prompt_info: None,
+            outputs: Some(pb::SequenceOutput {
+                num_tokens: 1,
+                token_ids: vec![u32::from(b'h')],
+                ..Default::default()
+            }),
+            prefill_progress: None,
+        }),
+    ]
+}
+
+/// The HTTP status and the error's `type` and `param` for a Chat request with
+/// `stream`, marking an error that came as an SSE event after a 200.
+async fn chat_error(app: axum::Router, stream: bool) -> String {
+    let body = json!({
+        "model": "test-model",
+        "messages": chat_messages(),
+        "max_tokens": 8,
+        "stream": stream,
+    });
+    let (status, json) = post_json(app, "/v1/chat/completions", &body).await;
+    let (event, error) = match json.as_array() {
+        Some(events) => ("event ", &events.last().expect("sse events")["error"]),
+        None => ("", &json["error"]),
+    };
+    let kind = error["type"].as_str().expect("error type");
+    format!("{} {event}{kind} param={}", status.as_u16(), error["param"])
+}
+
+/// How the frontend reports each worker status that arrives before the stream
+/// starts or after the first token, to a non-streaming and a streaming
+/// request. Chat stands in for every route: the mapping is route-independent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_maps_worker_status_to_http() {
+    let codes = [
+        Code::InvalidArgument,
+        Code::OutOfRange,
+        Code::FailedPrecondition,
+        Code::Unavailable,
+        Code::ResourceExhausted,
+        Code::Internal,
+        Code::Unknown,
+        Code::DeadlineExceeded,
+        Code::NotFound,
+        Code::PermissionDenied,
+    ];
+    let mut lines = Vec::new();
+    for code in codes {
+        let status = Status::new(code, "worker status");
+        let mid_stream = prompt_and_h_frames().into_iter().chain([Err(status.clone())]);
+        for (when, frames) in [("before", Err(status)), ("mid", Ok(mid_stream.collect()))] {
+            let (app, server_task) = scripted_worker_app(frames).await;
+            lines.push(format!(
+                "{code:?} {when}: {} | stream: {}",
+                chat_error(app.clone(), false).await,
+                chat_error(app, true).await,
+            ));
+            server_task.abort();
+        }
+    }
+
+    // No worker listens on the port.
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("free port");
+    let llm = GrpcLlm::from_url(format!("http://{address}"), NonZeroU32::new(1024).unwrap())
+        .expect("worker url");
+    let app = frontend_app(llm);
+    lines.push(format!(
+        "unreachable: {} | stream: {}",
+        chat_error(app.clone(), false).await,
+        chat_error(app, true).await,
+    ));
+
+    expect![[r#"
+        InvalidArgument before: 400 BadRequestError param=null | stream: 400 BadRequestError param=null
+        InvalidArgument mid: 400 BadRequestError param=null | stream: 200 event BadRequestError param=null
+        OutOfRange before: 400 BadRequestError param=null | stream: 400 BadRequestError param=null
+        OutOfRange mid: 400 BadRequestError param=null | stream: 200 event BadRequestError param=null
+        FailedPrecondition before: 400 BadRequestError param=null | stream: 400 BadRequestError param=null
+        FailedPrecondition mid: 400 BadRequestError param=null | stream: 200 event BadRequestError param=null
+        Unavailable before: 503 ServiceUnavailableError param=null | stream: 503 ServiceUnavailableError param=null
+        Unavailable mid: 503 ServiceUnavailableError param=null | stream: 200 event ServiceUnavailableError param=null
+        ResourceExhausted before: 503 ServiceUnavailableError param=null | stream: 503 ServiceUnavailableError param=null
+        ResourceExhausted mid: 503 ServiceUnavailableError param=null | stream: 200 event ServiceUnavailableError param=null
+        Internal before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
+        Internal mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        Unknown before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
+        Unknown mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        DeadlineExceeded before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
+        DeadlineExceeded mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        NotFound before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
+        NotFound mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        PermissionDenied before: 500 InternalServerError param=null | stream: 500 InternalServerError param=null
+        PermissionDenied mid: 500 InternalServerError param=null | stream: 200 event InternalServerError param=null
+        unreachable: 503 ServiceUnavailableError param=null | stream: 503 ServiceUnavailableError param=null"#]].assert_eq(&lines.join("\n"));
+}
+
+/// What the frontend answers when a Chat request sets a field that `GrpcLlm`
+/// does not forward. The worker fails every call, so a request that reaches it
+/// shows up as a 500.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_rejects_unsupported_fields() {
+    let (mut app, server_task) =
+        scripted_worker_app(Err(Status::internal("the worker was called"))).await;
+    let base = json!({"model": "test-model", "messages": chat_messages(), "max_tokens": 8});
+    let with = |field: &str, value: serde_json::Value| {
+        let mut body = base.clone();
+        body[field] = value;
+        body
+    };
+    let cases = [
+        ("n", with("n", json!(2)), None),
+        ("vllm_xargs", with("vllm_xargs", json!({"key": 1})), None),
+        (
+            "kv_transfer_params",
+            with("kv_transfer_params", json!({"do_remote_decode": true})),
+            None,
+        ),
+        (
+            "X-data-parallel-rank",
+            base.clone(),
+            Some(("X-data-parallel-rank", "1")),
+        ),
+    ];
+    let mut lines = Vec::new();
+    for (name, body, header) in cases {
+        let mut request = json_request("/v1/chat/completions", &body);
+        if let Some((key, value)) = header {
+            request.headers_mut().insert(key, value.parse().expect("header value"));
+        }
+        let response = app.call(request).await.expect("call app");
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        let error = &json["error"];
+        let kind = error["type"].as_str().expect("error type");
+        lines.push(format!(
+            "{name}: {} {kind} param={} {}",
+            status.as_u16(),
+            error["param"],
+            error["message"],
+        ));
+    }
+    server_task.abort();
+
+    expect![[r#"
+        n: 400 BadRequestError param="n > 1" "`n > 1` is not supported"
+        vllm_xargs: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\""
+        kv_transfer_params: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\""
+        X-data-parallel-rank: 500 InternalServerError param=null "failed to submit chat request: remote error: code: 'Internal error', message: \"the worker was called\"""#]].assert_eq(&lines.join("\n"));
+}
+
+/// A worker whose model is shorter than the frontend's limit rejects a prompt
+/// that the frontend accepted. The frontend answers 400, before any stream.
+///
+/// A local engine reports `param: "input_tokens"`, which doesn't reach the
+/// client over gRPC, and its message has no gRPC status prefix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_worker_rejection_is_a_bad_request() {
+    let ready = EngineCoreReadyResponse {
+        max_model_len: 4,
+        ..default_ready_response()
+    };
+    let (llm, server_task, engine_task) =
+        remote_llm(FakeTextBackend::default(), ready, true, |_, _| {
+            boxed_test_future(async {})
+        })
+        .await;
+    let app = frontend_app(llm);
+    let mut responses = Vec::new();
+    for stream in [false, true] {
+        let body = json!({
+            "model": "test-model",
+            "messages": chat_messages(),
+            "max_tokens": 8,
+            "stream": stream,
+        });
+        let (status, json) = post_json(app.clone(), "/v1/chat/completions", &body).await;
+        responses.push(json!({"status": status.as_u16(), "body": json}));
+    }
+    finish_engine(engine_task).await;
+    server_task.abort();
+
+    expect![[r#"
+        [
+          {
+            "status": 400,
+            "body": {
+              "error": {
+                "message": "code: 'Client specified an invalid argument', message: \"This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.\"",
+                "type": "BadRequestError",
+                "param": null,
+                "code": 400
+              }
+            }
+          },
+          {
+            "status": 400,
+            "body": {
+              "error": {
+                "message": "code: 'Client specified an invalid argument', message: \"This model's maximum context length is 4 tokens. However, your prompt contains 5 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt.\"",
+                "type": "BadRequestError",
+                "param": null,
+                "code": 400
+              }
+            }
+          }
+        ]"#]].assert_eq(&pretty(&json!(responses)));
 }

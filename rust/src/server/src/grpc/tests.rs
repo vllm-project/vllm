@@ -27,7 +27,7 @@ use tonic_health::pb::health_check_response::ServingStatus as HealthServingStatu
 use tonic_health::pb::health_client::HealthClient;
 use tonic_health::server::health_reporter;
 use tower::service_fn;
-use vllm_chat::multimodal::{MmLimitPerPrompt, MmLimitSpec, MmModality};
+use vllm_chat::multimodal::{MmLimitPerPrompt, MmLimitSpec, MmModality, MmProcessorCache};
 use vllm_chat::{
     ChatBackend, ChatLlm, ChatRenderer, ChatRequest, ChatTextBackend, DefaultChatOutputProcessor,
     DynChatOutputProcessor, DynChatRenderer, NewChatOutputProcessorOptions, ParserSelection,
@@ -62,7 +62,7 @@ use vllm_engine_core_client::test_utils::{
 use vllm_engine_core_client::{EngineCoreClient, EngineCoreClientConfig, EngineId, TransportMode};
 use vllm_llm::EngineCoreLlm;
 use vllm_metrics::METRICS;
-use vllm_mm_cache::{MmCacheConfig, MmProcessorShmCache};
+use vllm_mm_cache::{MmCacheConfig, MmHandouts, MmProcessorShmCache};
 use vllm_text::tokenizer::DynTokenizer;
 use vllm_text::{Prompt, SamplingHints, TextBackend};
 use vllm_tokenizer::test_utils::{PanickingTokenizer, TestTokenizer};
@@ -502,15 +502,8 @@ async fn setup_grpc_service_with_state<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    let (state, engine_health, engine_task) = setup_app_state_with_chat(
-        engine_id,
-        ready,
-        backend,
-        |chat| chat,
-        configure_state,
-        script,
-    )
-    .await;
+    let (state, engine_health, engine_task) =
+        setup_app_state_with_chat(engine_id, ready, backend, None, configure_state, script).await;
     (
         InferenceServer::new(InferenceServiceImpl::new(state.clone()))
             .max_decoding_message_size(crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES),
@@ -531,24 +524,16 @@ async fn setup_app_state_with_engine_script<F>(
 where
     F: for<'a> FnOnce(&'a mut DealerSocket, &'a mut PushSocket) -> TestFuture<'a> + Send + 'static,
 {
-    setup_app_state_with_chat(
-        engine_id,
-        ready,
-        backend,
-        |chat| chat,
-        |state| state,
-        script,
-    )
-    .await
+    setup_app_state_with_chat(engine_id, ready, backend, None, |state| state, script).await
 }
 
-/// Like [`setup_app_state_with_engine_script`], with `customize` applied to
-/// the chat LLM and `configure_state` to the state.
+/// Like [`setup_app_state_with_engine_script`], with the shm processor cache
+/// wired as `build_state` does and `configure_state` applied to the state.
 async fn setup_app_state_with_chat<F>(
     engine_id: impl Into<EngineId>,
     ready: EngineCoreReadyResponse,
     backend: Arc<dyn ChatTextBackend>,
-    customize: impl FnOnce(ChatLlm) -> ChatLlm,
+    mm_cache: Option<Arc<MmProcessorCache>>,
     configure_state: impl FnOnce(AppState) -> AppState,
     script: F,
 ) -> (Arc<AppState>, EngineHealth, MockEngineTask)
@@ -576,13 +561,16 @@ where
     )
     .await
     .expect("connect client");
-    let llm = EngineCoreLlm::new(client);
+    let llm = EngineCoreLlm::new(client)
+        .with_mm_handouts(mm_cache.clone().map(|cache| cache as Arc<dyn MmHandouts>));
     let engine_health = EngineHealth::subscribe(&llm);
 
-    let chat = ChatLlm::from_shared_backend(llm, backend).with_served_model_name("test-model");
+    let chat = ChatLlm::from_shared_backend(llm, backend)
+        .with_served_model_name("test-model")
+        .with_mm_processor_cache(mm_cache);
     let state = Arc::new(configure_state(AppState::new(
         vec!["test-model".to_string()],
-        customize(chat),
+        chat,
     )));
     (state, engine_health, engine_task)
 }
@@ -1428,12 +1416,11 @@ async fn prompt_media_keeps_cpu_kwargs_with_the_shm_processor_cache() {
         .expect("create shm cache"),
     );
     cache.set_n_readers(1);
-    let state_cache = Arc::clone(&cache);
     let (state, engine_health, engine_task) = setup_app_state_with_chat(
         b"engine-grpc-prompt-media-shm",
         default_ready_response(),
         multimodal_backend(),
-        |chat| chat.with_mm_processor_cache(Some(state_cache)),
+        Some(Arc::clone(&cache)),
         |state| state,
         |dealer, push| {
             boxed_test_future(async move {
@@ -2267,6 +2254,102 @@ async fn unary_generate_invalid_structured_outputs_returns_invalid_argument() {
         assert!(status.message().contains(message), "{}", status.message());
     }
 
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn streaming_prefill_progress_survives_a_mixed_output() {
+    let (inference, control, health, engine_task) = setup_grpc_service_with_engine_script(
+        b"engine-grpc-prefill-progress".to_vec(),
+        default_ready_response(),
+        Arc::new(FakeTextBackend::default()),
+        None,
+        |dealer, push| {
+            boxed_test_future(async move {
+                let frames = recv_engine_message(dealer).await;
+                let request: EngineCoreRequest =
+                    rmp_serde::from_slice(&frames[1]).expect("decode generation request");
+                assert_eq!(request.external_req_id.as_deref(), Some("progress-request"));
+                send_outputs(
+                    push,
+                    RequestBatchOutputs {
+                        outputs: vec![
+                            EngineCoreOutput {
+                                remaining_prefill_tokens: Some(1),
+                                ..request_output(&request.request_id, vec![], None)
+                            },
+                            // One output, as the scheduler emits it: progress,
+                            // the token and the finish reason.
+                            EngineCoreOutput {
+                                remaining_prefill_tokens: Some(0),
+                                ..request_output(
+                                    &request.request_id,
+                                    vec![b'h' as u32],
+                                    Some(EngineCoreFinishReason::Length),
+                                )
+                            },
+                        ],
+                        ..Default::default()
+                    }
+                    .into(),
+                )
+                .await;
+            })
+        },
+    )
+    .await;
+    let (channel, server_task) = start_grpc_test_server(
+        inference,
+        control,
+        health,
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut client = InferenceClient::new(channel);
+    let request = pb::GenerateRequest {
+        request_id: "progress-request".to_string(),
+        model: "test-model".to_string(),
+        prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
+            ids: vec![1, 2, 3, 4, 5],
+        })),
+        ..Default::default()
+    };
+    let mut stream = client.generate_stream(request).await.expect("stream request").into_inner();
+    let first = tokio::time::timeout(Duration::from_secs(10), stream.message())
+        .await
+        .expect("progress timeout")
+        .expect("progress response")
+        .expect("progress frame");
+    assert!(first.prompt_info.is_none());
+    assert!(first.outputs.is_none());
+    let progress = first.prefill_progress.expect("prefill progress");
+    assert_eq!(progress.remaining_prefill_tokens, 1);
+
+    let responses: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.map(|item| item.expect("stream output")).collect(),
+    )
+    .await
+    .expect("stream completion timeout");
+    assert!(responses.iter().any(|response| response.prompt_info.is_some()));
+    // The frontend splits that output, so the progress frame comes first.
+    let terminal = responses
+        .iter()
+        .position(|response| {
+            response.outputs.as_ref().is_some_and(|output| output.finish_info.is_some())
+        })
+        .expect("a terminal output frame");
+    assert!(!responses[terminal].outputs.as_ref().unwrap().text.is_empty());
+    assert_eq!(
+        responses[..terminal]
+            .iter()
+            .filter_map(|response| response.prefill_progress.as_ref())
+            .map(|progress| progress.remaining_prefill_tokens)
+            .next_back(),
+        Some(0)
+    );
+    engine_task.await.expect("mock engine task");
     server_task.abort();
 }
 
@@ -3537,7 +3620,7 @@ async fn control_aggregates_multi_engine_capacity() {
                 engine_start_index: start_rank,
                 engine_count: 2,
                 data_parallel_size: global_size,
-                ready_timeout: Duration::from_secs(2),
+                ready_timeout: Some(Duration::from_secs(2)),
             },
             coordinator_mode: None,
             model_name: "test-model".to_string(),
@@ -4014,7 +4097,11 @@ async fn subscribe_kv_events(service: &KvEventsServiceImpl) -> Result<KvEventStr
 }
 
 async fn next_kv_event_batch(stream: &mut KvEventStream) -> Result<pb::KvEventBatch, Status> {
-    stream.next().await.expect("the stream never ends on its own")
+    let response = stream.next().await.expect("the stream never ends on its own")?;
+    match response.item {
+        Some(pb::subscribe_kv_events_response::Item::Batch(batch)) => Ok(batch),
+        item => panic!("expected a batch, got {item:?}"),
+    }
 }
 
 fn kv_event_batch(events: Vec<KvCacheEvent>) -> KvEventBatch {
