@@ -134,13 +134,19 @@ steps:
     VLLM_WORKER_MULTIPROC_METHOD: "spawn"
   source_file_dependencies:
     - vllm/config/ec_transfer.py
+    - vllm/distributed/ec_transfer/ec_transfer_state.py
+    - vllm/distributed/ec_transfer/ec_connector/base.py
+    - vllm/distributed/ec_transfer/ec_connector/factory.py
     - vllm/distributed/ec_transfer/ec_connector/cpu/
     - vllm/platforms/xpu.py
     - vllm/utils/host_memory.py
-    - vllm/v1/core/
-    - vllm/v1/worker/gpu/
+    - vllm/v1/core/encoder_cache_manager.py
+    - vllm/v1/worker/gpu/ec_connector.py
+    - vllm/v1/worker/gpu/mm/
+    - vllm/v1/worker/xpu_model_runner.py
     - examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py
     - tests/v1/ec_connector/integration/test_nixl_failure.py
+    - tests/v1/ec_connector/integration/hato.jpg
   commands:
     - pytest -v -s tests/v1/ec_connector/integration/test_nixl_failure.py
 
