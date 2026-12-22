@@ -103,6 +103,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     KVQuantMode,
     MultiComponentSpec,
+    get_kv_quant_mode,
     is_quantized_kv_cache,
 )
 from vllm.v1.utils import CpuGpuBuffer
@@ -1389,7 +1390,12 @@ class FlashInferMetadataBuilder(AttentionMetadataBuilder[FlashInferMetadata]):
 
     def _resolve_cache_dtype(self) -> str:
         cache_dtype = self.cache_config.cache_dtype
-        if cache_dtype != "auto":
+        # A group whose quant mode differs from `cache_dtype` (e.g. FP8
+        # sliding-window layers under `nvfp4_swa_fp8`) takes its layers' dtype.
+        if (
+            cache_dtype != "auto"
+            and get_kv_quant_mode(cache_dtype) == self.kv_cache_spec.kv_quant_mode
+        ):
             return cache_dtype
 
         layer_cache_dtype = get_kv_cache_dtype_from_layers(
@@ -2475,8 +2481,6 @@ class FlashInferImpl(AttentionImpl):
         self.logits_soft_cap = logits_soft_cap
         self.kv_sharing_target_layer_name = kv_sharing_target_layer_name
 
-        self.num_queries_per_kv = self.num_heads // self.num_kv_heads
-
         if attn_type != AttentionType.DECODER:
             raise NotImplementedError(
                 "Encoder self-attention and "
@@ -3007,6 +3011,10 @@ class FlashInferImpl(AttentionImpl):
                     out = self._nvfp4_fp8_out[:num_prefill_tokens]
 
                 prefill_kv_block_scales = None
+                prefill_bmm1_scale, prefill_bmm2_scale = (
+                    self.bmm1_scale,
+                    self.bmm2_scale,
+                )
                 if self.is_kvcache_nvfp4:
                     # NVFP4 trtllm-gen kernel requires FP8 query.
                     assert attn_metadata.q_data_type_prefill == FP8_DTYPE, (
@@ -3049,6 +3057,9 @@ class FlashInferImpl(AttentionImpl):
                         layer._v_scale,
                         attn_metadata.q_data_type_prefill,
                     )
+                    # The dequant applied k/v scales; a BF16 query has no
+                    # q_scale and no fused output quant.
+                    prefill_bmm1_scale, prefill_bmm2_scale = self.scale, 1.0
                 else:
                     mock_kv_cache = kv_cache_tuple
                     mock_block_table = block_tables_prefill
@@ -3083,8 +3094,8 @@ class FlashInferImpl(AttentionImpl):
                     seq_lens=seq_lens_prefill,
                     max_q_len=attn_metadata.prefill.max_q_len,
                     max_kv_len=attn_metadata.prefill.max_seq_len,
-                    bmm1_scale=self.bmm1_scale,
-                    bmm2_scale=self.bmm2_scale,
+                    bmm1_scale=prefill_bmm1_scale,
+                    bmm2_scale=prefill_bmm2_scale,
                     batch_size=attn_metadata.num_prefills,
                     cum_seq_lens_q=attn_metadata.prefill.cum_seq_lens_q,
                     cum_seq_lens_kv=attn_metadata.prefill.cum_seq_lens_kv,

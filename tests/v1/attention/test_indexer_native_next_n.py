@@ -16,8 +16,16 @@ from vllm.v1.attention.backends.mla import indexer
 NUM_SMS = 114  # H100 PCIe
 
 
-def _set_arch(monkeypatch, family: int, *, cuda: bool = True, deep_gemm: bool = True):
+def _set_arch(
+    monkeypatch,
+    family: int,
+    *,
+    cuda: bool = True,
+    deep_gemm: bool = True,
+    xpu: bool = False,
+):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(current_platform, "is_xpu", lambda: xpu)
     monkeypatch.setattr(
         current_platform,
         "is_device_capability_family",
@@ -55,6 +63,17 @@ def test_native_decode_gate_without_deepgemm(monkeypatch, cuda, deep_gemm):
     assert [indexer._supports_native_decode(n) for n in (1, 2, 3, 4)] == [
         True,
         True,
+        False,
+        False,
+    ]
+
+
+def test_native_decode_gate_xpu(monkeypatch):
+    """XPU indexer decode only runs native (unflattened) for next_n=1."""
+    _set_arch(monkeypatch, 0, cuda=False, deep_gemm=False, xpu=True)
+    assert [indexer._supports_native_decode(n) for n in (1, 2, 3, 4)] == [
+        True,
+        False,
         False,
         False,
     ]
