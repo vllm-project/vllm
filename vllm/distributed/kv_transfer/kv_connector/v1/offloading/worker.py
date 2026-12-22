@@ -88,14 +88,13 @@ class OffloadingConnectorWorker:
             engine_workers, parallel.world_size, parallel.local_world_size
         )
         engine_rank = parallel.rank % engine_workers
-        writes_shared_copy = parallel.rank == 0 or (
-            self.spec.config.replicated_layout
-            and engine_rank % host_engine_workers == 0
-        )
         self._is_store_writer = (
             not self.spec.replicated_layout
             or self.spec.config.canonical_layout
-            or writes_shared_copy
+            or (
+                self.spec.config.replicated_layout
+                and engine_rank % host_engine_workers == 0
+            )
         )
 
         # job_id -> the load's request and destination spec.
