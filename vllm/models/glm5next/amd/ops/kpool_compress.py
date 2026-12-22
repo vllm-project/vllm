@@ -147,13 +147,6 @@ def _fwht_quant_kernel(
 def fwht128_quant_fp8(q: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Rotate each 128-wide row by the Hadamard-128 transform, then FP8-quant.
 
-    The ROCm counterpart of `nvidia/ops/kpool_compress.py::fwht128_quant_fp8`.
-    It stores the platform's FP8, which is what the kernels that score the
-    query read: E4M3FN where that is the platform's (the CUDA quantizer's
-    bytes and scales), E4M3FNUZ on gfx942. FNUZ has half the range of FN and
-    no -0 (0x80 is its NaN): a row keeps the bytes it has in FN at twice the
-    scale, and a component that rounds to zero is +0.
-
     Args:
         q: `[rows, 128]` bf16 — one head vector per row.
 
