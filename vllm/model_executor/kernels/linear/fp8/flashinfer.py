@@ -214,8 +214,6 @@ class FlashInferFp8DeepGemmDynamicBlockLinearKernel(Fp8BlockDynamicLinearKernel)
 
 
 class FlashInferMxfp8DeepGemmBlockLinearKernel(DeepGemmFp8BlockLinearKernel):
-    backend = "flashinfer_cutedsl"
-
     """Block-FP8 linear on SM107: FlashInfer's small-M MXFP8 CuTe-DSL GEMM for
     up to `MXFP8_MAX_M` rows, DeepGEMM above.
 
@@ -224,6 +222,7 @@ class FlashInferMxfp8DeepGemmBlockLinearKernel(DeepGemmFp8BlockLinearKernel):
     quantized to MXFP8 (one UE8M0 scale per 32 values).
     """
 
+    backend = "flashinfer_cutedsl"
     apply_input_quant: ClassVar[bool] = False
 
     @classmethod

@@ -53,6 +53,7 @@ Explicit activation overrides and backend choices take precedence. For example,
 `--kernel-config '{"linear_backend_per_quant":{"mxfp4":"emulation"}}'` selects
 emulation, and `--quantization-config '{"linear":{"activation":"mxfp4"}}'`
 requests MXFP4 activations. The kernel class is `Rdna4Mxfp4LinearKernel`.
+
 ## Selecting NVFP4 MoE Backends
 
 For the opt-in `--moe-backend flashinfer_prims_ts` expert GEMMs on Blackwell

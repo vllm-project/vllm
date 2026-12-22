@@ -7352,6 +7352,8 @@ def test_rocm_aiter_mla_sparse_fp8_remedy_matches_arch(
     # The flag is inert unless AITER itself is on, so name both.
     assert ("VLLM_ROCM_USE_AITER=1" in reason) == offers_triton
     assert "bfloat16" in reason
+
+
 @pytest.mark.parametrize("qk_nope_head_dim", [64, 128, 192, 96])
 def test_flashinfer_sparse_mla_absorbed_query_dimensions(qk_nope_head_dim):
     """Select the unpadded eight-head backend, retaining unsupported-shape guards."""

@@ -51,8 +51,8 @@ from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
 )
 from vllm.model_executor.kernels.linear.fp8.flashinfer import (
     FlashInferFp8DeepGemmDynamicBlockLinearKernel,
-    FlashInferMxfp8DeepGemmBlockLinearKernel,
     FlashInferFp8LinearKernel,
+    FlashInferMxfp8DeepGemmBlockLinearKernel,
     FlashInferTrtllmFp8BlockLinearKernel,
 )
 from vllm.model_executor.kernels.linear.fp8.humming import (

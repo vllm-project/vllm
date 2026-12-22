@@ -99,14 +99,14 @@ def test_sm107_mxfp8_block_linear_matches_quantized_reference(
     quantized activations and the actual requantized weights, using the same
     1e-2 tolerances as the other FlashInfer FP8 GEMM test in this module.
     """
-    from vllm.model_executor.kernels.linear.scaled_mm.deep_gemm import (
-        DeepGemmFp8BlockScaledMMKernel,
+    from vllm.model_executor.kernels.linear.fp8.base import (
+        Fp8LinearLayerConfig,
     )
-    from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import (
-        FlashInferMxfp8DeepGemmBlockScaledMMKernel,
+    from vllm.model_executor.kernels.linear.fp8.deep_gemm import (
+        DeepGemmFp8BlockLinearKernel,
     )
-    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-        FP8ScaledMMLinearLayerConfig,
+    from vllm.model_executor.kernels.linear.fp8.flashinfer import (
+        FlashInferMxfp8DeepGemmBlockLinearKernel,
     )
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
         _mxfp8_e4m3_quantize_torch,
@@ -116,7 +116,7 @@ def test_sm107_mxfp8_block_linear_matches_quantized_reference(
         kFp8Static128BlockSym,
     )
 
-    supported, reason = FlashInferMxfp8DeepGemmBlockScaledMMKernel.is_supported()
+    supported, reason = FlashInferMxfp8DeepGemmBlockLinearKernel.is_supported()
     assert supported, reason
     set_random_seed(42)
     n, k = 256, 512
@@ -127,15 +127,15 @@ def test_sm107_mxfp8_block_linear_matches_quantized_reference(
         [[0.011, 0.023, 0.037, 0.051], [0.062, 0.079, 0.093, 0.109]],
         device="cuda",
     )
-    config = FP8ScaledMMLinearLayerConfig(
+    config = Fp8LinearLayerConfig(
         weight_quant_key=kFp8Static128BlockSym,
         activation_quant_key=kFp8Dynamic128Sym,
         weight_shape=(n, k),
         input_dtype=torch.bfloat16,
         out_dtype=torch.bfloat16,
     )
-    kernel = FlashInferMxfp8DeepGemmBlockScaledMMKernel(config)
-    baseline = DeepGemmFp8BlockScaledMMKernel(config)
+    kernel = FlashInferMxfp8DeepGemmBlockLinearKernel(config)
+    baseline = DeepGemmFp8BlockLinearKernel(config)
     assert kernel.use_deep_gemm_e8m0 and baseline.use_deep_gemm_e8m0
     layer = _block_fp8_layer(weight, scales, scale_name)
     baseline_layer = _block_fp8_layer(weight, scales, scale_name)
