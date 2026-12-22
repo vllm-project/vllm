@@ -35,7 +35,6 @@ from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.executor.abstract import Executor
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 
@@ -91,32 +90,18 @@ def get_sliding_window_size_in_chunks(
     return None
 
 
-def _executor_class(vllm_config: "VllmConfig") -> type["Executor"] | None:
-    from vllm.v1.executor.abstract import Executor
-
-    try:
-        return Executor.get_class(vllm_config)
-    except (TypeError, ValueError):
-        return None
-
-
-def _is_external_launcher(vllm_config: "VllmConfig") -> bool:
-    from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
-
-    executor_class = _executor_class(vllm_config)
-    return executor_class is not None and issubclass(
-        executor_class, ExecutorWithExternalLauncher
-    )
-
-
 def _shared_region_layout_supported(vllm_config: "VllmConfig") -> bool:
     """Whether ranks of one engine can share one host mmap copy."""
     # RayExecutorV2 subclasses MultiprocExecutor.
+    from vllm.v1.executor.abstract import Executor
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
 
-    executor_class = _executor_class(vllm_config)
-    if executor_class is None or not (
+    try:
+        executor_class = Executor.get_class(vllm_config)
+    except (TypeError, ValueError):
+        return False
+    if not (
         issubclass(executor_class, ExecutorWithExternalLauncher)
         or issubclass(executor_class, MultiprocExecutor)
     ):
@@ -172,7 +157,16 @@ def build_offloading_config(
         parallel_config.pipeline_parallel_size,
         parallel_config.prefill_context_parallel_size,
     )
-    per_rank_engine = _is_external_launcher(vllm_config)
+    from vllm.v1.executor.abstract import Executor
+    from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
+
+    try:
+        executor_class = Executor.get_class(vllm_config)
+    except (TypeError, ValueError):
+        executor_class = None
+    per_rank_engine = executor_class is not None and issubclass(
+        executor_class, ExecutorWithExternalLauncher
+    )
     if per_rank_engine and parallel_config.data_parallel_size > 1:
         # Each external-launcher process owns one DP engine.  TP ranks within
         # that engine must share a region, while different DP engines need
@@ -422,12 +416,6 @@ def build_offloading_config(
             data_parallel_size=parallel_config.data_parallel_size,
             data_parallel_rank_local=parallel_config.data_parallel_rank_local,
             is_parallelism_agnostic=is_parallelism_agnostic,
-            engine_workers=engine_workers,
-            host_engine_workers=count_host_engine_workers(
-                engine_workers,
-                parallel_config.world_size,
-                parallel_config.local_world_size,
-            ),
             per_rank_engine=per_rank_engine,
         ),
         replicated_layout=replicated_layout,

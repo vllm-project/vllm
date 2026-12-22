@@ -20,7 +20,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import (
+    OffloadingConfig,
+    count_engine_workers,
+    count_host_engine_workers,
+)
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
@@ -229,10 +233,7 @@ class CPUOffloadingSpec(OffloadingSpec):
             # Replicated workers share one row per host. The configured budget
             # covers every host in the engine, including each row's padding.
             if self.replicated_layout:
-                region_copies = (
-                    config.parallel.engine_workers
-                    // config.parallel.host_engine_workers
-                )
+                region_copies = world_size // config.parallel.local_world_size
             region_budget = int(cpu_bytes_to_use) // region_copies
             num_copies = self._num_kv_copies()
             kv_bytes_per_block = config.worker_kv_bytes_per_block * num_copies
@@ -347,13 +348,21 @@ class CPUOffloadingSpec(OffloadingSpec):
             local_rank = get_world_group().local_rank
         except AssertionError:
             local_rank = self.config.parallel.rank
-        return local_rank % self.config.parallel.engine_workers
+        parallel = self.config.parallel
+        return local_rank % count_engine_workers(
+            parallel.tp_size, parallel.pp_size, parallel.pcp_size
+        )
 
     @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
         if not self.replicated_layout:
             return None
-        local_size = self.config.parallel.host_engine_workers
+        parallel = self.config.parallel
+        local_size = count_host_engine_workers(
+            count_engine_workers(parallel.tp_size, parallel.pp_size, parallel.pcp_size),
+            parallel.world_size,
+            parallel.local_world_size,
+        )
         return self.worker_rank % local_size, local_size
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:

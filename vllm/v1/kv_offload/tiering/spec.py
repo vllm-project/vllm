@@ -70,7 +70,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingParent,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import OffloadingConfig, count_engine_workers
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
@@ -634,8 +634,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         if self.secondary_tier_configs and self.config.parallel.world_size > 1:
             _reject_workers_across_nodes()
         runtime = get_device_runtime()
-        worker_index = self.config.parallel.rank
-        engine_rank = worker_index % self.config.parallel.engine_workers
+        parallel = self.config.parallel
+        worker_index = parallel.rank
+        engine_rank = worker_index % count_engine_workers(
+            parallel.tp_size, parallel.pp_size, parallel.pcp_size
+        )
         rank = (
             0
             if self.replicated_layout

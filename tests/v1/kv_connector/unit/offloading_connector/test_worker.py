@@ -122,7 +122,6 @@ def _make_worker(
     spec.config = MagicMock()
     spec.config.replicated_layout = replicated_layout and config_replicated_layout
     spec.config.canonical_layout = canonical_layout
-    engine_workers = tp_size
     spec.config.parallel = OffloadingParallelConfig(
         rank=rank,
         world_size=world_size,
@@ -135,8 +134,6 @@ def _make_worker(
         data_parallel_size=1,
         data_parallel_rank_local=None,
         is_parallelism_agnostic=False,
-        engine_workers=engine_workers,
-        host_engine_workers=engine_workers * local_world_size // world_size,
         per_rank_engine=per_rank_engine,
     )
     spec.get_worker.return_value = MagicMock()
@@ -221,8 +218,6 @@ def _offloading_config(rank: int = 0) -> OffloadingConfig:
             data_parallel_size=1,
             data_parallel_rank_local=None,
             is_parallelism_agnostic=False,
-            engine_workers=2,
-            host_engine_workers=2,
         ),
     )
 

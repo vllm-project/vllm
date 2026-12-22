@@ -112,10 +112,6 @@ class OffloadingParallelConfig:
     # under any topology; for the canonical layout, the canonical page itself
     # is topology-free.
     is_parallelism_agnostic: bool
-    # Workers in this engine: TP x PP x PCP.
-    engine_workers: int
-    # Workers of this engine on this host.
-    host_engine_workers: int
     # True when each rank runs its own engine (torchrun-style launch) rather
     # than one engine driving the workers over RPC.
     per_rank_engine: bool = False

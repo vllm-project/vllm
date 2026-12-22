@@ -4747,8 +4747,6 @@ class TestTieringOffloadingManagerWithFsTier:
                 data_parallel_size=1,
                 data_parallel_rank_local=None,
                 is_parallelism_agnostic=True,
-                engine_workers=1,
-                host_engine_workers=1,
             ),
             kv_cache_layout="LBNHC",
         )

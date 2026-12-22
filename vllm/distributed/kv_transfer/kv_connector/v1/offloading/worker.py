@@ -35,6 +35,10 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
+from vllm.v1.kv_offload.config import (
+    count_engine_workers,
+    count_host_engine_workers,
+)
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
 
@@ -77,10 +81,16 @@ class OffloadingConnectorWorker:
         # Replicated layout keeps one host copy per engine. The first worker
         # of this engine on the host writes it; the other workers only ack.
         parallel = self.spec.config.parallel
-        engine_rank = parallel.rank % parallel.engine_workers
+        engine_workers = count_engine_workers(
+            parallel.tp_size, parallel.pp_size, parallel.pcp_size
+        )
+        host_engine_workers = count_host_engine_workers(
+            engine_workers, parallel.world_size, parallel.local_world_size
+        )
+        engine_rank = parallel.rank % engine_workers
         writes_shared_copy = parallel.rank == 0 or (
             self.spec.config.replicated_layout
-            and engine_rank % parallel.host_engine_workers == 0
+            and engine_rank % host_engine_workers == 0
         )
         self._is_store_writer = (
             not self.spec.replicated_layout

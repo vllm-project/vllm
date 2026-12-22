@@ -55,6 +55,7 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger
+from vllm.v1.kv_offload.config import count_engine_workers, count_host_engine_workers
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
@@ -1254,8 +1255,16 @@ def test_host_engine_workers_counts_this_engine_on_the_host(
     )
 
     parallel = build_offloading_config(config, kv_cache_config).parallel
-    assert parallel.engine_workers == tensor_parallel_size
-    assert parallel.host_engine_workers == expected
+    engine_workers = count_engine_workers(
+        parallel.tp_size, parallel.pp_size, parallel.pcp_size
+    )
+    assert engine_workers == tensor_parallel_size
+    assert (
+        count_host_engine_workers(
+            engine_workers, parallel.world_size, parallel.local_world_size
+        )
+        == expected
+    )
 
 
 def test_external_launcher_one_engine_rank_per_host_disables_replication():
