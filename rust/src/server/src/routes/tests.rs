@@ -70,8 +70,7 @@ use zeromq::prelude::{SocketRecv, SocketSend};
 use zeromq::{DealerSocket, PushSocket, ZmqMessage};
 
 use super::{
-    RouteGates, build_router, build_router_with_gates, render::build_router as build_render_router,
-    strip_root_path, with_root_path,
+    RouteGates, build_router, build_router_with_gates, render, strip_root_path, with_root_path,
 };
 use crate::config::{
     AccessLogConfig, ApiServerOptions, CorsConfig, DEFAULT_REQUEST_BODY_LIMIT_BYTES, LoraModulePath,
@@ -919,6 +918,10 @@ async fn test_chat_with_engine_outputs(
 
 async fn test_app() -> (axum::Router, MockEngineTask) {
     test_app_with_dev_mode(false).await
+}
+
+fn build_render_router(state: Arc<RenderState>) -> axum::Router {
+    render::build_router(state, Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
 }
 
 fn test_render_app() -> axum::Router {
@@ -12254,6 +12257,23 @@ async fn request_body_limit_caps_encoded_and_decoded_bytes() {
     let (status, _, body) = post_encoded(&mut app, "/tokenize", "zstd", encoded_over).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
     expect_test::expect![[r#"{"error":{"message":"Failed to buffer the request body: length limit exceeded","type":"Payload Too Large","param":null,"code":413}}"#]].assert_eq(&body.to_string());
+}
+
+#[tokio::test]
+async fn render_server_applies_configured_request_body_limit() {
+    for (limit, size, expected) in [
+        (Some(1024), 1024, StatusCode::PAYLOAD_TOO_LARGE),
+        (None, DEFAULT_REQUEST_BODY_LIMIT_BYTES + 1, StatusCode::OK),
+    ] {
+        let mut app = render::build_router(Arc::new(test_render_state(Some(128))), limit);
+        let request = json!({
+            "model": "render-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "chat_template_kwargs": {"large": "a".repeat(size)},
+        });
+        let (status, _) = post_json(&mut app, "/v1/chat/completions/render", request).await;
+        assert_eq!(status, expected, "limit {limit:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

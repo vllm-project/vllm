@@ -322,6 +322,29 @@ fn serve_render_and_args_json_read_renderer_num_workers() {
     assert!(parse_runtime_args_json(&json("0")).is_err());
 }
 
+/// `serve` and `render` read `VLLM_HTTP_MAX_REQUEST_BODY_SIZE`, which binds this
+/// hidden flag, into one request body limit.
+#[test]
+fn serve_and_render_read_http_max_request_body_size() {
+    let limit = |subcommand, flags: &[&str]| {
+        let args = ["vllm-rs", subcommand, "Qwen/Qwen3-0.6B"].into_iter();
+        match Cli::try_parse_from(args.chain(flags.iter().copied())).unwrap().command {
+            Command::Serve(serve) => {
+                serve.to_server_config().api_server_options.request_body_limit_bytes
+            }
+            Command::Render(render) => render.into_config().request_body_limit_bytes,
+            _ => panic!("expected serve or render args"),
+        }
+    };
+    for subcommand in ["serve", "render"] {
+        assert_eq!(limit(subcommand, &[]), Some(32 * 1024 * 1024));
+        let flags = ["--http-max-request-body-size", "1048576"];
+        assert_eq!(limit(subcommand, &flags), Some(1024 * 1024));
+        let flags = ["--http-max-request-body-size", "0"];
+        assert_eq!(limit(subcommand, &flags), None);
+    }
+}
+
 #[test]
 fn render_args_build_config_with_tls() {
     let cli = Cli::try_parse_from([
@@ -504,7 +527,9 @@ fn serve_args_forward_python_flags_with_separator() {
                         log_stats_interval: None,
                         disable_request_id_randomization: false,
                         keep_alive_on_engine_death: false,
-                        http_max_request_body_size: None,
+                        request_body: RequestBodyArgs {
+                            http_max_request_body_size: None,
+                        },
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         allow_runtime_lora_updating: false,
@@ -4480,7 +4505,9 @@ fn serve_args_accept_handshake_aliases() {
                         log_stats_interval: None,
                         disable_request_id_randomization: false,
                         keep_alive_on_engine_death: false,
-                        http_max_request_body_size: None,
+                        request_body: RequestBodyArgs {
+                            http_max_request_body_size: None,
+                        },
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         allow_runtime_lora_updating: false,
