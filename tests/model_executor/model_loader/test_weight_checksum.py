@@ -209,3 +209,54 @@ def test_digests_multi_device_and_non_default_device(monkeypatch):
     assert synced >= {dev0, dev1}
     assert dev1 in bound
     assert got == _serial_digests(model)
+
+
+def _make_fp8_block_model(
+    q: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None = None
+) -> nn.Module:
+    from vllm.model_executor.layers.quantization.fp8 import Fp8LinearMethod
+
+    method = Fp8LinearMethod.__new__(Fp8LinearMethod)
+    method.block_quant = True
+    method.use_marlin = False
+    method.weight_block_size = [128, 128]
+
+    model = nn.Module()
+    model.proj = nn.Module()
+    model.proj.quant_method = method
+    model.proj.register_parameter(
+        "weight", nn.Parameter(q.clone(), requires_grad=False)
+    )
+    model.proj.register_parameter(
+        "weight_scale_inv", nn.Parameter(scale.clone(), requires_grad=False)
+    )
+    if bias is not None:
+        model.proj.register_parameter(
+            "bias", nn.Parameter(bias.clone(), requires_grad=False)
+        )
+    return model
+
+
+def test_canonical_digests_match_across_fp8_scale_encodings():
+    torch.manual_seed(0)
+    w_q = torch.randn(128, 128).to(torch.float8_e4m3fn)
+    biased = torch.tensor([[127]], dtype=torch.uint8)
+    s_fp32 = (biased.to(torch.int32) << 23).view(torch.float32)
+    s_e8m0 = biased.view(torch.float8_e8m0fnu)
+    s_packed = torch.cat([biased, torch.zeros(1, 3, dtype=torch.uint8)], dim=-1).view(
+        torch.int32
+    )
+    bias = torch.ones(128, dtype=torch.bfloat16)
+
+    m_fp32 = _make_fp8_block_model(w_q, s_fp32, bias)
+    m_e8m0 = _make_fp8_block_model(w_q, s_e8m0, bias)
+    m_packed = _make_fp8_block_model(w_q, s_packed, bias)
+
+    d_fp32 = compute_tensor_digests(m_fp32, canonical=True)
+    d_e8m0 = compute_tensor_digests(m_e8m0, canonical=True)
+    d_packed = compute_tensor_digests(m_packed, canonical=True)
+
+    assert set(d_fp32) == {"proj.weight", "proj.bias"}
+    assert d_fp32 == d_e8m0 == d_packed
+    # Raw digests still see distinct scale encodings.
+    assert compute_tensor_digests(m_fp32) != compute_tensor_digests(m_packed)
