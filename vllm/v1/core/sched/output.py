@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+    from vllm.v1.core.kv_integrity import KVToRecord
     from vllm.v1.request import Request
 else:
     AuxOutputConnectorMetadata = object
@@ -349,6 +350,9 @@ class SchedulerOutput:
 
     # KV blocks the workers checksum this step, when KV checksums are enabled.
     kv_checksum_scheduled: KVChecksumScheduled | None = None
+
+    # KV for workers to record, for VLLM_KV_INTEGRITY_CHECK_SAMPLES.
+    kv_to_record: KVToRecord | None = None
 
     # Execution-auxiliary output control metadata consumed by the worker connector.
     aux_output_connector_metadata: AuxOutputConnectorMetadata | None = None

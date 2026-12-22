@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.kv_integrity import KVIntegrityChecker
 
 logger = init_logger(__name__)
 
@@ -141,6 +142,7 @@ class ActiveKVConnector(KVConnector):
         kv_cache_config: "KVCacheConfig",
         kv_caches_dict: KVCacheViews,
         output_copy_stream: torch.Stream,
+        kv_integrity: "KVIntegrityChecker | None" = None,
     ):
         self.vllm_config = vllm_config
         self.kv_connector = get_kv_transfer_group()
@@ -150,6 +152,8 @@ class ActiveKVConnector(KVConnector):
         self.kv_checksum_worker = create_kv_checksum_worker(
             vllm_config, kv_cache_config, kv_caches_dict
         )
+        # Records the KV that the connector loads.
+        self._kv_integrity = kv_integrity
 
         self._pending_load_kwargs: dict[str, Any] | None = None
         self._output_copy_stream = output_copy_stream
@@ -225,6 +229,8 @@ class ActiveKVConnector(KVConnector):
         )
         if self.kv_checksum_worker is not None:
             self.kv_checksum_worker.bind(scheduler_output.kv_checksum_scheduled)
+        if self._kv_integrity is not None and scheduler_output.kv_to_record is not None:
+            self._kv_integrity.bind_loads(scheduler_output.kv_to_record)
 
         self._has_sync_loads = scheduler_output.has_sync_kv_loads
         if self._has_sync_loads or self.kv_checksum_worker is not None:
@@ -290,7 +296,7 @@ class ActiveKVConnector(KVConnector):
             raise error
         if not defer_finalize:
             self.kv_connector.wait_for_save()
-        transfer_results = self.kv_connector.get_transfer_results(finished_req_ids)
+        transfer_results = self._get_transfer_results(finished_req_ids)
         output = self._build_transfer_output(transfer_results)
         output.kv_connector_worker_meta = (
             self.kv_connector.build_connector_worker_meta()
@@ -377,7 +383,7 @@ class ActiveKVConnector(KVConnector):
     def poll(self) -> None:
         try:
             with torch.inference_mode():
-                transfer_results = self.kv_connector.get_transfer_results(set())
+                transfer_results = self._get_transfer_results(set())
                 results = self._build_transfer_output(transfer_results)
                 kv_checksums = self._checksum(transfer_results, set(), results)
                 if not results.is_empty():
@@ -394,6 +400,16 @@ class ActiveKVConnector(KVConnector):
             # From the end of a poll, so that slow polls don't run back to back.
             self._next_poll_time = time.monotonic() + _POLL_INTERVAL_S
         self._hold_transfer_results(results, kv_checksums)
+
+    def _get_transfer_results(
+        self, finished_req_ids: set[str]
+    ) -> "KVConnectorTransferResults":
+        results = self.kv_connector.get_transfer_results(finished_req_ids)
+        if self._kv_integrity is not None:
+            self._kv_integrity.record_finished_loads(
+                results.finished_recving, finished_req_ids
+            )
+        return results
 
     def _build_transfer_output(
         self, results: "KVConnectorTransferResults"
@@ -484,11 +500,12 @@ def get_kv_connector(
     kv_cache_config: "KVCacheConfig",
     kv_caches_dict: KVCacheViews,
     output_copy_stream: torch.Stream,
+    kv_integrity: "KVIntegrityChecker | None" = None,
 ) -> KVConnector:
     if not has_kv_transfer_group():
         # No-op connector.
         return NO_OP_KV_CONNECTOR
 
     return ActiveKVConnector(
-        vllm_config, kv_cache_config, kv_caches_dict, output_copy_stream
+        vllm_config, kv_cache_config, kv_caches_dict, output_copy_stream, kv_integrity
     )
