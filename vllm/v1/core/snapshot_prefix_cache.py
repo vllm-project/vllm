@@ -16,7 +16,6 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 
 from vllm.utils.math_utils import round_down
 from vllm.v1.core.block_pool import Released
-from vllm.v1.core.kv_cache_blocks import SnapshotHit
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
     BlockHashWithGroupId,
@@ -95,9 +94,9 @@ class SnapshotCache:
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
-    ) -> SnapshotHit:
-        """Return block tables, reusable tokens and the extra shared prefix,
-        without pinning or refreshing any snapshot."""
+    ) -> tuple[tuple[list[KVCacheBlock], ...], Snapshot | None, int, int]:
+        """Return block tables, their snapshot, reusable tokens and the extra
+        shared prefix, without pinning or refreshing any snapshot."""
         if num_request_tokens is None:
             num_request_tokens = max_cache_hit_length + 1
         layout = self.layout
@@ -129,7 +128,7 @@ class SnapshotCache:
             limit = end - 1
         if node is not None:
             node.restore(layout, blocks)
-        return SnapshotHit(tuple(blocks), node, position, extra)
+        return tuple(blocks), node, position, extra
 
     def _match_index(
         self,
@@ -162,7 +161,7 @@ class SnapshotCache:
     def acquire(
         self,
         request_id: str,
-        hit: SnapshotHit | None,
+        node: Snapshot | None,
         num_local_tokens: int,
         *,
         remote_prefix: Sequence[BlockHash] | None = None,
@@ -179,9 +178,6 @@ class SnapshotCache:
         # A transfer can reuse more KV than the last local recovery point.
         if rs.remote_state and num_local_tokens and remote_prefix is not None:
             rs.cut = self.nodes.get(self.layout.key(remote_prefix, num_local_tokens))
-        if hit is None:
-            return
-        node = hit.snapshot
         if node is None or not node.alive:
             return
         if node.position > num_local_tokens:

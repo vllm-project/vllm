@@ -5,14 +5,13 @@
 from bisect import bisect_left
 from collections.abc import Sequence
 from functools import partial
-from typing import cast
+from itertools import chain
 
 from vllm.utils.math_utils import round_down
-from vllm.v1.core.kv_cache_blocks import SnapshotHit
-from vllm.v1.core.kv_cache_coordinator import MultiGroupKVCacheCoordinator
-from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
+from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock, trim_null_head
 from vllm.v1.core.single_type_kv_cache_manager import SnapshotStorage
-from vllm.v1.core.snapshot import SnapshotLayout
+from vllm.v1.core.snapshot import Snapshot, SnapshotLayout
 from vllm.v1.core.snapshot_prefix_cache import SnapshotCache
 from vllm.v1.kv_cache_interface import KVCacheGroup, PrefixLookupGroup
 from vllm.v1.request import Request, RequestStatus
@@ -42,7 +41,7 @@ def snapshot_layout_error(
     return None
 
 
-class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
+class SnapshotKVCacheCoordinator(HybridKVCacheCoordinator):
     """Prefix caching by snapshot: one cache over every prefix-cacheable
     group, classified by `snapshot_storage`. Needs a full-attention
     group."""
@@ -111,7 +110,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         block_hashes: list[BlockHash],
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
-    ) -> SnapshotHit:
+    ) -> tuple[tuple[list[KVCacheBlock], ...], Snapshot | None, int, int]:
         return self.snapshot_cache.match(
             block_hashes, max_cache_hit_length, num_request_tokens
         )
@@ -126,12 +125,10 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
         max_cache_hit_length: int,
         num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
-        hit = self.match(block_hashes, max_cache_hit_length, num_request_tokens)
-        return (
-            cast(tuple[list[KVCacheBlock], ...], hit.blocks),
-            hit.num_tokens,
-            hit.extra,
+        blocks, _, length, extra = self.match(
+            block_hashes, max_cache_hit_length, num_request_tokens
         )
+        return blocks, length, extra
 
     def new_step_starts(self) -> None:
         super().new_step_starts()
@@ -380,9 +377,7 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
         self._finish_request(request)
-        return self._order_blocks_for_free(
-            [
-                m.pop_blocks_for_free(request.request_id)
-                for m in self.single_type_managers
-            ]
-        )
+        tables = [
+            m.pop_blocks_for_free(request.request_id) for m in self.single_type_managers
+        ]
+        return list(chain.from_iterable(reversed(trim_null_head(t)) for t in tables))

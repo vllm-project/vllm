@@ -451,11 +451,11 @@ def test_shared_window_eviction_avoids_repeated_scans():
 
     # Pin the replay checkpoint. The unpinned extension leaf can release
     # two blocks, but then only overlapping internal windows remain.
-    hit = cache.match(req.block_hashes, n * BS - 1)
-    assert hit.num_tokens == (n - 1) * BS
-    reader = [b for group in hit.blocks for b in group if not b.is_null]
+    blocks, node, length, _ = cache.match(req.block_hashes, n * BS - 1)
+    assert length == (n - 1) * BS
+    reader = [b for group in blocks for b in group if not b.is_null]
     pool.touch(reader)
-    cache.acquire("reader", hit, hit.num_tokens)
+    cache.acquire("reader", node, length)
     held = pool.get_new_blocks(1) + pool.get_new_blocks(1)
     assert swa[0].cache_ref_cnt == width
 
@@ -464,7 +464,7 @@ def test_shared_window_eviction_avoids_repeated_scans():
     assert victim is swa[0]
     assert policy.visits <= 2 * n
     assert swa[1].cache_ref_cnt == 1
-    assert cache.match(req.block_hashes, n * BS - 1).num_tokens == hit.num_tokens
+    assert cache.match(req.block_hashes, n * BS - 1)[2] == length
     pool.release_cache_held(cache.finish_request("reader"))
     pool.free_blocks([*reader, *held, victim])
     check_cache(cache, quiescent=True)
