@@ -27,7 +27,7 @@ def test_glimmer_modelopt_dispatch_stays_local():
     from vllm.model_executor.layers.quantization.online.base import (
         OnlineQuantizationConfig,
     )
-    from vllm.model_executor.models import muse_glimmer_nvfp4 as glimmer
+    from vllm.models.muse_glimmer.amd import nvfp4 as glimmer
 
     prefix = "model.layers.0."
     recipes = {"mlp.down_proj": "NVFP4", "self_attn.q_proj": "W4A16_NVFP4"}
@@ -73,7 +73,7 @@ def test_glimmer_assistant_requires_matching_recipe(tmp_path):
 
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.layers.quantization import get_quantization_config
-    from vllm.model_executor.models.muse_glimmer_nvfp4 import with_glimmer_nvfp4
+    from vllm.models.muse_glimmer.amd.nvfp4 import with_glimmer_nvfp4
 
     target = tmp_path / "target"
     draft = tmp_path / "draft"
@@ -165,7 +165,7 @@ def _dense_nvfp4_reference(layer, x, bias) -> torch.Tensor:
     ],
 )
 def test_glimmer_nvfp4_linear(m: int, n: int, k: int, use_a16: bool):
-    from vllm.model_executor.models.muse_glimmer_nvfp4 import _GlimmerNvFp4Kernel
+    from vllm.models.muse_glimmer.amd.nvfp4 import _GlimmerNvFp4Kernel
 
     kernel = _GlimmerNvFp4Kernel(NvFp4LinearLayerConfig(act_dtype=torch.bfloat16))
     set_random_seed(92)
@@ -235,7 +235,7 @@ def test_glimmer_nvfp4_linear(m: int, n: int, k: int, use_a16: bool):
     ],
 )
 def test_muse_glimmer_nvfp4_tiles(m: int, n: int, k: int) -> None:
-    from vllm.model_executor.models.muse_glimmer_nvfp4 import _linear
+    from vllm.models.muse_glimmer.amd.nvfp4 import _linear
 
     # Isolate exact nibble and scale selection, including the last column
     # of a partial tile. Each row is a different set of packed weights.

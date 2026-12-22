@@ -6,7 +6,7 @@ import math
 import pytest
 import torch
 
-from vllm.model_executor.models.muse_glimmer_kernels import (
+from vllm.models.muse_glimmer.common.kernels import (
     apply_packed_gate,
     fused_weightless_qk_norm_rope,
     scale_and_soft_cap,
@@ -97,7 +97,7 @@ def test_scale_and_soft_cap_preserves_fp32_head():
 )
 @pytest.mark.parametrize("rows", [0, 1, 33, 512])
 def test_muse_sandwich_norm_rounding(rows: int) -> None:
-    from vllm.model_executor.models.muse_glimmer_kernels import (
+    from vllm.models.muse_glimmer.common.kernels import (
         fused_sandwich_norm,
     )
 

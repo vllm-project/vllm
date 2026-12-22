@@ -77,8 +77,28 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models.interfaces import (
+    EagleModelMixin,
+    MultiModalEmbeddings,
+    SupportsEagle3,
+    SupportsLoRA,
+    SupportsMultiModal,
+    SupportsPP,
+)
 from vllm.model_executor.models.module_mapping import MultiModelKeys
-from vllm.model_executor.models.muse_glimmer_kernels import (
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    extract_layer_index,
+    make_empty_intermediate_tensors_factory,
+    make_layers,
+    maybe_prefix,
+)
+from vllm.model_executor.models.vision import (
+    get_fp8_padded_hidden_size,
+    is_vit_use_data_parallel,
+)
+from vllm.models.muse_glimmer.common.kernels import (
     apply_packed_gate,
     fused_sandwich_norm,
     fused_weightless_qk_norm_rope,
@@ -102,24 +122,6 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 from vllm.utils.torch_utils import async_tensor_h2d
-
-from .interfaces import (
-    EagleModelMixin,
-    MultiModalEmbeddings,
-    SupportsEagle3,
-    SupportsLoRA,
-    SupportsMultiModal,
-    SupportsPP,
-)
-from .utils import (
-    AutoWeightsLoader,
-    WeightsMapper,
-    extract_layer_index,
-    make_empty_intermediate_tensors_factory,
-    make_layers,
-    maybe_prefix,
-)
-from .vision import get_fp8_padded_hidden_size, is_vit_use_data_parallel
 
 
 def _text_config(config):
@@ -1955,7 +1957,7 @@ class MuseGlimmerForCausalLM(
         config = vllm_config.model_config.hf_config
         text_config = _text_config(config)
         if current_platform.is_rocm() and vllm_config.quant_config is not None:
-            from vllm.model_executor.models.muse_glimmer_nvfp4 import (
+            from vllm.models.muse_glimmer.amd.nvfp4 import (
                 with_glimmer_nvfp4,
             )
 

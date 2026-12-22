@@ -4,13 +4,13 @@
 import pytest
 import torch
 
-from vllm.model_executor.models.muse_glimmer import MuseGlimmerForCausalLM
+from vllm.models.muse_glimmer import MuseGlimmerForCausalLM
 from vllm.platforms import current_platform
 
 
 @pytest.mark.cpu_test
 def test_glimmer_qkv_gate_mapping_keeps_mlp_and_vision_shards():
-    from vllm.model_executor.models.muse_glimmer import _QKVG_MAPPER
+    from vllm.models.muse_glimmer.common.model import _QKVG_MAPPER
 
     mapper = _QKVG_MAPPER | MuseGlimmerForCausalLM.hf_to_vllm_mapper
     targets = {
@@ -62,9 +62,12 @@ def _engine_config(tmp_path, architecture="MuseGlimmerForCausalLM"):
 def test_glimmer_graphs_without_compile(architecture, tmp_path, monkeypatch):
     """Both Glimmer aliases retain graph replay without compiling the model."""
     from vllm.config.compilation import CompilationMode, CUDAGraphMode
+    from vllm.model_executor.models import ModelRegistry
 
     monkeypatch.delenv("VLLM_USE_BREAKABLE_CUDAGRAPH", raising=False)
     config = _engine_config(tmp_path, architecture)
+    cls, _ = ModelRegistry.resolve_model_cls(architecture, config.model_config)
+    assert cls is MuseGlimmerForCausalLM
     cc = config.compilation_config
     assert cc.mode == CompilationMode.NONE
     assert cc.use_breakable_cudagraph
@@ -79,7 +82,7 @@ def test_glimmer_output_gate_requires_matching_precision(tmp_path):
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptMixedPrecisionConfig,
     )
-    from vllm.model_executor.models.muse_glimmer import _can_pack_output_gate
+    from vllm.models.muse_glimmer.common.model import _can_pack_output_gate
 
     config = _engine_config(tmp_path)
     if current_platform.is_rocm():
