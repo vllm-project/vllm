@@ -51,6 +51,7 @@ from vllm.v1.kv_offload.tiering.fs.manager import (
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 from vllm.v1.kv_offload.tiering.manager import (
+    JobKind,
     TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
@@ -136,7 +137,7 @@ def make_job(
     if is_promotion:
         chunk_ids_list = list(chunk_ids)
         return TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=job_id,
             req_context=req_context,
             keys=keys,
@@ -146,7 +147,7 @@ def make_job(
             ),
         )
     return TieringTransferJob(
-        is_promotion=False,
+        kind=JobKind.STORE,
         job_id=job_id,
         keys=keys,
         chunk_ids=np.array(chunk_ids, dtype=np.int64),
@@ -1699,7 +1700,7 @@ def test_fs_finished_load_results(
     job = TieringTransferJob(
         job_id=2,
         req_context=_CTX,
-        is_promotion=True,
+        kind=JobKind.PROMOTION,
         keys=[key(i) for i in (allocated_ids or [1, 2])],
         alloc_fn=lambda _keys, _positions, _ctx: allocation,
     )
@@ -1728,7 +1729,7 @@ def test_load_materialize_raises_surfaces_original_error(fs_tier):
         TieringTransferJob(
             job_id=7,
             req_context=_CTX,
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             keys=[key(1)],
             alloc_fn=alloc_fn,
         )
@@ -1769,7 +1770,7 @@ class TestFSPromotion:
         drain(tier)
 
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=2,
             req_context=_CTX,
             keys=[key(1)],
@@ -1789,7 +1790,7 @@ class TestFSPromotion:
         finishes with zero keys."""
         tier, _ = fs_tier
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=42,
             req_context=_CTX,
             keys=[key(1), key(2)],
@@ -1824,7 +1825,7 @@ class TestFSPromotion:
 
         # None cached
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=10,
             req_context=_CTX,
             keys=all_keys,
@@ -1842,7 +1843,7 @@ class TestFSPromotion:
         # Half cached
         uncached = all_keys[2:]
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=11,
             req_context=_CTX,
             keys=all_keys,
@@ -1859,7 +1860,7 @@ class TestFSPromotion:
 
         # All cached
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=12,
             req_context=_CTX,
             keys=all_keys,
@@ -1891,7 +1892,7 @@ class TestFSPromotion:
         drain(tier)
 
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=20,
             req_context=_CTX,
             keys=all_keys,
@@ -1915,7 +1916,7 @@ class TestFSPromotion:
                 os.remove(path)
 
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=21,
             req_context=_CTX,
             keys=all_keys,
@@ -1941,7 +1942,7 @@ class TestFSPromotion:
                 os.remove(path)
 
         job = TieringTransferJob(
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             job_id=22,
             req_context=_CTX,
             keys=all_keys,
