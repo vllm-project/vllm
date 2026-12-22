@@ -20,6 +20,8 @@ from .base import (
 class HummingInt8LinearKernel(Int8LinearKernel):
     """Humming GEMM Kernel for INT8."""
 
+    backend = "humming"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
