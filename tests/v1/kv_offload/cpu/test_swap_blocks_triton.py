@@ -5,7 +5,9 @@
 import pytest
 import torch
 
+from vllm import _custom_ops as ops
 from vllm.platforms import current_platform
+from vllm.v1.kv_offload.cpu.platforms import cuda
 from vllm.v1.kv_offload.cpu.platforms.cuda import swap_blocks_batch
 
 
@@ -29,3 +31,82 @@ def test_triton_swap_copies_source_bytes():
 
     for s, t in zip(src, dst):
         assert torch.equal(t, s)  # kernel copied the source bytes verbatim
+
+
+@pytest.mark.parametrize(
+    ("store", "pinned", "canonical", "triton"),
+    [
+        (True, True, True, True),
+        (False, False, True, True),
+        (False, True, False, True),
+        (False, True, True, False),
+    ],
+)
+def test_large_page_dma_fallback(store, pinned, canonical, triton, monkeypatch):
+    monkeypatch.setattr(cuda, "HAS_TRITON", triton)
+    copy = cuda.CudaRuntime()._select_copy_fn(
+        store, pinned, [cuda.THRESHOLD_BYTES], canonical_layout=canonical
+    )
+    assert copy is ops.swap_blocks_batch
+
+
+@pytest.mark.parametrize(
+    ("n_small", "n_large", "split"),
+    [(0, 32, False), (32, 0, False), (cuda.MIN_N - 1, 4, False), (cuda.MIN_N, 4, True)],
+)
+def test_mixed_canonical_dispatch(n_small, n_large, split, monkeypatch):
+    """Only aligned, sub-threshold copies count towards a Triton launch."""
+    monkeypatch.setattr(cuda, "HAS_TRITON", True)
+    copy = cuda.CudaRuntime()._select_copy_fn(
+        False, True, [cuda.THRESHOLD_BYTES * 2], canonical_layout=True
+    )
+    sizes = torch.tensor([1024] * n_small + [cuda.THRESHOLD_BYTES] * n_large)
+    src = torch.arange(1, len(sizes) + 1) * 65536
+    dst = src + 4096
+    if n_small and n_large:
+        # The last three are small but violate a different alignment each.
+        sizes[-3:] = torch.tensor([13, 24, 32])
+        src[-2] += 1
+        dst[-1] += 4
+    batches = {}
+
+    def record(path):
+        def submit(s, d, n, is_src_access_order_any=False, **kwargs):
+            assert is_src_access_order_any
+            assert path not in batches
+            batches[path] = torch.stack((s, d, n))
+
+        return submit
+
+    monkeypatch.setattr(ops, "swap_blocks_batch", record("dma"))
+    monkeypatch.setattr(cuda, "swap_blocks_batch", record("triton"))
+    original = torch.stack((src, dst, sizes))
+    copy(src, dst, sizes, is_src_access_order_any=True)
+    if not split:
+        assert set(batches) == {"dma"}
+        assert torch.equal(batches["dma"], original)
+    else:
+        assert torch.equal(batches["dma"], original[:, n_small:])
+        assert torch.equal(batches["triton"], original[:, :n_small])
+    assert torch.equal(torch.stack((src, dst, sizes)), original)
+
+
+@pytest.mark.skipif(
+    not (current_platform.is_cuda() and cuda.HAS_TRITON), reason="requires CUDA Triton"
+)
+def test_mixed_canonical_load_on_copy_stream():
+    sizes = [1024, 3072, 768 * 1024, 15] * cuda.MIN_N
+    src = [torch.randint(256, (s,), dtype=torch.uint8, pin_memory=True) for s in sizes]
+    dst = [torch.empty_like(s, device="cuda") for s in src]
+    copy = cuda.CudaRuntime()._select_copy_fn(
+        False, True, [max(sizes)], canonical_layout=True
+    )
+    assert copy is not ops.swap_blocks_batch
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        copy(
+            _addrs(src), _addrs(dst), torch.tensor(sizes), is_src_access_order_any=True
+        )
+    stream.synchronize()
+    for s, d in zip(src, dst):
+        assert torch.equal(d.cpu(), s)
