@@ -850,6 +850,12 @@ class MultiModalDataParser:
         if self.is_embeddings(data) and not _is_image_tensor(data):
             return ImageEmbeddingItems(data, self.expected_hidden_size)
 
+        if isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 2:
+            raise ValueError(
+                "2-D image arrays are not supported. "
+                "Expected a 3-D array in CHW or HWC format."
+            )
+
         if isinstance(data, (PILImage.Image, MediaWithBytes)) or (
             isinstance(data, (np.ndarray, torch.Tensor)) and data.ndim == 3
         ):
