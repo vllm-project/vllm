@@ -2117,6 +2117,97 @@ def test_unsupported_allows_gdn_prefix_caching(monkeypatch, prefix_caching):
     assert not any("prefix caching" in r for r in reasons), reasons
 
 
+@pytest.mark.parametrize(
+    "tp, hidden, wide",
+    [(1, 2560, True), (1, 2048, False), (1, None, False), (2, 2560, True)],
+)
+def test_serves_wide_dispatch(tp, hidden, wide):
+    """`--monokernel` takes the wide kernels at TP != 1 and for TP1 of
+    Qwen3.8-Flash-Next (hidden 2560); TP1 of other shapes (Qwen4-35B, hidden
+    2048) goes to the Qwen4-35B monokernel, so the wide config is None there,
+    not a refusal."""
+    from types import SimpleNamespace
+
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import (
+        serves_wide,
+        specialized_decode_config,
+    )
+
+    text = SimpleNamespace() if hidden is None else SimpleNamespace(hidden_size=hidden)
+    cfg = SimpleNamespace(
+        kernel_config=SimpleNamespace(monokernel=True),
+        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+        model_config=SimpleNamespace(hf_text_config=text),
+    )
+    assert serves_wide(cfg) is wide
+    if not wide:
+        assert specialized_decode_config(cfg) is None
+
+
+def _connector_names() -> list[str]:
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    return sorted(KVConnectorFactory._registry)
+
+
+@pytest.mark.parametrize("connector", _connector_names())
+@pytest.mark.parametrize("tp", [1, 2])
+def test_unsupported_refuses_every_kv_connector(monkeypatch, tp, connector):
+    """Every registered KV connector adds the KV transfer refusal (and only it)
+    at both TPs: the kernels read and write the KV cache with no connector
+    hooks."""
+    from types import SimpleNamespace
+
+    from vllm.config import CompilationMode
+    from vllm.models.qwen4_exp.amd.specialized_decode.runtime import unsupported
+    from vllm.models.qwen4_exp.amd.specialized_decode.wide import layout as L
+
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
+
+    def cfg(kv_transfer_config):
+        return SimpleNamespace(
+            model_config=SimpleNamespace(
+                dtype=torch.bfloat16,
+                enable_sleep_mode=False,
+                hf_text_config=SimpleNamespace(**dict(zip(L.SHAPE_NAMES, L.SHAPES))),
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=tp,
+                pipeline_parallel_size=1,
+                data_parallel_size=1,
+                enable_expert_parallel=False,
+                enable_eplb=False,
+                decode_context_parallel_size=1,
+                prefill_context_parallel_size=1,
+                use_ubatching=False,
+                use_sequence_parallel_moe=False,
+            ),
+            cache_config=SimpleNamespace(
+                enable_prefix_caching=True,
+                use_replayssm=False,
+                mamba_cache_dtype="auto",
+                mamba_ssm_cache_dtype="auto",
+            ),
+            offload_config=SimpleNamespace(
+                uva=SimpleNamespace(cpu_offload_gb=0),
+                prefetch=SimpleNamespace(offload_group_size=0),
+            ),
+            lora_config=None,
+            kv_transfer_config=kv_transfer_config,
+            aux_output_config=SimpleNamespace(enable_return_routed_experts=False),
+            weight_transfer_config=None,
+            speculative_config=None,
+            compilation_config=SimpleNamespace(mode=CompilationMode.VLLM_COMPILE),
+        )
+
+    base = unsupported(cfg(None))
+    connected = unsupported(
+        cfg(SimpleNamespace(kv_connector=connector, kv_role="kv_both"))
+    )
+    assert sorted(set(connected) - set(base)) == ["KV transfer connectors"]
+
+
 def test_qsa_invalid_inputs_raise_value_error():
     """`indexer.score` and `attention.sparse_attention` raise `ValueError` on
     invalid shapes or dtypes."""
