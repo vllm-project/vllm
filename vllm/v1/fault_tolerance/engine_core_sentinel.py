@@ -105,10 +105,11 @@ class EngineCoreSentinel:
 
     def reset_after_scale_reconfiguration(self):
         """Start a new FT baseline after committing the replacement topology."""
-        self._initial_dp_size = self.parallel_config.data_parallel_size
-        self._dead_dp_ranks.clear()
-        self.fault_info = None
-        self._push_status()
+        with self._status_lock:
+            self._initial_dp_size = self.parallel_config.data_parallel_size
+            self._dead_dp_ranks.clear()
+            self.fault_info = None
+            self._push_status()
 
     def handle_command(self, client_idx: int, call_id: int, ft_args: dict):
         """Dispatch an FT command by instruction name."""

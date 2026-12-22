@@ -1617,6 +1617,10 @@ def wait_for_engine_startup(
         elif status == "READY" and engine.state == CoreEngineState.CONNECTED:
             coord_store_port = msg.get("coord_store_port")
             if coord_store_port is not None and local:
+                # Returning rank 0 may host the store on a different node.
+                parallel_config.data_parallel_master_ip = msg.get(
+                    "data_parallel_master_ip", parallel_config.data_parallel_master_ip
+                )
                 parallel_config._coord_store_port = coord_store_port
             num_redundant_experts = msg.get("num_redundant_experts")
             if num_redundant_experts is not None and local:

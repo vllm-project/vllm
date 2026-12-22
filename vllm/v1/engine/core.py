@@ -1619,6 +1619,9 @@ class EngineCoreProc(EngineCore):
                     vllm_config.parallel_config
                 )
             if vllm_config.parallel_config.enable_elastic_ep:
+                ready_msg["data_parallel_master_ip"] = (
+                    vllm_config.parallel_config.data_parallel_master_ip
+                )
                 ready_msg["coord_store_port"] = (
                     vllm_config.parallel_config._coord_store_port
                 )
