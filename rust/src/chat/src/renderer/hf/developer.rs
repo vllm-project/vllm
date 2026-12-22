@@ -112,8 +112,11 @@ impl DeveloperRole {
             })
             .count();
         let (leading, rest) = messages.split_at(leading_run);
+        // A message that only declares tools writes no turn, here as later:
+        // alone, it would become an empty system message.
+        let leading = leading.iter().filter(|message| !message.only_declares_tools());
         let mut lowered = Vec::with_capacity(messages.len());
-        if leading.iter().any(is_developer) {
+        if leading.clone().any(is_developer) {
             let mut content = ChatContent::Text(String::new());
             for message in leading {
                 if let ChatMessage::System { content: next }
@@ -124,7 +127,7 @@ impl DeveloperRole {
             }
             lowered.push(ChatMessage::System { content });
         } else {
-            lowered.extend_from_slice(leading);
+            lowered.extend(leading.cloned());
         }
 
         // Developer content waiting for the next user turn.
