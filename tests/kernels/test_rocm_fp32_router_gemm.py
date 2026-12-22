@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Correctness tests for the gfx950 low-M fp32 router GEMM."""
+"""Correctness tests for the gfx942 / gfx950 low-M fp32 router GEMM."""
 
 import pytest
 import torch
@@ -34,19 +34,22 @@ ATOL = 5e-4
 RTOL = 0.0
 
 
-def _on_gfx950() -> bool:
+def _on_gfx942_gfx950() -> tuple[bool, bool]:
     if not current_platform.is_rocm():
-        return False
+        return False, False
     try:
-        from vllm.platforms.rocm import on_gfx950
+        from vllm.platforms.rocm import on_gfx942, on_gfx950
 
-        return on_gfx950()
+        return on_gfx942(), on_gfx950()
     except Exception:
-        return False
+        return False, False
 
+
+ON_GFX942, ON_GFX950 = _on_gfx942_gfx950()
 
 pytestmark = pytest.mark.skipif(
-    not _on_gfx950(), reason="rocm_fp32_router_gemm requires ROCm gfx950"
+    not (ON_GFX942 or ON_GFX950),
+    reason="rocm_fp32_router_gemm requires ROCm gfx942 or gfx950",
 )
 
 
@@ -301,6 +304,8 @@ def test_rocm_fp32_router_gemm_bf16_weight(
     weight = torch.randn(num_experts, hidden_size, dtype=torch.bfloat16, device="cuda")
     # Past this size hipBLASLt beats the kernel for BF16 weights on MI355.
     eligible = num_tokens * num_experts <= 8192
+    if ON_GFX942:
+        eligible &= weight.numel() * num_tokens < rocm_router._GFX942_MAX_MACS_BF16
     assert rocm_router.can_use_rocm_fp32_router_gemm(x, weight) == eligible
     if eligible:
         torch.testing.assert_close(
@@ -377,6 +382,10 @@ def test_gate_linear_bf16_weight_uses_rocm_router_gemm(
     hipBLASLt; everything else keeps the torch.mm path."""
     gate = _make_gate_linear(monkeypatch, 7168, num_experts, torch.bfloat16)
     assert gate.allow_cublas_router_gemm
+    if ON_GFX942:
+        uses_kernel &= gate.weight.numel() * num_tokens < (
+            rocm_router._GFX942_MAX_MACS_BF16
+        )
     calls = []
     kernel = rocm_router.rocm_fp32_router_gemm
 

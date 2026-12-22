@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Router GEMM with FP32 output on ROCm.
 
-gfx950: low-token native kernel (FP32 or BF16 weights).
+gfx942, gfx950: low-token native kernel (FP32 or BF16 weights).
 gfx1250: aiter tuned GEMM for BF16 weights at any token count.
 """
 
@@ -17,6 +17,9 @@ _MAX_TOKENS = 32
 _MAX_MACS = 1 << 27
 # Above this num_tokens * num_experts, hipBLASLt wins for BF16 weights.
 _MAX_BF16_TOKEN_EXPERTS = 8192
+# gfx942 crossovers in multiply-adds: hipBLASLt for BF16, F.linear for FP32 weights.
+_GFX942_MAX_MACS_BF16 = 1 << 25
+_GFX942_MAX_MACS_FP32 = 1 << 26
 
 
 @triton.jit
@@ -101,11 +104,18 @@ def can_use_rocm_fp32_router_gemm(
     hidden_states: torch.Tensor,
     router_weight: torch.Tensor,
 ) -> bool:
-    """Return whether the tensors can use the gfx950 / gfx1250 fast path."""
+    """Return whether the tensors can use the gfx942 / gfx950 / gfx1250 fast path."""
     try:
         _validate_inputs(hidden_states, router_weight)
     except (RuntimeError, ValueError):
         return False
+    if get_cdna_version() == 3:
+        max_macs = (
+            _GFX942_MAX_MACS_BF16
+            if router_weight.dtype == torch.bfloat16
+            else _GFX942_MAX_MACS_FP32
+        )
+        return hidden_states.shape[0] * router_weight.numel() < max_macs
     return True
 
 
@@ -113,8 +123,10 @@ def _validate_inputs(
     hidden_states: torch.Tensor,
     router_weight: torch.Tensor,
 ) -> None:
-    if not current_platform.is_rocm() or not (get_cdna_version() >= 4):
-        raise RuntimeError("rocm_fp32_router_gemm requires ROCm gfx950 or gfx1250")
+    if not current_platform.is_rocm() or not (get_cdna_version() >= 3):
+        raise RuntimeError(
+            "rocm_fp32_router_gemm requires ROCm gfx942, gfx950 or gfx1250"
+        )
     if get_cdna_version() >= 5:
         # gfx1250 runs aiter tgemm, so it needs aiter; without it the caller
         # falls back to torch.mm.
