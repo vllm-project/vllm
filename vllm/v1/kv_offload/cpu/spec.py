@@ -134,9 +134,9 @@ class CPUOffloadingSpec(OffloadingSpec):
             CPUOffloadingMetrics.CPU_CACHE_RESIDENT_PERC: OffloadingGaugeMetadata(
                 documentation=(
                     "Fraction of the CPU KV-cache pool that holds KV at all: "
-                    "allocated chunks minus the free ones, whether they are "
-                    "leased or idle (0.0 = empty, 1.0 = the pool is full). A "
-                    "full pool with a falling "
+                    "allocated chunks minus free and quarantined ones, whether "
+                    "they are leased or idle (0.0 = empty, 1.0 = the pool is "
+                    "full). A full pool with a falling "
                     "vllm:kv_offload_cpu_cache_retained_perc means leased KV "
                     "is being evicted to make room."
                 ),
