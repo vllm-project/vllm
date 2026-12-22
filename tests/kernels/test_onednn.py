@@ -155,6 +155,22 @@ def onednn_gemm_test_helper(
         torch.testing.assert_close(out, baseline)
 
 
+@pytest.mark.parametrize("hidden_size", [16, 17, 100, 1023])
+@pytest.mark.parametrize("symmetric", [True, False])
+def test_dynamic_int8_quant_scale(hidden_size: int, symmetric: bool):
+    """The scale covers the whole row when its width is not a multiple of 16."""
+    torch.manual_seed(0)
+    x = torch.randn(64, hidden_size) + 0.7
+
+    _, scale, _ = ops.onednn_scaled_int8_quant(x, symmetric=symmetric)
+
+    if symmetric:
+        expected = x.abs().amax(1, keepdim=True) / 127
+    else:
+        expected = (x.amax(1, keepdim=True) - x.amin(1, keepdim=True)) / 255
+    torch.testing.assert_close(scale, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("n,k", NK_FACTORS)
 @pytest.mark.parametrize("m_list", M_FACTORS)
 @pytest.mark.parametrize("per_tensor_a_scale", [True, False])
