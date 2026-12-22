@@ -31,7 +31,6 @@ from vllm.models.deepseek_v41.amd import (
 from vllm.models.deepseek_v41.amd.akr_routes import ROUTES
 from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
 from vllm.platforms import current_platform
-from vllm.triton_utils import triton
 
 # the GPU module fixture owns the distributed state for all its tests
 pytestmark = pytest.mark.skip_global_cleanup
@@ -398,6 +397,22 @@ def test_lm_head_matches_logits_processor(vllm_config):
     assert akr_draft.lm_head_logits(processor, head, x[:64]) is None
 
 
+def _eplb_experts(vllm_config):
+    """MegaMoE experts of a 384-expert layer with 8 redundant slots, for the
+    EPLB tables the router reads (their weights are never used)."""
+    from vllm.models.deepseek_v4.amd.mega_moe import DeepseekV4AiterMegaMoEExperts
+
+    return DeepseekV4AiterMegaMoEExperts(
+        vllm_config,
+        num_experts=392,
+        top_k=6,
+        hidden_size=64,
+        intermediate_size=64,
+        swiglu_limit=None,
+        num_logical_experts=384,
+    )
+
+
 @pytest.fixture(scope="module")
 def moe(vllm_config):
     from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
@@ -421,7 +436,7 @@ def moe(vllm_config):
         renormalize=True,
         routed_scaling_factor=1.5,
         image_sentinel_lo=0,
-        experts=types.SimpleNamespace(router_eplb_args=lambda: None),
+        experts=_eplb_experts(vllm_config),
     )
     module.akr_router = akr_moe._router(module)
     assert module.akr_router is not None and not isinstance(module.akr_router, str)
@@ -469,38 +484,36 @@ def test_router_matches_stock(moe, m):
 
 
 @pytest.mark.parametrize("record", [True, False])
-def test_router_places_eplb_routes(moe, monkeypatch, record):
+def test_router_places_eplb_routes(moe, vllm_config, monkeypatch, record):
     """EPLB placement in the router: the physical slots and load counts of
-    MegaMoE's own placement kernel run on the router's logical ids."""
+    MegaMoE's own placement of the router's logical ids."""
     from vllm.distributed.eplb.eplb_state import compute_logical_maps
-    from vllm.models.deepseek_v4.amd.mega_moe import _eplb_place_experts_kernel
 
     m, num_logical, num_physical = 132, 384, 392
     gen = torch.Generator().manual_seed(3)
     phys2log = torch.cat(
         [torch.arange(num_logical), torch.randperm(num_logical, generator=gen)[:8]]
     )[torch.randperm(num_physical, generator=gen)]
-    mapping, replicas = (t[0].cuda() for t in compute_logical_maps(phys2log[None], 384))
-    load = torch.zeros(num_physical, dtype=torch.int32, device="cuda")
-    should_record = torch.tensor(record, device="cuda")
-    unpadded = torch.tensor(m - 4, dtype=torch.int32, device="cuda")
-    tables = (mapping, replicas, load, should_record, unpadded)
+    mapping, replicas = compute_logical_maps(phys2log[None], num_logical)
+    experts = _eplb_experts(vllm_config)
+    load = torch.zeros(1, num_physical, dtype=torch.int32, device="cuda")
+    experts.set_eplb_state(0, load, mapping.cuda(), replicas.cuda())
+    state = experts.eplb_state
+    state.should_record_tensor = torch.tensor(record, device="cuda")
+    state.num_unpadded_tokens_tensors = [
+        torch.tensor(m - 4, dtype=torch.int32, device="cuda")
+    ]
     x = torch.randn(m, H, device="cuda", dtype=torch.bfloat16)
+    # the fixture's experts have no EPLB tables: logical ids
     out = akr_moe.router_topk(moe, x)
     assert out is not None
     weights, logical_ids, placed = out
     assert not placed
-
-    ref_ids = torch.empty_like(logical_ids)
-    _eplb_place_experts_kernel[(triton.cdiv(m, 64),)](
-        logical_ids, weights, ref_ids, weights, m, mapping, replicas, num_logical,
-        mapping.stride(0), load, num_physical, should_record, unpadded, 0,
-        TOPK=6, TOPK_P2=8, ROUTED_PER_RANK=49, FUSE_SHARED=0, BLOCK_M=64,
-    )  # fmt: skip
+    _, ref_ids = experts.place_experts(weights, logical_ids)
     ref_load = load.clone()
     load.zero_()
 
-    monkeypatch.setattr(moe.experts, "router_eplb_args", lambda: tables)
+    monkeypatch.setattr(moe, "experts", experts)
     out = akr_moe.router_topk(moe, x)
     assert out is not None
     eplb_weights, ids, placed = out
