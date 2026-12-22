@@ -24,8 +24,8 @@ parallelism, draft keys come from the last target stage.
 
 Invalid requests (such as non-object payloads, unknown fields, `"model": null`,
 or `compare` without `baseline`) return HTTP 400. Missing/empty drafts,
-unsupported draft reset backends, `draft`/`both` resets under PP > 1, active or
-incomplete weight updates, and sleeping weight memory return HTTP 409.
+unsupported draft reset backends, `draft`/`both` resets under PP > 1, and
+active or incomplete weight updates return HTTP 409.
 
 ## Shared weights and reset scope
 
@@ -105,6 +105,5 @@ jq '{baseline: .checksums}' baseline.json | \
 - CPU backends that repack linear weights hide them from the checker.
 - compressed-tensors online transforms and MoE weights padded beyond checkpoint
   shape (DeepEP hidden size, MXFP4) can report mismatches.
-- Engine weight memory must be awake (sleep levels 1 and 2 return HTTP 409).
 - `--offload-backend prefetch` is not supported.
 - Hashing copies every weight to CPU, so keep it off latency-sensitive paths.

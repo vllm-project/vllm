@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn weight_checker_error_maps_conflicts_and_preserves_server_errors() {
-        let reason = "Cannot reset weights while weight memory is asleep.";
+        let reason = "Cannot reset weights during an active or incomplete weight update.";
         for message in [
             format!(
                 "Call to collective_rpc method failed: {WEIGHT_CHECKER_CONFLICT_PREFIX}{reason}"

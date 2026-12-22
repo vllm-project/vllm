@@ -34,10 +34,6 @@ def _resolve_models(
     action: Literal["compute weight checksums", "reset weights"],
     model: WeightCheckerModel,
 ) -> list[tuple[str, nn.Module]]:
-    if worker._weights_asleep:
-        raise WeightCheckerConflictError(
-            f"Cannot {action} while weight memory is asleep."
-        )
     if worker._weight_update_active or worker.has_incomplete_weight_update():
         raise WeightCheckerConflictError(
             f"Cannot {action} during an active or incomplete weight update."

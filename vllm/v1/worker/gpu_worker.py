@@ -279,7 +279,6 @@ class Worker(WorkerBase):
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
-        self._weights_asleep = False
 
         # Set on the worker that times engine iterations.
         self.iteration_timer = make_iteration_timer(vllm_config, rank)
@@ -368,7 +367,6 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.suspend(discardable)
-        self._weights_asleep = True
         if self.vllm_config.model_config.enable_nccl_comm_suspend:
             suspend_device_comms()
 
@@ -391,8 +389,6 @@ class Worker(WorkerBase):
 
     def wake_up(self, tags: list[str] | None = None) -> None:
         self.sleep_mode_backend.resume(tags)
-        if tags is None or "weights" in tags:
-            self._weights_asleep = False
         wake_kv_cache = tags is None or "kv_cache" in tags
         # Back the extensible KV cache before the connector re-registers it.
         extensible_kv_cache = getattr(self.model_runner, "extensible_kv_cache", None)
@@ -416,8 +412,6 @@ class Worker(WorkerBase):
         if extensible_kv_cache is not None and "kv_cache" in tags:
             extensible_kv_cache.release_physical()
         self.sleep_mode_backend.discard(tags)
-        if "weights" in tags:
-            self._weights_asleep = True
 
     def checkpoint_prepare(self) -> None:
         # Connectors are created after the communicators, so release them first.

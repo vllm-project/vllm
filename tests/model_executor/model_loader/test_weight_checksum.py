@@ -118,7 +118,6 @@ def _make_worker(
     supports_draft_weight_update: bool = False,
     weight_update_active: bool = False,
     incomplete_weight_update: bool = False,
-    weights_asleep: bool = False,
 ) -> Worker:
     worker = object.__new__(Worker)
     worker.parallel_config = parallel_config
@@ -134,7 +133,6 @@ def _make_worker(
     )
     worker._weight_update_active = weight_update_active
     worker._incomplete_weight_updates = {False} if incomplete_weight_update else set()
-    worker._weights_asleep = weights_asleep
     worker.synchronize_device = lambda: None
     return worker
 
@@ -206,12 +204,6 @@ def test_weight_checker_conflict_guards_preserve_weights(tmp_path, monkeypatch):
     empty.weight = nn.Parameter(torch.empty(0))
     assert not has_weight_data(empty)
 
-    asleep = _make_worker(pc, spec, target, draft, weights_asleep=True)
-    with pytest.raises(WeightCheckerConflictError, match="asleep"):
-        asleep.compute_weight_checksums("both")
-    with pytest.raises(WeightCheckerConflictError, match="asleep"):
-        asleep.reset_weights("both")
-
     for kw in ({"weight_update_active": True}, {"incomplete_weight_update": True}):
         busy = _make_worker(pc, None, target, **kw)
         with pytest.raises(
@@ -277,7 +269,7 @@ def test_weight_checker_conflict_guards_preserve_weights(tmp_path, monkeypatch):
 
 
 def test_extract_weight_checker_conflict_survives_rpc_wrapping():
-    reason = "Cannot reset weights while weight memory is asleep."
+    reason = "Cannot reset weights during an active or incomplete weight update."
     direct = WeightCheckerConflictError(reason)
     assert extract_weight_checker_conflict(direct) == reason
     assert (

@@ -257,7 +257,6 @@ def test_draft_reset_recovers_quantized_head_without_loading_source(
     )
     worker.parallel_config = default_vllm_config.parallel_config
     worker.speculative_config = spec
-    worker._weights_asleep = False
     worker.model_runner = SimpleNamespace(
         get_model=lambda: target, get_draft_model=lambda: drafter
     )

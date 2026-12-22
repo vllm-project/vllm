@@ -30,8 +30,6 @@ from tests.entrypoints.e2e.rl.conftest import (
     health,
     ok,
     server,
-    sleep,
-    wake,
 )
 from tests.utils import RemoteOpenAIServer, multi_gpu_test
 from vllm.distributed.weight_transfer import (
@@ -164,26 +162,6 @@ class TestSingleGPU:
 
     def test_reset_changes_weights_and_reload_restores_them(self, server_url):
         reset_reload_and_compare(server_url)
-        assert ok(gen(server_url))
-
-    def test_sleep_rejects_weight_checker_until_wake(self, server_url):
-        baseline = checksums(server_url)
-        assert sleep(server_url, level=1) == 200
-        try:
-            checksum_resp = weight_checker(server_url, "checksum")
-            assert checksum_resp.status_code == 409, checksum_resp.text
-            checksum_msg = checksum_resp.json()["error"]["message"]
-            assert "asleep" in checksum_msg
-            assert DISTRIBUTED_RESET_CONFLICT_NOTE not in checksum_msg
-
-            reset_resp = weight_checker(server_url, "reset")
-            assert reset_resp.status_code == 409, reset_resp.text
-            reset_msg = reset_resp.json()["error"]["message"]
-            assert "asleep" in reset_msg
-            assert DISTRIBUTED_RESET_CONFLICT_NOTE in reset_msg
-        finally:
-            assert wake(server_url) == 200
-        assert checksums(server_url) == baseline
         assert ok(gen(server_url))
 
 

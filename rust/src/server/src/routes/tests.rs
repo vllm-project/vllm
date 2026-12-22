@@ -14726,13 +14726,15 @@ async fn admin_app_with_utility_replies(
 #[serial]
 async fn weight_checker_route_merges_worker_checksums_and_compares() {
     let conflict = "Missing resident draft model";
-    let sleep_conflict = "Cannot reset weights while weight memory is asleep.";
+    let active_update_conflict =
+        "Cannot reset weights during an active or incomplete weight update.";
     let recovery_note = "In distributed runs, other workers may already have reset their weights. Keep inference paused until all affected weights are restored.";
     let multiproc_conflict = format!(
         "Call to collective_rpc method failed: Worker failed with error 'Weight checker conflict: {conflict}', please check the stack trace above for the root cause"
     );
-    let direct_sleep_conflict =
-        format!("Call to collective_rpc method failed: Weight checker conflict: {sleep_conflict}");
+    let direct_update_conflict = format!(
+        "Call to collective_rpc method failed: Weight checker conflict: {active_update_conflict}"
+    );
     let (mut app, engine_task) = admin_app_with_utility_replies(vec![
         (
             "collective_rpc",
@@ -14772,7 +14774,7 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
         (
             "collective_rpc",
             json!(["reset_weights", null, ["target"], {}]),
-            Err(direct_sleep_conflict),
+            Err(direct_update_conflict),
         ),
         (
             "collective_rpc",
@@ -14834,7 +14836,7 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
         ),
         (
             json!({"action": "reset", "model": "target"}),
-            format!("{sleep_conflict} {recovery_note}"),
+            format!("{active_update_conflict} {recovery_note}"),
         ),
         (
             json!({"action": "checksum", "model": "both"}),
