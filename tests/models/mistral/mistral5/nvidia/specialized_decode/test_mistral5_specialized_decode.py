@@ -101,7 +101,7 @@ def test_model_geometry(model: str):
     assert [d.partition("=")[0] for d in differences] == ["moe_latent_size"]
 
 
-def _checkpoint(path, model: str) -> str:
+def config_checkpoint(path, model: str) -> str:
     """A config-only checkpoint with the released widths and a short pattern."""
     params = PARAMS[model](with_vision=False)
     del params["dtype"]
@@ -127,7 +127,7 @@ def _checkpoint(path, model: str) -> str:
 @needs_blackwell
 def test_opt_in_and_deployment_checks(tmp_path):
     vllm_config = EngineArgs(
-        _checkpoint(tmp_path, "nano"),
+        config_checkpoint(tmp_path, "nano"),
         config_format="mistral",
         skip_tokenizer_init=True,
         max_model_len=8192,
@@ -230,7 +230,15 @@ class _ExecutorBench(ForwardBench):
         return hidden[0]
 
 
-def _compare_executors(rank: int, tp_size: int, port: int, path: str) -> None:
+def run_bench(
+    rank: int,
+    tp_size: int,
+    port: int,
+    path: str,
+    bench: type[ForwardBench] = _ExecutorBench,
+    policy: dict[str, str] | None = None,
+    context: int = 4096,
+) -> None:
     os.environ |= {
         "RANK": str(rank),
         "LOCAL_RANK": str(rank),
@@ -252,7 +260,7 @@ def _compare_executors(rank: int, tp_size: int, port: int, path: str) -> None:
         enable_prefix_caching=False,
         compilation_config={"cudagraph_mode": "NONE"},
         speculative_config={"method": "mtp", "num_speculative_tokens": 3},
-        additional_config=BACKEND,
+        additional_config=BACKEND | {"policy": policy or {}},
     )
     runner = llm.llm_engine.model_executor.driver_worker.worker.model_runner
     # Dummy weights use one seed: tell parameters of the same shape apart.
@@ -264,10 +272,10 @@ def _compare_executors(rank: int, tp_size: int, port: int, path: str) -> None:
     parser = argparse.ArgumentParser()
     add_cli_args(parser)
     args = parser.parse_args(["--load-format=dummy", "--exclude-sampler"])
-    forward_capture.ForwardBench = _ExecutorBench
+    forward_capture.ForwardBench = bench
     with torch.inference_mode(), set_current_vllm_config(runner.vllm_config):
         for num_reqs in (*NUM_REQUESTS, 24):  # 24 requests run stock
-            case = parse_case(f"v{num_reqs}={num_reqs}*4@4096:3")
+            case = parse_case(f"v{num_reqs}={num_reqs}*4@{context}:3")
             result = run_case(runner, case, args, SamplingParams(temperature=0))
             assert all(result["equal"]), (num_reqs, result["equal"])
 
@@ -284,8 +292,8 @@ def test_stock_stages_match_stock_decode(
     states (target and every draft step), draft tokens, attention and MoE inputs, KV
     cache and recurrent states, bit for bit."""
     torch.multiprocessing.spawn(
-        _compare_executors,
-        args=(tp_size, get_open_port(), _checkpoint(tmp_path, model)),
+        run_bench,
+        args=(tp_size, get_open_port(), config_checkpoint(tmp_path, model)),
         nprocs=tp_size,
     )
     log = capfd.readouterr().out
