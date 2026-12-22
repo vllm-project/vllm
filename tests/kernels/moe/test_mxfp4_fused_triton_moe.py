@@ -533,3 +533,80 @@ def test_fused_mxfp4_moe_gemm_cuda_graph(top_k_div: int) -> None:
     run_gemm(new_a, new_topk_ids, new_topk_weights, eager_new)
     assert not torch.equal(eager_initial, eager_new)
     torch.testing.assert_close(graph_replayed, eager_new, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_e8m0_reserved_0xff_decodes_to_nan(dtype):
+    """Per OCP MX / float8_e8m0fnu, scale byte 0xFF decodes to NaN (not +inf)."""
+    from vllm.model_executor.layers.fused_moe.experts.mxfp4_fused_triton_moe import (
+        _e2m1_to_f32,
+        _e8m0_to_f32,
+    )
+    from vllm.triton_utils import tl, triton
+
+    device = torch.device("cuda")
+
+    @triton.jit
+    def _decode_all_pairs_kernel(codes_ptr, scales_ptr, out_s_ptr, out_p_ptr):
+        pid = tl.program_id(0)
+        c = tl.load(codes_ptr + pid).to(tl.int32)
+        s = tl.load(scales_ptr + pid)
+        sv = _e8m0_to_f32(s)
+        ev = _e2m1_to_f32(c)
+        tl.store(out_s_ptr + pid, sv)
+        tl.store(out_p_ptr + pid, ev * sv)
+
+    codes = torch.arange(16, dtype=torch.uint8, device=device).repeat_interleave(256)
+    scales = torch.arange(256, dtype=torch.uint8, device=device).repeat(16)
+    out_s = torch.empty(4096, dtype=torch.float32, device=device)
+    out_p = torch.empty(4096, dtype=torch.float32, device=device)
+    _decode_all_pairs_kernel[(4096,)](codes, scales, out_s, out_p)
+
+    ref_s = scales.view(torch.float8_e8m0fnu).to(torch.float32)
+    # 0xFF must be NaN; all 0x00..0xFE must match exact float32 bit pattern.
+    nan_mask = scales == 255
+    assert torch.isnan(out_s[nan_mask]).all()
+    assert torch.isnan(out_p[nan_mask]).all()
+    assert torch.equal(out_s[~nan_mask], ref_s[~nan_mask])
+
+    # End-to-end GEMV & GEMM propagation: a 0xFF scale block yields NaN, not inf.
+    n, k = 32, 64
+    a = torch.ones((1, k), dtype=dtype, device=device)
+    b = torch.full((1, n, k // 2), 0x22, dtype=torch.uint8, device=device)  # E2M1 = 1.0
+    b_scale = torch.full((1, n, k // 32), 127, dtype=torch.uint8, device=device)
+    b_scale[0, 0, 0] = 255  # Reserved NaN scale for output row 0
+    topk_ids = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    topk_w = torch.ones((1, 1), dtype=torch.float32, device=device)
+
+    c_gemv = torch.empty((1, 1, n), dtype=dtype, device=device)
+    invoke_fused_mxfp4_moe_gemv(
+        a,
+        b,
+        b_scale,
+        c_gemv,
+        topk_ids,
+        topk_w,
+        a_is_expanded=False,
+        mul_routed_weight=False,
+    )
+    assert torch.isnan(c_gemv[0, 0, 0])
+    assert torch.isfinite(c_gemv[0, 0, 1:]).all()
+
+    sorted_ids, expert_ids, num_post = fused_mxfp4_moe_align(topk_ids, BLOCK_SIZE_M, 1)
+    c_gemm = torch.empty((1, 1, n), dtype=dtype, device=device)
+    invoke_fused_mxfp4_moe_gemm(
+        a,
+        b,
+        b_scale,
+        c_gemm,
+        topk_w,
+        sorted_ids,
+        expert_ids,
+        num_post,
+        top_k_div=1,
+        num_valid_tokens=1,
+        mul_routed_weight=False,
+        block_size_m=BLOCK_SIZE_M,
+    )
+    assert torch.isnan(c_gemm[0, 0, 0])
+    assert torch.isfinite(c_gemm[0, 0, 1:]).all()

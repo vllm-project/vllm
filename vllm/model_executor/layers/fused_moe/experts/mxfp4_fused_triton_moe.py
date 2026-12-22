@@ -30,7 +30,9 @@ def _e2m1_to_f32(code):
 @triton.jit
 def _e8m0_to_f32(scale_u8):
     s = scale_u8.to(tl.int32)
-    return tl.where(s == 0, 0x00400000, s << 23).to(tl.float32, bitcast=True)
+    # Per OCP MX v1.0 / torch.float8_e8m0fnu: 0x00 -> 2^-127, 0xFF -> quiet NaN.
+    bits = tl.where(s == 255, 0x7FC00000, tl.where(s == 0, 0x00400000, s << 23))
+    return bits.to(tl.float32, bitcast=True)
 
 
 @triton.jit
