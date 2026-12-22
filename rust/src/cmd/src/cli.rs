@@ -34,7 +34,9 @@ use uuid::Uuid;
 use vllm_chat::GenerationConfigMode;
 use vllm_chat::ModelRegistry;
 use vllm_chat::ToolStrictLevel;
-use vllm_chat::multimodal::{MmLimitPerPrompt, VideoPruningRate};
+use vllm_chat::multimodal::{
+    MmLimitPerPrompt, VideoPruningConfig, VideoPruningMethod, VideoPruningRate,
+};
 use vllm_engine_core_client::TransportMode;
 use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
@@ -68,7 +70,7 @@ use crate::cli::unsupported::{Fixed, UnsupportedArgs};
 #[command(
     name = "vllm-rs",
     about = "Rust frontend and managed-engine CLI for vLLM.",
-    version = vllm_build_info::VERSION
+    version = vllm_build_info::version()
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -116,12 +118,16 @@ impl Cli {
                 .any(|arg| {
                     // Python accepts underscore spellings and unique-prefix options.
                     let name = arg.split('=').next().unwrap_or_default().replace('_', "-");
-                    !name.is_empty() && "video-pruning-rate".starts_with(&name)
+                    !name.is_empty()
+                        && ["video-pruning-rate", "video-pruning-method"]
+                            .iter()
+                            .any(|flag| flag.starts_with(&name))
                 })
         {
             return Err(clap::Error::raw(
                 clap::error::ErrorKind::ArgumentConflict,
-                "pass --video-pruning-rate before -- so frontend and engine pruning agree",
+                "pass --video-pruning-rate and --video-pruning-method before -- \
+                 so frontend and engine pruning agree",
             ));
         }
         Ok(cli).inspect(|cli| {
@@ -190,15 +196,14 @@ pub struct RenderArgs {
     /// Public model names accepted by the API.
     #[arg(long, num_args = 0..)]
     served_model_name: Vec<String>,
-    /// Accept any requested model name. Like Python, it is set only through
-    /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
+    /// Accept any requested model name. Replaces the deprecated
+    /// `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0"
+        default_missing_value = "true",
+        num_args = 0..=1
     )]
     skip_model_name_validation: bool,
     /// Select the tool-call parser. Use `auto` to infer from the model or
@@ -292,9 +297,12 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
-    /// Nemotron EVS pruning rate; must match the inference engine.
+    /// Fraction of video tokens the inference engine prunes, in [0, 1).
     #[arg(long)]
     video_pruning_rate: Option<VideoPruningRate>,
+    /// Video pruning algorithm; must match the inference engine.
+    #[arg(long, default_value_t)]
+    video_pruning_method: VideoPruningMethod,
     /// Python's media access, fetching and decoding settings; the render
     /// server fetches media too.
     #[command(flatten)]
@@ -345,7 +353,11 @@ impl RenderArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
-            video_pruning_rate: self.video_pruning_rate,
+            video_pruning: VideoPruningConfig {
+                rate: self.video_pruning_rate,
+                method: self.video_pruning_method,
+            },
+            media_concurrency: self.media.media_concurrency(),
             tls,
         }
     }
@@ -453,15 +465,14 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub override_generation_config: Map<String, Value>,
 
-    /// Maximum time to wait for the expected engines to register on the
-    /// frontend transport.
+    /// Maximum time to wait for each engine startup stage, model loading
+    /// included. No limit when not set.
     #[arg(
         long = "engine-ready-timeout-secs",
-        env = "VLLM_ENGINE_READY_TIMEOUT_S",
-        default_value_t = default_engine_ready_timeout_secs()
+        env = "VLLM_ENGINE_READY_TIMEOUT_S"
     )]
-    #[serde(default = "default_engine_ready_timeout_secs")]
-    pub engine_ready_timeout_secs: u64,
+    #[serde(default)]
+    pub engine_ready_timeout_secs: Option<u64>,
 
     /// Select the tool call parser depending on the model that you're using.
     /// Use `auto` to infer from the model or `none` to disable parsing.
@@ -622,10 +633,16 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     #[serde(default)]
     pub mm_processor_kwargs: HashMap<String, Value>,
-    /// Fraction of Nemotron video tokens to prune with EVS, in [0, 1).
+    /// Fraction of video tokens to prune, in [0, 1). A positive rate needs
+    /// Rust frontend support for the processor and pruning method.
     #[arg(long)]
     #[serde(default)]
     pub video_pruning_rate: Option<VideoPruningRate>,
+
+    /// Video pruning algorithm when the rate is positive (default: evs).
+    #[arg(long)]
+    #[serde(default)]
+    pub video_pruning_method: Option<VideoPruningMethod>,
 
     /// Python's media access, fetching and decoding settings.
     #[command(flatten)]
@@ -840,11 +857,10 @@ pub struct SharedRuntimeArgs {
     pub disable_request_id_randomization: bool,
 
     /// Keep the API server running after the engine becomes permanently
-    /// unhealthy. Like Python, it is set only through
-    /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH`.
+    /// unhealthy. Replaces the deprecated
+    /// `VLLM_KEEP_ALIVE_ON_ENGINE_DEATH` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_KEEP_ALIVE_ON_ENGINE_DEATH",
         action = ArgAction::Set,
         value_parser = parse_int_flag,
@@ -867,15 +883,14 @@ pub struct SharedRuntimeArgs {
     pub http_max_request_body_size: Option<usize>,
 
     /// Accept any requested model name, served by the base model unless it
-    /// names a loaded LoRA adapter. Like Python, it is set only through
-    /// `VLLM_SKIP_MODEL_NAME_VALIDATION`.
+    /// names a loaded LoRA adapter. Replaces the deprecated
+    /// `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable.
     #[arg(
         long,
-        hide = true,
         env = "VLLM_SKIP_MODEL_NAME_VALIDATION",
-        action = ArgAction::Set,
         value_parser = parse_truthy_flag,
-        default_value = "0"
+        default_missing_value = "true",
+        num_args = 0..=1,
     )]
     #[serde(default)]
     pub skip_model_name_validation: bool,
@@ -1054,10 +1069,9 @@ impl FrontendConfig {
 }
 
 impl SharedRuntimeArgs {
-    /// Maximum time to wait for the expected engines to register on the
-    /// frontend transport.
-    pub fn ready_timeout(&self) -> Duration {
-        Duration::from_secs(self.engine_ready_timeout_secs)
+    /// Maximum time to wait for each engine startup stage, if set.
+    pub fn ready_timeout(&self) -> Option<Duration> {
+        self.engine_ready_timeout_secs.map(Duration::from_secs)
     }
 
     /// Maximum time to wait for active requests to drain during shutdown.
@@ -1126,16 +1140,18 @@ impl SharedRuntimeArgs {
     }
 
     fn validate_mm_processor_cache(&self) -> Result<(), String> {
-        if self.mm_processor_cache_gb < 0.0 {
+        if !self.mm_processor_cache_gb.is_finite() || self.mm_processor_cache_gb < 0.0 {
             return Err(format!(
-                "`--mm-processor-cache-gb` must be non-negative, got {}",
+                "`--mm-processor-cache-gb` must be non-negative and finite, got {}",
                 self.mm_processor_cache_gb
             ));
         }
         if self.mm_processor_cache_type == Some(MmProcessorCacheType::Shm) {
             return Ok(());
         }
-        if self.mm_processor_cache_gb != default_mm_processor_cache_gb() {
+        if self.mm_processor_cache_gb != 0.0
+            && self.mm_processor_cache_gb != default_mm_processor_cache_gb()
+        {
             return Err(
                 "`--mm-processor-cache-gb` requires `--mm-processor-cache-type shm`".to_string(),
             );
@@ -1231,7 +1247,11 @@ impl SharedRuntimeArgs {
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
             mm_processor_kwargs: self.mm_processor_kwargs.clone(),
             media_access: self.media.media_access(),
-            video_pruning_rate: self.video_pruning_rate,
+            video_pruning: VideoPruningConfig {
+                rate: self.video_pruning_rate,
+                method: self.video_pruning_method.unwrap_or_default(),
+            },
+            media_concurrency: self.media.media_concurrency(),
             chat_template_content_format: self.chat_template_content_format,
             max_logprobs: self.max_logprobs,
             api_server_options: self.api_server_options(),
@@ -1386,10 +1406,6 @@ pub enum FingerprintModeArg {
     Hash,
     Custom,
     None,
-}
-
-fn default_engine_ready_timeout_secs() -> u64 {
-    600
 }
 
 fn default_enable_log_deltas() -> bool {
@@ -1756,13 +1772,17 @@ impl ServeArgs {
     /// resolve `--max-model-len`, the frontend parses it itself, so `auto` is
     /// rejected.
     pub(super) fn remote_max_model_len(&self) -> anyhow::Result<NonZeroU32> {
-        self.managed_engine
-            .max_model_len
-            .as_deref()
+        let max_model_len = self.managed_engine.max_model_len.as_deref();
+        max_model_len
             .and_then(parse_human_readable_int)
             .and_then(|n| u32::try_from(n).ok())
             .and_then(NonZeroU32::new)
-            .context("remote --max-model-len must be a positive token count")
+            .with_context(|| {
+                format!(
+                    "remote --max-model-len must be a positive token count, got `{}`",
+                    max_model_len.unwrap_or_default()
+                )
+            })
     }
 
     pub(super) fn to_engine_core_config(
@@ -1834,6 +1854,17 @@ impl ServeArgs {
             managed_engine
                 .python_args
                 .extend(["--video-pruning-rate".to_string(), rate.to_string()]);
+        }
+        // Match the frontend's resolved default even if the managed engine
+        // receives an additional config file.
+        let method = self.runtime.video_pruning_method.or_else(|| {
+            (!self.headless && self.runtime.video_pruning_rate.is_some())
+                .then_some(VideoPruningMethod::default())
+        });
+        if let Some(method) = method {
+            managed_engine
+                .python_args
+                .extend(["--video-pruning-method".to_string(), method.to_string()]);
         }
         // Without a segment, the engine keeps the launcher's
         // `--mm-processor-cache-gb 0`.

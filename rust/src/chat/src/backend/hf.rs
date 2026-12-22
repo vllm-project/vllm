@@ -69,9 +69,9 @@ impl HfChatBackend {
             bail_multimodal!("mm_processor_kwargs requires a supported multimodal processor");
         }
         if let Some(info) = multimodal_model_info.as_mut() {
-            info.set_video_pruning_rate(options.video_pruning_rate)?;
-        } else if options.video_pruning_rate.is_some_and(|rate| f64::from(rate) > 0.0) {
-            bail_multimodal!("video_pruning_rate requires a supported multimodal processor");
+            info.configure_video_pruning(options.video_pruning, &registry.multimodal)?;
+        } else if options.video_pruning.active_rate().is_some() {
+            bail_multimodal!("--video-pruning-rate requires a supported video processor");
         }
         let multimodal_render_info = resolve_multimodal_render_info(multimodal_model_info.as_ref());
         let response_template = load_response_template(&files)?;
@@ -180,10 +180,8 @@ pub(super) async fn load_model_backends(
     options: LoadModelBackendsOptions,
     registry: &ModelRegistry,
 ) -> Result<LoadedModelBackends> {
-    if options.skip_tokenizer_init
-        && options.video_pruning_rate.is_some_and(|rate| f64::from(rate) > 0.0)
-    {
-        bail_multimodal!("video_pruning_rate requires tokenizer initialization");
+    if options.skip_tokenizer_init && options.video_pruning.active_rate().is_some() {
+        bail_multimodal!("--video-pruning-rate requires tokenizer initialization");
     }
     let mut files = ResolvedModelFiles::from_sources(&ModelFileSources {
         model: ModelSource {
@@ -362,7 +360,7 @@ mod tests {
                 limit_mm_per_prompt: HashMap::new(),
                 mm_processor_kwargs: HashMap::new(),
                 media_access: Default::default(),
-                video_pruning_rate: None,
+                video_pruning: Default::default(),
                 skip_tokenizer_init: false,
                 hf_token: None,
             },
@@ -676,6 +674,8 @@ mod tests {
         const TEMPLATE: &str = "{{ messages[0].content }}!";
 
         load_backend(Auto, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
+        let hy_v4 = "hy_v4".parse().unwrap();
+        load_backend(hy_v4, HF_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)).unwrap();
         let Err(error) = load_backend(Auto, NATIVE_CONFIG, TOKENIZER_CONFIG, Some(TEMPLATE)) else {
             panic!("native renderers should reject --chat-template");
         };
@@ -984,7 +984,10 @@ mod tests {
         )
         .err()
         .expect("invalid preprocessor config should fail without language_model_only");
-        assert!(error.to_string().contains("failed to parse preprocessor_config.json"));
+        assert!(error.to_string().contains(&format!(
+            "failed to parse {}",
+            preprocessor_config_path.display()
+        )));
     }
 
     #[test]
@@ -1038,7 +1041,10 @@ mod tests {
             dir.path().to_str().unwrap(),
             LoadModelBackendsOptions {
                 skip_tokenizer_init: true,
-                video_pruning_rate: Some(0.5.try_into().unwrap()),
+                video_pruning: crate::multimodal::VideoPruningConfig {
+                    rate: Some(0.5.try_into().unwrap()),
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             &crate::registry::builtin(),

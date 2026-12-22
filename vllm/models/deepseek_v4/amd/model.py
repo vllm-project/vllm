@@ -8,6 +8,7 @@ from dataclasses import replace
 from itertools import islice
 from typing import Any
 
+import numpy as np
 import regex as re
 import torch
 import torch.nn as nn
@@ -20,6 +21,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
 )
+from vllm.distributed.eplb import initial_placement
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.mxfp8.aiter import (
     AiterFlyDSLMxfp8LinearKernel,
@@ -674,6 +676,18 @@ def _validate_aiter_mega_moe_config(
         raise NotImplementedError("AITER MegaMoE only supports fp4 experts.")
 
 
+def _initial_placement_row(
+    parallel_config, prefix: str, num_logical: int, num_physical: int, ep_size: int
+) -> np.ndarray | None:
+    """The layer's row of the EPLB initial placement, None without one."""
+    plan = parallel_config.eplb_config.initial_placement
+    if not parallel_config.enable_eplb or not plan:
+        return None
+    return initial_placement.load(initial_placement.resolve(plan)).row(
+        extract_layer_index(prefix), num_logical, num_physical, ep_size
+    )
+
+
 class DeepseekV4MoE(nn.Module):
     # None: use the padding vLLM added.
     experts_intermediate_pad: int | None = None
@@ -838,6 +852,13 @@ class DeepseekV4MoE(nn.Module):
                 vllm_config,
                 num_experts=self.n_physical_experts,
                 num_logical_experts=self.n_logical_experts,
+                phys2log=_initial_placement_row(
+                    parallel_config,
+                    prefix,
+                    self.n_logical_experts,
+                    self.n_physical_experts,
+                    ep_size,
+                ),
                 top_k=config.num_experts_per_tok,
                 hidden_size=config.hidden_size,
                 intermediate_size=config.moe_intermediate_size,
@@ -961,11 +982,14 @@ class DeepseekV4MoE(nn.Module):
         x_quant: QuantizedActivation | None = None,
     ) -> torch.Tensor:
         topk = None
+        placed = False
         if self.akr_router is not None:
             from vllm.models.deepseek_v41.amd import akr_moe
 
             # amd_kernels route `router` / `draft_router` (moe.router_topk)
-            topk = akr_moe.router_topk(self, hidden_states)
+            routed = akr_moe.router_topk(self, hidden_states)
+            if routed is not None:
+                topk, placed = routed[:2], routed[2]
         if topk is None:
             router_logits, _ = self.gate(hidden_states)
             topk = fused_topk_bias(
@@ -983,8 +1007,10 @@ class DeepseekV4MoE(nn.Module):
             )
         topk_weights, topk_ids = topk
         if x_quant is None:
-            return self.experts(hidden_states, topk_weights, topk_ids)
-        return self.experts(hidden_states, topk_weights, topk_ids, x_quant)
+            return self.experts(hidden_states, topk_weights, topk_ids, placed=placed)
+        return self.experts(
+            hidden_states, topk_weights, topk_ids, x_quant, placed=placed
+        )
 
 
 # Hidden sizes supported by AITER mhc_pre_big_fuse_rmsnorm.
