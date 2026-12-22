@@ -68,7 +68,6 @@ def _set_meta(
     priority: int,
     expiry: float | None = None,
     scope: str | None = None,
-    last_freed: float = 0.0,
 ) -> None:
     """Test helper: install a sidecar entry directly without going through
     apply_directives. Reaches into the queue's private dict — acceptable
@@ -77,11 +76,19 @@ def _set_meta(
         priority=priority,
         expiry=expiry,
         scope=scope,
-        last_freed_time=last_freed,
     )
     # Every writer of _meta indexes the expiry; release_expired walks that
     # index instead of the queue.
     queue._track_expiry(block.block_id)
+
+
+def _clock(monkeypatch, now: float = 100.0) -> SimpleNamespace:
+    """Patch time.monotonic to return the mutable `.now` of the result."""
+    import time as time_mod
+
+    clock = SimpleNamespace(now=now)
+    monkeypatch.setattr(time_mod, "monotonic", lambda: clock.now)
+    return clock
 
 
 class TestPriorityEvictionQueue:
@@ -122,14 +129,14 @@ class TestPriorityEvictionQueue:
     def test_eviction_order_tiebreak_by_time(self):
         queue = PriorityEvictionQueue()
         blocks = [_make_block(i) for i in range(3)]
-        # Same priority; differ only in last_freed_time.
-        for blk, t in zip(blocks, [300.0, 100.0, 200.0]):
-            _set_meta(queue, blk, priority=50, last_freed=t)
-            queue.try_insert(blk)
+        # Same priority; differ only in when they were freed.
+        for i in (1, 2, 0):
+            _set_meta(queue, blocks[i], priority=50)
+            queue.try_insert(blocks[i])
         # Oldest-freed evicted first.
-        assert queue.pop_lowest() is blocks[1]  # t=100
-        assert queue.pop_lowest() is blocks[2]  # t=200
-        assert queue.pop_lowest() is blocks[0]  # t=300
+        assert queue.pop_lowest() is blocks[1]
+        assert queue.pop_lowest() is blocks[2]
+        assert queue.pop_lowest() is blocks[0]
 
     def test_suspend_keeps_sidecar(self):
         queue = PriorityEvictionQueue()
@@ -195,23 +202,23 @@ class TestPriorityEvictionQueue:
 
     def test_reinsert_after_suspend_orders_by_current_time(self):
         """Regression (recency tiebreak): same priority, but a block removed
-        and re-freed with a NEWER last_freed_time must be ordered by the new
-        time. The stale tuple carries the OLD (smaller) time and would
-        otherwise make the block look older-freed than it is, evicting it
-        before a genuinely older block."""
+        and re-freed must be ordered by the later free. The stale tuple
+        carries the OLD (smaller) stamp and would otherwise make the block
+        look older-freed than it is, evicting it before a genuinely older
+        block."""
         queue = PriorityEvictionQueue()
         a = _make_block(1)
         b = _make_block(2)
-        _set_meta(queue, a, priority=50, last_freed=100.0)
-        queue.try_insert(a, last_freed_time=100.0)
-        queue.suspend(a)  # stale (t=100,A) left in heap
-        queue.try_insert(a, last_freed_time=300.0)  # re-freed later; A now newest
-        _set_meta(queue, b, priority=50, last_freed=200.0)
-        queue.try_insert(b, last_freed_time=200.0)
-        # A was last freed at 300 (newer than B's 200) -> B evicts first.
+        _set_meta(queue, a, priority=50)
+        queue.try_insert(a)
+        queue.suspend(a)  # stale tuple for A left in heap
+        _set_meta(queue, b, priority=50)
+        queue.try_insert(b)
+        queue.try_insert(a)  # re-freed later; A now newest
+        # A was last freed after B -> B evicts first.
         assert queue.pop_lowest() is b, (
-            "block re-freed at t=300 must evict after the t=200 block; "
-            "a stale t=100 tuple must not defeat the recency tiebreak."
+            "a block re-freed after B must evict after B; "
+            "its stale tuple must not defeat the recency tiebreak."
         )
         assert queue.pop_lowest() is a
         assert queue.pop_lowest() is None
@@ -368,7 +375,7 @@ class TestPriorityEvictionQueue:
         _set_meta(queue, block, priority=50, expiry=150.0)
         # Advance past expiry BEFORE try_insert.
         monkeypatch.setattr(time_mod, "monotonic", lambda: 200.0)
-        assert queue.try_insert(block, last_freed_time=200.0) is False
+        assert queue.try_insert(block) is False
         # The expired sidecar must be cleaned up — otherwise a later
         # apply_directives could re-prime the same block back into the
         # priority queue.
@@ -831,10 +838,7 @@ class TestBlockPoolPriorityEviction:
         assert pool.free_block_queue.num_free_blocks == free_before + 1
         assert pool.priority_eviction_queue.num_blocks == 0
 
-    def test_free_prioritized_goes_to_priority_queue(self, monkeypatch):
-        import time as time_mod
-
-        monkeypatch.setattr(time_mod, "monotonic", lambda: 12345.0)
+    def test_free_prioritized_goes_to_priority_queue(self):
         pool = self._make_pool()
         block = pool.blocks[1]
         block.ref_cnt = 1
@@ -847,12 +851,21 @@ class TestBlockPoolPriorityEviction:
         pool.free_blocks([block])
         # Did NOT land in the LRU queue.
         assert pool.free_block_queue.num_free_blocks == free_before
-        # Did land in the priority queue with updated last_freed_time.
+        # Did land in the priority queue.
         assert pool.priority_eviction_queue.num_blocks == 1
-        assert (
-            pool.priority_eviction_queue._meta[block.block_id].last_freed_time
-            == 12345.0
-        )
+
+    def test_equal_priority_blocks_evict_in_free_order_across_calls(self, monkeypatch):
+        """Blocks freed by separate calls at the same clock reading leave
+        in the order they were freed, not by block id."""
+        _clock(monkeypatch)  # the clock does not move between the frees
+        pool = self._make_pool(num_blocks=3)
+        later, earlier = pool.get_new_blocks(2)
+        hint = [_d(start=0, end=16, priority=50)]
+        pool.apply_priority_directives([earlier], hint, "s", 16)
+        pool.apply_priority_directives([later], hint, "s", 16)
+        pool.free_blocks([earlier])
+        pool.free_blocks([later])
+        assert [pool.get_new_blocks(1)[0] for _ in range(2)] == [earlier, later]
 
     def test_touch_on_limbo_block_does_not_raise(self):
         """A block in neither the priority queue nor the LRU free list
@@ -904,9 +917,8 @@ class TestBlockPoolPriorityEviction:
                 block,
                 priority=50,
                 expiry=150.0,
-                last_freed=100.0,
             )
-            pool.priority_eviction_queue.try_insert(block, last_freed_time=100.0)
+            pool.priority_eviction_queue.try_insert(block)
             target_ids.append(bid)
         assert pool.priority_eviction_queue.num_blocks == 3
         lru_before = pool.free_block_queue.num_free_blocks
@@ -973,7 +985,6 @@ class TestBlockPoolPriorityEviction:
             block,
             priority=50,
             expiry=None,
-            last_freed=100.0,
         )
         pool.free_blocks([block])
         assert block in pool.priority_eviction_queue
@@ -1074,7 +1085,6 @@ class TestBlockPoolPriorityEviction:
             block,
             priority=50,
             expiry=None,
-            last_freed=100.0,
         )
         pool.free_blocks([block])
 
@@ -1156,7 +1166,6 @@ class TestBlockPoolPriorityEviction:
             block,
             priority=50,
             expiry=None,
-            last_freed=100.0,
         )
         pool.free_blocks([block])
 
@@ -1211,8 +1220,8 @@ class TestRetentionOrdering:
         high, mid = _make_block(1), _make_block(2)
         queue.apply_directives([high], [_d(start=0, end=16, priority=80)], "a", 16)
         queue.apply_directives([mid], [_d(start=0, end=16, priority=50)], "b", 16)
-        assert queue.try_insert(high, last_freed_time=1.0)
-        assert queue.try_insert(mid, last_freed_time=2.0)
+        assert queue.try_insert(high)
+        assert queue.try_insert(mid)
 
         queue.apply_directives([high], [_d(start=0, end=16, priority=10)], "a", 16)
 
@@ -1322,6 +1331,7 @@ class TestStructuralInvariants:
             "priority_expiry",
             "priority_scope",
             "last_freed_time",
+            "last_free_order",
         }
         leaks = names & forbidden
         assert not leaks, (
@@ -1518,14 +1528,14 @@ def test_heap_stays_bounded_under_free_touch_churn():
     blocks = [_make_block(i) for i in range(64)]
     for b in blocks:
         _set_meta(queue, b, priority=50, scope="s")
-    for round_ in range(2000):  # 128k inserts, 64 live
+    for _ in range(2000):  # 128k inserts, 64 live
         for b in blocks:
             queue.suspend(b)  # touch(): referenced again
-            assert queue.try_insert(b, last_freed_time=float(round_))
+            assert queue.try_insert(b)
     assert len(queue._heap) <= 2 * queue.num_blocks + queue._COMPACT_SLACK
     low = _make_block(999)
     _set_meta(queue, low, priority=1, scope="s")
-    assert queue.try_insert(low, last_freed_time=0.0)
+    assert queue.try_insert(low)
     assert queue.pop_lowest() is low
     popped = queue.pop_lowest()
     assert popped is not None and popped.block_id < 64
@@ -1566,6 +1576,26 @@ def test_unpinned_held_block_stays_protected_until_reused():
     assert reused == [unheld.block_id]
     assert pool.get_new_blocks(1) == [held]
     assert reused == [unheld.block_id, held.block_id]
+
+
+def test_blocks_unpinned_together_after_long_uptime_are_reused_in_call_order(
+    monkeypatch,
+):
+    """unpin_blocks stamps the blocks in call order. At 2**23 s (about 97 days
+    of uptime) a clock reading plus a nanosecond offset gave them equal
+    stamps, and the block id decided."""
+    from vllm.v1.core.block_pool import BlockPool
+
+    _clock(monkeypatch, now=2.0**23)
+    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    unheld, low, high = pool.get_new_blocks(3)
+    hint = [_d(start=0, end=16, priority=50)]
+    pool.apply_priority_directives([low], hint, "s", 16)
+    pool.apply_priority_directives([high], hint, "s", 16)
+
+    pool.unpin_blocks([unheld, high, low], lambda block: None)
+
+    assert [pool.get_new_blocks(1)[0] for _ in range(3)] == [unheld, high, low]
 
 
 def test_reading_a_claimed_block_keeps_the_claim():
@@ -1781,6 +1811,21 @@ class TestChainCascades:
             block_hashes=[BlockHash(bytes([i]) * 4) for i in range(num_blocks)],
         )
 
+    def test_chain_whose_holds_lapse_together_evicts_the_tail_first(self, monkeypatch):
+        clock = _clock(monkeypatch)
+        pool = _chain_pool(num_blocks=7)
+        trunk = pool.blocks[1:7]
+        hint = [_d(start=0, end=None, priority=60, duration=10.0)]
+        _cache_chain(pool, self._request(6), trunk, 6, hint, "a")
+        _free_chain(pool, trunk)
+        clock.now += 11.0
+
+        assert pool.get_new_blocks(1) == [trunk[-1]]
+        cached = [
+            pool.cached_block_hash_to_block.get_one_block(b.block_hash) for b in trunk
+        ]
+        assert cached[:-1] == trunk[:-1]
+
     def test_lowering_a_block_caps_the_scopes_holds_below_it(self):
         pool = _chain_pool()
         pq = pool.priority_eviction_queue
@@ -1837,6 +1882,118 @@ class TestChainCascades:
             pool.get_num_free_blocks() == free_before - 1
         )  # head left both lists by hand
         assert pool.free_block_queue.popleft() in trunk[1:], "orphans are reused first"
+
+    # At 2**23 s (about 97 days of uptime) a float clock reading can no longer
+    # hold a nanosecond offset, so blocks freed in one call got equal stamps.
+    _LONG_UPTIME = 2.0**23
+
+    def test_blocks_lapsing_together_after_long_uptime_free_the_chain_tail_first(
+        self, monkeypatch
+    ):
+        clock = _clock(monkeypatch, now=self._LONG_UPTIME + 407.0)
+        pool = _chain_pool(num_blocks=6)
+        trunk = pool.blocks[1:6]
+        _cache_chain(pool, self._request(5), trunk, 5, [], "a")
+        # A second request shares b1..b2 and finishes first.
+        pool.touch(trunk[:2])
+        hint_b = [_d(start=16, end=32, priority=75, duration=13.0)]
+        pool.apply_priority_directives(trunk[:2], hint_b, "b", 16)
+        _free_chain(pool, trunk[:2])
+        clock.now += 2.0
+        hints_a = [
+            _d(start=0, end=16, priority=75, duration=11.0),
+            _d(start=32, end=None, priority=72, duration=40.0),
+        ]
+        pool.apply_priority_directives(trunk, hints_a, "a", 16)
+        _free_chain(pool, trunk)
+        # b1 and b2 lapse together: the tail-side b2 is reused first.
+        clock.now += 11.0
+        assert pool.get_new_blocks(1) == [trunk[1]]
+        assert trunk[0].block_hash is not None
+
+    def test_blocks_lowered_together_after_long_uptime_evict_the_chain_tail_first(
+        self, monkeypatch
+    ):
+        clock = _clock(monkeypatch, now=self._LONG_UPTIME)
+        pool = _chain_pool(num_blocks=4)
+        trunk = pool.blocks[1:4]
+        _cache_chain(pool, self._request(3), trunk, 3, [], "a")
+        pool.touch(trunk[:2])
+        hints_a = [
+            _d(start=0, end=32, priority=92, duration=13.0),
+            _d(start=32, end=None, priority=84, duration=31.0),
+        ]
+        pool.apply_priority_directives(trunk, hints_a, "a", 16)
+        clock.now += 2.0
+        hint_c = [_d(start=0, end=None, priority=45, duration=29.0)]
+        pool.apply_priority_directives(trunk[:2], hint_c, "c", 16)
+        _free_chain(pool, trunk[:2])
+        _free_chain(pool, trunk)
+        # At 13 s b1 and b2 drop to priority 45 together: the tail-side b2 is
+        # evicted first.
+        clock.now += 11.0
+        assert pool.get_new_blocks(1) == [trunk[1]]
+        assert trunk[0].block_hash is not None
+
+    def test_chain_lapsing_together_after_an_index_rebuild_evicts_the_tail_first(
+        self, monkeypatch
+    ):
+        """A rebuild of the expiry index numbers its entries in the order the
+        blocks first got a hold (head first here). Blocks whose holds lapse
+        together still leave in free order, tail first."""
+        clock = _clock(monkeypatch)
+        pool = _chain_pool(num_blocks=4)
+        pq = pool.priority_eviction_queue
+        trunk = pool.blocks[1:4]
+        hints = [
+            _d(start=0, end=32, priority=60, duration=10.0),
+            _d(start=32, end=None, priority=60, duration=1000.0),
+        ]
+        _cache_chain(pool, self._request(3), trunk, 3, hints, "a")
+        _free_chain(pool, trunk)
+        renew = [_d(start=0, end=None, priority=60, duration=1000.0)]
+        for _ in range(pq._COMPACT_SLACK + 8):
+            pool.apply_priority_directives(trunk[2:], renew, "a", 16)
+        assert len(pq._expiry_heap) < pq._COMPACT_SLACK, "the index was rebuilt"
+
+        clock.now += 11.0
+        assert pool.get_new_blocks(1) == [trunk[1]]
+        assert trunk[0].block_hash is not None
+
+    def test_one_sweep_releases_in_free_order(self, monkeypatch):
+        clock = _clock(monkeypatch)
+        pool = _chain_pool(num_blocks=5)
+        trunk = pool.blocks[1:5]
+        hints = [
+            _d(start=0, end=32, priority=60, duration=10.0),
+            _d(start=32, end=None, priority=60, duration=20.0),
+        ]
+        _cache_chain(pool, self._request(4), trunk, 4, hints, "a")
+        _free_chain(pool, trunk)
+        # Both deadlines pass before the next allocation. The whole chain is
+        # freed tail first, though its head has the earlier deadline.
+        clock.now += 30.0
+        pool.get_new_blocks(0)
+        assert pool.free_block_queue.get_all_free_blocks() == trunk[::-1]
+
+    @pytest.mark.parametrize("cleared", [1, 3, 5], ids=["head", "part", "all"])
+    @pytest.mark.parametrize("in_use", [True, False])
+    def test_clearing_a_free_chain_releases_it_tail_first(self, cleared, in_use):
+        """A scope clears the first blocks of its chain, and its holds on the
+        rest go with them."""
+        pool = _chain_pool(num_blocks=6)
+        trunk = pool.blocks[1:6]
+        hint = [_d(start=0, end=None, priority=60)]
+        _cache_chain(pool, self._request(5), trunk, 5, hint, "a")
+        _free_chain(pool, trunk)
+        if in_use:
+            pool.touch(trunk[:cleared])
+        clear = [_d(start=0, end=None, priority=0)]
+        pool.apply_priority_directives(trunk[:cleared], clear, "a", 16)
+        if in_use:
+            _free_chain(pool, trunk[:cleared])
+        assert pool.free_block_queue.get_all_free_blocks() == trunk[::-1]
+        assert pool.priority_eviction_queue.num_blocks == 0
 
     def test_non_chain_groups_keep_descendants_when_the_head_leaves(self):
         # A Mamba or sliding-window group can hit a block whose parent is

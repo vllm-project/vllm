@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import time
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
@@ -818,33 +817,39 @@ class BlockPool:
         released, lowered = self.priority_eviction_queue.apply_directives_ex(
             full_blocks, directives, scope, block_size
         )
+        if lowered:
+            released += self._cap_descendant_holds(
+                lowered, scope, {b.block_id for b in full_blocks}
+            )
         # A queued free block that loses its entry is in neither free
         # structure, so it goes back to the LRU list, the way release_expired()'s
         # blocks do. A free block whose entry sits on the LRU list with it stays
         # where it is, and a referenced block reaches the LRU list when freed.
-        if released:
-            self.free_block_queue.append_n(
-                [self.blocks[block_id] for block_id in released]
-            )
-        if lowered:
-            self._cap_descendant_holds(
-                lowered, scope, {b.block_id for b in full_blocks}
-            )
+        self._append_released(released)
+
+    def _append_released(self, block_ids: list[int]) -> None:
+        """Move queued blocks that lost their last hold to the LRU list, in the
+        order in which they were freed. A chain is freed tail first, and its
+        head must not be reused before its tail."""
+        if block_ids:
+            ordered = self.priority_eviction_queue.in_free_order(block_ids)
+            self.free_block_queue.append_n([self.blocks[i] for i in ordered])
 
     def _cap_descendant_holds(
         self,
         lowered: list[tuple[KVCacheBlock, int]],
         scope: str | None,
         just_set: set[int],
-    ) -> None:
+    ) -> list[int]:
         """A scope that lowered its hold on a block lowers it on the block's
         descendants too: without the block they cannot serve a hit, so a
         stale higher hold from an earlier turn would only keep dead content.
         Other scopes' holds are untouched, blocks the same directives just set
         are authoritative, and the walk stops where the scope holds nothing
-        (directives cover contiguous ranges, so nothing of its lies beyond)."""
+        (directives cover contiguous ranges, so nothing of its lies beyond).
+        Returns the block_ids that lost their last hold while queued."""
         pq = self.priority_eviction_queue
-        released: list[KVCacheBlock] = []
+        released: list[int] = []
         stack = [(b.block_hash, p) for b, p in lowered if b.block_hash is not None]
         seen: set[int] = set()
         while stack:
@@ -856,11 +861,10 @@ class BlockPool:
                 child = self.blocks[child_id]
                 had, freed = pq.cap_hold(child, scope, priority)
                 if freed:
-                    released.append(child)
+                    released.append(child_id)
                 if had and child.block_hash is not None:
                     stack.append((child.block_hash, priority))
-        if released:
-            self.free_block_queue.append_n(released)
+        return released
 
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
@@ -883,9 +887,7 @@ class BlockPool:
         # working set on a TTL underestimate.
         pq = self.priority_eviction_queue
         if pq.active:
-            expired = [self.blocks[block_id] for block_id in pq.release_expired()]
-            if expired:
-                self.free_block_queue.append_n(expired)
+            self._append_released(pq.release_expired())
 
         # LRU first, then top up from the priority queue (lowest priority
         # first); the while loop never runs when nothing is prioritized.
@@ -952,14 +954,13 @@ class BlockPool:
         """
         pq = self.priority_eviction_queue
         queued = pq.active
-        now = time.monotonic() if queued else 0.0
         released: list[KVCacheBlock] = []
-        for pos, block in enumerate(blocks):
+        for block in blocks:
             assert block.ref_cnt > 0 and not block.is_null
             block.ref_cnt -= 1
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
-                if queued and pq.try_insert(block, last_freed_time=now + pos * 1e-9):
+                if queued and pq.try_insert(block):
                     continue
                 released.append(block)
         self.free_block_queue.append_n(released)
@@ -1093,16 +1094,13 @@ class BlockPool:
         blocks_to_evict_last = []
         blocks_to_evict_first = []
         other_pools: dict[BlockPool, list[KVCacheBlock]] = {}
-        # Stamp monotonic time for the priority-queue heap tiebreak, with a
-        # per-block nanosecond offset so pop_lowest evicts tail-first,
-        # matching LRU order (ordered_blocks arrives tail->head). This avoids
-        # an arbitrary block_id tiebreak that could strand a mid-prefix block
-        # and break the cached chain; the offset is far smaller than real
-        # inter-free gaps, so cross-request recency ordering is unaffected.
+        # The priority queue evicts blocks of equal priority in insertion
+        # order, so pop_lowest evicts tail-first, matching LRU order
+        # (ordered_blocks arrives tail->head). An arbitrary block_id tiebreak
+        # could strand a mid-prefix block and break the cached chain.
         pq = self.priority_eviction_queue
         queued = pq.active
-        now = time.monotonic() if queued else 0.0
-        for pos, block in enumerate(ordered_blocks):
+        for block in ordered_blocks:
             if block.is_null:  # never pooled; its ref_cnt is not maintained
                 continue
             if block.pool is not None and block.pool is not self._weak_self:
@@ -1114,7 +1112,7 @@ class BlockPool:
             if block.ref_cnt == 0:
                 # Protected blocks go to the priority queue (try_insert falls
                 # through to LRU for the rest).
-                if queued and pq.try_insert(block, last_freed_time=now + pos * 1e-9):
+                if queued and pq.try_insert(block):
                     continue
                 if block.block_hash is None or not self.enable_caching:
                     # LIFO reuse of non-cached blocks for better GPU locality.

@@ -12,7 +12,7 @@ another session still relies on."""
 import heapq
 import itertools
 import time
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -45,7 +45,6 @@ class RetentionMeta:
     cached effective values the heap orders by."""
 
     holds: dict[str | None, ScopeHold] = field(default_factory=dict)
-    last_freed_time: float = 0.0
     priority: int = 0
     expiry: float | None = None
 
@@ -55,11 +54,8 @@ class RetentionMeta:
         priority: int,
         expiry: float | None,
         scope: str | None,
-        last_freed_time: float = 0.0,
     ) -> "RetentionMeta":
-        meta = cls(
-            holds={scope: ScopeHold(priority, expiry)}, last_freed_time=last_freed_time
-        )
+        meta = cls(holds={scope: ScopeHold(priority, expiry)})
         meta.recompute()
         return meta
 
@@ -108,13 +104,20 @@ class PriorityEvictionQueue:
         # LRU path at upstream cost.
         self.ever_used = False
         self._meta: dict[int, RetentionMeta] = {}
-        self._heap: list[tuple[int, float, int, int, KVCacheBlock]] = []
+        self._heap: list[tuple[int, int, int, int, KVCacheBlock]] = []
         self._in_queue: set[int] = set()
         # Per-block generation counter. try_insert bumps it and stamps the
         # pushed tuple; pop_lowest skips tuples with a stale generation. Guards
         # against a suspend()+re-insert leaving an outdated tuple that would
-        # evict by the old (priority, last_freed_time) and invert the order.
+        # evict by the old (priority, free order) and invert the order.
         self._gen: dict[int, int] = {}
+        # Position of each block's last insert, the tiebreak between blocks of
+        # equal priority. A counter keeps blocks freed in one call distinct,
+        # which a clock reading plus a nanosecond offset stops doing once the
+        # float loses nanosecond precision (after about 97 days of uptime). Like
+        # _gen it outlives the sidecar, so blocks that lost it can be sorted.
+        self._free_order: dict[int, int] = {}
+        self._num_inserts = 0
         # (expiry, seq, block_id, scope) for every hold with a finite expiry,
         # so release_expired pops only what has lapsed instead of scanning
         # every queued entry on every allocation. A refreshed or dropped hold
@@ -135,16 +138,12 @@ class PriorityEvictionQueue:
     def __contains__(self, block: KVCacheBlock) -> bool:
         return block.block_id in self._in_queue
 
-    def try_insert(
-        self,
-        block: KVCacheBlock,
-        last_freed_time: float | None = None,
-    ) -> bool:
+    def try_insert(self, block: KVCacheBlock) -> bool:
         """Insert the block's sidecar entry into the heap and return True.
         Return False (caller routes to LRU) when there is no entry or every
         hold on it has expired; the expired case drops the sidecar.
-        last_freed_time, if given, overrides the stored value so the heap
-        tiebreak reflects the most-recent free."""
+        Blocks of equal priority leave in the order of their last insert, so
+        the caller inserts blocks freed together in eviction order."""
         meta = self._meta.get(block.block_id)
         if meta is None:
             return False
@@ -152,21 +151,22 @@ class PriorityEvictionQueue:
             # Expired-on-free: drop sidecar, route to LRU free list.
             self._meta.pop(block.block_id, None)
             return False
-        if last_freed_time is not None:
-            meta.last_freed_time = last_freed_time
+        self._num_inserts += 1
+        self._free_order[block.block_id] = self._num_inserts
         self.ever_used = True  # an entry reached the heap, whichever path made it
         self._in_queue.add(block.block_id)
         self._push(block, meta)
         return True
 
     def _push(self, block: KVCacheBlock, meta: RetentionMeta) -> None:
-        """Push the block's current (priority, last_freed_time) and supersede
+        """Push the block's current (priority, free order) and supersede
         any older tuple for it."""
+        order = self._free_order[block.block_id]
         gen = self._gen.get(block.block_id, 0) + 1
         self._gen[block.block_id] = gen
         heapq.heappush(
             self._heap,
-            (meta.priority, meta.last_freed_time, gen, block.block_id, block),
+            (meta.priority, order, gen, block.block_id, block),
         )
         # Every free of a protected block pushes a tuple and only pop_lowest
         # discards the stale ones. While the LRU list absorbs allocations no pop
@@ -239,7 +239,8 @@ class PriorityEvictionQueue:
         is returned for the caller to route to the LRU free list (expiry =
         "protection released", not "evict now"); one that keeps other holds
         is re-pushed at its new effective priority. Stale heap tuples are
-        cleaned up at the next pop_lowest.
+        cleaned up at the next pop_lowest. The caller orders the returned
+        blocks with in_free_order.
 
         Walks the expiry heap only as far as entries that have lapsed, so an
         allocation with nothing expired costs O(1) rather than a pass over
@@ -282,6 +283,10 @@ class PriorityEvictionQueue:
                 return t[4]
         return None
 
+    def in_free_order(self, block_ids: Iterable[int]) -> list[int]:
+        """Sort blocks that left this queue by when they were freed."""
+        return sorted(block_ids, key=self._free_order.__getitem__)
+
     def unprotect(self, block_id: int) -> bool:
         """Permanently drop the block's protection: pop its sidecar (_meta)
         and discard it from _in_queue. Called when the block's hash is reset
@@ -305,6 +310,7 @@ class PriorityEvictionQueue:
         self._heap.clear()
         self._in_queue.clear()
         self._gen.clear()
+        self._free_order.clear()
         self._expiry_heap.clear()
 
     def apply_directives(
