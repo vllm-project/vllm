@@ -3,6 +3,7 @@
 """NIXL offloading worker — device<->file transfers via a NIXL storage backend."""
 
 import contextlib
+import glob
 import itertools
 import os
 import threading
@@ -46,7 +47,8 @@ _FILES_PER_XFER = 32
 # Sleep between polls of in-flight transfers, doubled while none finishes.
 _MIN_POLL_S = 20e-6
 _MAX_POLL_S = 200e-6
-_PROBE_TIMEOUT_S = 60
+# In-flight transfers not finished after this are given up as stuck.
+_STUCK_S = 60
 
 
 class _ProbeHung(TimeoutError):
@@ -149,9 +151,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         backend = extra_config.get("nixl_backend", "GDS_MT")
         if backend == "GDS":
             _check_gds_batch_supported()
-        params = {
-            k: str(v) for k, v in extra_config.get("nixl_backend_params", {}).items()
-        }
+        params = extra_config.get("nixl_backend_params") or {}
+        params = {k: str(v) for k, v in params.items()}
         self._max_files = int(extra_config.get("nixl_max_inflight_files", 128))
         if self._max_files < _FILES_PER_XFER:
             raise ValueError(
@@ -169,6 +170,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         self._file_ids = itertools.count(1 << 30)
         self._thread: threading.Thread | None = None
         self._vram_reg: Any = None
+        # A transfer was given up while it may still use the KV cache and NIXL.
+        self._abandoned = False
         self._name = f"vllm-fs-{uuid.uuid4().hex}"
         self._agent: Any = nixl_agent(
             self._name,
@@ -203,9 +206,13 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             if OffloadAccessMode.from_config(extra_config.get("access_mode")).can_write:
                 self._probe(kv_caches.tensors[0], root_dir, backend)
         except Exception as e:
-            # A probe still in flight may use the KV cache and NIXL: keep both,
-            # and the dispatcher, a daemon thread, to the failed startup.
-            if not isinstance(e, _ProbeHung):
+            if isinstance(e, _ProbeHung):
+                # The probe may still use the KV cache and NIXL: keep both, and
+                # let the dispatcher (a daemon thread) exit once it ends.
+                with self._cv:
+                    self._closing = True
+                    self._cv.notify()
+            else:
                 self.shutdown_dispatch()
                 self.shutdown_backend()
             raise
@@ -219,19 +226,30 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         os.makedirs(root_dir, exist_ok=True)
         path = os.path.join(root_dir, f".nixl_probe_{uuid.uuid4().hex}")
         ops = [FileOp(kv.tensor[-1].data_ptr(), kv.page_size_bytes, 0)]
+
+        def cleanup(_: object = None) -> None:
+            # A store that did not finish leaves its temp file. Remove it
+            # first: renaming it would create the path.
+            for p in (*glob.glob(f"{glob.escape(path)}_*.tmp"), path):
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(p)
+
         try:
             for is_store in (True, False):
                 event = torch.Event()
                 event.record()
                 (completion,) = self.submit_io([(path, ops)], is_store, event)
+                assert isinstance(completion, Future)
                 try:
-                    completion.result(timeout=_PROBE_TIMEOUT_S)
+                    completion.result(timeout=_STUCK_S)
                 except TimeoutError:
                     if completion.done():
                         raise
+                    # It may still end and publish the file.
+                    completion.add_done_callback(cleanup)
                     raise _ProbeHung(
                         f"NIXL {backend} probe under root_dir={root_dir!r} did "
-                        f"not finish in {_PROBE_TIMEOUT_S} s"
+                        f"not finish in {_STUCK_S} s"
                     ) from None
         except _ProbeHung:
             raise
@@ -240,8 +258,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 f"NIXL {backend} probe failed under root_dir={root_dir!r}: {e}"
             ) from e
         finally:
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(path)
+            cleanup()
 
     def submit_io(
         self,
@@ -283,13 +300,15 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                     if not x.handle and not x.future.done():
                         x.error = RuntimeError(msg)
                         self._finish(x)
+                deadline = time.monotonic() + _STUCK_S
                 while inflight:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"no result after {_STUCK_S} s")
                     inflight = [x for x in inflight if not self._poll(x)]
                     time.sleep(_MAX_POLL_S)
             except BaseException:
                 logger.exception("Abandoning in-flight NIXL transfers")
-                # They may still use it: never deregister the KV cache.
-                self._vram_reg = None
+                self._abandoned = True
                 for x in inflight:
                     if not x.future.done():
                         x.future.set_exception(AbandonedIOError(msg))
@@ -403,12 +422,13 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 x.files = 0
         except Exception as e:
             # NIXL may still use the files: keep them rather than release.
-            logger.exception("Failed to release a NIXL transfer; keeping its files")
-            if x.handle is not None:
-                # It may still be in flight: never deregister the KV cache.
-                self._vram_reg = None
-                e = AbandonedIOError(f"NIXL transfer could not be released: {e}")
-            x.future.set_exception(e)
+            msg = f"NIXL transfer could not be released, keeping its files: {e}"
+            # With a handle, it may still be in flight.
+            in_flight = x.handle is not None
+            self._abandoned |= in_flight
+            failure = AbandonedIOError(msg) if in_flight else RuntimeError(msg)
+            failure.__cause__ = e
+            x.future.set_exception(failure)
             return
         for tmp_path, path in x.publish:
             if error is None:
@@ -435,6 +455,9 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             self._thread.join()
 
     def shutdown_backend(self) -> None:
+        if self._abandoned:
+            logger.warning("Keeping NIXL resources that abandoned transfers may use")
+            return
         if self._vram_reg is not None:
             try:
                 self._agent.deregister_memory(self._vram_reg)

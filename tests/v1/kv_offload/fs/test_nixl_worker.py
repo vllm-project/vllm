@@ -81,6 +81,8 @@ class FakeNixlAgent:
         self.on_check: Callable[[FakeXfer], None] | None = None
         # Deregistrations of memory or files that a live transfer still uses.
         self.violations: list[tuple] = []
+        # Whether the worker dropped its agent, destroying the backends.
+        self.dropped = False
 
     def get_plugin_list(self) -> list[str]:
         return ["GDS", "GDS_MT"]
@@ -197,13 +199,26 @@ class FakeNixlAgent:
             self.live.remove(xfer)
 
 
+class _AgentRef:
+    """The worker's agent: forwards to the fake and records when dropped."""
+
+    def __init__(self, fake: FakeNixlAgent):
+        self._fake = fake
+
+    def __getattr__(self, name: str):
+        return getattr(self._fake, name)
+
+    def __del__(self) -> None:
+        self._fake.dropped = True
+
+
 @pytest.fixture
 def nixl(monkeypatch) -> FakeNixlAgent:
     fake = FakeNixlAgent()
 
-    def make_agent(name: str, config: dict) -> FakeNixlAgent:
+    def make_agent(name: str, config: dict) -> _AgentRef:
         fake.name = name
-        return fake
+        return _AgentRef(fake)
 
     monkeypatch.setattr(nixl_utils, "NixlWrapper", make_agent)
     monkeypatch.setattr(nixl_utils, "nixl_agent_config", lambda **kw: kw)
@@ -373,6 +388,7 @@ def test_init_registers_each_kv_allocation_and_probes_an_interior_block(
 
     w.shutdown()
     assert nixl.regs == [] and nixl.live == [] and not _dispatcher_alive()
+    assert nixl.dropped
 
 
 @pytest.mark.parametrize(
@@ -404,16 +420,9 @@ def test_hung_probe_fails_init_and_keeps_what_it_uses(
     nixl, mapper, kv_caches, tmp_path, monkeypatch
 ):
     """A probe transfer that never finishes fails init instead of hanging it,
-    and leaves the KV cache registered while the transfer may still use it."""
-    monkeypatch.setattr(nixl_worker, "_PROBE_TIMEOUT_S", 0.1)
-    workers: list[NIXLOffloadingWorker] = []
-    probe = NIXLOffloadingWorker._probe
-
-    def record(self, *args) -> None:
-        workers.append(self)
-        probe(self, *args)
-
-    monkeypatch.setattr(NIXLOffloadingWorker, "_probe", record)
+    and leaves no file behind. The KV cache stays registered while the
+    transfer may still use it, and the dispatcher exits once it ends."""
+    monkeypatch.setattr(nixl_worker, "_STUCK_S", 1)
     nixl.hold = True
 
     try:
@@ -422,12 +431,15 @@ def test_hung_probe_fails_init_and_keeps_what_it_uses(
         _wait_until(lambda: len(nixl.live) == 1)
         assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"]
     finally:
-        nixl.hold = False
         nixl.complete()
-        for w in workers:
-            w.shutdown_dispatch()
-            w.shutdown_backend()
-    assert nixl.regs == [] and nixl.violations == [] and not _dispatcher_alive()
+    _wait_until(lambda: not _dispatcher_alive())
+    assert [t for t, _ in nixl.regs] == ["VRAM"] and nixl.violations == []
+    assert _files_under(tmp_path) == []
+
+
+def test_null_backend_params_mean_none(nixl, make_worker, kv_caches):
+    make_worker(kv_caches, nixl_backend_params=None)
+    assert nixl.backends == {"GDS_MT": {}}
 
 
 def test_missing_nixl_raises(monkeypatch, mapper, kv_caches, tmp_path):
@@ -675,11 +687,33 @@ def test_unreleasable_transfer_is_abandoned_and_keeps_the_kv_cache(
     with pytest.raises(AbandonedIOError, match="could not be released"):
         load.result(timeout=_TIMEOUT_S)
     w.shutdown()
-    assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"]
+    assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"] and not nixl.dropped
 
 
 class _DispatcherBug(BaseException):
     pass
+
+
+def test_dispatcher_failure_abandons_stuck_transfers(
+    nixl, make_worker, kv_caches, tmp_path, monkeypatch
+):
+    """If the dispatcher dies with a transfer that never finishes, the transfer
+    is abandoned after a bound (its job is fatal), and shutdown returns while
+    keeping the KV cache registered."""
+    w = make_worker(kv_caches)
+    monkeypatch.setattr(nixl_worker, "_STUCK_S", 0.1)
+    nixl.hold = True
+    ops = [FileOp(_block_ptr(kv_caches, 1), _PAGE_SIZE, 0)]
+    (stuck,) = _submit(w, [(str(tmp_path / "a.bin"), ops)], True)
+    _wait_until(lambda: len(nixl.live) == 1)
+    nixl.fail = "dispatcher_bug"
+
+    _submit(w, [(str(tmp_path / "b.bin"), ops)], True)
+
+    with pytest.raises(AbandonedIOError, match="dispatcher failed"):
+        stuck.result(timeout=_TIMEOUT_S)
+    w.shutdown()
+    assert not _dispatcher_alive() and nixl.regs[0][0] == "VRAM"
 
 
 def test_dispatcher_failure_finishes_in_flight_work_and_refuses_new_jobs(
