@@ -85,6 +85,22 @@ significantly reduce the attack surface for these types of abuse.
 Also, consider setting `VLLM_MEDIA_URL_ALLOW_REDIRECTS=0` to prevent HTTP
 redirects from being followed to bypass domain restrictions.
 
+#### Audio and Video File Formats
+
+Submit self-contained audio and video files. The Python media loaders check
+HTTP inputs, data URLs, and allowed local files for known signatures of FFmpeg
+concat scripts, HLS playlists (`#EXTM3U`), SDP stream descriptions, and XML
+manifests. They reject matching inputs even when `--allowed-local-media-path`
+is set.
+
+These checks alone cannot prevent a decoder from opening other files or
+network connections. PyAV and TorchCodec restrict these operations in FFmpeg
+when decoding audio. For video, select
+[TorchCodec](../features/multimodal_inputs.md#video-decoding-backend) 0.17 or
+newer if you need that restriction. OpenCV (the default), PyNvVideoCodec, and
+DeepStream rely on the format checks. OpenCV runs in a child process to contain
+native crashes.
+
 ### 5. **Restrict Media Download and Decode Sizes:**
 
 Remote media responses and compressed media files can expand into gigabytes of

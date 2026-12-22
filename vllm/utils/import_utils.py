@@ -15,6 +15,7 @@ from types import ModuleType
 from typing import Any, Never
 
 import regex as re
+from packaging.version import InvalidVersion, Version
 
 from vllm.logger import init_logger
 
@@ -682,7 +683,6 @@ def mori_epv2_unavailable_reason() -> str | None:
     if not (_has_module("mori.cco") and _has_module("mori.ops.dispatch_combine_v2")):
         return "the installed MoRI has no EPv2 modules"
     import mori  # type: ignore[import-not-found]
-    from packaging.version import InvalidVersion, Version
 
     version = getattr(mori, "__version__", "unknown")
     try:
@@ -724,8 +724,6 @@ def has_torchcodec_image_decoding() -> bool:
 
 def check_torchcodec_available() -> None:
     """Require TorchCodec with isolated audio and video input."""
-    from packaging.version import InvalidVersion, Version
-
     try:
         from torchcodec import __version__
     except OSError as e:
