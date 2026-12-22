@@ -60,6 +60,7 @@ class RocmAiterUnifiedAttentionMetadata(RocmAttentionMetadata):
     num_decodes: int = 0
     num_decode_tokens: int = 0
     prefill_query_start_loc: torch.Tensor | None = None
+    prefill_max_seqlen_k: int | None = None
 
 
 class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
@@ -92,6 +93,12 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
                 meta.num_decode_tokens = num_decode_tokens
                 qsl = meta.query_start_loc
                 meta.prefill_query_start_loc = qsl[num_decodes:] - qsl[num_decodes]
+                seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+                meta.prefill_max_seqlen_k = (
+                    int(seq_lens_cpu[num_decodes:].max())
+                    if seq_lens_cpu is not None
+                    else meta.max_seq_len
+                )
         return meta
 
     def build_for_cudagraph_capture(
@@ -383,7 +390,6 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 shuffled_kv_cache=self._use_shuffle_kv,
                 k=key_cache,
                 v=value_cache,
-                max_seqlen_k=max_seqlen_k,
             )
             self.unified_attention(
                 q=query[:ndt],
@@ -392,6 +398,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 max_seqlen_q=1,
                 seqused_k=seqused_k[:nd],
                 block_table=block_table[:nd],
+                max_seqlen_k=max_seqlen_k,
                 **common,
             )
             self.unified_attention(
@@ -401,6 +408,7 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 max_seqlen_q=max_seqlen_q,
                 seqused_k=seqused_k[nd:],
                 block_table=block_table[nd:],
+                max_seqlen_k=attn_metadata.prefill_max_seqlen_k or max_seqlen_k,
                 backend=backend,
                 **common,
             )
