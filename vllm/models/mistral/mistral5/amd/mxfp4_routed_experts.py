@@ -1,27 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Layerwise loading of Mistral 5's packed MXFP4 expert checkpoints."""
+"""Load Mistral 5's packed experts through the shared MXFP4 lifecycle."""
 
-from typing import Any, cast
+from typing import Any
 from weakref import WeakMethod
 
 import torch
 
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
-from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
-    Mxfp4MoeBackend,
-    convert_weight_to_mxfp4_moe_kernel_format,
-    select_mxfp4_moe_backend,
-)
+from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import select_mxfp4_moe_backend
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.model_executor.model_loader.reload.layerwise import (
-    get_layerwise_info,
-    initialize_online_processing,
-)
-from vllm.model_executor.utils import set_weight_attrs
 
 
 def _checked_weight_loader(weight_loader, tp_size: int):
@@ -61,9 +52,8 @@ def _checked_weight_loader(weight_loader, tp_size: int):
 
 
 class MistralMxfp4Mxfp8MoEMethod(Mxfp4MoEMethod):
-    """Keep checkpoint weights packed while they are staged layer by layer."""
+    """Keep ROCm backend selection and validate raw checkpoint tensors."""
 
-    uses_meta_device = True
     supports_pre_processed_weights = False
 
     def __init__(self, moe: FusedMoEConfig) -> None:
@@ -93,56 +83,26 @@ class MistralMxfp4Mxfp8MoEMethod(Mxfp4MoEMethod):
                 "ML5 MXFP4 latent and TP-local intermediate dimensions must "
                 f"be divisible by {OCP_MX_BLOCK_SIZE}"
             )
-        extra_weight_attrs["weight_loader"] = _checked_weight_loader(
+        checked_loader = _checked_weight_loader(
             extra_weight_attrs["weight_loader"], self.moe.moe_parallel_config.tp_size
         )
-        layer.num_experts = num_experts
+        super().create_weights(
+            layer,
+            num_experts,
+            hidden_size,
+            intermediate_size_per_partition,
+            params_dtype,
+            **extra_weight_attrs,
+        )
         layer.orig_dtype = params_dtype
         layer.w13_input_scale = layer.w2_input_scale = None
-        for name, n, k in (("w13", intermediate, hidden), ("w2", hidden, intermediate)):
-            for suffix, width in (
-                ("weight", k // 2),
-                ("weight_scale", k // OCP_MX_BLOCK_SIZE),
-            ):
-                p = torch.nn.Parameter(
-                    torch.empty(
-                        num_experts, n, width, device="meta", dtype=torch.uint8
-                    ),
-                    requires_grad=False,
-                )
-                layer.register_parameter(f"{name}_{suffix}", p)
-                set_weight_attrs(p, extra_weight_attrs)
-                if suffix == "weight_scale":
-                    cast("Any", p).quant_method = "block"
         layer.weight_block_size = [1, OCP_MX_BLOCK_SIZE]
-        initialize_online_processing(layer)
-
-    def process_weights_after_loading(self, layer: RoutedExperts) -> None:
-        if getattr(layer, "_already_called_process_weights_after_loading", False):
-            return
-        info = get_layerwise_info(layer)
-        if (
-            info.loaded_weights
-            and info.load_numel_total is not None
-            and info.load_numel < info.load_numel_total
+        # Check the on-disk scale dtype before the shared scale loader could
+        # normalize it. The checker already preserves the original E8M0 bytes.
+        for param in (
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
         ):
-            raise ValueError(
-                f"Incomplete ML5 experts: loaded {info.load_numel} of "
-                f"{info.load_numel_total} checkpoint elements"
-            )
-        if self.mxfp4_backend != Mxfp4MoeBackend.NONE:
-            # This backend validates the layout without changing the tensors.
-            convert_weight_to_mxfp4_moe_kernel_format(
-                self.mxfp4_backend,
-                self.experts_cls,
-                layer,
-                layer.w13_weight,
-                layer.w2_weight,
-                layer.w13_weight_scale,
-                layer.w2_weight_scale,
-                activation_quant_key=self.activation_key,
-            )
-            # Layerwise reload copies into the original kernel tensors.
-            if self.moe_kernel is None:
-                self._build_moe_kernel(layer)
-        layer._already_called_process_weights_after_loading = True
+            param.weight_loader = checked_loader
