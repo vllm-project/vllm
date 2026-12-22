@@ -222,8 +222,8 @@ variants:
       mi325x:
         # 106.7 GiB of model weights per TP4 rank, plus 20% headroom.
         vram_minimum_gb: 550
-        # Pin the ROCm nightly used to validate the MI325X launch.
-        docker_image: "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f"
+        # The ROCm nightly supplies the vllm serve entrypoint.
+        docker_image: "vllm/vllm-openai-rocm:nightly"
       # The CUDA 13.4 build of this model's image; the Rubin stack needs CUDA 13.4.
       vr200:
         docker_image: "vllm/vllm-openai:minimax-m31-flash-cu134"
@@ -453,10 +453,6 @@ strategy_overrides:
 
 kv_offload_support:
   umbp: verified
-kv_cache_strategy_hardware:
-  # The verified MI325X path keeps KV on the GPUs.
-  kv_store_distributed_mooncake: { mi325x: unsupported }
-  kv_store_centralized_mooncake: { mi325x: unsupported }
 
 presets:
   # GB300 AgentX under Dynamo: aggregated TP4 workers, and DEP4 prefill
