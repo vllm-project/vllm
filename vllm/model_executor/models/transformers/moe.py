@@ -199,6 +199,8 @@ def _fusable_shared_expert(
 
 
 class TransformersRoutedExperts(RoutedExperts):
+    alternate_expert_names = (("w1", "w2", "w3"),)
+
     _is_mixtral_format: bool | None = None
     """Does the checkpoint use Mixtral style naming. `None` until weights are loaded."""
 
@@ -215,7 +217,9 @@ class TransformersRoutedExperts(RoutedExperts):
             ckpt_up_proj_name or "up_proj",
             include_fused,
         )
-        mixtral_map = super().get_expert_mapping("w1", "w2", "w3", include_fused)
+        mixtral_map = super().get_expert_mapping(
+            *self.alternate_expert_names[0], include_fused=include_fused
+        )
         if not include_fused:
             # LoRA expects one triplet per expert, so only return the loaded naming
             if self._is_mixtral_format is not None:

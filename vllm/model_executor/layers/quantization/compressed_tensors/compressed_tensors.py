@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from functools import partial, wraps
+from types import MethodType
 from typing import TYPE_CHECKING, Any, Literal, cast
+from weakref import proxy
 
 import regex as re
 import torch
@@ -240,6 +242,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         self.quant_format = quant_format
         # Map from [target -> scheme]
         self.target_scheme_map = target_scheme_map
+        self.checkpoint_projections: set[str] = set()
         self.kv_cache_scheme = kv_cache_scheme
         self.config = config
         self.total_num_heads = total_num_heads
@@ -265,6 +268,37 @@ class CompressedTensorsConfig(QuantizationConfig):
 
     def get_name(self) -> QuantizationMethods:
         return "compressed-tensors"
+
+    def maybe_update_config(
+        self, model_name: str, hf_config=None, revision: str | None = None
+    ) -> None:
+        # A fused module may already be fused in the checkpoint. Read only
+        # the index or tensor headers, and only for path-dependent schemes.
+        self.checkpoint_projections.clear()
+        if not any(
+            "." in rule or rule.startswith("re:")
+            for rule in (*self.target_scheme_map, *self.ignore)
+        ):
+            return
+        from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+
+        from vllm.transformers_utils.config import get_safetensors_params_metadata
+        from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
+
+        index = get_hf_file_to_dict(SAFE_WEIGHTS_INDEX_NAME, model_name, revision)
+        names = (index or {}).get("weight_map") or get_safetensors_params_metadata(
+            model_name, revision=revision
+        )
+        # Scales can be split even when the weights are stacked. Only the
+        # source weights determine which projections share a buffer.
+        for name in names:
+            name = name.replace(".base_layer.", ".")
+            module, _, field = name.rpartition(".")
+            if field in ("weight", "weight_packed"):
+                self.checkpoint_projections.add(module)
+            elif module.rsplit(".", 1)[-1] == "experts":
+                # Some models register the stacked matrix itself as a parameter.
+                self.checkpoint_projections.add(name)
 
     def apply_vllm_mapper(self, hf_to_vllm_mapper: "WeightsMapper"):
         """Transform layer paths in config targets to match vLLM's naming.
@@ -301,6 +335,10 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         self.target_scheme_map = _apply_dict(self.target_scheme_map)
         self.ignore = _apply_list(self.ignore)
+        if self.checkpoint_projections:
+            self.checkpoint_projections = set(
+                hf_to_vllm_mapper.apply_list(list(self.checkpoint_projections))
+            )
         if self.kv_cache_scheme is not None:
             self.kv_cache_scheme = _apply_dict(self.kv_cache_scheme)
 
@@ -1191,6 +1229,7 @@ class CompressedTensorsConfig(QuantizationConfig):
             self.target_scheme_map,
             self.ignore,
             lambda rule: self._fused_scheme_key(self.target_scheme_map[rule]),
+            self.checkpoint_projections,
         )
 
     def get_scheme_dict(
@@ -1246,7 +1285,13 @@ class CompressedTensorsLinearMethod(LinearMethodBase):
         """
         weight_loader = extra_weight_attrs.get("weight_loader")
         if weight_loader is not None and len(output_partition_sizes) > 1:
-            loader = weight_loader
+            # Reload metadata unbinds methods to release their layer. Wrap
+            # the underlying function so __wrapped__ cannot retain the layer.
+            is_bound = (
+                isinstance(weight_loader, MethodType)
+                and weight_loader.__self__ is layer
+            )
+            loader = weight_loader.__func__ if is_bound else weight_loader
             config = self.quantization_config
             shards = get_fused_shard_names(layer.prefix, config.packed_modules_mapping)
             incompatible: set[str] = set()
@@ -1259,25 +1304,33 @@ class CompressedTensorsLinearMethod(LinearMethodBase):
                     if resolver.conflicts(resolver.resolve(name), selected)
                 }
 
-            @wraps(loader)
-            def checked_weight_loader(param, loaded_weight, *args, **kwargs):
-                if incompatible:
+            def checked_weight_loader(owner, param, loaded_weight, *args, **kwargs):
+                # Only the matrix identifies the checkpoint layout. Scales and
+                # zero points can be stored separately or shared across shards.
+                is_weight = param is getattr(owner, "weight", None) or param is getattr(
+                    owner, "weight_packed", None
+                )
+                if is_weight and incompatible:
                     shard = args[0] if args else kwargs.get("loaded_shard_id")
-                    names = shards if shard is not None else [layer.prefix]
+                    names = shards if shard is not None else [owner.prefix]
                     for name in names:
                         if name in incompatible:
                             raise ValueError(
                                 f"Incompatible quantization scheme for {name} "
-                                f"in {layer.prefix}"
+                                f"in {owner.prefix}"
                             )
-                if loaded_weight.dtype != param.dtype and (
-                    param is getattr(layer, "weight", None)
-                    or param is getattr(layer, "weight_packed", None)
-                ):
-                    check_weight_dtype(layer.prefix, loaded_weight.dtype, param.dtype)
+                if is_weight and loaded_weight.dtype != param.dtype:
+                    check_weight_dtype(owner.prefix, loaded_weight.dtype, param.dtype)
+                if is_bound:
+                    return loader(owner, param, loaded_weight, *args, **kwargs)
                 return loader(param, loaded_weight, *args, **kwargs)
 
-            weight_loader = checked_weight_loader
+            if is_bound:
+                weight_loader = MethodType(wraps(loader)(checked_weight_loader), layer)
+            else:
+                weight_loader = wraps(loader)(
+                    partial(checked_weight_loader, proxy(layer))
+                )
 
         layer.scheme.create_weights(
             layer=layer,

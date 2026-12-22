@@ -27,8 +27,43 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 
+def _expert_layouts(layer):
+    """Build source names without calling a partially initialized layer."""
+    moe = layer.moe_config
+    # Substituted experts retain the full router but only store compute rows.
+    logical = min(moe.num_experts, moe.num_logical_experts)
+    primary = (
+        layer.ckpt_gate_proj_name,
+        layer.ckpt_down_proj_name,
+        layer.ckpt_up_proj_name,
+    )
+    for names in (primary, *layer.alternate_expert_names):
+        mapping = layer.build_expert_params_mapping(
+            *names,
+            num_experts=logical + layer.expert_map_manager.num_fused_shared_experts,
+            num_redundant_experts=moe.num_experts - logical,
+            routed_experts_prefix="",
+            include_fused=True,
+            is_gated=moe.is_act_and_mul,
+        )
+        split = {}
+        fused = {}
+        stacked = {}
+        for _, path, expert, shard in mapping:
+            index, _, projection = (
+                path.removeprefix("experts.").removesuffix(".").partition(".")
+            )
+            if not index.isdecimal():
+                stacked[shard] = path
+            elif projection in names:
+                split[expert, shard] = path
+            else:
+                fused[expert, shard] = path
+        yield split, fused, stacked
+
+
 def _moe_projection_target(quant_config, layer: torch.nn.Module, layer_name: str):
-    """Resolve complete checkpoint layouts before binding expert shards."""
+    """Choose one scheme for the projections stored in the checkpoint."""
     rules = quant_config._projection_resolver(layer)
     if rules.ignored:
         return None
@@ -38,69 +73,46 @@ def _moe_projection_target(quant_config, layer: torch.nn.Module, layer_name: str
     ):
         return rules.default
 
-    # A checkpoint can split gate and up, fuse them per expert, or stack all
-    # experts. The mapping also associates each replica with its logical name.
-    split: dict[tuple[int, str], str] = {}
-    fused: dict[tuple[int, str], str] = {}
-    stacked: dict[str, str] = {}
-    names: dict[str, str] = {}
-    for _, path, expert, shard in layer.get_expert_mapping(include_fused=True):
-        suffix = path.removeprefix("experts.").removesuffix(".")
-        names[path] = f"{layer_name}.{suffix}"
-        index, _, projection = suffix.partition(".")
-        if not index.isdecimal():
-            stacked[shard] = path
-        elif projection in (
-            layer.ckpt_gate_proj_name,
-            layer.ckpt_up_proj_name,
-            layer.ckpt_down_proj_name,
-        ):
-            split[expert, shard] = path
-        else:
-            fused[expert, shard] = path
+    names = {}
+    layouts = []
+    slots = {}
+    for split, fused, stacked in _expert_layouts(layer):
+        if not split:
+            continue
+        if not slots:
+            slots = split
+        family = [tuple(dict.fromkeys(split.values()))]
+        if fused:
+            family.append(tuple(dict.fromkeys((split | fused).values())))
+        if stacked:
+            index = 0 if layer.prefer_stacked_experts else len(family)
+            family.insert(index, tuple(dict.fromkeys(stacked.values())))
+        layouts.append(family)
+        for layout in family:
+            for path in layout:
+                suffix = path.removeprefix("experts.").removesuffix(".")
+                names[path] = f"{layer_name}.{suffix}"
 
-    if not split:
+    if not names:
         return rules.default
-
-    layouts = [tuple(dict.fromkeys(split.values()))]
-    if fused:
-        layouts.append(tuple(dict.fromkeys((split | fused).values())))
-    if stacked and all(shard in stacked for _, shard in split):
-        layouts.append(tuple(dict.fromkeys(stacked.values())))
-
     matches = {path: rules.resolve(name) for path, name in names.items()}
-    primary = layouts[0]
-    split_rules = {matches[path].path_rule for path in primary}
-    incomplete = any(matches[path].priority == 0 for path in primary)
+    present = [
+        path
+        for path, name in names.items()
+        if rules.checkpoint and name in rules.checkpoint
+    ]
+    if present:
+        chosen = rules.uniform(layer_name, [matches[path].target for path in present])
+    else:
+        chosen = rules.expert_target(layer_name, layouts, matches)
 
-    # An alias can disambiguate the layout only if a rule singles it out or
-    # the split names leave a gap. Rank a layout by its least specific match.
-    # Equal priorities keep the loader's split-first order.
-    choices = []
-    for layout in layouts:
-        first = matches[layout[0]].target
-        if any(rules.key(matches[p].target) != rules.key(first) for p in layout):
-            continue
-        named = {matches[p].path_rule for p in layout} - {None}
-        if layout != primary and not (named - split_rules or (named and incomplete)):
-            continue
-        if first is None and not named and any(m.target for m in matches.values()):
-            continue
-        choices.append((min(matches[p].priority for p in layout), first))
-
-    if not choices:
-        raise ValueError(
-            f"All MoE projections must share a quantization scheme in {layer_name}."
-        )
-    chosen = max(choices, key=lambda entry: entry[0])[1]
-    # Both loader entry points use this table. A known, compatible alias
-    # can share a destination shard with an incompatible split projection.
-    conflicts: dict[str | tuple[int, str], str | None] = {
+    conflicts = {
         path: names[path] if rules.conflicts(match, chosen) else None
         for path, match in matches.items()
     }
     if any(conflicts.values()):
-        for slot, path in split.items():
+        # A model that renames a split tensor may have only its slot left.
+        for slot, path in slots.items():
             conflicts[slot] = conflicts[path]
         layer.projection_conflicts = conflicts
     return chosen

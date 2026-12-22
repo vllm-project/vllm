@@ -34,11 +34,12 @@ An exact projection name overrides a path regex or `Linear` default, regardless 
 An ignored projection and a projection without a matching target both remain unquantized and can be fused together.
 For integer and standard FP8 quantization, vLLM casts ordinary floating-point scales on load. For channelwise weights, omitting `group_size` and setting it to `-1` are equivalent.
 In a dense MLP, `down_proj` can use a different precision. In a fused MoE layer, every expert projection shares one quantization method.
-For example, if `w1` and `w3` share a buffer, excluding only `w3` or quantizing only one expert would mix unquantized and quantized weights. vLLM rejects these configurations before allocating the buffer.
-For MoE checkpoints vLLM considers split projections, per-expert fused projections and tensors stacked across experts separately.
-When several layouts are possible, vLLM checks the incoming projection and weight dtype before copying it.
-If a model loader has already renamed a split projection, the expert ID and shard identify the original projection.
-For example, `w13` can be stored as a single tensor or as separate `w1` and `w3` tensors. The name matters because W4A8 and W8A8 can both store weights as `torch.int8`.
+For example, if `w1` and `w3` share a buffer, excluding only `w3` or quantizing only one expert would mix unquantized and quantized weights.
+When path rules are present, vLLM uses the Safetensors index or tensor headers to identify the stored projections and reject conflicting schemes before allocation.
+For example, a checkpoint with a single `qkv_proj.weight` uses the rule for `qkv_proj`. A checkpoint with separate Q, K and V weights must resolve to compatible schemes for all three.
+MoE weights can be split, fused within an expert, or stacked across experts. Both linear layers and experts can store scales separately from fused weights.
+For streams without an index, vLLM uses the model's projection names and checks the incoming weights before copying them.
+Use explicit targets for the stored names when a stream can use several layouts. W4A8 and W8A8 can both use `torch.int8`, so the storage dtype alone cannot identify the scheme.
 
 ## Resources
 

@@ -93,6 +93,9 @@ class RoutedExperts(PluggableLayer):
 
     # Hash-routing table, owned by the gate.
     hash_indices_table: torch.Tensor | None = None
+    # Additional checkpoint spellings for (gate, down, up), kept as separate
+    # families until a checkpoint identifies the names it actually contains.
+    alternate_expert_names: tuple[tuple[str, str, str], ...] = ()
 
     def __init__(
         self,
@@ -123,6 +126,7 @@ class RoutedExperts(PluggableLayer):
         e_score_correction_bias: torch.Tensor | None = None,
         apply_router_weight_on_input: bool = False,
         hash_indices_table: torch.Tensor | None = None,
+        prefer_stacked_experts: bool = False,
     ):
         super().__init__()
         self.layer_name = layer_name
@@ -139,6 +143,7 @@ class RoutedExperts(PluggableLayer):
                 "pass None."
             )
         self.is_fused_checkpoint_transposed = is_fused_checkpoint_transposed
+        self.prefer_stacked_experts = prefer_stacked_experts
         self.expert_map_manager = expert_map_manager
         self.hidden_size = moe_config.hidden_dim
         self.global_num_experts = moe_config.num_experts
@@ -727,10 +732,10 @@ class RoutedExperts(PluggableLayer):
         *,
         checkpoint_name: str | None = None,
     ) -> bool | None:
-        # The generic loader supplies the checkpoint key from get_expert_mapping.
-        # Model-specific loaders that have renamed a split weight still have
-        # its physical expert and shard IDs.
-        if conflicts := getattr(self, "projection_conflicts", None):
+        # A checkpoint can store stacked weights and per-expert scales.
+        # Renamed split weights are identified by their expert and shard.
+        conflicts = getattr(self, "projection_conflicts", None)
+        if conflicts and weight_name.endswith(("weight", "weight_packed")):
             key = (
                 checkpoint_name
                 if checkpoint_name is not None

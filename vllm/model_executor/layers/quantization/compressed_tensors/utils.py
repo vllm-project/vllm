@@ -114,12 +114,14 @@ class ProjectionResolver:
         targets: Iterable[str],
         ignore: Iterable[str],
         scheme_key: Callable[[str], object],
+        checkpoint: set[str] | None = None,
     ):
         self.targets = ProjectionMatcher(targets)
         self.ignore = ProjectionMatcher(ignore)
         self.default = self.targets.match_class(module)
         self.ignored = self.ignore.match_class(module) is not None
         self.scheme_key = scheme_key
+        self.checkpoint = checkpoint
         self._keys: dict[str, object] = {}
 
     def resolve(self, name: str, fused_target: str | None = None) -> ProjectionMatch:
@@ -144,21 +146,65 @@ class ProjectionResolver:
             return False
         return self.key(match.target) != self.key(selected)
 
+    def uniform(self, name: str, targets: list[str | None]) -> str | None:
+        first = self.key(targets[0])
+        for target in targets[1:]:
+            if self.key(target) != first:
+                raise ValueError(
+                    f"Found different quantization schemes for the shards of "
+                    f"{name} matching {targets[0]!r} and {target!r}. "
+                    "vLLM requires all shards to use the same scheme."
+                )
+        return targets[0] if all(targets) else None
+
+    def expert_target(
+        self,
+        name: str,
+        layouts: list[list[tuple[str, ...]]],
+        matches: dict[str, ProjectionMatch],
+    ) -> str | None:
+        """Resolve a stream without an index. Validate its keys on arrival."""
+        choices = []
+        for family in layouts:
+            primary = family[0]
+            primary_rules = {matches[p].path_rule for p in primary}
+            incomplete = any(matches[p].priority == 0 for p in primary)
+            for layout in family:
+                first = matches[layout[0]].target
+                if any(self.key(matches[p].target) != self.key(first) for p in layout):
+                    continue
+                named = {matches[p].path_rule for p in layout} - {None}
+                if layout != primary and not (
+                    named - primary_rules or (named and incomplete)
+                ):
+                    continue
+                if (
+                    first is None
+                    and not named
+                    and any(m.target for m in matches.values())
+                ):
+                    continue
+                choices.append((min(matches[p].priority for p in layout), first))
+
+        if not choices:
+            raise ValueError(
+                f"All MoE projections must share a quantization scheme in {name}."
+            )
+        return max(choices, key=lambda entry: entry[0])[1]
+
     def linear(self, name: str, shards: list[str]) -> str | None:
         if not shards:
             return self.resolve(name).target
-        if self.ignored or self.ignore.match(name, shards):
+        if self.checkpoint and name in self.checkpoint:
+            if any(shard != name and shard in self.checkpoint for shard in shards):
+                raise ValueError(f"Both fused and split weights found for {name}")
+            return self.resolve(name).target
+        split = self.checkpoint and all(s in self.checkpoint for s in shards)
+        if self.ignored or (not split and self.ignore.match(name, shards)):
             return None
-        direct = self.targets.match(name, shards)
+        direct = None if split else self.targets.match(name, shards)
         matches = [self.resolve(part, direct).target for part in shards]
-        first = self.key(matches[0])
-        if any(self.key(rule) != first for rule in matches[1:]):
-            raise ValueError(
-                f"Found different quantization schemes for the shards of "
-                f"{name} matching {matches}. "
-                "vLLM requires all shards to use the same scheme."
-            )
-        return matches[0] if all(matches) else None
+        return self.uniform(name, matches)
 
 
 def should_ignore_layer(

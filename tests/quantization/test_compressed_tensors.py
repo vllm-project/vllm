@@ -1711,13 +1711,13 @@ def _mxfp4_moe_layer(monkeypatch, input_activations):
     return _make_routed_experts(quant_config)
 
 
-def _make_routed_experts(quant_config, names=("w1", "w2", "w3")):
+def _make_routed_experts(quant_config, names=("w1", "w2", "w3"), *, cls=None, **kwargs):
     from tests.kernels.moe.utils import make_dummy_moe_config
     from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
     moe = make_dummy_moe_config(num_experts=2, hidden_dim=64, intermediate_size=32)
-    return RoutedExperts(
+    return (cls or RoutedExperts)(
         "model.layers.0.ffn.experts",
         torch.bfloat16,
         moe,
@@ -1735,6 +1735,7 @@ def _make_routed_experts(quant_config, names=("w1", "w2", "w3")):
         ckpt_gate_proj_name=names[0],
         ckpt_down_proj_name=names[1],
         ckpt_up_proj_name=names[2],
+        **kwargs,
     )
 
 
@@ -2029,6 +2030,266 @@ def test_fused_layer_moe_rejects_incompatible_storage_before_copy(
     with pytest.raises(ValueError, match="bfloat16.*int8"):
         list(layer.load_weights(load_file(file).items()))
     assert torch.all(param == 7)
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_fused_layer_qkv_matches_stored_projections(tmp_path, fused):
+    from safetensors.torch import save_file
+
+    # The suffix matches both qkv_proj and v_proj. Only one of them exists.
+    config = _make_ct_config()
+    config.ignore = [r"re:.*v_proj$"]
+    parts = ["q_proj", "k_proj", "v_proj"]
+    config.packed_modules_mapping = {"qkv_proj": parts}
+    saved = ["qkv_proj"] if fused else parts
+    save_file(
+        {f"attn.{p}.weight": torch.ones(8, 8) for p in saved},
+        tmp_path / "model.safetensors",
+    )
+    config.maybe_update_config(str(tmp_path))
+    layer = torch.nn.Linear(8, 8)
+    if fused:
+        assert config.get_scheme_dict(layer, "attn.qkv_proj") is None
+    else:
+        with pytest.raises(ValueError, match="different quantization schemes"):
+            config.get_scheme_dict(layer, "attn.qkv_proj")
+
+
+@pytest.mark.parametrize("fused_weight", [True, False])
+def test_fused_layer_scales_can_use_a_different_layout(
+    tmp_path, default_vllm_config, fused_weight
+):
+    from safetensors.torch import load_file, save_file
+
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    fused = "mlp.gate_up_proj"
+    parts = ["mlp.gate_proj", "mlp.up_proj"]
+    # The override only matches a scale. It cannot change the weight scheme.
+    override = _w8a8_group(parts[1] if fused_weight else fused)
+    override["weights"]["num_bits"] = 4
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"default": _w8a8_group("Linear"), "other": override},
+        }
+    )
+    config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    weight = torch.full((64, 64), 12, dtype=torch.int8)
+    scale = torch.arange(1, 65, dtype=torch.float32).view(64, 1)
+    tensors = {}
+    for key, value in (("weight", weight), ("weight_scale", scale)):
+        if (key == "weight") == fused_weight:
+            tensors[f"{fused}.{key}"] = value
+        else:
+            for name, chunk in zip(parts, value.chunk(2)):
+                tensors[f"{name}.{key}"] = chunk
+    path = tmp_path / "model.safetensors"
+    save_file(tensors, path)
+    config.maybe_update_config(str(tmp_path))
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        skip_checkpoint_backend_selection(),
+    ):
+        layer = MergedColumnParallelLinear(
+            64, [32, 32], bias=False, quant_config=config, prefix=fused
+        )
+    for name, tensor in load_file(path).items():
+        prefix, _, field = name.rpartition(".")
+        param = getattr(layer, field)
+        shard = None if prefix == fused else parts.index(prefix)
+        param.weight_loader(param, tensor, shard)
+    torch.testing.assert_close(layer.weight, weight)
+    torch.testing.assert_close(layer.weight_scale, scale)
+
+
+def test_fused_layer_reload_releases_quantized_layer(default_vllm_config):
+    import gc
+    import weakref
+
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+    from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
+
+    config = CompressedTensorsConfig.from_config(
+        {"format": "int-quantized", "config_groups": {"all": _w8a8_group("Linear")}}
+    )
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        skip_checkpoint_backend_selection(),
+    ):
+        layer = MergedColumnParallelLinear(
+            64, [32, 32], bias=False, quant_config=config, prefix="mlp.gate_up_proj"
+        )
+    record_metadata_for_reloading(layer)
+    ref = weakref.ref(layer)
+    del layer
+    gc.collect()
+    assert ref() is None
+
+
+@pytest.mark.parametrize("stacked", [False, True])
+def test_fused_layer_moe_index_excludes_unused_alias(
+    tmp_path, default_vllm_config, stacked
+):
+    import json
+
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    prefix = "model.layers.0.ffn.experts"
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"all": _w8a8_group("Linear")},
+            "ignore": [f"{prefix}.1.w3"],
+        }
+    )
+    # Per-expert scales can accompany a single stacked weight tensor.
+    paths = (
+        ["w13", "w2"]
+        if stacked
+        else [f"{i}.{p}" for i in range(2) for p in ("w13", "w2")]
+    )
+    keys = [f"{prefix}.{p}.weight" for p in paths] + [f"{prefix}.1.w3.weight_scale"]
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(keys, "shard.safetensors")})
+    )
+    config.maybe_update_config(str(tmp_path))
+    with skip_checkpoint_backend_selection():
+        layer = _make_routed_experts(config)
+    weights = torch.full((2, 64, 64), 6, dtype=torch.int8)
+    inputs = (
+        [("w13.weight", weights)]
+        if stacked
+        else [(f"{i}.w13.weight", w) for i, w in enumerate(weights)]
+    )
+    list(layer.load_weights(inputs))
+    torch.testing.assert_close(layer.w13_weight, weights)
+
+
+def test_fused_layer_moe_substituted_before_registration(default_vllm_config):
+    from vllm.model_executor.layers.fused_moe.expert_substitution import (
+        ConstantExpertSubstitution,
+        SubstitutedRoutedExperts,
+    )
+
+    config = CompressedTensorsConfig.from_config(
+        {"format": "fakequant", "config_groups": {}, "ignore": ["re:^lm_head$"]}
+    )
+    layer = _make_routed_experts(
+        config,
+        cls=SubstitutedRoutedExperts,
+        expert_substitution=ConstantExpertSubstitution(0, 3, 2, 64, torch.bfloat16),
+    )
+    src = torch.ones(32, 64, dtype=torch.bfloat16)
+    assert list(layer.load_weights([("1.w3.weight", src)])) == ["w13_weight"]
+    torch.testing.assert_close(layer.w13_weight[1, 32:], src)
+
+
+@pytest.mark.parametrize("gate,down", [("gate_up_proj", "down_proj"), ("w13", "w2")])
+@pytest.mark.parametrize("stacked", [True, False])
+def test_fused_layer_moe_transformers_source_names(
+    default_vllm_config, gate, down, stacked
+):
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+    from vllm.model_executor.models.transformers.moe import TransformersRoutedExperts
+
+    paths = [""] if stacked else ["0.", "1."]
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {
+                f"{path}{p}": _w8a8_group(f"model.layers.0.ffn.experts.{path}{p}")
+                for path in paths
+                for p in (gate, down)
+            },
+        }
+    )
+    with skip_checkpoint_backend_selection():
+        layer = _make_routed_experts(
+            config, ("gate_proj", "down_proj", "up_proj"), cls=TransformersRoutedExperts
+        )
+    src = torch.arange(2 * 64 * 64).reshape(2, 64, 64).to(torch.int8)
+    inputs = [
+        (f"{path}{gate}.weight", src if stacked else src[i])
+        for i, path in enumerate(paths)
+    ]
+    list(layer.load_weights(inputs))
+    torch.testing.assert_close(layer.w13_weight, src)
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_fused_layer_llama4_stacked_source(tmp_path, conflict):
+    from transformers import Llama4TextConfig
+
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+    from vllm.model_executor.models.llama4 import Llama4ForCausalLM
+
+    hf = Llama4TextConfig(
+        vocab_size=256,
+        hidden_size=128,
+        head_dim=32,
+        intermediate_size=128,
+        intermediate_size_mlp=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_hidden_layers=1,
+        num_local_experts=2,
+        num_experts_per_tok=1,
+        max_position_embeddings=256,
+        attention_chunk_size=128,
+        architectures=["Llama4ForCausalLM"],
+    )
+    hf.save_pretrained(tmp_path)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path),
+            skip_tokenizer_init=True,
+            max_model_len=128,
+        )
+    )
+    prefix = "model.layers.0.feed_forward.experts"
+    default = _w8a8_group(r"re:.*\.experts\..*")
+    default["targets"].append(f"{prefix}.0.gate_proj")
+    # Both rules share int8 storage. Only the stacked name is in the stream.
+    override = _w8a8_group(
+        f"{prefix}.gate_up_proj" if conflict else f"{prefix}.0.up_proj"
+    )
+    override["weights"]["num_bits"] = 4
+    config.quant_config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"default": default, "other": override},
+        }
+    )
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        set_current_vllm_config(config),
+        skip_checkpoint_backend_selection(),
+    ):
+        model = Llama4ForCausalLM(vllm_config=config)
+        layer = model.model.layers[0].feed_forward.experts.routed_experts
+        layer.w13_weight.data.fill_(7)
+        weight = torch.full((2, 128, 256), 12, dtype=torch.int8)
+        inputs = [(f"{prefix}.gate_up_proj", weight)]
+        if conflict:
+            with pytest.raises(ValueError, match="quantization scheme.*gate_up_proj"):
+                model.load_weights(inputs)
+            assert torch.all(layer.w13_weight == 7)
+        else:
+            model.load_weights(inputs)
+            torch.testing.assert_close(layer.w13_weight, weight.transpose(1, 2))
 
 
 def test_mxfp4_moe_with_fp8_inputs_shares_native_mxfp4_method(monkeypatch):
