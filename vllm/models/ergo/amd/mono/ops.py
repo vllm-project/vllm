@@ -31,6 +31,9 @@ from flydsl.expr import math as fmath
 from flydsl.expr import rocdl
 from flydsl.expr.typing import T, as_ir_value
 
+from vllm.models.ergo.amd.mono.common.arch import GFX942
+from vllm.models.ergo.amd.mono.common.gfx942 import mfma_bf16_k32
+
 CM_DEV = 16
 CM_SYS = 17
 CM_NT = 2
@@ -224,8 +227,10 @@ def xshfl(v, off):
 
 
 def xred(v, off, op):
-    """op(v, lane ^ off) for a symmetric op; 32 / 16 take both halves of one swap."""
-    if off < 16:
+    """op(v, lane ^ off) for a symmetric op; 32 / 16 take both halves of one swap.
+    gfx942 has no permlane swap, so it reads lane ^ off with a shuffle. The
+    lanes then see op(a, b) or op(b, a), the same value for add and max."""
+    if off < 16 or GFX942:
         return op(v, xshfl(v, off))
     is_f = isinstance(v, fx.Float32)
     x = v.bitcast(fx.Int32) if is_f else fx.Int32(v)
@@ -259,8 +264,8 @@ def wave_max(v):
 
 def _xpartner(v, off, lane):
     """Lane `lane ^ off`'s v: DPP within a row, v_permlane*_swap across rows
-    (`xshfl` takes `shuffle_xor` there)."""
-    if off < 16:
+    (`xshfl` takes `shuffle_xor` there, as does gfx942, which has no swap)."""
+    if off < 16 or GFX942:
         return xshfl(v, off)
     a, b = permlane_swap(off, v, v)
     return ((lane & off) != 0).select(a, b)
@@ -400,7 +405,10 @@ def zeros(n, dtype=fx.Float32):
 
 
 def mfma_bf16(a, b, acc):
-    """`acc + A @ B.T` over 32 K: `a`, `b` a lane's 8 bf16 (16x16x32)."""
+    """`acc + A @ B.T` over 32 K: `a`, `b` a lane's 8 bf16 (16x16x32).
+    gfx942 splits that product into two 16x16x16 bf16 MFMAs."""
+    if GFX942:
+        return mfma_bf16_k32(a, b, acc)
     return fx.Vector(
         rocdl.mfma_f32_16x16x32_bf16(
             T.vec(4, T.f32),

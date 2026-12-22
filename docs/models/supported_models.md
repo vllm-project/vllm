@@ -541,6 +541,15 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `kernel_config.amd_kernels.ergo_prefill_fp8kv_max_query_len` sets the largest
     `max_seqlen_q` served by `attn_prefill_fp8kv` (default `4096`).
 
+!!! note
+    `--monokernel` (off by default) runs `ErgoForCausalLM` decode steps of at most 16
+    rows as one persistent kernel per MoE layer on ROCm gfx950 (MI355X) and gfx942
+    (MI300X, MI325X). On gfx942 it needs `--tensor-parallel-size 8` with
+    `--enable-expert-parallel`, the MXFP4 checkpoint (`Amazon-FMR/Ergo`) and
+    `VLLM_ROCM_USE_AITER=1`; any other layout is refused at startup. With DSpark
+    drafting 8 tokens a step of one request is 9 rows, so the kernel serves one
+    request at a time; larger steps run the stock layers.
+
 ## List of Multimodal Language Models
 
 The following modalities are supported depending on the model:

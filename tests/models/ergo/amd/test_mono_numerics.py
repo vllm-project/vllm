@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Numerics of the Ergo mono decode launch (`ergo_layer`, `--monokernel` on
-ROCm) at TP8 on CDNA4 against vLLM's own modules: one MoE layer's launch on
+ROCm) at TP8 on CDNA4 / CDNA3 against vLLM's own modules: one MoE layer's launch on
 random real-shape weights loaded as vLLM loads them, every stage against
 vLLM's op for it, each on the launch's own input so a failure names the
 stage:
@@ -239,7 +239,9 @@ def _worker(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
         _check(tp_size, rank, device)
 
 
-@pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
+@pytest.mark.skipif(
+    not (M.on_gfx950() or M.on_gfx942()), reason="the launch targets gfx950 / gfx942"
+)
 def test_mono_launch_matches_the_layer(monkeypatch: pytest.MonkeyPatch):
     if torch.accelerator.device_count() < TP:
         pytest.skip(f"needs {TP} GPUs")
