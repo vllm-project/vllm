@@ -72,7 +72,7 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 
 ## Parsers
 
-- A parser recognizes its protocol and emits ordered events, keeping only the state parsing needs. Response aggregation, assigning tool-call IDs, output policy, and the request lifecycle belong to the callers in `vllm-chat` and `vllm-server`; a parser reports a tool-call ID only when the model generated it.
+- A parser recognizes its protocol and emits ordered events, keeping only the state parsing needs. Response aggregation, assigning tool-call IDs, output policy, and the request lifecycle belong to the callers in `vllm-chat` and `vllm-server`; a parser reports a tool-call ID only when the model generated it, or when the model's chat format accepts only one form of ID (pre-v11 Mistral's 9 alphanumeric characters).
 - Non-streaming output consumes the final state of the streaming parser, so both modes have one source for content and IDs.
 - A model whose behavior differs gets its own parser type: a thin wrapper that delegates generic parsing and overrides one extension point. Register one type under several names only when the behavior is identical.
 - Derive the initial state from the real rendered prompt, such as a reasoning block the chat template already opened. Where the parser receives decoded tokens, match structural markers by token identity rather than by spelling alone (search for `Marker::token`), and preserve whitespace and chunk boundaries.
@@ -100,10 +100,13 @@ Upper stages may call the owner's check early to short-circuit before expensive 
 - Derive serialization with Serde attributes instead of hand-writing it; absorb schema variants with `#[serde(alias)]` instead of parallel fields. Choose `Display` or `Debug` by meaning.
 - In a trait, the general operation is the required method and special cases are provided on top of it. Give a type its text format through `impl FromStr`, and add methods on foreign types with `easy_ext`.
 - Sibling servers and listeners stay symmetric; a server-generic option is exposed on every server through one shared flag struct.
-- Parse JSON files from a model checkpoint (`config.json`, `tokenizer_config.json`, processor configs, `chat_template.json`) with `parse_checkpoint_json`, which, like Python's `json`, accepts the bare `NaN` and `Infinity` some of them contain. JSON that is not a checkpoint file (request bodies, model output, CLI values) stays on `serde_json`.
+- Use `fs-err` (`use fs_err as fs;`) for ordinary file I/O so errors identify the operation and path.
+- Read model checkpoint JSON files with `read_checkpoint_json`. For content already in memory, use `parse_checkpoint_json`. Both accept bare `NaN` and `Infinity` as Python does. Keep request bodies, model output and CLI JSON on `serde_json`.
 - Rust error handling:
     - Error types describe the categories their layer actually produces. Use `#[from]` and `?` for one-to-one conversions between typed errors, and an explicit `map_err` where a general type carries several meanings.
-    - Where an error that may carry a source chain becomes a string (client message, log or trace field), use the report form from `thiserror-ext` (`ToReportString`, `AsReport`); a leaf error with no source may use `Display`.
+    - Identify the failed operation and the offending value or resource (socket endpoint, file path, flag or environment variable) where safe to disclose. Add context at the layer that still knows it. When callers repeat the same context, put it in the shared operation so all callers get it by default.
+    - Preserve the typed source when adding context. For repeated conversions with extra context, consider `thiserror_ext::ContextInto`. In application code already returning `anyhow::Result`, use `anyhow::Context`. Give context separate fields only when a caller needs to inspect them.
+    - When turning an error with a possible source chain into a client message, log or trace field, use `as_report()` or `to_report_string()` from `thiserror_ext::AsReport`. A leaf error may use `Display`.
     - HTTP handlers return `Result<Response, ApiError>` and propagate failures with `?`. Express "unsupported" with an existing typed error variant mapped at the boundary, not an `Option` stacked on a `Result`.
     - For `Error` variants that are primarily free-form text, prefer a struct variant with a `message: String` field. `thiserror_ext::Macro` will auto-derive `foo!(...)` and `bail_foo!(...)` helper macros from that shape.
         - Use `foo!(...)` when you need to construct an error value inside an expression, such as `Err(foo!(...))`, `.ok_or_else(|| foo!(...))`, or `Err::<(), _>(foo!(...))?`.

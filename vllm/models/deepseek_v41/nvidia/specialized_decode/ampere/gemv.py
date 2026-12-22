@@ -75,10 +75,10 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from vllm.cute_utils.cvt import fp32x2_to_bf16x2
 from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
-from .codecs import NEGATIVE_ZERO_BF16X2, fma_bf16x2, store_u32
-from .mhc import fence_gpu, pack_bf16x2, ticket
+from .codecs import NEGATIVE_ZERO_BF16X2, fence_gpu, fma_bf16x2, store_u32, ticket
 
 TILE_ROWS = 16  # weight rows of one MMA tile (its M)
 GROUP = 32  # columns of a scale block and of a packed weight block
@@ -514,8 +514,8 @@ class Mxfp8Gemv:
                 if cutlass.const_expr(self.splits == 1):
                     store_pair(
                         y + (Int64(r) * Int64(y_stride) + Int64(n0 + v)) * 2,
-                        pack_bf16x2(sums[0], sums[1]),
-                        pack_bf16x2(sums[2], sums[3]),
+                        fp32x2_to_bf16x2(sums[0], sums[1]),
+                        fp32x2_to_bf16x2(sums[2], sums[3]),
                     )
                 else:
                     store_partials(
@@ -558,8 +558,8 @@ class Mxfp8Gemv:
                                 sums[e] = sums[e] + loaded[s][e]
                         store_pair(
                             y + (Int64(r) * Int64(y_stride) + Int64(n0 + v)) * 2,
-                            pack_bf16x2(sums[0], sums[1]),
-                            pack_bf16x2(sums[2], sums[3]),
+                            fp32x2_to_bf16x2(sums[0], sums[1]),
+                            fp32x2_to_bf16x2(sums[2], sums[3]),
                         )
                 if tid == 0:
                     store_u32(counter, Uint32(0))

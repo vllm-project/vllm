@@ -83,6 +83,21 @@ else:
 
 logger = init_logger(__name__)
 
+
+def _quantizes_weights(args: QuantizationConfigArgs | None) -> bool:
+    """Whether `args` quantizes any weights (not only activations)."""
+    return args is not None and (
+        any(
+            spec is not None and spec.weight is not None
+            for spec in (args.linear, args.moe, args.lm_head)
+        )
+        or any(
+            isinstance(target, str) or target.weight is not None
+            for target in (args.targets or {}).values()
+        )
+    )
+
+
 # Default size of the renderer thread pool when --renderer-num-workers is not set.
 DEFAULT_RENDERER_NUM_WORKERS = 4
 
@@ -106,6 +121,7 @@ TokenizerMode = Literal[
     "deepseek_v4",
     "ergo",
     "inkling",
+    "intellect4",
     "kimi_k3",
     "cohere",
 ]
@@ -199,6 +215,11 @@ class ModelConfig:
       (GLM-5.3-Flash). GLM-5.3-Flash multimodal inputs require the Rust
       frontend; Python supports text-only inference with image and video
       limits set to zero.
+    - "intellect4" will always use the "hf" tokenizer but render chat
+      prompts with the INTELLECT-4 encoding instead of a Jinja template.
+      INTELLECT-4 checkpoints are `DeepseekV4ForCausalLM`, so "auto" does
+      not select it; pair it with `--reasoning-parser intellect4` and
+      `--tool-call-parser intellect4`.
     - "cohere" uses the standard HF tokenizer but renders the chat template
       via the `cohere_melody` library (cmd3 / cmd4 templates) instead of
       Jinja, and surfaces grounded-citation metadata on responses.
@@ -961,15 +982,11 @@ class ModelConfig:
 
             pruning_spec = self.multimodal_config.get_video_pruning_spec()
             supported_pruning = self._model_info.supported_video_pruning_methods
-            if (
-                pruning_spec is not None
-                and supported_pruning
-                and pruning_spec[0] not in supported_pruning
-            ):
+            if pruning_spec is not None and pruning_spec[0] not in supported_pruning:
                 raise ValueError(
                     f"Video pruning method '{pruning_spec[0]}' is not "
                     f"supported by {self._model_info.architecture} "
-                    f"(supported methods: {supported_pruning})."
+                    f"(supported methods: {supported_pruning or 'none'})."
                 )
 
             if (
@@ -989,6 +1006,11 @@ class ModelConfig:
             # Rebuild after multimodal_config exists so text-only mm_prefix
             # clearing is applied (and cached for later with_hf_config calls).
             self.model_arch_config = self.get_model_arch_config()
+        elif video_pruning_rate:
+            raise ValueError(
+                "Video pruning is not supported by text-only model "
+                f"{self._model_info.architecture}."
+            )
 
         if self.disable_sliding_window:
             # Set after get_and_verify_max_len to ensure that max_model_len
@@ -1494,7 +1516,6 @@ class ModelConfig:
             # `override_quantization_method` method) must be checked in order
             # of preference (this is particularly important for GPTQ).
             overrides = [
-                "inkling2",
                 "auto_gptq",
                 "gptq",
                 "gptq_marlin",
@@ -1580,6 +1601,26 @@ class ModelConfig:
                 )
             self.quantization_config = online_args
 
+        if (
+            self.quantization is None
+            and quant_cfg is None
+            and self.quantization_config is not None
+        ):
+            # An unquantized checkpoint has no quant method to compose with, so
+            # quantization_config only takes effect as online quantization.
+            online_args = resolve_quantization_config(
+                "online", self.quantization_config
+            )
+            if not _quantizes_weights(online_args):
+                raise ValueError(
+                    "quantization_config quantizes no weights and the checkpoint "
+                    "is not quantized, so it would have no effect. Give a weight "
+                    "spec in `linear`, `moe`, `lm_head` or `targets`, or set "
+                    "`quantization`."
+                )
+            self.quantization = "online"
+            self.quantization_config = online_args
+
         if self.quantization is not None:
             if self.quantization not in supported_quantization:
                 raise ValueError(
@@ -1590,16 +1631,7 @@ class ModelConfig:
                 self.quantization, self.quantization_config
             )
             # Activation-only overrides do not replace checkpoint weights.
-            has_online_weights = online_args is not None and (
-                any(
-                    spec is not None and spec.weight is not None
-                    for spec in (online_args.linear, online_args.moe)
-                )
-                or any(
-                    isinstance(target, str) or target.weight is not None
-                    for target in (online_args.targets or {}).values()
-                )
-            )
+            has_online_weights = _quantizes_weights(online_args)
             quant_cls = me_quant.get_quantization_config(self.quantization)
             # Without checkpoint metadata, mxfp4/mxfp8 may still be online
             # shorthands; keep their existing model-level validation.
@@ -2261,12 +2293,13 @@ class ModelConfig:
         return mrope_num_dims(self.hf_config)
 
     @property
-    def is_multimodal_model(self) -> bool:
-        return self.multimodal_config is not None
+    def hf_config_revision(self) -> str | None:
+        """Revision of the repo the HF config is loaded from."""
+        return self._hf_config_revision or self.revision
 
     @property
-    def is_multimodal_raw_input_only_model(self) -> bool:
-        return self._model_info.supports_multimodal_raw_input_only
+    def is_multimodal_model(self) -> bool:
+        return self.multimodal_config is not None
 
     @property
     def supports_multimodal_inputs(self) -> bool:
@@ -2334,12 +2367,6 @@ class ModelConfig:
         """For a speculative decoding draft model, the config class of the
         speculator it's for, if it declares one (see `SpeculativeDraftModel`)."""
         return self._model_info.speculator_config_class
-
-    @property
-    def may_use_target_embed(self) -> bool:
-        """For a speculative decoding draft model, whether it may reuse the
-        target's input embedding under pipeline parallelism."""
-        return self._model_info.may_use_target_embed
 
     @property
     def supports_replayssm(self) -> bool:
@@ -2895,9 +2922,9 @@ def _get_and_verify_max_len(
             # loading HF config
             rope_type = rp["rope_type"]
 
-            # YaRN variants leave max_position_embeddings already scaled, as
-            # Transformers' _compute_yarn_parameters assumes, so `factor` must
-            # not be applied to it again.
+            # YaRN variants and proportional RoPE leave max_position_embeddings
+            # already scaled, as Transformers assumes, so `factor` must not be
+            # applied to it again.
             if rope_type not in (
                 "su",
                 "longrope",
@@ -2905,6 +2932,7 @@ def _get_and_verify_max_len(
                 "yarn",
                 "deepseek_yarn",
                 "deepseek_llama_scaling",
+                "proportional",
             ):
                 # NOTE: rope_type == "default" does not define factor https://github.com/huggingface/transformers/blob/v4.45.2/src/transformers/modeling_rope_utils.py
                 # NOTE: This assumes all layer types have the same scaling factor.
