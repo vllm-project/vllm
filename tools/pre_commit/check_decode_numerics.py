@@ -40,10 +40,40 @@ one behind. Resolving the contract reads module scope the same way, counting
 names rather than imports, so a module that imports the contract and then
 binds that name to something else is not credited for the import.
 
+Some decodes cannot be collected by name and are still covered. A multi-GPU
+one needs a layer whose constructor is a collective over a process group the
+collecting process does not have, so the suite is built inside a worker and a
+module-level test fans it out. Such a class declares the test that runs it:
+
+    class DSV41MonoFFNNumerics(DecodeNumerics):
+        package = "vllm/models/deepseek_v41/amd/mono"
+        driven_by = "test_the_ffn_meets_its_declared_numerics"
+
+Declared, never inferred, and the named test has to be one pytest runs: at
+module scope, named `test_...`, and not marked skip. Everything else holds
+unchanged, so this widens what can be covered without widening what counts.
+
 What static reading still cannot see, and what the contract would have to
-check at runtime: whether the declared string names the package the test
-actually exercises, and whether a `skipif` the gate cannot evaluate leaves the
-adapter never running on the hardware it claims to cover.
+check at runtime:
+
+- whether the declared string names the package the test actually exercises
+- whether a `skipif` the gate cannot evaluate leaves the adapter never running
+  on the hardware it claims to cover
+- whether a `driven_by` test ever reaches the suite it is declared to drive. A
+  driver that exists, is collected, passes, and never calls `check_one`
+  satisfies this gate. That is a smaller hole than having no way to declare
+  the shape at all, which forced every multi-GPU decode onto the allowlist,
+  but it is a hole, and `__init_subclass__` on the contract side is where it
+  closes.
+
+`DecodeNumerics` does not read `package` or `driven_by` yet. Open
+`tests/models/common/specialized_decode/numerics.py` today and neither name
+appears: the class is the `spec` fixture and four test methods, each reading
+widths off the spec. So both attributes are a convention this gate enforces
+statically and nothing enforces at runtime, until the first real adapter
+(#76529) brings `__init_subclass__` and `check_one` with it. That is why the
+allowlist keeps the gate green in the interim, and why a reviewer who goes
+looking for `package` in the contract and finds nothing has not found a typo.
 
 Packages that predate the contract are listed in
 `tools/pre_commit/decode_numerics_allowlist.txt` so the gate starts green, and
@@ -76,6 +106,10 @@ PACKAGE_DIR_NAMES = ("specialized_decode", "mono")
 BASE_CLASS = "DecodeNumerics"
 CONTRACT_MODULE = "tests.models.common.specialized_decode.numerics"
 DECLARATION_ATTR = "package"
+
+# The declared escape for a decode whose suite cannot be built at collection
+# time. Names the test function that runs it instead.
+DRIVER_ATTR = "driven_by"
 
 # AMD only while the NVIDIA arm has no owner (see #68016). Widening the gate is
 # deleting this constant and the filter that reads it.
@@ -213,6 +247,22 @@ def _module_level_classes(node: ast.AST) -> list[ast.ClassDef]:
                 found.append(child)
             elif isinstance(child, (*_NESTING_STATEMENTS, ast.Match)):
                 found.extend(_module_level_classes(child))
+    return found
+
+
+def _module_level_functions(
+    tree: ast.Module,
+) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Functions pytest would collect from a module, by name.
+
+    Same rule as `_module_level_classes`, and for the same reason: one nested
+    in a function or a class is not a test pytest runs, so a driver declared to
+    be one is not a driver.
+    """
+    found: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for stmt in _module_scope(tree):
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            found[stmt.name] = stmt
     return found
 
 
@@ -533,6 +583,74 @@ def _skipped_by(chain: list[ast.ClassDef]) -> str | None:
     return None
 
 
+def _driver_of(
+    node: ast.ClassDef,
+    where: str,
+    package: str,
+    functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    bindings: Counter[str],
+) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef | None, str | None]:
+    """The test `node` declares runs it, as `(driver, error)`.
+
+    `(None, None)` when the class declares no driver, which is the ordinary
+    case of a `Test`-named class pytest collects by itself.
+
+    A decode whose suite cannot exist at collection time is the case this is
+    for: a multi-GPU one needs a layer whose constructor is a collective over a
+    process group the collecting process does not have, so the class is built
+    inside a worker and a module-level test fans it out. The class is then real
+    coverage and pytest will never name it, which the `Test` rule alone cannot
+    express.
+
+    Declared, never inferred, and the declaration has to name a test that
+    pytest actually runs: present at module scope, named so pytest collects it,
+    and not marked skip. A driver that is missing or uncollectable is the same
+    silent hole as a class that is, which is the property the `Test` rule was
+    protecting.
+    """
+    declared = _assigned_value(node, DRIVER_ATTR)
+    if declared is None:
+        return None, None
+    if not isinstance(declared, ast.Constant) or not isinstance(declared.value, str):
+        error = (
+            f"{where}: {node.name}.{DRIVER_ATTR} must be a string literal naming "
+            "a test in this module, so it can be read without importing the test"
+        )
+        return None, error
+    name = declared.value
+    if node.name.startswith("Test"):
+        error = (
+            f"{where}: {node.name} declares {DRIVER_ATTR} {name!r} but is also "
+            "named so pytest collects it, so the suite would run twice, the "
+            f"second time without whatever {name} sets up. Rename the class, or "
+            f"drop `{DRIVER_ATTR}`."
+        )
+        return None, error
+    driver = functions.get(name)
+    if driver is None:
+        error = (
+            f"{where}: {node.name}.{DRIVER_ATTR} names {name!r}, which is not a "
+            "function at module scope in this module. A driver pytest cannot "
+            "find runs nothing, and this class is the only thing holding "
+            f"{package!r} covered."
+        )
+        return None, error
+    if not driver.name.startswith("test_"):
+        error = (
+            f"{where}: {node.name}.{DRIVER_ATTR} names {name!r}, which pytest "
+            "does not collect because it is not named test_... Rename it, so "
+            "that declaring it is not the only thing making it look like a test."
+        )
+        return None, error
+    if bindings[name] > 1:
+        error = (
+            f"{where}: module scope binds {name} more than once, so the "
+            f"{DRIVER_ATTR} pytest runs need not be the one read here"
+        )
+        return None, error
+    return driver, None
+
+
 def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
     """Packages declared by `source`, as `(packages, errors)`.
 
@@ -547,6 +665,7 @@ def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
         return [], [f"{path}:{exc.lineno}: cannot parse: {exc.msg}"]
 
     classes = _module_level_classes(tree)
+    functions = _module_level_functions(tree)
     bindings = _module_bindings(tree)
     class_names, modules, shadowed = _contract_bindings(tree, bindings)
     local_bases = _contract_subclasses(classes, class_names, modules)
@@ -569,33 +688,19 @@ def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
                 "same-named class cannot register a package it never checks"
             )
             continue
+        # What the class says it covers comes first, so one run reports
+        # everything wrong with the declaration rather than stopping at the
+        # first thing wrong with the shape around it.
         value = _assigned_value(node, DECLARATION_ATTR)
         if isinstance(value, ast.Constant) and value.value is None:
-            continue
-        chain = _ancestry(node, by_name)
-        if not node.name.startswith("Test"):
-            errors.append(
-                f"{where}: {node.name} subclasses {BASE_CLASS} but pytest will "
-                f"not collect it - rename it so it starts with Test, or set "
-                f"`{DECLARATION_ATTR} = None` if it is a shared base"
-            )
-            continue
-        disabled = _collection_disabled_by(chain)
-        if disabled is not None:
-            inherited = "" if disabled == node.name else f" inherited from {disabled}"
-            errors.append(
-                f"{where}: {node.name} has `__test__` set to something other "
-                f"than True{inherited}, so pytest skips the class without "
-                f"failing - delete it, or set `{DECLARATION_ATTR} = None` if "
-                "this one is not meant to run"
-            )
             continue
         if value is None:
             errors.append(
                 f"{where}: {node.name} subclasses {BASE_CLASS} but declares no "
                 f"`{DECLARATION_ATTR}` - add "
                 f'`{DECLARATION_ATTR} = "vllm/models/.../specialized_decode"` '
-                "naming the package it covers"
+                f"naming the package it covers, or `{DECLARATION_ATTR} = None` "
+                "if it is a shared base"
             )
             continue
         if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
@@ -604,6 +709,36 @@ def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
                 "literal, so it can be read without importing the test"
             )
             continue
+
+        chain = _ancestry(node, by_name)
+        driver, driver_error = _driver_of(node, where, value.value, functions, bindings)
+        if driver_error is not None:
+            errors.append(driver_error)
+            continue
+        if driver is None:
+            # Collected by name, so the shape pytest reads has to hold.
+            if not node.name.startswith("Test"):
+                errors.append(
+                    f"{where}: {node.name} subclasses {BASE_CLASS} but pytest "
+                    "will not collect it - rename it so it starts with Test, "
+                    f"declare the test that runs it with `{DRIVER_ATTR} = "
+                    f'"test_..."`, or set `{DECLARATION_ATTR} = None` if it is '
+                    "a shared base"
+                )
+                continue
+            disabled = _collection_disabled_by(chain)
+            if disabled is not None:
+                where_set = (
+                    "" if disabled == node.name else f" inherited from {disabled}"
+                )
+                errors.append(
+                    f"{where}: {node.name} has `__test__` set to something "
+                    f"other than True{where_set}, so pytest skips the class "
+                    f"without failing - delete it, declare the test that runs "
+                    f'it with `{DRIVER_ATTR} = "test_..."`, or set '
+                    f"`{DECLARATION_ATTR} = None` if this one is not meant to run"
+                )
+                continue
         if bindings[node.name] > 1:
             errors.append(
                 f"{where}: module scope binds {node.name} more than once, so "
@@ -615,20 +750,30 @@ def declarations_in(source: str, path: str) -> tuple[list[str], list[str]]:
         if constructor is not None:
             owner, method = constructor
             inherited = "" if owner == node.name else f", inherited from {owner}"
+            why = (
+                "so the suite cannot be built by the code that runs it"
+                if driver is not None
+                else "so pytest refuses to collect it and warns instead of failing"
+            )
             errors.append(
-                f"{where}: {node.name} has {method}{inherited}, so pytest "
-                "refuses to collect it and warns instead of failing - move the "
-                "setup into the `spec` fixture"
+                f"{where}: {node.name} has {method}{inherited}, {why} - build "
+                f"what it needs in the `spec` fixture, or in the {DRIVER_ATTR} "
+                "test if it cannot be built until that test runs"
             )
             continue
-        skipped_by = _skipped_by(chain)
-        if (
-            module_skipped
-            or skipped_by is not None
-            or any(_is_skip_marker(d) for d in node.decorator_list)
-        ):
+        # Whichever one pytest runs: the class when it is collected by name,
+        # the driver when it is not.
+        if driver is not None:
+            marked = any(_is_skip_marker(d) for d in driver.decorator_list)
+            runner = f"its {DRIVER_ATTR} {driver.name}"
+        else:
+            marked = _skipped_by(chain) is not None or any(
+                _is_skip_marker(d) for d in node.decorator_list
+            )
+            runner = node.name
+        if module_skipped or marked:
             errors.append(
-                f"{where}: {node.name} is marked skip, so it registers "
+                f"{where}: {runner} is marked skip, so {node.name} registers "
                 f"{value.value} while running nothing - delete the marker, or "
                 "add the package to the allowlist with a reason"
             )

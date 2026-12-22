@@ -823,6 +823,305 @@ def test_only_pytest_modules_can_register(path, expected):
 
 
 # --------------------------------------------------------------------------- #
+# The declared driver
+# --------------------------------------------------------------------------- #
+#
+# `driven_by` is for a decode whose suite cannot exist at collection time: a
+# multi-GPU one needs a layer whose constructor is a collective over a process
+# group the collecting process does not have, so the class is built inside a
+# worker and a module-level test fans it out. Without this the only ways out
+# were renaming the class, which collects it and errors on every id because
+# `spec` cannot be built, or `package = None`, which keeps the package on the
+# allowlist forever.
+#
+# The declaration is the whole point. An inferred one would have to trace
+# `check_one` call sites through the worker indirection to find them, and
+# every case below pins that the named test is one pytest actually runs:
+# missing, nested, misnamed, rebound or skipped are each an error, because a
+# driver that does not run is the same silent hole as a class that does not.
+
+
+def test_a_declared_driver_lets_a_non_test_class_register():
+    source = _source("""
+        class ErgoFFNNumerics(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = "test_the_ffn_meets_its_declared_numerics"
+
+
+        def test_the_ffn_meets_its_declared_numerics(width):
+            pass
+    """)
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
+
+
+def test_the_multi_gpu_shape_registers_as_written():
+    # The shape the DeepSeek-V4.1 adapter has, pinned here so the gate and the
+    # first adapter cannot drift apart again: a non-`Test` name, a literal
+    # `package`, a declared driver, class attributes computed by a call, and
+    # conditional skips on the driver for the hardware it needs.
+    source = _source(
+        """
+        class DSV41MonoFFNNumerics(N.DecodeNumerics):
+            package = "vllm/models/deepseek_v41/amd/mono"
+            driven_by = "test_the_ffn_meets_its_declared_numerics"
+            widths = _widths()
+            max_width = _max_width()
+
+
+        @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only")
+        @pytest.mark.skipif(torch.cuda.device_count() < TP, reason="needs TP4")
+        @pytest.mark.parametrize("width", _widths())
+        def test_the_ffn_meets_its_declared_numerics(width):
+            pass
+        """,
+        prologue="import tests.models.common.specialized_decode.numerics as N",
+    )
+
+    assert declarations_in(source, "t.py") == (
+        ["vllm/models/deepseek_v41/amd/mono"],
+        [],
+    )
+
+
+def test_a_driver_that_does_not_exist_is_an_error():
+    # The failure the declaration has to catch: the driver is renamed and the
+    # class goes on claiming the package.
+    source = _source("""
+        class ErgoFFNNumerics(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = "test_renamed_away"
+
+
+        def test_the_ffn_meets_its_declared_numerics(width):
+            pass
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is not a function at module scope" in errors[0]
+    assert "vllm/models/ergo/amd/mono" in errors[0]
+
+
+def test_a_driver_nested_in_a_function_is_an_error():
+    source = _source("""
+        class ErgoFFNNumerics(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = "test_the_ffn"
+
+
+        def _outer():
+            def test_the_ffn():
+                pass
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is not a function at module scope" in errors[0]
+
+
+def test_a_driver_pytest_would_not_collect_is_an_error():
+    # Present and module level, but pytest never runs it, so declaring it is
+    # the only thing that makes it look like a test.
+    source = _source("""
+        class ErgoFFNNumerics(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = "drive_the_ffn"
+
+
+        def drive_the_ffn():
+            pass
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "not named test_..." in errors[0]
+
+
+def test_a_driver_marked_skip_is_an_error():
+    source = _source("""
+        class ErgoFFNNumerics(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = "test_the_ffn"
+
+
+        @pytest.mark.skip(reason="broken")
+        def test_the_ffn():
+            pass
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "its driven_by test_the_ffn is marked skip" in errors[0]
+
+
+def test_a_conditionally_skipped_driver_is_left_alone():
+    # The same blind spot `skipif` already is everywhere else in this gate: an
+    # adapter legitimately skipped off ROCm must not be an error.
+    source = _source("""
+        class ErgoFFNNumerics(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = "test_the_ffn"
+
+
+        @pytest.mark.skipif(not_rocm, reason="ROCm only")
+        def test_the_ffn():
+            pass
+    """)
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
+
+
+def test_a_driver_bound_twice_is_an_error():
+    source = _source("""
+        class ErgoFFNNumerics(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = "test_the_ffn"
+
+
+        def test_the_ffn():
+            pass
+
+
+        test_the_ffn = None
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "binds test_the_ffn more than once" in errors[0]
+
+
+@pytest.mark.parametrize("value", ["DRIVER", "f'test_{name}'", "None"])
+def test_a_driver_that_is_not_a_string_literal_is_an_error(value):
+    source = _source(f"""
+        class ErgoFFNNumerics(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = {value}
+
+
+        def test_the_ffn():
+            pass
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert f"{checker.DRIVER_ATTR} must be a string literal" in errors[0]
+
+
+def test_a_test_named_class_that_also_declares_a_driver_is_an_error():
+    # Both at once runs the suite twice, and the collected half runs without
+    # whatever the driver sets up, which is the erroring shape `driven_by`
+    # exists to avoid.
+    source = _source("""
+        class TestErgoFFN(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = "test_the_ffn"
+
+
+        def test_the_ffn():
+            pass
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert "is also named so pytest collects it" in errors[0]
+
+
+def test_a_driven_class_may_turn_its_own_collection_off():
+    # `__test__ = False` on a class that declares a driver says the same thing
+    # the declaration does, so reporting it would be a false alarm.
+    source = _source("""
+        class ErgoFFNNumerics(DecodeNumerics):
+            __test__ = False
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = "test_the_ffn"
+
+
+        def test_the_ffn():
+            pass
+    """)
+
+    assert declarations_in(source, "t.py") == (["vllm/models/ergo/amd/mono"], [])
+
+
+def test_a_driven_class_with_a_constructor_is_still_an_error():
+    # The driver builds what the suite needs, so a constructor is not the way
+    # even here, and if the declaration is ever dropped the class goes back to
+    # being silently uncollectable.
+    source = _source("""
+        class ErgoFFNNumerics(DecodeNumerics):
+            package = "vllm/models/ergo/amd/mono"
+            driven_by = "test_the_ffn"
+
+            def __init__(self):
+                pass
+
+
+        def test_the_ffn():
+            pass
+    """)
+
+    packages, errors = declarations_in(source, "t.py")
+
+    assert packages == []
+    assert checker.DRIVER_ATTR in errors[0]
+
+
+def test_a_driven_adapter_covers_its_package(fake_repo, capsys):
+    # End to end, which is acceptance criterion 1 from the PR-8 request: the
+    # package is covered, so its allowlist line has to go.
+    _write(fake_repo, "vllm/models/deepseek_v41/amd/mono/__init__.py")
+    _write(
+        fake_repo,
+        "tests/models/deepseek_v41/amd/mono/test_decode_numerics.py",
+        _source("""
+            class DSV41MonoFFNNumerics(DecodeNumerics):
+                package = "vllm/models/deepseek_v41/amd/mono"
+                driven_by = "test_the_ffn_meets_its_declared_numerics"
+
+
+            def test_the_ffn_meets_its_declared_numerics(width):
+                pass
+        """),
+    )
+
+    assert main([]) == 0
+    assert "1 of 1" in capsys.readouterr().out
+
+
+def test_a_driven_adapter_still_has_to_leave_the_allowlist(fake_repo, capsys):
+    _write(fake_repo, "vllm/models/deepseek_v41/amd/mono/__init__.py")
+    _write(
+        fake_repo,
+        "allowlist.txt",
+        "vllm/models/deepseek_v41/amd/mono  # no adapter yet\n",
+    )
+    _write(
+        fake_repo,
+        "tests/models/deepseek_v41/amd/mono/test_decode_numerics.py",
+        _source("""
+            class DSV41MonoFFNNumerics(DecodeNumerics):
+                package = "vllm/models/deepseek_v41/amd/mono"
+                driven_by = "test_the_ffn_meets_its_declared_numerics"
+
+
+            def test_the_ffn_meets_its_declared_numerics(width):
+                pass
+        """),
+    )
+
+    assert main([]) == 1
+    assert "delete its line" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
 # The allowlist file
 # --------------------------------------------------------------------------- #
 
