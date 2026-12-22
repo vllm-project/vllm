@@ -444,8 +444,8 @@ def experts(
     whole, split = pieces(n)
     for p in range(unit_slot(g.bid), whole + 2 * split, BLOCKS):
         late = p >= whole
-        u = late.select(whole + (p - whole) // 2, p)
-        half = late.select(1 + (p - whole) % 2, i32(0))
+        u = late.select(whole + (p - whole) // 2, p)  # ty: ignore[missing-attribute]
+        half = late.select(1 + (p - whole) % 2, i32(0))  # ty: ignore[missing-attribute]
         expert = uniform(lds_ld(lds.units + u * 3))
         start = uniform(lds_ld(lds.units + u * 3 + 1))
         count = uniform(lds_ld(lds.units + u * 3 + 2))

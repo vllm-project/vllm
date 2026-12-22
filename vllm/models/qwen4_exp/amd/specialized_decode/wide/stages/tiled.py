@@ -399,7 +399,7 @@ class Gemm(TraceInvariant):
         else `preload`'s of the first chunks."""
         if self.resident:
             return self._resident(source, weights, rows, first, count, pending)
-        pre = list(pending or ())
+        pre: list = list(pending or ())
         pre += [None] * (count - len(pre))
         if count <= UNROLL:
             return self._unrolled(source, weights, rows, first, count, pre)
@@ -496,7 +496,7 @@ class Gemm(TraceInvariant):
             ahead = operands(t + 1) if t + 1 < self.tiles else None
             for m in range(SLICES):
                 for mt in range(self.mtiles):
-                    acc[mt][t] = mfma_bf16(a[mt][m], ops[m], acc[mt][t])
+                    acc[mt][t] = mfma_bf16(a[mt][m], ops[m], acc[mt][t])  # ty: ignore[not-subscriptable]
             ops = ahead
         return acc
 
@@ -722,7 +722,7 @@ def fold(g, gemm, plan, part, counter0, finish, done=None, other=None, begin=Non
             first = group * i32(plan.unit_rows) + (i32(mt * WAVES) + wave) * i32(TILE)
             row = first + lane // i32(TILE) * i32(4)
             if const_expr(begin is not None):
-                begin(group, first, lane)
+                begin(group, first, lane)  # ty: ignore[not-callable]
             acc = []
             for t in range_constexpr(gemm.tiles):
                 token = i32(t * TILE) + lane % i32(TILE)
@@ -735,7 +735,7 @@ def fold(g, gemm, plan, part, counter0, finish, done=None, other=None, begin=Non
                 )
             finish(group, first, lane, acc)
         if const_expr(done is not None):
-            done(group)
+            done(group)  # ty: ignore[not-callable]
 
     @traced
     def after(group, split):
@@ -747,6 +747,6 @@ def fold(g, gemm, plan, part, counter0, finish, done=None, other=None, begin=Non
         if fold_arrive(g, counter0 + group, plan.splits):
             last(group)
         else:
-            other(group)
+            other(group)  # ty: ignore[not-callable]
 
     return epilogue, (after if other is None else after_other)

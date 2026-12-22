@@ -194,7 +194,7 @@ def build(key: AttnBuild):
             if const_expr(key.dense):
                 # a short row's list is its blocks in order: no load (masked)
                 v = ld(sel, row * sel_stride + bi, Int32, nbytes=sel_bytes, mask=listed)
-                selected.append(listed.select(v, bi))  # type: ignore[union-attr]
+                selected.append(listed.select(v, bi))  # ty: ignore[missing-union-attribute]
             else:
                 selected.append(ld(sel, row * sel_stride + bi, Int32))
         pos = []

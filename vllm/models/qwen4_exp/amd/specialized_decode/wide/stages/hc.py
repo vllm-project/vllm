@@ -486,8 +486,8 @@ def _up_unit(
         ]
         rs = [ld(rrms, tk * HC + g.wave, fx.Float32, cm=CM_DEV) for tk in tks]
     else:
-        tks, ww, xws, rs = pre.tokens, pre.norm, pre.state, pre.rrms
-        pending = pre.weights
+        tks, ww, xws, rs = pre.tokens, pre.norm, pre.state, pre.rrms  # ty: ignore[missing-union-attribute]
+        pending = pre.weights  # ty: ignore[missing-union-attribute]
     acc = gemm.run(source, weights, rows_w, i32(0), UP_CHUNKS, pending)[0]
     ws = [
         fx.Int32(ww[0]) << 16,

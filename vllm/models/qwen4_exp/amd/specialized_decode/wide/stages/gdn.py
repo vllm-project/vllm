@@ -399,7 +399,7 @@ def conv_rows(w, b, rows: int, row, lane, acc, tiles: int, tag=None, loads=None)
         if const_expr(loads is None):
             words, live, sbs, states = conv_loads(w, b, row, tokens)
         else:
-            words, live, sbs, states = loads
+            words, live, sbs, states = loads  # ty: ignore[not-iterable]
         tap = []
         for e in range_constexpr(4):
             w01 = _halves(words[e // 2][2 * (e % 2)])

@@ -12,7 +12,7 @@ fold counters, the step epoch (bumped once a step; a CUDA graph captures the
 bump, and the TP exchange tags carry it), the health words and the peer
 mailboxes of the TP exchange."""
 
-from typing import cast
+from typing import Any, cast
 
 import torch
 
@@ -119,11 +119,13 @@ class Launcher:
         self.peers = PeerBuffer(
             PEER_HEAD + exchange.mailbox_bytes(tp), group, rank, tp, dev
         )
-        self.peers.bytes.zero_()
+        peer_bytes = self.peers.bytes
+        assert peer_bytes is not None
+        peer_bytes.zero_()
         self.peer_table = torch.zeros(4, dtype=torch.int64, device=dev)
         self.peer_table[:tp] = self.peers.addresses + PEER_HEAD
         self.alarm = int(self.peers.addresses[0].item()) + 4 * rank
-        self.flags = self.peers.bytes[: 4 * tp].view(torch.int32)
+        self.flags = peer_bytes[: 4 * tp].view(torch.int32)
         base = self.sync.data_ptr()
         self.slots = (base, base + 4 * SLOT_WORDS)
         self.folds = base + 4 * FOLD_BASE
@@ -211,7 +213,7 @@ class Launcher:
     def keys(self, layer, rows: int, stats: bool) -> list:
         """The builds a layer's launches use at `rows` (`stats`: its input
         state came from vLLM)."""
-        common = dict(
+        common: dict[str, Any] = dict(
             tokens=rows,
             tp=self.tp,
             rip=self.rip,
