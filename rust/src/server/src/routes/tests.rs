@@ -14725,7 +14725,10 @@ async fn weight_checker_route_merges_worker_checksums_and_compares() {
             json!(["compute_weight_checksums", null, ["both"], {}]),
             json!([{"tp0:a": "1", "draft:tp0:a": "2"}]),
         ),
-        (json!(["reset_weights", null, ["target"], {}]), json!([null])),
+        (
+            json!(["reset_weights", null, ["target"], {}]),
+            json!([null]),
+        ),
         (
             json!(["weight_checker_conflict", null, ["draft", true], {}]),
             json!([null]),
