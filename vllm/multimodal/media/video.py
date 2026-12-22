@@ -15,11 +15,7 @@ from PIL import Image
 from vllm import envs
 from vllm.logger import init_logger
 from vllm.utils.serial_utils import numpy2tensor, tensor2base64
-from vllm.utils.sparse_utils import (
-    check_sparse_tensor_invariants_threadsafe,
-    load_torch_payload,
-    safe_to_dense,
-)
+from vllm.utils.sparse_utils import check_numpy_payload_size, load_torch_payload
 
 from ..video import VIDEO_LOADER_REGISTRY, DecodedFrames
 from ..video_decoders import (
@@ -108,9 +104,17 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         self,
         image_io: ImageMediaIO,
         num_frames: int = 32,
+        *,
+        max_filesize_mb: int | float | None = None,
         **kwargs,
     ) -> None:
-        super().__init__()
+        super().__init__(
+            max_filesize_mb=(
+                envs.VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB
+                if max_filesize_mb is None
+                else max_filesize_mb
+            )
+        )
 
         self.image_io = image_io
         self.num_frames = num_frames
@@ -149,6 +153,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
     def load_bytes(
         self, data: bytes
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        self._validate_encoded_size(len(data))
         budget = getattr(self.image_io, "decoded_budget", None)
         # Decoders charge the sampled frames before decoding them, so an
         # oversized sample is rejected before its frames are allocated.
@@ -173,6 +178,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
     def load_base64(
         self, media_type: str, data: str
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        self._validate_base64_size(data)
         if media_type.lower() == "video/jpeg":
             load_frame = partial(
                 self.image_io.load_base64,
@@ -266,6 +272,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
     def load_file(
         self, filepath: Path
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
+        self._validate_encoded_size(filepath.stat().st_size)
         with filepath.open("rb") as f:
             data = f.read()
 
@@ -306,6 +313,7 @@ class VideoEmbeddingMediaIO(MediaIO[torch.Tensor]):
         return load_torch_payload(data, parameter="video_embeds")
 
     def _load_numpy(self, data: bytes) -> torch.Tensor:
+        check_numpy_payload_size(data, parameter="video_embeds")
         with BytesIO(data) as buffer:
             return numpy2tensor(np.load(buffer))
 
@@ -319,12 +327,7 @@ class VideoEmbeddingMediaIO(MediaIO[torch.Tensor]):
         return self.load_bytes(pybase64.b64decode(data, validate=True))
 
     def load_file(self, filepath: Path) -> torch.Tensor:
-        if filepath.suffix == ".npy":
-            return numpy2tensor(np.load(filepath))
-
-        with check_sparse_tensor_invariants_threadsafe():
-            tensor = torch.load(filepath, weights_only=True)
-            return safe_to_dense(tensor, parameter="video_embeds")
+        return self.load_bytes(filepath.read_bytes())
 
     def encode_base64(self, media: torch.Tensor) -> str:
         return tensor2base64(media)
