@@ -58,7 +58,8 @@ Cache-aware admission (`--cache-aware-admission-window`) reorders the first
 waiting requests by how much of their prompt is cached, using the GPU prefix
 hit alone by default. With `--cache-aware-admission-key uncached` it ranks by
 the prompt tokens left to compute and counts the hit the CPU tier can load
-now, so a request whose prefix was offloaded is not treated as uncached. Add
+now, so a request whose prefix was offloaded is not treated as uncached. On a
+tie, the request with more of its prefix already on the GPU goes first. Add
 these flags to a CPU-tier setup such as the one in
 [Single-Tier Setup](#single-tier-setup-cpu-only):
 

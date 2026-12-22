@@ -1804,6 +1804,36 @@ def test_cache_aware_admission_uncached_key_counts_connector_hits():
     assert [r.request_id for r in scheduler.waiting] == ["long", "short"]
 
 
+def test_cache_aware_admission_uncached_key_prefers_gpu_hit_on_tie():
+    """With as many tokens left to compute, a request whose prefix is in the
+    GPU cache goes before one whose prefix the connector must load first."""
+    scheduler, warm, cold = _setup_cache_aware(
+        cache_aware_admission_window=4,
+        cache_aware_admission_key="uncached",
+        use_kv_connector=MockKVConfig(),
+    )
+    gpu_hit = scheduler.kv_cache_manager.get_num_cached_tokens(warm)
+    assert gpu_hit > 0 and gpu_hit % scheduler.block_size == 0
+    assert scheduler.kv_cache_manager.get_num_cached_tokens(cold) == 0
+    # The connector holds the same prefix of every prompt: `warm` can load
+    # nothing beyond its GPU hit, `cold` can load that much from the start.
+    connector = scheduler.connector
+    assert connector is not None
+
+    def ready_tokens(request, num_computed_tokens):
+        return max(0, gpu_hit - num_computed_tokens)
+
+    connector.get_num_ready_matched_tokens = ready_tokens
+    # `cold` arrives first, so without the tie-break it would stay first.
+    scheduler.add_request(cold)
+    scheduler.add_request(warm)
+    cold_uncached = scheduler._num_uncached_prompt_tokens(cold, 0)
+    warm_uncached = scheduler._num_uncached_prompt_tokens(warm, gpu_hit)
+    assert cold_uncached == warm_uncached > 0
+    scheduler._reorder_waiting_by_cached_prefix()
+    assert [r.request_id for r in scheduler.waiting] == ["warm", "cold"]
+
+
 def test_cache_aware_admission_max_wait_goes_first():
     """A request waiting longer than the max wait is not passed over."""
     scheduler, long, short = _setup_uncached_key(

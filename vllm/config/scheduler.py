@@ -307,7 +307,7 @@ class SchedulerConfig:
     """What cache-aware admission ranks the window by: "deepest" (the default),
     the longest GPU-cached prefix first; "uncached", the fewest prompt tokens
     left to compute first, after the GPU hit and the hit the KV connector can
-    load right away."""
+    load right away. On a tie, the longer GPU hit goes first."""
 
     cache_aware_admission_max_wait: float = Field(default=0.0, ge=0.0)
     """Seconds after arrival from which a request in the cache-aware admission
@@ -411,6 +411,8 @@ class SchedulerConfig:
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
+            "cache_aware_admission_key",
+            "cache_aware_admission_max_wait",
             "async_scheduling",
             "stream_interval",
         }
