@@ -1151,7 +1151,9 @@ class TieringOffloadingManager(OffloadingManager):
                 return None
 
         if to_promote and not self._admit_promotions(
-            state, [key for _, key in to_promote], residents=wanted
+            state,
+            [key for _, key in to_promote],
+            self._count_pending_evictable_residents(wanted),
         ):
             self._release_plan(req_id)
             return None
@@ -1268,7 +1270,7 @@ class TieringOffloadingManager(OffloadingManager):
         position: int | None,
         req_context: ReqContext,
         *,
-        num_pending_residents: int | None = None,
+        num_pending_residents: int,
     ) -> bool:
         """Queue a chunk for promotion if the request may promote it.
 
@@ -1278,7 +1280,7 @@ class TieringOffloadingManager(OffloadingManager):
             position: The key's end-token position, if known.
             req_context: Per-request context forwarded to the promotion job.
             num_pending_residents: Precomputed count of evictable residents
-                that pending promotions will pin, or None to compute it.
+                that pending promotions will pin before allocating.
 
         Returns:
             True if promotion was scheduled or already in flight.
@@ -1294,7 +1296,7 @@ class TieringOffloadingManager(OffloadingManager):
         if not self._admit_promotions(
             self._req_state[req_context.req_id],
             [key],
-            num_pending_residents=num_pending_residents,
+            num_pending_residents,
         ):
             return False
         self._queue_promotion(tier_idx, key, position, req_context)
@@ -1319,7 +1321,9 @@ class TieringOffloadingManager(OffloadingManager):
         residents: Collection[OffloadKey] = (),
     ) -> int:
         """Count evictable primary chunks that `residents` and plans with
-        unmaterialized promotions will pin before allocating."""
+        unmaterialized promotions will pin before allocating. Cancelled and
+        allocation-failed promotion jobs are excluded via `is_pending_alloc`,
+        since they will never claim primary slots."""
         pending_residents = set(residents)
         pending_promotions = chain(
             (
@@ -1344,23 +1348,17 @@ class TieringOffloadingManager(OffloadingManager):
         self,
         state: RequestState,
         keys: Collection[OffloadKey],
-        residents: Collection[OffloadKey] = (),
-        *,
-        num_pending_residents: int | None = None,
+        num_pending_residents: int,
     ) -> bool:
         """Whether the request may promote every one of `keys` and the primary
-        tier fits them besides the promotions yet to claim a slot. Evictable
-        residents of this request and of other plans with unmaterialized
-        promotions count too, since each claim pins its plan's residents
-        before allocating."""
+        tier fits them besides the promotions yet to claim a slot.
+        `num_pending_residents` counts the evictable residents of this request
+        and other plans with unmaterialized promotions, since each claim pins
+        its plan's residents before allocating."""
         if state.req_context.req_id in self._promotion_failed_requests:
             return False
         if any(self._promotion_cannot_hit(key) for key in keys):
             return False
-        if num_pending_residents is None:
-            num_pending_residents = self._count_pending_evictable_residents(residents)
-        else:
-            assert not residents
         num_needed = (
             len(keys) + num_pending_residents + len(self._unallocated_promotion_keys)
         )
