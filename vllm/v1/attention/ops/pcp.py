@@ -34,7 +34,7 @@ def zigzag_partition(
     query_lens: np.ndarray,
     world: int,
     distribute_evenly: bool = True,
-    replicated_mask: np.ndarray | bool = False,
+    keep_empty_heads: bool = False,
 ) -> list[list[QuerySegment]]:
     """Pair early and late chunks of each query to balance causal attention work.
 
@@ -50,7 +50,8 @@ def zigzag_partition(
     it, chunks are full-sized until the query runs out, so only the last ones
     are short or empty.
 
-    Requests in `replicated_mask` are not split: every rank gets the full query.
+    With `keep_empty_heads`, keep a row for each nonempty request even on
+    ranks without queries so they can participate in DCP KV gathers.
 
     Returns segments indexed by `[rank][segment]`, in batch order.
     """
@@ -58,19 +59,20 @@ def zigzag_partition(
     if not query_lens.any():
         return segments_by_rank
     query_lens = query_lens[:, None]
-    num_chunks = np.where(replicated_mask, 1, 2 * world)[..., None]
+    num_chunks = 2 * world
     padded_lens = query_lens
     if not distribute_evenly:
         padded_lens = -(-query_lens // num_chunks) * num_chunks
 
-    # A replicated query is not cut: chunk 0 is all of it and chunk 1 is empty.
     ranks = np.arange(world)[:, None, None]
-    rank_chunks = np.concatenate((ranks, 2 * world - 1 - ranks), axis=-1)
-    chunks = np.where(num_chunks == 1, [0, 1], rank_chunks)
+    chunks = np.concatenate((ranks, num_chunks - 1 - ranks), axis=-1)
     starts = np.minimum(chunks * padded_lens // num_chunks, query_lens)
     ends = np.minimum((chunks + 1) * padded_lens // num_chunks, query_lens)
 
-    rank, request, chunk = np.nonzero(starts < ends)
+    keep = starts < ends
+    if keep_empty_heads:
+        keep[:, :, 0] |= query_lens[:, 0] > 0
+    rank, request, chunk = np.nonzero(keep)
     offsets = starts[rank, request, chunk]
     lengths = ends[rank, request, chunk] - offsets
     for owner, *segment in np.stack((rank, request, offsets, lengths), 1).tolist():

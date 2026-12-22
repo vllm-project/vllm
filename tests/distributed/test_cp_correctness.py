@@ -350,6 +350,9 @@ def test_glm53_sparse_pcp_dcp(vllm_runner):
             results.extend(_generate(llm, batch))
             results.extend(_generate(llm, batch[1:] + batch[:1]))
             results.extend(_generate(llm, [cold], cached=0))
+            # A single uncached token leaves PCP rank 1 with only KV to gather.
+            one = TokensPrompt(prompt_token_ids=hot["prompt_token_ids"][:513])
+            results.extend(_generate(llm, [one], cached=512))
             results.extend(_generate(llm, [hot], cached=512))
             outputs.append(results)
     _compare(outputs[0], outputs[1], name_0="TP2", name_1="PCP2-DCP2")

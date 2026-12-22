@@ -1411,6 +1411,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         row_query_lens_cpu: torch.Tensor,
         max_logits_bytes: int,
         request_offset: int,
+        *,
+        is_dummy: bool = False,
     ) -> list[tuple[slice, slice]]:
         """Chunk by request rather than by row, so a split prefill's two rows
         charge their shared context once, then widen each chunk back to rows.
@@ -1422,13 +1424,11 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         first_rows = row_bounds[:-1]
         # Each request's context, padded to whole DCP shards.
         seq_lens = row_shard_rows[first_rows] * self.dcp_world_size
-        # Every rank holds a full-size chunk of a split request (shorter ones
-        # are replicated), so rows x longest row is the same on every rank,
-        # whichever row holds the short tail.
-        row_query_lens = row_query_lens_cpu.numpy()
-        query_lens = np.diff(row_bounds) * np.maximum.reduceat(
-            row_query_lens, first_rows
-        )
+        query_lens = row_query_lens_cpu.numpy()[first_rows]
+        if not is_dummy:
+            # Budget both DualChunkSwap chunks even when the tail is absent.
+            # An empty head is only possible with unit-width chunks.
+            query_lens = 2 * np.maximum(query_lens, 1)
         chunk_specs = self._split_indexer_prefill_chunks(
             torch.from_numpy(seq_lens.astype(np.int32)),
             torch.from_numpy(query_lens.astype(np.int32)),
@@ -1577,7 +1577,10 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
         # PCP decode sharding keeps a zero-token placeholder on ranks that own
         # no request in a step so collectives retain a uniform rank shape. Do
         # not turn that placeholder into a zero-length indexer decode request.
-        if num_tokens == 0:
+        # A query-idle PCP rank still supplies its KV shard to DCP peers.
+        if num_tokens == 0 and not (
+            common_attn_metadata.pcp_partitioned and self.dcp_world_size > 1
+        ):
             return DeepseekV32IndexerMetadata(
                 seq_lens=seq_lens,
                 max_seq_len=common_attn_metadata.max_seq_len,
@@ -1676,6 +1679,8 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                     prefill_query_lens_cpu,
                     max_logits_bytes,
                     request_offset=num_decodes,
+                    is_dummy=common_attn_metadata.dcp_local_seq_lens_cpu_upper_bound
+                    is None,
                 )
             else:
                 chunk_specs = self._split_indexer_prefill_chunks(

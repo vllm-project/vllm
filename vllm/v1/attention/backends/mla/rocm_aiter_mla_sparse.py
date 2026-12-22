@@ -1924,7 +1924,7 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         )
         if fp8_attention and not fp8_ds_mla_cache:
             kv_c_and_k_pe_cache = kv_c_and_k_pe_cache.view(current_platform.fp8_dtype())
-            if q.dtype != current_platform.fp8_dtype():
+            if num_actual_toks and q.dtype != current_platform.fp8_dtype():
                 original_q_shape = q.shape
                 q, _ = ops.scaled_fp8_quant(q.view(q.shape[0], -1), layer._q_scale)
                 q = q.view(original_q_shape)
@@ -2190,6 +2190,10 @@ class ROCMAiterMLASparseImpl(SparseMLACommonImpl[ROCMAiterMLASparseMetadata]):
         dist.all_gather_into_tensor(gathered, shard, group=get_dcp_group().device_group)
 
         tokens = chunk.tokens
+        if tokens.start == tokens.stop:
+            return q.new_empty(
+                (0, q.shape[1], self.kv_lora_rank), dtype=attn_metadata.attn_out_dtype
+            )
         indices, counts = convert_req_index_with_workspace(
             attn_metadata.req_id_per_token[tokens],
             attn_metadata.block_table,

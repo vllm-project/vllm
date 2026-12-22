@@ -1196,6 +1196,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 "MRV2 MLA PCP+DCP does not support fused output quantization yet."
             )
 
+        if num_actual_toks == 0 and self.use_pcp and quant_key is None:
+            self._forward_empty_pcp_rank(kv_cache, attn_metadata, output)
+            return output
+
         # Inputs and outputs may be padded for CUDA graphs
         output_padded = output
         output = output[:num_actual_toks, ...]
@@ -1353,6 +1357,24 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         if attn_metadata.pcp_partitioned and output_padded.shape[0] > num_actual_toks:
             output_padded[num_actual_toks:].zero_()
         return output_padded
+
+    def _forward_empty_pcp_rank(
+        self,
+        kv_cache: torch.Tensor,
+        attn_metadata: "MLACommonMetadata",
+        output: torch.Tensor,
+    ) -> None:
+        # After the PCP cache update, peers still need this rank's KV shard.
+        # Enter the backend without projecting queries or merging decode LSE.
+        if (
+            attn_metadata.pcp_partitioned
+            and self.impl.dcp_world_size > 1
+            and self.impl.is_sparse
+            and attn_metadata.num_prefills
+        ):
+            empty_q = output.new_empty((0, self.num_heads, self.head_size))
+            self.impl.forward_mqa(empty_q, kv_cache, attn_metadata, self)  # type: ignore[attr-defined]
+        output.zero_()
 
     def _local_query_heads(self, q: torch.Tensor) -> torch.Tensor:
         """This TP rank's heads of a query that may hold its DCP group's."""

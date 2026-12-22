@@ -369,7 +369,7 @@ class DeepseekV32MLAAttention(DeepseekV32Attention):
                 self._k_scale,
             )
             if attn_metadata.num_actual_tokens == 0:
-                output.zero_()
+                self._forward_empty_pcp_rank(self.kv_cache, attn_metadata, output)
                 return
 
         if use_mha:

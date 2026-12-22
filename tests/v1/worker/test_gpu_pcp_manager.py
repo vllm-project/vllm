@@ -788,14 +788,13 @@ def _rank_rows(
         ([32, 32, 32, 32], [0, 0, 0, 0]),
         ([32, 32], [100, 0]),  # one continued, one fresh
         ([64, 32, 48], [0, 512, 0]),  # ragged lengths and mixed contexts
-        # A replicated prefill BEHIND a split one. Sorting replicated rows first
-        # put request 1 ahead of request 0.
+        # Short prefills can have empty rows, including between split requests.
         ([64, 3], [0, 0]),
         ([64, 3, 64], [0, 0, 0]),
     ],
 )
 @pytest.mark.parametrize("pcp_world_size", [2, 4])
-def test_published_row_order_is_identical_on_every_pcp_rank(
+def test_published_request_order_is_identical_on_every_pcp_rank(
     num_scheduled_tokens, num_computed_tokens, pcp_world_size
 ):
     """Every rank must map its rows to the same global requests, in the same order."""
@@ -813,12 +812,13 @@ def test_published_row_order_is_identical_on_every_pcp_rank(
         )[0]
         for rank in range(pcp_world_size)
     ]
-    for rank, order in enumerate(orders[1:], start=1):
-        assert np.array_equal(orders[0], order), (
-            f"rank {rank} rows map to {order.tolist()}, rank 0 to {orders[0].tolist()}"
+    for order in orders:
+        # Adjacent rows can share one KV region. Each rank must still
+        # contribute exactly one region per request, in global order.
+        assert np.all(np.diff(order) >= 0)
+        np.testing.assert_array_equal(
+            np.unique(order), np.arange(len(num_scheduled_tokens))
         )
-    # Grouped by request and ascending: what the indexer plan indexes by.
-    assert np.all(np.diff(orders[0]) >= 0)
 
 
 def test_published_row_order_puts_every_decode_before_every_prefill():
@@ -844,34 +844,31 @@ def test_split_prefill_rows_repeat_the_request_and_its_full_extent():
         num_computed_tokens=np.array([100, 0], dtype=np.int32),
         is_prefilling=np.ones(2, dtype=np.bool_),
     )
-    assert req_idx.tolist() == [0, 0, 1]
-    assert extents.tolist() == [164, 164, 3]
+    assert req_idx.tolist() == [0, 0, 1, 1]
+    assert extents.tolist() == [164, 164, 3, 3]
 
 
-@pytest.mark.parametrize("query_len", [1, 2, 3, 5, 6, 9])
-def test_dcp_replicates_prefills_too_short_to_split(query_len):
-    """A prefill that cannot fill 2*pcp chunks is replicated, not split."""
-    pcp_world_size = 2
-    num_scheduled_tokens = np.array([query_len], dtype=np.int32)
-    is_prefilling = np.ones(1, dtype=np.bool_)
-
-    rows_per_rank = []
-    for rank in range(pcp_world_size):
-        manager = PCPManager(
-            pcp_world_size=pcp_world_size,
-            pcp_rank=rank,
-            device=torch.device("cpu"),
-            shard_decode_requests=False,
-            dcp_world_size=2,
-        )
-        assert manager.replicated_requests(num_scheduled_tokens, is_prefilling)[0]
-        segments_by_rank = manager._partition_queries(
-            num_scheduled_tokens, is_prefilling
-        )
-        rows = segments_by_rank[rank]
-        assert rows == [(0, 0, query_len)]
-        rows_per_rank.append(rows)
-    assert rows_per_rank[0] == rows_per_rank[1]
+@pytest.mark.parametrize("pcp_world_size", [2, 4, 8])
+@pytest.mark.parametrize("query_len", [1, 2, 3, 5, 6, 9, 13, 17, 33, 49])
+def test_dcp_shards_short_prefills(pcp_world_size, query_len):
+    manager = PCPManager(
+        pcp_world_size=pcp_world_size,
+        pcp_rank=0,
+        device=torch.device("cpu"),
+        shard_decode_requests=False,
+        dcp_world_size=2,
+    )
+    lengths = np.array([query_len], dtype=np.int32)
+    prefilling = np.array([True])
+    tokens = []
+    for rank, chunks in enumerate(manager._partition_queries(lengths, prefilling)):
+        if rank >= query_len:
+            assert chunks == [(0, query_len, 0)]
+        else:
+            assert chunks and all(count > 0 for _, _, count in chunks)
+        for _, start, count in chunks:
+            tokens.extend(range(start, start + count))
+    assert sorted(tokens) == list(range(query_len))
 
 
 @pytest.mark.parametrize("pcp_world_size", [2, 4, 8])
@@ -882,7 +879,6 @@ def test_pcp_first_chunk_row_is_never_short(pcp_world_size, query_len):
     num_scheduled_tokens = np.array([query_len], dtype=np.int32)
     is_prefilling = np.ones(1, dtype=np.bool_)
 
-    charged_per_rank = []
     for rank in range(pcp_world_size):
         manager = PCPManager(
             pcp_world_size=pcp_world_size,
@@ -899,10 +895,58 @@ def test_pcp_first_chunk_row_is_never_short(pcp_world_size, query_len):
         assert chunk_lens[0] == max(chunk_lens), (
             f"rank {rank} emitted a short first chunk for {query_len=}: {chunk_lens}"
         )
-        charged_per_rank.append(len(chunk_lens) * chunk_lens[0])
+        assert chunk_lens[0] == -(-query_len // (2 * pcp_world_size))
 
-    assert len(set(charged_per_rank)) == 1, (
-        f"ranks would chunk differently for {query_len=}: {charged_per_rank}"
+
+@pytest.mark.parametrize(
+    ("total", "rank", "decode_first", "query_lens", "seq_lens"),
+    [
+        (2, 1, False, [0, 0], [1, 1]),  # entirely idle
+        (2, 1, True, [1, 0], [1, 1]),  # decode plus a KV-only prefill
+        (3, 1, False, [0, 1], [1, 2]),  # leading empty head
+        (6, 0, False, [1, 1], [1, 1]),  # empty tails are omitted
+    ],
+)
+def test_dcp_empty_prefill_rows(total, rank, decode_first, query_lens, seq_lens):
+    device = torch.device("cpu")
+    manager = PCPManager(
+        pcp_world_size=2,
+        pcp_rank=rank,
+        device=device,
+        shard_decode_requests=False,
+        dcp_world_size=2,
+        max_num_reqs=2,
+        max_num_tokens=8,
+    )
+    batch = InputBatch.make_dummy(
+        2, total, InputBuffers(2, 8, device), is_padding=False, is_prefill=True
+    )
+    if decode_first:
+        batch.prefill_len_np[0] = 0
+        batch.is_prefilling_np[0] = False
+    local = manager.partition_batch(batch, _profile_desc(batch))
+    assert local.num_scheduled_tokens.tolist() == query_lens
+    assert local.seq_lens.tolist() == seq_lens
+    assert local.has_prefill
+    assert local.is_prefilling_np.tolist() == [not decode_first] + [True] * (
+        len(query_lens) - 1
+    )
+    assert local.pcp is not None
+    assert local.pcp.dcp_local_seq_lens_cpu_upper_bound is not None
+    assert local.pcp.dcp_local_seq_lens_cpu_upper_bound.tolist() == (
+        get_dcp_local_seq_lens(
+            torch.from_numpy(local.pcp.global_seq_lens_cpu_upper_bound_np),
+            2,
+            0,
+            manager.cp_interleave,
+        ).tolist()
+    )
+    assert manager._gathered_kv_write_mask is not None
+    assert manager._hidden_restore_idx is not None
+    assert manager._padded_gather_idx is not None
+    assert manager._gathered_kv_write_mask.sum().item() == total
+    assert torch.equal(
+        manager._padded_gather_idx[manager._hidden_restore_idx], torch.arange(total)
     )
 
 

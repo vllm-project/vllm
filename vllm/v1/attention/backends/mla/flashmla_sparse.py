@@ -381,10 +381,8 @@ def _resolve_decode_rows(
         return 0, 0, 0
     decode_query_len = int(query_start_loc_cpu[1] - query_start_loc_cpu[0])
     if decode_query_len == 0:
-        # The PCP manager only emits a zero-length row as the batch sole
-        # placeholder (it skips zero-length chunks), so a zero-length first
-        # row means the whole batch has no real query token. Keep the assert
-        # to document the invariant.
+        # A zero-length decode row is only valid for a padding-only rank.
+        # Empty prefill rows are handled separately.
         real_num_tokens = int(query_start_loc_cpu[num_reqs])
         assert real_num_tokens == 0, (
             "a zero-length first row is only valid as the batch's sole PCP "
@@ -552,7 +550,7 @@ class FlashMLASparseMetadataBuilder(
         # row when the global decode batch is smaller than the PCP world size.
         # The row has no actual query tokens and must not be interpreted as a
         # zero-length decode request by the sparse FP8 metadata builder.
-        if num_tokens == 0:
+        if num_tokens == 0 and not (self.pcp_dcp_kv_gather and num_prefills):
             return FP8Meta()
 
         (
@@ -1110,7 +1108,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         topk_indices: torch.Tensor,
         attn_metadata: FlashMLASparseMetadata,
         prefill_meta: "FlashMLASparseMetadata.FP8SeparatePrefillDecode.Prefill",
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """All-gather this rank's upconverted KV shard so the chunk's rows attend
         the whole context, and map their top-k onto the rank-major result."""
         shard_rows = int(chunk.chunk_tot_seqlen)
@@ -1122,6 +1120,8 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             gathered_kv, shard, group=get_dcp_group().device_group
         )
 
+        if topk_indices.shape[0] == 0:
+            return None
         tokens = chunk.tokens_slice
         topk_indices, topk_length = triton_convert_req_index_to_global_index(
             attn_metadata.req_id_per_token[tokens],
@@ -1152,7 +1152,13 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
         assert isinstance(fp8_metadata, FlashMLASparseMetadata.FP8SeparatePrefillDecode)
         num_decodes = fp8_metadata.num_decodes
         num_mqa_tokens = q.shape[0]
-        if fp8_metadata.num_decode_tokens == 0 and fp8_metadata.num_prefill_tokens == 0:
+        # A rank with no local prefill queries may still own KV for peers.
+        gather_prefill = self.pcp_dcp_kv_gather and fp8_metadata.prefill is not None
+        if (
+            fp8_metadata.num_decode_tokens == 0
+            and fp8_metadata.num_prefill_tokens == 0
+            and not gather_prefill
+        ):
             # Padding-only batch: this PCP rank owns no token this step, and
             # the padded row outputs are discarded by the caller. Key this on
             # the token counts (not the row counts) so inconsistent metadata
@@ -1295,7 +1301,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             return reshape_attn_output_for_spec_decode(attn_out)
 
         # Pure decode: direct call without allocation
-        if num_decode_tokens > 0 and num_prefill_tokens == 0:
+        if num_decode_tokens > 0 and num_prefill_tokens == 0 and not gather_prefill:
             assert fp8_metadata.decode is not None
             attn_out = _fp8_decode(
                 q, decode_topk if decode_topk is not None else topk_indices
@@ -1358,24 +1364,25 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
 
                 chunk_q = q[chunk.tokens_slice]
                 if self.pcp_dcp_kv_gather:
-                    chunk_workspace, chunk_topk_indices_workspace, chunk_topk_length = (
-                        self._gather_prefill_chunk(
-                            chunk,
-                            chunk_workspace,
-                            topk_indices[chunk.tokens_slice],
-                            attn_metadata,
-                            fp8_metadata.prefill,
-                        )
+                    gathered = self._gather_prefill_chunk(
+                        chunk,
+                        chunk_workspace,
+                        topk_indices[chunk.tokens_slice],
+                        attn_metadata,
+                        fp8_metadata.prefill,
                     )
+                    if gathered is None:
+                        continue
+                    chunk_workspace, chunk_topk, chunk_topk_length = gathered
                 else:
-                    chunk_topk_indices_workspace = topk_indices[chunk.tokens_slice]
+                    chunk_topk = topk_indices[chunk.tokens_slice]
                     assert topk_length is not None
                     chunk_topk_length = topk_length[chunk.tokens_slice]
 
                 chunk_out, chunk_lse = self._bf16_flash_mla_kernel(
                     chunk_q,
                     chunk_workspace,
-                    chunk_topk_indices_workspace,
+                    chunk_topk,
                     chunk_topk_length,
                     out=padded_out[chunk.tokens_slice],
                 )

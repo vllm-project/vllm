@@ -634,7 +634,7 @@ class DeepseekV32Attention(MLAAttention):
 
         num_actual = attn_metadata.num_actual_tokens  # type: ignore[attr-defined]
         if num_actual == 0:
-            output.zero_()
+            self._forward_empty_pcp_rank(kv_cache, attn_metadata, output)
             return
 
         if not q_proj_pcp and self._use_sparse_mha(attn_metadata):

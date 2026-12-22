@@ -812,9 +812,22 @@ def test_indexer_prefill_budget_matches_compressed_workspace(
             torch.tensor([64]),
             max_logits_bytes=8 * context * 4,
             request_offset=0,
+            is_dummy=True,
         )
         lengths = [64] if eligible else [8] * 8
         assert [q.stop - q.start for _, q in chunks] == lengths
+
+        # A missing head for one request and a missing tail for another
+        # must not change the gather plan or the query budget.
+        for ids, lengths in [([0, 1, 1], [1, 1, 1]), ([0, 1], [0, 1])]:
+            chunks = builder._split_pcp_dcp_prefill_chunks(
+                np.array(ids),
+                np.full(len(ids), context // dcp),
+                torch.tensor(lengths),
+                max_logits_bytes=10**15,
+                request_offset=0,
+            )
+            assert chunks == [(slice(0, len(ids)), slice(0, 4))]
 
 
 def test_indexer_expanded_block_table_sized_by_decode_tokens():
