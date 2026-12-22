@@ -228,6 +228,12 @@ class EPLBConfig:
     replicas per rearrangement.
     """
 
+    max_moved_experts_per_layer: int | None = Field(default=None, ge=2)
+    """With the "lpt_2d" policy: at most this many experts of a layer change
+    their slot in one rearrangement (a swap moves two). No layer is then planned
+    from scratch, and a layer moves only when that lowers its largest GPU load
+    noticeably, so a settled placement stays. None: the policy's defaults."""
+
     communicator: EPLBCommunicatorBackend | str | None = None
     """
     Backend for EPLB expert weight communication:

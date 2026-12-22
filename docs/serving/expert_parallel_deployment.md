@@ -295,6 +295,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
+| `max_moved_experts_per_layer` | With `"lpt_2d"`: at most this many experts of a layer change their slot in one rearrangement, and only if the layer's busiest GPU gains noticeably; no layer is placed from scratch | `null` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
@@ -338,6 +339,16 @@ vllm serve <target-moe-model> \
 vllm serve <moe-model> \
   --enable-eplb \
   --eplb-config '{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}'
+```
+
+Ergo on ROCm can run EPLB beside fused-EP prefill (`ergo_fused_ep_prefill`), without redundant experts. Only the prefill steps' expert picks are counted, and `max_moved_experts_per_layer` keeps each rearrangement small, so the placement can follow the traffic with a short `step_interval`:
+
+```bash
+vllm serve <ergo-model> \
+  --tensor-parallel-size 8 --enable-expert-parallel --moe-backend aiter \
+  --kernel-config '{"amd_kernels": {"ergo_fused_ep_prefill": true}}' \
+  --enable-eplb \
+  --eplb-config '{"policy":"lpt_2d","max_moved_experts_per_layer":4,"window_size":400,"step_interval":400,"communicator":"torch_gloo"}'
 ```
 
 ### Static expert placement

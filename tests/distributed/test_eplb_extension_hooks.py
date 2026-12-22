@@ -361,9 +361,10 @@ def test_sync_commit_updates_maps_before_device_work(model_state):
 
 
 class _GatedPolicy(DefaultEplbPolicy):
-    def __init__(self, endpoint, fail):
+    def __init__(self, endpoint, fail, flip):
         self.endpoint = endpoint
         self.fail = fail
+        self.flip = flip
 
     def rebalance_experts(self, stats, old_global_expert_indices=None):
         if self.endpoint is not None:
@@ -372,7 +373,8 @@ class _GatedPolicy(DefaultEplbPolicy):
                 assert connection.recv(1) == b"g"
         if self.fail:
             raise ValueError("test planner failed")
-        return super().rebalance_experts(stats, old_global_expert_indices)
+        plan = super().rebalance_experts(stats, old_global_expert_indices)
+        return plan.flip(-1) if self.flip else plan
 
 
 def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
@@ -398,6 +400,7 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
         policy = _GatedPolicy(
             listener.getsockname() if rank == 1 else None,
             fail=rank == 1 and reason == "planner_error",
+            flip=rank == 1 and reason == "other_plan",
         )
         state = _State(policy)
         state.is_async = True
@@ -467,9 +470,12 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
                 torch.testing.assert_close(model.model.weight, weights)
                 assert model.pending_result is None
                 assert model.num_committed_layers == 0
-                if reason == "planner_error":
+                if reason in ("planner_error", "other_plan"):
                     assert len(errors) == 1, errors
-                    assert isinstance(errors[0], EplbPolicyProcessError), errors
+                    if reason == "planner_error":
+                        assert isinstance(errors[0], EplbPolicyProcessError), errors
+                    else:
+                        assert "different placements" in str(errors[0]), errors
                     assert model.rebalanced
                     state.async_worker_fatal_error = errors[0]
                     state.expert_rearrangement_step_interval = 3000
@@ -487,11 +493,12 @@ def _run_coordinated_stop(rank, store, reason, entered_collective, reports):
             cleanup_dist_env_and_memory()
 
 
-@pytest.mark.parametrize("reason", ["reset", "planner_error", "shutdown"])
+@pytest.mark.parametrize("reason", ["reset", "planner_error", "other_plan", "shutdown"])
 def test_async_policy_cancellation_is_coordinated_across_ranks(
     tmp_path, monkeypatch, reason
 ):
-    """A slow or failed planner still joins a peer already waiting in Gloo."""
+    """A slow or failed planner still joins a peer already waiting in Gloo, and
+    ranks that planned different placements all fail before that layer moves."""
     monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
     context = multiprocessing.get_context("spawn")
     entered_collective = context.Event()

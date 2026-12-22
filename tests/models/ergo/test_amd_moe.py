@@ -590,3 +590,151 @@ def test_fused_ep_prefill_matches_staged(
             assert unrouted == fused * sum(-n % 8 for n in _FUSED_EP_PROMPT_LENS)
             outputs[fused] = _prompt_logprobs(outs)
     _assert_close(outputs[False], outputs[True])
+
+
+class EplbProbe(FusedEpProbe):
+    """Worker extension: where the experts are, and whether every table that is
+    indexed by an expert's label followed them, at the address captured graphs
+    hold."""
+
+    _loaded: list[dict[str, tuple[torch.Tensor, int]]] = []
+
+    def _label_tables(self) -> list[dict[str, torch.Tensor]]:
+        model = self.model_runner.model  # ty: ignore[missing-attribute]
+        return [
+            {
+                "router": m.gate.weight.data,
+                "bias": m.router_bias.data,
+                "norm": m.akr_fused_ep.norm_scale,
+                "router copy": m.akr_experts.routing.weight,
+                "own norm": m.experts.routed_experts.expert_output_norm_scale.data,
+            }
+            for m in model.moe_ffns
+        ]
+
+    def keep_label_tables(self) -> None:
+        EplbProbe._loaded = [
+            {name: (t.clone(), t.data_ptr()) for name, t in tables.items()}
+            for tables in self._label_tables()
+        ]
+
+    def placement(self) -> list[list]:
+        """The expert in each slot, per MoE layer, and the tables that are stale
+        or were replaced."""
+        from amd_kernels.moe.router_sigmoid_bias_top8_e256_h8192.host import (
+            shuffle_weight,
+        )
+
+        model = self.model_runner.model  # ty: ignore[missing-attribute]
+        wrong = []
+        for i, (m, now, loaded) in enumerate(
+            zip(model.moe_ffns, self._label_tables(), EplbProbe._loaded)
+        ):
+            experts = model.slot_experts[i].to(now["router"].device)
+            own = experts[m.akr_experts.offset :][: len(now["own norm"])]
+            expected = {
+                name: loaded[name][0][experts] for name in ("router", "bias", "norm")
+            }
+            expected["router copy"] = shuffle_weight(expected["router"])
+            expected["own norm"] = loaded["norm"][0][own]
+            for name, table in now.items():
+                if not torch.equal(table, expected[name]):
+                    wrong.append(f"layer {i}: {name} is stale")
+                if table.data_ptr() != loaded[name][1]:
+                    wrong.append(f"layer {i}: {name} was replaced")
+        return [[row.tolist() for row in model.slot_experts], wrong]
+
+
+@gfx950_only
+@_spawned_multi_gpu_test(num_gpus=8)
+def test_eplb_moves_experts_under_fused_ep(vllm_runner, tmp_path: Path, monkeypatch):
+    """EPLB moves experts between the GPUs, several times, while fused EP serves
+    prefill: every rank has the same placement, and everything indexed by an
+    expert's label followed. Prompts then score as on a server that never moved
+    one, on fused EP (1029, 8201 tokens) and on the unsharded path (64), and
+    decode steps on the graph captured before the moves continue alike."""
+    import json
+
+    from tests.models.ergo.amd import mono_reference as M
+    from tests.models.utils import check_logprobs_close
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
+    config = M.CONFIG | {"num_hidden_layers": 3, "max_position_embeddings": 16384}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    g = torch.Generator().manual_seed(0)
+    prompts = [
+        TokensPrompt(
+            prompt_token_ids=torch.randint(
+                2, config["vocab_size"], (n,), generator=g
+            ).tolist()
+        )
+        for n in (*_FUSED_EP_PROMPT_LENS, 64)
+    ]
+    score = SamplingParams(
+        max_tokens=1, temperature=0.0, prompt_logprobs=0, detokenize=False
+    )
+    decode = SamplingParams(
+        max_tokens=8, temperature=0.0, logprobs=20, detokenize=False, ignore_eos=True
+    )
+    eplb = dict(
+        enable_eplb=True,
+        eplb_config={
+            "policy": "lpt_2d",
+            "max_moved_experts_per_layer": 4,
+            "window_size": 4,
+            "step_interval": 4,
+            "communicator": "torch_gloo",
+        },
+    )
+    scored, decoded = {}, {}
+    for balanced in (False, True):
+        with vllm_runner(
+            str(tmp_path),
+            tensor_parallel_size=8,
+            enable_expert_parallel=True,
+            load_format=_FUSED_EP_LOAD_FORMAT,
+            worker_extension_cls=f"{__name__}.EplbProbe",
+            skip_tokenizer_init=True,
+            moe_backend="aiter",
+            kernel_config={"amd_kernels": {"ergo_fused_ep_prefill": True}},
+            compilation_config={"cudagraph_capture_sizes": [1]},
+            max_model_len=8320,
+            max_num_batched_tokens=8320,
+            enable_prefix_caching=False,
+            gpu_memory_utilization=0.5,
+            **(eplb if balanced else {}),
+        ) as llm:
+            assert llm.llm.collective_rpc("fused_ep_layers") == [True] * 8
+            if balanced:
+                llm.llm.collective_rpc("keep_label_tables")
+                home = list(range(config["num_experts"]))
+                seen = [[home] for _ in range(config["num_hidden_layers"] - 1)]
+                for _ in range(200):
+                    llm.llm.generate([prompts[0]], score, use_tqdm=False)
+                    ranks = llm.llm.collective_rpc("placement")
+                    assert ranks == [[ranks[0][0], []]] * 8, [r[1] for r in ranks]
+                    for past, row in zip(seen, ranks[0][0], strict=True):
+                        if row != past[-1]:
+                            past.append(row)
+                    if min(map(len, seen)) > 2:
+                        break
+                assert min(map(len, seen)) > 2, "a layer did not move twice"
+                assert all(sorted(past[-1]) == home for past in seen)
+            scored[balanced] = [
+                _prompt_logprobs(llm.llm.generate([p], score)) for p in prompts
+            ]
+            calls = llm.llm.collective_rpc("fused_ep_calls")
+            assert all(n > 0 for n, _ in calls), calls
+            outs = [llm.llm.generate([p], decode)[0].outputs[0] for p in prompts]
+            decoded[balanced] = [(list(o.token_ids), "", o.logprobs) for o in outs]
+    # The unsharded path scores the short prompt a little differently in every
+    # pass, also without EPLB; fused EP repeats its results.
+    for mean_gap, off, on in zip((0.01, 0.01, 0.2), scored[False], scored[True]):
+        _assert_close(off, on, mean_gap=mean_gap)
+    check_logprobs_close(
+        outputs_0_lst=decoded[False],
+        outputs_1_lst=decoded[True],
+        name_0="fixed",
+        name_1="moved",
+    )

@@ -389,8 +389,10 @@ class AmdKernelsConfig:
     and run their MoE as `amd_kernels` fused expert-parallel MoE
     (`moe.relu2_norm_expert_parallel`, BF16 combine) together with replicated
     shared-expert weights, so the MoE block needs no TP all-gather or
-    reduce-scatter. Requires expert parallelism without EPLB, and a BF16 or
-    online-MXFP8 shared expert."""
+    reduce-scatter. Requires expert parallelism and a BF16 or online-MXFP8
+    shared expert. Runs beside EPLB, which then follows the prefill steps' load;
+    with redundant experts, fault tolerance, sleep mode or returned routed
+    experts EPLB runs without this route."""
 
     ergo_fused_ep_shared_mxfp8: bool = False
     """With `ergo_fused_ep_prefill` on MX-capable ROCm hardware (CDNA4+), store

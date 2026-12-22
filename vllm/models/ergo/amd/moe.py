@@ -18,7 +18,7 @@ from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
-from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.eplb.eplb_state import EplbLayerState, EplbState
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import ReLUSquaredActivation
@@ -306,7 +306,15 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         self.eps = config.rms_norm_eps
         parallel_config = vllm_config.parallel_config
         self.is_sequence_parallel = parallel_config.use_sequence_parallel_moe
-        enable_eplb = self.enable_eplb = parallel_config.enable_eplb
+        # EPLB beside fused-EP prefill, without redundant experts: an expert's
+        # label is its slot. The router's rows move with the experts
+        # (`move_expert_labels`), so no route looks a map up, and only the
+        # fused-EP calls' picks are counted (`ErgoModel.count_picks`).
+        self.slot_labels = parallel_config.enable_eplb and plan.fused_ep_min is not None
+        self.picks: torch.Tensor | None = None
+        enable_eplb = self.enable_eplb = (
+            parallel_config.enable_eplb and not self.slot_labels
+        )
         if parallel_config.enable_elastic_ep:
             # A reconfigured experts kernel would drop the per-expert norm hook.
             raise NotImplementedError("Ergo does not support elastic EP yet.")
@@ -508,6 +516,43 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         experts.post_gemm2_hook = self._finalize_routes
         self._prepare_amd_kernels(experts)
 
+    def expert_rows(self) -> list[torch.Tensor]:
+        """What EPLB moves with an expert: the routed experts' tensors as the
+        kernels read them, one row an expert, as int32 words (views of the same
+        storage)."""
+        routed = self.experts.routed_experts
+        qc = routed.quant_method.moe_kernel.fused_experts.quant_config
+        tensors = [
+            routed.w13_weight.data,
+            qc.w1_scale.data,
+            routed.w2_weight.data,
+            qc.w2_scale.data,
+            routed.expert_output_norm_scale.data,
+        ]
+        assert all(t.is_contiguous() for t in tensors)
+        n = self.n_local_physical_experts
+        return [
+            t.view(torch.uint8).view(-1).view(torch.int32).view(n, -1) for t in tensors
+        ]
+
+    def move_expert_labels(self, dst: torch.Tensor, src: torch.Tensor) -> None:
+        """Label `src[i]` becomes label `dst[i]` (global expert slots, int64) in
+        everything a route indexes by label: the router's rows, its bias, the
+        `moe_router` route's own layout of them and the fused-EP norm table. In
+        place, on the current stream: captured graphs hold the addresses."""
+        tables = [self.gate.weight.data, self.router_bias.data]
+        if self.akr_fused_ep is not None:
+            tables.append(self.akr_fused_ep.norm_scale)
+        for t in tables:
+            t.index_copy_(0, dst, t.index_select(0, src))
+        routing = None if self.akr_experts is None else self.akr_experts.routing
+        if routing is not None:
+            # `shuffle_weight`: [16-row fragment, 32-K step, 4, row of it, 8]
+            w = routing.weight
+            rows = w.view(w.shape[0] // 16, w.shape[1] // 32, 4, 16, 8)
+            rows = rows.permute(0, 3, 1, 2, 4)
+            rows[dst // 16, dst % 16] = rows[src // 16, src % 16]
+
     def _prepare_amd_kernels(self, experts) -> None:
         if self.tp_experts or self.is_sequence_parallel:
             return
@@ -562,6 +607,14 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
 
     def release_fused_ep(self) -> None:
         self.akr_fused_ep = self.replicated_shared = None
+
+    def release_slot_labels(self) -> None:
+        """Fused EP was turned off at load: the stock router maps labels to
+        slots and counts, as EPLB does elsewhere; the `moe_experts` route cannot."""
+        self.slot_labels, self.enable_eplb = False, True
+        self.experts.router.eplb_state = EplbLayerState()
+        self.akr_experts, self.overlap_shared = None, False
+        self.release_fused_ep()
 
     @property
     def _expert_slot_map(self) -> torch.Tensor | None:
@@ -698,6 +751,8 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         )
         if (padding := _shard_padding(x.shape[0])) is not None:
             topk_ids = topk_ids.masked_fill(padding.unsqueeze(1), -1)
+        if self.slot_labels:
+            self.picks = topk_ids
         routed = self.akr_fused_ep(x, topk_weights, topk_ids, self.eps)
         return routed, self.replicated_shared(x, self.shared_act_fn)
 
