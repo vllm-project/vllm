@@ -239,7 +239,8 @@ class Base(
         if self.model_config.uses_mrope:
             # CUDA graphs replay their capture-time input addresses, see `forward`
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            mrope_positions = torch.zeros(3 * max_tokens, dtype=torch.long)
+            num_dims = self.model_config.mrope_num_dims
+            mrope_positions = torch.zeros(num_dims * max_tokens, dtype=torch.long)
             self.register_buffer("mrope_positions", mrope_positions, persistent=False)
 
         self._patch_config()
@@ -293,7 +294,7 @@ class Base(
                     self.model,
                     layers[self.start_layer],
                     hidden_size,
-                    self.model_config.uses_mrope,
+                    self.model_config.mrope_num_dims,
                 )
             if mutates:
                 max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
@@ -420,7 +421,7 @@ class Base(
         dynamic_arg_dims.update(
             input_ids=1,  # shape: [1, seq_len]
             inputs_embeds=1,  # shape: [1, seq_len, hidden_size]
-            position_ids=-1,  # shape: [1, seq_len] or [3, 1, seq_len] for mrope
+            position_ids=-1,  # shape: [1, seq_len] or [dims, 1, seq_len] for mrope
         )
         self._decorate_cls_for_torch_compile(
             cls=decoder_cls,
@@ -1021,9 +1022,9 @@ class Base(
             # [seq_len] -> [1, seq_len]
             positions = positions[None, ...]
         elif self.model_config.uses_mrope:
-            # [3, seq_len] -> [3, 1, seq_len], contiguous and at a fixed address
-            mrope_positions = self.mrope_positions[: positions.numel()].view(3, 1, -1)
-            positions = mrope_positions.copy_(positions[:, None])
+            # [dims, seq_len] -> [dims, 1, seq_len], contiguous and at a fixed address
+            buffer = self.mrope_positions[: positions.numel()]
+            positions = buffer.view(len(positions), 1, -1).copy_(positions[:, None])
 
         # Transformers models expect either input_ids or inputs_embeds, but not both
         if input_ids is not None and inputs_embeds is not None:
