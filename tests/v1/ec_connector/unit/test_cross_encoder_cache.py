@@ -278,6 +278,10 @@ def test_demand_read_preserves_reservations_until_completion(
     entered, finish = threading.Event(), threading.Event()
 
     class DelayedStore(MemoryStore):
+        def batch_is_exist(self, keys):
+            # Keep testing GET miss/unsafe completion after a positive lookup.
+            return [1] * len(keys)
+
         def batch_get_into(self, keys, pointers, sizes):
             entered.set()
             assert finish.wait(5)
@@ -351,6 +355,80 @@ def test_demand_read_preserves_reservations_until_completion(
         else:
             loader.shutdown()
             client.close()
+
+
+@pytest.mark.parametrize("outcome", ["hit", "miss", "evicted", "lookup-error"])
+def test_demand_lookup_is_synchronous_and_skips_missing_get(
+    store_admission_scheduler, outcome
+):
+    """Lookup miss refunds in this feedback step without allocating a GET slab."""
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (  # noqa: E501
+        StoreLoadWorker,
+    )
+    from vllm.v1.outputs import ECConnectorOutput
+
+    class LookupStore(MemoryStore):
+        def __init__(self):
+            super().__init__()
+            self.lookup_threads = []
+
+        def batch_is_exist(self, keys):
+            self.lookup_threads.append(threading.get_ident())
+            if outcome == "lookup-error":
+                raise OSError("lookup unavailable")
+            states = super().batch_is_exist(keys)
+            if outcome == "evicted":
+                self.objects.clear()
+            return states
+
+    native = LookupStore()
+    client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=80)
+    loader = StoreLoadWorker(client, KEY)
+    scheduler, manager = store_admission_scheduler
+    request = _store_request("R", {"a": SPEC})
+    value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    try:
+        if outcome in {"hit", "evicted"}:
+            client.put_tensor(make_embedding_key(KEY, "a"), value)
+        assert not scheduler.ensure_cache_available(request, 0)
+        assert manager.num_free_slots == 14
+        loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
+        for load_id, spec in loads.items():
+            loader.submit(load_id, spec, "cpu")
+        assert native.lookup_threads == [threading.get_ident()]
+        cache = {}
+        deadline = time.monotonic() + 5
+        while True:
+            results, copied = loader.progress(cache, "cpu", lambda *args: None)
+            if results or copied:
+                break
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+        scheduler.update_connector_output(
+            ECConnectorOutput(
+                ec_connector_worker_meta=ECMooncakeWorkerMetadata(
+                    store_read_results=results, store_copy_done=copied
+                )
+            )
+        )
+        if outcome == "hit":
+            assert torch.equal(cache["a"], value)
+            assert manager.num_free_slots == 14
+        else:
+            assert not cache
+            assert manager.num_free_slots == 16
+        assert native.read_keys == (
+            [make_embedding_key(KEY, "a")] if outcome in {"hit", "evicted"} else []
+        )
+        if outcome in {"miss", "lookup-error"}:
+            assert not native.registered
+        assert scheduler.ensure_cache_available(request, 0)
+        scheduler.request_finished(request)
+        manager.free(request)
+        assert manager.num_freeable_slots == 16
+    finally:
+        loader.shutdown()
+        client.close()
 
 
 @pytest.mark.parametrize(

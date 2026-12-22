@@ -398,8 +398,14 @@ class StoreLoadWorker:
             ):
                 raise ValueError("Overlapping Store receive ranges")
         try:
-            self._client.prepare_read_buffer(torch.device(device))
+            hit = self._client.exists(
+                make_embedding_key(self._namespace, spec.identifier)
+            )
+            if hit:
+                self._client.prepare_read_buffer(torch.device(device))
         except (EmbeddingStoreOperationError, OSError):
+            hit = False
+        if not hit:
             rejected: Future[bool] = Future()
             rejected.set_result(False)
             self._reads[load_id] = spec, rejected
