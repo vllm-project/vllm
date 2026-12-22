@@ -416,6 +416,68 @@ def test_cpu_fused_moe_int8(
     torch.testing.assert_close(output, ref_output, atol=atol, rtol=rtol)
 
 
+@pytest.mark.parametrize(
+    ("isa", "use_int8"),
+    [(isa, False) for isa in ISA]
+    + [(isa, True) for isa in ISA if isa in ("neon", "vsx")],
+)
+def test_cpu_fused_moe_large_expert_weight_offset(isa: str, use_int8: bool):
+    """Verify that expert weight offsets exceeding INT32_MAX are handled correctly."""
+    # With DeepSeek-V3 dimensions, both w13 and w2 offsets for the last
+    # expert exceed INT32_MAX.
+    expert_num, hidden_size, intermediate_size = 256, 7168, 2048
+    dtype = torch.int8 if use_int8 else torch.bfloat16
+
+    # Initialize only the routed expert to avoid touching the other experts'
+    # memory pages. Constant weights are invariant under prepacking.
+    w13 = torch.empty((expert_num, 2 * intermediate_size, hidden_size), dtype=dtype)
+    w2 = torch.empty((expert_num, hidden_size, intermediate_size), dtype=dtype)
+    w13[-1].fill_(1 if use_int8 else 1 / hidden_size)
+    w2[-1].fill_(1 if use_int8 else 1 / intermediate_size)
+
+    scales = ()
+    ref_fn, kernel = ref_fused_moe, cpu_fused_moe
+    if use_int8:
+        scales = (
+            torch.full(w13.shape[:2], 1 / hidden_size),
+            torch.full(w2.shape[:2], 1 / intermediate_size),
+        )
+        ref_fn, kernel = ref_fused_moe_int8, cpu_fused_moe_int8
+
+    input = torch.ones((1, hidden_size), dtype=torch.bfloat16)
+    topk_weights = torch.ones((1, 1))
+    topk_ids = torch.full((1, 1), expert_num - 1, dtype=torch.int32)
+    act = MoEActivation.SILU
+
+    ref_output = ref_fn(
+        input,
+        w13[-1:],
+        w2[-1:],
+        *(s[-1:] for s in scales),
+        None,
+        None,
+        topk_weights,
+        torch.zeros_like(topk_ids),
+        act,
+    )
+
+    output = torch.empty_like(input)
+    kernel(
+        output,
+        input,
+        w13,
+        w2,
+        *scales,
+        None,
+        None,
+        topk_weights,
+        topk_ids,
+        act.value,
+        isa,
+    )
+    torch.testing.assert_close(output, ref_output, atol=2e-2, rtol=2e-2)
+
+
 # moe_intermediate_size not a multiple of 32, e.g. what tensor-parallel
 # sharding of moe_intermediate_size=704 at tp=4 produces (704 // 4 == 176).
 UNALIGNED_INTERMEDIATE_DIM = 176
