@@ -332,11 +332,7 @@ def test_mla_layers_select_backends_by_their_own_dims(dist_init, default_vllm_co
         patch.object(
             current_platform, "get_attn_backend_cls", return_value=backend
         ) as select,
-        patch.object(
-            mla_attention,
-            "get_mla_prefill_backend",
-            wraps=mla_attention.get_mla_prefill_backend,
-        ) as select_prefill,
+        patch.object(mla_attention, "get_mla_prefill_backend") as select_prefill,
     ):
         for i, (nope, mla_dims) in enumerate(
             [(64, None), (192, None), (128, _mla_dims(64))]
