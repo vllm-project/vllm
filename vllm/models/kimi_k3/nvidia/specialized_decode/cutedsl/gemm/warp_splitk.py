@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Adapted from FlashInfer 0.7.3.dev20261030 (Apache-2.0):
+# Adapted from FlashInfer 0.7.3.dev20261030 (Apache-2.0), with the synchronization
+# fixes of flashinfer-ai/flashinfer#8081:
 # flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py
 """FlashInfer's cp.async-pipelined BF16 GEMM for M <= 32 whose four compute warps hold
-split-K partials (warp split-K), kernel unchanged; the autotune heuristics are dropped
-for per-shape tactics chosen by `decode.py` and compiled before capture.
+split-K partials (warp split-K); the autotune heuristics are dropped for per-shape
+tactics chosen by `decode.py` and compiled before capture.
 
 The weight streams through two cp.async loader warps with an L2 evict_first hint
 (one tile is issued before the PDL wait), the activations through one or two loader
@@ -127,6 +128,21 @@ def _cp_async_16_with_policy(dst, src, policy, *, loc=None, ip=None):
         ],
         "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
         "r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _cp_async_wait_all(*, loc=None, ip=None):
+    """Wait for this thread's cp.async copies: the PTX ISA does not define a thread
+    exiting with copies in flight."""
+    llvm.inline_asm(
+        None,
+        [],
+        "cp.async.wait_all;",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -359,7 +375,10 @@ class CpAsyncWarpSplitKKernel:
             if lane_idx < self.stages:
                 cute.arch.mbarrier_init(bar_full + lane_idx, self.load_threads)
                 if const_expr(reuse_stages):
-                    cute.arch.mbarrier_init(bar_empty + lane_idx, _COMPUTE_WARPS)
+                    # Every compute lane releases the stage it read.
+                    cute.arch.mbarrier_init(
+                        bar_empty + lane_idx, _COMPUTE_WARPS * cute.arch.WARP_SIZE
+                    )
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
@@ -388,6 +407,7 @@ class CpAsyncWarpSplitKKernel:
                 prims.cp_async_mbarrier_arrive((bar_full + stage).llvm_ptr, noinc=True)
                 if stage == self.stages - 1:
                     empty_phase = empty_phase ^ 1
+            _cp_async_wait_all()
         elif warp_idx < self.compute_warp_base:
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
@@ -425,6 +445,7 @@ class CpAsyncWarpSplitKKernel:
             if const_expr(self.use_pdl):
                 # This grid-level hint is idempotent across B-loader warps.
                 cute.arch.griddepcontrol_launch_dependents()
+            _cp_async_wait_all()
         else:
             if const_expr(self.has_bias):
                 # Each reduce lane owns one output feature (32 % output_tile == 0).
@@ -530,8 +551,9 @@ class CpAsyncWarpSplitKKernel:
                                     )
                                 )
                 if const_expr(reuse_stages):
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(bar_empty + stage)
+                    # An arrive orders only its own thread's reads before the
+                    # loaders' next cp.async into the stage, so every lane arrives.
+                    cute.arch.mbarrier_arrive(bar_empty + stage)
                 if stage == self.stages - 1:
                     full_phase = full_phase ^ 1
             for value in cutlass.range_constexpr(values_per_lane):
@@ -568,6 +590,11 @@ class CpAsyncWarpSplitKKernel:
                     total = total + bias_value
                 final_acc[value] = total
 
+            if const_expr(self.use_pdl):
+                # The loaders' wait reaches this warp only through asynchronous
+                # mbarrier arrives, which do not order its stores after the
+                # prerequisite grids. Those have completed, so this returns at once.
+                cute.arch.griddepcontrol_wait()
             output_base = output_tile_idx * self.output_tile
             token_base = token_tile_idx * self.token_tile
             for value in cutlass.range_constexpr(values_per_lane):
