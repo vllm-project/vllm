@@ -13,6 +13,8 @@ from ...utils import build_model_context
     ("options", "expected_tokens"),
     [
         ({}, 1536),
+        ({"width": 64}, 1536),
+        ({"height": 64}, 1536),
         ({"width": 1023, "height": 1536}, 1536),
         ({"width": 1248, "height": 1248}, 1521),
     ],
