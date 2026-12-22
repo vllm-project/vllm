@@ -570,6 +570,9 @@ class ParallelConfig:
     at platform/topology boundaries such as NVML, NIC affinity, P2P
     checks, and final CUDA device selection when needed. When None,
     logical IDs map to visible device IDs in order."""
+    assigned_visible_device_ids: list[int] | None = None
+    """Visible device ordinal of each entry in `assigned_physical_gpu_ids`, or
+    None if unknown. MIG devices can share a physical ID, but not an ordinal."""
 
     distributed_timeout_seconds: int | None = None
     """Timeout in seconds for distributed operations (e.g., init_process_group).
@@ -1284,6 +1287,7 @@ class ParallelConfig:
             "numa_bind_nodes",
             "numa_bind_cpus",
             "assigned_physical_gpu_ids",
+            "assigned_visible_device_ids",
         }
 
         return get_compile_factors(self, ignored_factors)
