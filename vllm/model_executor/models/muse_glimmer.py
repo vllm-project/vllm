@@ -185,9 +185,23 @@ class MuseGlimmerVideoPixelInputs(TensorSchema):
 
 class MuseGlimmerMultiModalDataParser(Qwen2VLMultiModalDataParser):
     embedding_fields = {
-        "image": Qwen2VLMultiModalDataParser.embedding_fields["image"],
-        "video": Qwen2VLMultiModalDataParser.embedding_fields["video"],
+        "image": {"image_grid_thw": "metadata"},
+        "video": {"video_grid_thw": "metadata"},
     }
+
+    def parse_mm_data(self, mm_data: MultiModalDataDict) -> MultiModalDataItems:
+        mm_items = super().parse_mm_data(mm_data)
+        for modality, items in mm_items.items():
+            data = items.get_passthrough_data()
+            if not data:
+                continue
+
+            fields = self.placeholder_metadata_fields(modality)
+            if not self.allow_missing_mm_embeddings or data.keys() != fields:
+                raise ValueError(
+                    f"Muse Glimmer expects only {sorted(fields)} on the EC consumer"
+                )
+        return mm_items
 
 
 class MuseGlimmerProcessingInfo(BaseProcessingInfo):
