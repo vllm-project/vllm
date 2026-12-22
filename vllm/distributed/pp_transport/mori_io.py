@@ -85,6 +85,7 @@ class _DeviceJobThread:
 
     def __init__(self, name: str, device: int) -> None:
         self.jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self.name = name
         self.device = device
         threading.Thread(target=self._run, name=name, daemon=True).start()
 
@@ -100,6 +101,9 @@ class _DeviceJobThread:
             try:
                 future.set_result(fn(*args))
             except BaseException as e:
+                # The model's thread sees this only when it next waits on the
+                # future, or as a recv timeout on the next stage.
+                logger.exception("MoRI-IO PP %s job failed", self.name)
                 future.set_exception(e)
 
 
