@@ -353,10 +353,11 @@ class SnapshotLayout:
             window = out if len(self.state_groups) == 1 else []
             for i in range(end - 1, start - 1, -1):
                 key = make_block_hash_with_group_id(self.key(hashes, (i + 1) * bs), gid)
-                block = table[i]
-                if block.block_hash is None:
+                local = table[i]
+                block: KVCacheBlock | None = local
+                if local.block_hash is None:
                     block = self.held_block(key)
-                elif block.block_hash != key:
+                elif local.block_hash != key:
                     block = None
                 if block is None:
                     reach = self.window_reach[gid]
