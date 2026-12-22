@@ -10,13 +10,17 @@ from torch import fx, nn
 
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
-from vllm.model_executor.models.transformers.fusers.base import StackedFuser
+from vllm.model_executor.models.transformers.fusers.base import (
+    StackedFuser,
+    shard_merged,
+)
 from vllm.model_executor.models.transformers.fx_utils import (
     block_chain,
     compile_forward,
     is_linear,
     recover_forward,
 )
+from vllm.model_executor.models.transformers.utils import Style
 from vllm.model_executor.models.utils import ShardId, maybe_prefix
 
 if TYPE_CHECKING:
@@ -42,6 +46,11 @@ class MergedColumnParallelFuser(StackedFuser):
     @property
     def shards(self) -> list[tuple[str, ShardId]]:
         return [(name, index) for index, name in enumerate(self.linear_names)]
+
+    @property
+    def closing_name(self) -> str | None:
+        """The projection consuming the merged one, made rowwise if detected."""
+        return None
 
     @staticmethod
     def _names(group: list[fx.Node]) -> tuple[str, ...] | None:
@@ -122,7 +131,12 @@ class MergedColumnParallelFuser(StackedFuser):
         )
 
     def update_attrs(
-        self, module: nn.Module, prefix: str, vllm_config: "VllmConfig"
+        self,
+        module: nn.Module,
+        prefix: str,
+        vllm_config: "VllmConfig",
+        *,
+        tp_plan: dict[str, Style] | None = None,
     ) -> None:
         """Replace the module's parallel linears with one merged projection."""
         linear_modules = [module.get_submodule(name) for name in self.linear_names]
@@ -133,6 +147,9 @@ class MergedColumnParallelFuser(StackedFuser):
             quant_config=vllm_config.quant_config,
             prefix=maybe_prefix(prefix, self.merged_name),
             return_bias=False,
+            disable_tp=not shard_merged(
+                prefix, self.linear_names, self.closing_name, tp_plan
+            ),
         )
         setattr(module, self.merged_name, merged)
         for name in self.linear_names:

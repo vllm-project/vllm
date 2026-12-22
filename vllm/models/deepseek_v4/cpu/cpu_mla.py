@@ -72,7 +72,7 @@ class DeepseekV4CPUIndexerMetadataBuilder(DeepseekV32IndexerMetadataBuilder):
     need: the flat-gather workspace size and the dense M*N logits tensor
     those kernels allocate for a chunk. The CPU indexer
     (`sparse_attn_indexer_cpu`) allocates neither -- it reads the paged
-    K-cache directly via `fp8_paged_mqa_logits_cpu`/
+    K-cache directly via `paged_mqa_logits_cpu`/
     `topk_transform_512_cpu`, with no chunk-splitting of its own.
     With chunked prefill now enabled for this model on CPU (see
     `CpuPlatform.check_and_update_config`'s `amx_mla_or_dsv4_enabled`),
