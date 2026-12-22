@@ -8,11 +8,13 @@ import torch
 
 from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.config import CUDAGraphMode
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadataBuilder
 from vllm.v1.attention.backends.triton_attn_diffkv import (
     TritonAttentionDiffKVMetadataBuilder,
 )
+from vllm.v1.attention.backends.triton_attn_tuning import get_split_kv_segments
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 
@@ -248,3 +250,144 @@ def test_whisper_block_pooling_preserves_expanded_slot_mapping():
     assert torch.equal(
         metadata.slot_mapping, torch.tensor([8, 9, 10, 11, -1, -1, -1, -1])
     )
+
+
+class _RDNAAttentionLayer(AttentionLayerBase):
+    """The attributes the TRITON_ATTN builder reads from an attention layer."""
+
+    def __init__(self, num_heads: int, sliding_window: int | None, sinks=None):
+        self.impl = SimpleNamespace(num_heads=num_heads, sinks=sinks)
+        self.sliding_window = sliding_window
+
+    def get_attn_backend(self):
+        raise NotImplementedError
+
+    def get_kv_cache_config(self, vllm_config):
+        raise NotImplementedError
+
+
+def _rdna_builder(
+    monkeypatch,
+    arch: str,
+    num_heads: int,
+    num_kv_heads: int,
+    sliding_window: int = 0,
+    num_speculative_tokens: int | None = None,
+    capture_sizes: list[int] | None = None,
+    layers: list[_RDNAAttentionLayer] | None = None,
+) -> TritonAttentionMetadataBuilder:
+    if layers is None:
+        layers = [_RDNAAttentionLayer(num_heads, sliding_window or None)]
+    named_layers = {f"layer.{i}": layer for i, layer in enumerate(layers)}
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: None)
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1201", lambda: arch == "gfx1201")
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx1100", lambda: arch == "gfx1100")
+    monkeypatch.setattr(current_platform, "num_compute_units", lambda device_id=0: 64)
+    speculative_config = None
+    if num_speculative_tokens is not None:
+        speculative_config = SimpleNamespace(
+            num_speculative_tokens=num_speculative_tokens,
+            speculator_config=SimpleNamespace(parallel_drafting=False),
+        )
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            get_num_attention_heads=lambda _: num_heads,
+            get_num_kv_heads=lambda _: num_kv_heads,
+            get_head_size=lambda: 64,
+            rswa_window=None,
+        ),
+        parallel_config=None,
+        scheduler_config=SimpleNamespace(max_num_seqs=128),
+        speculative_config=speculative_config,
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=(
+                CUDAGraphMode.FULL_AND_PIECEWISE
+                if capture_sizes
+                else CUDAGraphMode.NONE
+            ),
+            cudagraph_capture_sizes=capture_sizes,
+            static_forward_context=named_layers,
+        ),
+    )
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=num_kv_heads, head_size=64, dtype=torch.bfloat16
+    )
+    return TritonAttentionMetadataBuilder(spec, list(named_layers), config, "cpu")
+
+
+requires_rocm_platform = pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="Importing vllm.platforms.rocm requires a CUDA or ROCm torch build.",
+)
+
+
+@requires_rocm_platform
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1100"])
+@pytest.mark.parametrize("num_kv_heads", [1, 8])
+@pytest.mark.parametrize("sliding_window", [0, 1024])
+@pytest.mark.parametrize("num_speculative_tokens", [None, 3])
+def test_split_kv_scratch_holds_every_tuned_batch(
+    monkeypatch, arch, num_kv_heads, sliding_window, num_speculative_tokens
+):
+    builder = _rdna_builder(
+        monkeypatch,
+        arch,
+        4 * num_kv_heads,
+        num_kv_heads,
+        sliding_window,
+        num_speculative_tokens,
+    )
+    kinds = [("decode", builder.seq_threshold_3D_decode, 1)]
+    if num_speculative_tokens is not None:
+        kinds.append(("spec_decode", builder.seq_threshold_3D_spec_decode, 4))
+    for kind, threshold, query_len in kinds:
+        for num_seqs in range(1, threshold + 1):
+            batch = BatchSpec(
+                seq_lens=[256] * num_seqs, query_lens=[query_len] * num_seqs
+            )
+            metadata = builder.build(0, create_common_attn_metadata(batch, 16, "cpu"))
+            segments = get_split_kv_segments(
+                builder.tuned_device, builder.layer_shape, kind, num_seqs
+            )
+            assert metadata.num_par_softmax_segments == segments
+            assert metadata.softmax_segm_output.shape[2] == segments
+            assert metadata.softmax_segm_max.shape[0] >= num_seqs * query_len
+
+
+@requires_rocm_platform
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1100"])
+@pytest.mark.parametrize("num_kv_heads", [1, 3, 8])
+@pytest.mark.parametrize("sliding_window", [0, 1024])
+def test_split_kv_threshold_is_a_cudagraph_capture_size(
+    monkeypatch, arch, num_kv_heads, sliding_window
+):
+    """Otherwise a batch and the larger graph it replays could differ in 2D/3D."""
+    capture_sizes = [1, 2, 4] + list(range(8, 129, 8))
+    builder = _rdna_builder(
+        monkeypatch,
+        arch,
+        4 * num_kv_heads,
+        num_kv_heads,
+        sliding_window,
+        capture_sizes=capture_sizes,
+    )
+    assert builder.seq_threshold_3D_decode in [0, *capture_sizes]
+
+
+@requires_rocm_platform
+@pytest.mark.parametrize("arch", ["gfx1201", "gfx1100"])
+@pytest.mark.parametrize(
+    "other_layer,tuned",
+    [
+        ({"sliding_window": None, "sinks": torch.ones(4)}, True),
+        # Only possible when the hybrid KV cache manager is disabled.
+        ({"sliding_window": 4096}, False),
+    ],
+)
+def test_split_kv_tuning_of_mixed_layer_groups(monkeypatch, arch, other_layer, tuned):
+    """A group is tuned unless its layers have different sliding windows."""
+    layers = [_RDNAAttentionLayer(4, None), _RDNAAttentionLayer(4, **other_layer)]
+    builder = _rdna_builder(monkeypatch, arch, 4, 1, layers=layers)
+    assert builder.split_kv_decode == tuned

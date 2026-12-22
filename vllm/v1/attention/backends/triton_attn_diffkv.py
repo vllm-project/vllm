@@ -39,6 +39,10 @@ class TritonAttentionDiffKVMetadataBuilder(TritonAttentionMetadataBuilder):
     re-allocate with `next_power_of_2(head_size_v)` instead.
     """
 
+    def _use_split_kv_tuning(self) -> bool:
+        # The DiffKV launcher has no tuning.
+        return False
+
     def __init__(
         self,
         kv_cache_spec: AttentionSpec,
