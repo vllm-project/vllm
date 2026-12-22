@@ -12,4 +12,16 @@ deny = [
     { name = "s2n-tls-sys" },
     { name = "boring" },
     { name = "boring-sys" },
+    # Crypto primitives
+    # Use OpenSSL, so that its provider policy (e.g. FIPS) covers them.
+    { name = "sha2", wrappers = ["async-openai"] }, # dev-dependency only
+    { name = "hmac", wrappers = ["async-openai"] }, # dev-dependency only
+    { name = "md5" },
+    # The default multimodal hasher. Do not use it elsewhere.
+    { name = "blake3", wrappers = ["llm-multimodal"] },
+    # Trait crates that cover the other RustCrypto implementations.
+    { name = "digest", wrappers = ["sha2", "hmac"] },
+    { name = "aead" },
+    { name = "cipher" },
+    { name = "signature" },
 ]
