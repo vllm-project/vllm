@@ -262,6 +262,8 @@ struct ResolvedMultimodalSpec {
     /// differs from the per-modality default (e.g. `"patches"` for
     /// DeepSeek-V4.1 images).
     encoder_input_key: Option<String>,
+    /// Metadata sent under another key than the processor's, on the CPU.
+    renamed_metadata: HashMap<String, String>,
 }
 
 impl ResolvedMultimodalSpec {
@@ -272,6 +274,7 @@ impl ResolvedMultimodalSpec {
             field_layouts: raw.encoder_field_layouts_for(modality),
             keep_on_cpu_keys: raw.keep_on_cpu_keys_for(modality).into_iter().collect(),
             encoder_input_key: raw.encoder_input_key_for(modality),
+            renamed_metadata: HashMap::new(),
         }
     }
 
@@ -845,7 +848,10 @@ impl MultimodalModelInfo {
                         Modality::Video,
                     )?
                     .map(|processor| VisionModalitySupport {
-                        spec: ResolvedMultimodalSpec::new(raw_spec, Modality::Video),
+                        spec: ResolvedMultimodalSpec {
+                            renamed_metadata: registry.renamed_video_metadata(&context.metadata()),
+                            ..ResolvedMultimodalSpec::new(raw_spec, Modality::Video)
+                        },
                         placeholder,
                         processor,
                         config: video_preprocessor_config,
