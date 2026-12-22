@@ -61,17 +61,17 @@ class SparseExpertPrefetch:
         num_experts: int,
         device: torch.device,
         layer: int,
-        owners: dict[int, torch.Tensor],
+        owners: dict[torch.Tensor, torch.Tensor],
     ) -> None:
         self.layer = layer
         self.owners = owners
         self.predicted = torch.zeros(num_experts, dtype=torch.bool, device=device)
         self.previous = torch.zeros_like(self.predicted)
-        self.views: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self.views: dict[torch.Tensor, torch.Tensor] = {}
 
-    def stage(self, name: str, slot: torch.Tensor, host: torch.Tensor) -> None:
+    def stage(self, slot: torch.Tensor, host: torch.Tensor) -> None:
         """Stage predictions on the copy stream after the last reader finishes."""
-        if name not in self.views:
+        if slot not in self.views:
             if not (
                 host.dtype == torch.uint8
                 and host.ndim == 3
@@ -81,24 +81,24 @@ class SparseExpertPrefetch:
                 and host[0].numel() % _CHUNK == 0
                 and host.is_pinned()
             ):
-                if id(slot) in self.owners:
-                    self.owners[id(slot)].fill_(-1)
+                if slot in self.owners:
+                    self.owners[slot].fill_(-1)
                 slot.copy_(host, non_blocking=True)
                 return
-            view = current_platform.get_accelerator_view_from_cpu_tensor(host)
-            # The static pool hands every user of this weight slot the same
-            # Tensor. Each row retains its last writer until overwritten.
-            if id(slot) not in self.owners:
-                self.owners[id(slot)] = torch.full_like(
+            self.views[slot] = current_platform.get_accelerator_view_from_cpu_tensor(
+                host
+            )
+            # Layers sharing a slot receive the same tensor from the buffer pool.
+            if slot not in self.owners:
+                self.owners[slot] = torch.full_like(
                     self.predicted, -1, dtype=torch.int32
                 )
-            self.views[name] = slot, view, self.owners[id(slot)]
             logger.info_once(
                 "Selective prefetch of packed expert rows enabled",
                 scope="global",
             )
-        dst, view, owner = self.views[name]
-        _copy(dst, view, self.predicted & (owner != self.layer))
+        owner = self.owners[slot]
+        _copy(slot, self.views[slot], self.predicted & (owner != self.layer))
         owner.masked_fill_(self.predicted, self.layer)
 
     def ensure(self, ids: torch.Tensor) -> None:
@@ -109,7 +109,8 @@ class SparseExpertPrefetch:
         hits = self.predicted.new_zeros(self.predicted.numel() + 1)
         hits.scatter_(0, ids.reshape(-1).long() + 1, True)
         active = hits[1:]
-        for slot, view, owner in self.views.values():
+        for slot, view in self.views.items():
+            owner = self.owners[slot]
             # The copy stream already tagged every predicted row that it
             # loaded. Also reuse older rows untouched by intervening layers.
             _copy(slot, view, active, owner == self.layer)

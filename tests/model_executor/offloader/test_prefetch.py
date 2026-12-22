@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skip_global_cleanup
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_custom_prefetch_only_affects_its_layer() -> None:
-    def negate(name: str, dst: torch.Tensor, src: torch.Tensor) -> None:
+    def negate(dst: torch.Tensor, src: torch.Tensor) -> None:
         dst.copy_(src, non_blocking=True).neg_()
 
     offloader = PrefetchOffloader(1, 1, 2)

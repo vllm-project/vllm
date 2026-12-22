@@ -25,7 +25,7 @@ from vllm.utils.torch_utils import get_dtype_size
 
 logger = init_logger(__name__)
 
-WeightStager = Callable[[str, torch.Tensor, torch.Tensor], None]
+WeightStager = Callable[[torch.Tensor, torch.Tensor], None]
 
 
 @dataclass(slots=True)
@@ -235,10 +235,9 @@ class PrefetchOffloader(BaseOffloader):
         return [(entry.module, entry.device) for entry in self.module_offloaders]
 
     def register_weight_stager(self, index: int, callback: WeightStager) -> None:
-        """Override the copy for an index in offloaded_modules() before post_init().
+        """Call callback(gpu_buffer, cpu_weight) on the copy stream for this layer.
 
-        The callback receives (name, GPU slot, CPU weight) on the copy stream.
-        A partial copy must be completed by the model before use.
+        Register before post_init(). The model must finish partial copies before use.
         """
         self.module_offloaders[index].stage_weight = callback
 
@@ -576,7 +575,7 @@ class _ModuleOffloader:
                     "event-based fork synchronization."
                 )
                 if self.stage_weight is not None:
-                    self.stage_weight(name, gpu_buffer, cpu_storage)
+                    self.stage_weight(gpu_buffer, cpu_storage)
                 else:
                     gpu_buffer.copy_(cpu_storage, non_blocking=True)
 

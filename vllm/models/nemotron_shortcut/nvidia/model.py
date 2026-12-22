@@ -737,12 +737,12 @@ def _configure_sparse_prefetch(vllm_config: VllmConfig) -> None:
 
     from .moe.prefetch import SparseExpertPrefetch
 
-    owners: dict[int, torch.Tensor] = {}
+    owners: dict[torch.Tensor, torch.Tensor] = {}
     for index, (module, device) in enumerate(selected):
         moe = module.moe
-        plan = SparseExpertPrefetch(moe.n_routed_experts, device, index, owners)
-        offloader.register_weight_stager(index, plan.stage)
-        moe.runner.ensure_prefetched = plan.ensure
+        prefetch = SparseExpertPrefetch(moe.n_routed_experts, device, index, owners)
+        offloader.register_weight_stager(index, prefetch.stage)
+        moe.runner.prefetch = prefetch
 
 
 ALL_LAYER_TYPES = {
