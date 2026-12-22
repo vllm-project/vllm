@@ -8,7 +8,10 @@ from typing import Any, ClassVar, Generic, Self, TypeVar
 import torch
 
 from vllm.config.kernel import LinearBackend
-from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    QuantKey,
+    ScaleLayout,
+)
 
 
 # TODO: extend similarly to oracle/base.py on MOE side, to remove code duplication in
@@ -170,6 +173,11 @@ class LinearKernel(ABC, Generic[_LinearConfigT]):
     def input_quant_key(self) -> QuantKey | None:
         """The activation quant key the kernel accepts pre-quantized (via
         `as_quantized_activation`), or None if it quantizes its own input."""
+        return None
+
+    def input_scale_layout(self) -> ScaleLayout | None:
+        """The block-scale layout of the pre-quantized input it accepts, or
+        None for the platform convention."""
         return None
 
     @abstractmethod
