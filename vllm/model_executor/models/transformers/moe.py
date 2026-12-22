@@ -205,12 +205,12 @@ def _fusable_shared_expert(
     return gate.weight.shape[0] == intermediate_size * num_shared_experts
 
 
-def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str, Any]:
-    """`FusedMoE` kwargs read from Transformers `experts`: the activation of their
-    `act_fn`, on the gate if they have one (plus the checkpoint names of a lone
-    `up_proj` if not). Of an overridden `_apply_gate`, the softcaps are read from the
-    config, as Transformers' own `FP8Experts` reads them, and the clamp and SwiGLU-OAI
-    parameters from the experts."""
+def experts_moe_kwargs(
+    experts: nn.Module, text_config: PreTrainedConfig
+) -> dict[str, Any]:
+    """`FusedMoE` kwargs for the activation of Transformers `experts`, and the
+    checkpoint names of non-gated ones. Reads the parameters of an overridden
+    `_apply_gate`, not its code."""
     if not getattr(experts, "is_concatenated", True):
         return dict(activation="swigluoai")  # gpt-oss interleaves gate and up
     expert = experts[0] if isinstance(experts, nn.ModuleList) else experts
@@ -229,11 +229,12 @@ def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str
         getattr(type(experts), "_apply_gate", _default_apply_gate)
         is not _default_apply_gate
     ):
-        if (softcap := getattr(config, "mlp_gate_softcap", None)) is not None:
+        # From the config, as in `FP8Experts`: the module differs between versions
+        if (softcap := getattr(text_config, "mlp_gate_softcap", None)) is not None:
             return dict(
                 activation="situ",
                 activation_situ_beta=softcap,
-                activation_situ_linear_beta=config.mlp_up_softcap,
+                activation_situ_linear_beta=text_config.mlp_up_softcap,
             )
         limit = getattr_iter(experts, ("limit", "swiglu_limit"), None)
         alpha = getattr_iter(experts, ("swiglu_alpha", "alpha"), None)
@@ -244,7 +245,7 @@ def experts_moe_kwargs(experts: nn.Module, config: PreTrainedConfig) -> dict[str
                 swiglu_alpha=alpha,
                 swiglu_beta=1.0,
             )
-        after_act = getattr(config, "limit_after_act", False)
+        after_act = getattr(text_config, "limit_after_act", False)
         if limit is None:
             # Without these parameters, it has to compute what the default gate does
             probe = torch.linspace(-50, 50, 32, dtype=torch.float32, device="cpu")

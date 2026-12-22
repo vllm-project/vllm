@@ -54,8 +54,7 @@ ACT_AND_MUL_NAMES = frozenset(_ACTIVATION_AND_MUL_REGISTRY.keys())
 
 
 def get_act_names(act: nn.Module | Callable) -> list[str]:
-    """Transformers names of the activation `act` (a module, or a function such
-    as `F.silu`)."""
+    """Transformers names of `act`, a module or a function such as `F.silu`."""
     # nn.GELU is not in ACT2CLS, but could be in model code
     if isinstance(act, nn.GELU):
         return ["gelu_pytorch_tanh" if act.approximate == "tanh" else "gelu"]
