@@ -87,10 +87,6 @@ class Request:
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
-        # Prefill progress: remaining tokens at the last report, and the
-        # interval between reports. ``None`` means it has not reported yet.
-        self.prefill_remaining_token_num: int | None = None
-        self.prefill_progress_report_interval = 0
         self.priority = priority
         self.sampling_params = sampling_params
         self.pooling_params = pooling_params
@@ -410,6 +406,11 @@ class Request:
             return None
         events, self.events = self.events, []
         return events
+
+    @property
+    def num_uncomputed_tokens(self) -> int:
+        """Tokens not covered by a step whose output has been processed."""
+        return self.num_tokens - self.num_computed_tokens + self.num_in_flight_tokens
 
     def take_prefill_stats(self) -> PrefillStats | None:
         if self.prefill_stats is None:
