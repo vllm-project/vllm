@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from urllib.parse import unquote
 
 import regex as re
-from openai.types.responses import FunctionTool
 
 import vllm.envs as envs
 from vllm.entrypoints.generate.base.protocol import (
@@ -32,7 +31,7 @@ from vllm.renderers.chat_utils import make_tool_call_id
 from vllm.tokenizers import TokenizerLike
 from vllm.tool_parsers.abstract_tool_parser import ToolParser
 from vllm.tool_parsers.tool_strict_level import ToolStrictLevel
-from vllm.tool_parsers.utils import partial_tag_overlap
+from vllm.tool_parsers.utils import get_function_tools, partial_tag_overlap
 
 if TYPE_CHECKING:
     from xgrammar import StructuralTag
@@ -1193,21 +1192,17 @@ def build_tool_extractor(
 def _tools_to_plain(tools) -> list[ToolSchema] | None:
     """Convert tool-schema objects into plain dicts for the extractor.
 
-    Chat Completions nests the schema under `tool.function`; the Responses
-    API puts `name` and `parameters` directly on a `FunctionTool`. Other
-    Responses tool types (e.g. built-in or custom tools) are not function
-    schemas and are skipped.
+    Uses `get_function_tools`, the same list the model is shown: Chat
+    Completions tools keep their schema under `tool.function`, while the
+    Responses API's function, namespace, custom and tool-search tools become
+    top-level `FunctionTool`s. Tools the model never sees are dropped.
     """
     if not tools:
         return None
     plain: list[ToolSchema] = []
-    for t in tools:
-        if isinstance(t, ChatCompletionToolsParam):
-            plain.append(
-                ToolSchema(name=t.function.name, parameters=t.function.parameters)
-            )
-        elif isinstance(t, FunctionTool):
-            plain.append(ToolSchema(name=t.name, parameters=t.parameters))
+    for t in get_function_tools(tools):
+        fn = t.function if isinstance(t, ChatCompletionToolsParam) else t
+        plain.append(ToolSchema(name=fn.name, parameters=fn.parameters))
     return plain or None
 
 
