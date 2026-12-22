@@ -256,7 +256,19 @@ def _copy_mixed_prefill_state(
     """Gather and cast input rows, or cast and scatter the final states."""
     gather = has_initial_state is not None
     row_size = state.shape[1:].numel()
-    block_size = min(1024, triton.next_power_of_2(row_size))
+    # Small copies need more CTAs to fill the GPU. Larger copies get more
+    # bandwidth from fewer, larger CTAs.
+    elements = state.numel()
+    num_warps = 4
+    if elements < 768 * 1024:
+        block_size = 512
+    elif elements < 2 * 1024**2:
+        block_size = 1024
+    else:
+        block_size = 2048
+        if elements < 8 * 1024**2:
+            num_warps = 8
+    block_size = min(block_size, triton.next_power_of_2(row_size))
     _copy_prefill_state_kernel[(triton.cdiv(row_size, block_size), slots.numel())](
         cache,
         state,
@@ -272,7 +284,7 @@ def _copy_mixed_prefill_state(
         BLOCK=block_size,
         GATHER=gather,
         PDL=pdl,
-        num_warps=4,
+        num_warps=num_warps,
         launch_pdl=pdl,
     )
 
