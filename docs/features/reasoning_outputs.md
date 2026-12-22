@@ -266,6 +266,16 @@ response = client.chat.completions.create(
 )
 ```
 
+Chat Completions requests also accept the DeepSeek API's top-level `thinking` object. `{"type": "enabled"}` or `{"type": "disabled"}` sets both `thinking` and `enable_thinking` in the chat template kwargs, overriding the same keys in `chat_template_kwargs`:
+
+```python
+response = client.chat.completions.create(
+    model=model,
+    messages=messages,
+    extra_body={"thinking": {"type": "disabled"}},
+)
+```
+
 ## Thinking Budget Control
 
 Some models, such as [Qwen3](https://qwen.readthedocs.io/en/latest/getting_started/quickstart.html#thinking-budget), [DeepSeek](https://www.alibabacloud.com/help/en/model-studio/deep-thinking), and [Nemotron3](https://huggingface.co/nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16), support a thinking budget that limits the maximum number of tokens used for reasoning.
