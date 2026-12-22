@@ -9,6 +9,7 @@ import torch
 
 from vllm.model_executor.layers.fused_moe.fused_moe import (
     fused_moe_kernel_gptq_int4_adaptive,
+    invoke_fused_moe_wna16_triton_kernel,
 )
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
@@ -51,13 +52,26 @@ def _ref_sym_gptq_moe(
     reason="Requires CUDA or ROCm GPU",
 )
 @pytest.mark.parametrize(
-    ("m", "n", "k", "group_size", "block_m", "block_n", "block_k", "mul_routed_weight"),
+    (
+        "m",
+        "n",
+        "k",
+        "group_size",
+        "block_m",
+        "block_n",
+        "block_k",
+        "mul_routed_weight",
+        "skewed",
+    ),
     [
-        (1, 128, 256, 64, 16, 64, 64, False),
-        (16, 192, 512, 128, 32, 64, 128, True),
-        (32, 192, 512, 128, 64, 128, 128, True),
-        (64, 256, 512, 128, 64, 128, 256, False),
-        (8, 256, 1024, 128, 32, 64, 256, True),
+        (1, 128, 256, 64, 16, 64, 64, False, False),
+        (16, 192, 512, 128, 32, 64, 128, True, False),
+        (32, 192, 512, 128, 64, 128, 128, True, False),
+        (64, 256, 512, 128, 64, 128, 256, False, False),
+        (8, 256, 1024, 128, 32, 64, 256, True, False),
+        # Dense skewed routing: forces > BLOCK_SIZE_M/2 valid rows to exercise
+        # the full-height 64-row tile and its split-K loop.
+        (80, 192, 512, 128, 64, 128, 128, True, True),
     ],
 )
 def test_gptq_int4_adaptive_moe_parity(
@@ -69,6 +83,7 @@ def test_gptq_int4_adaptive_moe_parity(
     block_n: int,
     block_k: int,
     mul_routed_weight: bool,
+    skewed: bool,
 ) -> None:
     torch.manual_seed(0)
     num_experts, topk = 8, 2
@@ -88,6 +103,8 @@ def test_gptq_int4_adaptive_moe_parity(
     topk_ids = torch.randint(
         0, num_experts, (m, topk), device=device, dtype=torch.int32
     )
+    if skewed:
+        topk_ids[:, 0] = 0
     topk_weights = torch.softmax(
         torch.randn((m, topk), device=device, dtype=torch.float32), dim=-1
     )
@@ -113,7 +130,6 @@ def test_gptq_int4_adaptive_moe_parity(
         a.stride(0),
         a.stride(1),
         b32.stride(0),
-        b32.stride(2),
         b32.stride(1),
         c_out.stride(1),
         c_out.stride(2),
@@ -135,3 +151,96 @@ def test_gptq_int4_adaptive_moe_parity(
         a, b_u8, scales, topk_ids, topk_weights, group_size, mul_routed_weight
     )
     torch.testing.assert_close(c_out, ref, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_rocm(),
+    reason="Requires ROCm GPU",
+)
+def test_invoke_wna16_dispatches_adaptive_on_gfx12x(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm.model_executor.layers.fused_moe.fused_moe as fm_mod
+    import vllm.platforms.rocm as rocm_plat
+
+    monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: True)
+
+    torch.manual_seed(1)
+    m, n, k, num_experts, topk, gs = 16, 192, 1024, 8, 2, 128
+    a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
+    b_u8 = torch.randint(
+        0, 256, (num_experts, n, k // 2), device="cuda", dtype=torch.uint8
+    )
+    scales = (
+        torch.rand((num_experts, n, k // gs), device="cuda", dtype=torch.bfloat16) + 0.1
+    ) * 0.1
+    topk_ids = torch.randint(
+        0, num_experts, (m, topk), device="cuda", dtype=torch.int32
+    )
+    topk_weights = torch.softmax(
+        torch.randn((m, topk), device="cuda", dtype=torch.float32), dim=-1
+    )
+    sids, eids, ntpp = moe_align_block_size(topk_ids, 32, num_experts)
+
+    # 1. Default config (no BLOCK_SIZE_N) dispatches to the adaptive kernel.
+    c_out = torch.empty((m, topk, n), device="cuda", dtype=torch.bfloat16)
+    invoke_fused_moe_wna16_triton_kernel(
+        a,
+        b_u8,
+        c_out,
+        scales,
+        None,
+        topk_weights,
+        sids,
+        eids,
+        ntpp,
+        mul_routed_weight=True,
+        top_k=topk,
+        config={"BLOCK_SIZE_M": 32},
+        compute_type=tl.bfloat16,
+        use_int8_w8a16=False,
+        use_int4_w4a16=True,
+        block_shape=[0, gs],
+    )
+    ref = _ref_sym_gptq_moe(a, b_u8, scales, topk_ids, topk_weights, gs, True)
+    torch.testing.assert_close(c_out, ref, atol=5e-2, rtol=5e-2)
+
+    # 2. Explicit tuned config (BLOCK_SIZE_N set) must bypass the adaptive path.
+    adaptive_called = False
+    orig_adaptive = fm_mod.fused_moe_kernel_gptq_int4_adaptive
+
+    def _fail_if_called(*args, **kwargs):
+        nonlocal adaptive_called
+        adaptive_called = True
+        return orig_adaptive(*args, **kwargs)
+
+    monkeypatch.setattr(fm_mod, "fused_moe_kernel_gptq_int4_adaptive", _fail_if_called)
+    c_tuned = torch.empty((m, topk, n), device="cuda", dtype=torch.bfloat16)
+    invoke_fused_moe_wna16_triton_kernel(
+        a,
+        b_u8,
+        c_tuned,
+        scales,
+        None,
+        topk_weights,
+        sids,
+        eids,
+        ntpp,
+        mul_routed_weight=True,
+        top_k=topk,
+        config={
+            "BLOCK_SIZE_M": 32,
+            "BLOCK_SIZE_N": 64,
+            "BLOCK_SIZE_K": 64,
+            "GROUP_SIZE_M": 1,
+            "SPLIT_K": 1,
+            "num_warps": 4,
+            "num_stages": 1,
+        },
+        compute_type=tl.bfloat16,
+        use_int8_w8a16=False,
+        use_int4_w4a16=True,
+        block_shape=[0, gs],
+    )
+    assert not adaptive_called
+    torch.testing.assert_close(c_tuned, ref, atol=5e-2, rtol=5e-2)

@@ -469,7 +469,6 @@ def _gptq_int4_rows_tile(
     stride_am,
     stride_ak,
     stride_be,
-    stride_bk,
     stride_bn,
     stride_cm,
     stride_cn,
@@ -570,7 +569,6 @@ def fused_moe_kernel_gptq_int4_adaptive(
     stride_am,
     stride_ak,
     stride_be,
-    stride_bk,
     stride_bn,
     stride_cm,
     stride_cn,
@@ -643,7 +641,6 @@ def fused_moe_kernel_gptq_int4_adaptive(
             stride_am,
             stride_ak,
             stride_be,
-            stride_bk,
             stride_bn,
             stride_cm,
             stride_cn,
@@ -675,7 +672,6 @@ def fused_moe_kernel_gptq_int4_adaptive(
             stride_am,
             stride_ak,
             stride_be,
-            stride_bk,
             stride_bn,
             stride_cm,
             stride_cn,
@@ -707,7 +703,6 @@ def fused_moe_kernel_gptq_int4_adaptive(
             stride_am,
             stride_ak,
             stride_be,
-            stride_bk,
             stride_bn,
             stride_cm,
             stride_cn,
@@ -1175,6 +1170,7 @@ def invoke_fused_moe_wna16_triton_kernel(
     if (
         use_int4_w4a16
         and B_zp is None
+        and "BLOCK_SIZE_N" not in config
         and not envs.VLLM_BATCH_INVARIANT
         and current_platform.is_rocm()
         and align_block_m in (16, 32, 64)
@@ -1201,9 +1197,9 @@ def invoke_fused_moe_wna16_triton_kernel(
                 and (256 % group == 0 or group % 256 == 0)
             ):
                 ad_bk = 256
-            em_blocks = min(sorted_token_ids.size(0), num_tokens * align_block_m)
             grid_ad = (
-                triton.cdiv(em_blocks, align_block_m) * triton.cdiv(B.size(1), ad_bn),
+                triton.cdiv(sorted_token_ids.size(0), align_block_m)
+                * triton.cdiv(B.size(1), ad_bn),
             )
             b32 = B.view(torch.int32)
             fused_moe_kernel_gptq_int4_adaptive[grid_ad](
@@ -1221,7 +1217,6 @@ def invoke_fused_moe_wna16_triton_kernel(
                 A.stride(0),
                 A.stride(1),
                 b32.stride(0),
-                b32.stride(2),
                 b32.stride(1),
                 C.stride(1),
                 C.stride(2),
