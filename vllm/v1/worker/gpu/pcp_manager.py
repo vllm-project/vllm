@@ -52,10 +52,23 @@ class PCPBatchMetadata:
 
 
 @dataclass(frozen=True, slots=True)
-class _PCPSegmentAttnMetadata(ModelSpecificAttnMetadata):
+class PCPSegmentAttnMetadata(ModelSpecificAttnMetadata):
     metadata: ModelSpecificAttnMetadata | None
     builder_type: type["AttentionMetadataBuilder"]
     max_num_segments: int
+
+    @classmethod
+    def for_batch(
+        cls,
+        pcp_batch: PCPBatchMetadata,
+        metadata: ModelSpecificAttnMetadata | None,
+        builder_type: type["AttentionMetadataBuilder"],
+        cudagraph_mode: CUDAGraphMode,
+    ) -> ModelSpecificAttnMetadata | None:
+        """Attach the segment limit to model metadata for an eager PCP batch."""
+        if cudagraph_mode != CUDAGraphMode.NONE or pcp_batch.max_num_segments is None:
+            return metadata
+        return cls(metadata, builder_type, pcp_batch.max_num_segments)
 
     def get_extra_common_attn_kwargs(
         self, kv_cache_group_id: int, num_reqs: int
@@ -75,18 +88,6 @@ class _PCPSegmentAttnMetadata(ModelSpecificAttnMetadata):
         if isinstance(attn_metadata_builder, self.builder_type):
             return {**kwargs, "pcp_max_num_segments": self.max_num_segments}
         return kwargs
-
-
-def with_pcp_segment_limit(
-    pcp_batch: PCPBatchMetadata,
-    metadata: ModelSpecificAttnMetadata | None,
-    builder_type: type["AttentionMetadataBuilder"],
-    cudagraph_mode: CUDAGraphMode,
-) -> ModelSpecificAttnMetadata | None:
-    """Pass the eager gather size to a builder alongside model metadata."""
-    if cudagraph_mode != CUDAGraphMode.NONE or pcp_batch.max_num_segments is None:
-        return metadata
-    return _PCPSegmentAttnMetadata(metadata, builder_type, pcp_batch.max_num_segments)
 
 
 @dataclass(frozen=True, slots=True)
