@@ -805,11 +805,6 @@ class ModelConfig:
         self._architecture = arch
         logger.info("Resolved architecture: %s", arch)
 
-        self._transformers_backend = self.using_transformers_backend()
-        if self._transformers_backend:
-            # MLA detection depends on the model implementation
-            self.model_arch_config = self.get_model_arch_config()
-
         # Backend pooling classes wrap encoders and decoders, so default per model
         if (
             model_info.is_pooling_model
@@ -1137,7 +1132,6 @@ class ModelConfig:
             self.hf_text_config,
             revision=getattr(self, "revision", None),
         )
-        convertor.transformers_backend = getattr(self, "_transformers_backend", False)
         return convertor.convert(
             supports_multimodal=self._supports_multimodal_for_mm_prefix()
         )
@@ -1968,11 +1962,11 @@ class ModelConfig:
         Pass `arch_config` (from `model_arch_config[layer_idx]`) to size a
         single layer of a heterogeneous model rather than the model as a whole.
         """
-        if self.use_mla:
+        arch_config = arch_config or self.model_arch_config
+        if self.use_mla and arch_config.is_deepseek_mla:
             # When using MLA during decode it becomes MQA
             return 1
 
-        arch_config = arch_config or self.model_arch_config
         total_num_kv_heads = arch_config.total_num_kv_heads
         # If tensor parallelism is used, we divide the number of KV heads by
         # the tensor parallel size. We will replicate the KV heads in the

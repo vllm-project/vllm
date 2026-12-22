@@ -48,22 +48,16 @@ def test_kv_balanced_backend_is_registered_and_opt_in():
         )
 
 
-def test_kv_balanced_backend_rejects_unsupported(monkeypatch):
+def test_kv_balanced_backend_rejects_unsupported():
     """Selection rejects what the kernel can't run: a non-BF16 model, a non-FP8
     KV cache, a GPU outside the SM100 family or other MLA dimensions."""
-    import vllm.config
+    from vllm.model_executor.layers.attention.mla_attention import MLADims
     from vllm.models.kimi_k3.nvidia.kv_balanced_mla.backend import (
         KimiK3KvBalancedMLABackend,
     )
     from vllm.platforms.interface import DeviceCapability
 
-    text_config = SimpleNamespace(
-        qk_nope_head_dim=128, qk_rope_head_dim=64, v_head_dim=128, kv_lora_rank=512
-    )
-    config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text_config))
-    monkeypatch.setattr(vllm.config, "get_current_vllm_config", lambda: config)
-
-    def reasons(dtype=torch.bfloat16, kv_cache_dtype="fp8", major=10):
+    def reasons(dtype=torch.bfloat16, kv_cache_dtype="fp8", major=10, latent=512):
         return KimiK3KvBalancedMLABackend.validate_configuration(
             head_size=576,
             dtype=dtype,
@@ -76,14 +70,14 @@ def test_kv_balanced_backend_rejects_unsupported(monkeypatch):
             use_per_head_quant_scales=False,
             device_capability=DeviceCapability(major, 0),
             attn_type=AttentionType.DECODER,
+            mla_dims=MLADims(None, latent, 128, 64, 128),
         )
 
     assert reasons() == []
     assert "dtype not supported" in reasons(torch.float16)
     assert "kv_cache_dtype not supported" in reasons(kv_cache_dtype="auto")
     assert any("compute capability" in reason for reason in reasons(major=9))
-    text_config.kv_lora_rank = 256
-    assert any("MLA dimensions" in reason for reason in reasons())
+    assert any("MLA dimensions" in reason for reason in reasons(latent=256))
 
 
 def test_kv_balanced_impl_runs_the_kernel():

@@ -133,6 +133,12 @@ def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
         model_arch_config=SimpleNamespace(total_num_attention_heads=4),
     )
     vllm_config.compilation_config.static_forward_context["layer"] = SimpleNamespace(  # type: ignore[assignment]
+        # Not the dims of the model config, which the layer may differ from.
+        q_lora_rank=None,
+        kv_lora_rank=32,
+        qk_nope_head_dim=16,
+        qk_rope_head_dim=8,
+        v_head_dim=16,
         prefill_backend=None,
         kv_cache_dtype="auto",
         impl=SimpleNamespace(masked_mha_available=False),
@@ -157,6 +163,7 @@ def test_sparse_context_lengths_pcp_preallocation(pcp_world_size: int):
 
     expected_capacity = max_num_seqs if pcp_world_size == 1 else 2 * max_num_seqs
     assert builder._context_lens_cpu.shape == (expected_capacity,)
+    assert builder.chunked_prefill_workspace.shape[1] == 32 + 8
 
     if pcp_world_size > 1:
         num_prefills = 2 * max_num_seqs

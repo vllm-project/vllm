@@ -15,6 +15,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
+from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
     SparseMLACommonMetadata,
@@ -162,30 +163,30 @@ class FlashInferMLASparseTRTLLMBackend(_FlashInferMLASparseBackendBase):
                     "lacks (needs a build with flashinfer-ai/flashinfer#7410)"
                 )
 
-        # FlashInfer MLA sparse SM10 kernel requires qk_nope_head_dim in [128, 192].
-        if vllm_config.model_config is not None:
-            hf_text_config = vllm_config.model_config.hf_text_config
-            qk_nope_head_dim = hf_text_config.qk_nope_head_dim
-            qk_rope_head_dim = hf_text_config.qk_rope_head_dim
-            kv_lora_rank = hf_text_config.kv_lora_rank
-            if qk_rope_head_dim == 0:
-                # Native no-rope MLA: FlashInfer only ships the one shape
-                # (nope_mla_dimensions in flashinfer.mla._core).
-                if qk_nope_head_dim != 256 or kv_lora_rank != 512:
-                    return (
-                        "FlashInfer native no-rope MLA requires "
-                        "qk_nope_head_dim=256 and kv_lora_rank=512, but got "
-                        f"qk_nope_head_dim={qk_nope_head_dim}, "
-                        f"kv_lora_rank={kv_lora_rank}"
-                    )
-            elif qk_nope_head_dim not in [128, 192]:
+        # Check for index_topk which indicates sparse model
+        if vllm_config.model_config is not None and not hasattr(
+            vllm_config.model_config.hf_text_config, "index_topk"
+        ):
+            return "FlashInfer MLA Sparse requires model with index_topk config"
+        return None
+
+    @classmethod
+    def supports_mla_dims(cls, mla_dims: MLADims) -> str | None:
+        if mla_dims.qk_rope_head_dim == 0:
+            # Native no-rope MLA: FlashInfer only ships the one shape
+            # (nope_mla_dimensions in flashinfer.mla._core).
+            if mla_dims.qk_nope_head_dim != 256 or mla_dims.kv_lora_rank != 512:
                 return (
-                    "FlashInfer MLA Sparse kernel requires qk_nope_head_dim "
-                    f"in [128, 192], but got {qk_nope_head_dim}"
+                    "FlashInfer native no-rope MLA requires "
+                    "qk_nope_head_dim=256 and kv_lora_rank=512, but got "
+                    f"qk_nope_head_dim={mla_dims.qk_nope_head_dim}, "
+                    f"kv_lora_rank={mla_dims.kv_lora_rank}"
                 )
-            # Check for index_topk which indicates sparse model
-            if not hasattr(hf_text_config, "index_topk"):
-                return "FlashInfer MLA Sparse requires model with index_topk config"
+        elif mla_dims.qk_nope_head_dim not in [128, 192]:
+            return (
+                "FlashInfer MLA Sparse kernel requires qk_nope_head_dim "
+                f"in [128, 192], but got {mla_dims.qk_nope_head_dim}"
+            )
         return None
 
 
@@ -363,7 +364,8 @@ class FlashInferMLASparseTRTLLMMetadataBuilder(FlashInferMLASparseMetadataBuilde
             getattr(kv_cache_spec, "cache_dtype_str", None)
             or vllm_config.cache_config.cache_dtype
         )
-        if not use_prims_ts(vllm_config, kv_cache_dtype):
+        latent_dims = (self.mla_dims.kv_lora_rank, self.mla_dims.qk_rope_head_dim)
+        if not use_prims_ts(vllm_config, kv_cache_dtype, latent_dims):
             num_q_heads = vllm_config.model_config.get_num_attention_heads(
                 vllm_config.parallel_config
             )
@@ -523,8 +525,15 @@ _PRIMS_TS_FORMATS = {
 _PRIMS_TS_MAX_ROWS = 4096
 
 
-def use_prims_ts(vllm_config: VllmConfig, kv_cache_dtype: str) -> bool:
-    """Whether FLASHINFER_MLA_SPARSE runs this model's sparse MLA on prims_ts.
+def use_prims_ts(
+    vllm_config: VllmConfig,
+    kv_cache_dtype: str,
+    latent_dims: tuple[int, int] | None = None,
+) -> bool:
+    """Whether FLASHINFER_MLA_SPARSE runs a layer's sparse MLA on prims_ts.
+
+    `latent_dims` is the layer's `(kv_lora_rank, qk_rope_head_dim)`, by default
+    that of the model config.
 
     "auto" uses prims_ts under DCP when it can run (faster than trtllm-gen
     for per-tensor fp8 prefill and decode on SM100 there) and trtllm-gen
@@ -538,7 +547,7 @@ def use_prims_ts(vllm_config: VllmConfig, kv_cache_dtype: str) -> bool:
         or vllm_config.parallel_config.decode_context_parallel_size <= 1
     ):
         return False
-    reason = _prims_ts_unsupported_reason(vllm_config, kv_cache_dtype)
+    reason = _prims_ts_unsupported_reason(vllm_config, kv_cache_dtype, latent_dims)
     if not required:
         return reason is None
     if reason is not None:
@@ -562,14 +571,17 @@ def _prims_ts_row_buckets(vllm_config: VllmConfig) -> tuple[int, ...]:
 
 
 def _prims_ts_unsupported_reason(
-    vllm_config: VllmConfig, kv_cache_dtype: str
+    vllm_config: VllmConfig,
+    kv_cache_dtype: str,
+    latent_dims: tuple[int, int] | None = None,
 ) -> str | None:
     if kv_cache_dtype not in _PRIMS_TS_FORMATS:
         return f"kv-cache dtype {kv_cache_dtype!r} (needs fp8 or nvfp4_ds_mla)"
-    text_config = vllm_config.model_config.hf_text_config
-    dims = (text_config.kv_lora_rank, text_config.qk_rope_head_dim)
-    if dims != (512, 64):
-        return f"(kv_lora_rank, qk_rope_head_dim) {dims} (needs (512, 64))"
+    if latent_dims is None:
+        text_config = vllm_config.model_config.hf_text_config
+        latent_dims = (text_config.kv_lora_rank, text_config.qk_rope_head_dim)
+    if latent_dims != (512, 64):
+        return f"(kv_lora_rank, qk_rope_head_dim) {latent_dims} (needs (512, 64))"
     if vllm_config.attention_config.hisparse_config is not None:
         return "HiSparse"
     if vllm_config.parallel_config.use_ubatching:
@@ -879,7 +891,9 @@ class FlashInferMLASparseImpl(SparseMLACommonImpl[FlashInferMLASparseMetadata]):
         # dynamic scale cannot reach the kernel's host-scalar softmax scale in a
         # CUDA graph) before the DCP query all-gather.
         vllm_config = get_current_vllm_config()
-        self.use_prims_ts = use_prims_ts(vllm_config, kv_cache_dtype)
+        self.use_prims_ts = use_prims_ts(
+            vllm_config, kv_cache_dtype, (self.kv_lora_rank, self.qk_rope_head_dim)
+        )
         if self.use_prims_ts:
             # prims_ts returns natural-log LSE; (0, -inf) for rows without
             # entries, the DCP merge identity.

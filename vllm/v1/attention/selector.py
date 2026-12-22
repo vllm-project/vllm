@@ -19,6 +19,7 @@ from vllm.v1.attention.backends.registry import (
 )
 
 if TYPE_CHECKING:
+    from vllm.model_executor.layers.attention.mla_attention import MLADims
     from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
 
@@ -42,6 +43,7 @@ class AttentionSelectorConfig(NamedTuple):
     use_dcp: bool = False
     use_rswa: bool = False
     use_hisparse: bool = False
+    mla_dims: "MLADims | None" = None
 
     def __repr__(self):
         return (
@@ -63,7 +65,8 @@ class AttentionSelectorConfig(NamedTuple):
             f"use_pcp={self.use_pcp}, "
             f"use_dcp={self.use_dcp}, "
             f"use_rswa={self.use_rswa}, "
-            f"use_hisparse={self.use_hisparse})"
+            f"use_hisparse={self.use_hisparse}, "
+            f"mla_dims={self.mla_dims})"
         )
 
 
@@ -120,8 +123,11 @@ def get_attn_backend(
     attn_type: str | None = None,
     num_heads: int | None = None,
     has_sliding_window: bool = False,
+    mla_dims: "MLADims | None" = None,
 ) -> type[AttentionBackend]:
-    """Selects which attention backend to use and lazily imports it."""
+    """Selects which attention backend to use and lazily imports it.
+
+    `mla_dims` defaults to the dims of the model config."""
     if kv_cache_dtype is not None:
         assert is_known_kv_cache_dtype(kv_cache_dtype), (
             f"Invalid kv_cache_dtype: {kv_cache_dtype}. "
@@ -131,6 +137,10 @@ def get_attn_backend(
     from vllm.config import get_current_vllm_config
 
     vllm_config = get_current_vllm_config()
+    if use_mla and mla_dims is None and vllm_config.model_config is not None:
+        from vllm.model_executor.layers.attention.mla_attention import get_mla_dims
+
+        mla_dims = get_mla_dims(vllm_config.model_config)
 
     cache_config = vllm_config.cache_config
     block_size: int | None
@@ -188,6 +198,7 @@ def get_attn_backend(
         use_hisparse=(
             use_sparse and vllm_config.attention_config.hisparse_config is not None
         ),
+        mla_dims=mla_dims,
     )
 
     # A per-KV-group override (keyed by KVCacheSpecKind) takes precedence over

@@ -509,6 +509,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         shardq_eligible: bool = False,
         sliding_window: int | None = None,
         prefill_backend_cls: type[MLAPrefillBackend] | None = None,
+        mla_dims: "MLADims | None" = None,
         kv_sharing_target_layer_name: str | None = None,
         writes_shared_kv_cache: bool = False,
         **extra_impl_args,
@@ -534,6 +535,10 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         self.sliding_window = sliding_window
         self.num_kv_heads = 1
         self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        # Selects the backends and the attention group. The group runs prefill with
+        # the backend of its first layer, so layers may only pass dims other than
+        # their own if they don't use it.
+        self.mla_dims = mla_dims or MLADims.from_layer(self)
 
         if cache_config is not None:
             kv_cache_dtype: CacheDType | str = cache_config.cache_dtype
@@ -572,6 +577,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 use_sparse=use_sparse,
                 num_heads=self.num_heads,
                 has_sliding_window=sliding_window is not None,
+                mla_dims=self.mla_dims,
             )
 
         normalized_kv_cache_dtype = _canonicalize_sparse_mla_kv_cache_dtype(
@@ -732,7 +738,7 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         else:
             try:
                 prefill_backend_cls = prefill_backend_cls or get_mla_prefill_backend(
-                    vllm_config
+                    vllm_config, self.mla_dims
                 )
             except ValueError:
                 if (
@@ -2266,9 +2272,6 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
     # See CommonAttentionMetadata.pcp_partitioned.
     pcp_partitioned: bool = False
 
-    # The dimension of the attention heads
-    head_dim: int | None = None
-
     prefill: MLACommonPrefillMetadata | None = None
     decode: D | None = None
     # Set on token-sharded TP prefill steps (see vllm.v1.attention.ops.shardq).
@@ -2279,24 +2282,29 @@ class MLACommonMetadata(AttentionMetadata, Generic[D]):
         """The gathered context of a DCP ShardQ step, or None."""
         return None if self.shardq is None else self.shardq.gathered_context
 
-    def __post_init__(self):
-        if self.head_dim is not None and not MLACommonBackend.supports_head_size(
-            self.head_dim
-        ):
-            raise ValueError(f"Head dimension {self.head_dim} is not supported by MLA.")
-
 
 M = TypeVar("M", bound=MLACommonMetadata)
 A = TypeVar("A", bound=AttentionMetadata)
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class MLADims:
     q_lora_rank: int | None
     kv_lora_rank: int
     qk_nope_head_dim: int
     qk_rope_head_dim: int
     v_head_dim: int
+
+    @classmethod
+    def from_layer(cls, layer: Any) -> "MLADims":
+        """Dims of one layer, which can differ from the whole-model config."""
+        return cls(
+            q_lora_rank=layer.q_lora_rank,
+            kv_lora_rank=layer.kv_lora_rank,
+            qk_nope_head_dim=layer.qk_nope_head_dim,
+            qk_rope_head_dim=layer.qk_rope_head_dim,
+            v_head_dim=layer.v_head_dim,
+        )
 
 
 def get_mla_dims(model_config: ModelConfig) -> MLADims:
@@ -2861,13 +2869,7 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
         ) or self.model_config.get_num_attention_heads(parallel_config)
         # Hybrid MLA models may use different latent dimensions per KV group.
         layer = ctx[layer_names[0]]
-        self.mla_dims = MLADims(
-            q_lora_rank=layer.q_lora_rank,
-            kv_lora_rank=layer.kv_lora_rank,
-            qk_nope_head_dim=layer.qk_nope_head_dim,
-            qk_rope_head_dim=layer.qk_rope_head_dim,
-            v_head_dim=layer.v_head_dim,
-        )
+        self.mla_dims = MLADims.from_layer(layer)
         self.aot_schedule = current_platform.is_cuda()
 
         prefill_backend_name = layer.prefill_backend.get_name()
@@ -3161,7 +3163,6 @@ class MLACommonMetadataBuilder(AttentionMetadataBuilder[M]):
             num_actual_tokens=num_tokens,
             query_start_loc=query_start_loc,
             slot_mapping=slot_mapping,
-            head_dim=self.model_config.get_head_size(),
             # MLACommonMetadata Chunk prefill specific
             num_decodes=num_decodes,
             num_decode_tokens=num_decode_tokens,

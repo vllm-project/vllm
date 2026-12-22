@@ -7,19 +7,18 @@ v_head_dim=256, kv_lora_rank=512 -> head_size 512. These tests pin the
 selection contract only (no GPU required):
 
 * `get_supported_head_sizes` advertises 512 so the backend is a candidate;
-* `supports_combination` admits 512 only for rope-free models on SM90, with
-  a bf16 cache or an fp8_ds_mla cache (zero RoPE slot), and rejects
-  everything else;
+* `supports_combination` admits 512 only on SM90, with a bf16 cache or an
+  fp8_ds_mla cache (zero RoPE slot), and `supports_mla_dims` only for rope-free
+  layers;
 * adding 512 must NOT reorder the SM100 priority list for bf16, which is why
   the bf16 arm is restricted to SM90.
 """
-
-from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tests.v1.core.utils import new_kv_cache_group
+from vllm.model_executor.layers.attention.mla_attention import MLADims
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backends.mla.flashmla_sparse import (
@@ -59,38 +58,6 @@ def _supports_combination(head_size, kv_cache_dtype, capability):
         use_sparse=True,
         use_mm_prefix=False,
         device_capability=capability,
-    )
-
-
-@pytest.fixture
-def rope_free_model(monkeypatch):
-    """Patch get_current_vllm_config so the model looks like GLM5Next NoPE."""
-    import vllm.config as cfg
-
-    monkeypatch.setattr(
-        cfg,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(
-            model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(qk_rope_head_dim=0)
-            )
-        ),
-    )
-
-
-@pytest.fixture
-def rope_carrying_model(monkeypatch):
-    """Patch get_current_vllm_config with a rope-carrying (576-style) model."""
-    import vllm.config as cfg
-
-    monkeypatch.setattr(
-        cfg,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(
-            model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(qk_rope_head_dim=64)
-            )
-        ),
     )
 
 
@@ -185,25 +152,34 @@ def test_quantized_ds_mla_formats_are_the_envelope_set():
 
 
 @pytest.mark.parametrize("kv_cache_dtype", NOPE_SM90_CACHE_DTYPES)
-def test_nope_512_sm90_rope_free_accepted(kv_cache_dtype, rope_free_model):
+def test_nope_512_sm90_accepted(kv_cache_dtype):
     assert _supports_combination(512, kv_cache_dtype, SM90) is None
 
 
-@pytest.mark.parametrize("kv_cache_dtype", NOPE_SM90_CACHE_DTYPES)
-def test_nope_512_sm90_rope_carrying_rejected(kv_cache_dtype, rope_carrying_model):
-    reason = _supports_combination(512, kv_cache_dtype, SM90)
-    assert reason is not None and "rope-free" in reason
+@pytest.mark.parametrize(
+    "kv_lora_rank,rope_dim,supported",
+    [(512, 0, True), (448, 64, False), (512, 64, True)],
+)
+def test_512_rows_only_when_rope_free(kv_lora_rank, rope_dim, supported):
+    dims = MLADims(
+        q_lora_rank=None,
+        kv_lora_rank=kv_lora_rank,
+        qk_nope_head_dim=256,
+        qk_rope_head_dim=rope_dim,
+        v_head_dim=256,
+    )
+    assert (FlashMLASparseBackend.supports_mla_dims(dims) is None) == supported
 
 
 @pytest.mark.parametrize("kv_cache_dtype", NOPE_SM90_CACHE_DTYPES)
-def test_nope_512_sm100_rejected(kv_cache_dtype, rope_free_model):
+def test_nope_512_sm100_rejected(kv_cache_dtype):
     # The SM90 restriction is what keeps the SM100 priority order unchanged.
     reason = _supports_combination(512, kv_cache_dtype, SM100)
     assert reason is not None
 
 
 @pytest.mark.parametrize("kv_cache_dtype", ("fp8", "fp8_e4m3", "nvfp4_ds_mla"))
-def test_nope_512_other_quantized_rejected(kv_cache_dtype, rope_free_model):
+def test_nope_512_other_quantized_rejected(kv_cache_dtype):
     reason = _supports_combination(512, kv_cache_dtype, SM90)
     assert reason is not None
 

@@ -744,15 +744,6 @@ def test_supports_combination_gates(monkeypatch, default_vllm_config):
         device_capability=SimpleNamespace(major=9),
         **kw,
     )
-    assert call() is None  # no model config: only the feature gate applies
-
-    import vllm.config as cfg
-
-    monkeypatch.setattr(
-        cfg,
-        "get_current_vllm_config",
-        lambda: SimpleNamespace(model_config=None),
-    )
     assert call() is None
     monkeypatch.setattr(sm90_mod, "has_flashinfer_sm90_nope_mla", lambda: False)
     assert "requires FlashInfer" in (call() or "")
