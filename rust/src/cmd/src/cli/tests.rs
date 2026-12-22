@@ -314,7 +314,7 @@ fn serve_render_and_args_json_read_renderer_num_workers() {
         assert_eq!(media_concurrency(parse(subcommand, &[]).unwrap()), 4);
         let flags = ["--renderer-num-workers", "2"];
         assert_eq!(media_concurrency(parse(subcommand, &flags).unwrap()), 2);
-        assert!(parse(subcommand, &["--renderer-num-workers", "0"]).is_err());
+        parse(subcommand, &["--renderer-num-workers", "0"]).unwrap_err();
     }
     let json = |workers| {
         format!(r#"{{"model_tag": "Qwen/Qwen3-0.6B", "renderer_num_workers": {workers}}}"#)
@@ -323,7 +323,7 @@ fn serve_render_and_args_json_read_renderer_num_workers() {
     assert_eq!(args.media.media_concurrency().get(), 2);
     let args = parse_runtime_args_json(&json("null")).unwrap();
     assert_eq!(args.media.media_concurrency().get(), 4);
-    assert!(parse_runtime_args_json(&json("0")).is_err());
+    parse_runtime_args_json(&json("0")).unwrap_err();
 }
 
 #[test]
@@ -1279,8 +1279,8 @@ fn serve_args_tool_strict_level_requires_xgrammar() {
         frontend_config(&args, "tcp://127.0.0.1:0".into(), &topology(&args)).validate()
     };
 
-    assert!(validate("function", "xgrammar").is_ok());
-    assert!(validate("auto", "guidance").is_ok());
+    validate("function", "xgrammar").unwrap();
+    validate("auto", "guidance").unwrap();
     let error = validate("function", "guidance").unwrap_err();
     assert!(
         format!("{error:#}").contains("requires the xgrammar structured outputs backend"),
@@ -1994,7 +1994,7 @@ fn serve_rejects_log_outputs_without_log_requests() {
 
     let error = config(&["--enable-log-outputs"]).validate().unwrap_err();
     assert!(format!("{error:#}").contains("--enable-log-outputs requires --enable-log-requests"));
-    assert!(config(&["--enable-log-outputs", "--enable-log-requests"]).validate().is_ok());
+    config(&["--enable-log-outputs", "--enable-log-requests"]).validate().unwrap();
 }
 
 /// The Rust frontend logs no request bodies, so a body log level other than
@@ -2594,8 +2594,8 @@ fn reasoning_effort_map_accepts_auto_only_for_none() {
             r#"{{"model_tag":"Qwen/Qwen3-0.6B","reasoning_effort_map":{map}}}"#
         ))
     };
-    assert!(serve(r#"{"none":"auto"}"#).is_ok());
-    assert!(args_json(r#"{"none":"auto"}"#).is_ok());
+    serve(r#"{"none":"auto"}"#).unwrap();
+    args_json(r#"{"none":"auto"}"#).unwrap();
     let expected = "`auto` is a value only for `none`, not for `low`";
     assert!(serve(r#"{"low":"auto"}"#).unwrap_err().contains(expected));
     assert!(args_json(r#"{"low":"auto"}"#).unwrap_err().contains(expected));
@@ -2726,7 +2726,7 @@ fn serve_args_enable_per_request_metrics_requires_engine_stats() {
     };
     let config = frontend_config(&args, "tcp://127.0.0.1:0".into(), &topology(&args));
     assert!(config.server.api_server_options.enable_per_request_metrics);
-    assert!(config.validate().is_ok());
+    config.validate().unwrap();
 
     let cli = Cli::try_parse_from([
         "vllm-rs",
@@ -3042,7 +3042,7 @@ fn hf_token_reaches_model_files_and_managed_engine() {
         frontend(r#""hf_secret""#).unwrap(),
         Some(HfToken("hf_secret".to_string()))
     );
-    assert!(frontend("false").is_err());
+    frontend("false").unwrap_err();
 }
 
 #[test]

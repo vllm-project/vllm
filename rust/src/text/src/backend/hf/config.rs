@@ -467,7 +467,7 @@ mod tests {
         }
 
         for input in [r#"{"top_k":-2}"#, r#"{"top_k":4294967296}"#] {
-            assert!(serde_json::from_str::<SamplingDefaults>(input).is_err());
+            serde_json::from_str::<SamplingDefaults>(input).unwrap_err();
         }
     }
 

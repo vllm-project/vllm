@@ -927,7 +927,7 @@ mod tests {
 
     #[test]
     fn final_chunk_rejects_error_finish_reason() {
-        assert!(final_chunk(&stream_envelope(), FinishReason::Error(None), None, None).is_err());
+        final_chunk(&stream_envelope(), FinishReason::Error(None), None, None).unwrap_err();
     }
 
     #[tokio::test]

@@ -1082,10 +1082,8 @@ mod tests {
                 }),
             ]
         );
-        assert!(
-            serde_json::from_value::<ResponseInputItem>(json!({"type": "tool_search_call"}))
-                .is_err()
-        );
+        serde_json::from_value::<ResponseInputItem>(json!({"type": "tool_search_call"}))
+            .unwrap_err();
     }
 
     #[test]

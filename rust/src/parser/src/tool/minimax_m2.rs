@@ -624,7 +624,7 @@ mod tests {
         let mut parser = MinimaxM2ToolParser::new(&test_tools());
         parser.parse_chunk(r#"<minimax:tool_call><invoke name="get_weather">"#).unwrap();
 
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
     }
 
     #[test]
@@ -632,7 +632,7 @@ mod tests {
         let mut parser = MinimaxM2ToolParser::new(&test_tools());
         parser.parse_chunk("<minimax:tool_call>").unwrap();
 
-        assert!(parser.finish().is_err());
+        parser.finish().unwrap_err();
     }
 
     #[test]

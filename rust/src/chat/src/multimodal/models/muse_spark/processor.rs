@@ -952,6 +952,6 @@ mod tests {
     fn video_rejects_rgba_frames() {
         let processor = MuseSparkVisionProcessor::default();
         let frames = vec![DynamicImage::ImageRgba8(image::RgbaImage::new(56, 56))];
-        assert!(processor.preprocess_video(&frames, &clip()).is_err());
+        processor.preprocess_video(&frames, &clip()).unwrap_err();
     }
 }

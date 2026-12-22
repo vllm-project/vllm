@@ -241,8 +241,8 @@ mod tests {
         assert_eq!(parse("{}").unwrap(), params(0, 0));
         assert_eq!(parse(r#"{"max_pattern_size": 4}"#).unwrap(), params(4, 0));
         assert_eq!(parse(r#"{"min_count": 3}"#).unwrap(), params(0, 3));
-        assert!(parse(r#"{"max_pattern_size": null}"#).is_err());
-        assert!(parse(r#"{"min_count": "3"}"#).is_err());
+        parse(r#"{"max_pattern_size": null}"#).unwrap_err();
+        parse(r#"{"min_count": "3"}"#).unwrap_err();
     }
 
     /// A real `sampling_params` is a sparse `omit_defaults` map; absent fields

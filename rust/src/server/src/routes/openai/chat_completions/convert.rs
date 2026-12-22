@@ -634,7 +634,7 @@ mod tests {
                 "messages": [{"role": "user", "content": "hello"}],
                 "reasoning_effort": effort,
             });
-            assert!(serde_json::from_value::<ChatCompletionRequest>(request).is_err());
+            serde_json::from_value::<ChatCompletionRequest>(request).unwrap_err();
         }
     }
 
@@ -644,7 +644,7 @@ mod tests {
             "messages": [{"role": "user", "content": "hello"}],
             "stream_interval": 0,
         });
-        assert!(serde_json::from_value::<ChatCompletionRequest>(request).is_err());
+        serde_json::from_value::<ChatCompletionRequest>(request).unwrap_err();
     }
 
     #[test]

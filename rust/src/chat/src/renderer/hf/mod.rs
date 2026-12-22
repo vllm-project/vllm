@@ -1836,7 +1836,7 @@ mod tests {
         let template = "{% for m in messages %}{% for _ in range(10) %}{{ m.content }}{% endfor %}{% endfor %}";
         let mut request =
             sample_request((0..20_000).map(|_| ChatMessage::text(ChatRole::User, "x")).collect());
-        assert!(render(Some(template), &request).is_ok());
+        render(Some(template), &request).unwrap();
 
         request.chat_options.chat_template = Some(template.to_string());
         let Err(Error::ChatTemplateRender { message }) = render(None, &request) else {

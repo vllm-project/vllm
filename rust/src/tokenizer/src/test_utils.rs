@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn unknown_decode_is_strict_by_default_and_configurable() {
         let strict = TestTokenizer::new();
-        assert!(strict.decode(&[300], false).is_err());
+        strict.decode(&[300], false).unwrap_err();
         assert_eq!(
             TestTokenizer::new()
                 .with_unknown_decode(UnknownDecode::Empty)

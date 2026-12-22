@@ -789,10 +789,10 @@ mod tests {
 
     #[test]
     fn smart_resize_rejects_extreme_aspect_and_bad_inputs() {
-        assert!(smart_resize(1, 201, 32, 512 * 512, 2048 * 2048).is_err());
-        assert!(smart_resize(201, 1, 32, 512 * 512, 2048 * 2048).is_err());
-        assert!(smart_resize(0, 512, 32, 512 * 512, 2048 * 2048).is_err());
-        assert!(smart_resize(512, 512, 32, 2048 * 2048, 512 * 512).is_err());
+        smart_resize(1, 201, 32, 512 * 512, 2048 * 2048).unwrap_err();
+        smart_resize(201, 1, 32, 512 * 512, 2048 * 2048).unwrap_err();
+        smart_resize(0, 512, 32, 512 * 512, 2048 * 2048).unwrap_err();
+        smart_resize(512, 512, 32, 2048 * 2048, 512 * 512).unwrap_err();
     }
 
     #[test]
@@ -820,7 +820,7 @@ mod tests {
             adaptive_resize(16, 16, 4, 16, 2, 33_554_432, 1024, 4, 2000).unwrap(),
             (32, 32)
         );
-        assert!(adaptive_resize(512, 512, 0, 16, 2, 33_554_432, 1024, 4, 2000).is_err());
+        adaptive_resize(512, 512, 0, 16, 2, 33_554_432, 1024, 4, 2000).unwrap_err();
     }
 
     #[test]
@@ -833,7 +833,7 @@ mod tests {
         // smart_resize(2048, 4096) -> (1440, 2880): 45 * (90 + 1) = 4095.
         assert_eq!(processor.calculate_num_tokens(4096, 2048).unwrap(), 4095);
         // Extreme aspect is refused, not silently clamped to a count.
-        assert!(processor.calculate_num_tokens(201, 1).is_err());
+        processor.calculate_num_tokens(201, 1).unwrap_err();
     }
 
     #[test]
@@ -1053,7 +1053,9 @@ mod tests {
 
         // A clip longer than max_frames is refused (sampling is upstream).
         let frames = vec![solid_frame(512, 512, [0, 0, 0]); 5];
-        assert!(processor.preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0)).is_err());
+        processor
+            .preprocess_video(&frames, &VideoClipOptions::sampled_at(2.0))
+            .unwrap_err();
 
         // 600x600 exceeds the 512 video_max_image_size: scale 512/600 ->
         // int(512.0)//32*32 = 512; the configured budget leaves room.
@@ -1109,13 +1111,13 @@ mod tests {
     #[test]
     fn video_rejects_empty_clips_and_bad_sample_rates() {
         let processor = HyV4VLVideoProcessor::default();
-        assert!(processor.preprocess_video(&[], &VideoClipOptions::sampled_at(2.0)).is_err());
+        processor.preprocess_video(&[], &VideoClipOptions::sampled_at(2.0)).unwrap_err();
         let frames = vec![solid_frame(512, 512, [0, 0, 0]); 2];
-        assert!(processor.preprocess_video(&frames, &VideoClipOptions::sampled_at(0.0)).is_err());
-        assert!(
-            processor
-                .preprocess_video(&frames, &VideoClipOptions::sampled_at(f64::NAN))
-                .is_err()
-        );
+        processor
+            .preprocess_video(&frames, &VideoClipOptions::sampled_at(0.0))
+            .unwrap_err();
+        processor
+            .preprocess_video(&frames, &VideoClipOptions::sampled_at(f64::NAN))
+            .unwrap_err();
     }
 }

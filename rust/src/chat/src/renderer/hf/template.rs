@@ -524,8 +524,8 @@ mod tests {
 
     #[test]
     fn test_raised_or_disabled_fuel_renders_long_conversation() {
-        assert!(render_turns(20_000, Some(5_000_000)).is_ok());
-        assert!(render_turns(20_000, None).is_ok());
+        render_turns(20_000, Some(5_000_000)).unwrap();
+        render_turns(20_000, None).unwrap();
     }
 
     #[test]

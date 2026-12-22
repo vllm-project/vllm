@@ -828,7 +828,7 @@ mod tests {
             0x81, 0xa1, b'x', 0x81, 0xa4, b'd', b'a', b't', b'a', 0xdd, 0xff, 0xff, 0xff, 0xff,
         ];
         for bytes in [&valid[..valid.len() - 1], &trailing, &nested, &huge_array] {
-            assert!(crate::mm_wire::decode_kwargs(bytes).is_err());
+            crate::mm_wire::decode_kwargs(bytes).unwrap_err();
         }
     }
 

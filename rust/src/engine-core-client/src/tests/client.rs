@@ -811,14 +811,12 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
             let replay = recv_start_dp_wave(&mut coordinator.input_sub).await;
             assert_eq!(replay, (0, None));
 
-            assert!(
-                timeout(
-                    Duration::from_millis(200),
-                    recv_start_dp_wave(&mut coordinator.input_sub)
-                )
-                .await
-                .is_err()
-            );
+            timeout(
+                Duration::from_millis(200),
+                recv_start_dp_wave(&mut coordinator.input_sub),
+            )
+            .await
+            .unwrap_err();
 
             send_outputs(
                 &mut data_socket.push,
@@ -895,14 +893,12 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
             assert_eq!(request.request_id, "req-2");
             assert_eq!(request.current_wave, 0);
 
-            assert!(
-                timeout(
-                    Duration::from_millis(200),
-                    recv_start_dp_wave(&mut coordinator.input_sub)
-                )
-                .await
-                .is_err()
-            );
+            timeout(
+                Duration::from_millis(200),
+                recv_start_dp_wave(&mut coordinator.input_sub),
+            )
+            .await
+            .unwrap_err();
 
             send_outputs(
                 &mut data_socket.push,
@@ -923,14 +919,12 @@ async fn coordinator_wave_control_tracks_pause_running_and_rebroadcasts() {
             let (wave, exclude_engine) = recv_start_dp_wave(&mut coordinator.input_sub).await;
             assert_eq!((wave, exclude_engine), (1, Some(0)));
 
-            assert!(
-                timeout(
-                    Duration::from_millis(200),
-                    recv_engine_message(&mut data_socket.dealer)
-                )
-                .await
-                .is_err()
-            );
+            timeout(
+                Duration::from_millis(200),
+                recv_engine_message(&mut data_socket.dealer),
+            )
+            .await
+            .unwrap_err();
 
             let _ = shutdown1_rx.await;
         }
@@ -1650,7 +1644,7 @@ async fn duplicate_request_ids_are_rejected_without_sending_a_second_add() {
                 let request_1: EngineCoreRequest = rmp_serde::from_slice(&add_1[1]).unwrap();
                 assert_eq!(request_1.request_id, "req-1");
 
-                assert!(timeout(Duration::from_millis(200), dealer.recv()).await.is_err());
+                timeout(Duration::from_millis(200), dealer.recv()).await.unwrap_err();
 
                 send_outputs(
                     push,
@@ -1731,7 +1725,7 @@ async fn finished_requests_without_final_output_is_treated_as_unexpected_close()
                 )
                 .await;
 
-                assert!(timeout(Duration::from_millis(200), dealer.recv()).await.is_err());
+                timeout(Duration::from_millis(200), dealer.recv()).await.unwrap_err();
                 let _ = push;
             })
         },
@@ -1872,9 +1866,9 @@ async fn dropping_multiple_live_streams_aborts_all_in_a_burst() {
                     ])
                 );
                 // No spurious extra aborts.
-                assert!(
-                    timeout(Duration::from_millis(100), recv_engine_message(dealer)).await.is_err()
-                );
+                timeout(Duration::from_millis(100), recv_engine_message(dealer))
+                    .await
+                    .unwrap_err();
             })
         },
     );
@@ -2751,7 +2745,7 @@ async fn client_sends_prompt_block_hashes_for_engine_prefix_hash_config() {
 
     let outputs = client.call(request).await.unwrap().into_outputs().collect::<Vec<_>>().await;
     assert_eq!(outputs.len(), 1);
-    assert!(outputs[0].is_ok());
+    outputs[0].as_ref().unwrap();
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -2831,7 +2825,7 @@ async fn client_sends_large_multimodal_tensor_as_aux_frame() {
 
     let outputs = client.call(request).await.unwrap().into_outputs().collect::<Vec<_>>().await;
     assert_eq!(outputs.len(), 1);
-    assert!(outputs[0].is_ok());
+    outputs[0].as_ref().unwrap();
 
     let _ = shutdown_tx.send(());
     engine_task.await.unwrap();
@@ -5048,14 +5042,12 @@ async fn bootstrapped_external_coordinator_updates_wave_ignores_counts_and_sends
     let mut stream = client.call(sample_request()).await.unwrap().into_outputs();
 
     // The engine that receives the request starts the wave, not the frontend.
-    assert!(
-        timeout(
-            Duration::from_millis(200),
-            recv_xpub_message(&mut stats_socket)
-        )
-        .await
-        .is_err()
-    );
+    timeout(
+        Duration::from_millis(200),
+        recv_xpub_message(&mut stats_socket),
+    )
+    .await
+    .unwrap_err();
 
     let add = recv_engine_message(&mut dealer).await;
     assert_eq!(add[0].as_ref(), &[0x00]);

@@ -491,16 +491,16 @@ mod tests {
             Some(rows(&[1, 2, 3]))
         );
         let other_row_shape = WireNdArray::from_raw(TensorDtype::U8, vec![1, 1], vec![0]);
-        assert!(WireNdArray::concat_rows([rows(&[1]), other_row_shape]).is_err());
+        WireNdArray::concat_rows([rows(&[1]), other_row_shape]).unwrap_err();
         let other_dtype = WireNdArray::from_raw(TensorDtype::I8, vec![1, 2], vec![0, 0]);
-        assert!(WireNdArray::concat_rows([rows(&[1]), other_dtype]).is_err());
+        WireNdArray::concat_rows([rows(&[1]), other_dtype]).unwrap_err();
 
         // A single array is validated like several.
         let scalar = WireNdArray::from_raw(TensorDtype::U8, vec![], vec![7]);
-        assert!(WireNdArray::concat_rows([scalar]).is_err());
+        WireNdArray::concat_rows([scalar]).unwrap_err();
         let mut unresolved = rows(&[1]);
         unresolved.data = WireArrayData::AuxIndex(1);
-        assert!(WireNdArray::concat_rows([unresolved]).is_err());
+        WireNdArray::concat_rows([unresolved]).unwrap_err();
     }
 
     #[test]
@@ -529,7 +529,7 @@ mod tests {
         let bytes = rmp_serde::to_vec_named(&array).unwrap();
         let wire: Value = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(wire.as_array().unwrap()[0], Value::from("<f4"));
-        assert!(rmp_serde::from_slice::<WireTensor>(&bytes).is_err());
+        rmp_serde::from_slice::<WireTensor>(&bytes).unwrap_err();
     }
 
     #[test]

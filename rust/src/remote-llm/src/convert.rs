@@ -270,7 +270,7 @@ mod tests {
             (&[-0.5, -0.5], &[1, 1], &candidates),
             (&[], &[], &candidates),
         ] {
-            assert!(logprobs_from_proto(&[1, 2], logprobs, ranks, candidates).is_err());
+            logprobs_from_proto(&[1, 2], logprobs, ranks, candidates).unwrap_err();
         }
     }
 

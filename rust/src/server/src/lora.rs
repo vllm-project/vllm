@@ -612,10 +612,10 @@ mod tests {
 
     #[test]
     fn lora_path_rejects_local_paths_without_prefixes() {
-        assert!(validate_lora_path_access("/tmp/adapter-a", None).is_err());
-        assert!(validate_lora_path_access("./adapter-a", None).is_err());
-        assert!(validate_lora_path_access("~/adapter-a", None).is_err());
-        assert!(validate_lora_path_access("subdir/../../../etc/sensitive", None).is_err());
+        validate_lora_path_access("/tmp/adapter-a", None).unwrap_err();
+        validate_lora_path_access("./adapter-a", None).unwrap_err();
+        validate_lora_path_access("~/adapter-a", None).unwrap_err();
+        validate_lora_path_access("subdir/../../../etc/sensitive", None).unwrap_err();
     }
 
     #[test]
@@ -625,9 +625,7 @@ mod tests {
         let adapter = root.join("adapter-a");
         fs::create_dir_all(&adapter).expect("create relative adapter dir");
 
-        assert!(
-            validate_lora_path_access(adapter.to_str().expect("utf-8 temp path"), None).is_err()
-        );
+        validate_lora_path_access(adapter.to_str().expect("utf-8 temp path"), None).unwrap_err();
 
         fs::remove_dir_all(root).ok();
     }
@@ -687,10 +685,8 @@ mod tests {
 
         let escaped = allowed.join("../private/adapter-a");
         let prefixes = [allowed];
-        assert!(
-            validate_lora_path_access(escaped.to_str().expect("utf-8 temp path"), Some(&prefixes))
-                .is_err()
-        );
+        validate_lora_path_access(escaped.to_str().expect("utf-8 temp path"), Some(&prefixes))
+            .unwrap_err();
 
         fs::remove_dir_all(root).ok();
     }

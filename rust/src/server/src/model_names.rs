@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn unknown_model_lists_base_names_only() {
         let served = served(false).with_adapter_names(["adapter".to_string()]);
-        assert!(served.check(Some("adapter")).is_ok());
+        served.check(Some("adapter")).unwrap();
         let error = served.check(Some("other")).unwrap_err().to_error_response();
         assert_eq!(
             error.error.message,
@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn skip_validation_accepts_any_name() {
         let served = served(true);
-        assert!(served.check(Some("other")).is_ok());
+        served.check(Some("other")).unwrap();
         assert_eq!(served.primary(), "base");
     }
 }

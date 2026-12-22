@@ -591,7 +591,7 @@ mod tests {
             serde_json::json!({ "type": "structural_tag", "format": format }).to_string()
         };
 
-        assert!(StructuredOutputsParams::structural_tag(tag(80)).validate().is_ok());
+        StructuredOutputsParams::structural_tag(tag(80)).validate().unwrap();
         let error = StructuredOutputsParams::structural_tag(tag(81)).validate().unwrap_err();
         assert!(error.to_string().contains("nested too deeply"));
     }
@@ -606,7 +606,7 @@ mod tests {
 
     #[test]
     fn validate_accepts_non_empty_grammar() {
-        assert!(StructuredOutputsParams::grammar("root ::= \"a\"").validate().is_ok());
+        StructuredOutputsParams::grammar("root ::= \"a\"").validate().unwrap();
     }
 
     #[test]

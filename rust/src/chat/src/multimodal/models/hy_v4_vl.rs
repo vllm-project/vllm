@@ -1298,11 +1298,9 @@ mod tests {
     fn hy4_spec_builds_image_and_video_processors() {
         let config = hy4_config();
         for modality in [Modality::Image, Modality::Video] {
-            assert!(
-                Hy4VLSpec
-                    .vision_processor(&config, &PreProcessorConfig::default(), modality)
-                    .is_ok()
-            );
+            Hy4VLSpec
+                .vision_processor(&config, &PreProcessorConfig::default(), modality)
+                .unwrap();
         }
         assert!(matches!(
             Hy4VLSpec.vision_processor(&config, &PreProcessorConfig::default(), Modality::Audio),
@@ -1351,16 +1349,14 @@ mod tests {
             ));
             let preprocessor =
                 PreProcessorConfig::from_value(json!({"temporal_patch_size": 2})).unwrap();
-            assert!(Hy4VLSpec.vision_processor(&config, &preprocessor, modality).is_ok());
+            Hy4VLSpec.vision_processor(&config, &preprocessor, modality).unwrap();
         }
 
         // An absent vision_config skips the check entirely.
         let config = hy4_config();
-        assert!(
-            Hy4VLSpec
-                .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
-                .is_ok()
-        );
+        Hy4VLSpec
+            .vision_processor(&config, &PreProcessorConfig::default(), Modality::Image)
+            .unwrap();
     }
 
     /// The reference reads `use_image_newline_token` / `cat_extra_token` from
