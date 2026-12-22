@@ -223,8 +223,8 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         else:
             last_positions = self.expanded_positions[self.last_token_indices[:num_reqs]]
 
-        self.input_buffers.input_ids[:num_reqs_padded].copy_(
-            self.draft_tokens[:num_reqs_padded, 0].int()
+        self.input_buffers.input_ids[:num_reqs].copy_(
+            self.draft_tokens[:num_reqs, 0].int()
         )
         self.input_buffers.positions[:num_reqs].copy_(
             torch.clamp(last_positions + 1, max=self.max_model_len - 1)
@@ -239,6 +239,9 @@ class StandaloneARSpeculator(AutoRegressiveSpeculator):
         )
 
         if num_reqs_padded > num_reqs:
+            # A previous skip_drafts step may have left -1 in inactive rows.
+            # The draft embedding reads the full graph batch before attention.
+            self.input_buffers.input_ids[num_reqs:num_reqs_padded].zero_()
             self.input_buffers.seq_lens[num_reqs:num_reqs_padded].zero_()
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs_padded + 1]
         query_start_loc[: num_reqs + 1].copy_(self.arange_gpu[: num_reqs + 1])
