@@ -375,10 +375,21 @@ class ApertusToolParser(ToolParser):
                 # The tool block finished in this chunk via implicit JSON completion
                 # Ensure we strictly isolate
                 # and extract only trailing text that is part of `delta_text`
-                delta_start_idx = len(current_text) - len(delta_text)
+                # The released `delta_text` ends right before any text
+                # still held back in `self.buffered_delta_text`.
+                delta_start_idx = (
+                    len(current_text) - len(self.buffered_delta_text) - len(delta_text)
+                )
                 content_start = max(json_end_idx, delta_start_idx)
-                if content_start < len(current_text):
-                    content_str += current_text[content_start:].replace(
+                # `current_text` still contains any partial tag that
+                # `_buffer_delta_text` is holding back (e.g. a
+                # `<|tools_suffix|>` split across chunks), while the
+                # released `delta_text` does not. Only emit text that has
+                # actually been released so partial suffix fragments never
+                # leak into the content.
+                visible_end = len(current_text) - len(self.buffered_delta_text)
+                if content_start < visible_end:
+                    content_str += current_text[content_start:visible_end].replace(
                         TOOL_CALLS_SUFFIX, ""
                     )
             else:
@@ -394,7 +405,7 @@ class ApertusToolParser(ToolParser):
         if tool_calls or content_str:
             return DeltaMessage(
                 content=content_str if content_str else None,
-                tool_calls=tool_calls if tool_calls else None,
+                tool_calls=tool_calls,
             )
 
         return None
