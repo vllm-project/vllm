@@ -333,7 +333,10 @@ fn write_tool_declare(
             );
         }
         function.insert("name".to_string(), Value::String(tool.name.clone()));
-        function.insert("parameters".to_string(), sort_json(&tool.parameters));
+        // A tool sent without `parameters` reaches here as `null`.
+        if !tool.parameters.is_null() {
+            function.insert("parameters".to_string(), sort_json(&tool.parameters));
+        }
         if let Some(strict) = tool.strict {
             function.insert("strict".to_string(), Value::Bool(strict));
         }
@@ -506,10 +509,15 @@ fn write_content(
     match content {
         ChatContent::Text(text) => write_text_with_images(out, text),
         ChatContent::Parts(parts) => {
+            // Consecutive text parts are encoded as one segment, as the
+            // checkpoint encoder merges them so BPE can cross part boundaries;
+            // a media part ends the run.
+            let mut text_run = String::new();
             for (content_part_index, part) in parts.iter().enumerate() {
                 match part {
-                    ChatContentPart::Text { text } => write_text_with_images(out, text)?,
+                    ChatContentPart::Text { text } => text_run.push_str(text),
                     ChatContentPart::ImageUrl { .. } => {
+                        write_text_with_images(out, &std::mem::take(&mut text_run))?;
                         out.image(message_index, content_part_index)?;
                     }
                     ChatContentPart::VideoUrl { .. } => {
@@ -527,12 +535,12 @@ fn write_content(
                         if let Some(lines) =
                             run_schema_lines(tool_context, parts, content_part_index)
                         {
-                            write_text_with_images(out, &lines)?;
+                            text_run.push_str(&lines);
                         }
                     }
                 }
             }
-            Ok(())
+            write_text_with_images(out, &text_run)
         }
     }
 }

@@ -68,6 +68,7 @@ from vllm.model_executor.models.utils import (
     make_layers,
     maybe_prefix,
 )
+from vllm.model_executor.utils import get_runtime_scratch_device
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -134,7 +135,6 @@ from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
 from .quantization import DeferringMarlinExperts
 from .specialized_decode import records_decode_metadata, specialized_decode_config
 from .specialized_decode.ampere import is_ampere
-from .specialized_decode.hopper import is_hopper
 
 if typing.TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
@@ -177,7 +177,7 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         """Leave the routed top-k reduction to the next fused all-reduce + mHC.
 
         Only experts that can stop after GEMM2 defer: the modular TRTLLM MXFP4
-        experts (SM100) and the SM80 and SM90 Marlin experts. The fused kernel
+        experts (SM100) and the SM80 Marlin experts. The fused kernel
         takes as many tokens as its boundaries do.
         """
         moe_config = self.experts.moe_config
@@ -229,20 +229,30 @@ def _validate_pcp_kv_transfer(vllm_config: VllmConfig) -> None:
     if parallel_config.prefill_context_parallel_size <= 1 or kv_transfer_config is None:
         return
 
-    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPullConnector
-
     if (
-        kv_transfer_config.kv_connector_module_path is not None
+        not current_platform.is_cuda()
         or kv_transfer_config.kv_buffer_device != "cuda"
-        or KVConnectorFactory.get_connector_class(kv_transfer_config)
-        is not NixlPullConnector
+        or kv_transfer_config.kv_connector_module_path is not None
     ):
         raise NotImplementedError(
-            "DeepSeek-V4.1 PCP KV transfer requires the built-in NIXL pull "
-            "connector with kv_buffer_device='cuda'."
+            "DeepSeek-V4.1 PCP KV transfer requires CUDA, "
+            "kv_buffer_device='cuda', and a built-in connector."
         )
-    if parallel_config.pipeline_parallel_size != 1:
+
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPullConnector
+
+    connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
+    if connector_cls not in (NixlPullConnector, mooncake_connector.MooncakeConnector):
+        raise NotImplementedError(
+            "DeepSeek-V4.1 PCP KV transfer supports the built-in NIXL pull connector "
+            "and MooncakeConnector."
+        )
+    if (
+        connector_cls is NixlPullConnector
+        and parallel_config.pipeline_parallel_size != 1
+    ):
         raise NotImplementedError("DeepSeek-V4.1 PCP with NIXL pull requires PP=1.")
 
 
@@ -252,9 +262,8 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
     The generic CUDA backend selector does not instantiate DSv4 layers directly,
     so map generic sparse-MLA choices to the DSv4-specialized attention class.
     Without an explicit backend: SM12 takes FlashInfer, SM100 takes mega
-    attention where the topology allows it, SM90 takes the FlashMLA layer
-    with CuTe DSL decode attention, and everything else keeps the FlashMLA
-    path.
+    attention where the topology allows it, and everything else keeps the
+    FlashMLA path.
     """
     backend = vllm_config.attention_config.backend
     if is_ampere():
@@ -280,12 +289,6 @@ def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
                 "DeepSeek-V4.1 PCP requires FlashMLA sparse attention."
             )
         return DeepseekV4FlashMLAAttention
-    if backend is None and is_hopper():
-        # Decode without FlashMLA's 64-head padding; an explicit FlashMLA
-        # backend keeps the stock decode.
-        from .specialized_decode.hopper.attention import DeepseekV41HopperAttention
-
-        return DeepseekV41HopperAttention
     device_capability = current_platform.get_device_capability()
     if backend in (
         AttentionBackendEnum.FLASHINFER_MLA_SPARSE,
@@ -410,9 +413,8 @@ class DeepseekV4DecoderLayer(nn.Module):
         self.hidden_size = config.hidden_size
         self.mhc_stream = mhc_stream
         self.fuse_mhc_all_reduce = fuse_mhc_all_reduce
-        # SM80 runs every mHC boundary through its CuTe DSL kernels, SM90 the
-        # small ones, with the coefficients on mhc_stream in FULL graphs of up
-        # to this many tokens.
+        # SM80 runs every mHC boundary through its CuTe DSL kernels, with the
+        # coefficients on mhc_stream in FULL graphs of up to this many tokens.
         self.ampere_mhc = use_ampere_mhc()
         self.mhc_overlap_max_tokens = (
             ampere_mhc_max_tokens() if self.ampere_mhc else MHC_OVERLAP_MAX_TOKENS
@@ -942,9 +944,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         mhc_overlap = supports_mhc_overlap(vllm_config)
         ampere_mhc_overlap = supports_ampere_mhc_overlap(vllm_config)
         mhc_stream = torch.cuda.Stream() if mhc_overlap or ampere_mhc_overlap else None
-        # SM100's overlap path and SM90's SM80-kernel boundaries (which
-        # supports_mhc_all_reduce tells apart) fuse the all-reduce; SM80's
-        # boundaries take it with their own two-shot kernel.
+        # SM100's overlap path fuses the all-reduce; SM80's boundaries take it
+        # with their own two-shot kernel.
         fused_all_reduce = supports_mhc_all_reduce(vllm_config)
         ampere_all_reduce = (
             ampere_mhc_overlap
@@ -971,6 +972,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             vllm_config.scheduler_config.max_num_batched_tokens,
             config.index_topk,
             dtype=torch.int32,
+            device=get_runtime_scratch_device(),
         )
 
         # Two-level candidate filtering: the indexer at
@@ -984,6 +986,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 candidate_topk_blocks,
                 dtype=torch.int32,
+                device=get_runtime_scratch_device(),
             )
         else:
             self.candidate_block_buffer = None
@@ -1019,7 +1022,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         ):
             engram_config.dp_shared_memory = can_share_engram_tables(self.engram_layout)
 
-        if self.engram_layout is not None and engram_config and engram_config.use_thp:
+        if (
+            self.engram_layout is not None
+            and engram_config
+            and engram_config.use_thp
+            and torch.get_default_device().type != "meta"
+        ):
             # Release old checkpoint cache before allocating the Engram host tables.
             model_config = vllm_config.model_config
             drop_checkpoint_cache(
@@ -1079,10 +1087,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             ],
             vllm_config.scheduler_config.max_num_batched_tokens,
         )
-        # SM80 and SM90 gather the Engram columns, and the logits (in the
-        # causal LM), with the Lamport kernel of columns.py.
+        # SM80 gathers the Engram columns, and the logits (in the causal LM),
+        # with the Lamport kernel of columns.py.
         self.column_gathers = False
-        if (is_ampere() or is_hopper()) and not self.use_sequence_parallel:
+        if is_ampere() and not self.use_sequence_parallel:
             from .specialized_decode.ampere.columns import supports_column_gathers
 
             self.column_gathers = supports_column_gathers(vllm_config)
@@ -1184,6 +1192,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 vllm_config.scheduler_config.max_num_batched_tokens,
                 self.hc_dim,
                 dtype=vllm_config.model_config.dtype,
+                device=get_runtime_scratch_device(),
             )
         else:
             self._mtp_hidden_buffer = None
@@ -1902,7 +1911,7 @@ class DeepseekV41LLMForCausalLM(
         # by the model state once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
         self.specialized_decode: SpecializedDecode | None = None
-        # SM80 and SM90 record the metadata builds of FULL decode steps.
+        # SM80 records the metadata builds of FULL decode steps.
         self.records_decode_metadata = records_decode_metadata(vllm_config)
         expert_dtype = getattr(config, "expert_dtype", "fp4")
         self.hf_to_vllm_mapper = _make_deepseek_v4_weights_mapper(
@@ -2051,18 +2060,25 @@ class DeepseekV41LLMForCausalLM(
         self.model.finalize_mhc_broadcast_weights()
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:
-            # Loading weights refills the file cache; release it before MADV_COLLAPSE.
-            model_config = config.model_config
-            drop_checkpoint_cache(
-                model_config.model_weights or model_config.model,
-                revision=model_config.revision,
-                cache_dir=config.load_config.download_dir,
-            )
-            for layer in islice(
-                self.model.layers, self.model.start_layer, self.model.end_layer
-            ):
-                if layer.engram is not None:
-                    layer.engram.embed_tokens.collapse_huge_pages()
+            engrams = [
+                layer.engram
+                for layer in islice(
+                    self.model.layers, self.model.start_layer, self.model.end_layer
+                )
+                if layer.engram is not None
+                and layer.engram.embed_tokens._packed is not None
+            ]
+            if engrams:
+                # Loading weights refills the file cache; release it before
+                # MADV_COLLAPSE.
+                model_config = config.model_config
+                drop_checkpoint_cache(
+                    model_config.model_weights or model_config.model,
+                    revision=model_config.revision,
+                    cache_dir=config.load_config.download_dir,
+                )
+                for engram in engrams:
+                    engram.embed_tokens.collapse_huge_pages()
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.model.get_expert_mapping()

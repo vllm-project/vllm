@@ -102,16 +102,36 @@ _GFX942_DECODE_TILES = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps
 _GFX942_BATCH_TILES = {"block_m": 64, "block_n": 256, "block_k": 128, "num_warps": 8}
 
 
-def _constrain_gfx942_tiles(num_rows: int) -> None:
-    """Pin the matmul tiles for the following calls on gfx942 (triton_kernels 3.8)."""
-    from vllm.platforms.rocm import on_gfx942
+_GFX950_DECODE_MAX_ROWS_PER_EXPERT = 64
+_GFX950_MAX_BLOCK_M = 128
 
-    if on_gfx942():
+
+def _cdna4_block_m(num_rows: int, num_experts: int) -> int:
+    """block_m for gfx950: 32 for decode-sized batches, else rows per expert."""
+    per_expert = max(1, num_rows // max(1, num_experts))
+    if per_expert < _GFX950_DECODE_MAX_ROWS_PER_EXPERT:
+        return 32
+    return min(triton.next_power_of_2(per_expert), _GFX950_MAX_BLOCK_M)
+
+
+def _constrain_cdna_tiles(num_rows: int, num_experts: int) -> None:
+    """Pin the matmul tiles for the following calls on CDNA (triton_kernels 3.8).
+
+    Rows and experts are both per rank: expert parallel remaps non-local slots onto
+    local expert 0 (`make_routing_data`), so a rank still carries `num_rows` rows.
+    """
+    from vllm.platforms.rocm import get_cdna_version
+
+    cdna_version = get_cdna_version()
+    if cdna_version == 3:  # gfx942
         update_opt_flags_constraints(
             _GFX942_DECODE_TILES
             if num_rows <= _GFX942_DECODE_MAX_ROWS
             else _GFX942_BATCH_TILES
         )
+    elif cdna_version == 4:  # gfx950
+        # block_n/block_k stay pinned: the CDNA4 layouts reject other values.
+        update_opt_flags_constraints({"block_m": _cdna4_block_m(num_rows, num_experts)})
 
 
 # RDNA4 (gfx12x, 64KB LDS, no native FP4) upcasts MXFP4 inside the kernel.
@@ -121,13 +141,14 @@ _GFX12X_DECODE_MAX_ROWS = 512
 _GFX12X_DECODE_TILES = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4}
 _GFX12X_BATCH_TILES = {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8}
 
-# Scoped 32-expert padded 3072x3072 monolithic BF16 specialization on gfx12x:
-# block_k=128 for 1..128 tokens and a mid-batch 32x64x128 tier for 129..192
-# tokens avoid jumping straight to 64x256x64 above 128 tokens.
+# Scoped 32-expert gpt-oss-20b BF16 specialization on gfx12x (handles both
+# padded 3072 and unpadded 2880 dims for compatibility with #71131):
+# block_k=128 up to 512 rows (128 tokens at top-4) and a mid-batch 32x64x128
+# tier for 513..768 rows (129..192 tokens at top-4).
 _GFX12X_32E_NUM_EXPERTS = 32
-_GFX12X_32E_DIM = 3072
-_GFX12X_32E_DECODE_MAX_TOKENS = 128
-_GFX12X_32E_MID_MAX_TOKENS = 192
+_GFX12X_32E_DIMS = (2880, 3072)
+_GFX12X_32E_DECODE_MAX_ROWS = 512
+_GFX12X_32E_MID_MAX_ROWS = 768
 _GFX12X_32E_DECODE_TILES = {
     "block_m": 16,
     "block_n": 64,
@@ -145,25 +166,23 @@ _GFX12X_32E_MID_TILES = {
 def _select_gfx12x_tiles(
     num_rows: int,
     *,
-    num_tokens: int | None = None,
-    num_experts: int | None = None,
-    hidden_dim: int | None = None,
-    inter_dim: int | None = None,
-    dtype: torch.dtype | None = None,
-    has_expert_map: bool = False,
+    num_experts: int,
+    hidden_dim: int,
+    inter_dim: int,
+    dtype: torch.dtype,
+    has_expert_map: bool,
 ) -> dict[str, int]:
     if (
         not has_expert_map
         and dtype == torch.bfloat16
         and num_experts == _GFX12X_32E_NUM_EXPERTS
-        and hidden_dim == _GFX12X_32E_DIM
-        and inter_dim == _GFX12X_32E_DIM
-        and num_tokens is not None
-        and 1 <= num_tokens <= _GFX12X_32E_MID_MAX_TOKENS
+        and hidden_dim in _GFX12X_32E_DIMS
+        and inter_dim in _GFX12X_32E_DIMS
+        and 1 <= num_rows <= _GFX12X_32E_MID_MAX_ROWS
     ):
         return (
             _GFX12X_32E_DECODE_TILES
-            if num_tokens <= _GFX12X_32E_DECODE_MAX_TOKENS
+            if num_rows <= _GFX12X_32E_DECODE_MAX_ROWS
             else _GFX12X_32E_MID_TILES
         )
     return (
@@ -176,12 +195,11 @@ def _select_gfx12x_tiles(
 def _constrain_gfx12x_tiles(
     num_rows: int,
     *,
-    num_tokens: int | None = None,
-    num_experts: int | None = None,
-    hidden_dim: int | None = None,
-    inter_dim: int | None = None,
-    dtype: torch.dtype | None = None,
-    has_expert_map: bool = False,
+    num_experts: int,
+    hidden_dim: int,
+    inter_dim: int,
+    dtype: torch.dtype,
+    has_expert_map: bool,
 ) -> None:
     """Pin the matmul tiles for the following calls on gfx12x (triton_kernels 3.8)."""
     from vllm.platforms.rocm import on_gfx12x
@@ -190,7 +208,6 @@ def _constrain_gfx12x_tiles(
         update_opt_flags_constraints(
             _select_gfx12x_tiles(
                 num_rows,
-                num_tokens=num_tokens,
                 num_experts=num_experts,
                 hidden_dim=hidden_dim,
                 inter_dim=inter_dim,
@@ -863,15 +880,14 @@ def triton_kernel_fused_experts(
         # an external combine.
         assert quant_config is not None
         M, K = hidden_states.shape[-2:]
-        _constrain_gfx942_tiles(M * topk)
+        _constrain_cdna_tiles(M * topk, w1.shape[0])
         _constrain_gfx12x_tiles(
             M * topk,
-            num_tokens=M,
             num_experts=w1.shape[0],
             hidden_dim=K,
             inter_dim=w2.shape[1],
             dtype=hidden_states.dtype,
-            has_expert_map=has_expert_map or expert_map is not None,
+            has_expert_map=has_expert_map,
         )
         a_ragged = routing_data.ragged
         gather_tok = routing_data.gather_tok
@@ -1358,6 +1374,7 @@ class OAITritonExperts(BaseOAITritonExperts):
             expert_map=None,  # applied already
             intermediate_cache=workspace2,
             a1q_scale=a1q_scale,
+            has_expert_map=expert_map is not None,
         )
 
 
@@ -1516,10 +1533,9 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
             # no in-kernel scatter+reduce); combine via external index_add.
             act_out_dim = self.adjust_N_for_activation(w1.shape[2], activation)
             M, K = hidden_states.shape[-2:]
-            _constrain_gfx942_tiles(M * topk)
+            _constrain_cdna_tiles(M * topk, w1.shape[0])
             _constrain_gfx12x_tiles(
                 M * topk,
-                num_tokens=M,
                 num_experts=local_num_experts,
                 hidden_dim=K,
                 inter_dim=w2.shape[1],
@@ -1551,8 +1567,6 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                     topk_ids=global_topk_ids,
                     topk_weights=topk_weights,
                     expert_map=expert_map,
-                    w1=w1,
-                    w2=w2,
                     num_tokens=M,
                     top_k_num=topk,
                 )
@@ -1594,8 +1608,6 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                     num_tokens_post_padded_lora=n_pad,
                     token_lora_mapping=t_map,
                     num_tokens=M,
-                    w1=w1,
-                    w2=w2,
                     top_k_num=topk,
                 )
                 down = down_tt[order]
@@ -1671,8 +1683,6 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                 topk_ids=global_topk_ids,
                 topk_weights=topk_weights,
                 expert_map=expert_map,
-                w1=w1,
-                w2=w2,
                 num_tokens=M,
                 top_k_num=topk,
             )
@@ -1712,8 +1722,6 @@ class UnfusedOAITritonExperts(LoRAExpertsMixin, BaseOAITritonExperts):
                 num_tokens_post_padded_lora=num_tokens_post_padded_lora,
                 token_lora_mapping=token_lora_mapping,
                 num_tokens=M,
-                w1=w1,
-                w2=w2,
                 top_k_num=topk,
             )
 

@@ -11,102 +11,141 @@ import vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe a
 import vllm.platforms.rocm as rocm_plat
 
 
-def test_constrain_gfx12x_tiles_switches_at_decode_threshold(monkeypatch) -> None:
-    recorded: list[dict[str, int]] = []
-    monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: True)
-    monkeypatch.setattr(
-        mod,
-        "update_opt_flags_constraints",
-        lambda cfg: recorded.append(dict(cfg)),
-        raising=False,
-    )
-
-    mod._constrain_gfx12x_tiles(64)
-    mod._constrain_gfx12x_tiles(mod._GFX12X_DECODE_MAX_ROWS)
-    mod._constrain_gfx12x_tiles(mod._GFX12X_DECODE_MAX_ROWS + 1)
-
-    assert recorded == [
-        mod._GFX12X_DECODE_TILES,
-        mod._GFX12X_DECODE_TILES,
-        mod._GFX12X_BATCH_TILES,
-    ]
-
-
-def test_constrain_gfx12x_tiles_32e_bf16_tiers_and_fallback(monkeypatch) -> None:
-    recorded: list[dict[str, int]] = []
-    monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: True)
-    monkeypatch.setattr(
-        mod,
-        "update_opt_flags_constraints",
-        lambda cfg: recorded.append(dict(cfg)),
-        raising=False,
-    )
-
-    for tokens in (1, 128, 129, 192, 193):
-        mod._constrain_gfx12x_tiles(
-            tokens * 4,
-            num_tokens=tokens,
-            num_experts=32,
-            hidden_dim=3072,
-            inter_dim=3072,
-            dtype=torch.bfloat16,
-            has_expert_map=False,
+@pytest.mark.parametrize(
+    (
+        "num_rows",
+        "num_experts",
+        "hidden_dim",
+        "inter_dim",
+        "dtype",
+        "has_expert_map",
+        "expected",
+    ),
+    [
+        # Generic 128-expert decode/batch switch at 512 rows.
+        (
+            64,
+            128,
+            3072,
+            3072,
+            torch.bfloat16,
+            False,
+            {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4},
+        ),
+        (
+            512,
+            128,
+            3072,
+            3072,
+            torch.bfloat16,
+            False,
+            {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4},
+        ),
+        (
+            513,
+            128,
+            3072,
+            3072,
+            torch.bfloat16,
+            False,
+            {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8},
+        ),
+        # 32-expert gpt-oss-20b BF16 tiers (padded 3072 and unpadded 2880).
+        (
+            4,
+            32,
+            3072,
+            3072,
+            torch.bfloat16,
+            False,
+            {"block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 4},
+        ),
+        (
+            512,
+            32,
+            2880,
+            2880,
+            torch.bfloat16,
+            False,
+            {"block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 4},
+        ),
+        (
+            516,
+            32,
+            3072,
+            3072,
+            torch.bfloat16,
+            False,
+            {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4},
+        ),
+        (
+            768,
+            32,
+            2880,
+            2880,
+            torch.bfloat16,
+            False,
+            {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4},
+        ),
+        (
+            772,
+            32,
+            3072,
+            3072,
+            torch.bfloat16,
+            False,
+            {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8},
+        ),
+        # Guards: fp16, expert_map, or non-20b dims fall back to generic batch tiles.
+        (
+            640,
+            32,
+            3072,
+            3072,
+            torch.float16,
+            False,
+            {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8},
+        ),
+        (
+            640,
+            32,
+            3072,
+            3072,
+            torch.bfloat16,
+            True,
+            {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8},
+        ),
+        (
+            640,
+            32,
+            4096,
+            3072,
+            torch.bfloat16,
+            False,
+            {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8},
+        ),
+    ],
+)
+def test_select_gfx12x_tiles_table(
+    num_rows: int,
+    num_experts: int,
+    hidden_dim: int,
+    inter_dim: int,
+    dtype: torch.dtype,
+    has_expert_map: bool,
+    expected: dict[str, int],
+) -> None:
+    assert (
+        mod._select_gfx12x_tiles(
+            num_rows,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            inter_dim=inter_dim,
+            dtype=dtype,
+            has_expert_map=has_expert_map,
         )
-
-    assert recorded == [
-        mod._GFX12X_32E_DECODE_TILES,
-        mod._GFX12X_32E_DECODE_TILES,
-        mod._GFX12X_32E_MID_TILES,
-        mod._GFX12X_32E_MID_TILES,
-        mod._GFX12X_BATCH_TILES,
-    ]
-
-
-def test_constrain_gfx12x_tiles_32e_guards_keep_generic_heuristic(monkeypatch) -> None:
-    recorded: list[dict[str, int]] = []
-    monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: True)
-    monkeypatch.setattr(
-        mod,
-        "update_opt_flags_constraints",
-        lambda cfg: recorded.append(dict(cfg)),
-        raising=False,
+        == expected
     )
-
-    # Guard cases at M=160 (640 rows > 512): each falls back to generic batch tiles.
-    guard_cases = [
-        {
-            "num_experts": 128,
-            "hidden_dim": 3072,
-            "inter_dim": 3072,
-            "dtype": torch.bfloat16,
-            "has_expert_map": False,
-        },
-        {
-            "num_experts": 32,
-            "hidden_dim": 2880,
-            "inter_dim": 3072,
-            "dtype": torch.bfloat16,
-            "has_expert_map": False,
-        },
-        {
-            "num_experts": 32,
-            "hidden_dim": 3072,
-            "inter_dim": 3072,
-            "dtype": torch.float16,
-            "has_expert_map": False,
-        },
-        {
-            "num_experts": 32,
-            "hidden_dim": 3072,
-            "inter_dim": 3072,
-            "dtype": torch.bfloat16,
-            "has_expert_map": True,
-        },
-    ]
-    for kwargs in guard_cases:
-        mod._constrain_gfx12x_tiles(160 * 4, num_tokens=160, **kwargs)
-
-    assert recorded == [mod._GFX12X_BATCH_TILES] * len(guard_cases)
 
 
 def test_constrain_gfx12x_tiles_noop_off_gfx12x(monkeypatch) -> None:
@@ -121,7 +160,6 @@ def test_constrain_gfx12x_tiles_noop_off_gfx12x(monkeypatch) -> None:
 
     mod._constrain_gfx12x_tiles(
         64,
-        num_tokens=16,
         num_experts=32,
         hidden_dim=3072,
         inter_dim=3072,
@@ -143,7 +181,7 @@ def test_monolithic_forward_preserves_expert_map_guard(monkeypatch) -> None:
 
     monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: True)
     monkeypatch.setattr(mod, "triton_kernels_version", "3.8")
-    monkeypatch.setattr(mod, "_constrain_gfx942_tiles", lambda _rows: None)
+    monkeypatch.setattr(mod, "_constrain_cdna_tiles", lambda _rows, _e: None)
     monkeypatch.setattr(
         mod,
         "update_opt_flags_constraints",

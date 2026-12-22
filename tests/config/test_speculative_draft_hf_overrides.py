@@ -64,6 +64,25 @@ def test_max_position_embeddings_dict_override_stays_target_only():
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("aux_hidden_state", ["hc_mean", "hc_mix"])
+def test_aux_hidden_state_dict_override_is_forwarded_to_draft(
+    aux_hidden_state: str,
+):
+    """Draft-consumed `aux_hidden_state` overrides reach the draft config."""
+    composed = SpeculativeConfig.compose_draft_hf_overrides(
+        {"aux_hidden_state": aux_hidden_state, "num_hidden_layers": 1}
+    )
+    hf_config = composed(
+        _make_hf_config(
+            architectures=["DFlash2DraftModel"],
+            model_type="dflash2",
+        )
+    )
+    assert getattr(hf_config, "aux_hidden_state", None) == aux_hidden_state
+    assert getattr(hf_config, "num_hidden_layers", None) != 1
+
+
+@pytest.mark.cpu_test
 def test_none_overrides_fall_back_to_arch_mapping():
     composed = SpeculativeConfig.compose_draft_hf_overrides(None)
     hf_config = composed(_make_hf_config(model_type="deepseek_v3"))
