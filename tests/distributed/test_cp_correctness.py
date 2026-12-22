@@ -229,9 +229,7 @@ def test_lite_pcp_owner_and_cache(vllm_runner):
     _compare(*outputs)
 
 
-def _glm53_sparse_runner(
-    vllm_runner, *, tp_size: int, pcp_size: int, dcp_size: int
-):
+def _glm53_sparse_runner(vllm_runner, *, tp_size: int, pcp_size: int, dcp_size: int):
     # PCP expands the worker world by pcp_size. Keep TP=1 in the PCP leg so
     # both comparison legs use two GPUs.
     return vllm_runner(
