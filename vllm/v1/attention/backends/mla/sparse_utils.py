@@ -911,6 +911,26 @@ def prepare_sparse_mla_safe_lengths(
     Preserve the raw counts so empty outputs and LSE can be neutralized later.
     """
     num_tokens = valid_counts.numel()
+    assert valid_counts.ndim == 1, (
+        f"valid_counts must be 1D, got shape {tuple(valid_counts.shape)}"
+    )
+    assert physical_indices.ndim == 2, (
+        f"physical_indices must be 2D, got shape {tuple(physical_indices.shape)}"
+    )
+    assert physical_indices.shape[0] == num_tokens, (
+        f"physical_indices has {physical_indices.shape[0]} rows but valid_counts "
+        f"has {num_tokens} entries; they must have one row per token"
+    )
+    if num_tokens:
+        assert physical_indices.shape[1] > 0, (
+            "physical_indices must have at least one column for nonempty tokens"
+        )
+        row_extent = (physical_indices.shape[1] - 1) * physical_indices.stride(1) + 1
+        assert physical_indices.stride(0) >= row_extent, (
+            "physical_indices rows overlap; transposed/column-major views are not "
+            f"supported (shape={tuple(physical_indices.shape)}, "
+            f"strides={physical_indices.stride()})"
+        )
     safe_lengths = torch.empty(
         (num_tokens,), dtype=valid_counts.dtype, device=valid_counts.device
     )
