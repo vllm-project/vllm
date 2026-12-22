@@ -259,6 +259,10 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
     type: Literal["function"] = "function"
 
 
+class ChatCompletionThinkingParam(OpenAIBaseModel):
+    type: Literal["enabled", "disabled"]
+
+
 class ChatCompletionRequest(OpenAIBaseModel):
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
@@ -303,6 +307,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
     thinking_token_budget: ThinkingTokenBudget = None
+    thinking: ChatCompletionThinkingParam | None = Field(
+        default=None,
+        description=(
+            "Enables or disables the model's thinking mode, as in the "
+            "DeepSeek API. Takes precedence over the `thinking` and "
+            "`enable_thinking` keys of `chat_template_kwargs`."
+        ),
+    )
     include_reasoning: bool = True
     parallel_tool_calls: bool | None = True
 
@@ -678,6 +690,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
             continue_final_message=self.continue_final_message,
             documents=self.documents,
         )
+
+        if self.thinking is not None:
+            enabled = self.thinking.type == "enabled"
+            extra_kwargs.update(thinking=enabled, enable_thinking=enabled)
 
         return RawChatParams(
             chat_template=self.chat_template,

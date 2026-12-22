@@ -252,6 +252,27 @@ def test_top_level_effort_overrides_template_effort(renderer):
     assert "Reasoning Effort: 50 " in render(request.messages, **kwargs)
 
 
+@pytest.mark.parametrize(
+    ("thinking_type", "extra", "expected"),
+    [
+        ("disabled", {}, "</think>"),
+        ("enabled", {"chat_template_kwargs": {"thinking": False}}, "<think>"),
+        ("disabled", {"chat_template_kwargs": {"enable_thinking": True}}, "</think>"),
+        ("disabled", {"reasoning_effort": "high"}, "</think>"),
+    ],
+)
+def test_top_level_thinking_selects_mode(renderer, thinking_type, extra, expected):
+    request = ChatCompletionRequest(
+        model="deepseek-ai/DeepSeek-V4.1-Flash",
+        messages=[{"role": "user", "content": "question"}],
+        thinking={"type": thinking_type},
+        **extra,
+    )
+    params = renderer.resolve_chat_params(request.build_chat_params())
+    kwargs = params.get_apply_chat_template_kwargs()
+    assert render(request.messages, **kwargs).endswith("<｜Assistant｜>" + expected)
+
+
 def test_encode_uses_one_bos_and_forwards_truncation():
     tokenizer = get_deepseek_v41_tokenizer(FakeHfTokenizer())
     tokenizer.apply_chat_template(
