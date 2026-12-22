@@ -201,6 +201,8 @@ class TransferRegion:
     shared_group_ids: tuple[int, ...] = ()
     # Byte offset of this view from the start of its block row.
     row_offset: int = 0
+    # A strided layer has kv_block_len bytes spread over several spans.
+    strided: bool = False
 
 
 def _block_ids_for_region(
@@ -268,9 +270,19 @@ def _tp_slices(
     receiving: bool,
 ) -> list[tuple[int, int, int]]:
     """Byte ranges relative to the local and remote kernel blocks."""
+    contiguous = not (local.strided or remote.strided)
+    if contiguous and tp_size == remote_tp_size:
+        if local.kv_block_len != remote.kv_block_len:
+            raise ValueError(f"Page length mismatch for {local.layer_name}")
+        return [(0, 0, local.kv_block_len)]
     if not local_views or local_views.keys() != remote_views.keys():
         raise ValueError(f"Missing or incompatible TP views for {local.layer_name}")
     for region, views in ((local, local_views), (remote, remote_views)):
+        limit = region.kv_block_len
+        if region.strided:
+            if not 0 <= region.row_offset < region.block_len:
+                raise ValueError(f"Invalid row offset for {region.layer_name}")
+            limit = region.block_len - region.row_offset
         for offset, shape, strides in views.values():
             if (
                 len(shape) < 2
@@ -281,8 +293,7 @@ def _tp_slices(
                 or math.prod(shape) > region.kv_block_len
                 or region.kv_block_len > region.block_len
                 or offset < 0
-                or offset + sum((d - 1) * s for d, s in zip(shape, strides))
-                >= region.kv_block_len
+                or offset + sum((d - 1) * s for d, s in zip(shape, strides)) >= limit
             ):
                 raise ValueError(f"Invalid TP view for {region.layer_name}")
     pairs = pair_shards(
@@ -295,7 +306,7 @@ def _tp_slices(
     )
     if remote_tp_rank not in pairs:
         return []
-    if _same_tp_page_layout(local_views, remote_views):
+    if contiguous and _same_tp_page_layout(local_views, remote_views):
         if local.kv_block_len != remote.kv_block_len:
             raise ValueError(f"Replicated page length mismatch for {local.layer_name}")
         return [(0, 0, local.kv_block_len)]
@@ -304,7 +315,7 @@ def _tp_slices(
         raise ValueError(
             f"Shared pages require replicated TP views for {local.layer_name}"
         )
-    return coalesce_byte_ranges(sorted(contiguous_byte_ranges(pairs[remote_tp_rank])))
+    return contiguous_byte_ranges(pairs[remote_tp_rank])
 
 
 def _validate_region_lengths(
@@ -489,47 +500,6 @@ def _coalesce_contiguous_transfer_regions(
         run_remote = [remote_region]
     flush()
     return promote(merged_local, merged_remote)
-
-
-def _has_opaque_packed_row(
-    row_offsets: list[int], kv_block_lens: list[int], block_lens: list[int]
-) -> bool:
-    """Branch B is one row-sized region at offset 0, so later layer names are gone.
-
-    Page-contiguous views keep kv_block_len below the stride until promotion,
-    and promotion happens after this handshake check.
-    """
-    if (
-        not row_offsets
-        or len(row_offsets) != len(kv_block_lens)
-        or len(row_offsets) != len(block_lens)
-    ):
-        return False
-    return any(
-        offset == 0 and length == stride
-        for offset, length, stride in zip(row_offsets, kv_block_lens, block_lens)
-    )
-
-
-def _pp_mismatch_hides_packed_layers(
-    local_pp_size: int,
-    remote_pp_size: int,
-    *,
-    local_has_opaque_row: bool,
-    remote_row_offsets: list[int],
-    remote_kv_block_lens: list[int],
-    remote_block_lens: list[int],
-) -> bool:
-    """A row that dropped per-layer names cannot be aligned across PP sizes.
-
-    Either side may be the one that collapsed the row. Matching PP still
-    lines up, because both stages keep the same first layer name.
-    """
-    if local_pp_size == remote_pp_size:
-        return False
-    return local_has_opaque_row or _has_opaque_packed_row(
-        remote_row_offsets, remote_kv_block_lens, remote_block_lens
-    )
 
 
 @dataclass(frozen=True)
@@ -2114,7 +2084,7 @@ class MooncakeConnectorWorker:
         self.region_shared_groups: list[tuple[int, ...]] = []
         # Parallel to registered regions. -1 is not a packed row view.
         self.region_row_offsets: list[int] = []
-        self.opaque_packed_storages: set[int] = set()
+        self._strided_layers: set[str] = set()
         self.seen_base_addresses: list[int] = []
         self._kv_data_lens: list[int] = []
         self._kv_unregistered = False
@@ -2590,26 +2560,6 @@ class MooncakeConnectorWorker:
             )
             await sock.send_multipart((identity, self._encoder.encode(response)))
             return
-        if _pp_mismatch_hides_packed_layers(
-            self.pp_size,
-            meta.remote_pp_size,
-            local_has_opaque_row=bool(self.opaque_packed_storages),
-            remote_row_offsets=meta.registered_row_offsets,
-            remote_kv_block_lens=meta.kv_block_lens,
-            remote_block_lens=meta.block_lens,
-        ):
-            msg = (
-                "Mooncake non-page-contiguous packed regions keep only the "
-                "first layer name, so they cannot be aligned across PP sizes "
-                f"{self.pp_size} and {meta.remote_pp_size}."
-            )
-            logger.error(msg)
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR,
-                err_msg=msg,
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
         if meta.layout_id and not meta.kv_caches_base_addr:
             stored = self._lookup_peer_layout(meta)
             if stored is None:
@@ -3046,7 +2996,7 @@ class MooncakeConnectorWorker:
         self.region_shared_groups = []
         self.region_row_offsets = []
         self._layer_meta_tensors = {}
-        self.opaque_packed_storages = set()
+        self._strided_layers = set()
         self._prepared_transfer_regions.clear()
         self._layout_by_peer.clear()
         self._acked_layout_peers.clear()
@@ -3055,7 +3005,6 @@ class MooncakeConnectorWorker:
 
         packed_segments: set[int] = set()
         packed_view_to_region: dict[tuple[int, int, int, str], int] = {}
-        opaque_row_names: dict[KVCacheBlockSpan, str] = {}
         collapsed_views = 0
         self._physical_blocks_per_logical_kv_block = (
             self._resolve_physical_blocks_per_group(kv_caches)
@@ -3096,14 +3045,15 @@ class MooncakeConnectorWorker:
             can_pack = not isinstance(layer_spec, MambaSpec) and not issubclass(
                 group.manager_cls, CircularBufferManager
             )
-            # Multiple spans inside one segment (e.g. multi-layer BHLNC) cannot
-            # name one contiguous page; transfer the whole segment row opaquely.
-            is_opaque_row = (
-                can_pack and len(page_spans) > 1 and len(set(span_segments)) == 1
-            )
+            # Interleaved heads share a block row. Keep their layer's first
+            # address and let its TP views locate the remaining heads.
+            strided = can_pack and len(page_spans) > 1 and len(set(span_segments)) == 1
+            if strided:
+                self._strided_layers.add(layer_name)
+            spans = page_spans[:1] if strided else page_spans
             if layer_spec.has_layer_views:
                 block = byte_view(kv_caches[layer_name][:1])
-                if is_opaque_row or len(page_spans) == 1:
+                if len(spans) == 1:
                     views = layer_spec.slice_for_tp_transfer(block)
                 elif (
                     isinstance(layer_spec, AttentionSpec)
@@ -3116,66 +3066,34 @@ class MooncakeConnectorWorker:
                     views = layer_spec.slice_for_tp_transfer(plane)
                 else:
                     views = {}
-                parts = serialize_layer_meta_tensors(views)
-                if is_opaque_row:
-                    # BHLNC interleaves layers within each head. Keep every
-                    # layer's strided views relative to the registered row.
-                    segment = span_segments[0]
-                    name = opaque_row_names.setdefault(segment, layer_name)
-                    row = self._layer_meta_tensors.setdefault(name, {})
-                    offset = page_spans[0].offset - segment.offset
-                    for key, (start, shape, stride) in parts.items():
-                        row[f"{layer_name}/{key}"] = (offset + start, shape, stride)
-                elif parts:
-                    self._layer_meta_tensors[layer_name] = parts
-            if is_opaque_row:
-                segment = span_segments[0]
-                assert segment.block_stride % kernel_blocks == 0
-                block_stride = segment.block_stride // kernel_blocks
-                segment_addr = memory.address(segment)
-                self.opaque_packed_storages.add(segment_addr)
-                emitted = [(segment_addr, block_stride, block_stride, 0, segment_addr)]
-            else:
-                emitted = []
-                for span, segment in zip(page_spans, span_segments):
-                    assert span.block_stride % kernel_blocks == 0
-                    assert span.length % kernel_blocks == 0
-                    block_len = span.block_stride // kernel_blocks
-                    kv_block_len = span.length // kernel_blocks
-                    if kv_block_len > block_len:
-                        raise RuntimeError(
-                            "Mooncake transfer length exceeds physical block stride "
-                            f"for {layer_name}: kv_block_len={kv_block_len}, "
-                            f"block_len={block_len}."
-                        )
-                    # Only sub-row views of a packed segment can be promoted;
-                    # keeping row_offset=-1 when kv_block_len == block_len
-                    # preserves _has_opaque_packed_row for genuinely opaque rows.
-                    row_offset = (
-                        span.offset - segment.offset
-                        if (
-                            can_pack
-                            and len(page_spans) == 1
-                            and kv_block_len < block_len
-                        )
-                        else -1
-                    )
-                    emitted.append(
-                        (
-                            memory.address(span),
-                            block_len,
-                            kv_block_len,
-                            row_offset,
-                            memory.address(segment),
-                        )
+                if views:
+                    self._layer_meta_tensors[layer_name] = serialize_layer_meta_tensors(
+                        views
                     )
 
-            dedupe_region = is_opaque_row or (
+            dedupe_region = (
                 can_pack
                 and len(page_spans) == 1
                 and isinstance(layer_spec, MLAAttentionSpec)
             )
-            for base_addr, block_len, kv_block_len, row_offset, segment_addr in emitted:
+            for span, segment in zip(spans, span_segments):
+                length = sum(s.length for s in page_spans) if strided else span.length
+                assert span.block_stride % kernel_blocks == 0
+                assert length % kernel_blocks == 0
+                block_len = span.block_stride // kernel_blocks
+                kv_block_len = length // kernel_blocks
+                if kv_block_len > block_len:
+                    raise RuntimeError(
+                        "Mooncake transfer length exceeds physical block stride "
+                        f"for {layer_name}: kv_block_len={kv_block_len}, "
+                        f"block_len={block_len}."
+                    )
+                row_offset = (
+                    span.offset - segment.offset
+                    if can_pack and len(spans) == 1 and kv_block_len < block_len
+                    else -1
+                )
+                base_addr = memory.address(span)
                 if dedupe_region:
                     dedupe_key = (
                         base_addr,
@@ -3196,7 +3114,7 @@ class MooncakeConnectorWorker:
                                 _SHARED_REGION_GROUP_ID
                             )
                         continue
-                    packed_segments.add(segment_addr)
+                    packed_segments.add(memory.address(segment))
                     packed_view_to_region[dedupe_key] = len(region_base_addresses)
                 region_base_addresses.append(base_addr)
                 self.block_len_per_layer.append(block_len)
@@ -3901,11 +3819,11 @@ class MooncakeConnectorWorker:
         remote: list[TransferRegion],
         *,
         receiving: bool,
-    ) -> tuple[list[TransferRegion], list[TransferRegion]]:
-        """Fold TP offsets into region addresses once, before pairing block ids."""
-        ours: list[TransferRegion] = []
-        theirs: list[TransferRegion] = []
-        for src, dst in zip(local, remote, strict=True):
+    ) -> tuple[list[TransferRegion], list[TransferRegion]] | None:
+        """Return the paired slices, or None if both sides move complete pages."""
+        moved: dict[tuple, list[tuple]] = defaultdict(list)
+        complete = True
+        for idx, (src, dst) in enumerate(zip(local, remote, strict=True)):
             name = src.layer_name
             ranges = _tp_slices(
                 src,
@@ -3918,15 +3836,42 @@ class MooncakeConnectorWorker:
                 remote_tp_rank=meta.remote_tp_rank,
                 receiving=receiving,
             )
+            if (
+                src.strided
+                or dst.strided
+                or src.kv_block_len != dst.kv_block_len
+                or ranges != [(0, 0, src.kv_block_len)]
+            ):
+                complete = False
+            # Only layers in the same pair of block rows repeat together.
+            key: tuple = (idx,)
+            if not self._layerwise and src.row_offset >= 0 and dst.row_offset >= 0:
+                key = (
+                    _region_group_ids(src),
+                    _region_group_ids(dst),
+                    src.base_addr - src.row_offset,
+                    dst.base_addr - dst.row_offset,
+                    src.block_len,
+                    dst.block_len,
+                )
             for offset, other_offset, size in ranges:
-                ours.append(
-                    replace(src, base_addr=src.base_addr + offset, kv_block_len=size)
+                moved[key].append(
+                    (src.base_addr + offset, dst.base_addr + other_offset, size, idx)
                 )
-                theirs.append(
-                    replace(
-                        dst, base_addr=dst.base_addr + other_offset, kv_block_len=size
-                    )
-                )
+        if complete:
+            return None
+
+        def span(region: TransferRegion, addr: int, size: int) -> TransferRegion:
+            return replace(
+                region, base_addr=addr, kv_block_len=size, row_offset=-1, strided=False
+            )
+
+        ours: list[TransferRegion] = []
+        theirs: list[TransferRegion] = []
+        for spans in moved.values():
+            for addr, other_addr, size, idx in coalesce_byte_ranges(sorted(spans)):
+                ours.append(span(local[idx], addr, size))
+                theirs.append(span(remote[idx], other_addr, size))
         return ours, theirs
 
     def _build_local_transfer_regions(self) -> tuple[list[TransferRegion], str | None]:
@@ -3953,6 +3898,7 @@ class MooncakeConnectorWorker:
                 self.registered_group_indices,
                 shared_groups,
                 row_offsets,
+                self._strided_layers,
             ),
             None,
         )
@@ -3988,6 +3934,7 @@ class MooncakeConnectorWorker:
             tuple(meta.registered_group_indices),
             tuple(tuple(groups) for groups in meta.registered_shared_group_ids),
             tuple(meta.registered_row_offsets),
+            frozenset(meta.strided_layers),
             tuple(meta.physical_blocks_per_group),
             is_pull,
             tuple(
@@ -3995,6 +3942,8 @@ class MooncakeConnectorWorker:
                 for name, views in meta.layer_meta_tensors.items()
             )
             if self.tp_size != meta.remote_tp_size
+            or self._strided_layers
+            or meta.strided_layers
             else (),
         )
         cached = self._prepared_transfer_regions.get(cache_key)
@@ -4036,6 +3985,7 @@ class MooncakeConnectorWorker:
             meta.registered_group_indices,
             [tuple(groups) for groups in shared] if len(shared) == len(names) else None,
             offsets if len(offsets) == len(names) else None,
+            meta.strided_layers,
         )
         local, remote, error = _align_transfer_regions(
             ours,
@@ -4064,10 +4014,14 @@ class MooncakeConnectorWorker:
         ) or self._validate_head_resharding_layout(meta.remote_tp_size, local)
         if error:
             raise ValueError(error)
-        if self.tp_size != meta.remote_tp_size:
+        if (
+            self.tp_size != meta.remote_tp_size
+            or self._strided_layers
+            or meta.strided_layers
+        ):
             sliced = self._slice_tp_regions(meta, local, remote, receiving=is_pull)
             # A partial or skipped shard leaves a gap that a row copy must not fill.
-            if sliced != (local, remote):
+            if sliced is not None:
                 return sliced
         if groups_match and not self._layerwise:
             local, remote = _coalesce_contiguous_transfer_regions(
@@ -4185,6 +4139,7 @@ class MooncakeConnectorWorker:
         )
         if include_regions:
             meta.layer_meta_tensors = self._layer_meta_tensors
+            meta.strided_layers = self._strided_layers
             meta.kv_caches_base_addr = self.kv_caches_base_addr
             meta.block_lens = self.block_len_per_layer
             meta.kv_block_lens = self.kv_block_len_per_layer
@@ -4232,6 +4187,7 @@ class MooncakeConnectorWorker:
         group_indices: list[int] | None = None,
         shared_group_ids: list[tuple[int, ...]] | None = None,
         row_offsets: list[int] | None = None,
+        strided_layers: Collection[str] = (),
     ) -> list[TransferRegion]:
         if not group_indices:
             group_indices = [
@@ -4240,7 +4196,7 @@ class MooncakeConnectorWorker:
             ]
         # Unknown row offsets must not enable promotion to full rows.
         return [
-            TransferRegion(*fields)
+            TransferRegion(*fields, strided=fields[0] in strided_layers)
             for fields in zip(
                 layer_names,
                 layer_indices,
@@ -4455,8 +4411,6 @@ class MooncakeConnectorWorker:
         return get_pcp_group().rank_in_group
 
     def _init_layerwise_layout(self) -> None:
-        if self.opaque_packed_storages:
-            raise ValueError("Layerwise requires individually addressable layers")
         writers: dict[tuple[int, int, int, int], str] = {}
         for name, group, base, stride, length in zip(
             self.registered_layer_names,

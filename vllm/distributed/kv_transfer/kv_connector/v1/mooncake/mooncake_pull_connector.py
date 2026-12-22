@@ -41,7 +41,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     TransferRegion,
     TransferRequest,
     _lost_peer_monitor,
-    _pp_mismatch_hides_packed_layers,
     _recv_unless_lost,
     plan_transfer_descriptors,
 )
@@ -1024,7 +1023,9 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                         "layout, so its blocks cannot be addressed"
                     ),
                 )
-            layout_err, consumer_regions, producer_regions = self._prepare_layout(meta)
+            consumer_regions, producer_regions, layout_err = (
+                self._prepare_transfer_regions(meta, is_pull=True)
+            )
             if layout_err is not None:
                 return None, layout_err
             layout = _PeerLayout(
@@ -1109,34 +1110,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                     {block for group in pull_meta.local_block_ids for block in group}
                 )
         self.finished_recving_reqs.add(pull_meta.d_req_id)
-
-    def _prepare_layout(
-        self, meta: MooncakeXferMetadata
-    ) -> tuple[str | None, list[TransferRegion], list[TransferRegion]]:
-        """Prepare this peer's regions and say why they cannot describe a read."""
-        if _pp_mismatch_hides_packed_layers(
-            self.pp_size,
-            meta.remote_pp_size,
-            local_has_opaque_row=bool(self.opaque_packed_storages),
-            remote_row_offsets=meta.registered_row_offsets,
-            remote_kv_block_lens=meta.kv_block_lens,
-            remote_block_lens=meta.block_lens,
-        ):
-            return (
-                (
-                    "Mooncake non-page-contiguous packed regions keep only the "
-                    "first layer name, so they cannot be aligned across PP sizes "
-                    f"{self.pp_size} and {meta.remote_pp_size}."
-                ),
-                [],
-                [],
-            )
-        consumer_regions, producer_regions, prepare_err = (
-            self._prepare_transfer_regions(meta, is_pull=True)
-        )
-        if prepare_err is not None:
-            return prepare_err, [], []
-        return None, consumer_regions, producer_regions
 
     def _plan_reads(
         self,

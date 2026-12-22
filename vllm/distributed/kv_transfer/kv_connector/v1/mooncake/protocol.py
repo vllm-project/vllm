@@ -37,6 +37,8 @@ class MooncakeXferMetadata(
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = msgspec.field(
         default_factory=dict
     )
+    # Layers whose heads occupy disjoint spans within a block row.
+    strided_layers: set[str] = msgspec.field(default_factory=set)
     remote_pp_size: int = 1
     # Whether the sending worker's KV cache is replicated across its TP ranks.
     # Only a reader that plans the copy itself needs this.

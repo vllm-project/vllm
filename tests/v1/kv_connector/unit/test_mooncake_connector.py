@@ -66,9 +66,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     _build_pending_block_slice,
     _coalesce_contiguous_transfer_regions,
     _contiguous_runs,
-    _has_opaque_packed_row,
     _normalize_paired_block_order,
-    _pp_mismatch_hides_packed_layers,
     _tp_slices,
     _validate_region_lengths,
     get_mooncake_bootstrap_addr,
@@ -86,6 +84,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import 
 )
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -3032,20 +3031,7 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
         ):
             assert base + (n_blocks - 1) * stride + kv_len <= storage_end
 
-        # Expected shape is the layout, not a recomputation of the pack predicate.
-        kind = {
-            KVCacheLayout.LBHNC: "page",
-            KVCacheLayout.BLHNC: "page",
-            KVCacheLayout.BHLNC: "opaque",
-            KVCacheLayout.LHBNC: "per_head",
-        }[layout]
-        if kind == "opaque":
-            packed_row = raw.nbytes // n_blocks
-            assert worker.kv_caches_base_addr == [raw.data_ptr()]
-            assert worker.block_len_per_layer == [packed_row]
-            assert worker.kv_block_len_per_layer == [packed_row]
-            assert worker.registered_layer_names == [layer_names[0]]
-        elif kind == "per_head":
+        if layout == KVCacheLayout.LHBNC:
             expected_addrs = [
                 cache[:, head_idx].data_ptr()
                 for cache in (tensor1, tensor2)
@@ -3066,36 +3052,14 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
             ]
         else:
             page_stride = tensor1.stride(0) * tensor1.element_size()
-            assert len(worker.block_len_per_layer) == len(kv_caches)
+            assert worker.kv_caches_base_addr == [
+                tensor1.data_ptr(),
+                tensor2.data_ptr(),
+            ]
             assert worker.block_len_per_layer == [page_stride, page_stride]
             assert worker.kv_block_len_per_layer == [spec.page_size_bytes] * 2
             assert worker.registered_layer_names == list(kv_caches)
             assert worker.registered_layer_indices == [0, 1]
-
-
-def test_register_noncontiguous_packed_allows_matching_pp():
-    """Same PP on both sides can still register a non-contiguous packed row.
-
-    A remote PP mismatch is rejected at send time, once the peer PP size is
-    known. Rejecting every local PP>1 layout at startup is too strict.
-    """
-    spec = AttentionSpec(
-        block_size=maybe_update_block_size(16),
-        num_kv_heads=4,
-        head_size=64,
-        dtype=torch.float16,
-    )
-    layer_names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
-    kv_cache_config, kv_caches = _allocate_kv_caches(
-        [make_kv_cache_group(layer_names, spec)], layout=KVCacheLayout.BHLNC
-    )
-    (raw,) = kv_caches.memory.base_tensors
-    with mooncake_register_worker(kv_cache_config) as (worker, _reg):
-        worker.pp_size = 2
-        assert not kv_caches[layer_names[0]][0].is_contiguous()
-        worker.register_kv_caches(kv_caches)
-        assert worker.kv_caches_base_addr == [raw.data_ptr()]
-        assert worker.region_row_offsets == [0]
 
 
 def test_register_kv_caches_supports_mixed_mla_and_eagle_shapes():
@@ -3260,12 +3224,6 @@ def test_register_kv_caches_committed_segments_match_single_allocation(
         == single_worker.registered_group_indices
     )
     assert committed_worker.region_row_offsets == [-1, -1]
-    assert not committed_worker.opaque_packed_storages
-    assert not _has_opaque_packed_row(
-        committed_worker.region_row_offsets,
-        committed_worker.kv_block_len_per_layer,
-        committed_worker.block_len_per_layer,
-    )
 
 
 def test_block_ids_for_region_flattens_shared_groups():
@@ -3564,43 +3522,6 @@ def test_coalesce_does_not_promote_a_mid_row_run():
     assert merged[0].kv_block_len == 1024 + page
 
 
-def test_opaque_packed_row_is_full_stride_at_offset_zero():
-    """Branch B is row-sized at offset 0. A page view at offset 0 is not."""
-    assert _has_opaque_packed_row([0], [4096], [4096])
-    assert not _has_opaque_packed_row([0, 1024], [1000, 1000], [4096, 4096])
-    assert not _has_opaque_packed_row([], [4096], [4096])
-
-
-def test_pp_mismatch_rejects_opaque_row_in_both_directions():
-    """The smaller PP side can be either the producer or the consumer."""
-    page_view = dict(
-        remote_row_offsets=[0, 1024],
-        remote_kv_block_lens=[1000, 1000],
-        remote_block_lens=[4096, 4096],
-    )
-    opaque_row = dict(
-        remote_row_offsets=[0],
-        remote_kv_block_lens=[4096],
-        remote_block_lens=[4096],
-    )
-    # P pp=2, D pp=1, local row is opaque.
-    assert _pp_mismatch_hides_packed_layers(
-        2, 1, local_has_opaque_row=True, **page_view
-    )
-    # P pp=1, D pp=2, remote row is opaque.
-    assert _pp_mismatch_hides_packed_layers(
-        1, 2, local_has_opaque_row=False, **opaque_row
-    )
-    # Matching PP still aligns by the shared first layer name.
-    assert not _pp_mismatch_hides_packed_layers(
-        2, 2, local_has_opaque_row=True, **opaque_row
-    )
-    # Hetero PP with page-contiguous views is not this rejection.
-    assert not _pp_mismatch_hides_packed_layers(
-        2, 1, local_has_opaque_row=False, **page_view
-    )
-
-
 def test_prepare_transfer_regions_reuses_success_and_error():
     """A peer layout is built once. Re-registering drops the cache."""
     # Re-register without launching a sender after the thread patch ends.
@@ -3673,13 +3594,13 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     assert calls == 6
 
 
-def _tp_worker(groups, layout, tp, rank=0):
+def _tp_worker(groups, layout, tp, rank=0, *, total_heads=4):
     config, caches = _allocate_kv_caches(groups, num_blocks=8, layout=layout)
     spec = next(iter(groups[0].kv_cache_specs.values()))
     overrides = (
         {"model_type": "deepseek_v2", "kv_lora_rank": 16}
         if isinstance(spec, MLAAttentionSpec)
-        else {"num_key_value_heads": 4}
+        else {"num_key_value_heads": total_heads}
     )
     cfg = create_vllm_config(
         kv_connector="MooncakeConnector", kv_role="kv_consumer", hf_overrides=overrides
@@ -3818,35 +3739,96 @@ def test_tp_split_kv_planes(p_tp, d_tp):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1)])
-def test_tp_packed_bhlnc_transfers_heads_across_layers(p_tp, d_tp):
-    """The second TP shard must copy the last two heads of both layers."""
-    names = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
+@pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1), (1, 1)])
+@pytest.mark.parametrize(
+    "heads,hybrid",
+    [(2, False), (4, False), (8, True)],
+    ids=["qwen2.5", "multi-head", "gpt-oss"],
+)
+def test_tp_packed_bhlnc_transfers_heads_across_layers(p_tp, d_tp, heads, hybrid):
+    """Coalesce interleaved heads across layers only within a block-id space."""
 
     def register(tp):
         spec = AttentionSpec(
-            block_size=16, num_kv_heads=4 // tp, head_size=64, dtype=torch.float16
+            block_size=16, num_kv_heads=heads // tp, head_size=64, dtype=torch.float16
         )
-        group = make_kv_cache_group(names, spec)
-        return _tp_worker([group], KVCacheLayout.BHLNC, tp, tp - 1)
+        groups = [make_kv_cache_group(["layers.0", "layers.2"], spec)]
+        if hybrid:
+            groups.append(
+                make_kv_cache_group(
+                    ["layers.1", "layers.3"],
+                    spec,
+                    manager_config=SlidingWindowManager.config(sliding_window=128),
+                )
+            )
+        return _tp_worker(groups, KVCacheLayout.BHLNC, tp, tp - 1, total_heads=heads)
 
     def shard(caches, region):
         (buf,) = caches.memory.base_tensors
-        start = region.base_addr - buf.data_ptr() + region.block_len
+        block_id = region.group_index + 1
+        start = region.base_addr - buf.data_ptr() + block_id * region.block_len
         return buf.narrow(0, start, region.kv_block_len)
 
     producer, decoder = register(p_tp), register(d_tp)
-    (src,), (dst,) = _tp_regions(producer, decoder)
+    src, dst = _tp_regions(producer, decoder)
     source = producer.device_kv_caches
     target = decoder.device_kv_caches
-    for i, name in enumerate(names):
-        target[name][1].zero_()
-        for head, data in enumerate(source[name][1]):
+    groups = producer.kv_cache_config.transfer_group_index_by_layer
+    for i, name in enumerate(source):
+        block_id = groups[name] + 1
+        target[name][block_id].zero_()
+        for head, data in enumerate(source[name][block_id]):
             data.fill_(10 * i + head + 1)
-    shard(target, dst).copy_(shard(source, src))
-    for name in names:
-        assert torch.equal(target[name][1, -2:], source[name][1, -2:])
-        assert not target[name][1, :-2].count_nonzero()
+    assert sorted(r.group_index for r in src) == sorted(set(groups.values()))
+    for left, right in zip(src, dst, strict=True):
+        shard(target, right).copy_(shard(source, left))
+    n = heads // max(p_tp, d_tp)
+    for name, group in groups.items():
+        block_id = group + 1
+        assert torch.equal(target[name][block_id, -n:], source[name][block_id, -n:])
+        assert not target[name][block_id, :-n].count_nonzero()
+
+
+@pytest.mark.cpu_test
+def test_layerwise_bhlnc_keeps_each_writer_separate():
+    """Adjacent layers become ready independently in layerwise mode."""
+    names = ["layers.0", "layers.1"]
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float16
+    )
+    config, caches = _allocate_kv_caches(
+        [make_kv_cache_group(names, spec)], layout=KVCacheLayout.BHLNC
+    )
+    with mooncake_register_worker(config, transfer_mode="layerwise") as (worker, _):
+        worker.register_kv_caches(caches)
+        meta = worker._build_pull_metadata({}, include_layout=True)
+        src, dst = worker._prepare_layerwise_regions(meta)
+    assert src == dst
+    assert [(r.layer_name, r.base_addr, r.kv_block_len) for r in src] == [
+        (name, head.data_ptr(), head.nbytes)
+        for name in names
+        for head in caches[name][0]
+    ]
+
+
+@pytest.mark.cpu_test
+def test_packed_bhlnc_partial_pp_copies_only_common_layers():
+    """A smaller PP stage can address its layers within a wider peer row."""
+    spec = AttentionSpec(
+        block_size=16, num_kv_heads=2, head_size=64, dtype=torch.float16
+    )
+    names = ["layers.0", "layers.1", "layers.2"]
+    layout = KVCacheLayout.BHLNC
+    producer = _tp_worker([make_kv_cache_group(names[1:], spec)], layout, 1)
+    decoder = _tp_worker([make_kv_cache_group(names, spec)], layout, 1)
+    meta = producer._build_xfer_metadata({}, include_regions=True)
+    meta.remote_pp_size = 2
+    dst, src, error = decoder._prepare_transfer_regions(meta, is_pull=True)
+    assert error is None
+    for regions, worker in ((src, producer), (dst, decoder)):
+        layer = worker.device_kv_caches[names[1]]
+        assert [r.base_addr for r in regions] == [h.data_ptr() for h in layer[0]]
+        assert [r.kv_block_len for r in regions] == [spec.page_size_bytes] * 2
 
 
 @pytest.mark.cpu_test
@@ -4689,7 +4671,6 @@ async def test_send_kv_to_decode_releases_sending_on_transfer_error():
     worker.tp_size = 1
     worker.pp_size = 1
     worker.use_mla = True
-    worker.opaque_packed_storages = set()
     worker._expired_transfer_ids = {}
     worker.finished_sending_reqs = set()
     worker.transfer_topo = MagicMock()
