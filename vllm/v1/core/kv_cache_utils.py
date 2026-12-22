@@ -262,6 +262,10 @@ class FreeKVCacheBlockQueue:
     Note that we maintain this order by reversing the block order when free
     blocks of a request. This operation is outside of this class.
 
+    The queue holds four consecutive regions, evicted in this order: uncached
+    blocks (`prepend_n`), demoted blocks (`insert_before_cached`), cached LRU
+    blocks (`append_n`) and protected blocks (`append_protected_n`).
+
     Args:
         blocks: A list of KVCacheBlock objects.
 
@@ -285,9 +289,10 @@ class FreeKVCacheBlockQueue:
         # in the queue has prev and next blocks.
         self.fake_free_list_head = KVCacheBlock(block_id=-1)
         self.fake_free_list_tail = KVCacheBlock(block_id=-1)
-        # First block inserted via append/append_n (the cached/evict-last tail).
-        # Maintained so middle-tier blocks can be spliced before it in O(1).
+        # First cached and first protected block, or None if that region is
+        # empty. Maintained so blocks can be spliced before them in O(1).
         self._cached_head: KVCacheBlock | None = None
+        self._protected_head: KVCacheBlock | None = None
         if self.num_free_blocks > 0:
             # Connect fake_head and fake_tail to the first and last block
             # respectively.
@@ -330,16 +335,27 @@ class FreeKVCacheBlockQueue:
         head.next_free_block = next_block
         next_block.prev_free_block = head
 
-        if first_block is self._cached_head:
-            self._cached_head = (
-                next_block if next_block is not self.fake_free_list_tail else None
-            )
+        self._advance_heads(first_block, next_block)
 
         # Remove the block from the linked list.
         first_block.prev_free_block = first_block.next_free_block = None
 
         self.num_free_blocks -= 1
         return first_block
+
+    def _advance_heads(self, block: KVCacheBlock, next_block: KVCacheBlock) -> None:
+        """Update a region head if `block`, now unlinked, was one."""
+        if block is self._cached_head:
+            self._cached_head = (
+                next_block
+                if next_block is not self.fake_free_list_tail
+                and next_block is not self._protected_head
+                else None
+            )
+        elif block is self._protected_head:
+            self._protected_head = (
+                next_block if next_block is not self.fake_free_list_tail else None
+            )
 
     def popleft_n(self, n: int) -> list[KVCacheBlock]:
         """Pop the first n free blocks and reduce num_free_blocks by n.
@@ -365,10 +381,7 @@ class FreeKVCacheBlockQueue:
             if next_block is not None:
                 self.fake_free_list_head.next_free_block = next_block
                 next_block.prev_free_block = self.fake_free_list_head
-            if curr_block is self._cached_head:
-                self._cached_head = (
-                    next_block if next_block is not self.fake_free_list_tail else None
-                )
+                self._advance_heads(curr_block, next_block)
             return [curr_block]
 
         # Pop n blocks from the head of the list
@@ -387,9 +400,20 @@ class FreeKVCacheBlockQueue:
             # the new first block.
             self.fake_free_list_head.next_free_block = curr_block
             curr_block.prev_free_block = self.fake_free_list_head
+        # A popped head's region now starts at the new first block, if that
+        # block is still in it. The protected region comes last, so update it
+        # first.
+        tail = self.fake_free_list_tail
+        if (
+            self._protected_head is not None
+            and self._protected_head.prev_free_block is None
+        ):
+            self._protected_head = curr_block if curr_block is not tail else None
         if self._cached_head is not None and self._cached_head.prev_free_block is None:
             self._cached_head = (
-                curr_block if curr_block is not self.fake_free_list_tail else None
+                curr_block
+                if curr_block is not tail and curr_block is not self._protected_head
+                else None
             )
         return ret
 
@@ -412,41 +436,21 @@ class FreeKVCacheBlockQueue:
         # Link the next block to the previous block.
         next_block.prev_free_block = prev_block
 
-        if block is self._cached_head:
-            self._cached_head = (
-                next_block if next_block is not self.fake_free_list_tail else None
-            )
+        self._advance_heads(block, next_block)
 
         # Remove the block from the linked list.
         block.prev_free_block = block.next_free_block = None
         self.num_free_blocks -= 1
 
     def append(self, block: KVCacheBlock) -> None:
-        """Put a block back into the free list and increase
+        """Put a block at the end of the cached region and increase
         num_free_blocks by 1.
 
         Args:
             block: The block to append.
 
         """
-        tail = self.fake_free_list_tail
-        last_block = tail.prev_free_block
-        if last_block is None:
-            raise RuntimeError(
-                "prev_free_block of fake_free_list_tail should always exist"
-            )
-        # Connect the new block after the last block.
-        last_block.next_free_block = block
-        block.prev_free_block = last_block
-
-        # Connect the fake tail after the new block.
-        block.next_free_block = tail
-        tail.prev_free_block = block
-
-        if self._cached_head is None:
-            self._cached_head = block
-
-        self.num_free_blocks += 1
+        self.append_n([block])
 
     def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
         """Put a list of blocks at the front of the free list."""
@@ -470,7 +474,8 @@ class FreeKVCacheBlockQueue:
         self.num_free_blocks += len(blocks)
 
     def append_n(self, blocks: list[KVCacheBlock]) -> None:
-        """Put a list of blocks back into the free list
+        """Put a list of blocks at the end of the cached region, before any
+        protected block.
 
         Args:
             blocks: The blocks to append.
@@ -478,37 +483,36 @@ class FreeKVCacheBlockQueue:
         """
         if not blocks:
             return
-
-        tail = self.fake_free_list_tail
-        last_block = tail.prev_free_block
-        assert last_block is not None, (
-            "prev_free_block of fake_free_list_tail should always exist"
-        )
-        # Add inter-connections between consecutive blocks
-        for block in blocks:
-            block.prev_free_block = last_block
-            last_block.next_free_block = block
-            last_block = block
-
-        # Connect the last block of <blocks> to the fake tail
-        last_block.next_free_block = tail
-        tail.prev_free_block = last_block
-
+        self._insert_before(self._protected_head, blocks)
         if self._cached_head is None:
             self._cached_head = blocks[0]
 
-        self.num_free_blocks += len(blocks)
-
-    def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
-        """Insert blocks right before the first appended block (or at the tail
-        if none exist), preserving FIFO order among inserted blocks."""
+    def append_protected_n(self, blocks: list[KVCacheBlock]) -> None:
+        """Put a list of blocks at the end of the protected region, the tail
+        of the queue."""
         if not blocks:
             return
-        target = (
-            self._cached_head
-            if self._cached_head is not None
-            else self.fake_free_list_tail
-        )
+        self._insert_before(None, blocks)
+        if self._protected_head is None:
+            self._protected_head = blocks[0]
+
+    def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
+        """Insert blocks right before the first cached block (or the first
+        protected block, or the tail), preserving FIFO order among inserted
+        blocks."""
+        target = self._cached_head
+        if target is None:
+            target = self._protected_head
+        self._insert_before(target, blocks)
+
+    def _insert_before(
+        self, target: KVCacheBlock | None, blocks: list[KVCacheBlock]
+    ) -> None:
+        """Splice `blocks` in order before `target`, or the tail if None."""
+        if not blocks:
+            return
+        if target is None:
+            target = self.fake_free_list_tail
         prev_block = target.prev_free_block
         assert prev_block is not None
         for block in blocks:
@@ -520,7 +524,9 @@ class FreeKVCacheBlockQueue:
         self.num_free_blocks += len(blocks)
 
     def reset_cached_head(self) -> None:
+        """Treat every free block as uncached; later inserts go after them."""
         self._cached_head = None
+        self._protected_head = None
 
     def get_all_free_blocks(self) -> list[KVCacheBlock]:
         """Get all free blocks in the free list. Mainly used for testing.
