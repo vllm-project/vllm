@@ -490,9 +490,9 @@ class TestExtractToolCalls:
         args = json.loads(result.tool_calls[0].function.arguments)
         assert args["value"] is None
 
-    def test_null_coerced_back_to_string_by_schema(self):
-        """string="false" with 'null' is json-parsed to None, but the
-        engine's schema fixer coerces it back to "null" for string schemas."""
+    def test_null_not_coerced_back_to_string_by_schema(self):
+        """string="false" with 'null' is json-parsed to None and stays
+        None even for string schemas (see #76822)."""
         tool = ChatCompletionToolsParam(
             function=FunctionDefinition(
                 name="echo",
@@ -514,8 +514,7 @@ class TestExtractToolCalls:
         )
         result = parser.extract_tool_calls(model_output, None)
         args = json.loads(result.tool_calls[0].function.arguments)
-        assert args["text"] == "null"
-        assert isinstance(args["text"], str)
+        assert args["text"] is None
 
     def test_no_schema_parses_json(self):
         """Without a tool schema, string='false' params are JSON-parsed."""

@@ -705,11 +705,19 @@ class TestFixArgTypes:
         result = engine._fix_arg_types('{"flag": true}', "f")
         assert '"flag": "true"' in result
 
-    def test_string_param_reverted_from_null(self):
+    def test_null_param_not_turned_into_string(self):
         tool = _make_tool("f", {"val": {"type": "string"}})
         engine = _make_engine(tools=[tool])
         result = engine._fix_arg_types('{"val": null}', "f")
-        assert '"val": "null"' in result
+        assert json.loads(result)["val"] is None
+
+    def test_null_string_kept_for_optional_string(self):
+        tool = _make_tool(
+            "f", {"val": {"anyOf": [{"type": "string"}, {"type": "null"}]}}
+        )
+        engine = _make_engine(tools=[tool])
+        result = engine._fix_arg_types('{"val": "null"}', "f")
+        assert json.loads(result)["val"] == "null"
 
     def test_int_param_not_changed(self):
         tool = _make_tool("f", {"count": {"type": "integer"}})
@@ -748,7 +756,7 @@ class TestFixArgTypes:
             ({"flag": {"type": "boolean"}}, '{"flag": "true"}', '"flag": true'),
             ({"flag": {"type": "boolean"}}, '{"flag": "false"}', '"flag": false'),
             ({"val": {"type": "null"}}, '{"val": "null"}', '"val": null'),
-            ({"val": {"type": ["string", "null"]}}, '{"val": "null"}', '"val": null'),
+            ({"val": {"type": ["integer", "null"]}}, '{"val": "null"}', '"val": null'),
             ({"score": {"type": "number"}}, '{"score": "108."}', '"score": 108'),
         ],
         ids=[
@@ -757,7 +765,7 @@ class TestFixArgTypes:
             "string_to_bool_true",
             "string_to_bool_false",
             "string_to_null",
-            "string_to_null_union",
+            "string_to_null_int_union",
             "trailing_dot_float",
         ],
     )

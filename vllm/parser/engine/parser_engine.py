@@ -351,8 +351,14 @@ class ParserEngine(Parser):
 
         Returns `(coerced_value, changed)`.
         """
+        # Decoded null / "null" keep their JSON type (see #76822).
+        if value is None:
+            return value, False
+
         if isinstance(value, str):
             types = extract_types_from_schema(schema)
+            if value.lower() == "null" and "string" in types:
+                return value, False
             coerced = coerce_to_schema_type(value, types)
             if coerced is not value:
                 return coerced, True
