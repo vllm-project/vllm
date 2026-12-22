@@ -20,6 +20,9 @@ from vllm.model_executor.kernels.linear.nvfp4.flashinfer import (
     FlashInferCuteDslNvFp4W4A16LinearKernel,
 )
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear_backend_targets import (
+    layer_linear_backend_scope,
+)
 
 from . import nvfp4_gemv
 
@@ -217,7 +220,9 @@ def install_flint_dense_kernels(model: nn.Module) -> None:
             _DENSE_SUFFIXES
         ):
             pdl = not module.prefix.endswith(_BF16_NO_PDL_SUFFIXES)
-            module.quant_method = FlintBf16LinearMethod(pdl)
+            # Its BF16 fallback GEMM is picked here, for this layer's backend.
+            with layer_linear_backend_scope(module):
+                module.quant_method = FlintBf16LinearMethod(pdl)
             count += 1
     logger.info("Flint dense GEMV installed on %d linear layers", count)
 

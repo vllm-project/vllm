@@ -246,7 +246,10 @@ class ZayaRouterFold(nn.Module):
         self.qkv_rows = attn.qkv_proj.proj.weight.shape[0]
         self.o_rows = attn.o_proj.weight.shape[0]
         config = get_current_vllm_config_or_none()
-        backend = config.kernel_config.linear_backend if config is not None else "auto"
+        # A `linear_backend_targets` pattern on the folded projections wins.
+        backend = getattr(attn.qkv_proj.proj, "linear_backend_override", None) or (
+            config.kernel_config.linear_backend if config is not None else "auto"
+        )
         spec = _FLASHINFER_BF16_BACKENDS.get(backend)
         self.linear_backend = (
             backend if spec is not None and spec.is_supported() else "auto"
@@ -266,6 +269,9 @@ class ZayaRouterFold(nn.Module):
             and all(
                 isinstance(m.quant_method, UnquantizedLinearMethod) for m in linears
             )
+            # One GEMM runs both: their `linear_backend_targets` must agree.
+            and getattr(attn.qkv_proj.proj, "linear_backend_override", None)
+            == getattr(attn.o_proj, "linear_backend_override", None)
         )
 
     @torch.no_grad()

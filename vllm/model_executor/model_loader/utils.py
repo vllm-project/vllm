@@ -21,6 +21,9 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear_backend_targets import (
+    layer_linear_backend_scope,
+)
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -273,7 +276,11 @@ def process_weights_after_loading(
                 if isinstance(quant_method, (OnlineLinearBase, OnlineMoEMethodBase))
                 else nullcontext()
             )
-            with loading_context, timing_context:
+            with (
+                loading_context,
+                timing_context,
+                layer_linear_backend_scope(module),
+            ):
                 # Quantize the staged fused shared experts into their slots.
                 shared_expert_loader = getattr(
                     module, "shared_expert_online_loader", None

@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from dataclasses import asdict, fields
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
 
+import regex as re
 from pydantic import Field, field_validator, model_validator
 
 from vllm.config.utils import (
@@ -653,6 +654,25 @@ class KernelConfig:
     precedence over `linear_backend`; for example,
     `{"nvfp4_w4a16": "humming"}`."""
 
+    linear_backend_targets: dict[str, LinearBackend] | None = Field(
+        default=None, min_length=1
+    )
+    """Backend overrides keyed by layer name: an exact name, a `re:` regex, or
+    an fnmatch pattern, as in `quantization_config.targets`. A fused layer
+    matches by its own name only, not by its shards. A matching layer uses its
+    backend ahead of `linear_backend_per_quant` and `linear_backend`; others
+    are unaffected.
+    Draft model layers are matched under a `draft_model.` prefix; for example,
+    `{"draft_model.*": "auto", "model.layers.*.mlp.*": "b12x"}`. A layer may
+    match at most one pattern. `--linear-backend` also takes this dict, with an
+    optional `"*"` key for `linear_backend`, the fallback after
+    `linear_backend_per_quant`.
+
+    It applies to the kernels each `LinearBase` layer selects, and those of LM
+    heads that use a linear quantization method. Configurations
+    that require `linear_backend="auto"`, such as the Qwen3.5 XPU specialized
+    decode path, are rejected while it is set."""
+
     rdna_hybrid_w4a16_prefill_dequant: RDNAHybridW4A16PrefillDequantMode = "disable"
     """Cache a dense dequantized copy of each weight for the RDNA hybrid W4A16
     linear kernel's prefill GEMM. Applies only on gfx11/gfx12 RDNA GPUs, where
@@ -706,6 +726,36 @@ class KernelConfig:
             return value.lower().replace("-", "_")
         return value
 
+    @field_validator("linear_backend_targets", mode="before")
+    @classmethod
+    def _normalize_linear_backend_targets(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        targets = {}
+        for pattern, backend in value.items():
+            if not isinstance(pattern, str):
+                raise ValueError(
+                    "linear_backend_targets keys must be strings, got "
+                    f"{type(pattern).__name__}"
+                )
+            if pattern == "*":
+                raise ValueError(
+                    'linear_backend_targets cannot contain "*"; set '
+                    "linear_backend instead."
+                )
+            if pattern.startswith("re:"):
+                try:
+                    re.compile(pattern[3:])
+                except re.error as e:
+                    raise ValueError(
+                        f"linear_backend_targets key {pattern} is not a valid "
+                        f"regex: {e}"
+                    ) from e
+            if isinstance(backend, str):
+                backend = backend.lower().replace("-", "_")
+            targets[pattern] = backend
+        return targets
+
     @field_validator("sparse_indexer_topk_backend", mode="before")
     @classmethod
     def _normalize_sparse_indexer_topk_backend(cls, value: Any) -> Any:
@@ -758,6 +808,8 @@ class KernelConfig:
         }
         if self.linear_backend_per_quant is None:
             ignored_factors.add("linear_backend_per_quant")
+        if self.linear_backend_targets is None:
+            ignored_factors.add("linear_backend_targets")
         if include_ir_impls:
             return get_compile_factors(self, ignored_factors)
         # Eager dispatch depends on provider priority, but has no compiled

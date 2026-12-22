@@ -10,6 +10,7 @@ from torch import nn
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear_backend_targets import draft_model_scope
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.utils.math_utils import cdiv
@@ -189,12 +190,13 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
         config.quant_config = VllmConfig.get_quantization_config(
             self.draft_model_config, get_draft_load_config(config)
         )
-        draft = get_model(
-            vllm_config=config,
-            model_config=self.draft_model_config,
-            load_config=get_draft_load_config(config),
-            prefix="dfly",
-        )
+        with draft_model_scope():
+            draft = get_model(
+                vllm_config=config,
+                model_config=self.draft_model_config,
+                load_config=get_draft_load_config(config),
+                prefix="dfly",
+            )
         if not isinstance(draft, self.draft_model_cls):
             raise TypeError("DFly speculator requires HYV4DFlyForCausalLM")
         language_model = (

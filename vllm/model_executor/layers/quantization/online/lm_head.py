@@ -21,6 +21,10 @@ from vllm.model_executor.kernels.linear import (
     choose_mp_linear_kernel,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.linear_backend_targets import (
+    draft_model_scope,
+    layer_linear_backend_scope,
+)
 from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import QuantKey
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -289,7 +293,9 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
     dtype = lm_head.weight.dtype
-    with set_default_torch_dtype(dtype):
+    # The copy is the drafter's head: `linear_backend_targets` matches it as
+    # `draft_model.<source prefix>`, also when it is re-derived later.
+    with draft_model_scope(), set_default_torch_dtype(dtype):
         head = ParallelLMHead(
             lm_head.num_embeddings,
             lm_head.embedding_dim,
@@ -307,7 +313,8 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
         output_dim=0,
         weight_loader=_quantized_at_load,
     )
-    head.quant_method.process_weights_after_loading(head)
+    with layer_linear_backend_scope(head):
+        head.quant_method.process_weights_after_loading(head)
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
     for param in head.parameters(recurse=False):

@@ -72,6 +72,32 @@ bits the layer requests. NVFP4 weight-only layers (`nvfp4_w4a16`) use only the
 kernels that run 16-bit activations, so a backend listed for NVFP4 can have no
 kernel for that key.
 
+`--linear-backend` also takes a dict of layer-name patterns: an exact name, a
+`re:` regex, or an fnmatch pattern, as in `quantization_config.targets`. A
+fused layer matches by its own name only. A matching layer uses its backend ahead of
+`linear_backend_per_quant`. The optional `"*"` entry sets `--linear-backend`,
+the fallback for layers that match no pattern and no
+`linear_backend_per_quant` key:
+
+```bash
+vllm serve <model>   --linear-backend '{"*": "b12x", "draft_model.*": "auto"}'
+```
+
+Draft model layers are matched under a `draft_model.` prefix, so a pattern can
+tell them apart from target layers of the same name. A drafter's quantized copy
+of the target LM head is matched as `draft_model.` plus the head's name, for
+example `draft_model.lm_head`. A draft layer built without a name is matched
+as `draft_model.`, so only `draft_model.*` covers it. A layer that matches more than one pattern is an
+error. The patterns set `kernel_config.linear_backend_targets`.
+
+- A fused layer (such as `qkv_proj`) matches by its own name, not by the
+  names of the layers fused into it.
+- Patterns apply to the kernels of linear layers, quantized or not, and of LM
+  heads that use a linear quantization method. An LM head left as a plain
+  embedding weight (no quantization method) keeps automatic selection.
+- Configurations that require `--linear-backend auto`, such as the Qwen3.5 XPU
+  specialized decode path, are rejected while patterns are set.
+
 With a backend set, a quantization type is restricted to that backend's
 kernels:
 

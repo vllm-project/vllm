@@ -307,9 +307,16 @@ _KernelConfigT = TypeVar("_KernelConfigT", bound=MMLinearLayerConfig)
 
 
 def _get_linear_backend(*, quantization: str) -> str:
-    """Get the linear_backend setting from the current vllm config."""
+    """Get the linear_backend setting from the current vllm config: the
+    `linear_backend_targets` backend of the layer in scope if any, else the
+    `linear_backend_per_quant` entry, else `linear_backend`."""
     from vllm.config import get_current_vllm_config_or_none
+    from vllm.model_executor.layers.linear_backend_targets import (
+        current_layer_linear_backend,
+    )
 
+    if (layer_backend := current_layer_linear_backend()) is not None:
+        return layer_backend
     if (config := get_current_vllm_config_or_none()) is None:
         return "auto"
     overrides = config.kernel_config.linear_backend_per_quant

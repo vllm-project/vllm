@@ -12,6 +12,9 @@ from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.linear_backend_targets import (
+    layer_linear_backend_scope,
+)
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -56,7 +59,9 @@ class DequantLinearMethod(LinearMethodBase):
             or getattr(layer, "quantizes_on_load", False)
         ):
             return False
-        layer.quant_method = cls(layer.quant_method)
+        # The BF16 GEMM is picked here, for this layer's backend.
+        with layer_linear_backend_scope(layer):
+            layer.quant_method = cls(layer.quant_method)
         _load_weight_in_sent_dtype(layer)
         return True
 

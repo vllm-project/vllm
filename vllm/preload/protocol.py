@@ -370,6 +370,8 @@ class WeightCacheKey:
     engram_dp_shared_memory: bool = False
     engram_embedding_across_dp: bool = False
     indexer_kv_dtype: str = "auto"
+    # Appended: the key is pickled by field position.
+    linear_backend_targets: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def from_model_config(
@@ -442,6 +444,9 @@ class WeightCacheKey:
             moe_backend=kernel_config.moe_backend,
             linear_backend=kernel_config.linear_backend,
             linear_backend_per_quant=linear_backend_per_quant,
+            linear_backend_targets=tuple(
+                sorted((kernel_config.linear_backend_targets or {}).items())
+            ),
             language_model_only=bool(mm_config and mm_config.language_model_only),
             mm_encoder_only=bool(mm_config and mm_config.mm_encoder_only),
             mm_disabled_modalities=tuple(

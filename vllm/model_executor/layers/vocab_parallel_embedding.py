@@ -21,6 +21,10 @@ from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.determinism.batch_invariant import (
     linear_batch_invariant,
 )
+from vllm.model_executor.layers.linear_backend_targets import (
+    layer_linear_backend_scope,
+    resolve_layer_linear_backend,
+)
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -319,11 +323,18 @@ class VocabParallelEmbedding(PluggableLayer):
         self.output_size_per_partition = self.num_embeddings_per_partition
         self.output_partition_sizes = [self.output_size_per_partition]
         self.prefix = prefix
+        # `kernel_config.linear_backend_targets` backend of a head's GEMM.
+        self.linear_backend_override = (
+            resolve_layer_linear_backend(prefix)
+            if isinstance(self, ParallelLMHead)
+            else None
+        )
 
         # Avoid overriding a preselected model-specific method with generic
         # config-based dispatch.
         if quant_method is None and quant_config is not None:
-            quant_method = resolve_quant_method(quant_config, self, prefix=prefix)
+            with layer_linear_backend_scope(self):
+                quant_method = resolve_quant_method(quant_config, self, prefix=prefix)
         if quant_method is None:
             quant_method = UnquantizedEmbeddingMethod()
 
@@ -371,15 +382,16 @@ class VocabParallelEmbedding(PluggableLayer):
             and isinstance(quant_method, UnquantizedEmbeddingMethod)
         )
 
-        self.quant_method.create_weights(
-            self,
-            self.input_size_per_partition,
-            self.output_partition_sizes,
-            self.input_size,
-            self.output_size,
-            params_dtype=params_dtype,
-            weight_loader=self.weight_loader,
-        )
+        with layer_linear_backend_scope(self):
+            self.quant_method.create_weights(
+                self,
+                self.input_size_per_partition,
+                self.output_partition_sizes,
+                self.input_size,
+                self.output_size,
+                params_dtype=params_dtype,
+                weight_loader=self.weight_loader,
+            )
         self.update_param_tp_status()
 
     def _finalize_cpu_embedding(self) -> None:

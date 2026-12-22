@@ -122,6 +122,10 @@ def validate_deployment(config: VllmConfig) -> None:
         ),
         (parallel.enable_dbo or parallel.ubatch_size > 1, "DBO is unqualified"),
         (config.kernel_config.linear_backend != "auto", "requires linear_backend=auto"),
+        (
+            config.kernel_config.linear_backend_targets is not None,
+            "linear_backend_targets is unqualified",
+        ),
         (config.compilation_config.mode != 0, "requires eager compilation mode=0"),
         (
             config.compilation_config.cudagraph_mode
