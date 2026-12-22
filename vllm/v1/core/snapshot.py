@@ -224,6 +224,19 @@ class Snapshot:
         if self.state is not None:
             self.attach_state(self.state)
 
+    def is_kv_only_leaf(self) -> bool:
+        return self.state is None and not self.children and not self.pins
+
+    def absorb_parent(self, layout: "SnapshotLayout") -> None:
+        """Transfer a retired KV-only leaf's holds without copying the prefix."""
+        parent = self.parent
+        assert parent is not None and parent.is_kv_only_leaf()
+        parent.alive = False
+        for gid in layout.kv_group_ids:
+            parent.blocks[gid].extend(self.blocks[gid])
+        self.blocks = parent.blocks
+        self.parent = parent.parent
+
     def attach_state(self, window: list[KVCacheBlock]) -> None:
         self.state = gc_untrack(window)
         for block in window:

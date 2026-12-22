@@ -104,6 +104,7 @@ class KVCacheManager:
                     manager.shared_prefix_checkpoint = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        self.can_load_recurrent_state = False
         # Called when an allocation is short; returns True only if it can now proceed.
         self.reclaim_blocks: Callable[[str, int, int], bool] | None = None
         self.retained_hit_group_ids = tuple(
@@ -685,10 +686,19 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
-            if num_new_computed_tokens:
-                self.coordinator.acquire(
-                    request.request_id, hit, num_local_computed_tokens
+            if self.snapshot_cache is not None:
+                remote_state = (
+                    num_external_computed_tokens > 0
+                    and self.can_load_recurrent_state
+                    and not request.resumable
                 )
+                if num_new_computed_tokens or remote_state:
+                    self.snapshot_cache.acquire(
+                        request.request_id,
+                        hit,
+                        num_local_computed_tokens,
+                        remote_prefix=request.block_hashes if remote_state else None,
+                    )
             self.coordinator.allocate_new_computed_blocks(
                 request_id=request.request_id,
                 new_computed_blocks=new_computed_block_list,

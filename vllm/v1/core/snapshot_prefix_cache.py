@@ -30,13 +30,14 @@ from vllm.v1.core.snapshot import CachePartialBlock, Snapshot, SnapshotLayout
 
 
 class _ReqState:
-    __slots__ = ("current_snapshot", "cut", "committing", "num_hit")
+    __slots__ = ("current_snapshot", "cut", "committing", "num_hit", "remote_state")
 
     def __init__(self, num_hit: int = 0) -> None:
         self.current_snapshot: Snapshot | None = None
-        self.cut: Snapshot | None = None  # Unpinned remainder of a shortened hit.
+        self.cut: Snapshot | None = None  # Unpinned prefix available to a later commit.
         self.committing = True  # False once the chain can no longer grow.
         self.num_hit = num_hit
+        self.remote_state = False
 
 
 class SnapshotCache:
@@ -155,12 +156,25 @@ class SnapshotCache:
         return None
 
     def acquire(
-        self, request_id: str, hit: SnapshotHit | None, num_local_tokens: int
+        self,
+        request_id: str,
+        hit: SnapshotHit | None,
+        num_local_tokens: int,
+        *,
+        remote_prefix: Sequence[BlockHash] | None = None,
     ) -> None:
         """Only the hit accepted by the scheduler gets a pin."""
         if request_id in self.reqs:
             return
         rs = self.reqs[request_id] = _ReqState(num_local_tokens)
+        rs.remote_state = (
+            remote_prefix is not None
+            and len(self.layout.pending_group_ids) == len(self.layout.state_groups)
+            and not self.layout.tail_groups
+        )
+        # A transfer can reuse more KV than the last local recovery point.
+        if rs.remote_state and num_local_tokens and remote_prefix is not None:
+            rs.cut = self.nodes.get(self.layout.key(remote_prefix, num_local_tokens))
         if hit is None:
             return
         node = hit.snapshot
@@ -172,6 +186,10 @@ class SnapshotCache:
                 node = node.parent
         if node is not None and node.alive:
             self._move_pin(rs, node)
+
+    def uses_remote_state(self, request_id: str) -> bool:
+        rs = self.reqs.get(request_id)
+        return rs is not None and rs.remote_state
 
     def _move_pin(self, rs: _ReqState, node: Snapshot | None) -> None:
         """Move the request's single pin. Only unpinned tips rejoin the LRU."""
@@ -224,7 +242,7 @@ class SnapshotCache:
         node = self.nodes.get(prefix_hash)
         kv_only = self.hybrid and state_blocks is None
         if node is None:
-            # A shortened local hit can still supply KV to a deeper snapshot.
+            # A shortened hit or a connector's KV prefix can supply the parent.
             cut = request_state.cut
             start = parent.position if parent is not None else 0
             if cut is not None and cut.alive and start < cut.position < position:
@@ -247,6 +265,9 @@ class SnapshotCache:
             if kv_only:
                 self.eviction.add(node)
         elif kv_only:
+            if request_state.remote_state and node.is_kv_only_leaf():
+                self.eviction.discard(node)
+                self.eviction.add(node)
             return []
         elif state_blocks is not None and node.state is None:
             if self.sub_block and self.layout.pending_group_ids:
@@ -258,6 +279,9 @@ class SnapshotCache:
                 self._record_window(node.position)
         node.add_draft_blocks(self.layout, block_tables)
         if not kv_only:
+            # KV-only tails never raise the bound for local recovery.
+            if position > self.max_position:
+                self.max_position = position
             self._move_pin(request_state, node)
         return self._take_released()
 
@@ -295,13 +319,19 @@ class SnapshotCache:
 
     def _insert_snapshot(self, node: Snapshot) -> None:
         node.retain(self.layout)
+        parent = node.parent
+        if self.hybrid and parent is not None and parent.is_kv_only_leaf():
+            # Transfer the previous turn's holds instead of retaining them twice.
+            self.eviction.discard(parent)
+            del self.nodes[parent.key]
+            if parent.parent is not None:
+                parent.parent.children.remove(parent.key)
+            node.absorb_parent(self.layout)
         self.nodes[node.key] = node
         if self.layout.composable:
             self._record_window(node.position)
             bucket = (node.position - 1) // self.layout.window_stride
             self.window_counts[bucket] = self.window_counts.get(bucket, 0) + 1
-        if node.position > self.max_position:
-            self.max_position = node.position
         if node.parent is not None:
             node.parent.children.append(node.key)
 

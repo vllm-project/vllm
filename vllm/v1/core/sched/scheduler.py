@@ -417,6 +417,11 @@ class Scheduler(SchedulerInterface):
         # Bind after construction so connectors can access the cache manager.
         if self.connector is not None:
             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
+            transfer = vllm_config.kv_transfer_config
+            if transfer is not None and transfer.kv_role == "kv_consumer":
+                self.kv_cache_manager.can_load_recurrent_state = (
+                    self.connector.supports_divergent_local_hybrid_hits
+                )
         self.kv_checksum = KVChecksumScheduler.create(
             self.vllm_config, self.kv_cache_manager, self.connector
         )

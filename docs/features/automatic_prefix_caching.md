@@ -33,7 +33,12 @@ Choose a value that divides the block size of every prefix-cacheable KV cache gr
 
 ### Decode checkpoint alignment
 
-Under sparse retention, a finished request retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
+Under sparse retention, a finished request normally retains its latest decode checkpoint on the common block grid of all KV cache groups. With DCP, attention blocks are larger than Mamba blocks, so a follow-up turn resumes from that boundary and reprocesses at most one common block of old tokens.
+
+For disaggregated prefill and decode, a dedicated `kv_consumer` in snapshot mode can reuse attention KV when its connector supplies the recurrent state.
+With `--prefix-cache-retention-interval 0` and only attention KV and recurrent groups, a successful remote load lets the decoder retain the aligned KV prefix at normal completion without saving an extra decode checkpoint.
+A later request can skip transferring that prefix. If the connector cannot supply the new state, local computation resumes from the last complete checkpoint or starts over.
+Preemption still preserves the usual local recovery path.
 
 ### Superseded Mamba state eviction
 

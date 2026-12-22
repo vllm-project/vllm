@@ -116,11 +116,6 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
             block_hashes, max_cache_hit_length, num_request_tokens
         )
 
-    def acquire(
-        self, request_id: str, hit: SnapshotHit | None, num_local_tokens: int
-    ) -> None:
-        self.snapshot_cache.acquire(request_id, hit, num_local_tokens)
-
     def estimate_cached_tokens(self, request_id: str) -> int:
         # A detached checkpoint need not be in the request's block table.
         return self.snapshot_cache.committed_length(request_id, resumable_only=True)
@@ -304,31 +299,60 @@ class SnapshotKVCacheCoordinator(MultiGroupKVCacheCoordinator):
                 materialized=True,
             )
 
+    def _completed_turn(self, request: Request) -> bool:
+        return bool(self.layout.pending_group_ids) and request.status in (
+            RequestStatus.FINISHED_STOPPED,
+            RequestStatus.FINISHED_LENGTH_CAPPED,
+            RequestStatus.FINISHED_REPETITION,
+        )
+
+    def _keep_kv_only(self, request: Request) -> bool:
+        """A dedicated consumer receives fresh recurrent state on the next turn."""
+        return (
+            self._completed_turn(request)
+            and self.retention_interval == 0
+            and not request.has_failed_kv_load
+            and self.snapshot_cache.uses_remote_state(request.request_id)
+        )
+
+    def cache_retained_blocks(self, request: Request) -> None:
+        if not self._keep_kv_only(request):
+            super().cache_retained_blocks(request)
+
     def _finish_request(self, request: Request) -> None:
         """Finish cache bookkeeping while the managers still hold the blocks."""
         cache = self.snapshot_cache
         tables = self.get_blocks(request.request_id)
-        for manager in self.single_type_managers:
-            manager.cache_blocks_on_free(request)
         # Hash lookahead can leave a computed tail without a prefix key.
         processed = min(
             request.num_processed_tokens,
             len(request.block_hashes) * self.layout.hash_block_size,
         )
+        completed_turn_hashes = None
         boundary = round_down(processed, self.scheduler_block_size)
-        self._cache_windows_on_free(request, tables, boundary)
-        self._commit_snapshots(request, tables, final_length=processed)
+        if self._keep_kv_only(request):
+            # The connector can reuse only a scheduler-aligned prefix.
+            if boundary > cache.committed_length(request.request_id):
+                released = cache.commit(
+                    request.request_id,
+                    prefix_hash=self.layout.key(request.block_hashes, boundary),
+                    position=boundary,
+                    block_tables=tables,
+                    state_blocks=None,
+                )
+                self.block_pool.release_cache_held(released)
+        else:
+            for manager in self.single_type_managers:
+                manager.cache_blocks_on_free(request)
+            self._cache_windows_on_free(request, tables, boundary)
+            self._commit_snapshots(request, tables, final_length=processed)
+            if self._completed_turn(request):
+                completed_turn_hashes = request.block_hashes
         if cache.sub_block:
             self._discard_unused_hashes(tables)
-        # Only a completed turn can supersede a previous checkpoint.
-        completed_turn = bool(self.layout.pending_group_ids) and request.status in (
-            RequestStatus.FINISHED_STOPPED,
-            RequestStatus.FINISHED_LENGTH_CAPPED,
-            RequestStatus.FINISHED_REPETITION,
-        )
         released = cache.finish_request(
             request.request_id,
-            completed_turn_hashes=request.block_hashes if completed_turn else None,
+            completed_turn_hashes=completed_turn_hashes,
             shared_prefix_boundary=request.shared_prefix_boundary,
         )
         self.block_pool.release_cache_held(released)

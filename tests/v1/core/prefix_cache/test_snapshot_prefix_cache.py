@@ -22,6 +22,7 @@ from tests.v1.core.utils import (
 )
 from tests.v1.kv_connector.unit import utils as pd_utils
 from vllm.config import KVTransferConfig
+from vllm.config.kv_transfer import KVRole
 from vllm.distributed.kv_events import BlockStored
 from vllm.distributed.kv_transfer.kv_connector.v1.base import SupportsHMA
 from vllm.sampling_params import SamplingParams
@@ -835,7 +836,13 @@ class _HybridMockKVConnector(pd_utils.MockKVConnector, SupportsHMA):
 
 
 def _load_scheduler(
-    hybrid: bool, mode: str, policy: str = "recompute", **kwargs
+    hybrid: bool,
+    mode: str,
+    policy: str = "recompute",
+    *,
+    role: KVRole = "kv_both",
+    remote_state: bool = False,
+    **kwargs,
 ) -> Scheduler:
     if "groups" not in kwargs:
         kwargs["groups"] = LAYOUTS["mamba" if hybrid else "fa"]()
@@ -845,12 +852,99 @@ def _load_scheduler(
         kv_transfer_config=KVTransferConfig(
             kv_connector=_HybridMockKVConnector.__name__,
             kv_connector_module_path=__name__,
-            kv_role="kv_both",
+            kv_role=role,
             kv_load_failure_policy=policy,
-            kv_connector_extra_config={"matched_tokens": 0, "is_async": False},
+            kv_connector_extra_config={
+                "matched_tokens": 0,
+                "is_async": False,
+                "supports_divergent_local_hybrid_hits": remote_state,
+            },
         ),
         **kwargs,
     )
+
+
+@pytest.mark.parametrize("policy", [SnapshotLRU, SupersededLRU])
+@pytest.mark.parametrize("layout,first_end", [("mamba", 112), ("mamba32", 96)])
+def test_pd_decode_extends_only_kv(policy, layout, first_end):
+    scheduler = _load_scheduler(
+        True,
+        "snapshot",
+        role="kv_consumer",
+        remote_state=True,
+        groups=LAYOUTS[layout](),
+    )
+    cache = _cache(scheduler)
+    cache.eviction = policy()
+    assert scheduler.connector is not None
+    hits = []
+
+    def load(request, local):
+        hits.append(local)
+        return request.num_prompt_tokens - 1 - local, False
+
+    scheduler.connector.get_num_new_matched_tokens = load
+    tokens = list(range(100))
+    for end in (first_end, first_end + 32, first_end + 64):
+        request = _request(tokens, max_tokens=20)
+        request.kv_transfer_params = {"do_remote_prefill": True}
+        _run(scheduler, request)
+        tokens = list(request.all_token_ids) + list(range(12))
+        assert _hit(scheduler, tokens) == 0
+        (node,) = cache.nodes.values()
+        assert node.position == end and node.state is None
+        assert all(b.cache_ref_cnt == 1 for b in node.blocks[0])
+    assert hits == [0, first_end, first_end + 32]
+
+
+def test_pd_decode_preserves_aligned_async_prefill():
+    scheduler = _load_scheduler(True, "snapshot", role="kv_consumer", remote_state=True)
+    assert scheduler.connector is not None
+    scheduler.connector.get_num_new_matched_tokens = lambda req, n: (96, True)
+    request = _request(list(range(97)), max_tokens=20)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    scheduler.add_request(request)
+    _step(scheduler)
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    _step(scheduler, finished_recving={request.request_id})
+    _run(scheduler)
+    tokens = list(request.all_token_ids)
+    assert _hit(scheduler, tokens) == 96
+    followup = _request(tokens)
+    followup.kv_transfer_params = {"do_remote_prefill": True}
+    _, local, _, diverged = scheduler._get_local_prefix_cache_hit(followup)
+    assert diverged and local == 112
+
+
+@pytest.mark.parametrize(
+    "role,can_load,external",
+    [("kv_consumer", True, 0), ("kv_consumer", False, 99), ("kv_both", True, 99)],
+)
+def test_pd_decode_keeps_local_fallback(role, can_load, external):
+    scheduler = _load_scheduler(True, "snapshot", role=role, remote_state=can_load)
+    assert scheduler.connector is not None
+    scheduler.connector.get_num_new_matched_tokens = lambda req, n: (external, False)
+    request = _request(list(range(100)), max_tokens=20)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    _run(scheduler, request)
+    assert _hit(scheduler, list(request.all_token_ids)) == 112
+
+
+def test_pd_decode_preemption_keeps_state():
+    scheduler = _load_scheduler(True, "snapshot", role="kv_consumer", remote_state=True)
+    assert scheduler.connector is not None
+    scheduler.connector.get_num_new_matched_tokens = lambda req, n: (99, False)
+    request = _request(list(range(100)), max_tokens=30)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    scheduler.add_request(request)
+    for _ in range(17):
+        _step(scheduler)
+    scheduler.running.remove(request)
+    scheduler._preempt_request(request, 0.0)
+    assert _hit(scheduler, list(request.all_token_ids)) == 112
+    scheduler.connector.get_num_new_matched_tokens = lambda req, n: (0, False)
+    _run(scheduler)
+    assert _hit(scheduler, list(request.all_token_ids)) == 128
 
 
 @pytest.mark.parametrize("load", [False, True])
