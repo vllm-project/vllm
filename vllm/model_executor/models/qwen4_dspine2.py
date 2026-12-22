@@ -13,7 +13,7 @@ from torch import nn
 
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.v1.worker.gpu.spec_decode.dspine2.config import (
+from vllm.v1.worker.gpu.spec_decode.dspine.qwen4_config import (
     DSpine2SpeculatorConfig,
     parse_dspine2_config,
 )

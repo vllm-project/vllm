@@ -6,16 +6,13 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from vllm.v1.worker.gpu.spec_decode.speculator_config import (
-    DraftModelSpeculatorConfig,
-)
+from vllm.v1.worker.gpu.spec_decode.dspine.config import DSpineSpeculatorConfig
 
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
-    from vllm.config import SpeculativeConfig
+    from vllm.config import SpeculativeConfig, VllmConfig
 
-_DEFAULT_MODEL = "tencent/Qwen4-35B-A3B-DSpine2-b8"
 _TARGET_LAYER_IDS = (19, 23, 27, 31, 35)
 _QSA_TARGET_LAYERS = (23, 27, 31, 35, 39)
 _GDN_LAYER_MAP = (None, None, 34, 34, 38)
@@ -216,70 +213,43 @@ def parse_dspine2_config(hf_config: PreTrainedConfig) -> dict[str, Any]:
     }
 
 
-class DSpine2SpeculatorConfig(DraftModelSpeculatorConfig):
-    base_method = "dspine2"
-    speculator_class = (
-        "vllm.v1.worker.gpu.spec_decode.dspine2.speculator.DSpine2Speculator"
-    )
-    uses_target_hidden_states = True
-    parallel_drafting = True
-    supports_watermarking = False
+class DSpine2SpeculatorConfig(DSpineSpeculatorConfig):
+    """DSpine with read-only target state instead of projected draft KV."""
+
+    speculator_class = "vllm.v1.worker.gpu.spec_decode.dspine.qwen4.DSpine2Speculator"
     projects_context_kv = False
-
-    @classmethod
-    def default_model(cls, spec: SpeculativeConfig) -> str | None:
-        return _DEFAULT_MODEL
-
-    @classmethod
-    def matches(cls, spec: SpeculativeConfig) -> bool:
-        draft = getattr(spec, "draft_model_config", None)
-        hf_config = getattr(draft, "hf_config", None)
-        if hf_config is None:
-            return False
-        architectures = getattr(hf_config, "architectures", None) or ()
-        return "Qwen4DSpine2DraftModel" in architectures or isinstance(
-            getattr(hf_config, "dspine2_config", None), dict
-        )
+    runs_bf16_draft_with_fp16_target = False
 
     @property
-    def uses_aux_hidden_states(self) -> bool:
-        return True
+    def num_lookahead_tokens(self) -> int:
+        # The anchor and seven proposals never occupy draft KV slots.
+        return 0
 
     @property
     def num_prefill_lookahead_tokens(self) -> int:
-        # DSpine2 consumes already-committed target features and does not
-        # prefetch a token into its own KV cache.
         return 0
 
     @classmethod
-    def resolve_num_speculative_tokens(cls, spec: SpeculativeConfig) -> None:
-        if spec.num_speculative_tokens is None:
-            spec.num_speculative_tokens = 7
-        if spec.num_speculative_tokens != 7:
-            raise ValueError(
-                "Qwen4 DSpine2 b8 requires num_speculative_tokens=7, "
-                f"got {spec.num_speculative_tokens}."
-            )
-
-    @classmethod
-    def adapt_draft_model_config(cls, spec: SpeculativeConfig) -> None:
+    def apply_options(cls, spec: SpeculativeConfig) -> None:
+        # Both explicit DFlash and checkpoint detection have wrapped the
+        # draft at this point. Keep the shared DFlash setup unchanged.
         draft = spec.draft_model_config
         hf_config = draft.hf_config
         target_hf_config = spec.target_model_config.hf_text_config
 
         parsed = parse_dspine2_config(hf_config)
 
-        draft_architectures = getattr(hf_config, "architectures", None) or ()
-        if "Qwen4DSpine2DraftModel" not in draft_architectures:
-            raise ValueError(
-                "DSpine2 draft model registry architecture must be "
-                f"Qwen4DSpine2DraftModel, got {draft_architectures}."
-            )
-        if getattr(hf_config, "model_type", None) != "qwen3":
-            raise ValueError(
-                "DSpine2 draft checkpoint must use model_type='qwen3', "
-                f"got {getattr(hf_config, 'model_type', None)!r}."
-            )
+        if spec.num_speculative_tokens != parsed["num_proposals"]:
+            raise ValueError("Qwen4 DSpine2 b8 requires num_speculative_tokens=7.")
+        checkpoint = getattr(hf_config, "model", hf_config)
+        if getattr(checkpoint, "model_type", None) != "qwen3":
+            raise ValueError("DSpine2 draft checkpoint must use model_type='qwen3'.")
+        if getattr(target_hf_config, "model_type", None) not in (
+            "qwen4_exp",
+            "qwen4_exp_text",
+            "qwen4_moe_text",
+        ):
+            raise ValueError("DSpine2 requires a Qwen4Exp target.")
         if getattr(draft, "dtype", None) not in (None, torch.bfloat16):
             raise ValueError(
                 "DSpine2 first version requires a BF16 draft model, "
@@ -328,10 +298,58 @@ class DSpine2SpeculatorConfig(DraftModelSpeculatorConfig):
                 f"16/32 GDN heads, got TP={tp_size}."
             )
 
-    @classmethod
-    def default_draft_decode_context_parallel_size(cls, spec: SpeculativeConfig) -> int:
-        return 1
-
-    @classmethod
-    def supports_draft_eplb(cls, draft_model_config) -> bool:
-        return False
+    def verify_and_update_config(self, vllm_config: VllmConfig) -> None:
+        spec_config = self.spec_config
+        parallel_config = vllm_config.parallel_config
+        if parallel_config.pipeline_parallel_size != 1:
+            raise NotImplementedError(
+                "Qwen4Exp DSpine2 requires pipeline_parallel_size == 1."
+            )
+        if (
+            parallel_config.tensor_parallel_size
+            != spec_config.draft_tensor_parallel_size
+        ):
+            raise NotImplementedError(
+                "Qwen4Exp DSpine2 requires draft and target to use the same TP size."
+            )
+        if parallel_config.decode_context_parallel_size != 1:
+            raise NotImplementedError(
+                "Qwen4Exp DSpine2 requires decode_context_parallel_size == 1."
+            )
+        if parallel_config.data_parallel_size != 1:
+            raise NotImplementedError(
+                "Qwen4Exp DSpine2 requires data_parallel_size == 1."
+            )
+        if parallel_config.prefill_context_parallel_size != 1:
+            raise NotImplementedError(
+                "Qwen4Exp DSpine2 requires prefill_context_parallel_size == 1."
+            )
+        cache_config = vllm_config.cache_config
+        if cache_config.use_replayssm or cache_config.use_kda_recoverssm:
+            raise NotImplementedError(
+                "Qwen4Exp DSpine2 does not support ReplaySSM/RecoverSSM."
+            )
+        if spec_config.enable_adaptive_verification:
+            raise ValueError("Qwen4Exp DSpine2 does not support adaptive verification.")
+        if spec_config.draft_early_exit:
+            raise NotImplementedError(
+                "Qwen4Exp DSpine2 does not support draft early exit."
+            )
+        if spec_config.uses_dynamic_speculative_decoding():
+            raise NotImplementedError(
+                "Qwen4Exp DSpine2 does not support dynamic speculative decoding."
+            )
+        if spec_config.draft_sample_method != "greedy":
+            raise NotImplementedError(
+                "Qwen4Exp DSpine2 first version supports greedy drafting only."
+            )
+        if spec_config.rejection_sample_method != "standard":
+            raise NotImplementedError(
+                "Qwen4Exp DSpine2 requires standard rejection sampling."
+            )
+        if vllm_config.lora_config is not None:
+            raise NotImplementedError("Qwen4Exp DSpine2 does not support LoRA.")
+        # Request-local boundary state cannot be restored from a prefix hit.
+        cache_config.enable_prefix_caching = False
+        vllm_config.scheduler_config.async_scheduling = False
+        vllm_config.model_config.enforce_eager = True

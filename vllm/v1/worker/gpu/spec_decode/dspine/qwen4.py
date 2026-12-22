@@ -12,7 +12,8 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_tp_group
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
-from vllm.v1.worker.gpu.spec_decode.dspine2.config import (
+from vllm.v1.worker.gpu.spec_decode.dspine.common import check_dspine_lm_head
+from vllm.v1.worker.gpu.spec_decode.dspine.qwen4_config import (
     DSpine2SpeculatorConfig,
     parse_dspine2_config,
 )
@@ -46,42 +47,14 @@ def _full_vocab_weight(
     local = weight.detach().to(device=device, dtype=torch.bfloat16).contiguous()
     if tp_size == 1 or local.shape[0] >= vocab_size:
         return local[:vocab_size].contiguous()
-    part_rows = local.shape[0]
-    gathered = tp_group.all_gather(local, dim=0).view(
-        tp_size, part_rows, local.shape[1]
-    )
-    if (
-        module is not None
-        and hasattr(module, "_get_indices")
-        and hasattr(module, "num_embeddings_padded")
-    ):
-        full = torch.zeros(
-            (vocab_size, local.shape[1]), device=device, dtype=torch.bfloat16
-        )
-        num_emb_pad = int(module.num_embeddings_padded)
-        org_pad = int(getattr(module, "org_vocab_size_padded", num_emb_pad))
-        num_emb = int(getattr(module, "num_embeddings", vocab_size))
-        org_vocab = int(getattr(module, "org_vocab_size", vocab_size))
-        org_pad_per_rank = org_pad // tp_size
-        for rank in range(tp_size):
-            si = module._get_indices(
-                num_emb_pad, org_pad, num_emb, org_vocab, rank, tp_size
-            )
-            start = int(si.org_vocab_start_index)
-            end = min(int(si.org_vocab_end_index), vocab_size)
-            if end > start:
-                full[start:end].copy_(gathered[rank, : end - start])
-            add_start = int(si.added_vocab_start_index)
-            add_end = min(int(si.added_vocab_end_index), vocab_size)
-            if add_end > add_start:
-                offset = org_pad_per_rank + (
-                    add_start - int(si.added_vocab_start_index)
-                )
-                full[add_start:add_end].copy_(
-                    gathered[rank, offset : offset + (add_end - add_start)]
-                )
-        return full
-    return gathered.reshape(-1, local.shape[1])[:vocab_size].contiguous()
+    gathered = tp_group.all_gather(local, dim=0)
+    # Use the same padded / added token order as VocabParallelEmbedding.
+    get_mapping = getattr(module, "get_sharded_to_full_mapping", None)
+    mapping = get_mapping() if get_mapping is not None else None
+    if mapping is not None:
+        indices = torch.tensor(mapping[:vocab_size], device=device, dtype=torch.long)
+        return gathered.index_select(0, indices)
+    return gathered[:vocab_size].contiguous()
 
 
 class DSpine2Speculator(DraftModelSpeculator):
@@ -208,6 +181,7 @@ class DSpine2Speculator(DraftModelSpeculator):
         if embed_module is None or head_module is None:
             raise ValueError("Qwen4 target must expose embed_tokens and lm_head.")
 
+        check_dspine_lm_head(head_module)
         tp_group = get_tp_group()
         tp_size = tp_group.world_size
         tp_rank = tp_group.rank_in_group

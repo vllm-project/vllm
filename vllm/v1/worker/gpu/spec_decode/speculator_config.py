@@ -402,7 +402,6 @@ _CONFIG_BY_METHOD: dict[str, str] = {
     "mtp": _builtin("mtp.config", "MTPSpeculatorConfig"),
     "dflash": _builtin("dflash.config", "DFlashSpeculatorConfig"),
     "dspark": _builtin("dspark.config", "DSparkSpeculatorConfig"),
-    "dspine2": _builtin("dspine2.config", "DSpine2SpeculatorConfig"),
     "dfly": _builtin("dfly.config", "DFlySpeculatorConfig"),
     "single_forward": _builtin(
         "single_forward.config", "SingleForwardSpeculatorConfig"
@@ -529,14 +528,7 @@ def _get_draft_declared_config_class(
 
 
 # Methods detected by `matches` (in order) if the draft model declares none.
-_CHECKPOINT_DETECTION_ORDER = (
-    "eagle",
-    "eagle3",
-    "dflash",
-    "dspark",
-    "dspine2",
-    "mtp",
-)
+_CHECKPOINT_DETECTION_ORDER = ("eagle", "eagle3", "dflash", "dspark", "mtp")
 
 
 def _resolve_checkpoint_config_class(

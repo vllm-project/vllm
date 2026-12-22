@@ -4,15 +4,28 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import Qwen3Config
 
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
+)
 from vllm.model_executor.models.qwen4_dspine2 import Qwen4DSpine2DraftModel
-from vllm.v1.worker.gpu.spec_decode.dspine2.config import (
+from vllm.model_executor.models.registry import ModelRegistry
+from vllm.utils.import_utils import resolve_obj_by_qualname
+from vllm.v1.worker.gpu.spec_decode.dspine.common import check_dspine_lm_head
+from vllm.v1.worker.gpu.spec_decode.dspine.config import DSpineSpeculatorConfig
+from vllm.v1.worker.gpu.spec_decode.dspine.qwen4 import (
+    DSpine2Speculator,
+    _full_vocab_weight,
+)
+from vllm.v1.worker.gpu.spec_decode.dspine.qwen4_config import (
     DSpine2SpeculatorConfig,
     parse_dspine2_config,
 )
-from vllm.v1.worker.gpu.spec_decode.dspine2.speculator import (
-    DSpine2Speculator,
-    _full_vocab_weight,
+from vllm.v1.worker.gpu.spec_decode.speculator_config import (
+    _resolve_checkpoint_config_class,
+    get_method_config_class,
+    get_speculator_config_class,
 )
 
 
@@ -77,7 +90,61 @@ def _target_text_config():
     layer_types = [
         "full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)
     ]
-    return SimpleNamespace(layer_types=layer_types)
+    return SimpleNamespace(layer_types=layer_types, model_type="qwen4_moe_text")
+
+
+@pytest.mark.parametrize("method", [None, "dflash"])
+@pytest.mark.parametrize("second", [False, True])
+def test_dspine_checkpoint_dispatch(method, second):
+    expected = DSpine2SpeculatorConfig if second else DSpineSpeculatorConfig
+    arch = "Qwen4DSpine2DraftModel" if second else "DSpineDraftModel"
+    model_cls = ModelRegistry.models[arch].load_model_cls()
+    declared = model_cls.speculator_config_class
+    hf = Qwen3Config(**(_draft_config() if second else {"architectures": [arch]}))
+    draft = SimpleNamespace(
+        model="local-draft",
+        hf_config=hf,
+        dtype=torch.bfloat16,
+        speculator_config_class=f"{declared.__module__}.{declared.__qualname__}",
+    )
+    spec = SimpleNamespace(
+        method=method,
+        custom_method=None,
+        num_speculative_tokens=7,
+        prefill_context_kv_only=False,
+        draft_model_config=draft,
+        update_arch_=lambda: None,
+        target_model_config=SimpleNamespace(hf_text_config=_target_text_config()),
+        target_parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    base = _resolve_checkpoint_config_class(spec, get_method_config_class(spec))
+    spec.method = base.base_method
+    base.adapt_draft_model_config(spec)
+    assert spec.method == "dflash"
+    assert draft.hf_config.architectures == [arch]
+    cls = get_speculator_config_class(spec)
+    assert cls is expected
+    cls.apply_options(spec)
+    config = cls(spec)
+    worker_cls = resolve_obj_by_qualname(config.speculator_class)
+    assert (worker_cls is DSpine2Speculator) is second
+    assert config.parallel_drafting and config.uses_aux_hidden_states
+    assert not config.supports_watermarking
+    assert config.projects_context_kv is not second
+    assert config.num_lookahead_tokens == (0 if second else 8)
+    assert config.num_prefill_lookahead_tokens == (0 if second else 1)
+    assert config.max_num_draft_seqs(128) == (None if second else 16)
+    if second:
+        assert draft.hf_config.aux_hidden_state == "hc_mix"
+        spec.num_speculative_tokens = 8
+        with pytest.raises(ValueError, match="num_speculative_tokens=7"):
+            cls.apply_options(spec)
+
+
+def test_dspine_lm_head_must_allow_direct_weight_reads():
+    check_dspine_lm_head(SimpleNamespace(quant_method=UnquantizedEmbeddingMethod()))
+    with pytest.raises(ValueError, match="unquantized lm_head"):
+        check_dspine_lm_head(SimpleNamespace(quant_method=object()))
 
 
 def test_parse_dspine2_config_and_aux_layers():
@@ -113,11 +180,12 @@ def test_adapt_draft_config_injects_hc_mix_and_aux_layers():
         get_vocab_size=lambda: 248320,
     )
     spec = SimpleNamespace(
+        num_speculative_tokens=7,
         draft_model_config=draft,
         target_model_config=SimpleNamespace(hf_text_config=_target_text_config()),
         target_parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
-    DSpine2SpeculatorConfig.adapt_draft_model_config(spec)
+    DSpine2SpeculatorConfig.apply_options(spec)
     assert hf.aux_hidden_state == "hc_mix"
     assert hf.eagle_aux_hidden_state_layer_ids == [20, 24, 28, 32, 34, 36, 38]
 
@@ -133,12 +201,13 @@ def test_adapt_draft_config_rejects_conflicting_aux_source():
         get_vocab_size=lambda: 248320,
     )
     spec = SimpleNamespace(
+        num_speculative_tokens=7,
         draft_model_config=draft,
         target_model_config=SimpleNamespace(hf_text_config=_target_text_config()),
         target_parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     with pytest.raises(ValueError, match="conflicting override"):
-        DSpine2SpeculatorConfig.adapt_draft_model_config(spec)
+        DSpine2SpeculatorConfig.apply_options(spec)
 
 
 def test_normalize_qsa_positions_short_history():
@@ -176,21 +245,10 @@ def test_fast_vocab_topk_tile_shortlist_is_deterministic():
 
 def test_full_vocab_weight_reconstructs_tp2_shards():
     class FakeModule:
-        num_embeddings_padded = 12
-        org_vocab_size_padded = 12
-        num_embeddings = 10
-        org_vocab_size = 10
-
-        @classmethod
-        def _get_indices(cls, *_args):
-            rank = _args[-2]
-            start, end = (0, 6) if rank == 0 else (6, 10)
-            return SimpleNamespace(
-                org_vocab_start_index=start,
-                org_vocab_end_index=end,
-                added_vocab_start_index=0,
-                added_vocab_end_index=0,
-            )
+        @staticmethod
+        def get_sharded_to_full_mapping():
+            # Five base tokens and one added token per rank.
+            return [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 5, 11]
 
     local = torch.arange(6 * 2, dtype=torch.bfloat16).view(6, 2)
     other = torch.arange(6 * 2, dtype=torch.bfloat16).view(6, 2) + 100
@@ -206,13 +264,14 @@ def test_full_vocab_weight_reconstructs_tp2_shards():
     full = _full_vocab_weight(
         FakeModule(),
         local,
-        vocab_size=10,
+        vocab_size=12,
         device=torch.device("cpu"),
         tp_size=2,
         tp_group=FakeGroup(),
     )
-    torch.testing.assert_close(full[:6], local)
-    torch.testing.assert_close(full[6:], other[:4])
+    torch.testing.assert_close(
+        full, torch.cat((local[:5], other[:5], local[5:], other[5:]))
+    )
 
 
 def test_cuda_bf16_qsa_reader_reads_physical_rows():
@@ -257,8 +316,6 @@ def test_gdn_mixed_batch_uses_backend_mask_and_committed_column():
 
 
 def test_dspine2_registry_resolves_model():
-    from vllm.model_executor.models.registry import ModelRegistry
-
     assert (
         ModelRegistry.models["Qwen4DSpine2DraftModel"].load_model_cls()
         is Qwen4DSpine2DraftModel

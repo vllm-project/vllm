@@ -6,11 +6,8 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
-from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-from vllm.model_executor.layers.vocab_parallel_embedding import (
-    UnquantizedEmbeddingMethod,
-)
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dspine.common import check_dspine_lm_head
 
 
 class DSpineSpeculator(DFlash2Speculator):
@@ -27,12 +24,7 @@ class DSpineSpeculator(DFlash2Speculator):
         self, target_model: nn.Module, target_attn_layer_names: set[str]
     ) -> nn.Module:
         model = super().load_draft_model(target_model, target_attn_layer_names)
-        # The transition scores gather rows of the lm_head weight.
-        if not isinstance(
-            model.lm_head.quant_method,
-            (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
-        ):
-            raise ValueError("DSpine needs an unquantized lm_head.")
+        check_dspine_lm_head(model.lm_head)
         return model
 
     def _prepare_candidates(self, model_output, num_reqs):

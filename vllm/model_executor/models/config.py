@@ -1768,84 +1768,20 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             )
             supported_methods = {"mtp", "ngram", "ngram_gpu"}
             if supports_aux_spec:
-                supported_methods.update(
-                    {"dflash", "dspark", "dspine2", "extract_hidden_states"}
-                )
+                supported_methods.update({"dflash", "dspark", "extract_hidden_states"})
             if spec_config.method not in supported_methods:
                 raise NotImplementedError(
                     "Qwen4Exp supports only the following speculative decoding "
                     f"methods on this platform: {sorted(supported_methods)}"
                 )
-            if spec_config.method == "dspine2":
-                if (
-                    not current_platform.is_cuda_alike()
-                    and not current_platform.is_out_of_tree()
-                ):
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 requires a CUDA-like or out-of-tree platform."
-                    )
-                if parallel_config.pipeline_parallel_size != 1:
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 requires pipeline_parallel_size == 1."
-                    )
-                if (
-                    parallel_config.tensor_parallel_size
-                    != spec_config.draft_tensor_parallel_size
-                ):
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 requires draft and target to use the "
-                        "same TP size."
-                    )
-                if parallel_config.decode_context_parallel_size != 1:
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 requires decode_context_parallel_size == 1."
-                    )
-                if parallel_config.data_parallel_size != 1:
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 requires data_parallel_size == 1."
-                    )
-                if parallel_config.prefill_context_parallel_size != 1:
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 requires prefill_context_parallel_size == 1."
-                    )
-                cache_config = vllm_config.cache_config
-                if cache_config.use_replayssm or cache_config.use_kda_recoverssm:
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 does not support ReplaySSM/RecoverSSM."
-                    )
-                # The first DSpine2 delivery uses the simple request-local
-                # boundary path and eager greedy execution. These options are
-                # disabled unless a later implementation validates them.
-                cache_config.enable_prefix_caching = False
-                vllm_config.scheduler_config.async_scheduling = False
-                vllm_config.model_config.enforce_eager = True
-                if spec_config.num_speculative_tokens != 7:
-                    raise ValueError(
-                        "Qwen4Exp DSpine2 requires num_speculative_tokens == 7."
-                    )
-                if spec_config.enable_adaptive_verification:
-                    raise ValueError(
-                        "Qwen4Exp DSpine2 does not support adaptive verification."
-                    )
-                if spec_config.draft_early_exit:
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 does not support draft early exit."
-                    )
-                if spec_config.uses_dynamic_speculative_decoding():
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 does not support dynamic speculative "
-                        "decoding."
-                    )
-                if spec_config.draft_sample_method != "greedy":
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 first version supports greedy drafting only."
-                    )
-                if spec_config.rejection_sample_method != "standard":
-                    raise NotImplementedError(
-                        "Qwen4Exp DSpine2 requires standard rejection sampling."
-                    )
-                if vllm_config.lora_config is not None:
-                    raise NotImplementedError("Qwen4Exp DSpine2 does not support LoRA.")
+            if spec_config.method == "dflash":
+                from vllm.v1.worker.gpu.spec_decode.dspine.qwen4_config import (
+                    DSpine2SpeculatorConfig,
+                )
+
+                config = spec_config.speculator_config
+                if isinstance(config, DSpine2SpeculatorConfig):
+                    config.verify_and_update_config(vllm_config)
         if current_platform.is_cpu():
             from vllm.models.qwen4_exp.cpu.runtime import verify_cpu_config
 
