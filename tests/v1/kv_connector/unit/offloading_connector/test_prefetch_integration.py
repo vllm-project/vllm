@@ -304,3 +304,61 @@ def test_a_hint_prepares_no_load_and_holds_no_gpu_blocks(request_runner):
     assert list(runner.connector_scheduler._prefetch_hints) == [f"{PREFETCH_REQ_ID}-1"]
     assert pool.get_num_free_blocks() == free_when_carrier_done[0]
     assert [req_id for req_id, _ in loads if req_id.startswith(PREFETCH_REQ_ID)] == []
+
+
+def test_a_hint_waits_while_a_lookup_is_still_pending(request_runner):
+    runner = make_runner(request_runner)
+    keys, positions = plan_for(runner, HINT_HASHES[:2]).commits()
+    runner.manager.commit_hits.return_value = CommittedHits({}, readable=False)
+
+    # A secondary tier answers asynchronously: its first probe reports RETRY
+    # and a later one finds the chunk on its way into the primary tier.
+    settled = False
+
+    def lookup(key, req_context):
+        if key not in set(keys):
+            return LookupResult.MISS
+        return LookupResult.HIT_PENDING if settled else LookupResult.RETRY
+
+    runner.manager.lookup.side_effect = lookup
+
+    add_hint(runner, HINT_HASHES[:2])
+    run_carrier(runner)
+
+    # The carrier is done and the lookup has not landed: the hint waits on
+    # its own context instead of declining, and keeps the engine stepping.
+    assert hint_commits(runner) == []
+    assert hint_contexts(runner, "on_request_finished") == []
+    assert list(runner.connector_scheduler._retry_prefetch_hints) == [
+        f"{PREFETCH_REQ_ID}-1"
+    ]
+    assert runner.scheduler_connector.has_pending_push_work()
+
+    # The next step drains the lookup: the same context commits the hint.
+    settled = True
+    runner.scheduler.schedule()
+
+    assert hint_commits(runner) == [(keys, positions)]
+    assert hint_contexts(runner, "on_new_request") == [f"{PREFETCH_REQ_ID}-1"]
+    assert runner.connector_scheduler._retry_prefetch_hints == {}
+    assert list(runner.connector_scheduler._prefetch_hints) == [f"{PREFETCH_REQ_ID}-1"]
+
+
+def test_reset_closes_a_hint_still_waiting_for_its_lookup(request_runner):
+    runner = make_runner(request_runner)
+    keys, _ = plan_for(runner, HINT_HASHES[:2]).commits()
+    runner.manager.lookup.side_effect = lambda key, req_context: (
+        LookupResult.RETRY if key in set(keys) else LookupResult.MISS
+    )
+
+    add_hint(runner, HINT_HASHES[:2])
+    run_carrier(runner)
+    assert list(runner.connector_scheduler._retry_prefetch_hints) == [
+        f"{PREFETCH_REQ_ID}-1"
+    ]
+
+    runner.scheduler_connector.reset_cache()
+
+    assert hint_contexts(runner, "on_request_finished") == [f"{PREFETCH_REQ_ID}-1"]
+    assert runner.connector_scheduler._retry_prefetch_hints == {}
+    assert not runner.scheduler_connector.has_pending_push_work()
