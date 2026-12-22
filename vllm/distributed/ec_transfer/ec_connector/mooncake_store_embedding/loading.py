@@ -51,11 +51,10 @@ class EncoderCacheAllocator:
     def __init__(self, manager: EncoderCacheManager, compute_budget: int) -> None:
         self._manager = manager
         self._compute_budget = compute_budget
-        self._active_requests: dict[str, Request | None] = {}
+        self._active_requests: set[str] = set()
 
     def request_finished(self, request_id: str) -> None:
-        if request_id in self._active_requests:
-            self._active_requests[request_id] = None
+        self._active_requests.discard(request_id)
 
     def select_inputs(self, request: Request, num_computed_tokens: int) -> list[int]:
         """Choose an input prefix that fits current cache capacity, including hits."""
@@ -99,47 +98,31 @@ class EncoderCacheAllocator:
         self,
         request: Request,
         input_ids: list[int],
-        num_computed_tokens: int,
-        input_end: int | None = None,
-        skip_identifiers: set[str] | None = None,
+        identifiers: set[str],
     ) -> dict[str, Callable[[bool], None]] | None:
         """Use normal cache accounting, retaining I/O references until completion."""
         manager = self._manager
-        if not input_ids:
+        if not identifiers:
             return {}
-        remaining = [
-            i
-            for i, feature in enumerate(request.mm_features)
-            if (input_end is None or i <= input_end)
-            and feature.identifier not in (skip_identifiers or ())
-            and feature.mm_position.offset + feature.mm_position.length
-            > num_computed_tokens
-        ]
-        missing = {
-            request.mm_features[i].identifier
+        remaining = input_ids
+        indices = {
+            request.mm_features[i].identifier: i
             for i in remaining
-            if manager.get_cached_num_encoder_embeds(request, i) is None
+            if request.mm_features[i].identifier in identifiers
         }
-        identifiers = {request.mm_features[i].identifier for i in input_ids}
-        if missing != identifiers or len(identifiers) != len(input_ids):
-            return None
-
+        input_ids = list(indices.values())
         shared = {
             i
             for i in input_ids
             if request.mm_features[i].identifier in manager.num_embeds_by_hash
         }
-        if any(
-            manager.num_embeds_by_hash[request.mm_features[i].identifier]
-            != request.get_num_encoder_embeds(i)
-            for i in shared
-        ):
-            return None
         new = [i for i in input_ids if i not in shared]
 
         hold = copy_request(request)
         hold.request_id = f"ec-store-load:{uuid.uuid4()}"
-        cached = [i for i in remaining if i not in input_ids]
+        cached = [
+            i for i in remaining if request.mm_features[i].identifier not in identifiers
+        ]
         # Existing hits are part of the group too: do not evict them while
         # making room for its missing pictures.
         for i in cached:
@@ -161,29 +144,27 @@ class EncoderCacheAllocator:
             admitted = True
         finally:
             if not admitted:
-                for i in cached:
-                    manager.free_encoder_input(hold, i)
+                manager.free(hold)
 
-        self._active_requests[request.request_id] = request
-        completed: dict[int, bool] = {}
+        self._active_requests.add(request.request_id)
+        pending = len(input_ids)
 
         def transfer_reference(index: int) -> None:
-            target = self._active_requests.get(request.request_id)
-            if target is None or target.is_finished():
+            if request.request_id not in self._active_requests or request.is_finished():
                 return
             identifier = request.mm_features[index].identifier
             for position in remaining:
                 if request.mm_features[
                     position
                 ].identifier == identifier and not manager.check_and_update_cache(
-                    target, position
+                    request, position
                 ):
                     raise RuntimeError(
                         "Restored Store output disappeared before handoff"
                     )
 
         def release(success: bool, i: int) -> None:
-            completed[i] = success
+            nonlocal pending
             if success:
                 if i in shared:
                     # The owning load publishes first. Pending shared loads
@@ -197,15 +178,13 @@ class EncoderCacheAllocator:
                 raise RuntimeError("Cannot roll back an unfinished Store allocation")
             # Keep every admitted target pinned while siblings are queued or
             # transferring. CPU ranges can be recycled independently.
-            if len(completed) != len(input_ids):
+            pending -= 1
+            if pending:
                 return
-            for index, loaded in completed.items():
-                if loaded:
-                    manager.free_encoder_input(hold, index)
             for index in cached:
                 transfer_reference(index)
-                manager.free_encoder_input(hold, index)
-            self._active_requests.pop(request.request_id, None)
+            manager.free(hold)
+            self._active_requests.discard(request.request_id)
 
         releases: dict[str, Callable[[bool], None]] = {}
         for i in input_ids:
