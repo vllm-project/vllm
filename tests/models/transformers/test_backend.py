@@ -328,6 +328,40 @@ def test_recursive_replace_keeps_custom_linear_and_replaces_child(tp_init):
     assert isinstance(projection.out_proj, ReplicatedLinear)
 
 
+def test_grouped_linear_is_sharded_by_group(tp_init, monkeypatch):
+    from vllm.model_executor.offloader import NoopOffloader
+
+    hf = DeepseekV4GroupedLinear(4, 8, 4)
+    nn.init.normal_(hf.weight)
+    grouped = torch.randn(1, 3, 4, 4)  # [batch, tokens, groups, in_features]
+    outputs = []
+    linear = "vllm.model_executor.layers.linear.get_tensor_model_parallel_"
+    monkeypatch.setattr(f"{linear}world_size", lambda: 2)
+    for rank in range(2):
+        monkeypatch.setattr(f"{linear}rank", lambda rank=rank: rank)
+        model = nn.Module()
+        model.proj = hf
+        backend = SimpleNamespace(
+            model=model,
+            vllm_config=None,
+            quant_config=None,
+            tp_group=SimpleNamespace(world_size=2),
+            _tp_plan=lambda: {"proj": "colwise"},
+            _vocab_embeddings=lambda: [],
+            _offloader=NoopOffloader,
+            _decoder_layers=None,
+            _tower_model_names=(),
+            hf_to_vllm_mapper=WeightsMapper(),
+        )
+        Base.recursive_replace(backend, model, "model")
+        model.proj.weight_loader(model.proj.weight, hf.weight.data)
+        model.proj.quant_method.process_weights_after_loading(model.proj)
+        # Transformers reshapes the rank's heads by the total number of groups
+        heads = grouped.chunk(2, dim=-2)[rank]
+        outputs.append(model.proj(heads.reshape(1, 3, 4, -1)))
+    torch.testing.assert_close(torch.cat(outputs, dim=-2), hf(grouped))
+
+
 @create_new_process_for_each_test("spawn")
 def test_output_head_fallback(
     vllm_runner: type[VllmRunner], monkeypatch: pytest.MonkeyPatch

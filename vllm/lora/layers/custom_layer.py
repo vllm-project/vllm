@@ -50,6 +50,12 @@ class DeepseekV4GroupedWoAWithLoRA(ColumnParallelLinearWithLoRA):
                 ),
             )
 
+    def forward(self, input_: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError(
+            "The Transformers modeling backend does not support LoRA with a quantized "
+            "or tensor parallel grouped projection such as `o_a_proj` yet."
+        )
+
     def grouped_forward(
         self,
         o: torch.Tensor | QuantizedActivation,
