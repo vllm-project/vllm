@@ -8,7 +8,6 @@ from typing import ClassVar
 import torch
 
 from vllm import _custom_ops as ops
-from vllm import envs
 from vllm._aiter_ops import IS_AITER_FOUND, rocm_aiter_ops
 from vllm.config import get_current_vllm_config_or_none
 from vllm.config.cache import CacheDType
@@ -80,8 +79,6 @@ class RocmAiterUnifiedAttentionMetadataBuilder(RocmAttentionMetadataBuilder):
         metadata = RocmAiterUnifiedAttentionMetadata(
             **vars(super().build(common_prefix_len, common_attn_metadata, fast_build))
         )
-        if not envs.VLLM_ROCM_UNIFIED_ATTN_SPLIT_DECODE:
-            return metadata
         num_decodes, num_prefills, num_decode_tokens, _ = split_decodes_and_prefills(
             common_attn_metadata
         )
@@ -247,16 +244,9 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
         )
         from aiter.ops.triton.unified_attention import unified_attention
 
-        from vllm.platforms.rocm import on_gfx11, on_gfx950
+        from vllm.platforms.rocm import on_gfx11
 
         self.unified_attention = unified_attention
-        # On gfx950 aiter defaults to its Gluon kernel; at head size 256 the
-        # Triton kernel runs prefill launches faster.
-        self._triton_prefill = (
-            envs.VLLM_ROCM_UNIFIED_ATTN_HD256_TRITON_PREFILL
-            and on_gfx950()
-            and head_size == 256
-        )
         # RDNA3 has no low precision MMA, preserve query precision
         self.supports_quant_query_input = not on_gfx11()
 
@@ -403,8 +393,6 @@ class RocmAiterUnifiedAttentionImpl(RocmAttentionImpl):
                 seqused_k = seqused_k[num_decodes:]
                 max_seqlen_k = attn_metadata.prefill_max_seq_len
                 block_table = block_table[num_decodes:]
-            if self._triton_prefill and max_seqlen_q >= 256:
-                kwargs["backend"] = "triton"
             self.unified_attention(
                 q=query[start:num_actual_tokens],
                 out=output[start:num_actual_tokens],

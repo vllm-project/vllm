@@ -2544,9 +2544,9 @@ def test_rocm_aiter_unified_mixed_batch_correctness(
     default_vllm_config, batch_spec, kv_cache_dtype
 ):
     """Mixed batches run their leading decodes and the remaining requests as
-    two launches, each bounded by its own longest context, at head size 256,
-    where gfx950 runs prefill launches on aiter's Triton kernel. A decode after
-    a prefill stays in the prefill launch."""
+    two launches, each bounded by its own longest context. The decodes' contexts
+    are longer than the prefills', and a decode after a prefill stays in the
+    prefill launch."""
     if kv_cache_dtype == "fp8" and not current_platform.supports_fp8():
         pytest.skip("FP8 is not supported on this hardware.")
 
