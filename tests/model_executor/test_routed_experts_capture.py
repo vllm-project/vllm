@@ -7,7 +7,13 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from vllm.config import CUDAGraphMode, DeviceConfig, ModelConfig, VllmConfig
+from vllm.config import (
+    AuxOutputConfig,
+    CUDAGraphMode,
+    DeviceConfig,
+    ModelConfig,
+    VllmConfig,
+)
 from vllm.config.compilation import CompilationMode
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.forward_context import (
@@ -32,11 +38,11 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
     bind_routed_experts_capturer,
 )
 from vllm.model_executor.layers.fused_moe.router.base_router import BaseRouter
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
+    AttentionSpec,
+    KVCacheGroup,
     MLAAttentionSpec,
-    UniformTypeKVCacheSpecs,
 )
 
 pytestmark = pytest.mark.cpu_test
@@ -107,20 +113,16 @@ def _make_modular_routed_experts():
 
 
 def _full_attention_kv_group(
-    spec_type: type[FullAttentionSpec] = FullAttentionSpec,
-) -> KVCacheGroupSpec:
+    spec_type: type[AttentionSpec] = AttentionSpec,
+) -> KVCacheGroup:
     full_attention = spec_type(
         block_size=16,
         num_kv_heads=1,
         head_size=1,
         dtype=torch.float32,
     )
-    return KVCacheGroupSpec(
-        ["layer"],
-        UniformTypeKVCacheSpecs(
-            block_size=16,
-            kv_cache_specs={"layer": full_attention},
-        ),
+    return KVCacheGroup.from_layers(
+        {"layer": FullAttentionManager.layer_config(full_attention)}
     )
 
 
@@ -297,6 +299,30 @@ def test_shared_restorer_uses_current_context_for_each_layer(tmp_path, monkeypat
     assert model[1].restore_calls == 0
 
 
+def test_compact_layers_give_each_bound_layer_a_row(tmp_path, monkeypatch):
+    """Compact rows follow the bound layer ids in order; unbound layers get none."""
+    capturer = _cpu_capturer(tmp_path, monkeypatch)
+    model = torch.nn.ModuleList([_CaptureSource(3), _CaptureSource(1)])
+    capturer.set_capture_layers(bind_routed_experts_capturer(model, capturer))
+
+    with override_forward_context(_forward_context()):
+        model[0](torch.tensor([[1, 2]], dtype=torch.int32))
+        model[1](torch.tensor([[3, 4]], dtype=torch.int32))
+
+    assert capturer.shape_per_token == (2, 2)
+    assert capturer.snapshot_routing_data(1).tolist() == [[[3, 4], [1, 2]]]
+
+
+def test_compact_layers_reject_a_repeated_layer_id(tmp_path, monkeypatch):
+    """Two captures of one layer id would overwrite each other's compact row."""
+    capturer = _cpu_capturer(tmp_path, monkeypatch)
+    model = torch.nn.ModuleList([_CaptureSource(1), _CaptureSource(1)])
+    layer_ids = bind_routed_experts_capturer(model, capturer)
+
+    with pytest.raises(ValueError, match="one routed-experts capture per layer"):
+        capturer.set_capture_layers(layer_ids)
+
+
 _SINK_CONFIG = SimpleNamespace(
     use_ep=False,
     dp_size=1,
@@ -314,22 +340,28 @@ class _ToyMonolithicExperts(CPUExpertsInt4):
     moe_config = _SINK_CONFIG
     quant_config = None
 
-    def __init__(self, offset: int = 0, supports_capture: bool = True):
+    def __init__(self, offset: int = 0):
         self.offset = offset
-        self.supports_capture = supports_capture
 
     @property
     def expects_unquantized_inputs(self) -> bool:
         return True
 
-    def supports_routing_replay_capture(self) -> bool:
-        return self.supports_capture
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        return True
 
     def apply(self, hidden_states, *args, routing_replay_out=None, **kwargs):
         if routing_replay_out is not None:
             t = torch.arange(hidden_states.shape[0])
             routing_replay_out[: len(t)] = torch.stack([t, t + 1], 1) + self.offset
         return hidden_states
+
+
+class _ToyMonolithicExpertsWithoutCapture(_ToyMonolithicExperts):
+    @staticmethod
+    def supports_routing_replay_capture() -> bool:
+        return False
 
 
 class _MonolithicMoE:
@@ -373,9 +405,7 @@ def test_public_binding_gives_monolithic_layers_a_sink(monkeypatch):
 
 def test_public_binding_rejects_monolithic_without_replay_support(monkeypatch):
     with pytest.raises(ValueError, match="monolithic MoE kernel"):
-        _bind_monolithic(
-            monkeypatch, _ToyMonolithicExperts(supports_capture=False), Mock()
-        )
+        _bind_monolithic(monkeypatch, _ToyMonolithicExpertsWithoutCapture(), Mock())
 
 
 @pytest.mark.parametrize(
@@ -427,7 +457,7 @@ def test_monolithic_capture_survives_kernel_rebuilds():
         forward(_ToyMonolithicExperts(offset))
         assert captured[-1] == [[t + offset, t + offset + 1] for t in range(3)]
     with pytest.raises(ValueError, match="not supported"):
-        forward(_ToyMonolithicExperts(supports_capture=False))
+        forward(_ToyMonolithicExpertsWithoutCapture())
 
 
 def test_routed_experts_capturer_single_dp_no_metadata():
@@ -757,9 +787,12 @@ def test_get_aux_output_connector_passes_config(monkeypatch):
 
     connector = Mock()
     constructor = Mock(return_value=connector)
-    monkeypatch.setattr(aux_output_worker, "AuxOutputWorkerConnector", constructor)
+    monkeypatch.setattr(
+        aux_output_worker, "InlineAuxOutputWorkerConnector", constructor
+    )
     config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=32)
+        aux_output_config=SimpleNamespace(object_key_prefix=None),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
 
@@ -784,13 +817,13 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
     )
 
     config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(enable_return_routed_experts=True),
+        aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
         kv_transfer_config=None,
         max_concurrent_batches=2,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
     )
     model = Mock()
-    connector = aux_output_worker.AuxOutputWorkerConnector(
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
         vllm_config=config, model=model
     )
     connector.initialize_output_storage(
@@ -809,6 +842,7 @@ def test_aux_output_worker_connector_binds_capture_on_non_output_rank(monkeypatc
 
 
 def test_aux_output_worker_connector_default_capacity(monkeypatch):
+    import vllm.distributed.aux_output_connector.connector as aux_output_connector
     import vllm.distributed.aux_output_connector.worker as aux_output_worker
 
     tp_group = SimpleNamespace(is_first_rank=True, world_size=1)
@@ -821,9 +855,7 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
     )
     monkeypatch.setattr(aux_output_worker, "bind_routed_experts_capturer", Mock())
     monkeypatch.setattr(
-        aux_output_worker,
-        "resolve_kv_cache_block_sizes",
-        lambda *_: (32, 16),
+        aux_output_connector, "resolve_kv_cache_block_sizes", lambda *_: (32, 16)
     )
     monkeypatch.setattr(aux_output_worker, "BlockObjectStore", store_constructor)
     monkeypatch.setattr(
@@ -833,13 +865,13 @@ def test_aux_output_worker_connector_default_capacity(monkeypatch):
     monkeypatch.setattr(aux_output_worker, "RoutedExpertsBuffer", buffer_constructor)
 
     config = SimpleNamespace(
-        aux_output_config=SimpleNamespace(max_bytes=None),
+        aux_output_config=AuxOutputConfig(enable_return_routed_experts=True),
         kv_transfer_config=None,
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=32),
         max_concurrent_batches=2,
     )
-    connector = aux_output_worker.AuxOutputWorkerConnector(
+    connector = aux_output_worker.InlineAuxOutputWorkerConnector(
         vllm_config=config, model=Mock()
     )
     store_constructor.assert_not_called()
@@ -878,7 +910,7 @@ def test_model_runner_accepts_routed_experts(monkeypatch):
         compilation_config=SimpleNamespace(mode=CompilationMode.NONE),
         cache_config=SimpleNamespace(
             kv_sharing_fast_prefill=False,
-            mamba_cache_mode="none",
+            enable_prefix_caching=False,
         ),
         ec_transfer_config=None,
     )
