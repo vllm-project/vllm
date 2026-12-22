@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Attention layer with PagedAttention and Triton prefix prefill."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields
 from typing import ClassVar
 
 import torch
@@ -128,6 +128,16 @@ class RocmAttentionMetadataBuilder(AttentionMetadataBuilder[RocmAttentionMetadat
         return attn_metadata
 
 
+@dataclass(frozen=True, kw_only=True)
+class RocmAttentionSpec(AttentionSpec):
+    def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Expose the contiguous run per head in each native K/V plane."""
+        return {
+            name: plane.view(cache.size(0), self.num_kv_heads, cache.size(2), -1)
+            for name, plane in zip(("k", "v"), cache.unbind(1), strict=True)
+        }
+
+
 class RocmAttentionBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [
         torch.float16,
@@ -232,13 +242,12 @@ class RocmAttentionBackend(AttentionBackend):
         assert spec.head_size == spec.head_size_v, (
             "Separate K/V head groups require symmetric K/V head sizes."
         )
-        return replace(
-            spec,
-            num_head_slots=2,
-            state_content_bytes=spec.num_kv_heads
-            * spec.head_size
-            * get_dtype_size(spec.dtype),
+        kwargs = {f.name: getattr(spec, f.name) for f in fields(spec) if f.init}
+        kwargs["num_head_slots"] = 2
+        kwargs["state_content_bytes"] = (
+            spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
         )
+        return RocmAttentionSpec(**kwargs)
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:

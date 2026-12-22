@@ -48,7 +48,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     resolve_worker_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
-    _SHARED_REGION_GROUP_ID,
     KVConnectorRole,
     LeaseHeartbeat,
     MooncakeConnector,
@@ -62,13 +61,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     SendBlockMeta,
     TransferRegion,
     _align_transfer_regions,
-    _block_ids_for_region,
     _build_pending_block_slice,
     _coalesce_contiguous_transfer_regions,
     _contiguous_runs,
     _normalize_paired_block_order,
     _tp_slices,
-    _validate_region_lengths,
     get_mooncake_bootstrap_addr,
     should_launch_bootstrap_server,
 )
@@ -83,6 +80,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import 
     DEFAULT_TRANSFER_TIMEOUT_S,
 )
 from vllm.utils.network_utils import make_zmq_socket
+from vllm.v1.attention.backends.rocm_attn import RocmAttentionBackend
 from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -127,15 +125,10 @@ def _gqa_views(tp, length):
 
 def _gqa_slices(p_tp, p_rank, p_len, d_tp, d_rank, d_len):
     return _tp_slices(
-        TransferRegion("layer", 0, 0, p_len, p_len),
-        TransferRegion("layer", 0, 0, d_len, d_len),
-        _gqa_views(p_tp, p_len),
-        _gqa_views(d_tp, d_len),
-        tp_size=p_tp,
-        tp_rank=p_rank,
-        remote_tp_size=d_tp,
-        remote_tp_rank=d_rank,
-        receiving=False,
+        TransferRegion("layer", 0, 0, p_len, p_len, views=_gqa_views(p_tp, p_len)),
+        TransferRegion("layer", 0, 0, d_len, d_len, views=_gqa_views(d_tp, d_len)),
+        src_tp=(p_tp, p_rank),
+        dst_tp=(d_tp, d_rank),
     )
 
 
@@ -608,11 +601,9 @@ async def test_send_kv_to_decode_aligns_consumer_regions_by_layer_metadata(
         assert prefill_worker is not None
 
         block_len = 4096
-        prefill_worker.kv_caches_base_addr = [0x1000]
-        prefill_worker.block_len_per_layer = [block_len]
-        prefill_worker.kv_block_len_per_layer = [block_len]
-        prefill_worker.registered_layer_names = ["model.layers.1.self_attn"]
-        prefill_worker.registered_layer_indices = [1]
+        prefill_worker.registered_regions = [
+            TransferRegion("model.layers.1.self_attn", 1, 0x1000, block_len, block_len)
+        ]
 
         class InlineSenderLoop:
             async def run_in_executor(self, executor, func, *args):
@@ -1457,18 +1448,7 @@ def _xfer_meta(
     **overrides,
 ) -> MooncakeXferMetadata:
     """Handshake metadata derived from the regions under test."""
-    max_group = max(
-        (
-            gid
-            for region in regions
-            for gid in (
-                region.shared_group_ids
-                if region.group_index < 0
-                else (region.group_index,)
-            )
-        ),
-        default=-1,
-    )
+    max_group = max((gid for r in regions for gid in r.group_ids), default=-1)
     fields = dict(
         remote_hostname="consumer-host",
         remote_port=54321,
@@ -1482,9 +1462,6 @@ def _xfer_meta(
         registered_layer_names=[region.layer_name for region in regions],
         registered_layer_indices=[region.layer_index for region in regions],
         registered_group_indices=[region.group_index for region in regions],
-        registered_shared_group_ids=[
-            list(region.shared_group_ids) for region in regions
-        ],
         registered_row_offsets=[region.row_offset for region in regions],
     )
     fields.update(overrides)
@@ -1781,7 +1758,7 @@ def test_register_kv_caches_resolves_kernel_split_per_group():
         worker.register_kv_caches(kv_caches)
 
         assert worker._physical_blocks_per_logical_kv_block == [2, 1]
-        assert worker.kv_block_len_per_layer == [
+        assert [r.kv_block_len for r in worker.registered_regions] == [
             spec.page_size_bytes // 2,
             spec.page_size_bytes,
         ]
@@ -1813,11 +1790,9 @@ async def test_heterogeneous_pp_waits_for_consumer_without_shared_layers(
         assert worker is not None
         try:
             worker.pp_size = local_pp_size
-            worker.kv_caches_base_addr = [0x1000]
-            worker.block_len_per_layer = [256]
-            worker.kv_block_len_per_layer = [256]
-            worker.registered_layer_names = ["model.layers.0.self_attn"]
-            worker.registered_layer_indices = [0]
+            worker.registered_regions = [
+                TransferRegion("model.layers.0.self_attn", 0, 0x1000, 256, 256)
+            ]
             send_meta = SendBlockMeta(
                 p_req_id="p-req",
                 transfer_id="transfer",
@@ -1898,7 +1873,7 @@ def test_request_pcp_replica_reports_completion_without_pending_sends():
         try:
             assert worker.engine_id == "pcp-engine"
             worker.register_kv_caches(kv_caches)
-            assert worker.registered_layer_names == [name]
+            assert [r.layer_name for r in worker.registered_regions] == [name]
             assert worker.side_channel_port == 0
             for blocks, finished in (([], None), ([[1]], {"p-req"})):
                 metadata = MooncakeConnectorMetadata()
@@ -1960,12 +1935,10 @@ async def test_kv_producer(monkeypatch):
         )
         prefill_worker = prefill_connector.connector_worker
         assert prefill_worker is not None
-        prefill_worker.kv_caches_base_addr = [0x1000]
         block_len = 4096
-        prefill_worker.block_len_per_layer = [block_len]
-        prefill_worker.kv_block_len_per_layer = [block_len]
-        prefill_worker.registered_layer_names = ["model.layers.0.self_attn"]
-        prefill_worker.registered_layer_indices = [0]
+        prefill_worker.registered_regions = [
+            TransferRegion("model.layers.0.self_attn", 0, 0x1000, block_len, block_len)
+        ]
 
         # Override loop to use current test loop
         origin_sender_loop = prefill_worker.sender_loop
@@ -2215,11 +2188,9 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
     config = _make_test_kv_cache_config()
     with mooncake_register_worker(config, kv_role="kv_producer") as (producer, _):
         try:
-            producer.kv_caches_base_addr = [0x1000]
-            producer.block_len_per_layer = [256]
-            producer.kv_block_len_per_layer = [256]
-            producer.registered_layer_names = ["model.layers.0.self_attn"]
-            producer.registered_layer_indices = [0]
+            producer.registered_regions = [
+                TransferRegion("model.layers.0.self_attn", 0, 0x1000, 256, 256)
+            ]
             send_meta = SendBlockMeta(
                 p_req_id="p-req-1",
                 transfer_id="xfer-req-1",
@@ -2239,7 +2210,7 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
                     _region(
                         0x2000,
                         row_offset=-1,
-                        layer_name=producer.registered_layer_names[0],
+                        layer_name=producer.registered_regions[0].layer_name,
                     )
                 ],
                 {"d-req-1": (send_meta.transfer_id, [[100]])},
@@ -2325,11 +2296,9 @@ async def test_kv_consumuer(monkeypatch, pcp_size, pcp_rank):
         )
         decode_worker = decode_connector.connector_worker
         assert decode_worker is not None
-        decode_worker.kv_caches_base_addr = [0x1000]
-        decode_worker.block_len_per_layer = [4096]
-        decode_worker.kv_block_len_per_layer = [4096]
-        decode_worker.registered_layer_names = ["model.layers.0.self_attn"]
-        decode_worker.registered_layer_indices = [0]
+        decode_worker.registered_regions = [
+            TransferRegion("model.layers.0.self_attn", 0, 0x1000, 4096, 4096)
+        ]
         decode_worker.rpc_port = 54321
 
         # A request to pull data arrives.
@@ -2750,11 +2719,9 @@ async def test_pull_after_expiry_fails_without_waiting(with_live_req):
             vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
         ).connector_worker
         assert producer is not None
-        producer.kv_caches_base_addr = [0x1000]
-        producer.block_len_per_layer = [256]
-        producer.kv_block_len_per_layer = [256]
-        producer.registered_layer_names = ["model.layers.0.self_attn"]
-        producer.registered_layer_indices = [0]
+        producer.registered_regions = [
+            TransferRegion("model.layers.0.self_attn", 0, 0x1000, 256, 256)
+        ]
         sender_loop = producer.sender_loop
         producer.sender_loop = asyncio.get_running_loop()
 
@@ -2989,8 +2956,6 @@ def test_worker_publishes_and_clears_shared_engine():
         (KVCacheLayout.LBHNC, False),
         (KVCacheLayout.BLHNC, False),
         (KVCacheLayout.BHLNC, False),
-        # LHBNC gives each head group its own region; the K/V split doubles the
-        # head count but the registration shape is driven by the layout.
         (KVCacheLayout.LHBNC, False),
         (KVCacheLayout.LHBNC, True),
     ],
@@ -3022,44 +2987,32 @@ def test_register_kv_caches(layout: KVCacheLayout, separate_kv_head_groups: bool
         assert registered_ptrs == [raw.data_ptr()]
         assert registered_lens == [raw.nbytes]
 
-        n_blocks = tensor1.shape[0] if tensor1.ndim > 1 else 1
-        storage_end = raw.data_ptr() + raw.nbytes
-        for base, stride, kv_len in zip(
-            worker.kv_caches_base_addr,
-            worker.block_len_per_layer,
-            worker.kv_block_len_per_layer,
-        ):
-            assert base + (n_blocks - 1) * stride + kv_len <= storage_end
-
+        page_stride = tensor1.stride(0) * tensor1.element_size()
+        assert [r.base_addr for r in worker.registered_regions] == [
+            tensor1.data_ptr(),
+            tensor2.data_ptr(),
+        ]
+        assert [r.block_len for r in worker.registered_regions] == [
+            page_stride,
+            page_stride,
+        ]
+        assert [r.kv_block_len for r in worker.registered_regions] == [
+            spec.page_size_bytes
+        ] * 2
+        assert [r.layer_name for r in worker.registered_regions] == list(kv_caches)
+        assert [r.layer_index for r in worker.registered_regions] == [0, 1]
+        meta = worker._build_xfer_metadata({}, include_regions=True)
+        regions, _, error = worker._prepare_transfer_regions(meta)
+        assert error is None
+        assert all(
+            r.base_addr + (tensor1.size(0) - 1) * r.block_len + r.kv_block_len
+            <= raw.data_ptr() + raw.nbytes
+            for r in regions
+        )
         if layout == KVCacheLayout.LHBNC:
-            expected_addrs = [
-                cache[:, head_idx].data_ptr()
-                for cache in (tensor1, tensor2)
-                for head_idx in range(cache.shape[1])
+            assert [r.base_addr for r in regions] == [
+                head.data_ptr() for cache in kv_caches.values() for head in cache[0]
             ]
-            head_block_bytes = tensor1.stride(0) * tensor1.element_size()
-            assert worker.kv_caches_base_addr == expected_addrs
-            assert worker.block_len_per_layer == [head_block_bytes] * len(
-                expected_addrs
-            )
-            assert worker.kv_block_len_per_layer == [head_block_bytes] * len(
-                expected_addrs
-            )
-            assert worker.registered_layer_names == [
-                layer_name
-                for layer_name in layer_names
-                for _ in range(tensor1.shape[1])
-            ]
-        else:
-            page_stride = tensor1.stride(0) * tensor1.element_size()
-            assert worker.kv_caches_base_addr == [
-                tensor1.data_ptr(),
-                tensor2.data_ptr(),
-            ]
-            assert worker.block_len_per_layer == [page_stride, page_stride]
-            assert worker.kv_block_len_per_layer == [spec.page_size_bytes] * 2
-            assert worker.registered_layer_names == list(kv_caches)
-            assert worker.registered_layer_indices == [0, 1]
 
 
 def test_register_kv_caches_supports_mixed_mla_and_eagle_shapes():
@@ -3088,39 +3041,24 @@ def test_register_kv_caches_supports_mixed_mla_and_eagle_shapes():
     registered_ptrs, registered_lens = reg.call_args[0]
     assert registered_ptrs == [allocation.data_ptr()]
     assert registered_lens == [allocation.nbytes]
-    assert worker.block_len_per_layer == [mla.page_size_bytes, eagle.page_size_bytes]
-    assert worker.registered_layer_names == [
+    assert [r.block_len for r in worker.registered_regions] == [
+        mla.page_size_bytes,
+        eagle.page_size_bytes,
+    ]
+    assert [r.layer_name for r in worker.registered_regions] == [
         "model.layers.0.mla_attn",
         "model.layers.1.eagle_attn",
     ]
-    assert worker.registered_layer_indices == [0, 1]
-    assert len(worker.kv_caches_base_addr) == 2
+    assert [r.layer_index for r in worker.registered_regions] == [0, 1]
+    assert len(worker.registered_regions) == 2
 
 
 def test_packed_and_unpacked_region_lengths_fail_homogeneous_tp_handshake():
-    packed = TransferRegion(
-        layer_name="model.layers.0.mla_attn",
-        layer_index=0,
-        base_addr=0x1000,
-        block_len=2048,
-        kv_block_len=2048,
-        group_index=0,
-    )
-    unpacked = TransferRegion(
-        layer_name="model.layers.0.mla_attn",
-        layer_index=0,
-        base_addr=0x1000,
-        block_len=64,
-        kv_block_len=64,
-        group_index=0,
-    )
-    err = _validate_region_lengths([packed], [unpacked])
-    assert err is not None
-    assert "length mismatch" in err
-
-    count_err = _validate_region_lengths([packed], [unpacked, unpacked])
-    assert count_err is not None
-    assert "region counts" in count_err
+    with pytest.raises(ValueError, match="length mismatch"):
+        _gqa_slices(1, 0, 2048, 1, 0, 64)
+    region = _region(0, block_len=64)
+    _, _, error = _align_transfer_regions([region, region], [region])
+    assert error and "no matching" in error
 
 
 # A nonzero tail is the ROCm page padding of the shared allocation; it must not
@@ -3128,7 +3066,7 @@ def test_packed_and_unpacked_region_lengths_fail_homogeneous_tp_handshake():
 @pytest.mark.parametrize("tail", [0, 512])
 @pytest.mark.parametrize("transfer_mode", ["request", "layerwise"])
 def test_register_kv_caches_shared_mla_storage(transfer_mode, tail):
-    """Only request mode collapses the writers of overlaid cache groups."""
+    """Registration preserves all writers until each layer has been sliced."""
     num_blocks = 4
     kv_cache_config, caches = _allocate_kv_caches(
         _make_packed_mla_kv_cache_config(num_blocks, num_groups=2).kv_cache_groups,
@@ -3148,16 +3086,18 @@ def test_register_kv_caches_shared_mla_storage(transfer_mode, tail):
     registered_ptrs, registered_lens = reg.call_args[0]
     assert registered_ptrs == [raw.data_ptr()]
     assert registered_lens == [num_blocks * packed_row + tail]
-    regions = 2 if transfer_mode == "layerwise" else 1
-    assert worker.kv_caches_base_addr == [raw.data_ptr()] * regions
-    assert worker.block_len_per_layer == [packed_row] * regions
-    assert worker.kv_block_len_per_layer == [packed_row] * regions
-    assert worker.registered_layer_names == list(caches)[:regions]
-    assert worker.registered_group_indices == (
-        [0, 1] if transfer_mode == "layerwise" else [_SHARED_REGION_GROUP_ID]
-    )
+    assert [r.base_addr for r in worker.registered_regions] == [raw.data_ptr()] * 2
+    assert [r.block_len for r in worker.registered_regions] == [packed_row] * 2
+    assert [r.kv_block_len for r in worker.registered_regions] == [packed_row] * 2
+    assert [r.layer_name for r in worker.registered_regions] == list(caches)
+    assert [r.group_index for r in worker.registered_regions] == [0, 1]
+    meta = worker._build_xfer_metadata({}, include_regions=True)
+    regions, _, error = worker._prepare_transfer_regions(meta)
+    assert error is None
     if transfer_mode == "request":
-        assert worker.region_shared_groups == [(0, 1)]
+        assert [r.shared_group_ids for r in regions] == [(0, 1)]
+    else:
+        assert [r.group_index for r in regions] == [0, 1]
 
 
 @pytest.mark.parametrize("use_mla", [False, True])
@@ -3211,46 +3151,27 @@ def test_register_kv_caches_committed_segments_match_single_allocation(
     assert list(zip(*committed_reg.call_args[0])) == [
         (seg.data_ptr(), seg.nbytes) for seg in committed_segments
     ]
-    assert committed_worker.kv_caches_base_addr == single_worker.kv_caches_base_addr
-    assert committed_worker.block_len_per_layer == single_worker.block_len_per_layer
-    assert (
-        committed_worker.kv_block_len_per_layer == single_worker.kv_block_len_per_layer
-    )
-    assert (
-        committed_worker.registered_layer_names == single_worker.registered_layer_names
-    )
-    assert (
-        committed_worker.registered_group_indices
-        == single_worker.registered_group_indices
-    )
-    assert committed_worker.region_row_offsets == [-1, -1]
+    assert committed_worker.registered_regions == single_worker.registered_regions
+    assert [r.row_offset for r in committed_worker.registered_regions] == [-1, -1]
 
 
 def test_block_ids_for_region_flattens_shared_groups():
-    ids = [[10, 11], [12]]
-    assert _block_ids_for_region(ids, 0) == [10, 11]
-    assert _block_ids_for_region(ids, 1) == [12]
-    assert _block_ids_for_region(ids, _SHARED_REGION_GROUP_ID, (0, 1)) == [
-        10,
-        11,
-        12,
-    ]
-    # A group that does not share the allocation stays out.
-    assert _block_ids_for_region(
-        [[10, 11], [12], [99]], _SHARED_REGION_GROUP_ID, (0, 1)
-    ) == [10, 11, 12]
+    ids = [[10, 11], [12], [99]]
+    assert _region(0).block_ids(ids) == [10, 11]
+    assert _region(0, group_index=1).block_ids(ids) == [12]
+    assert _region(0, shared_group_ids=(0, 1)).block_ids(ids) == [10, 11, 12]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("group_index", "local_ids", "remote_ids", "n_blocks"),
+    ("shared", "local_ids", "remote_ids", "n_blocks"),
     [
-        (0, [[10, 11]], [[20, 21]], 2),
-        (_SHARED_REGION_GROUP_ID, [[10, 11], [12]], [[20, 21], [22]], 3),
+        ((), [[10, 11]], [[20, 21]], 2),
+        ((0, 1), [[10, 11], [12]], [[20, 21], [22]], 3),
     ],
 )
 async def test_build_transfer_params_sends_packed_region_once(
-    group_index, local_ids, remote_ids, n_blocks
+    shared, local_ids, remote_ids, n_blocks
 ):
     """Packed region coalesces contiguous blocks, including shared-group flatten."""
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
@@ -3273,13 +3194,11 @@ async def test_build_transfer_params_sends_packed_region_once(
     )
 
     block_len = 256
-    shared = (0, 1) if group_index == _SHARED_REGION_GROUP_ID else ()
     local_region = _region(
         0x1000,
         block_len=block_len,
         row_offset=0,
         layer_name="model.layers.0.mla_attn",
-        group_index=group_index,
         shared_group_ids=shared,
     )
     remote_region = _region(
@@ -3287,7 +3206,6 @@ async def test_build_transfer_params_sends_packed_region_once(
         block_len=block_len,
         row_offset=0,
         layer_name="model.layers.0.mla_attn",
-        group_index=group_index,
         shared_group_ids=shared,
     )
     transfer_id = "xfer-packed"
@@ -3526,38 +3444,10 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     """A peer layout is built once. Re-registering drops the cache."""
     # Re-register without launching a sender after the thread patch ends.
     worker, _, _, _ = _register_sliced_packed_mla([0, 1], kv_role="kv_consumer")
-    regions = worker._get_transfer_regions(
-        worker.kv_caches_base_addr,
-        worker.block_len_per_layer,
-        worker.kv_block_len_per_layer,
-        worker.registered_layer_names,
-        worker.registered_layer_indices,
-        worker.registered_group_indices,
-        [tuple(groups) for groups in worker.region_shared_groups],
-        worker.region_row_offsets,
-    )
-    meta = _xfer_meta(
-        regions,
-        {},
-        remote_hostname="peer",
-        remote_port=1,
-        remote_tp_size=worker.tp_size,
-        remote_pp_size=worker.pp_size,
-    )
-    calls = 0
-    original = worker._get_transfer_regions
-
-    def counting(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return original(*args, **kwargs)
-
-    worker._get_transfer_regions = counting
+    meta = worker._build_xfer_metadata({}, include_regions=True)
     prepared = worker._prepare_transfer_regions(meta)
     assert prepared[2] is None
-    assert calls == 2
-    assert worker._prepare_transfer_regions(meta) == prepared
-    assert calls == 2
+    assert worker._prepare_transfer_regions(meta) is prepared
 
     needs_draft = msgspec.structs.replace(meta, requires_draft_context_kv=True)
     local, remote, err = worker._prepare_transfer_regions(needs_draft)
@@ -3582,16 +3472,13 @@ def test_prepare_transfer_regions_reuses_success_and_error():
     )
     failed = worker._prepare_transfer_regions(mismatch)
     assert failed[2] is not None
-    assert calls == 4
-    assert worker._prepare_transfer_regions(mismatch)[2] == failed[2]
-    assert calls == 4
+    assert worker._prepare_transfer_regions(mismatch) is failed
 
     _, kv_caches = _allocate_packed_mla([0, 1])
     with patch.object(FakeMooncakeWrapper, "batch_register_memory", return_value=0):
         worker.register_kv_caches(kv_caches)
     assert worker._prepared_transfer_regions == {}
-    worker._prepare_transfer_regions(meta)
-    assert calls == 6
+    assert worker._prepare_transfer_regions(meta) is not prepared
 
 
 def _tp_worker(groups, layout, tp, rank=0, *, total_heads=4):
@@ -3633,13 +3520,10 @@ def test_replicated_tp_regions(layout, p_tp, p_rank, d_tp, d_rank, copy):
     """Replicated layers have one writer per D rank, including separate K and V."""
     name = "model.layers.0.self_attn"
     if layout == KVCacheLayout.LHBNC:
-        spec = AttentionSpec(
-            block_size=16,
-            num_kv_heads=1,
-            head_size=64,
-            dtype=torch.float16,
-            num_head_slots=2,
-            state_content_bytes=128,
+        spec = RocmAttentionBackend.customize_spec(
+            AttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=64, dtype=torch.float16
+            )
         )
     else:
         spec = MLAAttentionSpec(
@@ -3651,9 +3535,11 @@ def test_replicated_tp_regions(layout, p_tp, p_rank, d_tp, d_rank, copy):
     decoder = _tp_worker(groups, layout, d_tp, d_rank)
     src, dst = _tp_regions(producer, decoder)
     for regions, worker in ((src, producer), (dst, decoder)):
-        assert [r.base_addr for r in regions] == (
-            worker.kv_caches_base_addr if copy else []
-        )
+        expected = [
+            worker.device_kv_caches[name][0, i].data_ptr()
+            for i in range(spec.num_heads)
+        ]
+        assert [r.base_addr for r in regions] == (expected if copy else [])
         assert sum(r.kv_block_len for r in regions) == (
             spec.page_size_bytes if copy else 0
         )
@@ -3691,51 +3577,52 @@ def test_tp_shared_mla_copies_largest_payload(p_tp, d_tp):
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize(
-    "heads,groups,reason",
-    [(2, 2, "replicated"), (1, 1, "multi-group")],
-    ids=["sharded", "one-sided"],
-)
-def test_tp_shared_mla_rejects_incompatible_pages(heads, groups, reason):
-    """A shared allocation cannot stand in for a replicated TP view."""
-    producer = _tp_worker(_shared_mla_groups(heads), KVCacheLayout.LBNHC, 1)
-    decoder = _tp_worker(_shared_mla_groups()[:groups], KVCacheLayout.LBNHC, 2, 1)
+def test_tp_shared_mla_slices_each_group_before_merging():
+    """A partial page and a whole replica use distinct block IDs."""
+    producer = _tp_worker(_shared_mla_groups(2), KVCacheLayout.LBNHC, 1)
+    decoder = _tp_worker(_shared_mla_groups(), KVCacheLayout.LBNHC, 2, 1)
+    src, dst = _tp_regions(producer, decoder)
+    for regions in (src, dst):
+        assert [(r.group_index, r.kv_block_len) for r in regions] == [(0, 32)] * 16 + [
+            (1, 1024)
+        ]
+    assert src[0].base_addr == producer.registered_regions[0].base_addr + 32
+
+
+@pytest.mark.cpu_test
+def test_tp_shared_mla_rejects_missing_layer():
+    producer = _tp_worker(_shared_mla_groups(), KVCacheLayout.LBNHC, 1)
+    decoder = _tp_worker(_shared_mla_groups()[:1], KVCacheLayout.LBNHC, 2, 1)
     for worker, peer, pull in ((producer, decoder, False), (decoder, producer, True)):
         meta = peer._build_xfer_metadata({}, include_regions=True)
         local, remote, error = worker._prepare_transfer_regions(meta, is_pull=pull)
         assert not local and not remote
-        assert error and reason in error
+        assert error and "no matching" in error
 
 
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1), (2, 4), (4, 2)])
-def test_tp_split_kv_planes(p_tp, d_tp):
+@pytest.mark.parametrize("layout", [KVCacheLayout.LHBNC, KVCacheLayout.LBHNC])
+def test_tp_split_kv_planes(p_tp, d_tp, layout):
     """Each K/V plane transfers the last rank's heads independently."""
+    name = _layer_name(0)
 
     def register(tp):
-        spec = AttentionSpec(
-            block_size=16,
-            num_kv_heads=4 // tp,
-            head_size=64,
-            dtype=torch.float16,
-            num_head_slots=2,
-            state_content_bytes=128 * (4 // tp),
+        spec = RocmAttentionBackend.customize_spec(
+            AttentionSpec(
+                block_size=16, num_kv_heads=4 // tp, head_size=64, dtype=torch.float16
+            )
         )
-        return _tp_worker(
-            [make_kv_cache_group([_layer_name(0)], spec)],
-            KVCacheLayout.LHBNC,
-            tp,
-            tp - 1,
-        )
+        return _tp_worker([make_kv_cache_group([name], spec)], layout, tp, tp - 1)
 
     producer, decoder = register(p_tp), register(d_tp)
     src, dst = _tp_regions(producer, decoder)
     size = 4 // max(p_tp, d_tp) * 16 * 128
     for regions, worker in ((src, producer), (dst, decoder)):
-        assert len(regions) == 2
-        for region, base in zip(regions, worker.kv_caches_base_addr, strict=True):
-            assert region.kv_block_len == size
-            assert region.base_addr == base + region.block_len - size
+        planes = worker.device_kv_caches[name][0]
+        assert [(r.base_addr, r.kv_block_len) for r in regions] == [
+            (plane.data_ptr() + plane.nbytes - size, size) for plane in planes
+        ]
 
 
 @pytest.mark.cpu_test
@@ -3745,10 +3632,20 @@ def test_tp_split_kv_planes(p_tp, d_tp):
     [(2, False), (4, False), (8, True)],
     ids=["qwen2.5", "multi-head", "gpt-oss"],
 )
-def test_tp_packed_bhlnc_transfers_heads_across_layers(p_tp, d_tp, heads, hybrid):
-    """Coalesce interleaved heads across layers only within a block-id space."""
+@pytest.mark.parametrize(
+    "p_layout,d_layout",
+    [
+        (KVCacheLayout.BHLNC, KVCacheLayout.BHLNC),
+        (KVCacheLayout.LBHNC, KVCacheLayout.LBNHC),
+        (KVCacheLayout.LHBNC, KVCacheLayout.LHBNC),
+    ],
+)
+def test_tp_transfers_heads_across_layers(
+    p_tp, d_tp, heads, hybrid, p_layout, d_layout
+):
+    """Every group reads the right heads from its own block IDs."""
 
-    def register(tp):
+    def register(tp, layout):
         spec = AttentionSpec(
             block_size=16, num_kv_heads=heads // tp, head_size=64, dtype=torch.float16
         )
@@ -3761,15 +3658,13 @@ def test_tp_packed_bhlnc_transfers_heads_across_layers(p_tp, d_tp, heads, hybrid
                     manager_config=SlidingWindowManager.config(sliding_window=128),
                 )
             )
-        return _tp_worker(groups, KVCacheLayout.BHLNC, tp, tp - 1, total_heads=heads)
+        return _tp_worker(groups, layout, tp, tp - 1, total_heads=heads)
 
-    def shard(caches, region):
+    def shard(caches, address, size):
         (buf,) = caches.memory.base_tensors
-        block_id = region.group_index + 1
-        start = region.base_addr - buf.data_ptr() + block_id * region.block_len
-        return buf.narrow(0, start, region.kv_block_len)
+        return buf.narrow(0, int(address) - buf.data_ptr(), int(size))
 
-    producer, decoder = register(p_tp), register(d_tp)
+    producer, decoder = register(p_tp, p_layout), register(d_tp, d_layout)
     src, dst = _tp_regions(producer, decoder)
     source = producer.device_kv_caches
     target = decoder.device_kv_caches
@@ -3779,9 +3674,21 @@ def test_tp_packed_bhlnc_transfers_heads_across_layers(p_tp, d_tp, heads, hybrid
         target[name][block_id].zero_()
         for head, data in enumerate(source[name][block_id]):
             data.fill_(10 * i + head + 1)
-    assert sorted(r.group_index for r in src) == sorted(set(groups.values()))
-    for left, right in zip(src, dst, strict=True):
-        shard(target, right).copy_(shard(source, left))
+    specs = producer.kv_cache_config.transfer_groups
+    ids = [[i + 1] for i in range(len(specs))]
+    x, y, sizes, errors, msg = mooncake_connector.plan_transfer_descriptors(
+        [mooncake_connector.TransferRequest("req", ids, ids)],
+        src_regions=src,
+        dst_regions=dst,
+        group_specs=specs,
+        blocks_per_logical=[1] * len(specs),
+    )
+    assert not errors and msg is None
+    if p_layout == KVCacheLayout.BHLNC:
+        # Consecutive full rows can also merge across groups.
+        assert len(sizes) == (1 if p_tp == d_tp else len(specs))
+    for left, right, size in zip(x, y, sizes, strict=True):
+        shard(target, right, size).copy_(shard(source, left, size))
     n = heads // max(p_tp, d_tp)
     for name, group in groups.items():
         block_id = group + 1
@@ -3858,7 +3765,8 @@ async def test_tp_packed_mla_coalesces_blocks(head_size):
     assert sizes.tolist() == [4 * 8 * 1024]
 
 
-def test_tp_slicing_validates_peer_views_before_copy():
+@pytest.mark.parametrize("remote_tp_size", [1, 2])
+def test_tp_slicing_validates_peer_views_before_copy(remote_tp_size):
     name = "model.layers.0.self_attn"
     spec = AttentionSpec(
         block_size=16, num_kv_heads=1, head_size=32, dtype=torch.float16
@@ -3867,7 +3775,7 @@ def test_tp_slicing_validates_peer_views_before_copy():
     with mooncake_register_worker(config) as (worker, _):
         worker.register_kv_caches(caches)
     meta = worker._build_xfer_metadata({}, include_regions=True)
-    meta.remote_tp_size = 2
+    meta.remote_tp_size = remote_tp_size
     assert worker._prepare_transfer_regions(meta)[2] is None
 
     meta.layer_meta_tensors = {}
@@ -3881,24 +3789,7 @@ def test_tp_slicing_validates_peer_views_before_copy():
 def test_prepare_transfer_regions_validates_kernel_splits():
     """Peer splits are checked per aligned region for push, pull, and region maps."""
     worker, _, _, _ = _register_sliced_packed_mla([0, 1])
-    regions = worker._get_transfer_regions(
-        worker.kv_caches_base_addr,
-        worker.block_len_per_layer,
-        worker.kv_block_len_per_layer,
-        worker.registered_layer_names,
-        worker.registered_layer_indices,
-        worker.registered_group_indices,
-        [tuple(groups) for groups in worker.region_shared_groups],
-        worker.region_row_offsets,
-    )
-    base_meta = _xfer_meta(
-        regions,
-        {},
-        remote_hostname="peer",
-        remote_port=1,
-        remote_tp_size=worker.tp_size,
-        remote_pp_size=worker.pp_size,
-    )
+    base_meta = worker._build_xfer_metadata({}, include_regions=True)
     for bad_splits in ([2], []):
         bad_meta = msgspec.structs.replace(
             base_meta, physical_blocks_per_group=bad_splits
@@ -3937,7 +3828,14 @@ def test_prepare_transfer_regions_validates_kernel_splits():
             )
             for i, layer_name in enumerate(caches)
         ]
-        ok_meta = _xfer_meta(producer_regions, {}, physical_blocks_per_group=[1])
+        ok_meta = _xfer_meta(
+            producer_regions,
+            {},
+            physical_blocks_per_group=[1],
+            layer_meta_tensors=decoder._build_xfer_metadata(
+                {}, include_regions=True
+            ).layer_meta_tensors,
+        )
         local, remote, err = decoder._prepare_transfer_regions(ok_meta, is_pull=True)
         assert err is None and len(local) == len(remote) == 2
 
@@ -4088,7 +3986,6 @@ async def test_steady_pull_omits_layout_and_unknown_id_asks_for_resend():
         registered_layer_names=names,
         registered_layer_indices=list(range(n)),
         registered_group_indices=[i % 5 for i in range(n)],
-        registered_shared_group_ids=[[] for _ in range(n)],
         registered_row_offsets=[i * 100 for i in range(n)],
     )
     steady = MooncakeXferMetadata(
@@ -4107,37 +4004,23 @@ async def test_steady_pull_omits_layout_and_unknown_id_asks_for_resend():
     steady_bytes = len(encoder.encode(steady))
     assert steady_bytes < full_bytes * 0.2
 
-    worker, _, regions, _ = _register_sliced_packed_mla([0, 1])
-    calls = 0
-    original = worker._get_transfer_regions
-
-    def counting(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return original(*args, **kwargs)
-
-    worker._get_transfer_regions = counting
+    worker, _, _, _ = _register_sliced_packed_mla([0, 1])
 
     def handshake(layout_id: int) -> MooncakeXferMetadata:
-        return _xfer_meta(
-            regions,
-            req_blocks,
+        return msgspec.structs.replace(
+            worker._build_xfer_metadata(req_blocks, include_regions=True),
             remote_hostname="peer",
             remote_port=9,
-            remote_tp_size=worker.tp_size,
-            remote_pp_size=worker.pp_size,
             layout_id=layout_id,
         )
 
     prepared = worker._prepare_transfer_regions(handshake(1))
     assert prepared[2] is None
-    assert calls == 2
     stored = worker._layout_by_peer[worker._peer_layout_key(handshake(1))]
     assert stored == (prepared[0], prepared[1])
 
     # Same layout under a new id hits the tuple cache and must still be stored.
-    worker._prepare_transfer_regions(handshake(3))
-    assert calls == 2
+    assert worker._prepare_transfer_regions(handshake(3)) is prepared
     assert worker._peer_layout_key(handshake(3)) in worker._layout_by_peer
 
     sock = MagicMock()
@@ -4146,24 +4029,20 @@ async def test_steady_pull_omits_layout_and_unknown_id_asks_for_resend():
     _, payload = sock.send_multipart.call_args[0][0]
     response = worker._xfer_resp_decoder.decode(payload)
     assert response.status == MooncakeXferResponseStatus.LAYOUT_MISS
-    assert calls == 2
 
 
 @pytest.mark.asyncio
 async def test_peer_layouts_evict_least_recently_used(monkeypatch):
     """Stale layout ids are bounded, and an evicted peer is asked to resend."""
     monkeypatch.setattr(mooncake_connector, "_MAX_PEER_LAYOUTS", 2)
-    worker, _, regions, _ = _register_sliced_packed_mla([0])
+    worker, _, _, _ = _register_sliced_packed_mla([0])
     req_blocks = {"d": ("xfer", [[1]])}
 
     def handshake(layout_id: int) -> MooncakeXferMetadata:
-        return _xfer_meta(
-            regions,
-            req_blocks,
+        return msgspec.structs.replace(
+            worker._build_xfer_metadata(req_blocks, include_regions=True),
             remote_hostname="peer",
             remote_port=9,
-            remote_tp_size=worker.tp_size,
-            remote_pp_size=worker.pp_size,
             layout_id=layout_id,
         )
 
@@ -4349,15 +4228,7 @@ def _register_sliced_packed_mla(
         _,
     ):
         worker.register_kv_caches(kv_caches)
-    regions = worker._get_transfer_regions(
-        worker.kv_caches_base_addr,
-        worker.block_len_per_layer,
-        worker.kv_block_len_per_layer,
-        worker.registered_layer_names,
-        worker.registered_layer_indices,
-        worker.registered_group_indices,
-        row_offsets=worker.region_row_offsets,
-    )
+    regions = worker.registered_regions
     return worker, kv_cache_config, regions, backing.data_ptr()
 
 
@@ -4374,7 +4245,7 @@ def test_sliced_packed_mla_registers_each_layer_view():
         worker.register_kv_caches(kv_caches)
     reg.assert_called_once()
     assert reg.call_args[0][0] == [backing.data_ptr()]
-    assert worker.region_row_offsets == [0, page]
+    assert [r.row_offset for r in worker.registered_regions] == [0, page]
 
 
 async def _copy_packed_slices(
@@ -5078,11 +4949,9 @@ async def test_sender_listener_does_not_hol_block_ready_pulls(monkeypatch):
         ).connector_worker
         assert producer is not None
 
-        producer.kv_caches_base_addr = [0x1000]
-        producer.block_len_per_layer = [4096]
-        producer.kv_block_len_per_layer = [4096]
-        producer.registered_layer_names = ["model.layers.0.self_attn"]
-        producer.registered_layer_indices = [0]
+        producer.registered_regions = [
+            TransferRegion("model.layers.0.self_attn", 0, 0x1000, 4096, 4096)
+        ]
 
         origin_sender_loop = producer.sender_loop
         producer.sender_loop = asyncio.get_running_loop()
@@ -5184,11 +5053,9 @@ async def test_send_kv_to_decode_bounds_admission_and_rechecks_expiry():
             vllm_config, KVConnectorRole.WORKER, _make_test_kv_cache_config()
         ).connector_worker
         assert producer is not None
-        producer.kv_caches_base_addr = [0x1000]
-        producer.block_len_per_layer = [4096]
-        producer.kv_block_len_per_layer = [4096]
-        producer.registered_layer_names = ["model.layers.0.self_attn"]
-        producer.registered_layer_indices = [0]
+        producer.registered_regions = [
+            TransferRegion("model.layers.0.self_attn", 0, 0x1000, 4096, 4096)
+        ]
         origin_loop = producer.sender_loop
         producer.sender_loop = asyncio.get_running_loop()
 

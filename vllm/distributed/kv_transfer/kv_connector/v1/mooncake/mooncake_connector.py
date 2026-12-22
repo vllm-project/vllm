@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import contextlib
-import itertools
 import math
 import os
 import queue
@@ -10,7 +9,7 @@ import resource
 import secrets
 import threading
 import time
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Collection, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -131,7 +130,6 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.hisparse.runtime import get_hisparse_host_leader_rank
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
-    KVCacheBlockSpan,
     KVCacheSpec,
     KVCacheViews,
     MambaSpec,
@@ -185,9 +183,6 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
     from vllm.v1.request import Request
 
-# HMA groups can share a row but have distinct live block IDs.
-_SHARED_REGION_GROUP_ID = -1
-
 
 @dataclass(frozen=True, slots=True)
 class TransferRegion:
@@ -197,36 +192,66 @@ class TransferRegion:
     block_len: int
     kv_block_len: int
     group_index: int = 0
-    # Groups that share this allocation. Empty unless group_index is -1.
+    # Set only after identical transfers from multiple groups have been merged.
     shared_group_ids: tuple[int, ...] = ()
     # Byte offset of this view from the start of its block row.
     row_offset: int = 0
-    # A strided layer has kv_block_len bytes spread over several spans.
-    strided: bool = False
-
-
-def _block_ids_for_region(
-    block_ids_by_group: list[list[int]],
-    group_index: int,
-    shared_group_ids: tuple[int, ...] = (),
-) -> list[int]:
-    """Follow NIXL `_block_ids_by_region`.
-
-    -1 flattens only the groups that share this allocation. NIXL can flatten
-    every group because its packed flag means they all share one storage;
-    Mooncake can still have a separate Mamba group in the same request.
-    """
-    if group_index == _SHARED_REGION_GROUP_ID:
-        assert shared_group_ids, "Shared packed region is missing its group ids."
-        return list(
-            itertools.chain.from_iterable(
-                block_ids_by_group[group] for group in shared_group_ids
-            )
-        )
-    assert 0 <= group_index < len(block_ids_by_group), (
-        "Transfer region references a missing KV group."
+    # Empty for a contiguous page.
+    span_offsets: tuple[int, ...] = ()
+    views: SerializedLayerMetaTensors = field(
+        default_factory=dict, repr=False, hash=False
     )
-    return list(block_ids_by_group[group_index])
+
+    @property
+    def group_ids(self) -> tuple[int, ...]:
+        return self.shared_group_ids or (self.group_index,)
+
+    @property
+    def address_range(self) -> tuple[int, int, int]:
+        return self.base_addr, self.block_len, self.kv_block_len
+
+    def block_ids(self, groups: list[list[int]]) -> list[int]:
+        if not self.shared_group_ids:
+            return groups[self.group_index]
+        return [block for gid in self.shared_group_ids for block in groups[gid]]
+
+    def slice(self, offset: int, size: int) -> "TransferRegion":
+        if self.span_offsets:
+            length = self.kv_block_len // len(self.span_offsets)
+            if not any(
+                start <= offset and offset + size <= start + length
+                for start in self.span_offsets
+            ):
+                raise ValueError(f"TP slice outside page spans for {self.layer_name}")
+        elif offset == 0 and size == self.kv_block_len:
+            return self
+        return replace(
+            self,
+            base_addr=self.base_addr + offset,
+            kv_block_len=size,
+            row_offset=self.row_offset + offset if self.row_offset >= 0 else -1,
+            span_offsets=(),
+            views={},
+        )
+
+    def validate_views(self) -> None:
+        offsets = self.span_offsets or (0,)
+        size, remainder = divmod(self.kv_block_len, len(offsets))
+        if remainder or not 0 < size <= self.block_len or offsets[0] != 0:
+            raise ValueError(f"Invalid page spans for {self.layer_name}")
+        limit = offsets[-1] + size
+        for offset, shape, strides in self.views.values():
+            if (
+                len(shape) < 2
+                or len(shape) != len(strides)
+                or shape[0] != 1
+                or min(shape) <= 0
+                or min(strides) < 0
+                or math.prod(shape) > self.kv_block_len
+                or offset < 0
+                or offset + sum((d - 1) * s for d, s in zip(shape, strides)) >= limit
+            ):
+                raise ValueError(f"Invalid TP view for {self.layer_name}")
 
 
 def _contiguous_runs(
@@ -258,78 +283,41 @@ def _same_tp_page_layout(
 
 
 def _tp_slices(
-    local: TransferRegion,
-    remote: TransferRegion,
-    local_views: SerializedLayerMetaTensors,
-    remote_views: SerializedLayerMetaTensors,
+    src: TransferRegion,
+    dst: TransferRegion,
     *,
-    tp_size: int,
-    tp_rank: int,
-    remote_tp_size: int,
-    remote_tp_rank: int,
-    receiving: bool,
+    src_tp: tuple[int, int],
+    dst_tp: tuple[int, int],
 ) -> list[tuple[int, int, int]]:
-    """Byte ranges relative to the local and remote kernel blocks."""
-    contiguous = not (local.strided or remote.strided)
-    if contiguous and tp_size == remote_tp_size:
-        if local.kv_block_len != remote.kv_block_len:
-            raise ValueError(f"Page length mismatch for {local.layer_name}")
-        return [(0, 0, local.kv_block_len)]
-    if not local_views or local_views.keys() != remote_views.keys():
-        raise ValueError(f"Missing or incompatible TP views for {local.layer_name}")
-    for region, views in ((local, local_views), (remote, remote_views)):
-        limit = region.kv_block_len
-        if region.strided:
-            if not 0 <= region.row_offset < region.block_len:
-                raise ValueError(f"Invalid row offset for {region.layer_name}")
-            limit = region.block_len - region.row_offset
-        for offset, shape, strides in views.values():
-            if (
-                len(shape) < 2
-                or len(shape) != len(strides)
-                or shape[0] != 1
-                or min(shape) <= 0
-                or min(strides) < 0
-                or math.prod(shape) > region.kv_block_len
-                or region.kv_block_len > region.block_len
-                or offset < 0
-                or offset + sum((d - 1) * s for d, s in zip(shape, strides)) >= limit
-            ):
-                raise ValueError(f"Invalid TP view for {region.layer_name}")
-    pairs = pair_shards(
-        deserialize_layer_meta_tensors(local_views),
-        tp_size,
-        tp_rank,
-        deserialize_layer_meta_tensors(remote_views),
-        remote_tp_size,
-        receiving=receiving,
+    """Pair one layer in producer order for both writes and reads."""
+    p_size, p_rank = src_tp
+    d_size, d_rank = dst_tp
+    if src.views.keys() != dst.views.keys() or (not src.views and p_size != d_size):
+        raise ValueError(f"Missing or incompatible TP views for {src.layer_name}")
+    src.validate_views()
+    dst.validate_views()
+    whole = not (src.span_offsets or dst.span_offsets) and _same_tp_page_layout(
+        src.views, dst.views
     )
-    if remote_tp_rank not in pairs:
+    if (whole or p_size == d_size) and src.kv_block_len != dst.kv_block_len:
+        raise ValueError(f"Page length mismatch for {src.layer_name}")
+    if whole and p_size == d_size:
+        return [(0, 0, src.kv_block_len)]
+
+    pairs = pair_shards(
+        deserialize_layer_meta_tensors(src.views),
+        p_size,
+        p_rank,
+        deserialize_layer_meta_tensors(dst.views),
+        d_size,
+        receiving=False,
+    )
+    if d_rank not in pairs:
         return []
-    if contiguous and _same_tp_page_layout(local_views, remote_views):
-        if local.kv_block_len != remote.kv_block_len:
-            raise ValueError(f"Replicated page length mismatch for {local.layer_name}")
-        return [(0, 0, local.kv_block_len)]
-    # Another group can store live bytes in the first layer's padding.
-    if _SHARED_REGION_GROUP_ID in (local.group_index, remote.group_index):
-        raise ValueError(
-            f"Shared pages require replicated TP views for {local.layer_name}"
-        )
-    return contiguous_byte_ranges(pairs[remote_tp_rank])
-
-
-def _validate_region_lengths(
-    local: list[TransferRegion], remote: list[TransferRegion]
-) -> str | None:
-    if len(local) != len(remote):
-        return "Mooncake requires matching KV region counts."
-    for src, dst in zip(local, remote):
-        if src.kv_block_len != dst.kv_block_len:
-            return (
-                f"Mooncake KV region length mismatch for {src.layer_name}: "
-                f"local={src.kv_block_len}, remote={dst.kv_block_len}."
-            )
-    return None
+    if whole:
+        # Include padding after choosing the replica responsible for this rank.
+        return [(0, 0, src.kv_block_len)]
+    return contiguous_byte_ranges(pairs[d_rank])
 
 
 def _align_transfer_regions(
@@ -338,168 +326,110 @@ def _align_transfer_regions(
     *,
     allow_partial_layers: bool = False,
 ) -> tuple[list[TransferRegion], list[TransferRegion], str | None]:
-    """Align KV transfer regions by registered layer-name occurrence.
+    """Align the common PP layers in producer order."""
+    by_name: dict[str, deque[TransferRegion]] = defaultdict(deque)
+    for region in remote_regions:
+        by_name[region.layer_name].append(region)
 
-    PP shards own different layer subsets. Positional matching is therefore
-    wrong once producer and consumer have different PP layouts. Multiple
-    registered transfer buffers for the same layer are represented by repeated
-    layer names and matched by occurrence order.
-    """
-
-    def keyed_regions(
-        regions: list[TransferRegion],
-    ) -> list[tuple[tuple[str, int], TransferRegion]]:
-        counts: dict[str, int] = defaultdict(int)
-        keyed: list[tuple[tuple[str, int], TransferRegion]] = []
-        for region in regions:
-            occurrence = counts[region.layer_name]
-            counts[region.layer_name] += 1
-            keyed.append(((region.layer_name, occurrence), region))
-        return keyed
-
-    local_keyed = keyed_regions(local_regions)
-    remote_keyed = keyed_regions(remote_regions)
-    remote_by_key = dict(remote_keyed)
-    aligned_local: list[TransferRegion] = []
-    aligned_remote: list[TransferRegion] = []
-    for key, local_region in local_keyed:
-        remote_region = remote_by_key.get(key)
-        if remote_region is None:
-            if (
-                allow_partial_layers
-                and (local_region.layer_name, 0) not in remote_by_key
-            ):
-                continue
+    local, remote = [], []
+    for src in local_regions:
+        matches = by_name.get(src.layer_name)
+        if matches is None and allow_partial_layers:
+            continue
+        if not matches:
             return (
                 [],
                 [],
-                (
-                    "Mooncake producer registered layer has no matching "
-                    f"consumer occurrence: {key[0]} occurrence {key[1]}."
-                ),
+                f"Mooncake has no matching consumer layer for {src.layer_name}.",
             )
-        if local_region.layer_index != remote_region.layer_index:
+        dst = matches.popleft()
+        if src.layer_index != dst.layer_index:
             return (
                 [],
                 [],
-                (
-                    "Mooncake registered layer index mismatch for "
-                    f"{local_region.layer_name}: producer="
-                    f"{local_region.layer_index}, consumer="
-                    f"{remote_region.layer_index}."
-                ),
+                f"Mooncake registered layer index mismatch for {src.layer_name}.",
             )
-        aligned_local.append(local_region)
-        aligned_remote.append(remote_region)
-
-    return aligned_local, aligned_remote, None
+        local.append(src)
+        remote.append(dst)
+    return local, remote, None
 
 
 def _groups_match(
     local_regions: Sequence[TransferRegion],
     remote_regions: Sequence[TransferRegion],
 ) -> bool:
-    """Whether paired regions can use the ordinary group-indexed planner."""
     return all(
-        local.group_index == remote.group_index
-        and (
-            not local.shared_group_ids
-            or not remote.shared_group_ids
-            or local.shared_group_ids == remote.shared_group_ids
-        )
-        for local, remote in zip(local_regions, remote_regions)
+        src.group_ids == dst.group_ids
+        for src, dst in zip(local_regions, remote_regions, strict=True)
     )
+
+
+def _merge_shared_regions(
+    local: list[TransferRegion], remote: list[TransferRegion]
+) -> tuple[list[TransferRegion], list[TransferRegion]]:
+    """Only identical physical copies can share a list of block IDs."""
+    copies: dict[tuple, int] = {}
+    ours: list[TransferRegion] = []
+    theirs: list[TransferRegion] = []
+    for src, dst in zip(local, remote, strict=True):
+        key = (src.address_range, dst.address_range)
+        index = copies.setdefault(key, len(ours))
+        if index == len(ours):
+            ours.append(src)
+            theirs.append(dst)
+            continue
+        groups = ours[index].group_ids
+        if src.group_index not in groups:
+            for side in (ours, theirs):
+                side[index] = replace(
+                    side[index], shared_group_ids=(*groups, src.group_index)
+                )
+    return ours, theirs
 
 
 def _coalesce_contiguous_transfer_regions(
     local_regions: list[TransferRegion],
     remote_regions: list[TransferRegion],
     *,
+    allow_padding: bool = True,
     promote_full_row: bool = False,
 ) -> tuple[list[TransferRegion], list[TransferRegion]]:
-    """Merge aligned packed slices that are adjacent on both sides.
+    """Merge slices only within one pair of physical rows and block ID spaces."""
+    rows: dict[tuple, list[tuple[int, int, int, int]]] = defaultdict(list)
+    for i, (src, dst) in enumerate(zip(local_regions, remote_regions, strict=True)):
+        key: tuple = (i,)
+        if all(0 <= r.row_offset <= r.block_len - r.kv_block_len for r in (src, dst)):
+            key = (
+                src.group_index,
+                dst.group_index,
+                src.base_addr - src.row_offset,
+                dst.base_addr - dst.row_offset,
+                src.block_len,
+                dst.block_len,
+            )
+        rows[key].append((src.base_addr, dst.base_addr, src.kv_block_len, i))
 
-    Page-contiguous views stay addressable by layer name for hetero PP
-    (#56033). KV groups overlay one row and must stay separate: each group
-    owns a different block-id space. A run that starts at row offset 0 is
-    lifted to the full row so consecutive blocks can coalesce.
-    """
-    if len(local_regions) != len(remote_regions):
-        return local_regions, remote_regions
-
-    def adjacent(
-        run_start: TransferRegion, prev: TransferRegion, nxt: TransferRegion
-    ) -> bool:
-        # Page padding sits between unpadded payloads. Allow that gap, but
-        # keep the whole run inside the row that `run_start` began. Anchoring
-        # on `prev` would slide the bound forward as the run grows.
-        return (
-            prev.group_index == nxt.group_index
-            and prev.shared_group_ids == nxt.shared_group_ids
-            and prev.block_len == nxt.block_len
-            and prev.base_addr + prev.kv_block_len <= nxt.base_addr
-            and nxt.base_addr + nxt.kv_block_len
-            <= run_start.base_addr + run_start.block_len
-        )
-
-    def span(region: TransferRegion, kv_block_len: int) -> TransferRegion:
-        return replace(region, kv_block_len=kv_block_len)
-
-    def promote(
-        merged_local: list[TransferRegion], merged_remote: list[TransferRegion]
-    ) -> tuple[list[TransferRegion], list[TransferRegion]]:
-        if not promote_full_row:
-            return merged_local, merged_remote
-        # Each KV group overlays the row from offset 0. Promoting that run to
-        # the full row copies bytes the group's block ids exclusively own.
-        # Equal block_len is the row-structure check: both peers packed the
-        # same stride, so row_offset does not need a second compare in align.
-        promoted_local: list[TransferRegion] = []
-        promoted_remote: list[TransferRegion] = []
-        for local_region, remote_region in zip(merged_local, merged_remote):
+    ours: list[TransferRegion] = []
+    theirs: list[TransferRegion] = []
+    for row in rows.values():
+        row.sort()
+        start, other, _, first = row[0]
+        src, dst = local_regions[first], remote_regions[first]
+        # Only complete pages may include padding. Never fill a gap left by TP.
+        if allow_padding and all(a - start == b - other for a, b, _, _ in row):
+            end, _, size, _ = row[-1]
+            length = end + size - start
             if (
-                local_region.row_offset == 0
-                and remote_region.row_offset == 0
-                and local_region.block_len == remote_region.block_len
-                and local_region.kv_block_len <= local_region.block_len
-                and remote_region.kv_block_len <= remote_region.block_len
+                promote_full_row
+                and src.row_offset == dst.row_offset == 0
+                and src.block_len == dst.block_len
             ):
-                promoted_local.append(span(local_region, local_region.block_len))
-                promoted_remote.append(span(remote_region, remote_region.block_len))
-            else:
-                promoted_local.append(local_region)
-                promoted_remote.append(remote_region)
-        return promoted_local, promoted_remote
-
-    if len(local_regions) <= 1:
-        return promote(list(local_regions), list(remote_regions))
-
-    merged_local: list[TransferRegion] = []
-    merged_remote: list[TransferRegion] = []
-    run_local = [local_regions[0]]
-    run_remote = [remote_regions[0]]
-
-    def flush() -> None:
-        if len(run_local) == 1:
-            merged_local.append(run_local[0])
-            merged_remote.append(run_remote[0])
-            return
-        for merged, run in ((merged_local, run_local), (merged_remote, run_remote)):
-            span_len = run[-1].base_addr + run[-1].kv_block_len - run[0].base_addr
-            merged.append(span(run[0], span_len))
-
-    for local_region, remote_region in zip(local_regions[1:], remote_regions[1:]):
-        if adjacent(run_local[0], run_local[-1], local_region) and adjacent(
-            run_remote[0], run_remote[-1], remote_region
-        ):
-            run_local.append(local_region)
-            run_remote.append(remote_region)
-            continue
-        flush()
-        run_local = [local_region]
-        run_remote = [remote_region]
-    flush()
-    return promote(merged_local, merged_remote)
+                length = src.block_len
+            row = [(start, other, length, first)]
+        for _, _, length, idx in coalesce_byte_ranges(row):
+            ours.append(replace(local_regions[idx], kv_block_len=length))
+            theirs.append(replace(remote_regions[idx], kv_block_len=length))
+    return ours, theirs
 
 
 @dataclass(frozen=True)
@@ -518,12 +448,6 @@ class TransferRequest:
     dst_block_ids: list[list[int]]
 
 
-def _region_group_ids(region: TransferRegion) -> tuple[int, ...]:
-    if region.group_index == _SHARED_REGION_GROUP_ID:
-        return region.shared_group_ids
-    return (region.group_index,)
-
-
 def _kernel_split_error(
     local_regions: Sequence[TransferRegion],
     remote_regions: Sequence[TransferRegion],
@@ -531,31 +455,19 @@ def _kernel_split_error(
     remote_splits: Sequence[int],
 ) -> str | None:
     """Verify every aligned region pair uses the same kernel block split."""
-    for local_region, remote_region in zip(local_regions, remote_regions, strict=True):
-        local_gids = _region_group_ids(local_region)
-        remote_gids = _region_group_ids(remote_region)
-        if not local_gids or len(local_gids) != len(remote_gids):
+    for src, dst in zip(local_regions, remote_regions, strict=True):
+        if not (
+            0 <= src.group_index < len(local_splits)
+            and 0 <= dst.group_index < len(remote_splits)
+        ):
+            return f"Mooncake missing kernel block split for {src.layer_name}."
+        local = local_splits[src.group_index]
+        remote = remote_splits[dst.group_index]
+        if local <= 0 or local != remote:
             return (
-                f"Mooncake transfer group mismatch for {local_region.layer_name}: "
-                f"local={local_gids}, remote={remote_gids}."
+                f"Mooncake requires matching kernel block splits for "
+                f"{src.layer_name}: local={local}, remote={remote}."
             )
-        for local_gid, remote_gid in zip(local_gids, remote_gids, strict=True):
-            if not (0 <= local_gid < len(local_splits)) or not (
-                0 <= remote_gid < len(remote_splits)
-            ):
-                return (
-                    f"Mooncake missing kernel block split for "
-                    f"{local_region.layer_name}: local={list(local_splits)}, "
-                    f"remote={list(remote_splits)}."
-                )
-            local_split = local_splits[local_gid]
-            remote_split = remote_splits[remote_gid]
-            if local_split <= 0 or remote_split <= 0 or local_split != remote_split:
-                return (
-                    f"Mooncake requires matching kernel block splits for "
-                    f"{local_region.layer_name}: local={local_split}, "
-                    f"remote={remote_split}."
-                )
     return None
 
 
@@ -731,15 +643,11 @@ def plan_transfer_descriptors(
         runs: dict[tuple, _BlockRuns] = {}
         start = len(chunks)
         for src, dst in zip(src_regions, dst_regions, strict=True):
-            key = (_region_group_ids(src), _region_group_ids(dst))
+            key = (src.group_ids, dst.group_ids)
             if key not in runs:
                 if groups_match:
-                    src_ids = _block_ids_for_region(
-                        src_groups, src.group_index, src.shared_group_ids
-                    )
-                    dst_ids = _block_ids_for_region(
-                        dst_groups, dst.group_index, dst.shared_group_ids
-                    )
+                    src_ids = src.block_ids(src_groups)
+                    dst_ids = dst.block_ids(dst_groups)
                 else:
                     src_ids, dst_ids, error = _region_mapped_pair(
                         src_groups, dst_groups, src, dst
@@ -2075,16 +1983,7 @@ class MooncakeConnectorWorker:
         self.engine_id: EngineId = engine_id
         self.tp_rank = get_tensor_model_parallel_rank()
         self.tp_size = get_tensor_model_parallel_world_size()
-        self.block_len_per_layer: list[int] = []
-        self.kv_block_len_per_layer: list[int] = []
-        self.registered_layer_names: list[str] = []
-        self.registered_layer_indices: list[int] = []
-        self.registered_group_indices: list[int] = []
-        # Parallel to registered regions. -1 flattens only these groups.
-        self.region_shared_groups: list[tuple[int, ...]] = []
-        # Parallel to registered regions. -1 is not a packed row view.
-        self.region_row_offsets: list[int] = []
-        self._strided_layers: set[str] = set()
+        self.registered_regions: list[TransferRegion] = []
         self.seen_base_addresses: list[int] = []
         self._kv_data_lens: list[int] = []
         self._kv_unregistered = False
@@ -2110,9 +2009,7 @@ class MooncakeConnectorWorker:
         self.pp_size = vllm_config.parallel_config.pipeline_parallel_size
         self.pp_rank = get_pp_group().rank_in_group
 
-        self.kv_caches_base_addr: list[int] = []
         self.device_kv_caches: dict[str, torch.Tensor] = {}
-        self._layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = {}
         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
         # Expired transfers in expiry order, so a late pull fails at once
         # instead of waiting for a prefill that already happened.
@@ -2843,42 +2740,29 @@ class MooncakeConnectorWorker:
     def _validate_region_mapped_layout(
         self,
         meta: MooncakeXferMetadata,
-        local: list[TransferRegion],
-        remote: list[TransferRegion],
-    ) -> str | None:
+        src: list[TransferRegion],
+        dst: list[TransferRegion],
+        consumer_layers: int,
+    ) -> None:
         if (
             self.pp_size != 1
             or meta.remote_pp_size != 1
             or any(ratio != 1 for ratio in self._physical_blocks_per_logical_kv_block)
             or not self.use_mla
         ):
-            return "Region-mapped imports require PP1 and unsplit MLA pages"
-        if len(local) != len(remote):
-            return "Region-mapped imports require the same layers on both endpoints"
-        for region in local + remote:
-            if region.group_index < 0 or region.shared_group_ids not in (
-                (),
-                (region.group_index,),
-            ):
-                return "Region-mapped imports do not support opaque multi-group regions"
-        local_by_name = {region.layer_name: region for region in local}
-        if len(local_by_name) != len(local):
-            return "Region-mapped MLA imports require one region per layer"
-        for destination in remote:
-            source = local_by_name.get(destination.layer_name)
-            if source is None:
-                return "Destination has no matching producer layer"
+            raise ValueError("Region-mapped imports require PP1 and unsplit MLA pages")
+        if len(src) != consumer_layers or len({r.layer_name for r in src}) != len(src):
+            raise ValueError("Region-mapped imports require matching layer sets")
+        for source, destination in zip(src, dst, strict=True):
             if source.kv_block_len != destination.kv_block_len:
-                return (
+                raise ValueError(
                     "Region-mapped source and destination payloads differ "
                     f"for layer {destination.layer_name}: "
                     f"source={source.kv_block_len}, "
                     f"destination={destination.kv_block_len}"
                 )
-            spec = self._layer_specs[source.layer_name]
-            if not isinstance(spec, MLAAttentionSpec):
-                return "Region-mapped imports require MLA layers"
-        return None
+            if not isinstance(self._layer_specs[source.layer_name], MLAAttentionSpec):
+                raise ValueError("Region-mapped imports require MLA layers")
 
     def _bind_sender_thread_device(self) -> None:
         """ThreadPoolExecutor initializer — binds each pool thread to the
@@ -2987,44 +2871,19 @@ class MooncakeConnectorWorker:
         config = self.kv_cache_config
         memory = kv_caches.memory
         registered_pools: list[int] = []
-        region_base_addresses: list[int] = []
-        self.block_len_per_layer = []
-        self.kv_block_len_per_layer = []
-        self.registered_layer_names = []
-        self.registered_layer_indices = []
-        self.registered_group_indices = []
-        self.region_shared_groups = []
-        self.region_row_offsets = []
-        self._layer_meta_tensors = {}
-        self._strided_layers = set()
+        self.registered_regions = []
         self._prepared_transfer_regions.clear()
         self._layout_by_peer.clear()
         self._acked_layout_peers.clear()
         # Odd, so never 0 (the "layout on every pull" marker).
         self._kv_layout_id = secrets.randbits(63) | 1
 
-        packed_segments: set[int] = set()
-        packed_view_to_region: dict[tuple[int, int, int, str], int] = {}
-        collapsed_views = 0
         self._physical_blocks_per_logical_kv_block = (
             self._resolve_physical_blocks_per_group(kv_caches)
         )
         skip_host = config.hisparse_shared_host_pool and (
             self.tp_rank != get_hisparse_host_leader_rank(self.vllm_config)
         )
-        segments_by_pool: dict[int, list[KVCacheBlockSpan]] = defaultdict(list)
-        for segment in memory.segments:
-            segments_by_pool[segment.pool].append(segment)
-
-        def containing_segment(span: KVCacheBlockSpan) -> KVCacheBlockSpan:
-            return next(
-                seg
-                for seg in segments_by_pool[span.pool]
-                if seg.block_stride == span.block_stride
-                and seg.offset <= span.offset
-                and span.offset + span.length <= seg.offset + seg.block_stride
-            )
-
         for layer_name in kv_caches:
             layer_index = extract_layer_index(layer_name)
             layer_spec = self._layer_specs.get(layer_name)
@@ -3037,116 +2896,60 @@ class MooncakeConnectorWorker:
             group_index = config.transfer_group_index_by_layer[layer_name]
             group = config.transfer_groups[group_index]
             page_spans = memory.layer_spans[layer_name]
-            pool = page_spans[0].pool
+            span = page_spans[0]
+            pool = span.pool
             if not (skip_host and group.host_resident) and pool not in registered_pools:
                 registered_pools.append(pool)
             kernel_blocks = self._physical_blocks_per_logical_kv_block[group_index]
-            span_segments = [containing_segment(span) for span in page_spans]
-            can_pack = not isinstance(layer_spec, MambaSpec) and not issubclass(
-                group.manager_cls, CircularBufferManager
-            )
-            # Interleaved heads share a block row. Keep their layer's first
-            # address and let its TP views locate the remaining heads.
-            strided = can_pack and len(page_spans) > 1 and len(set(span_segments)) == 1
-            if strided:
-                self._strided_layers.add(layer_name)
-            spans = page_spans[:1] if strided else page_spans
+            length = sum(s.length for s in page_spans)
+            assert span.block_stride % kernel_blocks == 0
+            assert length % kernel_blocks == 0
+            views = {}
             if layer_spec.has_layer_views:
                 block = byte_view(kv_caches[layer_name][:1])
-                if len(spans) == 1:
-                    views = layer_spec.slice_for_tp_transfer(block)
-                elif (
-                    isinstance(layer_spec, AttentionSpec)
-                    and layer_spec.num_head_slots == len(page_spans) == 2
-                ):
-                    # LHBNC stores K and V in separate planes, each head-major.
-                    plane = block[:, :1].view(
-                        1, layer_spec.num_kv_heads, block.size(2), -1
-                    )
-                    views = layer_spec.slice_for_tp_transfer(plane)
-                else:
-                    views = {}
-                if views:
-                    self._layer_meta_tensors[layer_name] = serialize_layer_meta_tensors(
-                        views
-                    )
-
-            dedupe_region = (
-                can_pack
-                and len(page_spans) == 1
-                and isinstance(layer_spec, MLAAttentionSpec)
-            )
-            for span, segment in zip(spans, span_segments):
-                length = sum(s.length for s in page_spans) if strided else span.length
-                assert span.block_stride % kernel_blocks == 0
-                assert length % kernel_blocks == 0
-                block_len = span.block_stride // kernel_blocks
-                kv_block_len = length // kernel_blocks
-                if kv_block_len > block_len:
-                    raise RuntimeError(
-                        "Mooncake transfer length exceeds physical block stride "
-                        f"for {layer_name}: kv_block_len={kv_block_len}, "
-                        f"block_len={block_len}."
-                    )
-                row_offset = (
-                    span.offset - segment.offset
-                    if can_pack and len(spans) == 1 and kv_block_len < block_len
-                    else -1
+                views = serialize_layer_meta_tensors(
+                    layer_spec.slice_for_tp_transfer(block)
                 )
-                base_addr = memory.address(span)
-                if dedupe_region:
-                    dedupe_key = (
-                        base_addr,
-                        block_len,
-                        kv_block_len,
-                        layer_name if self._layerwise else "",
-                    )
-                    region_idx = packed_view_to_region.get(dedupe_key)
-                    if region_idx is not None:
-                        collapsed_views += 1
-                        # -1 means these groups share the view. Flatten only them.
-                        groups = list(self.region_shared_groups[region_idx])
-                        if group_index not in groups:
-                            groups.append(group_index)
-                            self.region_shared_groups[region_idx] = tuple(groups)
-                        if len(self.region_shared_groups[region_idx]) > 1:
-                            self.registered_group_indices[region_idx] = (
-                                _SHARED_REGION_GROUP_ID
-                            )
-                        continue
-                    packed_segments.add(memory.address(segment))
-                    packed_view_to_region[dedupe_key] = len(region_base_addresses)
-                region_base_addresses.append(base_addr)
-                self.block_len_per_layer.append(block_len)
-                self.kv_block_len_per_layer.append(kv_block_len)
-                self.registered_layer_names.append(layer_name)
-                self.registered_layer_indices.append(layer_index)
-                self.registered_group_indices.append(group_index)
-                self.region_shared_groups.append((group_index,))
-                self.region_row_offsets.append(row_offset)
+            row_offset = -1
+            if (
+                span.length < span.block_stride
+                and not isinstance(layer_spec, MambaSpec)
+                and not issubclass(group.manager_cls, CircularBufferManager)
+            ):
+                row_offset = next(
+                    span.offset - segment.offset
+                    for segment in memory.segments
+                    if segment.pool == pool
+                    and segment.block_stride == span.block_stride
+                    and segment.offset <= span.offset
+                    and span.offset + span.length <= segment.offset + segment.length
+                )
+            self.registered_regions.append(
+                TransferRegion(
+                    layer_name=layer_name,
+                    layer_index=layer_index,
+                    base_addr=memory.address(span),
+                    block_len=span.block_stride // kernel_blocks,
+                    kv_block_len=length // kernel_blocks,
+                    group_index=group_index,
+                    row_offset=row_offset,
+                    span_offsets=tuple(s.offset - span.offset for s in page_spans)
+                    if len(page_spans) > 1
+                    else (),
+                    views=views,
+                )
+            )
 
         registered = {
             tensor.data_ptr(): tensor
             for pool in registered_pools
             for tensor in memory.registration_tensors[pool]
         }
-        self.kv_caches_base_addr = region_base_addresses
         self.seen_base_addresses = list(registered)
         self._kv_data_lens = [tensor.nbytes for tensor in registered.values()]
 
         if not registered:
             raise RuntimeError("No KV cache tensors were registered with Mooncake.")
-
-        if packed_segments and (
-            collapsed_views or len(packed_view_to_region) != len(packed_segments)
-        ):
-            logger.info(
-                "Mooncake packed KV xfer: %s layer regions over %s storage "
-                "regions (%s duplicate views collapsed).",
-                len(packed_view_to_region),
-                len(packed_segments),
-                collapsed_views,
-            )
 
         if self._layerwise:
             self._init_layerwise_layout()
@@ -3155,11 +2958,7 @@ class MooncakeConnectorWorker:
         )
 
         self.device_kv_caches = kv_caches
-        logger.debug(
-            "registered block_lens=%s kv_block_lens=%s",
-            self.block_len_per_layer,
-            self.kv_block_len_per_layer,
-        )
+        logger.debug("Registered %d layer regions", len(self.registered_regions))
 
         # Only the producer's canonical PCP replica needs a sender listener.
         if not self.worker_config.needs_bootstrap_registration:
@@ -3812,97 +3611,6 @@ class MooncakeConnectorWorker:
                 self.record_send_reqs(metadata), self.sender_loop
             )
 
-    def _slice_tp_regions(
-        self,
-        meta: MooncakeXferMetadata,
-        local: list[TransferRegion],
-        remote: list[TransferRegion],
-        *,
-        receiving: bool,
-    ) -> tuple[list[TransferRegion], list[TransferRegion]] | None:
-        """Return the paired slices, or None if both sides move complete pages."""
-        moved: dict[tuple, list[tuple]] = defaultdict(list)
-        complete = True
-        for idx, (src, dst) in enumerate(zip(local, remote, strict=True)):
-            name = src.layer_name
-            ranges = _tp_slices(
-                src,
-                dst,
-                self._layer_meta_tensors.get(name, {}),
-                meta.layer_meta_tensors.get(name, {}),
-                tp_size=self.tp_size,
-                tp_rank=self.tp_rank,
-                remote_tp_size=meta.remote_tp_size,
-                remote_tp_rank=meta.remote_tp_rank,
-                receiving=receiving,
-            )
-            if (
-                src.strided
-                or dst.strided
-                or src.kv_block_len != dst.kv_block_len
-                or ranges != [(0, 0, src.kv_block_len)]
-            ):
-                complete = False
-            # Only layers in the same pair of block rows repeat together.
-            key: tuple = (idx,)
-            if not self._layerwise and src.row_offset >= 0 and dst.row_offset >= 0:
-                key = (
-                    _region_group_ids(src),
-                    _region_group_ids(dst),
-                    src.base_addr - src.row_offset,
-                    dst.base_addr - dst.row_offset,
-                    src.block_len,
-                    dst.block_len,
-                )
-            for offset, other_offset, size in ranges:
-                moved[key].append(
-                    (src.base_addr + offset, dst.base_addr + other_offset, size, idx)
-                )
-        if complete:
-            return None
-
-        def span(region: TransferRegion, addr: int, size: int) -> TransferRegion:
-            return replace(
-                region, base_addr=addr, kv_block_len=size, row_offset=-1, strided=False
-            )
-
-        ours: list[TransferRegion] = []
-        theirs: list[TransferRegion] = []
-        for spans in moved.values():
-            for addr, other_addr, size, idx in coalesce_byte_ranges(sorted(spans)):
-                ours.append(span(local[idx], addr, size))
-                theirs.append(span(remote[idx], other_addr, size))
-        return ours, theirs
-
-    def _build_local_transfer_regions(self) -> tuple[list[TransferRegion], str | None]:
-        """Expand this worker's registered cache views into transfer regions."""
-        shared_groups: list[tuple[int, ...]] | None = self.region_shared_groups
-        if len(self.region_shared_groups) != len(self.registered_layer_names):
-            if _SHARED_REGION_GROUP_ID in self.registered_group_indices:
-                return [], (
-                    "Mooncake shared-group metadata does not match "
-                    "registered layers, so a shared packed region cannot "
-                    "be transferred."
-                )
-            shared_groups = None
-        row_offsets: list[int] | None = self.region_row_offsets
-        if len(self.region_row_offsets) != len(self.registered_layer_names):
-            row_offsets = None
-        return (
-            self._get_transfer_regions(
-                self.kv_caches_base_addr,
-                self.block_len_per_layer,
-                self.kv_block_len_per_layer,
-                self.registered_layer_names,
-                self.registered_layer_indices,
-                self.registered_group_indices,
-                shared_groups,
-                row_offsets,
-                self._strided_layers,
-            ),
-            None,
-        )
-
     def _prepare_transfer_regions(
         self, meta: MooncakeXferMetadata, *, is_pull: bool = False
     ) -> tuple[list[TransferRegion], list[TransferRegion], str | None]:
@@ -3932,19 +3640,14 @@ class MooncakeConnectorWorker:
             tuple(meta.registered_layer_names),
             tuple(meta.registered_layer_indices),
             tuple(meta.registered_group_indices),
-            tuple(tuple(groups) for groups in meta.registered_shared_group_ids),
             tuple(meta.registered_row_offsets),
-            frozenset(meta.strided_layers),
+            tuple(meta.layer_span_offsets.items()),
             tuple(meta.physical_blocks_per_group),
             is_pull,
             tuple(
                 (name, tuple(views.items()))
                 for name, views in meta.layer_meta_tensors.items()
-            )
-            if self.tp_size != meta.remote_tp_size
-            or self._strided_layers
-            or meta.strided_layers
-            else (),
+            ),
         )
         cached = self._prepared_transfer_regions.get(cache_key)
         if cached is not None:
@@ -3970,68 +3673,56 @@ class MooncakeConnectorWorker:
         self, meta: MooncakeXferMetadata, *, is_pull: bool = False
     ) -> tuple[list[TransferRegion], list[TransferRegion]]:
         """Align both layouts before splitting TP shards or coalescing rows."""
-        ours, error = self._build_local_transfer_regions()
-        if error:
-            raise ValueError(error)
-        names = meta.registered_layer_names
-        shared = meta.registered_shared_group_ids
-        offsets = meta.registered_row_offsets
-        theirs = self._get_transfer_regions(
-            meta.kv_caches_base_addr,
-            meta.block_lens,
-            meta.kv_block_lens,
-            names,
-            meta.registered_layer_indices,
-            meta.registered_group_indices,
-            [tuple(groups) for groups in shared] if len(shared) == len(names) else None,
-            offsets if len(offsets) == len(names) else None,
-            meta.strided_layers,
-        )
-        local, remote, error = _align_transfer_regions(
-            ours,
-            theirs,
+        producer = self.registered_regions
+        consumer = self._remote_regions(meta)
+        src_tp = (self.tp_size, self.tp_rank)
+        dst_tp = (meta.remote_tp_size, meta.remote_tp_rank)
+        src_splits = self._physical_blocks_per_logical_kv_block
+        dst_splits = meta.physical_blocks_per_group
+        if is_pull:
+            producer, consumer = consumer, producer
+            src_tp, dst_tp = dst_tp, src_tp
+            src_splits, dst_splits = dst_splits, src_splits
+
+        src, dst, error = _align_transfer_regions(
+            producer,
+            consumer,
             allow_partial_layers=self._layerwise or meta.remote_pp_size != self.pp_size,
         )
         if error:
             raise ValueError(error)
-        groups_match = _groups_match(local, remote)
-        if self._layerwise:
-            if any(r.group_index < 0 for r in (*ours, *theirs)):
-                raise ValueError(
-                    "Layerwise requires individually attributable cache regions"
-                )
-        elif not groups_match:
-            error = self._validate_region_mapped_layout(
-                meta, theirs if is_pull else ours, ours if is_pull else theirs
-            )
-            if error:
-                raise ValueError(error)
+        groups_match = _groups_match(src, dst)
+        if not self._layerwise and not groups_match:
+            self._validate_region_mapped_layout(meta, src, dst, len(consumer))
         error = _kernel_split_error(
-            local,
-            remote,
-            self._physical_blocks_per_logical_kv_block,
-            meta.physical_blocks_per_group,
-        ) or self._validate_head_resharding_layout(meta.remote_tp_size, local)
+            src, dst, src_splits, dst_splits
+        ) or self._validate_head_resharding_layout(
+            meta.remote_tp_size, dst if is_pull else src
+        )
         if error:
             raise ValueError(error)
-        if (
-            self.tp_size != meta.remote_tp_size
-            or self._strided_layers
-            or meta.strided_layers
-        ):
-            sliced = self._slice_tp_regions(meta, local, remote, receiving=is_pull)
-            # A partial or skipped shard leaves a gap that a row copy must not fill.
-            if sliced is not None:
-                return sliced
+
+        sources, destinations = [], []
+        complete = True
+        for left, right in zip(src, dst, strict=True):
+            ranges = _tp_slices(left, right, src_tp=src_tp, dst_tp=dst_tp)
+            complete &= left.kv_block_len == right.kv_block_len and ranges == [
+                (0, 0, left.kv_block_len)
+            ]
+            for offset, other_offset, size in ranges:
+                sources.append(left.slice(offset, size))
+                destinations.append(right.slice(other_offset, size))
+
         if groups_match and not self._layerwise:
-            local, remote = _coalesce_contiguous_transfer_regions(
-                local,
-                remote,
-                promote_full_row=len(local) == len(ours) and len(remote) == len(theirs),
+            sources, destinations = _coalesce_contiguous_transfer_regions(
+                sources,
+                destinations,
+                allow_padding=complete,
+                promote_full_row=len(src) == len(producer) == len(consumer),
             )
-        if error := _validate_region_lengths(local, remote):
-            raise ValueError(error)
-        return local, remote
+            if len(self.kv_cache_config.transfer_groups) > 1:
+                sources, destinations = _merge_shared_regions(sources, destinations)
+        return (destinations, sources) if is_pull else (sources, destinations)
 
     def _peer_layout_key(self, meta: MooncakeXferMetadata) -> tuple:
         return (
@@ -4138,18 +3829,18 @@ class MooncakeConnectorWorker:
             read_lease_timeout_s=read_lease_timeout_s,
         )
         if include_regions:
-            meta.layer_meta_tensors = self._layer_meta_tensors
-            meta.strided_layers = self._strided_layers
-            meta.kv_caches_base_addr = self.kv_caches_base_addr
-            meta.block_lens = self.block_len_per_layer
-            meta.kv_block_lens = self.kv_block_len_per_layer
-            meta.registered_layer_names = self.registered_layer_names
-            meta.registered_layer_indices = self.registered_layer_indices
-            meta.registered_group_indices = self.registered_group_indices
-            meta.registered_shared_group_ids = [
-                list(groups) for groups in self.region_shared_groups
-            ]
-            meta.registered_row_offsets = self.region_row_offsets
+            for r in self.registered_regions:
+                meta.kv_caches_base_addr.append(r.base_addr)
+                meta.block_lens.append(r.block_len)
+                meta.kv_block_lens.append(r.kv_block_len)
+                meta.registered_layer_names.append(r.layer_name)
+                meta.registered_layer_indices.append(r.layer_index)
+                meta.registered_group_indices.append(r.group_index)
+                meta.registered_row_offsets.append(r.row_offset)
+                if r.views:
+                    meta.layer_meta_tensors[r.layer_name] = r.views
+                if r.span_offsets:
+                    meta.layer_span_offsets[r.layer_name] = r.span_offsets
         return meta
 
     def _validate_head_resharding_layout(
@@ -4177,37 +3868,32 @@ class MooncakeConnectorWorker:
                 )
         return None
 
-    def _get_transfer_regions(
-        self,
-        base_addrs: list[int],
-        block_lens: list[int],
-        kv_block_lens: list[int],
-        layer_names: list[str],
-        layer_indices: list[int],
-        group_indices: list[int] | None = None,
-        shared_group_ids: list[tuple[int, ...]] | None = None,
-        row_offsets: list[int] | None = None,
-        strided_layers: Collection[str] = (),
-    ) -> list[TransferRegion]:
-        if not group_indices:
-            group_indices = [
-                self.kv_cache_config.transfer_group_index_by_layer.get(name, 0)
-                for name in layer_names
-            ]
-        # Unknown row offsets must not enable promotion to full rows.
+    def _remote_regions(self, meta: MooncakeXferMetadata) -> list[TransferRegion]:
+        names = meta.registered_layer_names
+        groups = meta.registered_group_indices or [
+            self.kv_cache_config.transfer_group_index_by_layer.get(name, 0)
+            for name in names
+        ]
         return [
-            TransferRegion(*fields, strided=fields[0] in strided_layers)
-            for fields in zip(
-                layer_names,
-                layer_indices,
-                base_addrs,
-                block_lens,
-                kv_block_lens,
-                group_indices,
-                shared_group_ids
-                if shared_group_ids is not None
-                else [()] * len(layer_names),
-                row_offsets if row_offsets is not None else [-1] * len(layer_names),
+            TransferRegion(
+                name,
+                idx,
+                addr,
+                stride,
+                size,
+                group,
+                row_offset=offset,
+                span_offsets=meta.layer_span_offsets.get(name, ()),
+                views=meta.layer_meta_tensors.get(name, {}),
+            )
+            for name, idx, addr, stride, size, group, offset in zip(
+                names,
+                meta.registered_layer_indices,
+                meta.kv_caches_base_addr,
+                meta.block_lens,
+                meta.kv_block_lens,
+                groups,
+                meta.registered_row_offsets or [-1] * len(names),
                 strict=True,
             )
         ]
@@ -4412,19 +4098,13 @@ class MooncakeConnectorWorker:
 
     def _init_layerwise_layout(self) -> None:
         writers: dict[tuple[int, int, int, int], str] = {}
-        for name, group, base, stride, length in zip(
-            self.registered_layer_names,
-            self.registered_group_indices,
-            self.kv_caches_base_addr,
-            self.block_len_per_layer,
-            self.kv_block_len_per_layer,
-        ):
-            # HMA groups may alias storage but own distinct live block IDs.
-            if writers.setdefault((group, base, stride, length), name) != name:
+        for region in self.registered_regions:
+            key = (region.group_index, *region.address_range)
+            if writers.setdefault(key, region.layer_name) != region.layer_name:
                 raise ValueError("Layerwise cannot distinguish aliased cache writers")
-        self._layer_index_by_name = dict(
-            zip(self.registered_layer_names, self.registered_layer_indices)
-        )
+        self._layer_index_by_name = {
+            r.layer_name: r.layer_index for r in self.registered_regions
+        }
         self._prefix_layer_indices = {
             index
             for index in self._layer_index_by_name.values()

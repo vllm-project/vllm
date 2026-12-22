@@ -401,16 +401,16 @@ def test_register_kv_caches_emits_fa_and_gdn_regions(monkeypatch):
         worker.register_kv_caches(kv_caches)
 
         assert worker.transfer_topo.is_mamba is True
-        assert worker.registered_layer_names == [
+        assert [r.layer_name for r in worker.registered_regions] == [
             "model.layers.0.self_attn",
             "model.layers.1.linear_attn",
         ]
-        assert worker.kv_block_len_per_layer == [
+        assert [r.kv_block_len for r in worker.registered_regions] == [
             fa_spec.page_size_bytes,
             gdn_spec.page_size_bytes,
         ]
-        assert worker.registered_group_indices == [0, 1]
-        assert worker.kv_caches_base_addr == [
+        assert [r.group_index for r in worker.registered_regions] == [0, 1]
+        assert [r.base_addr for r in worker.registered_regions] == [
             fa_cache.data_ptr(),
             gdn_cache.data_ptr(),
         ]
@@ -448,8 +448,8 @@ def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
         assert worker._physical_blocks_per_logical_kv_block == [factor, 1]
 
         # The attention layer's region is in kernel blocks; the GDN state's not.
-        assert worker.block_len_per_layer[0] == physical_page_bytes
-        assert worker.kv_block_len_per_layer[0] == physical_page_bytes
+        assert worker.registered_regions[0].block_len == physical_page_bytes
+        assert worker.registered_regions[0].kv_block_len == physical_page_bytes
 
         worker.shutdown()
         _stub_worker_shutdown(worker, noop_shutdown)
@@ -499,14 +499,7 @@ async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_o
 
     local_regions = [
         region
-        for region in worker._get_transfer_regions(
-            worker.kv_caches_base_addr,
-            worker.block_len_per_layer,
-            worker.kv_block_len_per_layer,
-            worker.registered_layer_names,
-            worker.registered_layer_indices,
-            worker.registered_group_indices,
-        )
+        for region in worker.registered_regions
         if region.layer_name == "model.layers.0.self_attn"
     ]
     remote_base_addr = 0x100000
@@ -644,7 +637,7 @@ def test_register_kv_caches_deduplicates_shared_backing_memory(monkeypatch):
         ) as register_regions:
             worker.register_kv_caches(kv_caches)
 
-        assert worker.kv_caches_base_addr == [
+        assert [r.base_addr for r in worker.registered_regions] == [
             cache.data_ptr() for cache in kv_caches.values()
         ]
         register_regions.assert_called_once()
@@ -813,16 +806,23 @@ def test_hybrid_gdn_keeps_packed_fa_and_gdn_regions_whole(
         worker = connector.connector_worker
         assert worker is not None
 
-        regions = worker._get_transfer_regions(
-            base_addrs=[0x1000, 0x2000],
-            block_lens=[0x100, 0x100],
-            kv_block_lens=[0x40, 0x100],
-            layer_names=[
-                "model.layers.0.self_attn",
-                "model.layers.1.linear_attn",
-            ],
-            layer_indices=[0, 1],
-            group_indices=[0, 1],
+        regions = worker._remote_regions(
+            MooncakeXferMetadata(
+                remote_hostname="peer",
+                remote_port=1,
+                remote_tp_size=1,
+                remote_tp_rank=0,
+                req_blocks={},
+                kv_caches_base_addr=[0x1000, 0x2000],
+                block_lens=[0x100, 0x100],
+                kv_block_lens=[0x40, 0x100],
+                registered_layer_names=[
+                    "model.layers.0.self_attn",
+                    "model.layers.1.linear_attn",
+                ],
+                registered_layer_indices=[0, 1],
+                registered_group_indices=[0, 1],
+            )
         )
 
         assert [

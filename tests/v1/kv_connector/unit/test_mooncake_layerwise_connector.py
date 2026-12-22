@@ -383,7 +383,7 @@ async def test_layerwise_prefix_copy_waits_for_complete_blocks_and_destination(
         SlidingWindowManager.config(sliding_window=17) if windowed else None
     )
     with _layerwise_copy_worker(manager_config=manager_config) as worker:
-        name = worker.registered_layer_names[0]
+        name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         destination = torch.zeros_like(source)
         source[1].fill_(7)
@@ -443,7 +443,7 @@ async def test_layerwise_state_copy_waits_for_final_kv_and_excludes_scratch(recu
     source_blocks = (1, 2, 3) if recurrent else (1,)
     destination_blocks = (4, 5, 6) if recurrent else (4,)
     with _layerwise_copy_worker(spec=spec, manager_config=manager_config) as worker:
-        name = worker.registered_layer_names[0]
+        name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         source[1].fill_(7)
         source[2:4].fill_(99)
@@ -785,7 +785,7 @@ async def test_layerwise_ack_without_another_model_thread_poll(complete_before_s
         acknowledged.set()
 
     with _layerwise_copy_worker(before_copy=before_copy) as worker:
-        name = worker.registered_layer_names[0]
+        name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         source[1].fill_(11)
         destination = torch.zeros_like(source)
@@ -906,7 +906,7 @@ async def test_async_layerwise_cancellation_drains_recurrent_send_before_reuse(
         manager_config=MambaManager.config(),
         before_copy=before_copy,
     ) as worker:
-        name = worker.registered_layer_names[0]
+        name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         source[1].fill_(11)
         destination = torch.zeros_like(source)
@@ -981,7 +981,7 @@ def test_layerwise_rejects_preemption_before_dispatch():
 @pytest.mark.asyncio
 async def test_layerwise_cancel_without_pending_send_releases_once(phase):
     with _layerwise_copy_worker() as worker:
-        name = worker.registered_layer_names[0]
+        name = worker.registered_regions[0].layer_name
         source = worker.device_kv_caches[name]
         source[1].fill_(11)
         destination = torch.zeros_like(source)
@@ -1163,7 +1163,6 @@ def test_layerwise_validates_kernel_split_on_remapped_remote_group():
         remapped_ok = msgspec.structs.replace(
             remote,
             registered_group_indices=[1],
-            registered_shared_group_ids=[[1]],
             physical_blocks_per_group=[2, 1],
         )
         local_regions, remote_regions = worker._prepare_layerwise_regions(remapped_ok)

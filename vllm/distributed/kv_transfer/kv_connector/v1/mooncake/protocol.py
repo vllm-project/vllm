@@ -27,9 +27,6 @@ class MooncakeXferMetadata(
     registered_layer_names: list[str] = msgspec.field(default_factory=list)
     registered_layer_indices: list[int] = msgspec.field(default_factory=list)
     registered_group_indices: list[int] = msgspec.field(default_factory=list)
-    # Parallel to registered regions. Each entry is the groups that share
-    # that region. Empty means the peer did not send the field.
-    registered_shared_group_ids: list[list[int]] = msgspec.field(default_factory=list)
     # Byte offset of each registered view from its block row. -1 means the
     # peer did not send the field, so the run must not be promoted.
     registered_row_offsets: list[int] = msgspec.field(default_factory=list)
@@ -37,8 +34,8 @@ class MooncakeXferMetadata(
     layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = msgspec.field(
         default_factory=dict
     )
-    # Layers whose heads occupy disjoint spans within a block row.
-    strided_layers: set[str] = msgspec.field(default_factory=set)
+    # Byte offsets from the first span of a non-contiguous layer page.
+    layer_span_offsets: dict[str, tuple[int, ...]] = msgspec.field(default_factory=dict)
     remote_pp_size: int = 1
     # Whether the sending worker's KV cache is replicated across its TP ranks.
     # Only a reader that plans the copy itself needs this.

@@ -296,11 +296,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
 
         # Prefiller side: the leases of the readers that were handed block ids.
         self._leases = ReadLeases()
-        # Prefiller side: registered regions stay fixed until the layout id
-        # changes, and every pull asks for them.
-        self._local_regions_layout_id = -1
-        self._local_regions_cache: tuple[list[TransferRegion], str | None] | None = None
-
         # Decoder side: peer worker address -> the layout it reported once.
         self._peer_layouts: dict[str, _PeerLayout] = {}
 
@@ -435,16 +430,6 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
                 task.cancel()
         return d_req_id, send_meta
 
-    def _cached_local_transfer_regions(
-        self,
-    ) -> tuple[list[TransferRegion], str | None]:
-        """Expand the registered regions once per layout id."""
-        if self._local_regions_layout_id != self._kv_layout_id:
-            self._local_regions_cache = self._build_local_transfer_regions()
-            self._local_regions_layout_id = self._kv_layout_id
-        assert self._local_regions_cache is not None
-        return self._local_regions_cache
-
     def _admit_pull_transfer(
         self, send_meta: SendBlockMeta, readers_key: ReaderKey
     ) -> tuple[list[list[int]] | None, str | None]:
@@ -486,14 +471,9 @@ class MooncakePullConnectorWorker(MooncakeConnectorWorker):
         # head, so the reader's TP degree has to be a layout this cache can
         # serve. Only this side holds the registered layer specs the check
         # needs, so it runs here.
-        local_regions, local_err = self._cached_local_transfer_regions()
-        if local_err is not None:
-            response = MooncakeXferResponse(
-                status=MooncakeXferResponseStatus.ERROR, err_msg=local_err
-            )
-            await sock.send_multipart((identity, self._encoder.encode(response)))
-            return
-        head_err = self._validate_head_resharding_layout(request.tp_size, local_regions)
+        head_err = self._validate_head_resharding_layout(
+            request.tp_size, self.registered_regions
+        )
         if head_err is not None:
             response = MooncakeXferResponse(
                 status=MooncakeXferResponseStatus.ERROR, err_msg=head_err

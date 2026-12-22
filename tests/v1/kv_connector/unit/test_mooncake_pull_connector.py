@@ -378,12 +378,7 @@ def decoder_worker(
     )
     with patch_pull_worker_dependencies():
         worker = make_worker(vllm_config, kv_cache_config or make_kv_cache_config())
-        worker.kv_caches_base_addr = [0x2000]
-        worker.block_len_per_layer = [4096]
-        worker.kv_block_len_per_layer = [4096]
-        worker.registered_layer_names = [LAYER]
-        worker.registered_layer_indices = [0]
-        worker.registered_group_indices = [0]
+        worker.registered_regions = [TransferRegion(LAYER, 0, 0x2000, 4096, 4096)]
         try:
             yield worker
         finally:
