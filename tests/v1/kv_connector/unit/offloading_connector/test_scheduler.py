@@ -10440,8 +10440,8 @@ def test_sibling_loaded_prefix_starts_store_after_prefix(request_runner):
         async_scheduling=False,
         blocks_per_chunk=blocks_per_chunk,
     )
-    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
-        generate_store_output(keys)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
     )
     runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
     req = runner.scheduler.requests["0"]
@@ -10487,8 +10487,8 @@ def test_prefix_absent_from_own_tier_still_stores_from_chunk_zero(request_runner
         async_scheduling=False,
         blocks_per_chunk=blocks_per_chunk,
     )
-    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
-        generate_store_output(keys)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
     )
     runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
     req = runner.scheduler.requests["0"]
@@ -10526,8 +10526,8 @@ def test_re_admission_lookup_miss_restores_prompt_store(request_runner):
         async_scheduling=False,
         blocks_per_chunk=blocks_per_chunk,
     )
-    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
-        generate_store_output(keys)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
     )
     runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
     req = runner.scheduler.requests["0"]
@@ -10572,8 +10572,8 @@ def test_local_gpu_prefix_hit_with_lookup_miss_still_stores_prefix(request_runne
         async_scheduling=False,
         blocks_per_chunk=blocks_per_chunk,
     )
-    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
-        generate_store_output(keys)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
     )
     runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
     req = runner.scheduler.requests["0"]
@@ -10613,8 +10613,8 @@ def test_cache_reset_clears_the_recorded_offload_hit(request_runner):
         async_scheduling=False,
         blocks_per_chunk=blocks_per_chunk,
     )
-    runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
-        generate_store_output(keys)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
     )
     runner.new_request(token_ids=list(range(prompt_chunks * tokens_per_chunk)))
     req = runner.scheduler.requests["0"]
