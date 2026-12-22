@@ -3,7 +3,7 @@
 
 import time
 from collections.abc import Callable, Mapping
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
@@ -61,7 +61,7 @@ def extract_mm_hashes(prompt: object) -> list[str]:
         return [f.mm_hash or f.identifier for f in prompt.mm_features]
     if not isinstance(prompt, dict) or "type" not in prompt:
         return []
-    encoder_input, decoder_input = split_enc_dec_input(prompt)  # type: ignore[arg-type]
+    encoder_input, decoder_input = split_enc_dec_input(cast(EngineInput, prompt))
     return [
         mm_hash
         for singleton in (encoder_input, decoder_input)
@@ -456,7 +456,7 @@ class InputProcessor:
                 if arrival_time is None:
                     arrival_time = prompt.get("arrival_time", time.time())  # type: ignore[assignment]
 
-                engine_input: EngineInput = prompt  # type: ignore[assignment]
+                engine_input: EngineInput = cast(EngineInput, prompt)
             else:
                 if self.lora_config is not None and isinstance(params, SamplingParams):
                     self.lora_config.validate_prompt_logprobs(params)
