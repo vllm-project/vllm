@@ -2584,6 +2584,10 @@ def _make_conv_metadata(
             id="prefill",
         ),
         pytest.param(
+            _ConvBatchCase(prefill_query_lens=(37, 0, 513, 520)),
+            id="prefill-large-tiled",
+        ),
+        pytest.param(
             _ConvBatchCase(
                 prefill_query_lens=(16, 676),
                 channels=10240,
@@ -2600,6 +2604,15 @@ def _make_conv_metadata(
                 graph_padding=4,
             ),
             id="spec-graph-padded",
+        ),
+        pytest.param(
+            _ConvBatchCase(
+                spec_query_lens=(6,) * 16 + (0, 3),
+                num_accepted=(1, 2, 3, 4, 5, 6) * 3,
+                spec_query_len=6,
+                graph_padding=5,
+            ),
+            id="spec-batched-padded",
         ),
         pytest.param(
             _ConvBatchCase(

@@ -281,7 +281,45 @@ def ple_gate(
 
 
 # Dilated short convolution
-@triton.jit(do_not_specialize=["num_reqs", "bs_iters", "has_token_map"])
+@triton.jit
+def _ple_conv_store_output(
+    conv_output,
+    residual_ptr,
+    outer_residual_ptr,
+    output_t,
+    c_offs,
+    c_mask,
+    C: tl.constexpr,
+    FUSE_RESIDUAL: tl.constexpr,
+    launch_pdl: tl.constexpr,
+):
+    ple_output = conv_output
+    if FUSE_RESIDUAL:
+        residual = tl.load(
+            residual_ptr + output_t * C + c_offs,
+            mask=c_mask,
+            other=0.0,
+        )
+        # Preserve the original eager operation boundaries: short convolution is
+        # first accumulated into the BF16/FP16 PLE output, then the outer residual
+        # is added to that rounded value.
+        ple_output = (residual + conv_output).to(residual_ptr.dtype.element_ty)
+        outer_residual = tl.load(
+            outer_residual_ptr + output_t * C + c_offs,
+            mask=c_mask,
+            other=0.0,
+        )
+        ple_output = outer_residual.to(tl.float32) + ple_output.to(tl.float32)
+    if launch_pdl:
+        tl.extra.cuda.gdc_launch_dependents()
+    tl.store(
+        residual_ptr + output_t * C + c_offs,
+        ple_output,
+        mask=c_mask,
+    )
+
+
+@triton.jit(do_not_specialize=["num_reqs", "bs_iters", "has_token_map", "num_tokens"])
 def _ple_conv_kernel(
     x_ptr,
     state_ptr,
@@ -311,26 +349,105 @@ def _ple_conv_kernel(
     NULL_STATE_ID: tl.constexpr,
     FUSE_RESIDUAL: tl.constexpr,
     launch_pdl: tl.constexpr,
+    TOKENS_PER_PROG: tl.constexpr = 1,
+    num_tokens=0,
 ):
-    t = tl.program_id(0)
+    pid_t = tl.program_id(0)
     pid_c = tl.program_id(1)
     c_offs = pid_c * BLOCK_C + tl.arange(0, BLOCK_C)
     c_mask = c_offs < C
 
+    # Preload conv weights once per CTA; coalesce the [BLOCK_C, 4] load when K == 4.
+    if KERNEL_SIZE == 4:
+        k_offs = tl.arange(0, 4)
+        w_mat = tl.load(
+            w_ptr + c_offs[:, None] * 4 + k_offs[None, :],
+            mask=c_mask[:, None],
+            other=0.0,
+        ).to(tl.float32)
+        w02, w13 = tl.split(tl.reshape(w_mat, (BLOCK_C, 2, 2)))
+        w0, w2 = tl.split(w02)
+        w1, w3 = tl.split(w13)
+
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
 
-    # Mode-specific launches use logical row indices. Mixed batches map them
-    # back to the original token order without gathering inputs or residuals.
-    output_t = tl.load(token_idx_ptr + t, mask=has_token_map, other=t).to(tl.int64)
-
     if MODE == "decode":
-        r = t
-        q_start = t
-        j = tl.full([], 0, tl.int32)
-        slot_off = tl.full([], 0, tl.int32)
-        in_range = True
-    else:
+        t = pid_t
+        # Mode-specific launches use logical row indices. Mixed batches map them
+        # back to the original token order without gathering inputs or residuals.
+        output_t = tl.load(token_idx_ptr + t, mask=has_token_map, other=t).to(tl.int64)
+        sid = tl.load(state_idx_ptr + t * state_idx_stride).to(tl.int64)
+        state_ok = sid != NULL_STATE_ID
+        sid_safe = tl.where(state_ok, sid, 0)
+        if HAS_INIT:
+            has_init = tl.load(has_init_ptr + t, mask=state_ok, other=0) != 0
+        else:
+            has_init = state_ok
+        read_state = state_ok & has_init
+        base_state = state_ptr + sid_safe * state_bs
+        decode_input = tl.load(
+            x_ptr + output_t * C + c_offs,
+            mask=c_mask & state_ok,
+            other=0.0,
+        )
+        acc = tl.zeros([BLOCK_C], tl.float32)
+        for k in tl.static_range(0, KERNEL_SIZE):
+            h = DILATION * k
+            if h <= STATE_LEN - 1:
+                tap = tl.load(
+                    base_state + h * state_ws + c_offs * state_cs,
+                    mask=c_mask & read_state,
+                    other=0.0,
+                ).to(tl.float32)
+            else:
+                tap = decode_input.to(tl.float32)
+            if KERNEL_SIZE == 4:
+                weight = w0 if k == 0 else (w1 if k == 1 else (w2 if k == 2 else w3))
+            else:
+                weight = tl.load(
+                    w_ptr + c_offs * KERNEL_SIZE + k,
+                    mask=c_mask,
+                    other=0.0,
+                ).to(tl.float32)
+            acc += weight * tap
+
+        # F.conv1d materializes its output dtype before SiLU.
+        conv = acc.to(residual_ptr.dtype.element_ty).to(tl.float32)
+        y = conv * tl.sigmoid(conv)
+        conv_output = tl.where(state_ok, y, 0.0).to(residual_ptr.dtype.element_ty)
+        _ple_conv_store_output(
+            conv_output,
+            residual_ptr,
+            outer_residual_ptr,
+            output_t,
+            c_offs,
+            c_mask,
+            C=C,
+            FUSE_RESIDUAL=FUSE_RESIDUAL,
+            launch_pdl=launch_pdl,
+        )
+
+        # Decode has one program per request and channel block, so no peer
+        # can still be reading this state slice when it is updated.
+        for i in tl.static_range(0, STATE_LEN):
+            if i < STATE_LEN - 1:
+                next_state = tl.load(
+                    base_state + (i + 1) * state_ws + c_offs * state_cs,
+                    mask=c_mask & state_ok & has_init,
+                    other=0.0,
+                )
+            else:
+                next_state = decode_input
+            tl.store(
+                base_state + i * state_ws + c_offs * state_cs,
+                next_state,
+                mask=c_mask & state_ok,
+            )
+    elif TOKENS_PER_PROG == 1:
+        t = pid_t
+        output_t = tl.load(token_idx_ptr + t, mask=has_token_map, other=t).to(tl.int64)
+
         # Locate the request containing this token.
         lo = tl.full([], 1, tl.int32)
         hi = tl.full([], num_reqs + 1, tl.int32)
@@ -354,103 +471,234 @@ def _ple_conv_kernel(
         else:
             slot_off = tl.full([], 0, tl.int32)
 
-    sid = tl.load(state_idx_ptr + r * state_idx_stride).to(tl.int64)
-    state_ok = sid != NULL_STATE_ID
-    sid_safe = tl.where(state_ok, sid, 0)
-    if HAS_INIT:
-        has_init = tl.load(has_init_ptr + r, mask=state_ok, other=0) != 0
-    else:
-        has_init = state_ok
-    if MODE == "spec":
-        # A new spec chunk can produce output from its own tokens without a
-        # prior state; null slots in other modes denote inactive rows.
-        read_state = state_ok
-        out_ok = in_range
-    else:
-        read_state = state_ok & has_init
-        out_ok = in_range & state_ok
+        sid = tl.load(state_idx_ptr + r * state_idx_stride).to(tl.int64)
+        state_ok = sid != NULL_STATE_ID
+        sid_safe = tl.where(state_ok, sid, 0)
+        if HAS_INIT:
+            has_init = tl.load(has_init_ptr + r, mask=state_ok, other=0) != 0
+        else:
+            has_init = state_ok
+        if MODE == "spec":
+            # A new spec chunk can produce output from its own tokens without a
+            # prior state; null slots in other modes denote inactive rows.
+            read_state = state_ok
+            out_ok = in_range
+        else:
+            read_state = state_ok & has_init
+            out_ok = in_range & state_ok
 
-    # state[sid, w, c] may be a strided view into a shared pool.
-    base_state = state_ptr + sid_safe * state_bs
-    acc = tl.zeros([BLOCK_C], tl.float32)
-    for k in tl.static_range(0, KERNEL_SIZE):
-        h = j + DILATION * k
-        from_state = h <= STATE_LEN - 1
-        state_tap = tl.load(
-            base_state + (h + slot_off) * state_ws + c_offs * state_cs,
-            mask=c_mask & read_state & from_state,
-            other=0.0,
-        )
-        input_t = q_start + h - STATE_LEN
-        input_t = tl.load(
-            token_idx_ptr + input_t,
-            mask=has_token_map & out_ok & (~from_state),
-            other=input_t,
-        ).to(tl.int64)
-        input_tap = tl.load(
-            x_ptr + input_t * C + c_offs,
-            mask=c_mask & out_ok & (~from_state),
-            other=0.0,
-        )
-        tap = tl.where(from_state, state_tap, input_tap).to(tl.float32)
-        weight = tl.load(
-            w_ptr + c_offs * KERNEL_SIZE + k,
-            mask=c_mask,
-            other=0.0,
-        ).to(tl.float32)
-        acc += weight * tap
-
-    # F.conv1d materializes its output dtype before SiLU.
-    conv = acc.to(residual_ptr.dtype.element_ty).to(tl.float32)
-    y = conv * tl.sigmoid(conv)
-    conv_output = tl.where(out_ok, y, 0.0).to(residual_ptr.dtype.element_ty)
-    ple_output = conv_output
-    if FUSE_RESIDUAL:
-        residual = tl.load(
-            residual_ptr + output_t * C + c_offs,
-            mask=c_mask,
-            other=0.0,
-        )
-        # Preserve the original eager operation boundaries: short convolution is
-        # first accumulated into the BF16/FP16 PLE output, then the outer residual
-        # is added to that rounded value.
-        ple_output = (residual + conv_output).to(residual_ptr.dtype.element_ty)
-        outer_residual = tl.load(
-            outer_residual_ptr + output_t * C + c_offs,
-            mask=c_mask,
-            other=0.0,
-        )
-        ple_output = outer_residual.to(tl.float32) + ple_output.to(tl.float32)
-    if launch_pdl:
-        tl.extra.cuda.gdc_launch_dependents()
-    tl.store(
-        residual_ptr + output_t * C + c_offs,
-        ple_output,
-        mask=c_mask,
-    )
-
-    if MODE == "decode":
-        # Decode has one program per request and channel block, so no peer can
-        # still be reading this state slice when it is updated.
-        decode_input = tl.load(
-            x_ptr + output_t * C + c_offs,
-            mask=c_mask & state_ok,
-            other=0.0,
-        )
-        for i in tl.static_range(0, STATE_LEN):
-            if i < STATE_LEN - 1:
-                next_state = tl.load(
-                    base_state + (i + 1) * state_ws + c_offs * state_cs,
-                    mask=c_mask & state_ok & has_init,
+        # state[sid, w, c] may be a strided view into a shared pool.
+        base_state = state_ptr + sid_safe * state_bs
+        if MODE == "prefill" and KERNEL_SIZE == 4 and j >= STATE_LEN and out_ok:
+            t0 = t - STATE_LEN
+            t1 = t0 + DILATION
+            t2 = t1 + DILATION
+            t3 = t2 + DILATION
+            if has_token_map:
+                t0 = tl.load(token_idx_ptr + t0).to(tl.int32)
+                t1 = tl.load(token_idx_ptr + t1).to(tl.int32)
+                t2 = tl.load(token_idx_ptr + t2).to(tl.int32)
+                t3 = tl.load(token_idx_ptr + t3).to(tl.int32)
+            acc = w0 * tl.load(
+                x_ptr + t0.to(tl.int64) * C + c_offs, mask=c_mask, other=0.0
+            ).to(tl.float32)
+            acc += w1 * tl.load(
+                x_ptr + t1.to(tl.int64) * C + c_offs, mask=c_mask, other=0.0
+            ).to(tl.float32)
+            acc += w2 * tl.load(
+                x_ptr + t2.to(tl.int64) * C + c_offs, mask=c_mask, other=0.0
+            ).to(tl.float32)
+            acc += w3 * tl.load(
+                x_ptr + t3.to(tl.int64) * C + c_offs, mask=c_mask, other=0.0
+            ).to(tl.float32)
+        else:
+            acc = tl.zeros([BLOCK_C], tl.float32)
+            for k in tl.static_range(0, KERNEL_SIZE):
+                h = j + DILATION * k
+                from_state = h <= STATE_LEN - 1
+                state_tap = tl.load(
+                    base_state + (h + slot_off) * state_ws + c_offs * state_cs,
+                    mask=c_mask & read_state & from_state,
                     other=0.0,
                 )
-            else:
-                next_state = decode_input
-            tl.store(
-                base_state + i * state_ws + c_offs * state_cs,
-                next_state,
-                mask=c_mask & state_ok,
+                input_t = q_start + h - STATE_LEN
+                input_t = tl.load(
+                    token_idx_ptr + input_t,
+                    mask=has_token_map & out_ok & (~from_state),
+                    other=input_t,
+                ).to(tl.int64)
+                input_tap = tl.load(
+                    x_ptr + input_t * C + c_offs,
+                    mask=c_mask & out_ok & (~from_state),
+                    other=0.0,
+                )
+                tap = tl.where(from_state, state_tap, input_tap).to(tl.float32)
+                if KERNEL_SIZE == 4:
+                    weight = (
+                        w0 if k == 0 else (w1 if k == 1 else (w2 if k == 2 else w3))
+                    )
+                else:
+                    weight = tl.load(
+                        w_ptr + c_offs * KERNEL_SIZE + k,
+                        mask=c_mask,
+                        other=0.0,
+                    ).to(tl.float32)
+                acc += weight * tap
+
+        conv = acc.to(residual_ptr.dtype.element_ty).to(tl.float32)
+        y = conv * tl.sigmoid(conv)
+        conv_output = tl.where(out_ok, y, 0.0).to(residual_ptr.dtype.element_ty)
+        _ple_conv_store_output(
+            conv_output,
+            residual_ptr,
+            outer_residual_ptr,
+            output_t,
+            c_offs,
+            c_mask,
+            C=C,
+            FUSE_RESIDUAL=FUSE_RESIDUAL,
+            launch_pdl=launch_pdl,
+        )
+    else:
+        # Multi-token tiled path for prefill and batched spec decode: amortizes
+        # weight loads and request lookup while reusing input rows in L1 cache.
+        t_start = pid_t * TOKENS_PER_PROG
+        t_end = tl.minimum(t_start + TOKENS_PER_PROG, num_tokens)
+        total_real = tl.load(qsl_ptr + num_reqs)
+
+        lo = tl.full([], 1, tl.int32)
+        hi = tl.full([], num_reqs + 1, tl.int32)
+        for _ in range(bs_iters):
+            mid = (lo + hi) // 2
+            qmid = tl.load(qsl_ptr + mid, mask=mid <= num_reqs, other=0)
+            pred = qmid <= t_start
+            lo = tl.where(pred, mid + 1, lo)
+            hi = tl.where(pred, hi, mid)
+        r = tl.minimum(lo - 1, num_reqs - 1)
+        q_start = tl.load(qsl_ptr + r)
+        q_end = tl.load(qsl_ptr + r + 1)
+        sid = tl.load(state_idx_ptr + r * state_idx_stride).to(tl.int64)
+        state_ok = sid != NULL_STATE_ID
+        sid_safe = tl.where(state_ok, sid, 0)
+        if HAS_INIT:
+            has_init = tl.load(has_init_ptr + r, mask=state_ok, other=0) != 0
+        else:
+            has_init = state_ok
+        if MODE == "spec":
+            num_acc = tl.load(num_acc_ptr + r)
+            slot_off = tl.minimum(tl.maximum(num_acc - 1, 0), SPEC_QUERY_LEN - 1).to(
+                tl.int32
             )
+            read_state = state_ok
+        else:
+            read_state = state_ok & has_init
+        base_state = state_ptr + sid_safe * state_bs
+
+        for t in range(t_start, t_end):
+            while (t >= q_end) & (r + 1 < num_reqs):
+                r += 1
+                q_start = q_end
+                q_end = tl.load(qsl_ptr + r + 1)
+                sid = tl.load(state_idx_ptr + r * state_idx_stride).to(tl.int64)
+                state_ok = sid != NULL_STATE_ID
+                sid_safe = tl.where(state_ok, sid, 0)
+                if HAS_INIT:
+                    has_init = tl.load(has_init_ptr + r, mask=state_ok, other=0) != 0
+                else:
+                    has_init = state_ok
+                if MODE == "spec":
+                    num_acc = tl.load(num_acc_ptr + r)
+                    slot_off = tl.minimum(
+                        tl.maximum(num_acc - 1, 0), SPEC_QUERY_LEN - 1
+                    ).to(tl.int32)
+                    read_state = state_ok
+                else:
+                    read_state = state_ok & has_init
+                base_state = state_ptr + sid_safe * state_bs
+
+            output_t = tl.load(token_idx_ptr + t, mask=has_token_map, other=t).to(
+                tl.int64
+            )
+            j = (t - q_start).to(tl.int32)
+            in_range = t < total_real
+            out_ok = in_range if MODE == "spec" else (in_range & state_ok)
+
+            if KERNEL_SIZE == 4 and j >= STATE_LEN and out_ok:
+                t0 = q_start + j - STATE_LEN
+                t1 = t0 + DILATION
+                t2 = t1 + DILATION
+                t3 = t2 + DILATION
+                if has_token_map:
+                    t0 = tl.load(token_idx_ptr + t0).to(tl.int32)
+                    t1 = tl.load(token_idx_ptr + t1).to(tl.int32)
+                    t2 = tl.load(token_idx_ptr + t2).to(tl.int32)
+                    t3 = tl.load(token_idx_ptr + t3).to(tl.int32)
+                acc = w0 * tl.load(
+                    x_ptr + t0.to(tl.int64) * C + c_offs, mask=c_mask, other=0.0
+                ).to(tl.float32)
+                acc += w1 * tl.load(
+                    x_ptr + t1.to(tl.int64) * C + c_offs, mask=c_mask, other=0.0
+                ).to(tl.float32)
+                acc += w2 * tl.load(
+                    x_ptr + t2.to(tl.int64) * C + c_offs, mask=c_mask, other=0.0
+                ).to(tl.float32)
+                acc += w3 * tl.load(
+                    x_ptr + t3.to(tl.int64) * C + c_offs, mask=c_mask, other=0.0
+                ).to(tl.float32)
+            else:
+                acc = tl.zeros([BLOCK_C], tl.float32)
+                for k in tl.static_range(0, KERNEL_SIZE):
+                    h = j + DILATION * k
+                    from_state = h <= STATE_LEN - 1
+                    if from_state:
+                        h_idx = (h + slot_off) if MODE == "spec" else h
+                        tap = tl.load(
+                            base_state + h_idx * state_ws + c_offs * state_cs,
+                            mask=c_mask & read_state,
+                            other=0.0,
+                        ).to(tl.float32)
+                    else:
+                        input_t = q_start + h - STATE_LEN
+                        if has_token_map:
+                            input_t = tl.load(
+                                token_idx_ptr + input_t,
+                                mask=out_ok,
+                                other=input_t,
+                            ).to(tl.int32)
+                        tap = tl.load(
+                            x_ptr + input_t.to(tl.int64) * C + c_offs,
+                            mask=c_mask & out_ok,
+                            other=0.0,
+                        ).to(tl.float32)
+                    if KERNEL_SIZE == 4:
+                        weight = (
+                            w0 if k == 0 else (w1 if k == 1 else (w2 if k == 2 else w3))
+                        )
+                    else:
+                        weight = tl.load(
+                            w_ptr + c_offs * KERNEL_SIZE + k,
+                            mask=c_mask,
+                            other=0.0,
+                        ).to(tl.float32)
+                    acc += weight * tap
+
+            conv = acc.to(residual_ptr.dtype.element_ty).to(tl.float32)
+            y = conv * tl.sigmoid(conv)
+            conv_output = tl.where(out_ok, y, 0.0).to(residual_ptr.dtype.element_ty)
+            _ple_conv_store_output(
+                conv_output,
+                residual_ptr,
+                outer_residual_ptr,
+                output_t,
+                c_offs,
+                c_mask,
+                C=C,
+                FUSE_RESIDUAL=FUSE_RESIDUAL,
+                launch_pdl=False,
+            )
+
+        if launch_pdl:
+            tl.extra.cuda.gdc_launch_dependents()
 
 
 # Prefill and spec write back separately so every token reads the old state.
@@ -513,28 +761,48 @@ def _ple_conv_writeback_kernel(
         from_state = m <= STATE_LEN - 1
         # Short or graph-padded spec chunks preserve the unused state tail.
         do_write = i < STATE_LEN + qlen - 1 if MODE == "spec" else True
-        state_value = tl.load(
-            base_state + (slot_off + m) * state_ws + c_offs * state_cs,
-            mask=c_mask & from_state & src_ok,
-            other=0.0,
-        )
-        input_t = q_start + m - STATE_LEN
-        input_t = tl.load(
-            token_idx_ptr + input_t,
-            mask=has_token_map & (~from_state) & do_write,
-            other=input_t,
-        ).to(tl.int64)
-        input_value = tl.load(
-            x_ptr + input_t * C + c_offs,
-            mask=c_mask & (~from_state) & do_write,
-            other=0.0,
-        )
-        value = tl.where(from_state, state_value, input_value)
+        if from_state:
+            value = tl.load(
+                base_state + (slot_off + m) * state_ws + c_offs * state_cs,
+                mask=c_mask & src_ok,
+                other=0.0,
+            )
+        else:
+            input_t = q_start + m - STATE_LEN
+            input_t = tl.load(
+                token_idx_ptr + input_t,
+                mask=has_token_map & do_write,
+                other=input_t,
+            ).to(tl.int64)
+            value = tl.load(
+                x_ptr + input_t * C + c_offs,
+                mask=c_mask & do_write,
+                other=0.0,
+            )
         tl.store(
             base_state + i * state_ws + c_offs * state_cs,
             value,
             mask=c_mask & do_write,
         )
+
+
+def _ple_conv_launch_config(
+    mode: Literal["decode", "spec", "prefill"],
+    num_tokens: int,
+) -> tuple[int, int]:
+    """Return (tokens_per_prog, num_warps) for _ple_conv_kernel."""
+    if mode == "decode":
+        return 1, 8
+    if mode == "prefill":
+        if num_tokens >= 1024:
+            return 8, 4
+        if num_tokens >= 128:
+            return 4, 4
+        return 1, 4
+    # mode == "spec"
+    if num_tokens >= 96:
+        return 4, 4
+    return 1, 4
 
 
 def ple_conv(
@@ -594,14 +862,14 @@ def ple_conv(
     else:
         raise ValueError(f"Unsupported short-conv mode: {mode}")
 
-    num_warps = 4 if mode == "prefill" else 8
+    tokens_per_prog, num_warps = _ple_conv_launch_config(mode, T)
     launch_pdl = current_platform.is_arch_support_pdl()
     # Pure-prefill indices can be a strided block-table column view.
     state_idx_stride = state_indices.stride(0)
 
     # Constexpr flags eliminate accesses to optional None arguments. Without a
     # token map, state_indices is an unused but device-resident placeholder.
-    _ple_conv_kernel[(T, triton.cdiv(C, BLOCK_C))](
+    _ple_conv_kernel[(triton.cdiv(T, tokens_per_prog), triton.cdiv(C, BLOCK_C))](
         inputs,
         conv_state,
         conv_weights,
@@ -630,10 +898,13 @@ def ple_conv(
         FUSE_RESIDUAL=outer_residual is not None,
         NULL_STATE_ID=NULL_BLOCK_ID,
         launch_pdl=launch_pdl,
+        TOKENS_PER_PROG=tokens_per_prog,
+        num_tokens=T,
         num_warps=num_warps,
     )
     # conv state update is fused with the kernel above for decode
     if mode != "decode":
+        wb_warps = 4 if mode == "prefill" else 8
         _ple_conv_writeback_kernel[(num_reqs, triton.cdiv(C, BLOCK_C))](
             inputs,
             conv_state,
@@ -655,5 +926,5 @@ def ple_conv(
             MODE=mode,
             HAS_INIT=has_initial_states_arg,
             NULL_STATE_ID=NULL_BLOCK_ID,
-            num_warps=num_warps,
+            num_warps=wb_warps,
         )
