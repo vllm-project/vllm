@@ -147,7 +147,9 @@ def seed_mismatches(
 SeedAddress = str | tuple[str, int]
 
 
-def parse_seed_addresses(value: str | None) -> list[SeedAddress]:
+def parse_seed_addresses(  # unref: ignore[unused-function]
+    value: str | None,
+) -> list[SeedAddress]:
     return [
         parse_seed_address(address)
         for address in (value or "").split(",")
@@ -155,7 +157,7 @@ def parse_seed_addresses(value: str | None) -> list[SeedAddress]:
     ]
 
 
-def seed_address(
+def seed_address(  # unref: ignore[unused-function]
     addresses: list[SeedAddress],
     local_rank: int,
     global_rank: int,
@@ -180,7 +182,9 @@ def seed_address(
     return host, port + port_offset + global_rank
 
 
-def mirror_device_indices(addresses: list[SeedAddress], num_local: int) -> list[int]:
+def mirror_device_indices(  # unref: ignore[unused-function]
+    addresses: list[SeedAddress], num_local: int
+) -> list[int]:
     """A same-host mirror's GPU indices: the free ones past the source's."""
     source_uuids = set()
     for path in addresses:

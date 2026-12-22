@@ -37,6 +37,7 @@ from vllm.utils.network_utils import split_host_port
 
 SOCKET_NAME_TEMPLATE = "vllm_weight_cache_{gpu_uuid}{role}.sock"
 SOCKET_DIR_TEMPLATE = "vllm_weight_cache_{uid}"
+VAULT_SOCKET_NAME = "vllm_weight_vault.sock"
 
 # Bound for one JSON message on the remote D2D control plane. A remote peer
 # is authenticated before any payload is decoded, so that plane must not be
@@ -155,7 +156,7 @@ def get_socket_dir(socket_dir: str | None = None) -> str:
     )
 
 
-def get_socket_path(
+def get_socket_path(  # unref: ignore[unused-function]
     gpu_uuid: str,
     socket_dir: str | None = None,
     *,
@@ -172,6 +173,11 @@ def get_socket_path(
         role=format_socket_role_suffix(is_draft),
     )
     return os.path.join(get_socket_dir(socket_dir), name)
+
+
+def get_vault_socket_path(socket_dir: str | None = None) -> str:
+    """Return the Unix socket path for the local WeightVault."""
+    return os.path.join(get_socket_dir(socket_dir), VAULT_SOCKET_NAME)
 
 
 def ensure_private_socket_dir(directory: str, strict_perms: bool = True) -> None:

@@ -7,7 +7,6 @@ draft is cached, or how a daemon group is named, do not have to import the
 wire format.
 """
 
-import gc
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,17 +15,14 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
-from vllm.config import SpeculativeConfig, VllmConfig, replace, set_current_vllm_config
+from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.model_executor.models.interfaces import SupportsEagleBase
-from vllm.platforms import current_platform
 from vllm.v1.worker.gpu.spec_decode.eagle.config import EagleSpeculatorConfig
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
-    from vllm.preload.daemon import WeightCacheDaemon
     from vllm.preload.ipc_backends.base import StorageRecord, TensorKind
     from vllm.preload.protocol import WeightCacheKey
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
 @dataclass(slots=True)
@@ -156,48 +152,6 @@ def build_weight_cache_key(
         ),
         indexer_kv_dtype=vllm_config.attention_config.indexer_kv_dtype,
     )
-
-
-def build_warmup_runner(
-    vllm_config: VllmConfig,
-    local_rank: int,
-    *,
-    is_draft: bool,
-    model_config: "ModelConfig",
-) -> "GPUModelRunner":
-    """Create a model runner for the daemon's warmup dummy runs."""
-    if is_draft:
-        vllm_config = replace(
-            vllm_config, model_config=model_config, speculative_config=None
-        )
-    device = torch.device(current_platform.device_type, local_rank)
-    with set_current_vllm_config(vllm_config):
-        from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-
-        return GPUModelRunner(vllm_config, device)
-
-
-@contextmanager
-def warmup_runner(
-    daemon: "WeightCacheDaemon",
-) -> Generator["GPUModelRunner", None, None]:
-    """A model runner over the daemon's weights for warmup dummy runs."""
-    vllm_config = daemon.vllm_config
-    try:
-        current_platform.update_block_size_for_backend(vllm_config)
-        runner = build_warmup_runner(
-            vllm_config,
-            daemon.device_index,
-            is_draft=daemon.is_draft,
-            model_config=daemon.model_config,
-        )
-        assert daemon.model is not None, "warmup ran before load_model"
-        runner.load_model(model=daemon.model)
-        yield runner
-    finally:
-        # Free the runner and activations; the daemon's weights are untouched.
-        gc.collect()
-        torch.accelerator.empty_cache()
 
 
 def collect_tensors(

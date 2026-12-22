@@ -131,7 +131,7 @@ class SeedTransport:
         return self._seed_config.source
 
     @property
-    def seeds_weights(self) -> bool:
+    def seeds_weights(self) -> bool:  # unref: ignore[unused-method]
         return self._seed_config.seed_weights
 
     def adopt(self, seedable: Seedable, ctx: Any) -> None:
