@@ -756,11 +756,10 @@ grammar, so the caller supplies it:
 * On `/v1/completions`, a request's own `structural_tag` is passed on unchanged. It must
   name `<ctrl3>` and `<ctrl4>` by token ID and describe the output after the reasoning
   block. With `--reasoning-parser ergo` the reasoning stays free and the grammar starts
-  after `<ctrl2>`; without the flag it starts at the first token, where such a tag does not
-  allow `<ctrl2>`, so a prompt that ends inside the reasoning block cannot close it. Send
-  the prompt as token IDs, because text that spells a CONTROL token does not encode to its
-  ID, and set `skip_special_tokens` to `false` to keep `<ctrl3>` and `<ctrl4>` in the
-  returned text.
+  after `<ctrl2>`; without the flag it starts at the first token, so the reasoning text is
+  constrained as well. Send the prompt as token IDs, because text that spells a CONTROL
+  token does not encode to its ID, and set `skip_special_tokens` to `false` to keep
+  `<ctrl3>` and `<ctrl4>` in the returned text.
 
 Flags: `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`
 
