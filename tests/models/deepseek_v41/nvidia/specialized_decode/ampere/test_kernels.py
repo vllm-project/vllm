@@ -322,6 +322,50 @@ def test_candidate_logits(block_size, splits):
     assert (out[:, k:] == 77).all()
 
 
+def test_routed_candidate_logits_replay():
+    """The same graph routes groups by their live lengths after each replay."""
+    from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+        apply_candidate_mask,
+    )
+    from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere import mqa_logits
+
+    torch.manual_seed(0)
+    requests, group, heads = 2, 5, 32
+    rows = requests * group
+    page, block, count, max_len = 64, 8, 64, 4096
+    pages = requests * max_len // page
+    cache = _index_key_cache(pages, page)
+    table = torch.randperm(pages, device=DEVICE, dtype=torch.int32).view(requests, -1)
+    lens = torch.full((rows,), max_len, device=DEVICE, dtype=torch.int32)
+    q, scales = reference.mxfp4_quantize(torch.randn(rows, heads, 128, device=DEVICE))
+    weights = torch.randn(rows, heads, device=DEVICE)
+    slots = torch.arange(1, count + 1, device=DEVICE, dtype=torch.int32)
+    candidates = (slots * (max_len // block) // count - 1).repeat(rows, 1)
+    args = (q, scales, cache, weights, lens, table, group, max_len)
+
+    def routed():
+        scores = mqa_logits.routed_paged_mqa_logits(
+            *args, candidates, block, group=group
+        )
+        apply_candidate_mask(scores, None, lens, candidates, block)
+        return scores
+
+    routed()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = routed()
+    for first, second in [(1024, 3072), (3072, 1024), (1024, 3072)]:
+        lens.copy_(torch.tensor([first] * group + [second] * group, device=DEVICE))
+        lens.sub_(torch.arange(rows, device=DEVICE) % group)
+        candidates.copy_(slots * ((lens[:, None] + block - 1) // block) // count - 1)
+        candidates[0].fill_(-1)
+        graph.replay()
+        expected = mqa_logits.paged_mqa_logits(*args, group=group)
+        apply_candidate_mask(expected, None, lens, candidates, block)
+        valid = torch.arange(max_len, device=DEVICE) < lens[:, None]
+        torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+
 def _fp8_index_key_cache(blocks: int, block_size: int):
     """A paged SM90 FP8 index key cache (each page's E4M3 keys, then their
     FP32 scales) and its keys decoded, `[blocks * block_size, 128]`."""
