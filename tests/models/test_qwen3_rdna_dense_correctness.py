@@ -224,13 +224,14 @@ def _capture_install(worker) -> None:
     from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
     model = _capture_model(worker)
+    state = worker.model_runner.model_state
 
     old_hook = getattr(model, "_qwen3_dense_capture_hook", None)
     if old_hook is not None:
         old_hook.remove()
-    old_compute_logits = getattr(model, "_qwen3_dense_capture_compute_logits", None)
+    old_compute_logits = getattr(state, "_qwen3_dense_capture_compute_logits", None)
     if old_compute_logits is not None:
-        model.compute_logits = old_compute_logits  # type: ignore[method-assign]
+        state.compute_sample_logits = old_compute_logits
 
     model._qwen3_dense_records = []
     model._qwen3_dense_pending = None
@@ -268,28 +269,33 @@ def _capture_install(worker) -> None:
         module._qwen3_dense_records.append(record)
         module._qwen3_dense_pending = len(module._qwen3_dense_records) - 1
 
-    original_compute_logits = model.compute_logits
+    original_compute_logits = state.compute_sample_logits
 
     def wrapped_compute_logits(
         this, hidden_states: torch.Tensor
     ) -> torch.Tensor | None:
+        packed_vocab = getattr(this, "_packed_vocab_ready", False)
         logits = original_compute_logits(hidden_states)
-        pending = this._qwen3_dense_pending
+        pending = model._qwen3_dense_pending
         if pending is not None and logits is not None:
             with gpu_sync_allowed():
-                this._qwen3_dense_records[pending]["logits"] = (
-                    logits[0].detach().float().cpu().clone()
-                )
-            this._qwen3_dense_pending = None
+                record = model._qwen3_dense_records[pending]
+                record["logits"] = logits[0].detach().float().cpu().clone()
+                record["packed_vocab_exact"] = False
+                if packed_vocab:
+                    dense = model.compute_logits(hidden_states)
+                    assert dense is not None
+                    record["packed_vocab_exact"] = torch.equal(
+                        logits.view(torch.int16), dense.view(torch.int16)
+                    )
+            model._qwen3_dense_pending = None
         return logits
 
     model._qwen3_dense_capture_hook = model.register_forward_hook(
         forward_hook, with_kwargs=True
     )
-    model._qwen3_dense_capture_compute_logits = original_compute_logits
-    model.compute_logits = MethodType(  # type: ignore[method-assign]
-        wrapped_compute_logits, model
-    )
+    state._qwen3_dense_capture_compute_logits = original_compute_logits
+    state.compute_sample_logits = MethodType(wrapped_compute_logits, state)
 
 
 def _capture_fetch(worker):
@@ -509,6 +515,9 @@ def _run_probe() -> dict[str, object]:
             "mono_specialized_steps": mono_capture["specialized_steps"],
             "stock_record_count": len(stock_capture["records"]),
             "mono_record_count": len(mono_capture["records"]),
+            "packed_vocab_exact_steps": sum(
+                record["packed_vocab_exact"] for record in mono_capture["records"]
+            ),
             "summary": _compare_records(
                 stock_capture["records"], mono_capture["records"]
             ),
@@ -565,6 +574,7 @@ def test_qwen3_teacher_forced_decode_probe():
     assert payload["mono_specialized_steps"] >= len(payload["trace"]) - 1
     assert payload["stock_record_count"] == len(payload["trace"]) - 1
     assert payload["mono_record_count"] == len(payload["trace"]) - 1
+    assert payload["packed_vocab_exact_steps"] == len(payload["trace"]) - 1
 
     summary = payload["summary"]
     assert all(step["logits"]["top1_agree"] == 1.0 for step in summary["per_step"])

@@ -107,8 +107,10 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
         reasons.append("does not support DBO or ubatching")
     if parallel.enable_expert_parallel or parallel.enable_eplb:
         reasons.append("does not support expert parallelism or EPLB")
-    if scheduler.async_scheduling:
-        reasons.append("does not support async scheduling")
+    if scheduler.async_scheduling and (
+        scheduler.max_num_seqs != 1 or getattr(model, "enforce_eager", False)
+    ):
+        reasons.append("async scheduling requires single-request graph decode")
 
     if model.dtype != torch.bfloat16:
         reasons.append("requires BF16 weights and activations")

@@ -237,15 +237,30 @@ def test_specialized_decode_config_rejects_attention_bias(monkeypatch):
         specialized_decode_config(cfg)
 
 
-def test_specialized_decode_config_rejects_async_scheduling(monkeypatch):
+def test_specialized_decode_config_limits_async_scheduling_to_single_request_graphs(
+    monkeypatch,
+):
+    from vllm.config import CompilationConfig, CompilationMode, CUDAGraphMode
+
     monkeypatch.setattr("vllm.platforms.current_platform.is_rocm", lambda: True)
     monkeypatch.setattr(
         "vllm.models.qwen3.amd.specialized_decode.runtime.spec._on_gfx1151",
         lambda: True,
     )
     cfg = _make_vllm_config(async_scheduling=True)
-    with pytest.raises(ValueError, match="does not support async scheduling"):
+    with pytest.raises(ValueError, match="async scheduling requires single-request"):
         specialized_decode_config(cfg)
+    cfg.model_config.enforce_eager = False
+    cfg.compilation_config = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE,
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        decode_cudagraph_capture_request_sizes=[1],
+    )
+    with pytest.raises(ValueError, match="async scheduling requires single-request"):
+        specialized_decode_config(cfg)
+    cfg.scheduler_config.max_num_seqs = 1
+    decode_config = specialized_decode_config(cfg)
+    assert decode_config is not None and decode_config.full_decode_graph
 
 
 def test_specialized_decode_config_rejects_prefix_caching(monkeypatch):
@@ -410,11 +425,18 @@ def test_request_routing_uses_original_prompt_with_preemption_and_slot_reuse():
     )
     # a resumed after previous generated tokens were added to its prefill.
     requests = SimpleNamespace(
-        req_id_to_index={"a": 0, "b": 1}, prompt_len=SimpleNamespace(np=[32, 33])
+        req_id_to_index={"a": 0, "b": 1},
+        prompt_len=SimpleNamespace(np=[32, 33]),
+        num_computed_tokens_np=np.array([128, 33]),
     )
     assert not is_native_decode_batch(batch, requests, 34)
     single = batch._replace(req_ids=["b"], idx_mapping_np=np.array([1]))
     assert is_native_decode_batch(single, requests, 34)
+    requests.num_computed_tokens_np[1] = 4351
+    assert is_native_decode_batch(single, requests, 34)
+    requests.num_computed_tokens_np[1] = 4352
+    assert not is_native_decode_batch(single, requests, 34)
+    requests.num_computed_tokens_np[1] = 33
     assert not is_native_decode_batch(single._replace(has_prefill=True), requests, 34)
     assert not is_native_decode_batch(
         batch._replace(req_ids=["a", "b"], num_tokens=2), requests, 34

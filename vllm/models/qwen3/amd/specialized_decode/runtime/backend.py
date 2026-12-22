@@ -31,6 +31,8 @@ def available() -> bool:
         and hasattr(ops, "qwen3_dense_status")
         and hasattr(ops, "qwen3_dense_max_ctx")
         and hasattr(ops, "qwen3_dense_shape")
+        and hasattr(ops, "qwen3_dense_pack_vocab")
+        and hasattr(ops, "qwen3_dense_project_vocab")
         and hasattr(ops, "qwen3_dense_free")
     )
 
@@ -175,6 +177,26 @@ def launch(
 
 def status(handle: int) -> int:
     return int(_require_ops().qwen3_dense_status(handle))
+
+
+class PackedVocabulary:
+    def __init__(self, weight: torch.Tensor) -> None:
+        self.weight = weight
+        # The native format stores four 512-value tiles per 2048-value row.
+        tiles = weight.shape[0] * 4
+        self.packed = torch.empty(tiles * 768, dtype=torch.uint8, device=weight.device)
+        self.flags = torch.empty(tiles, dtype=torch.uint8, device=weight.device)
+        mismatch = torch.zeros((), dtype=torch.int32, device=weight.device)
+        _require_ops().qwen3_dense_pack_vocab(weight, self.packed, self.flags, mismatch)
+        if mismatch.item():
+            raise RuntimeError("Qwen3 packed vocabulary verification failed")
+
+    def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        logits = hidden_states.new_empty((1, self.weight.shape[0]))
+        _require_ops().qwen3_dense_project_vocab(
+            self.weight, self.packed, self.flags, hidden_states, logits
+        )
+        return logits
 
 
 def max_ctx() -> int:

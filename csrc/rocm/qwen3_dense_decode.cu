@@ -7,7 +7,6 @@
 #include <limits>
 #include <memory>
 #include <mutex>
-#include <limits>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -293,6 +292,78 @@ std::vector<int64_t> qwen3_dense_shape() {
   int qk_norm = 0;
   mk_vllm_dense_shape(&hidden, &ffn, &heads, &kv_heads, &head_dim, &qk_norm);
   return {hidden, ffn, heads, kv_heads, head_dim, qk_norm};
+}
+
+namespace {
+
+void check_vocab_storage(const torch::stable::Tensor& weights,
+                         const torch::stable::Tensor& packed,
+                         const torch::stable::Tensor& flags) {
+  using namespace mk_dense_impl;
+  constexpr int64_t tiles = kVocabularySize * kTilesPerHiddenRow;
+  check_bf16_row_major_matrix(weights, "vocabulary weights");
+  STD_TORCH_CHECK(weights.size(0) == kVocabularySize &&
+                      weights.size(1) == kHidden && weights.is_contiguous(),
+                  "unexpected Qwen3 vocabulary weight shape or stride");
+  check_same_device(packed, weights.device(), "packed vocabulary");
+  check_same_device(flags, weights.device(), "vocabulary flags");
+  STD_TORCH_CHECK(
+      packed.is_contiguous() && packed.scalar_type() == ScalarType::Byte &&
+          packed.numel() == tiles * kPackedTileWords * sizeof(uint32_t) &&
+          reinterpret_cast<uintptr_t>(packed.const_data_ptr()) % 16 == 0,
+      "invalid packed Qwen3 vocabulary");
+  STD_TORCH_CHECK(
+      flags.is_contiguous() && flags.scalar_type() == ScalarType::Byte &&
+          flags.numel() == tiles &&
+          reinterpret_cast<uintptr_t>(flags.const_data_ptr()) % 4 == 0,
+      "invalid Qwen3 vocabulary tile flags");
+}
+
+}  // namespace
+
+void qwen3_dense_pack_vocab(const torch::stable::Tensor& weights,
+                            torch::stable::Tensor& packed,
+                            torch::stable::Tensor& flags,
+                            torch::stable::Tensor& mismatch) {
+  check_vocab_storage(weights, packed, flags);
+  check_same_device(mismatch, weights.device(), "vocabulary verification flag");
+  STD_TORCH_CHECK(mismatch.is_contiguous() &&
+                      mismatch.scalar_type() == ScalarType::Int &&
+                      mismatch.numel() == 1,
+                  "invalid Qwen3 vocabulary verification flag");
+  const torch::stable::accelerator::DeviceGuard guard(
+      weights.get_device_index());
+  const auto stream = get_current_cuda_stream(weights.get_device_index());
+  const auto error = mk_dense_impl::pack_vocab(
+      weights.const_data_ptr(), packed.mutable_data_ptr(),
+      flags.mutable_data_ptr(), mismatch.mutable_data_ptr(), stream);
+  STD_TORCH_CHECK(error == hipSuccess,
+                  "Qwen3 vocabulary pack failed: ", hipGetErrorString(error));
+}
+
+void qwen3_dense_project_vocab(const torch::stable::Tensor& weights,
+                               const torch::stable::Tensor& packed,
+                               const torch::stable::Tensor& flags,
+                               const torch::stable::Tensor& input,
+                               torch::stable::Tensor& output) {
+  check_vocab_storage(weights, packed, flags);
+  check_bf16_row_major_matrix(input, "vocabulary activation");
+  check_bf16_row_major_matrix(output, "vocabulary logits");
+  check_same_device(input, weights.device(), "vocabulary activation");
+  check_same_device(output, weights.device(), "vocabulary logits");
+  STD_TORCH_CHECK(input.size(0) == 1 &&
+                      input.size(1) == mk_dense_impl::kHidden &&
+                      output.size(0) == 1 &&
+                      output.size(1) == mk_dense_impl::kVocabularySize,
+                  "Qwen3 vocabulary projection requires one sample row");
+  const torch::stable::accelerator::DeviceGuard guard(
+      weights.get_device_index());
+  const auto stream = get_current_cuda_stream(weights.get_device_index());
+  const auto error = mk_dense_impl::project_vocab(
+      weights.const_data_ptr(), packed.const_data_ptr(), flags.const_data_ptr(),
+      input.const_data_ptr(), output.mutable_data_ptr(), stream);
+  STD_TORCH_CHECK(error == hipSuccess, "Qwen3 vocabulary projection failed: ",
+                  hipGetErrorString(error));
 }
 
 void qwen3_dense_free(int64_t handle) {

@@ -161,6 +161,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_rocm_C, rocm_ops) {
   rocm_ops.def("qwen3_dense_max_ctx() -> int");
   rocm_ops.def("qwen3_dense_shape() -> int[]");
   rocm_ops.def("qwen3_dense_free(int handle) -> ()");
+  rocm_ops.def(
+      "qwen3_dense_pack_vocab(Tensor weights, Tensor! packed, Tensor! flags, "
+      "Tensor! mismatch) -> ()");
+  rocm_ops.def(
+      "qwen3_dense_project_vocab(Tensor weights, Tensor packed, Tensor flags, "
+      "Tensor input, Tensor! output) -> ()");
 #endif
 }
 
@@ -197,6 +203,9 @@ STABLE_TORCH_LIBRARY_IMPL(_rocm_C, CUDA, rocm_ops) {
 #ifdef VLLM_ROCM_QWEN3_DENSE
   rocm_ops.impl("qwen3_dense_create_v2", TORCH_BOX(&qwen3_dense_create_v2));
   rocm_ops.impl("qwen3_dense_launch", TORCH_BOX(&qwen3_dense_launch));
+  rocm_ops.impl("qwen3_dense_pack_vocab", TORCH_BOX(&qwen3_dense_pack_vocab));
+  rocm_ops.impl("qwen3_dense_project_vocab",
+                TORCH_BOX(&qwen3_dense_project_vocab));
 #endif
 }
 

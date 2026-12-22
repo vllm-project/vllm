@@ -183,3 +183,12 @@ int64_t qwen3_dense_status(int64_t handle);
 int64_t qwen3_dense_max_ctx();
 std::vector<int64_t> qwen3_dense_shape();
 void qwen3_dense_free(int64_t handle);
+void qwen3_dense_pack_vocab(const torch::stable::Tensor& weights,
+                            torch::stable::Tensor& packed,
+                            torch::stable::Tensor& flags,
+                            torch::stable::Tensor& mismatch);
+void qwen3_dense_project_vocab(const torch::stable::Tensor& weights,
+                               const torch::stable::Tensor& packed,
+                               const torch::stable::Tensor& flags,
+                               const torch::stable::Tensor& input,
+                               torch::stable::Tensor& output);
