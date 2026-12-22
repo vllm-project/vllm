@@ -29,6 +29,7 @@ from vllm.logger import init_logger
 if TYPE_CHECKING:
     from vllm.config.model import ModelConfig
     from vllm.device_allocator import MemAllocator
+    from vllm.device_allocator.cumem import CuMemAllocator
 
 logger = init_logger(__name__)
 
@@ -40,6 +41,15 @@ class SleepModeBackend(ABC):
     (`/sleep` endpoint -> engine -> executor -> worker) is shared across all
     backends and lives outside this class.
     """
+
+    @classmethod
+    def supports_graph_offload(cls) -> bool:
+        """Whether capture can use a pool managed by this backend."""
+        return False
+
+    def graph_pool_allocator(self) -> CuMemAllocator:
+        """Return the allocator that owns captured graphs across sleep."""
+        raise NotImplementedError
 
     @abstractmethod
     def suspend(self, discardable: Collection[int] = ()) -> None:
@@ -82,6 +92,17 @@ class CuMemBackend(SleepModeBackend):
     `XpuMemAllocator` on XPU. Suspend offloads per allocation between GPU and
     host, with NCCL buffers left untouched (they are outside the allocator pool).
     """
+
+    @classmethod
+    def supports_graph_offload(cls) -> bool:
+        from vllm.platforms import current_platform
+
+        return current_platform.is_cuda_alike()
+
+    def graph_pool_allocator(self) -> CuMemAllocator:
+        from typing import cast
+
+        return cast("CuMemAllocator", self._get_allocator())
 
     def _get_allocator(self) -> MemAllocator:
         """Return the platform allocator used by this backend.

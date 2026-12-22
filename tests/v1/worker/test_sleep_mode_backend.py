@@ -125,3 +125,81 @@ class DummyBackend(SleepModeBackend):
 
     def resume(self, tags: list[str] | None = None) -> None:
         pass
+
+
+def test_backend_graph_pool_offload(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.compilation import cudagraph_pool
+    from vllm.config import CUDAGraphMode, VllmConfig
+    from vllm.device_allocator.cumem import CuMemAllocator
+    from vllm.platforms import current_platform
+    from vllm.v1.worker.gpu_worker import Worker
+
+    created = []
+
+    class DeviceAllocator(CuMemAllocator):
+        def _create_graph_pool(self):
+            pool = SimpleNamespace(id=(1, 2))
+            created.append(pool)
+            return pool, object()
+
+    class DeviceBackend(CuMemBackend):
+        def __init__(self):
+            self.allocator = DeviceAllocator()
+
+        @classmethod
+        def supports_graph_offload(cls):
+            return True
+
+        def _get_allocator(self):
+            return self.allocator
+
+    monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: False)
+    assert not CuMemBackend.supports_graph_offload()
+    assert not DummyBackend.supports_graph_offload()
+    monkeypatch.setitem(
+        SleepModeBackendFactory._registry, "device", lambda: DeviceBackend
+    )
+    config = object.__new__(VllmConfig)
+    config.model_config = SimpleNamespace(
+        enable_sleep_mode=True,
+        sleep_mode_offload_cudagraph=True,
+        sleep_mode_backend="device",
+    )
+    config.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
+    selected: list[tuple[int, int]] = []
+    monkeypatch.setattr(cudagraph_pool, "set_graph_pool_id", selected.append)
+    default = (3, 4)
+    config.model_config.sleep_mode_offload_cudagraph = False
+    assert not config.use_cumem_cudagraph_pool
+    config.model_config.sleep_mode_offload_cudagraph = True
+    config.model_config.sleep_mode_backend = "cumem"
+    assert not config.use_cumem_cudagraph_pool
+    config.model_config.sleep_mode_backend = "device"
+    assert config.use_cumem_cudagraph_pool
+    with (
+        cudagraph_pool.capture_outside_cumem_pool(),
+        cudagraph_pool.capture_pool(default, config) as pool,
+    ):
+        assert pool == default
+    assert "sleep_mode_backend" not in vars(config)
+
+    with (
+        pytest.raises(RuntimeError, match="capture failed"),
+        cudagraph_pool.capture_pool(default, config) as pool,
+    ):
+        assert pool == (1, 2)
+        allocator = config.sleep_mode_backend.graph_pool_allocator()
+        assert allocator.current_tag == "cudagraph"
+        raise RuntimeError("capture failed")
+    assert allocator.current_tag == allocator.default_tag
+    with cudagraph_pool.capture_pool(default, config) as pool:
+        assert pool == (1, 2)
+    assert len(created) == 1
+    assert selected == [default, (1, 2), (1, 2)]
+
+    worker = object.__new__(Worker)
+    worker._sleep_mode_backend = None
+    worker.vllm_config = config
+    assert worker.sleep_mode_backend.graph_pool_allocator() is allocator

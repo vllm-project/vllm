@@ -721,7 +721,10 @@ def test_cudagraph_pool_sleep(level):
     from vllm.device_allocator.sleep_mode_backend import CuMemBackend
 
     allocator = _get_allocator()
-    on, off = (SimpleNamespace(use_cumem_cudagraph_pool=v) for v in (True, False))
+    on = SimpleNamespace(
+        use_cumem_cudagraph_pool=True, sleep_mode_backend=CuMemBackend()
+    )
+    off = SimpleNamespace(use_cumem_cudagraph_pool=False)
     handle = current_platform.graph_pool_handle()
     for cfg, ctx in ((off, nullcontext()), (on, capture_outside_cumem_pool())):
         with ctx, capture_pool(handle, cfg) as used:

@@ -505,13 +505,16 @@ class CuMemAllocator:
                     self._python_free_callback(allocation["address"])
                 )
 
+    def _create_graph_pool(self) -> tuple[object, object]:
+        """Return the device graph pool and its allocator lifetime guard."""
+        allocator = self._get_pluggable_allocator()
+        return torch.cuda.memory.MemPool(allocator._allocator), allocator
+
     @contextmanager
     def cudagraph_pool(self) -> Generator[tuple[int, int]]:
         """Tag CUDA graph capture allocations and yield the graph pool id."""
         if "cudagraph" not in self.allocator_and_pools:
-            allocator = self._get_pluggable_allocator()
-            mem_pool = torch.cuda.memory.MemPool(allocator._allocator)
-            self.allocator_and_pools["cudagraph"] = [(mem_pool, allocator)]
+            self.allocator_and_pools["cudagraph"] = [self._create_graph_pool()]
         old_tag = self.current_tag
         self.current_tag = "cudagraph"
         try:

@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from dataclasses import fields, is_dataclass
 from datetime import datetime
 from enum import IntEnum
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
@@ -83,6 +83,7 @@ from .weight_transfer import WeightTransferConfig
 if TYPE_CHECKING:
     from transformers import PreTrainedConfig
 
+    from vllm.device_allocator.sleep_mode_backend import SleepModeBackend
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
     from vllm.sampling_params import BeamSearchParams, SamplingParams
     from vllm.v1.kv_cache_interface import KVCacheGroup
@@ -908,17 +909,27 @@ class VllmConfig:
             max_tokens,
         )
 
+    @cached_property
+    def sleep_mode_backend(self) -> "SleepModeBackend":
+        """Lazily share the selected backend between capture and worker sleep."""
+        from vllm.device_allocator.sleep_mode_backend import SleepModeBackendFactory
+
+        return SleepModeBackendFactory.create_backend(self.model_config)
+
     @property
     def use_cumem_cudagraph_pool(self) -> bool:
         """Whether CUDA graphs go to the cuMem pool that sleep offloads."""
+        from vllm.device_allocator.sleep_mode_backend import SleepModeBackendFactory
+
         model_config = self.model_config
         return (
             model_config is not None
             and model_config.sleep_mode_offload_cudagraph
             and model_config.enable_sleep_mode
-            and model_config.sleep_mode_backend == "cumem"
             and self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
-            and current_platform.is_cuda_alike()
+            and SleepModeBackendFactory.get_backend_class(
+                model_config.sleep_mode_backend
+            ).supports_graph_offload()
         )
 
     def _uses_breakable_cudagraph_by_default(self) -> bool:
@@ -2703,7 +2714,7 @@ class VllmConfig:
             self.compilation_config.debug_dump_path = env_path
 
         self._verify_kv_transfer_compat()
-        if self.use_cumem_cudagraph_pool:
+        if self.use_cumem_cudagraph_pool and current_platform.is_cuda_alike():
             # NCCL graph registration pins the offloaded pool; workers inherit this.
             value = os.environ.setdefault("NCCL_GRAPH_REGISTER", "0")
             if value != "0":
