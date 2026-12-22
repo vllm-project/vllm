@@ -573,9 +573,12 @@ class AkrFusedEp:
             routed.w13_weight, qc.w1_scale, routed.w2_weight, qc.w2_scale
         )
         max_tokens = int(getattr(mod, "MAX_TOKENS", 1024))
-        norm_scale = ep.all_gather(
-            routed.expert_output_norm_scale.data.contiguous(), dim=0
-        ).contiguous()
+        # Over the CPU group: a first device collective on the EP group would
+        # create a communicator that keeps its device memory.
+        rows = routed.expert_output_norm_scale.data.contiguous().cpu()
+        gathered = [torch.empty_like(rows) for _ in range(ep.world_size)]
+        torch.distributed.all_gather(gathered, rows, group=ep.cpu_group)
+        norm_scale = torch.cat(gathered).to(dev)
         if first:
             rt.warm_up(weights, fp8_return=False)
             logger.info_once(
