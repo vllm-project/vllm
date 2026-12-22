@@ -53,6 +53,7 @@ from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
 from .ops.moe import ROUTES as moe_routes
 from .ops.norm import AllReduceBoundary, residual_norm
+from .ops.sequence_parallel import sp_gather_rows
 from .ops.ulysses_exchange import UlyssesExchange
 
 logger = init_logger(__name__)
@@ -561,7 +562,12 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
+        sample_rows: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
+        """With `sample_rows`, a step on the Ulysses peer pull gathers only what
+        the runner reads: the final states are valid in those rows alone, and
+        each aux state is the current rank's `sp_shard` rows
+        (`akr_spec.ShardedContext`)."""
         num_tokens = positions.shape[-1]
         if inputs_embeds is None and self.vocab_table is not None:
             from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import (
@@ -585,12 +591,16 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
         if sequence_parallel:
             residual = sp_shard(residual)
             hidden_states = sp_shard(hidden_states)
+        if not sequence_parallel or not self.layers[0].attention.exchange_for(
+            num_tokens
+        ):
+            sample_rows = None
         aux_hidden_states: list[torch.Tensor] = []
         hidden = self.config.hidden_size
         for layer_id, layer in enumerate(self.layers):
             # The aux state of layer i is the output of layer i - 1.
             if layer_id in self.aux_hidden_state_layers:
-                if sequence_parallel:
+                if sequence_parallel and sample_rows is None:
                     aux = sp_all_gather(residual.to(self.dtype))[:num_tokens]
                     if aux_rows is not None:
                         j = len(aux_hidden_states)
@@ -601,7 +611,8 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 else:
                     # amd_kernels route `ergo_aux_staging`
                     j = len(aux_hidden_states)
-                    aux = aux_rows[:, j * hidden : (j + 1) * hidden]
+                    rows = residual.shape[0]
+                    aux = aux_rows[:rows, j * hidden : (j + 1) * hidden]
                     aux_hidden_states.append(store_aux_hidden_state(residual, aux))
             last = layer_id + 1 == len(self.layers)
             next_norm = self.norm if last else self.layers[layer_id + 1].attention_norm
@@ -614,7 +625,9 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 out_rows if last and not sequence_parallel else None,
                 step,
             )
-        if sequence_parallel:
+        if sample_rows is not None:
+            hidden_states = sp_gather_rows(hidden_states, sample_rows, num_tokens)
+        elif sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:num_tokens]
             if out_rows is not None:
                 hidden_states = out_rows.copy_(hidden_states)
@@ -718,8 +731,9 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        sample_rows: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
-        return self.model(input_ids, positions, inputs_embeds)
+        return self.model(input_ids, positions, inputs_embeds, sample_rows)
 
     def get_model_state_cls(self):
         # the DSpark drafter routes' warm-up and health check (see akr_spec)

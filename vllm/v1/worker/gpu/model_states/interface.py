@@ -288,6 +288,19 @@ class ModelState(ABC):
         the speculator."""
         return False
 
+    def store_draft_context(
+        self,
+        aux_hidden_states: list[torch.Tensor] | None,
+        positions: torch.Tensor,
+        slot_mappings: torch.Tensor | None,
+    ) -> bool:
+        """Store the DFlash draft's context K/V of a target step whose aux hidden
+        states only this model state can read (e.g. a TP rank's token shard).
+        `slot_mappings`: a row per KV cache group of the draft, None on a dummy
+        run, which stores nothing. False, with nothing done, to leave it to the
+        speculator."""
+        return False
+
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
         """Wrap or replace the default sampler.
 

@@ -375,6 +375,15 @@ class AmdKernelsConfig:
     the layer's weight into a shared scratch before the stock GEMM; the
     `--monokernel` decode kernel reads the packed layout."""
 
+    ergo_draft_context_full_weights: bool = False
+    """Ergo with `ulysses_prefill` and a DSpark draft: keep the draft's full
+    context projection (`fc`) and context K/V weights on every rank (+0.78 GiB
+    per GPU at TP8), so that each rank projects its own rows of a prefill step
+    and the Ulysses exchange hands out the draft's context K/V, in place of
+    all-gathers of the target's hidden states. Ignored, with a warning, where the
+    Ulysses exchanges do not run on the peer pull or the draft's weights do not
+    fit them."""
+
     ergo_ffn_packed_weights: bool = False
     """Ergo routes `shared_ffn` / `dense_ffn`: a copy of the shared-expert and
     layer-0 dense FFN weights in the decode ReLU² MLP kernel's layout (the

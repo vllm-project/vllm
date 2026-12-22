@@ -4,9 +4,11 @@
 the per-expert RMSNorm hook, score prompts like its BF16 Triton experts on the
 same expert weights."""
 
+import json
 import os
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 import ray
@@ -14,6 +16,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from tests.models.ergo.test_mega_moe import (
+    CONFIG,
     ENGINE_ARGS,
     MEAN_GAP,
     SAMPLING_PARAMS,
@@ -23,6 +26,7 @@ from tests.models.ergo.test_mega_moe import (
     _spawned_multi_gpu_test,
     _write_checkpoint,
 )
+from tests.models.utils import check_logprobs_close
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
 from tests.utils import multi_gpu_marks, multi_process_parallel
 from vllm.inputs import TokensPrompt
@@ -564,6 +568,200 @@ def test_ulysses_normed_pull_matches_float64(monkeypatch, tp_size: int):
     multi_process_parallel(monkeypatch, tp_size, 1, _ulysses_normed_pull_rank)
 
 
+# One layer whose context K/V columns a rank at TP2 (K and V of one 128-wide head)
+# are as many as the tiny target's QKV columns.
+_DRAFT_CONFIG: dict[str, Any] = {
+    "architectures": ["DSparkDraftModel"],
+    "model_type": "qwen3",
+    "hidden_size": CONFIG["hidden_size"],
+    "intermediate_size": 512,
+    "num_hidden_layers": 1,
+    "layer_types": ["sliding_attention"],
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "head_dim": 128,
+    "hidden_act": "silu",
+    "sliding_window": 32768,
+    "use_sliding_window": True,
+    "max_window_layers": 1,
+    "max_position_embeddings": 32768,
+    "rms_norm_eps": 1e-6,
+    "rope_theta": 10000.0,
+    "vocab_size": CONFIG["vocab_size"],
+    "draft_vocab_size": CONFIG["vocab_size"],
+    "tie_word_embeddings": False,
+    "dtype": "bfloat16",
+    "block_size": 3,
+    "markov_rank": 16,
+    "markov_head_type": "vanilla",
+    "num_target_layers": CONFIG["num_hidden_layers"],
+    "dflash_config": {
+        "projector_type": "dspark",
+        "mask_token_id": 4,
+        "target_layer_ids": [0, 2],
+    },
+}
+
+
+def _write_draft_checkpoint(path: Path) -> None:
+    hidden, inner = _DRAFT_CONFIG["hidden_size"], _DRAFT_CONFIG["intermediate_size"]
+    vocab, rank = _DRAFT_CONFIG["vocab_size"], _DRAFT_CONFIG["markov_rank"]
+    shapes = {
+        "fc.weight": (hidden, 2 * hidden),
+        "hidden_norm.weight": (hidden,),
+        "norm.weight": (hidden,),
+        "markov_head.markov_w1.weight": (vocab, rank),
+        "markov_head.markov_w2.weight": (vocab, rank),
+        "layers.0.input_layernorm.weight": (hidden,),
+        "layers.0.post_attention_layernorm.weight": (hidden,),
+        "layers.0.self_attn.q_norm.weight": (128,),
+        "layers.0.self_attn.k_norm.weight": (128,),
+        "layers.0.mlp.down_proj.weight": (hidden, inner),
+        "layers.0.mlp.gate_proj.weight": (inner, hidden),
+        "layers.0.mlp.up_proj.weight": (inner, hidden),
+    }
+    for proj in "qkvo":
+        shapes[f"layers.0.self_attn.{proj}_proj.weight"] = (256, hidden)
+    g = torch.Generator().manual_seed(2)
+    state = {
+        name: (torch.randn(shape, generator=g) * shape[-1] ** -0.5).bfloat16()
+        if len(shape) == 2
+        else (1 + 0.1 * torch.randn(shape, generator=g)).bfloat16()
+        for name, shape in shapes.items()
+    }
+    path.mkdir()
+    (path / "config.json").write_text(json.dumps(_DRAFT_CONFIG))
+    save_file(state, str(path / "model.safetensors"))
+
+
+_context_stores = 0
+
+
+def _count_context_stores(worker) -> None:
+    """Counts the steps whose draft context K/V come from the token shards."""
+    from vllm.models.ergo.amd.akr_spec import ShardedContext
+
+    store = ShardedContext.store
+
+    def counted(self, *args) -> None:
+        global _context_stores
+        _context_stores += 1
+        store(self, *args)
+
+    ShardedContext.store = counted
+
+
+def _reload_refills_context_weights(worker) -> bool:
+    """Double the draft's context weights and finish as a weight update does;
+    whether the full copies hold the doubled weights of every rank."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
+
+    draft = worker.model_runner.get_draft_model()
+    context = draft.sharded_context
+    before = [context.fc.clone(), context.kv.clone()]
+    for linear in (draft.model.fc, draft.model.layers[0].self_attn.qkv_proj):
+        linear.weight.data.mul_(2)
+    with set_current_vllm_config(worker.vllm_config):
+        finalize_model_weights(draft)
+    held = [context.fc, context.kv]
+    return all(torch.equal(new, 2 * old) for new, old in zip(held, before))
+
+
+def _save_draft_kv(worker, path: str) -> int:
+    """Saves this rank's draft KV cache; the number of steps counted."""
+    from vllm.distributed import get_tensor_model_parallel_rank
+
+    (layer,) = worker.model_runner.get_draft_model().model.layers
+    kv_cache = layer.self_attn.attn.kv_cache.float().cpu()
+    torch.save(kv_cache, f"{path}.{get_tensor_model_parallel_rank()}")
+    return _context_stores
+
+
+@gfx950_only
+@_spawned_multi_gpu_test(num_gpus=2)
+def test_draft_context_from_token_shards_matches_gather(
+    vllm_runner, tmp_path: Path, monkeypatch
+):
+    """With `ergo_draft_context_full_weights` the draft's KV cache, the decoded
+    tokens and the prompt logprobs are those of all-gathered aux states: over a
+    chunk alone, chunks beside decoding requests, padding rows, and a request
+    with prompt logprobs beside others. A weight reload refills its weights."""
+    pytest.importorskip("amd_kernels")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
+    # Steps past the captured sizes shard and run Ulysses attention.
+    graph_tokens = 16
+    monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", str(graph_tokens + 1))
+    prompts = [
+        TokensPrompt(prompt_token_ids=p) for p in _write_mxfp4_grid_checkpoint(tmp_path)
+    ]
+    _write_draft_checkpoint(tmp_path / "draft")
+    greedy = SamplingParams(max_tokens=4, temperature=0.0, logprobs=5, detokenize=False)
+    args = {k: v for k, v in ENGINE_ARGS.items() if "quantization" not in k}
+    decoded, logprobs, stores = {}, {}, {}
+    for full_weights in (False, True):
+        with vllm_runner(
+            str(tmp_path),
+            tensor_parallel_size=2,
+            enable_expert_parallel=True,
+            moe_backend="aiter",
+            quantization="online",
+            quantization_config={"moe": {"weight": "mxfp4", "activation": None}},
+            additional_config={"ulysses_prefill": "full"},
+            kernel_config={
+                "amd_kernels": {"ergo_draft_context_full_weights": full_weights}
+            },
+            speculative_config={
+                "method": "dspark",
+                "model": str(tmp_path / "draft"),
+                "num_speculative_tokens": 3,
+            },
+            compilation_config={"cudagraph_capture_sizes": [4, 8, graph_tokens]},
+            max_num_seqs=4,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=64,
+            kv_cache_memory_bytes=64 * 2**20,
+            **args,
+        ) as llm:
+            llm.llm.apply_model(
+                partial(_set_ulysses_min_tokens, min_tokens=graph_tokens + 1)
+            )
+            llm.llm.collective_rpc(_count_context_stores)
+            # Alone, the longest prompt takes two chunks; together, its second
+            # chunk runs beside the other requests' decode steps.
+            outs = llm.llm.generate(prompts[-1:], greedy)
+            outs += llm.llm.generate(prompts, greedy)
+            save = partial(_save_draft_kv, path=str(tmp_path / f"kv_{full_weights}"))
+            stores[full_weights] = llm.llm.collective_rpc(save)
+            mixed = [greedy, greedy, SAMPLING_PARAMS, greedy]
+            scored = llm.llm.generate(prompts, mixed)
+            logprobs[full_weights] = _prompt_logprobs(scored[2:3])
+            decoded[full_weights] = [
+                (list(o.outputs[0].token_ids), o.outputs[0].text, o.outputs[0].logprobs)
+                for o in outs + scored[:2] + scored[3:]
+            ]
+            if full_weights:
+                assert all(llm.llm.collective_rpc(_reload_refills_context_weights))
+    # The first chunk alone, then both steps of the prompts run together.
+    assert stores[False] == [0, 0] and min(stores[True]) >= 3, stores
+    check_logprobs_close(
+        outputs_0_lst=decoded[False],
+        outputs_1_lst=decoded[True],
+        name_0="gathered",
+        name_1="shards",
+    )
+    _assert_close(logprobs[False], logprobs[True])
+    for rank in range(2):
+        gathered, shards = (
+            torch.load(tmp_path / f"kv_{full_weights}.{rank}")
+            for full_weights in (False, True)
+        )
+        assert gathered.norm() > 0
+        assert (shards - gathered).norm() < 0.02 * gathered.norm()
+
+
 @gfx950_only
 @pytest.mark.parametrize("num_rows", [64, 333])
 @override_parallel_groups(SingleRankGroup())
@@ -742,8 +940,6 @@ def test_fused_ep_prefill_matches_staged(
     EP and the replicated shared expert (BF16, or gathered from an online-MXFP8
     shared expert) scores prompts as the staged path (all-gather, experts,
     reduce-scatter) does."""
-    import json
-
     from tests.models.ergo.amd import mono_reference as M
 
     monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
