@@ -9,6 +9,7 @@ from transformers import BertConfig
 
 from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
+from vllm.entrypoints.pooling.factories import init_pooling_io_processors
 from vllm.inputs import PromptType
 from vllm.outputs import PoolingRequestOutput
 from vllm.plugins.io_processors import get_io_processor, has_io_processor
@@ -102,6 +103,28 @@ def test_hf_config_does_not_select_io_processor(
         assert not has_io_processor(config)
         assert get_io_processor(config, renderer) is None
         discover.assert_not_called()
+
+
+def test_hf_config_does_not_register_plugin_task(make_config_and_renderer):
+    config, renderer = make_config_and_renderer()
+
+    processors = init_pooling_io_processors(("classify",), config, renderer, None)
+
+    assert processors.keys() == {"classify"}
+
+
+def test_llm_ignores_hf_config_plugin(vllm_runner):
+    with (
+        vllm_runner(
+            "cross-encoder/ms-marco-TinyBERT-L-2-v2",
+            runner="pooling",
+            hf_overrides={"io_processor_plugin": "missing_plugin"},
+            max_model_len=64,
+            enforce_eager=True,
+        ) as runner,
+        pytest.raises(ValueError, match="No IOProcessor plugin installed"),
+    ):
+        runner.llm.encode("hello", pooling_task="plugin")
 
 
 @pytest.mark.parametrize(
