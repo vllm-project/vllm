@@ -46,3 +46,13 @@ def test_gpt2_attention_rejects_zero_attention_heads(dist_init):
     config = GPT2Config(n_embd=64, n_head=0)
     with pytest.raises(ValueError, match="num_attention_heads must be positive"):
         GPT2Attention(config)
+
+
+def test_llm_rejects_zero_attention_heads_before_loading_weights(tmp_path):
+    from vllm import LLM
+
+    (tmp_path / "config.json").write_text(
+        '{"model_type": "kimi_linear", "num_attention_heads": 0}'
+    )
+    with pytest.raises(ValueError, match="num_attention_heads must be positive"):
+        LLM(model=str(tmp_path), skip_tokenizer_init=True, enforce_eager=True)
