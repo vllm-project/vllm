@@ -21,7 +21,11 @@ import torch
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
     TensorSpec,
 )
-from vllm.distributed.mooncake_store import MooncakeStoreConfig, setup_mooncake_store
+from vllm.distributed.mooncake_store import (
+    MooncakeStoreConfig,
+    _device_name_for_current_gpu,
+    setup_mooncake_store,
+)
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.network_utils import get_ip
@@ -132,7 +136,22 @@ def create_mooncake_embedding_store_client(
     store = client.store
     local_ip = get_ip()
     local_hostname = rdma_utils.get_requester_local_hostname(local_ip)
-    setup_mooncake_store(store, config, local_hostname)
+    if config.mode == "embedded" and config.enable_offload:
+        result = store.setup(
+            local_hostname,
+            config.metadata_server,
+            config.global_segment_size,
+            config.local_buffer_size,
+            config.protocol,
+            _device_name_for_current_gpu(config),
+            config.master_server_address,
+            enable_ssd_offload=True,
+            tenant_id=config.tenant_id,
+        )
+        if result != 0:
+            raise RuntimeError("Initialize embedding Mooncake Store failed.")
+    else:
+        setup_mooncake_store(store, config, local_hostname)
 
     logger.info(
         "Initialized embedding Mooncake store mode=%s global_segment_size=%d "

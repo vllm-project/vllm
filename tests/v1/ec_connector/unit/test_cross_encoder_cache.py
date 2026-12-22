@@ -83,6 +83,61 @@ class MemoryStore:
         return results
 
 
+@pytest.mark.parametrize("mode", ["embedded", "standalone-store"])
+@pytest.mark.parametrize("offload", [False, True])
+def test_embedding_ssd_setup_is_local_to_ec(monkeypatch, mode, offload):
+    """EC retains SSD setup without changing the shared KV setup helper."""
+    import sys
+    from types import ModuleType
+
+    from vllm.distributed.mooncake_store import (
+        MooncakeStoreConfig,
+        setup_mooncake_store,
+    )
+
+    class NativeStore(MemoryStore):
+        def setup(self, *args, **kwargs):
+            self.setup_kwargs = kwargs
+            return 0
+
+    class ReplicateConfig:
+        pass
+
+    class ObjectDataType:
+        TENSOR = 1
+
+    native = NativeStore()
+    binding = ModuleType("mooncake.store")
+    binding.MooncakeDistributedStore = lambda: native
+    binding.ReplicateConfig = ReplicateConfig
+    binding.ObjectDataType = ObjectDataType
+    monkeypatch.setitem(sys.modules, "mooncake.store", binding)
+    config = MooncakeStoreConfig(
+        metadata_server="metadata",
+        master_server_address="master:50051",
+        protocol="tcp",
+        device_name="",
+        mode=mode,
+        enable_offload=offload,
+        tenant_id="ec-test",
+        global_segment_size=1024 if mode == "embedded" else 0,
+    )
+    monkeypatch.setattr(MooncakeStoreConfig, "load_from_config", lambda: config)
+    monkeypatch.setattr(store_client, "get_ip", lambda: "127.0.0.1")
+    client = store_client.create_mooncake_embedding_store_client()
+    try:
+        assert native.setup_kwargs.get("enable_ssd_offload", False) == (
+            mode == "embedded" and offload
+        )
+        assert native.setup_kwargs["tenant_id"] == "ec-test"
+        kv_native = NativeStore()
+        setup_mooncake_store(kv_native, config, "127.0.0.1")
+        assert "enable_ssd_offload" not in kv_native.setup_kwargs
+        assert kv_native.setup_kwargs["tenant_id"] == "ec-test"
+    finally:
+        client.close()
+
+
 @pytest.fixture
 def backend(request):
     instance = store_backend.MooncakeEmbeddingStoreBackend(
