@@ -3,14 +3,15 @@
 """All projections of a sparse MQA layer for a few decode rows, with their input
 quantization and what follows them, in one launch.
 
-`out = x @ W.T` for row-major MXFP8 weights with block-32 scales. Output columns come
-in groups of 128. Group `g`'s K is split over `split` CTAs, and two groups form a
-cluster. A CTA loads its [128, K / split] weights into registers before the PDL wait,
-so that the HBM read overlaps the previous kernel. After the wait it quantizes its own
-K slice of `x` into shared memory, multiplies on mma.sync (32 values of K each) and
-leaves FP32 partial sums in shared memory. CTA `t % split` of the group adds the
-partials of row `t` over DSMEM in K order, rounds to BF16 as the stock GEMMs do, and
-runs the group's epilogue on all 128 columns.
+`out = x @ W.T` for row-major weights: MXFP8 with block-32 scales, or BF16. Output
+columns come in groups of 128. Group `g`'s K is split over `split` CTAs, and two
+groups form a cluster. Before the PDL wait, so that the HBM read overlaps the previous
+kernel, a CTA loads its [128, K / split] MXFP8 weights into registers; of BF16 weights,
+twice the bytes, it loads one half and prefetches the other into L2. After the wait it
+copies its own K slice of `x` to shared memory, quantized for MXFP8, multiplies on
+mma.sync (32 bytes of a weight row each) and leaves FP32 partial sums in shared memory.
+CTA `t % split` of the group adds the partials of row `t` over DSMEM in K order,
+rounds to BF16 as the stock GEMMs do, and runs the group's epilogue on all 128 columns.
 
 The epilogues compute everything the layer derives from its normed input:
 
@@ -107,6 +108,11 @@ def _weight_words(address, count):
 
 
 @asm()
+def _prefetch(address):
+    return "prefetch.global.L2::evict_last [$0];", "l,~{memory}", (Int64(address),)
+
+
+@asm()
 def _store_bf16(address, value):
     """The upper half of an FP32 that holds a BF16 value."""
     code = "{ .reg .b16 l,h; mov.b32 {l,h},$1; st.global.b16 [$0],h; }"
@@ -176,20 +182,27 @@ def _warp_sum(value):
 class _AttentionFront:
     """See the module docstring. `groups`: the (q, indexer head) group counts."""
 
-    def __init__(self, k: int, split: int, groups: tuple[int, int]):
-        self.k, self.split, self.groups = k, split, groups
+    def __init__(self, k: int, split: int, groups: tuple[int, int], mx: bool):
+        self.k, self.split, self.groups, self.mx = k, split, groups, mx
         self.cluster = 2 * split
         self.slice = k // split
-        # A warp's bytes of K. The BF16 indexer key has half the K a CTA.
+        self.width = 1 if mx else 2  # bytes of a weight and of an activation
+        # A warp holds the weights of `window` bytes of K at a time. The BF16 indexer
+        # key has half the K a CTA: always one window.
         self.window = self.slice // HALVES
         self.steps = self.window // 32
-        assert self.window % 32 == 0 and k % split == 0 and k % CHUNK == 0
+        self.load = 2 if mx else 4  # weight words a lane loads at once
+        assert self.window % (16 * self.load) == 0
+        assert k % split == 0 and k % CHUNK == 0
         self.scale_words = (self.steps + 3) // 4  # of one weight row
-        self.blocks = self.slice // BLOCK
+        self.xq_row = self.slice * self.width
         self.stats = k // CHUNK  # LayerNorm partials of a row
-        self.smem = MAX_ROWS * (self.slice + self.blocks * 4 + HALVES * GROUP * 4)
+        self.smem = MAX_ROWS * (self.xq_row + HALVES * GROUP * 4)
         # LayerNorm partials, and the head weight's partial a warp and a CTA.
         self.smem += MAX_ROWS * (self.stats * 8 + (WARPS + 1) * 4)
+        if mx:
+            self.blocks = self.slice // BLOCK
+            self.smem += MAX_ROWS * self.blocks * 4
 
     @cute.jit
     def __call__(
@@ -209,11 +222,13 @@ class _AttentionFront:
         array = lambda n: Uint32(
             smem.allocate_array(Uint32, n, byte_alignment=16).toint()
         )
-        xq = array(MAX_ROWS * self.slice // 4)
+        xq = array(MAX_ROWS * self.xq_row // 4)
         partial = array(HALVES * MAX_ROWS * GROUP)
         stats = array(MAX_ROWS * self.stats * 2)
         head_sum = array((WARPS + 1) * MAX_ROWS)
-        x_scale = array(MAX_ROWS * self.blocks)
+        x_scale = Uint32(0)
+        if cutlass.const_expr(self.mx):
+            x_scale = array(MAX_ROWS * self.blocks)
 
         tid, _, _ = cute.arch.thread_idx()
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
@@ -237,25 +252,32 @@ class _AttentionFront:
         head = group - (nq + 4)
         is_query = Int32((is_key == 0) & (head >= 0))
         base, first_row = a["w"], Int64(group) * GROUP
-        k0, stride = Int64(piece * self.slice), Int64(self.k)
+        k0, stride = Int64(piece * self.xq_row), Int64(self.k * self.width)
         if is_query != 0:
             base, first_row = a["wq"], Int64(head) * GROUP
         if is_key != 0:
             base, first_row = a["wk"], Int64(0)
             k0, stride = Int64(rank * self.slice), Int64(self.k * 2)
         row = first_row + tile * 16 + g
-        source = base + row * stride + k0 + half * self.window
-        self.load_weights(weights, source + q * 8, stride)
-        if is_key == 0:
-            scales = a["ws"]
-            if is_query != 0:
-                scales = a["wq_scale"]
+        source = base + row * stride + k0 + half * self.half_bytes(is_key)
+        self.load_weights(weights, source + q * self.load * 4, stride)
+        if cutlass.const_expr(self.mx):
+            if is_key == 0:
+                scales = a["ws"]
+                if is_query != 0:
+                    scales = a["wq_scale"]
+                for h in cutlass.range_constexpr(2):
+                    at = (row + h * 8) * self.cluster + piece * HALVES + half
+                    for i in cutlass.range_constexpr(self.scale_words):
+                        w_scale[h * self.scale_words + i] = load_words(
+                            scales + (at * self.scale_words + i) * 4, count=1
+                        )[0]
+        elif is_key == 0:
             for h in cutlass.range_constexpr(2):
-                at = (row + h * 8) * self.cluster + piece * HALVES + half
-                for i in cutlass.range_constexpr(self.scale_words):
-                    w_scale[h * self.scale_words + i] = load_words(
-                        scales + (at * self.scale_words + i) * 4, count=1
-                    )[0]
+                lines: cutlass.Constexpr = -(-self.window // 128)
+                for i in cutlass.range_constexpr(lines):
+                    if i % 4 == q:
+                        _prefetch(source + h * 8 * stride + self.window + i * 128)
         if is_query != 0:
             at = Int64(GROUP + head) * self.k + piece * self.slice
             for i in cutlass.range_constexpr(head_words):
@@ -278,16 +300,18 @@ class _AttentionFront:
                 head_sum, rows, tid, warp, lane,
             )  # fmt: skip
             cute.arch.sync_threads()
-        if is_key == 0:
+        if (is_key == 0) & (Int32(self.mx) | is_query):
             self.quantize(a, xq, x_scale, stats, is_query, piece, rows, warp, lane)
         else:
-            at, chunks = a["x"] + Int64(rank * self.slice), self.slice // 16
+            at, chunks = a["x"] + Int64(piece * self.slice) * 2, self.slice // 8
+            if is_key != 0:
+                at, chunks = a["x"] + Int64(rank * self.slice), self.slice // 16
             for i in cutlass.range(tid, rows * chunks, THREADS):
                 t, c = i // chunks, i % chunks
                 got = load_words(
                     at + Int64(t) * self.k * 2 + c * 16, count=4, mutable=True
                 )
-                store_words(xq + t * self.slice + c * 16, got, shared=True)
+                store_words(xq + t * self.xq_row + c * 16, got, shared=True)
         if (is_query != 0) & (tid < rows):
             total = Float32(0.0)
             for w in cutlass.range_constexpr(WARPS):
@@ -296,17 +320,24 @@ class _AttentionFront:
         cute.arch.sync_threads()
 
         tiles = (rows + 7) // 8
-        xq = xq + half * self.window + q * 8
+        xq = xq + half * self.half_bytes(is_key) + q * self.load * 4
         for n in cutlass.range(tiles):
             if is_key == 0:
                 self.multiply(
                     weights, w_scale, xq, x_scale, partial, rows, n, tile, half, g, q,
-                    True,
+                    self.mx,
                 )  # fmt: skip
             else:
                 self.multiply(
                     weights, w_scale, xq, x_scale, partial, rows, n, tile, half, g, q,
                     False,
+                )  # fmt: skip
+        if (is_key == 0) & Int32(not self.mx):
+            self.load_weights(weights, source + self.window + q * self.load * 4, stride)
+            for n in cutlass.range(tiles):
+                self.multiply(
+                    weights, w_scale, xq + self.window, x_scale, partial, rows, n,
+                    tile, half, g, q, False, add=True,
                 )  # fmt: skip
         cute.arch.cluster_wait()  # every peer has started: its DSMEM is mapped
         cute.arch.cluster_arrive()
@@ -331,14 +362,20 @@ class _AttentionFront:
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
 
+    def half_bytes(self, is_key):
+        """Bytes of a CTA's K slice that a warp multiplies."""
+        if self.mx:
+            return self.window
+        return Int32(self.window) * (2 - is_key)
+
     def load_weights(self, weights, source, stride):
-        """The four lanes of a row split every 32 bytes, and read the activations in
-        the same K order."""
+        """One window. The four lanes of a row split every `16 * load` bytes, and read
+        the activations in the same K order."""
         for h in range(2):
-            for i in range(self.steps):
-                got = _weight_words(source + h * 8 * stride + i * 32, 2)
-                for j in range(2):
-                    weights[(i * 2 + j) * 2 + h] = got[j]
+            for i in range(0, self.steps * 2, self.load):
+                got = _weight_words(source + h * 8 * stride + i * 16, self.load)
+                for j in range(self.load):
+                    weights[(i + j) * 2 + h] = got[j]
 
     @cute.jit
     def row_stats(self, x, stats, rows, warp, lane):
@@ -379,8 +416,8 @@ class _AttentionFront:
 
     @cute.jit
     def quantize(self, a, xq, x_scale, stats, is_query, piece, rows, warp, lane):
-        """This CTA's K slice of every row (of its LayerNorm for the indexer query)
-        in MXFP8: a lane pair quantizes one block."""
+        """This CTA's K slice of every row (of its LayerNorm for the indexer query),
+        in MXFP8 for such weights: a lane pair quantizes one block."""
         chunks: cutlass.Constexpr = (self.slice + CHUNK - 1) // CHUNK
         for i in cutlass.range(warp, rows * chunks, WARPS):
             t = i // chunks
@@ -408,28 +445,37 @@ class _AttentionFront:
                     values[v] = _round_bf16(
                         (values[v] - mean) * rstd * gamma[v] + beta[v]
                     )
-            at = xq + t * self.slice + k
-            amax = Float32(0.0)
-            for v in cutlass.range_constexpr(16):
-                amax = cute.arch.fmax(amax, abs(values[v]))
-            amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, 1))
-            scale, inverse = _mx_scale(amax)
-            words = tuple(
-                _pack4([values[4 * w + v] for v in range(4)], inverse) for w in range(4)
-            )
-            if inside != 0:
-                store_words(at, words, shared=True)
-                if lane % 2 == 0:
-                    _store_shared_f32(
-                        x_scale + (t * self.blocks + k // BLOCK) * 4, scale
-                    )
+            at = xq + (t * self.slice + k) * self.width
+            if cutlass.const_expr(self.mx):
+                amax = Float32(0.0)
+                for v in cutlass.range_constexpr(16):
+                    amax = cute.arch.fmax(amax, abs(values[v]))
+                amax = cute.arch.fmax(amax, cute.arch.shuffle_sync_bfly(amax, 1))
+                scale, inverse = _mx_scale(amax)
+                words = tuple(
+                    _pack4([values[4 * w + v] for v in range(4)], inverse)
+                    for w in range(4)
+                )
+                if inside != 0:
+                    store_words(at, words, shared=True)
+                    if lane % 2 == 0:
+                        _store_shared_f32(
+                            x_scale + (t * self.blocks + k // BLOCK) * 4, scale
+                        )
+            elif inside != 0:
+                words = tuple(
+                    bf16x2(values[2 * w], values[2 * w + 1]) for w in range(8)
+                )
+                store_words(at, words[:4], shared=True)
+                store_words(at + 16, words[4:], shared=True)
 
     def multiply(
-        self, weights, w_scale, xq, x_scale, partial, rows, n, tile, half, g, q, mx
+        self, weights, w_scale, xq, x_scale, partial, rows, n, tile, half, g, q, mx,
+        add=False,
     ):  # fmt: skip
-        """Row tile `tile` x half of K against activation rows 8n .. 8n + 7."""
+        """Row tile `tile` x one window of K against activation rows 8n .. 8n + 7."""
         column = cutlass.min(n * 8 + g, rows - 1)
-        source = xq + column * self.slice
+        source = xq + column * self.xq_row
         if mx:
             pair = [cutlass.min(n * 8 + 2 * q + c, rows - 1) for c in range(2)]
             scales = [
@@ -438,7 +484,10 @@ class _AttentionFront:
             ]
         total = (Float32(0.0),) * 4
         for step in range(self.steps):
-            b = load_words(source + step * 32, count=2, shared=True)
+            i = step * 2 % self.load
+            if i == 0:
+                words = load_words(source + step * 32, count=self.load, shared=True)
+            b = words[i : i + 2]
             a = tuple(weights[step * 4 + i] for i in range(4))
             if not mx:
                 total = mma(a, b, total, bf16=True)
@@ -451,15 +500,18 @@ class _AttentionFront:
                 exponent = (word >> (step % 4 * 8)) & 0xFF
                 products += [bits_float(exponent << 23) * xs[c] for c in range(2)]
             total = tuple(t + v * p for t, v, p in zip(total, acc, products))
-        self.store_partial(partial, total, n, tile, half, g, q)
+        self.store_partial(partial, total, n, tile, half, g, q, add)
 
-    def store_partial(self, partial, total, n, tile, half, g, q):
-        """FP32, `partial[half, row, column]`."""
+    def store_partial(self, partial, total, n, tile, half, g, q, add):
+        """FP32, `partial[half, row, column]`; `add`: to what is there."""
         for h in range(2):
             for c in range(2):
                 t = n * 8 + 2 * q + c
                 at = (half * MAX_ROWS + t) * GROUP + tile * 16 + h * 8 + g
-                _store_shared_f32(partial + at * 4, total[h * 2 + c])
+                value = total[h * 2 + c]
+                if add:
+                    value = value + _shared_f32(partial + at * 4)[0]
+                _store_shared_f32(partial + at * 4, value)
 
     def collect(self, partial, first, pieces, t, lane):
         """The lane's four columns of row `t`, summed over the K pieces."""
@@ -576,17 +628,17 @@ def _arguments(values):
 
 
 @cache
-def _compiled(device: int, k: int, split: int, groups: tuple[int, int]):
+def _compiled(device: int, k: int, split: int, groups: tuple[int, int], mx: bool):
     """One kernel for every row count up to `MAX_ROWS`."""
     fake = _arguments(dict.fromkeys(ARGS, 1))
     with torch.accelerator.device_index(device):
         return cute.compile(
-            _AttentionFront(k, split, groups), fake, Int32(1), make_fake_stream()
+            _AttentionFront(k, split, groups, mx), fake, Int32(1), make_fake_stream()
         )
 
 
 def choose_split(k: int) -> int:
-    """CTAs a group: slices whose weights fit the registers."""
+    """CTAs a group: slices whose MXFP8 weights fit the registers."""
     return next(s for s in (1, 2, 3, 4) if k % s == 0 and k // s <= 1408)
 
 
@@ -608,20 +660,25 @@ def unswizzle_scale(scale: torch.Tensor, rows: int, k: int) -> torch.Tensor:
 
 
 class Weight:
-    """Row-major MXFP8 weight [rows, K] with this module's scale layout. The values stay
-    the stock layer's."""
+    """Row-major weight [rows, K]: BF16, or MXFP8 with this module's scale layout. The
+    values stay the stock layer's."""
 
-    def __init__(self, weight: torch.Tensor, scale: torch.Tensor):
-        assert weight.dtype == torch.float8_e4m3fn and weight.is_contiguous()
-        assert weight.shape[0] % GROUP == 0
+    def __init__(self, weight: torch.Tensor, scale: torch.Tensor | None = None):
+        self.mx = scale is not None
+        assert weight.dtype == (torch.float8_e4m3fn if self.mx else torch.bfloat16)
+        assert weight.is_contiguous() and weight.shape[0] % GROUP == 0
         self.rows, self.k = weight.shape
         self.split = choose_split(self.k)
-        self.weight, self.scale = weight, group_scales(scale, self.split)
+        self.weight = weight
+        self.scale = 0 if scale is None else group_scales(scale, self.split)
 
     @classmethod
     def of(cls, linear: torch.nn.Module) -> "Weight":
-        """The weight of a stock `flashinfer_cutedsl` layer."""
-        weight = linear.weight.data.t()
+        """The weight of a stock BF16 or `flashinfer_cutedsl` MXFP8 layer."""
+        weight = linear.weight.data
+        if weight.dtype == torch.bfloat16:
+            return cls(weight)
+        weight = weight.t()
         return cls(weight, unswizzle_scale(linear.weight_scale.data, *weight.shape))
 
 
@@ -638,7 +695,11 @@ class AttentionFront:
     ):  # fmt: skip
         self.heads = wq_b.rows // GROUP
         self.shape = (qkv.rows // GROUP - 4, self.heads)
-        assert qkv.k == wq_b.k == wk.shape[1] and wk.shape[0] == GROUP + self.heads
+        assert (
+            qkv.k == wq_b.k == wk.shape[1]
+            and qkv.mx == wq_b.mx
+            and wk.shape[0] == GROUP + self.heads
+        )
         assert wk.dtype == torch.bfloat16 and wk.is_contiguous()
         self.qkv = qkv
         self.static = dict(
@@ -653,7 +714,7 @@ class AttentionFront:
 
     def _kernel(self):
         w = self.qkv
-        return _compiled(w.weight.device.index, w.k, w.split, self.shape)
+        return _compiled(w.weight.device.index, w.k, w.split, self.shape, w.mx)
 
     def supports(self, rows: int) -> bool:
         return 1 <= rows <= MAX_ROWS

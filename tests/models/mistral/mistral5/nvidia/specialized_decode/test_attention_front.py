@@ -12,7 +12,9 @@ import torch.nn.functional as F
 from tests.models.mistral.mistral5.nvidia.specialized_decode import (
     test_mistral5_specialized_decode as executors,
 )
+from tests.utils import multi_gpu_marks
 from vllm.benchmarks.forward.capture import ForwardBench
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     mxfp8_e4m3_quantize,
@@ -52,17 +54,20 @@ class Outputs(NamedTuple):
 
 
 class Layer:
-    """MXFP8 weights at Nano's shape."""
+    """`mx`: MXFP8 weights at Nano's shape, else BF16 at that of a Flash TP4 rank."""
 
-    def __init__(self):
-        self.k, self.q_heads, self.index_heads = 3072, 16, 4
-        self.q_size, K = self.q_heads * 256, self.k
+    def __init__(self, mx: bool):
+        self.k, self.q_heads, self.index_heads = (3072, 16, 4) if mx else (5632, 8, 8)
+        self.mx, self.q_size = mx, self.q_heads * 256
+        K = self.k
         g = torch.Generator("cuda").manual_seed(0)
         randn = lambda *s: torch.randn(*s, device="cuda", generator=g)
 
         def weight(rows):
             blocks = torch.exp(randn(rows, K // 32, 1)).expand(-1, -1, 32)
             w = (0.02 * randn(rows, K) * blocks.reshape(rows, K)).bfloat16()
+            if not mx:
+                return w.double(), front.Weight(w)
             fp8, scale = mxfp8_e4m3_quantize(w)
             scale = scale.view(rows, -1).contiguous()
             return dequantize(fp8, scale), front.Weight(fp8.contiguous(), scale)
@@ -118,7 +123,7 @@ class Layer:
         return x.bfloat16(), slots, index_slots
 
     def linear_input(self, x):
-        return dequantize(*mxfp8_e4m3_quantize(x))
+        return dequantize(*mxfp8_e4m3_quantize(x)) if self.mx else x.double()
 
 
 def dequantize(fp8, scale):
@@ -126,9 +131,9 @@ def dequantize(fp8, scale):
     return fp8.double() * scale.repeat_interleave(32, -1)
 
 
-@pytest.fixture(scope="module")
-def layer():
-    return Layer()
+@pytest.fixture(scope="module", params=[True, False], ids=["mxfp8", "bf16"])
+def layer(request):
+    return Layer(request.param)
 
 
 def assert_product(got, x, w):
@@ -258,7 +263,7 @@ def test_graph_replay_is_bitwise_eager(layer):
             y = x
             for _ in range(8):
                 layer.run(y, slots, index_slots, out)
-                y = out.q[:rows].flatten(1)[:, : layer.k].clone()
+                y = out.q[:rows].flatten(1).repeat(1, 3)[:, : layer.k].clone()
 
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
@@ -327,6 +332,8 @@ class _StageBench(ForwardBench):
             got, query, *caches = run(lambda: stage(step, attn, read))
             want, stock_query, *stock_caches = run(lambda: stock(attn, padded, padded))
             hook.remove()
+            if attn.o_proj.reduce_results:
+                got = tensor_model_parallel_all_reduce(got)
             for a, b in (
                 (got[:live].double(), want[:live].double()),
                 (query, stock_query),
@@ -348,16 +355,21 @@ class _StageBench(ForwardBench):
         return output
 
 
-def test_stage_matches_stock_layer(tmp_path):
+@pytest.mark.parametrize(
+    ("model", "tp_size"),
+    [("nano", 1), pytest.param("flash", 4, marks=multi_gpu_marks(num_gpus=4))],
+)
+def test_stage_matches_stock_layer(tmp_path, model: str, tp_size: int):
     """The output and both caches, whose slot mappings differ."""
     torch.multiprocessing.spawn(
         executors.run_bench,
         args=(
-            1,
+            tp_size,
             get_open_port(),
-            executors.config_checkpoint(tmp_path, "nano"),
+            executors.config_checkpoint(tmp_path, model),
             _StageBench,
             {"attention": "1-64:fused"},
             1024,  # below the top-k, where ties in the zeroed index cache don't matter
         ),
+        nprocs=tp_size,
     )

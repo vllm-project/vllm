@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The sparse MQA stage with its DSA indexer, for MXFP8 linears."""
+"""The sparse MQA stage with its DSA indexer."""
 
 from typing import Any
 
@@ -16,12 +16,15 @@ class FusedAttention(stages.AttentionStage):
     sparse MQA and o_proj."""
 
     def supports(self, rows: int) -> bool:
-        return rows <= MAX_ROWS and all(
-            attn.indexer is not None
-            and attn.indexer.use_fused_fp8
-            and attn.attn.impl.is_fp8
-            and attn.qkv_proj.weight.dtype == torch.float8_e4m3fn
-            and attn.indexer.wq_b.weight.dtype == torch.float8_e4m3fn
+        if rows > MAX_ROWS or any(attn.indexer is None for attn in self.modules):
+            return False
+        dtypes = {
+            linear.weight.dtype
+            for attn in self.modules
+            for linear in (attn.qkv_proj, attn.indexer.wq_b)
+        }
+        return dtypes in ({torch.float8_e4m3fn}, {torch.bfloat16}) and all(
+            attn.indexer.use_fused_fp8 and attn.attn.impl.is_fp8
             for attn in self.modules
         )
 
