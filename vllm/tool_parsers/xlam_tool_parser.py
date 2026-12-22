@@ -29,6 +29,20 @@ from vllm.utils import random_uuid
 
 logger = init_logger(__name__)
 
+_JSON_CODE_BLOCK_RES = [
+    re.compile(r"```(?:json)?\s*([\s\S]*?)```"),
+    re.compile(r"\[TOOL_CALLS\]([\s\S]*?)(?=\n|$)"),
+    re.compile(r"<tool_call>([\s\S]*?)</tool_call>"),
+]
+_THINKING_TAG_RE = re.compile(r"</think>([\s\S]*)")
+_PARTIAL_CODE_BLOCK_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)(?:```|$)")
+_TOOL_NAME_RE = re.compile(r'"name"\s*:\s*"([^"]+)"')
+_PARTIAL_TOOL_NAME_RE = re.compile(r'"name"\s*:\s*"([^"]*)')
+_EMPTY_ARGS_RE = re.compile(r'"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*\{\s*\}')
+_ARGS_RE = re.compile(
+    r'"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*(\{(?:[^{}]|(?:\{[^{}]*\}))*\})'
+)
+
 
 class xLAMToolParser(ToolParser):
     def __init__(self, tokenizer: TokenizerLike, tools: list[Tool] | None = None):
@@ -46,14 +60,6 @@ class xLAMToolParser(ToolParser):
         # For backward compatibility with serving code
         self.prev_tool_call_arr = []
 
-        # Regex patterns for preprocessing
-        self.json_code_block_patterns = [
-            r"```(?:json)?\s*([\s\S]*?)```",
-            r"\[TOOL_CALLS\]([\s\S]*?)(?=\n|$)",
-            r"<tool_call>([\s\S]*?)</tool_call>",
-        ]
-        self.thinking_tag_pattern = r"</think>([\s\S]*)"
-
         # Define streaming state type to be initialized later
         self.streaming_state: dict[str, Any] = {
             "current_tool_index": -1,
@@ -70,7 +76,7 @@ class xLAMToolParser(ToolParser):
             Tuple of (content, potential_tool_calls_json)
         """
         # Check for thinking tag
-        thinking_match = re.search(self.thinking_tag_pattern, model_output)
+        thinking_match = _THINKING_TAG_RE.search(model_output)
         if thinking_match:
             content = model_output[: thinking_match.start() + len("</think>")].strip()
             thinking_content = thinking_match.group(1).strip()
@@ -81,8 +87,8 @@ class xLAMToolParser(ToolParser):
                 return content, thinking_content
             except json.JSONDecodeError:
                 # If can't parse as JSON, look for JSON code blocks
-                for json_pattern in self.json_code_block_patterns:
-                    json_matches = re.findall(json_pattern, thinking_content)
+                for json_re in _JSON_CODE_BLOCK_RES:
+                    json_matches = json_re.findall(thinking_content)
                     if json_matches:
                         for json_str in json_matches:
                             try:
@@ -92,31 +98,34 @@ class xLAMToolParser(ToolParser):
                                 continue
 
         # Check for JSON code blocks in the entire output
-        for json_pattern in self.json_code_block_patterns:
-            json_matches = re.findall(json_pattern, model_output)
+        for json_re in _JSON_CODE_BLOCK_RES:
+            json_matches = json_re.findall(model_output)
             if json_matches:
                 for json_str in json_matches:
                     try:
                         json.loads(json_str)
                         # Extract content by removing the JSON code block
-                        content = re.sub(json_pattern, "", model_output).strip()
+                        content = json_re.sub("", model_output).strip()
                         return content, json_str
                     except json.JSONDecodeError:
                         continue
 
         # If the entire output is a valid JSON array or looks like one, treat it as tool calls
-        if model_output.strip().startswith("["):
-            try:
-                json.loads(model_output)
-                return None, model_output
-            except json.JSONDecodeError:
-                # Even if it's not valid JSON yet, it might be a tool call in progress
-                if (
-                    "{" in model_output
-                    and "name" in model_output
-                    and "arguments" in model_output
-                ):
+        stripped = model_output.strip()
+        if stripped.startswith("["):
+            if stripped.endswith("]"):
+                try:
+                    json.loads(model_output)
                     return None, model_output
+                except json.JSONDecodeError:
+                    pass
+            # Even if it's not valid JSON yet, it might be a tool call in progress
+            if (
+                "{" in model_output
+                and "name" in model_output
+                and "arguments" in model_output
+            ):
+                return None, model_output
 
         # If no tool calls found, return the original output as content
         return model_output, None
@@ -267,8 +276,7 @@ class xLAMToolParser(ToolParser):
                     and self.current_tools_sent[0] is False
                 ):
                     # Extract the function name using regex
-                    name_pattern = r'"name"\s*:\s*"([^"]+)"'
-                    name_match = re.search(name_pattern, current_text)
+                    name_match = _TOOL_NAME_RE.search(current_text)
                     if name_match:
                         function_name = name_match.group(1)
 
@@ -312,9 +320,7 @@ class xLAMToolParser(ToolParser):
             # For JSON code blocks that aren't complete yet, try to extract the JSON content
             if not preprocessed_tool_calls and has_potential_json_block:
                 # Try to extract the JSON array from within the code block
-                json_match = re.search(
-                    r"```(?:json)?\s*([\s\S]*?)(?:```|$)", current_text
-                )
+                json_match = _PARTIAL_CODE_BLOCK_RE.search(current_text)
                 if json_match:
                     potential_json = json_match.group(1).strip()
                     # Use this as search text even if it's incomplete
@@ -324,16 +330,13 @@ class xLAMToolParser(ToolParser):
                         search_text = potential_json
 
             # Try to find complete tool names first
-            name_pattern = r'"name"\s*:\s*"([^"]+)"'
-            name_matches = list(re.finditer(name_pattern, search_text))
+            name_matches = list(_TOOL_NAME_RE.finditer(search_text))
             tool_count = len(name_matches)
 
             # If no complete tool names found, check for partial tool names
             if tool_count == 0:
                 # Check if we're in the middle of parsing a tool name
-                partial_name_pattern = r'"name"\s*:\s*"([^"]*)'
-                partial_matches = list(re.finditer(partial_name_pattern, search_text))
-                if partial_matches:
+                if _PARTIAL_TOOL_NAME_RE.search(search_text):
                     # We have a partial tool name - not ready to emit yet
                     return None
                 else:
@@ -402,10 +405,7 @@ class xLAMToolParser(ToolParser):
             if current_idx >= 0 and current_idx < tool_count:
                 # Support both regular and empty argument objects
                 # First, check for the empty arguments case: "arguments": {}
-                empty_args_pattern = (
-                    r'"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*\{\s*\}'
-                )
-                empty_args_match = re.search(empty_args_pattern, search_text)
+                empty_args_match = _EMPTY_ARGS_RE.search(search_text)
 
                 # Check if this tool has empty arguments
                 if empty_args_match and empty_args_match.start() > 0:
@@ -451,8 +451,7 @@ class xLAMToolParser(ToolParser):
                                 return delta
 
                 # Extract arguments for current tool using regex for non-empty arguments
-                args_pattern = r'"name"\s*:\s*"[^"]+"\s*,\s*"arguments"\s*:\s*(\{(?:[^{}]|(?:\{[^{}]*\}))*\})'
-                args_matches = list(re.finditer(args_pattern, search_text))
+                args_matches = list(_ARGS_RE.finditer(search_text))
 
                 if current_idx < len(args_matches):
                     args_text = args_matches[current_idx].group(1)
