@@ -404,3 +404,19 @@ shown below:
     ```
 
 See also: [full example](../../examples/features/structured_outputs/structured_outputs_offline.py)
+
+## Projection and sampling optimizations for structured outputs
+
+If your workload includes many structured output requests, especially when the
+model rarely generates free-form text, you can set `VLLM_GRAMMAR_SPARSE_HEAD=1`
+to enable sparse vocabulary projection and sampling on the V2 GPU runner.
+This can reduce projection and sampling overhead, speed up decoding, and
+increase output throughput. This feature is disabled by default.
+
+`VLLM_GRAMMAR_SPARSE_HEAD_MAX_CANDIDATES` sets the candidate token count
+threshold for applying this optimization to each projection row. The default
+value of `32` is usually sufficient.
+
+This optimization requires `TP=1` and an unquantized FP16 or BF16 LM head.
+For unsupported configurations, including those with speculative decoding or
+LoRA enabled, vLLM automatically falls back to the standard execution path.

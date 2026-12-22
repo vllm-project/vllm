@@ -179,6 +179,7 @@ from vllm.v1.worker.gpu.sample.batch_shard import (
     batch_sharded_sampling_enabled,
     gather_sampler_output,
 )
+from vllm.v1.worker.gpu.sample.grammar_sparse_head import GrammarSparseHead
 from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_processors
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
@@ -389,6 +390,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.rejection_sampler: RejectionSampler | None = None
         self.batch_sharder: BatchSharder | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
+        self.grammar_sparse_head: GrammarSparseHead | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
         self.cudagraph_manager: ModelCudaGraphManager | None = None
 
@@ -615,6 +617,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.structured_outputs_worker = StructuredOutputsWorker(
                 vocab_size=self.vocab_size, mask_stride=self.decode_query_len
             )
+            if envs.VLLM_GRAMMAR_SPARSE_HEAD:
+                self.grammar_sparse_head = GrammarSparseHead(
+                    self.vllm_config, self.structured_outputs_worker.grammar_bitmask
+                )
 
         if self.is_pooling_model and self.is_last_pp_rank:
             self.pooling_runner = PoolingRunner(self.model, self.vllm_config)
@@ -1854,6 +1860,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sample_hidden_states = self.model_state.select_sample_hidden_states(
                 hidden_states, input_batch
             )
+            if grammar_output is not None and self.grammar_sparse_head is not None:
+                output = self.grammar_sparse_head.try_sample(
+                    self.model,
+                    sample_hidden_states,
+                    input_batch,
+                    grammar_output,
+                    self.sampler,
+                )
+                if output is not None:
+                    return output, output.num_sampled, output.num_rejected
             logits = self.model_state.compute_sample_logits(sample_hidden_states)
 
         if self.masked_token_ids is not None:
