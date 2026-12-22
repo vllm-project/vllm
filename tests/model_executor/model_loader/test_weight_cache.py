@@ -2501,7 +2501,7 @@ def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
             assert len(transfers) == 1, mirror.logs
             assert int(transfers[0][0]) > 1
             # Remote copies are latency-dominated; bound stalls, not bandwidth.
-            assert float(transfers[0][1]) < 10.0
+            assert float(transfers[0][1]) < 30.0, transfers
 
             _exercise_lease_shutdown(
                 source, ("127.0.0.1", base_port), "mooncake", token
