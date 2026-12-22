@@ -830,6 +830,24 @@ mod tests {
     }
 
     #[test]
+    fn gemma4_trailing_comma_in_object_before_another_argument() {
+        let parsed = parse_gemma4_args("filters:{limit:1,},page:2").unwrap();
+        assert_eq!(
+            Value::Object(parsed),
+            json!({"filters": {"limit": 1}, "page": 2})
+        );
+    }
+
+    #[test]
+    fn gemma4_trailing_comma_in_object_in_a_list() {
+        let parsed = parse_gemma4_args("items:[{a:1,},{b:2}]").unwrap();
+        assert_eq!(
+            Value::Object(parsed),
+            json!({"items": [{"a": 1}, {"b": 2}]})
+        );
+    }
+
+    #[test]
     fn gemma4_parse_array_handles_bare_values() {
         let parsed = parse_gemma4_array("42,true,114.514").unwrap();
         assert_eq!(Value::Array(parsed), json!([42, true, 114.514]));
