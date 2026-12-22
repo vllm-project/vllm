@@ -253,9 +253,21 @@ message CandidateTokens {
 // ======================================================================================
 
 message GenerateResponse {
-  // Only present in first response
+  // Present exactly once, in the first response that is not a progress
+  // response. With prefill progress enabled, progress responses can precede
+  // it: the prompt info carries the prompt's cache usage and logprobs, which
+  // are only known once the prefill completes.
   optional PromptInfo prompt_info = 1;
   SequenceOutput outputs = 2;
+  // Set only on a progress response, which carries no other field. Sent on
+  // streaming responses while the request prefills, when the server runs with
+  // `--enable-prefill-progress`.
+  PrefillProgress prefill_progress = 3;
+}
+
+message PrefillProgress {
+  // Tokens still to compute for this request's prefill.
+  uint64 remaining_prefill_tokens = 1;
 }
 
 message SequenceOutput {
