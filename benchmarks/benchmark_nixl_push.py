@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 r"""Profile the NIXL push writer with one GPU each for prefill and decode.
 
-CUDA_VISIBLE_DEVICES=0,1 python benchmarks/benchmark_nixl_push.py \
+CUDA_VISIBLE_DEVICES=0,1 python -m benchmarks.benchmark_nixl_push \
     --model Qwen/Qwen3-0.6B --concurrency 1 4 8 16
 """
 

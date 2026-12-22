@@ -155,18 +155,19 @@ blocks right away while D prefills locally.
 
 ## Profiling the writer
 
-Run one prefill engine and one decode engine on two local GPUs with NIXL
-installed. At each concurrency level, the engines run one warmup batch and
-then `--iters` measured batches. Each batch finishes before the next starts.
-Prefix caching is disabled.
+Run the benchmark as a module from the repository root so that
+`benchmarks/kernels` does not shadow the Hugging Face `kernels` package.
+Use two local GPUs with NIXL installed, one for prefill and one for decode.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1 python benchmarks/benchmark_nixl_push.py \
+CUDA_VISIBLE_DEVICES=0,1 python -m benchmarks.benchmark_nixl_push \
     --model Qwen/Qwen3-0.6B --concurrency 1 4 8 16 \
     --input-len 128 --output-len 8 --iters 10
 ```
 
-The benchmark reports producer-side p50 and p95 in microseconds.
+Each concurrency level starts with one warmup batch followed by `--iters`
+measured batches. Each batch finishes before the next starts. Prefix caching
+is disabled. The benchmark reports producer-side p50 and p95 in microseconds.
 
 | Output | Interval |
 | --- | --- |
