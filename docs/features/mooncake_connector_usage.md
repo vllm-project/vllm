@@ -133,11 +133,12 @@ only PCP rank 0 serves outgoing transfers. Layerwise mode requires the fixed
   `start_load_kv()`, the worker waits for batches containing that request before
   notifying D and reporting `finished_sending` to release the source blocks.
   Unrelated batches remain asynchronous; no new runner hook is required.
-- Preemption recovery is unsupported and is rejected before dispatch to workers.
-  A send failure also stops the worker rather than treating an error
-  as proof of DMA drain. Use dedicated prefill with full-input admission and
-  monitor preemption metrics; the default scheduler policy does not guarantee
-  that preemption cannot happen. D cancellation keeps its existing protection:
+- If P preempts a request mid-prefill, `handle_preemptions()` waits for the
+  request's in-flight layer sends before its blocks are reused, and the retry
+  sends every layer again into the destination blocks D still holds; D uses
+  the KV only after P's request-level completion. A send failure stops the
+  worker rather than treating an error as proof of DMA drain.
+  D cancellation keeps its existing protection:
   an active remote KV load retains its destination blocks until reception ends.
   Failure notifications still require separate DMA-drain guarantees;
   timeout/restart recovery and attempt isolation are not extended here.

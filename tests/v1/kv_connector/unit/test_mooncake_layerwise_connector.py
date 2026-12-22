@@ -68,6 +68,7 @@ def _layerwise_copy_worker(
     array_api=False,
     before_copy=None,
     block_outer=False,
+    with_connector=False,
 ):
     config = _make_worker_vllm_config(
         kv_role, {"transfer_mode": "layerwise", **(extra or {})}
@@ -115,9 +116,8 @@ def _layerwise_copy_worker(
             else contextlib.nullcontext()
         ),
     ):
-        worker = MooncakeConnector(
-            config, KVConnectorRole.WORKER, cache
-        ).connector_worker
+        connector = MooncakeConnector(config, KVConnectorRole.WORKER, cache)
+        worker = connector.connector_worker
         assert worker is not None
         try:
             if register:
@@ -128,7 +128,7 @@ def _layerwise_copy_worker(
             with patch.object(
                 worker.transfer_backend.engine, "batch_transfer_sync_write", write
             ):
-                yield worker
+                yield (connector, worker) if with_connector else worker
         finally:
             worker.shutdown()
 
@@ -929,17 +929,111 @@ async def test_async_layerwise_cancellation_drains_recurrent_send_before_reuse(
         assert worker.get_finished()[0] is None
 
 
-def test_layerwise_rejects_preemption_before_dispatch():
+@pytest.mark.parametrize("cause", ["reset", "kv_pressure"])
+def test_layerwise_preemption_reaches_workers(cause):
     config = _make_worker_vllm_config("kv_producer", {"transfer_mode": "layerwise"})
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     config.scheduler_config.async_scheduling = False
-    scheduler = create_scheduler(config)
-    request = create_request(num_tokens=32, max_tokens=1, do_remote_decode=True)
-    scheduler.add_request(request)
+    if cause == "reset":
+        scheduler = create_scheduler(config)
+        requests = [create_request(num_tokens=32, max_tokens=1, do_remote_decode=True)]
+    else:
+        # Two 4-block prompts in 2-block chunks: each fits when admitted, but
+        # admission reserves nothing for the other's next chunk.
+        config.scheduler_config.long_prefill_token_threshold = 32
+        scheduler = create_scheduler(config, num_blocks=7)
+        requests = [
+            create_request(num_tokens=64, max_tokens=1, do_remote_decode=True)
+            for _ in range(2)
+        ]
+    for request in requests:
+        assert request.kv_transfer_params is not None
+        request.kv_transfer_params["transfer_id"] = request.request_id
+        scheduler.add_request(request)
     scheduler.schedule()
-    scheduler.reset_prefix_cache(reset_running_requests=True)
-    with pytest.raises(RuntimeError, match="preemption recovery"):
-        scheduler.schedule()
+    if cause == "reset":
+        scheduler.reset_prefix_cache(reset_running_requests=True)
+    output = scheduler.schedule()
+    preempted = {requests[-1].request_id}
+    assert output.preempted_req_ids == preempted
+    meta = output.kv_connector_metadata
+    assert isinstance(meta, MooncakeConnectorMetadata)
+    assert meta.preempted_req_ids == preempted
+    if cause == "kv_pressure":
+        assert [r.req_id for r in meta.requests] == [requests[0].request_id]
+
+
+@pytest.mark.asyncio
+async def test_layerwise_preemption_drains_sends_and_resends_on_retry():
+    entered, release, fence_entered, overwritten = Event(), Event(), Event(), Event()
+
+    def before_copy(sources):
+        entered.set()
+        assert release.wait(10), "test did not release the transport"
+
+    with _layerwise_copy_worker(before_copy=before_copy, with_connector=True) as (
+        connector,
+        worker,
+    ):
+        name = worker.registered_layer_names[0]
+        source = worker.device_kv_caches[name]
+        source[1].fill_(11)
+        destination = torch.zeros_like(source)
+        remote = _copy_destination_metadata(worker, [destination], {"a": (3, 4)})
+        replies: queue.Queue[tuple[bytes, bytes]] = queue.Queue()
+        socket = AsyncMock(send_multipart=AsyncMock(side_effect=replies.put))
+        await worker.send_kv_to_decode(b"decode", socket, remote)
+        size = worker.logical_block_size
+        # First chunk of a two-block prompt; its send stays in flight.
+        metadata = MooncakeConnectorMetadata()
+        metadata.requests = (
+            mooncake_connector.PushReqMeta("a", "a", ((1,),), size, 2 * size),
+        )
+        worker.start_load_kv(metadata)
+        worker.save_kv_layer(name)
+        worker.wait_for_save()
+        preempted = MooncakeConnectorMetadata()
+        preempted.preempted_req_ids = {"a"}
+
+        def reuse_blocks():
+            fence_entered.set()
+            # The runner's hook, called before this step reuses the blocks.
+            connector.handle_preemptions(preempted)
+            worker.start_load_kv(preempted)
+            source[1].fill_(99)
+            overwritten.set()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            try:
+                assert entered.wait(10)
+                future = executor.submit(reuse_blocks)
+                assert fence_entered.wait(10)
+                # The preempted request's block is not reused mid-copy.
+                assert not overwritten.wait(0.1)
+            finally:
+                release.set()
+            future.result(timeout=10)
+        assert torch.all(destination[3] == 11)
+        assert replies.empty()
+
+        # The retry recomputes the prompt into new blocks and sends it all.
+        source[5].fill_(55)
+        source[6].fill_(66)
+        metadata = MooncakeConnectorMetadata()
+        metadata.requests = (
+            mooncake_connector.PushReqMeta("a", "a", ((5, 6),), 2 * size, 2 * size),
+        )
+        worker.start_load_kv(metadata)
+        worker.save_kv_layer(name)
+        worker.wait_for_save()
+        worker._process_pending_transfers(wait=True)
+        response = msgspec.msgpack.decode(
+            replies.get(timeout=10)[1], type=MooncakeXferResponse
+        )
+        assert response.ok_reqs == ["a"]
+        assert torch.all(destination[3] == 55)
+        assert torch.all(destination[4] == 66)
+        assert replies.empty()
 
 
 @pytest.mark.parametrize("phase", ["absent", "prefill_only", "ready_only", "completed"])
