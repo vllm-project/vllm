@@ -1310,12 +1310,11 @@ def test_host_pull_abort_stops_decode_staging():
         ("reset", 0, False),
         ("reset", 1, False),
         ("remote", 0, True),
-        ("remote", 7, True),
-        ("remote", 8, False),
+        ("remote", 9, True),
     ],
 )
 def test_host_pull_reuses_only_previously_staged_prefix(source, intervening, reuse):
-    """An APC hit needs an unchanged row from one of the last eight exports."""
+    """An APC hit needs the row to be unchanged since its last export."""
     scheduler, bs = _host_pull_scheduler(num_blocks=4 + 2 * intervening)
 
     def run_turn(request_id, common_prefix_len, *, remote=True):
