@@ -469,6 +469,27 @@ mod tests {
         }
     }
 
+    /// Wait for a script to write a pid file with `echo`, and return the pid.
+    ///
+    /// The shell creates the file before `echo` writes to it, so the file can
+    /// exist while still empty; the trailing newline marks the pid as complete.
+    async fn wait_for_pid(path: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(content) = fs::read_to_string(path)
+                && let Some(pid) = content.strip_suffix('\n')
+            {
+                return pid.parse().unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for a pid in {}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn spawn_script(dir: &Path, script: &str) -> ManagedEngineHandle {
         let path = dir.join("child.sh");
         fs::write(&path, script).unwrap();
@@ -517,12 +538,7 @@ mod tests {
         .await;
 
         wait_for_file(&dir.path().join("child-ready")).await;
-        wait_for_file(&dir.path().join("grandchild.pid")).await;
-        let grandchild_pid: i32 = fs::read_to_string(dir.path().join("grandchild.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let grandchild_pid = wait_for_pid(&dir.path().join("grandchild.pid")).await;
 
         handle.shutdown(Duration::from_secs(30)).await.unwrap();
 
@@ -542,12 +558,7 @@ mod tests {
             "#!/bin/sh\nsleep 600 &\necho $! > \"$1/worker.pid\"\nwhile [ ! -e \"$1/exit\" ]; do sleep 0.05; done\n",
         )
         .await;
-        wait_for_file(&dir.path().join("worker.pid")).await;
-        let worker = fs::read_to_string(dir.path().join("worker.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let worker = wait_for_pid(&dir.path().join("worker.pid")).await;
         assert!(process_alive(worker));
         let leader = handle.child.lock().await.process.id().unwrap() as i32;
         let _cleanup = KillGroupOnDrop(leader);
@@ -565,14 +576,9 @@ mod tests {
             "#!/bin/sh\nsleep 600 &\necho $! > \"$1/worker.pid\"\ntouch \"$1/leader.pid\"\nwait\n",
         )
         .await;
-        wait_for_file(&dir.path().join("worker.pid")).await;
+        let worker = wait_for_pid(&dir.path().join("worker.pid")).await;
         let leader = handle.child.lock().await.process.id().unwrap() as i32;
         let _cleanup = KillGroupOnDrop(leader);
-        let worker = fs::read_to_string(dir.path().join("worker.pid"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
 
         drop(handle);
 
