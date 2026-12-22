@@ -46,12 +46,17 @@ def model_refusals(model, config: DecodeConfig) -> list[str]:
         reasons.append(f"requires FlyDSL and AITER FlyDSL helpers ({err})")
         return reasons
     arch = launch_arch()
-    if arch == "gfx942":
+    if arch is not None:
         from vllm.models.deepseek_v41.amd.mono.common.arch import target_arch
 
-        if not target_arch().startswith(arch):
+        # The kernels take their gfx942 paths by FlyDSL's target, which a
+        # stray ARCH environment variable changes (`arch.GFX942`), while the
+        # weights they read follow the GPU: the two must agree, either way.
+        target = target_arch()
+        if target.startswith("gfx942") != (arch == "gfx942"):
             reasons.append(
-                f"FlyDSL compiles for {target_arch()}, not for this GPU ({arch})"
+                f"FlyDSL compiles for {target}, not for this GPU ({arch}); "
+                "check the ARCH environment variable"
             )
     elif get_cdna_version() == 3:
         reasons.append(

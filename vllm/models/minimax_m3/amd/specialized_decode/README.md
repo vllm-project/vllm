@@ -63,6 +63,10 @@ The same launch runs on four MI300X. What differs from MI355X:
 - Refused: the other gfx942 GPUs (MI325X, MI308X, MI300A), a partitioned
   MI300X (fewer than 304 CUs), and speculative decoding (EAGLE3 verify steps
   are not validated on MI300X yet).
+- On MI300X and on MI355X alike the flag is refused when FlyDSL's target is
+  not the GPU's (an `ARCH` environment variable naming gfx942 on gfx950, or
+  the reverse): the kernels choose the FP4 conversion by the target, the
+  weights follow the GPU.
 
 ```bash
 VLLM_ROCM_USE_AITER=1 VLLM_ROCM_USE_AITER_MOE=1 VLLM_USE_BREAKABLE_CUDAGRAPH=0 \

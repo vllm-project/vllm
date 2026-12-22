@@ -549,16 +549,19 @@ def _refusals(monkeypatch, layer):
         (dict(cdna=3, names=("AMD_Instinct_MI325X",) * 4), "requires " + MI300X),
         (dict(cdna=3, names=(MI300X,) * 3 + ("AMD_Instinct_MI308X",)), MI300X),
         (dict(cdna=3, cus=256), "requires 304 compute units, found 256"),
-        (dict(cdna=3, target="gfx950"), "FlyDSL compiles for gfx950"),
+        (dict(cdna=3, target="gfx950"), "FlyDSL compiles for gfx950, not for"),
         (dict(cdna=4, cus=256), None),
+        (dict(cdna=4, cus=256, target="gfx942"), "FlyDSL compiles for gfx942, not for"),
         (dict(cdna=4, cus=304), "requires 256 compute units, found 304"),
         (dict(cdna=2, cus=256), "requires CDNA4/gfx950"),
     ],
 )
 def test_device_refusals(monkeypatch, gpu, reason):
     """A set of unpartitioned MI300X (304 CUs) or gfx950 with 256 CUs; the
-    other gfx942 GPUs, a partitioned MI300X and a FlyDSL target that is not
-    the GPU's are refused. gfx950's two checks are as they were."""
+    other gfx942 GPUs and a partitioned MI300X are refused, and on both
+    architectures a FlyDSL target (the ARCH environment variable) whose
+    gfx942 paths the GPU's weights are not made for. gfx950's two checks
+    are as they were."""
     _gpu(monkeypatch, **gpu)
     reasons = _refusals(monkeypatch, _layer_gfx942() if gpu["cdna"] == 3 else _layer())
     if reason is None:
