@@ -52,7 +52,17 @@ def test_large_page_dma_fallback(store, pinned, canonical, triton, monkeypatch):
 
 @pytest.mark.parametrize(
     ("n_small", "n_large", "split"),
-    [(0, 32, False), (32, 0, False), (cuda.MIN_N - 1, 4, False), (cuda.MIN_N, 4, True)],
+    [
+        (0, cuda.MIN_SMALL_COPIES_FOR_SPLIT + 1, False),
+        (cuda.MIN_SMALL_COPIES_FOR_SPLIT + 1, 0, False),
+        (cuda.MIN_N - 1, 4, False),
+        (cuda.MIN_N, 4, False),
+        (432, 112, False),
+        (864, 160, False),
+        (cuda.MIN_SMALL_COPIES_FOR_SPLIT - 1, 4, False),
+        (cuda.MIN_SMALL_COPIES_FOR_SPLIT, 4, True),
+        (cuda.MIN_SMALL_COPIES_FOR_SPLIT + 1, 4, True),
+    ],
 )
 def test_mixed_canonical_dispatch(n_small, n_large, split, monkeypatch):
     """Only aligned, sub-threshold copies count towards a Triton launch."""
@@ -95,18 +105,23 @@ def test_mixed_canonical_dispatch(n_small, n_large, split, monkeypatch):
     not (current_platform.is_cuda() and cuda.HAS_TRITON), reason="requires CUDA Triton"
 )
 def test_mixed_canonical_load_on_copy_stream():
-    sizes = [1024, 3072, 768 * 1024, 15] * cuda.MIN_N
-    src = [torch.randint(256, (s,), dtype=torch.uint8, pin_memory=True) for s in sizes]
-    dst = [torch.empty_like(s, device="cuda") for s in src]
+    sizes = torch.tensor(
+        [1024, 3072] * (cuda.MIN_SMALL_COPIES_FOR_SPLIT // 2) + [768 * 1024, 15]
+    )
+    offsets = sizes.cumsum(0) - sizes
+    src = torch.randint(256, (int(sizes.sum()),), dtype=torch.uint8, pin_memory=True)
+    dst = torch.empty_like(src, device="cuda")
     copy = cuda.CudaRuntime()._select_copy_fn(
-        False, True, [max(sizes)], canonical_layout=True
+        False, True, [768 * 1024], canonical_layout=True
     )
     assert copy is not ops.swap_blocks_batch
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
         copy(
-            _addrs(src), _addrs(dst), torch.tensor(sizes), is_src_access_order_any=True
+            offsets + src.data_ptr(),
+            offsets + dst.data_ptr(),
+            sizes,
+            is_src_access_order_any=True,
         )
     stream.synchronize()
-    for s, d in zip(src, dst):
-        assert torch.equal(d.cpu(), s)
+    assert torch.equal(dst.cpu(), src)
