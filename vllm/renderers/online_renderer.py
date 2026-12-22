@@ -255,6 +255,9 @@ class OnlineRenderer:
     def effective_chat_params(
         self, request: ChatCompletionRequest | ResponsesRequest
     ) -> ChatParams:
+        if self.use_harmony:
+            # Harmony renders its own preamble without a chat template.
+            return ChatParams()
         return self.renderer.resolve_chat_params(request.build_chat_params())
 
     def get_chat_response_role(
