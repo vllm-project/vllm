@@ -40,7 +40,8 @@ ARG NCCL_VERSION=2.32.3
 # transitive dep, so override it for CUDA 13+ builds. Set empty to disable.
 # https://docs.nvidia.com/cuda/cublas-patch-release-notes/index.html
 ARG CUBLAS_VERSION=13.8.2.12
-# AWS EFA userspace (libfabric, aws-ofi-nccl), installed with the KV connectors.
+# AWS EFA userspace (libfabric, aws-ofi-nccl), installed with the KV connectors
+# in the release image and in the CUDA 13 x86_64 test image.
 ARG EFA_INSTALLER_VERSION=1.51.0
 ARG EFA_INSTALLER_SHA256=83993044fa4df3dc2f8b5c2f7051d61b9689441be023a2c92ea51d3f53f2465c
 
@@ -225,6 +226,9 @@ RUN if [ "${INSTALL_RUBIN_PRERELEASE}" = "true" ]; then \
     else \
         : > /pins/rubin-prerelease.txt; \
     fi
+# Extract only the uv settings that affect test dependencies.
+COPY pyproject.toml tools/ci/extract_uv_config.py /tmp/
+RUN python3 /tmp/extract_uv_config.py /tmp/pyproject.toml /pins/uv-pyproject.toml
 
 #################### BASE BUILD IMAGE ####################
 # Install PyTorch here and defer other runtime dependencies until after compilation.
@@ -340,7 +344,7 @@ ENV CARGO_BUILD_JOBS=4
 ENV SCCACHE_SERVER_PORT=4227
 
 # Build with a stable version so this target snapshot is keyed only by Rust
-# inputs. The child stage below relinks the crates that embed the exact version.
+# inputs. The child stage below stamps the exact version into the binary.
 RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
     --mount=type=cache,target=/root/.cargo/git,sharing=locked \
     --mount=type=secret,id=aws-credentials,target=/root/.aws/credentials,required=false \
@@ -354,16 +358,12 @@ RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
         sccache --show-stats; \
     fi
 
-# Relink with the exact Git-derived package version.
+# Stamp the exact Git-derived package version into the cached binary.
 FROM rust-build-cache AS rust-build
-# Few crates recompile here, far from the open-file limit, and the job count
-# also caps the thin-LTO threads: lift the cap, as docker/Dockerfile.rocm does.
-ENV CARGO_BUILD_JOBS=default
 
-RUN --mount=type=cache,target=/root/.cargo/registry,sharing=locked \
-    --mount=type=cache,target=/root/.cargo/git,sharing=locked \
-    --mount=type=bind,source=.git,target=.git \
-    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" bash tools/build_rust.sh
+RUN --mount=type=bind,source=.git,target=.git \
+    SETUPTOOLS_SCM_PRETEND_METADATA="{dirty=false}" \
+    python3 tools/build_rust.py --stamp vllm/vllm-rs
 #################### RUST BUILD IMAGE ####################
 
 #################### BUILD DEPS IMAGE ####################
@@ -1048,14 +1048,22 @@ RUN apt-get update -y \
 # We can specify the standard or nightly build of PyTorch
 ARG PYTORCH_NIGHTLY
 
+# Install hybrid test wheels offline. The test lock supplies their dependencies.
+RUN --mount=type=bind,from=hybrid-test-wheels,source=/wheels,target=/tmp/hybrid-test-wheels \
+    --mount=type=cache,target=/opt/uv/cache \
+    if ls /tmp/hybrid-test-wheels/*.whl >/dev/null 2>&1; then \
+        uv pip install --system --no-deps --offline /tmp/hybrid-test-wheels/*.whl \
+        && cp /tmp/hybrid-test-wheels/commits.txt /opt/hybrid-test-deps-commits.txt; \
+    fi
+
 # Install development dependencies (for testing)
 COPY requirements/common.txt requirements/common.txt
 COPY requirements/lint.txt requirements/lint.txt
 COPY requirements/test/cuda.in requirements/test/cuda.in
 COPY requirements/test/cuda.txt requirements/test/cuda.txt
 COPY requirements/dev.txt requirements/dev.txt
-# uv reads `[tool.uv] exclude-dependencies` from here when recompiling below.
-COPY pyproject.toml pyproject.toml
+# Use the extracted uv settings when installing test dependencies.
+COPY --from=requirement-pins /pins/uv-pyproject.toml pyproject.toml
 COPY tools/use_existing_torch.py tools/use_existing_torch.py
 COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
 RUN --mount=type=cache,target=/opt/uv/cache \
@@ -1083,10 +1091,7 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         fi \
     fi
 
-# KV connectors for the P/D and connector suites, so CI jobs never install them
-# at runtime. Lock entries the image lacks are installed hash-verified, and the
-# install must not change any preinstalled package. The test stage checks the
-# finished environment against the lock. Targets the stable x86_64 CUDA 13 image.
+# Install missing KV connectors from the lock on stable x86 CUDA 13.
 COPY requirements/test/kv_connectors_cuda.txt requirements/test/kv_connectors_cuda.txt
 COPY tools/kv_connector_lock.py tools/kv_connector_lock.py
 RUN --mount=type=cache,target=/opt/uv/cache \
@@ -1106,14 +1111,31 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         && rm -f /tmp/kv-before.txt /tmp/kv-after.txt /tmp/kv-new.txt; \
     fi
 
-# Prebuilt hybrid-model test extensions. --no-deps --offline: their dependencies
-# come only from the hash-pinned test requirements installed above.
-RUN --mount=type=bind,from=hybrid-test-wheels,source=/wheels,target=/tmp/hybrid-test-wheels \
-    --mount=type=cache,target=/opt/uv/cache \
-    if ls /tmp/hybrid-test-wheels/*.whl >/dev/null 2>&1; then \
-        uv pip install --system --no-deps --offline /tmp/hybrid-test-wheels/*.whl \
-        && cp /tmp/hybrid-test-wheels/commits.txt /opt/hybrid-test-deps-commits.txt; \
+# AWS EFA userspace (libfabric, aws-ofi-nccl) for the multi-node P/D and NCCL
+# suites that run on EFA hosts. NIXL's LIBFABRIC plugin, installed just above,
+# loads libfabric at runtime and silently falls back to another backend
+# without it. Same gate as the KV connector layer, which install_efa.sh relies
+# on to find the NIXL plugin. NCCL_NET_PLUGIN is deliberately left unset so
+# single-node GPU jobs keep NCCL's built-in transports.
+ARG EFA_INSTALLER_VERSION
+ARG EFA_INSTALLER_SHA256
+RUN --mount=type=bind,source=tools/install_efa.sh,target=/tmp/install_efa.sh,ro \
+    if [ "${CUDA_VERSION%%.*}" = "13" ] && [ "${PYTORCH_NIGHTLY}" != "1" ] \
+        && [ "$TARGETPLATFORM" != "linux/arm64" ]; then \
+        /tmp/install_efa.sh "${EFA_INSTALLER_VERSION}" "${EFA_INSTALLER_SHA256}"; \
     fi
+
+# Resolve runtime dependencies here so installing the wheel cannot change them.
+COPY requirements/cuda.txt requirements/cuda.txt
+RUN --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
+    --mount=type=cache,target=/opt/uv/cache \
+    # The same CUDA 12 substitutions setup.py makes in the wheel's requirements.
+    if [ "${CUDA_VERSION%%.*}" = "12" ]; then \
+        sed -i 's/^nvidia-cutlass-dsl\[cu13\]/nvidia-cutlass-dsl/' requirements/cuda.txt; \
+        sed -i 's/^humming-kernels\[cu13\]/humming-kernels[cu12]/' requirements/cuda.txt; \
+    fi \
+    && if [ "${PYTORCH_NIGHTLY}" = "1" ]; then python3 tools/use_existing_torch.py --prefix; fi \
+    && /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" -r requirements/cuda.txt
 
 # torchao and conch for the Quantization steps, which put /opt/quantization-deps on
 # PYTHONPATH. Kept out of site-packages so other jobs never see them (see
@@ -1132,50 +1154,59 @@ RUN --mount=type=cache,target=/opt/uv/cache \
         exit 1; \
     fi
 
-# image to run unit testing suite
-# note that this uses vllm installed by `pip`
-FROM test-deps AS test
-
-ARG PYTHON_VERSION
-ARG TARGETPLATFORM
-
-ARG PIP_INDEX_URL UV_INDEX_URL
-ARG PIP_EXTRA_INDEX_URL UV_EXTRA_INDEX_URL
-ARG PYTORCH_CUDA_INDEX_BASE_URL
-ARG PIP_KEYRING_PROVIDER UV_KEYRING_PROVIDER
-
-# We can specify the standard or nightly build of PyTorch
-ARG PYTORCH_NIGHTLY
-
-# Install vLLM and EP kernel wheels after the stable test dependencies so
-# source-only changes do not invalidate the dependency layers above.
-COPY --from=base /workspace/torch_lib_versions.txt torch_lib_versions.txt
-COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
-RUN --mount=type=bind,from=build,src=/workspace/dist,target=/vllm-workspace/dist \
-    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
-    --mount=type=cache,target=/opt/uv/cache \
-    /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" dist/*.whl
-
-COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
-RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,target=/vllm-workspace/ep_kernels/dist \
-    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
-    --mount=type=cache,target=/opt/uv/cache \
-    /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" ep_kernels/dist/*.whl
-
-# Exclude .git (~362 MB) so it never enters the test image or mode=max cache.
-# The one thing tests read from it, the merge base with main, is recorded in
-# .ci-merge-base from a read-only bind mount below.
-COPY --exclude=.git . /vllm-workspace/
-
-# install development dependencies (for testing)
+# Install the test helpers at their final source paths.
+COPY tests/vllm_test_utils tests/vllm_test_utils
 RUN --mount=type=cache,target=/opt/uv/cache \
     uv pip install --system -e tests/vllm_test_utils
 
-# The installs above may move packages the KV connector layer relied on.
-RUN if [ "${CUDA_VERSION%%.*}" = "13" ] && [ "${PYTORCH_NIGHTLY}" != "1" ] \
+# Install DeepEP last so wheel changes leave other test dependencies cached.
+COPY --from=extensions-build /tmp/ep_kernels_workspace/dist/wheels.sha256 /tmp/ep-kernels-wheels.sha256
+RUN --mount=type=bind,from=extensions-build,src=/tmp/ep_kernels_workspace/dist,target=/tmp/ep-kernels-dist \
+    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
+    --mount=type=cache,target=/opt/uv/cache \
+    /tmp/uv_install_cuda.sh 0 "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/ep-kernels-dist/*.whl
+
+# Split the installed wheel into native, Rust and Python files.
+FROM test-deps AS test-wheel
+
+COPY tools/ci/split_vllm_install.py /tmp/split_vllm_install.py
+COPY --from=build /workspace/dist/wheel.sha256 /tmp/vllm-wheel.sha256
+# Only vLLM files reach the final stage. Reject changes to other packages.
+RUN --mount=type=bind,from=build,src=/workspace/dist,target=/tmp/vllm-dist \
+    --mount=type=bind,source=tools/uv_install_cuda.sh,target=/tmp/uv_install_cuda.sh \
+    --mount=type=cache,target=/opt/uv/cache \
+    uv pip freeze --system > /tmp/deps-before.txt \
+    && /tmp/uv_install_cuda.sh "${PYTORCH_NIGHTLY}" "${CUDA_VERSION}" "${PYTORCH_CUDA_INDEX_BASE_URL}" /tmp/vllm-dist/*.whl \
+    && uv pip freeze --system > /tmp/deps-after.txt \
+    && if ! grep -v '^vllm[ =]' /tmp/deps-after.txt | diff /tmp/deps-before.txt -; then \
+        echo "Installing the vLLM wheel changed the test dependencies above;" \
+             "add them to requirements/test/cuda.in and recompile the lock" >&2; \
+        exit 1; \
+    fi \
+    && if [ "${CUDA_VERSION%%.*}" = "13" ] && [ "${PYTORCH_NIGHTLY}" != "1" ] \
         && [ "$TARGETPLATFORM" != "linux/arm64" ]; then \
         python3 tools/kv_connector_lock.py verify requirements/test/kv_connectors_cuda.txt; \
-    fi
+    fi \
+    && python3 /tmp/split_vllm_install.py /split
+
+# Prepare the source tree independently of test dependencies.
+FROM toolchain AS test-src
+COPY --exclude=.git --exclude=.ci-merge-base . /src
+# Keep the editable install source off the import path.
+RUN cd /src && mkdir src && mv vllm src/vllm
+# A shallow checkout may lack origin/main or a common ancestor (exit 1).
+RUN --mount=type=bind,source=.git,target=/git \
+    git -c safe.directory='*' --git-dir=/git show-ref --verify --quiet refs/remotes/origin/main \
+    && git -c safe.directory='*' --git-dir=/git merge-base HEAD origin/main > /src/.ci-merge-base \
+    || { test "$?" = 1 && rm -f /src/.ci-merge-base; }
+
+# Link each tree separately so Python edits can reuse compiled layers.
+FROM test-deps AS test
+
+COPY --link --from=test-wheel /split/native/ /
+COPY --link --from=test-wheel /split/rust/ /
+COPY --link --from=test-wheel /split/python/ /
+COPY --link --from=test-src /src/ /vllm-workspace/
 
 # enable fast downloads from hf (for testing)
 ENV HF_XET_HIGH_PERFORMANCE 1
@@ -1185,18 +1216,6 @@ ENV HF_HUB_DOWNLOAD_TIMEOUT 60
 
 # Catch GPU<->CPU syncs in execute_model/sample_tokens
 ENV VLLM_GPU_SYNC_CHECK=error
-
-# Copy in the v1 package for testing (it isn't distributed yet)
-COPY vllm/v1 /usr/local/lib/python${PYTHON_VERSION}/dist-packages/vllm/v1
-
-# Source code is used in the `python_only_compile.sh` test
-# We hide it inside `src/` so that this source code
-# will not be imported by other tests
-# A checkout without origin/main has no recorded merge base. Leave the Git
-# diagnostic in the log and remove any stale value copied from the context.
-RUN --mount=type=bind,source=.git,target=/git \
-    mkdir src && mv vllm src/vllm \
-    && { git -c safe.directory='*' --git-dir=/git merge-base HEAD origin/main > .ci-merge-base || rm -f .ci-merge-base; }
 #################### TEST IMAGE ####################
 
 #################### OPENAI API SERVER ####################
