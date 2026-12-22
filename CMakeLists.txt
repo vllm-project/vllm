@@ -195,50 +195,7 @@ endif()
 
 
 if(VLLM_GPU_LANG STREQUAL "CUDA")
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8)
-    message(FATAL_ERROR
-      "Building vLLM from source requires CUDA Toolkit 12.8 or newer "
-      "(found ${CMAKE_CUDA_COMPILER_VERSION}).")
-  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.9)
-    message(DEPRECATION
-      "CUDA 12.8 support will be removed in a future release. "
-      "Upgrade to CUDA 12.9 or newer to build DeepGEMM, FlashMLA and DeepSelect.")
-  endif()
-
-  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.4)
-    # Rubin can run SM100 family code and can also be targeted directly.
-    set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.7;11.0;12.0")
-  elseif(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-    set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;11.0;12.0")
-  else()
-    set(CUDA_SUPPORTED_ARCHS "7.5;8.0;8.6;8.7;8.9;9.0;10.0;10.1;10.3;12.0;12.1")
-  endif()
-
-  #
-  # For cuda we want to be able to control which architectures we compile for on
-  # a per-file basis in order to cut down on compile time. So here we extract
-  # the set of architectures we want to compile for and remove the from the
-  # CMAKE_CUDA_FLAGS so that they are not applied globally.
-  #
-  # `+PTX` in TORCH_CUDA_ARCH_LIST is not preserved here. If a kernel really
-  # needs PTX, add `+PTX` to that kernel's component-specific arch list below.
-  #
-  clear_cuda_gencode_flags(CUDA_ARCH_FLAGS)
-  warn_if_ptx_arch_requested("${CUDA_ARCH_FLAGS}")
-  extract_unique_cuda_archs_ascending(CUDA_ARCHS "${CUDA_ARCH_FLAGS}")
-  message(STATUS "CUDA target architectures: ${CUDA_ARCHS}")
-  # Filter the target architectures by the supported supported archs
-  # since for some files we will build for all CUDA_ARCHS.
-  cuda_archs_loose_intersection(CUDA_ARCHS
-    "${CUDA_SUPPORTED_ARCHS}" "${CUDA_ARCHS}")
-  message(STATUS "CUDA supported target architectures: ${CUDA_ARCHS}")
-  if(NOT CUDA_ARCHS)
-    message(FATAL_ERROR
-      "No supported CUDA architectures; the build would produce a binary "
-      "with no usable kernels. Detected gencode flags: ${CUDA_ARCH_FLAGS}; "
-      "supported: ${CUDA_SUPPORTED_ARCHS}. "
-      "Set TORCH_CUDA_ARCH_LIST for your GPU (e.g. 12.0).")
-  endif()
+  vllm_configure_cuda_archs()
 else()
   #
   # For other GPU targets override the GPU architectures detected by cmake/torch
@@ -250,52 +207,33 @@ else()
     "${${VLLM_GPU_LANG}_SUPPORTED_ARCHS}")
 endif()
 
-#
-# Query torch for additional GPU compilation flags for the given
-# `VLLM_GPU_LANG`.
-# The final set of arches is stored in `VLLM_GPU_FLAGS`.
-#
 get_torch_gpu_compiler_flags(VLLM_GPU_FLAGS ${VLLM_GPU_LANG})
-
-#
-# Set nvcc parallelism.
-#
-if(NVCC_THREADS AND VLLM_GPU_LANG STREQUAL "CUDA")
-  list(APPEND VLLM_GPU_FLAGS "--threads=${NVCC_THREADS}")
-endif()
-
-#
-# Set compression mode for CUDA >=13.x.
-#
-if(VLLM_GPU_LANG STREQUAL "CUDA" AND
-   CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-  list(APPEND VLLM_GPU_FLAGS "--compress-mode=size")
-endif()
-
-#
-# Compress the offloaded device binaries for ROCm.
-#
-# The 9-arch release build packed ~2 GiB of .hip_fatbin into _rocm_C.abi3.so
-# (whose kernels are now in _C_stable_libtorch.abi3.so), which pushed the
-# module past the 2 GiB reach of the 32-bit PC-relative relocations in
-# crtbegin's .text and made both mold and lld fail with
-# "relocation R_X86_64_PC32 against .eh_frame out of range". Every ROCm
-# extension has the same limit. --offload-compress keeps the device debug info
-# (so the RelWithDebInfo build type is unchanged) while shrinking the fatbin
-# ~20x (2103 MiB -> 95.8 MiB, module ~2200 MiB -> 125.9 MiB).
-#
-if(VLLM_GPU_LANG STREQUAL "HIP")
-  list(APPEND VLLM_GPU_FLAGS "--offload-compress")
-endif()
-
-#
-# Set CUDA include flags for CXX compiler.
-#
 if(VLLM_GPU_LANG STREQUAL "CUDA")
+  if(NVCC_THREADS)
+    list(APPEND VLLM_GPU_FLAGS "--threads=${NVCC_THREADS}")
+  endif()
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+    list(APPEND VLLM_GPU_FLAGS "--compress-mode=size")
+  endif()
+
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include")
   if(CUDA_VERSION VERSION_GREATER_EQUAL 13.0)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include/cccl")
   endif()
+elseif(VLLM_GPU_LANG STREQUAL "HIP")
+  #
+  # Compress the offloaded device binaries for ROCm.
+  #
+  # The 9-arch release build packed ~2 GiB of .hip_fatbin into _rocm_C.abi3.so
+  # (whose kernels are now in _C_stable_libtorch.abi3.so), which pushed the
+  # module past the 2 GiB reach of the 32-bit PC-relative relocations in
+  # crtbegin's .text and made both mold and lld fail with
+  # "relocation R_X86_64_PC32 against .eh_frame out of range". Every ROCm
+  # extension has the same limit. --offload-compress keeps the device debug info
+  # (so the RelWithDebInfo build type is unchanged) while shrinking the fatbin
+  # ~20x (2103 MiB -> 95.8 MiB, module ~2200 MiB -> 125.9 MiB).
+  #
+  list(APPEND VLLM_GPU_FLAGS "--offload-compress")
 endif()
 
 #
@@ -341,13 +279,6 @@ endif()
 # cumem_allocator extension
 #
 
-set(VLLM_CUMEM_EXT_SRC
-  "csrc/cumem_allocator.cpp")
-
-set_gencode_flags_for_srcs(
-  SRCS "${VLLM_CUMEM_EXT_SRC}"
-  CUDA_ARCHS "${CUDA_ARCHS}")
-
 if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   message(STATUS "Enabling cumem allocator extension.")
   if(VLLM_GPU_LANG STREQUAL "CUDA")
@@ -373,7 +304,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     cumem_allocator
     DESTINATION vllm
     LANGUAGE CXX
-    SOURCES ${VLLM_CUMEM_EXT_SRC}
+    SOURCES "csrc/cumem_allocator.cpp"
     LIBRARIES ${CUMEM_LIBS}
     USE_SABI 3.8
     WITH_SOABI)
@@ -1166,22 +1097,14 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
   list(APPEND VLLM_MOE_EXT_SRC
     "csrc/moe/moe_wna16.cu"
     "csrc/moe/grouped_topk_kernels.cu"
-    "csrc/moe/fused_globalize_align_block_size.cu")
-endif()
+    "csrc/moe/fused_globalize_align_block_size.cu"
+    "csrc/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
+    "csrc/moe/moe_permute_unpermute_op.cu")
 
-if(VLLM_GPU_LANG STREQUAL "CUDA")
-  set(MOE_PERMUTE_SRC
-      "csrc/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
-      "csrc/moe/moe_permute_unpermute_op.cu")
+  set_gencode_flags_for_srcs(
+    SRCS "${VLLM_MOE_EXT_SRC}"
+    CUDA_ARCHS "${CUDA_ARCHS}")
 
-  list(APPEND VLLM_MOE_EXT_SRC "${MOE_PERMUTE_SRC}")
-endif()
-
-set_gencode_flags_for_srcs(
-  SRCS "${VLLM_MOE_EXT_SRC}"
-  CUDA_ARCHS "${CUDA_ARCHS}")
-
-if(VLLM_GPU_LANG STREQUAL "CUDA")
   # Prefer native FP32 warp-max on the SM100 family.
   optional_cuda_sources(muse_spark_routing
     ARCHS ALL
@@ -1393,18 +1316,6 @@ endif()
 # For CUDA and HIP builds also build the triton_kernels external package.
 if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     include(cmake/external_projects/triton_kernels.cmake)
-endif()
-
-# DeepGEMM and DeepSelect host code uses C++20 <format>, which libstdc++
-# provides only from GCC 13 onward.
-if (VLLM_GPU_LANG STREQUAL "CUDA"
-    AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
-    AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "13")
-  message(FATAL_ERROR
-    "GCC >= 13 is required to build vLLM with CUDA (found ${CMAKE_CXX_COMPILER_VERSION}). "
-    "The DeepGEMM and DeepSelect dependencies use C++20 <format> in host code, "
-    "which libstdc++ does not provide before GCC 13. "
-    "See: https://github.com/vllm-project/vllm/issues/58158")
 endif()
 
 # For CUDA we also build and ship some external projects.

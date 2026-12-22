@@ -40,7 +40,7 @@ def _check_loose_intersection(
     script.write_text(
         f"""
 cmake_minimum_required(VERSION 3.26)
-include("{repo_root / "cmake" / "cuda_archs.cmake"}")
+include("{repo_root / "cmake" / "cuda.cmake"}")
 {select}
 if(NOT "${{actual}}" STREQUAL "{expected}")
   message(FATAL_ERROR "Expected '{expected}', got '${{actual}}'")
@@ -312,7 +312,7 @@ def test_extract_archs_prefers_sass_target_over_corrupted_virtual_arch(
     script.write_text(
         f"""
 cmake_minimum_required(VERSION 3.26)
-include("{repo_root / "cmake" / "cuda_archs.cmake"}")
+include("{repo_root / "cmake" / "cuda.cmake"}")
 extract_unique_cuda_archs_ascending(actual
   "-gencode arch=compute_20,code=sm_121;\
 -gencode arch=compute_80,code=sm_80;\
