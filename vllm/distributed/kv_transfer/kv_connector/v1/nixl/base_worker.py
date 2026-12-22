@@ -74,6 +74,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.utils import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.validation import (
     check_remote_pp_supported,
+    validate_circular_buffer_sizes,
     validate_push_block_sizes,
     validate_remote_agent_handshake,
     validate_remote_parallel_config,
@@ -1272,6 +1273,7 @@ class NixlBaseConnectorWorker:
         and how many of the stage's ranks push to this one.
         """
         assert self.transfer_topo is not None
+        validate_circular_buffer_sizes(self, metadata)
         group_by_layer = self.kv_cache_config.transfer_group_index_by_layer
         regions = {
             (self._region_by_layer[name], group_by_layer[name])
@@ -2087,12 +2089,7 @@ class NixlBaseConnectorWorker:
 
         assert self.transfer_topo is not None
         transfer_topo = self.transfer_topo
-        # The attention block ratio would also split the ring's single page.
-        if self._is_csa_linear and self.block_size != nixl_agent_meta.block_size:
-            raise NotImplementedError(
-                "NIXL with circular buffers requires identical P/D block sizes. "
-                f"Local: {self.block_size}, remote: {nixl_agent_meta.block_size}."
-            )
+        validate_circular_buffer_sizes(self, nixl_agent_meta)
         if (
             self._supports_pp_hma
             and self.pp_size > 1

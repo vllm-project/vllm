@@ -91,6 +91,7 @@ def _worker(
     worker = object.__new__(NixlConnectorWorker)
     worker.transfer_tp_rank = tp_rank
     worker.transfer_tp_size = tp_size
+    worker._is_csa_linear = False
     worker.transfer_topo = TransferTopology(
         tp_rank=tp_rank,
         tp_size=tp_size,

@@ -11,6 +11,7 @@ import pytest
 import torch
 
 from vllm.config import SpeculativeConfig, VllmConfig
+from vllm.distributed.nixl_utils import is_nixl_available
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
 from vllm.models.qwen4_exp.common import qsa_indexer as qsa_common
 from vllm.models.qwen4_exp.common.qsa_indexer import (
@@ -192,6 +193,7 @@ def test_qsa_speculative_ring_divides_hybrid_block(tmp_path, vllm_runner):
 
 
 @requires_qsa_kernels
+@pytest.mark.skipif(not is_nixl_available(), reason="requires NIXL")
 def test_qsa_nixl_checksum_after_ring_wrap(tmp_path, vllm_runner, monkeypatch):
     """P exports the position of the ring's last turn, not the first one."""
     import pybase64

@@ -106,6 +106,7 @@ class _RecordingNixl:
         self.dlists: dict[int, np.ndarray] = {}
         self.xfers: list[tuple] = []
         self.registered: list[tuple[list[tuple], object]] = []
+        self.remote_agents: list[bytes] = []
         self._next_handle = 1
 
     def get_reg_descs(self, caches_data, mem_type):
@@ -131,6 +132,7 @@ class _RecordingNixl:
         return handle
 
     def add_remote_agent(self, metadata):
+        self.remote_agents.append(metadata)
         return "remote-agent"
 
     def make_prepped_xfer(
@@ -1945,6 +1947,7 @@ def _make_csa_linear_ple_worker(
     tp_rank: int = 0,
     engine_id: str = "local-engine",
     block_size: int = 4,
+    ring_size: int = 2,
 ):
     """`scratch_aliases` selects which pages the compressor ring overlays;
     `ple_page_size` widens the PLE page beyond the page it shares a region
@@ -1989,7 +1992,7 @@ def _make_csa_linear_ple_worker(
     }
     compressor_state_specs = {
         f"compressor_state.{index}": AttentionSpec(
-            block_size=2,
+            block_size=ring_size,
             num_kv_heads=1,
             head_size=32,
             dtype=torch.float16,
@@ -2039,7 +2042,11 @@ def _make_csa_linear_ple_worker(
             ("compressed.0",),
             ("compressed.1",),
         )
-    page_size = max(256, main_kv_specs["main_kv.0"].page_size_bytes)
+    page_size = max(
+        256,
+        main_kv_specs["main_kv.0"].page_size_bytes,
+        compressor_state_specs["compressor_state.0"].page_size_bytes,
+    )
     # Region 0 hosts the PLE page: its blocks are as wide as the widest page.
     block_strides = [max(page_size, ple_page_size)] + [page_size] * (
         len(tensor_regions) - 1
@@ -2242,15 +2249,33 @@ def test_csa_linear_handshakes_across_the_kv_head_boundary(
 
 
 @pytest.mark.cpu_test
-def test_csa_linear_rejects_smaller_prefill_blocks():
-    """The main KV block doubles in tokens but the ring still moves as one page."""
-    producer = _make_csa_linear_ple_worker(total_kv_heads=2, engine_id="producer")
-    consumer = _make_csa_linear_ple_worker(total_kv_heads=2, tp_size=2, block_size=8)
+@pytest.mark.parametrize(
+    ("p_block", "d_block", "p_ring", "d_ring", "error"),
+    [
+        (4, 8, 2, 2, "identical P/D block sizes"),
+        (8, 4, 2, 2, "identical P/D block sizes"),
+        (8, 8, 4, 8, "identical P/D ring capacities"),
+        (8, 8, 8, 4, "identical P/D ring capacities"),
+    ],
+)
+def test_csa_linear_rejects_incompatible_sizes(p_block, d_block, p_ring, d_ring, error):
+    """Reject mismatched token blocks or ring capacities before registering P."""
+    producer = _make_csa_linear_ple_worker(
+        total_kv_heads=2, engine_id="producer", block_size=p_block, ring_size=p_ring
+    )
+    consumer = _make_csa_linear_ple_worker(
+        total_kv_heads=2, tp_size=2, block_size=d_block, ring_size=d_ring
+    )
     metadata = msgspec.msgpack.decode(
         producer.xfer_handshake_metadata.agent_metadata_bytes, type=NixlAgentMetadata
     )
-    with pytest.raises(NotImplementedError, match="identical P/D block sizes"):
+    with pytest.raises(NotImplementedError, match=error):
         consumer.add_remote_agent(metadata)
+    # Push receivers register the same peer for notifications only.
+    with pytest.raises(NotImplementedError, match=error):
+        consumer._add_notif_only_remote_agent(metadata, 0, 1)
+    assert metadata.engine_id not in consumer.remote_group_ids
+    assert not consumer.nixl_wrapper.remote_agents
     assert not consumer.nixl_wrapper.dlists
 
 
