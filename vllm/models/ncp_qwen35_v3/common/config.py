@@ -110,6 +110,9 @@ class NCPQwen35V3Config(PretrainedConfig):
             self.original_max_position_embeddings = int(
                 original_max_position_embeddings
             )
+        self.rotary_base = float(rotary_base)
+        if kwargs.get("rope_theta") is None:
+            kwargs["rope_theta"] = self.rotary_base
         self.rope_parameters = rope_parameters
         super().__init__(**kwargs)
 
@@ -140,7 +143,6 @@ class NCPQwen35V3Config(PretrainedConfig):
         self.mudd_epsilon = float(mudd_epsilon)
         self.cross_mudd_epsilon = float(cross_mudd_epsilon)
         self.concept_route_epsilon = float(concept_route_epsilon)
-        self.rotary_base = float(rotary_base)
         self.rotary_percent = float(rotary_percent)
         self.mla_rotary_percent = float(mla_rotary_percent)
         self.hidden_act = str(hidden_act)

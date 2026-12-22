@@ -1661,4 +1661,16 @@ def test_yarn_rope_parameter_standardization():
 
     plain_cfg = NCPQwen35V3Config(shift_tokens=3, max_position_embeddings=8192)
     assert not hasattr(plain_cfg, "original_max_position_embeddings")
+    assert plain_cfg.rope_parameters["rope_theta"] == 10_000_000.0
+    assert plain_cfg.mla_rope_parameters["rope_theta"] == 10_000_000.0
+    assert plain_cfg.mla_rope_parameters["partial_rotary_factor"] == 1.0
     patch_rope_parameters(plain_cfg)
+    assert plain_cfg.rope_parameters["rope_theta"] == 10_000_000.0
+
+    custom_base_cfg = NCPQwen35V3Config(
+        shift_tokens=3, max_position_embeddings=8192, rotary_base=500_000.0
+    )
+    assert custom_base_cfg.rope_parameters["rope_theta"] == 500_000.0
+    assert custom_base_cfg.mla_rope_parameters["rope_theta"] == 500_000.0
+    patch_rope_parameters(custom_base_cfg)
+    assert custom_base_cfg.rope_parameters["rope_theta"] == 500_000.0
