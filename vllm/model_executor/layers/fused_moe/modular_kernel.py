@@ -640,7 +640,11 @@ class FusedMoEExperts(ABC):
             value = getattr(self, name, None)
             if isinstance(value, torch.Tensor):
                 setattr(
-                    self, name, refill_derived(layer, prefix + name.lstrip("_"), value)
+                    self,
+                    name,
+                    refill_derived(
+                        layer, prefix + name.lstrip("_"), value, is_constant=True
+                    ),
                 )
 
     def _uses_post_gemm2_hook(self, num_tokens: int) -> bool:

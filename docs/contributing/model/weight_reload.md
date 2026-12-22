@@ -374,9 +374,10 @@ See also [Base Classes and Custom Engines](../../training/weight_updates/engines
    instead of logging and reloading layerwise.
 5. **On your deployment.** The
    [Weight Checker](../../training/weight_updates/weight_checker.md) is a
-   smoke test of your trainer and transport: it hashes the parameters, zeroes
-   them, and checks that resending the same weights restores them. It checks
-   parameters only, and only a same-weight round trip, so it misses stale
-   derived state and moved tensors; it does not replace the refit test. To
-   push a checkpoint without a trainer, see
+   smoke test of your trainer and transport: it hashes tracked weights
+   (parameters, persistent buffers, and `refill_derived()` tensors), zeroes the
+   resettable ones, and checks that resending the same weights restores them.
+   Because it only checks a same-weight round trip on tracked tensors, it can
+   still miss untracked derived state or moved tensors and does not replace the
+   refit test. To push a checkpoint without a trainer, see
    [Verifying a New Model Without a Trainer](../../training/weight_updates/README.md#verifying-a-new-model-without-a-trainer).

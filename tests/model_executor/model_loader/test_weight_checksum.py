@@ -10,11 +10,15 @@ from torch.testing._internal.two_tensor import TwoTensor
 
 from vllm.config import ParallelConfig
 from vllm.model_executor import parameter
+from vllm.model_executor.layers.fused_moe.experts.trtllm_lora_moe import (
+    TrtLlmMxfp4LoRAExperts,
+)
 from vllm.model_executor.model_loader import weight_checksum
 from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
 )
+from vllm.model_executor.utils import derived_tensors, refill_derived
 from vllm.v1.worker import weight_checker as worker_weight_checker
 from vllm.v1.worker.gpu_worker import Worker
 
@@ -30,16 +34,23 @@ class _Model(nn.Module):
         # A strided view, which cannot be reinterpreted as bytes in place.
         self.strided = nn.Parameter(torch.arange(1.0, 7.0)[::2])
         self.scalar = nn.Parameter(torch.tensor(2.0))
-        # Loading never restores buffers, so reset must leave them alone.
+        # Persistent buffers (float, int, singleton strided) are hashed, not zeroed.
         self.register_buffer("k_scale", torch.tensor(2.0))
+        self.register_buffer("summary_idxs", torch.tensor([1, 3, 5], dtype=torch.int64))
+        self.register_buffer("singleton_strided", torch.tensor([2.0, 3.0])[::2])
+        # Non-persistent scratch buffers are excluded unless tracked via refill_derived.
+        self.register_buffer("scratch", torch.tensor(3.0), persistent=False)
 
 
-def test_digests_cover_every_parameter():
+def test_digests_cover_parameters_and_persistent_buffers():
     assert set(compute_tensor_digests(_Model())) == {
         "linear.weight",
         "linear.bias",
         "strided",
         "scalar",
+        "k_scale",
+        "summary_idxs",
+        "singleton_strided",
     }
 
 
@@ -48,8 +59,134 @@ def test_zero_weights_changes_every_parameter_and_no_buffer():
     before = compute_tensor_digests(model)
     zero_weights(model)
     after = compute_tensor_digests(model)
-    assert all(before[name] != after[name] for name in before)
+    for name in ("linear.weight", "linear.bias", "strided", "scalar"):
+        assert before[name] != after[name]
+    for name in ("k_scale", "summary_idxs", "singleton_strided"):
+        assert after[name] == before[name]
     assert model.k_scale.item() == 2.0
+    assert torch.equal(model.summary_idxs, torch.tensor([1, 3, 5], dtype=torch.int64))
+    assert model.singleton_strided.item() == 2.0
+    assert model.scratch.item() == 3.0
+
+
+def test_derived_tensors_and_keep_constants_checksum_and_reset():
+    model = nn.Module()
+    model.layer = nn.Linear(2, 2, bias=False)
+    nn.init.ones_(model.layer.weight)
+    refill_derived(model.layer, "_a1_gscale", torch.full((2,), 3.0))
+    refill_derived(model.layer, "_mask", torch.tensor([True, False]))
+    # Mirror gate_linear.py: a persistent=False buffer populated via refill_derived.
+    model.layer.register_buffer("_bf16x3_weight", None, persistent=False)
+    refill_derived(model.layer, "_bf16x3_weight", torch.full((2,), 4.0))
+    refill_derived(model.layer, "_opt", torch.ones(2))
+    refill_derived(model.layer, "_opt", None)
+    refill_derived(model.layer, "_handle", torch.ones(2))
+    refill_derived(model.layer, "_handle", SimpleNamespace(w=torch.ones(2)))
+    assert "_handle" not in derived_tensors(model.layer)
+
+    experts = object.__new__(TrtLlmMxfp4LoRAExperts)
+    experts.gemm1_alpha = torch.tensor([5.0])
+    experts.keep_constants(model.layer)
+
+    before = compute_tensor_digests(model)
+    assert set(before) == {
+        "layer.weight",
+        "layer._a1_gscale",
+        "layer._mask",
+        "layer._bf16x3_weight",
+        "layer._experts_gemm1_alpha",
+    }
+
+    zero_weights(model)
+    after = compute_tensor_digests(model)
+    for name in (
+        "layer.weight",
+        "layer._a1_gscale",
+        "layer._mask",
+        "layer._bf16x3_weight",
+    ):
+        assert after[name] != before[name]
+    assert after["layer._experts_gemm1_alpha"] == before["layer._experts_gemm1_alpha"]
+    assert experts.gemm1_alpha.item() == 5.0
+
+    model.layer.weight.data.fill_(1.0)
+    refill_derived(model.layer, "_a1_gscale", torch.full((2,), 3.0))
+    refill_derived(model.layer, "_mask", torch.tensor([True, False]))
+    refill_derived(model.layer, "_bf16x3_weight", torch.full((2,), 4.0))
+    assert compute_tensor_digests(model) == before
+
+
+def test_reset_protects_aliases_of_protected_storage():
+    model = nn.Module()
+    model.register_buffer("buf", torch.tensor([2.0, 3.0]))
+    model.param_alias = nn.Parameter(model.buf)
+    # Non-zero storage offset guards against comparing tensor.data_ptr().
+    derived_alias = refill_derived(model, "_derived_alias", model.buf[1:])
+
+    const = refill_derived(model, "_const", torch.tensor([4.0, 5.0]), is_constant=True)
+    const_alias = refill_derived(model, "_const_alias", const.view(2, 1))
+
+    # Parameter-to-parameter aliases (tied/shared views) must still reset.
+    p = nn.Parameter(torch.tensor([6.0, 7.0]))
+    model.p1 = model.p2 = p
+    model.p_view = nn.Parameter(p.data[:1])
+
+    zero_weights(model)
+    torch.testing.assert_close(model.buf, torch.tensor([2.0, 3.0]))
+    torch.testing.assert_close(derived_alias, torch.tensor([3.0]))
+    torch.testing.assert_close(const, torch.tensor([4.0, 5.0]))
+    torch.testing.assert_close(const_alias, torch.tensor([[4.0], [5.0]]))
+    torch.testing.assert_close(model.p1, torch.zeros(2))
+    torch.testing.assert_close(model.p_view, torch.zeros(1))
+
+
+def test_skip_weight_check_excludes_storage_from_checksum_and_reset():
+    model = nn.Module()
+    model.kept = nn.Parameter(torch.ones(2))
+    skipped_data = torch.full((2,), 2.0)
+    # Non-zero-offset alias registered before the flagged tensor is still excluded.
+    model.alias_of_skipped = nn.Parameter(skipped_data[1:])
+    model.skipped_param = nn.Parameter(skipped_data)
+    model.skipped_param._skip_weight_check = True
+    # An empty view still shares storage with its base tensor.
+    model.empty_view_base = nn.Parameter(torch.full((2,), 2.5))
+    empty_view = refill_derived(model, "_empty_view", model.empty_view_base.data[1:1])
+    empty_view._skip_weight_check = True
+    model.register_buffer("skipped_buf", torch.full((2,), 3.0))
+    model.skipped_buf._skip_weight_check = True
+    skipped_derived = refill_derived(model, "_skipped_derived", torch.full((2,), 4.0))
+    skipped_derived._skip_weight_check = True
+
+    assert set(compute_tensor_digests(model)) == {"kept"}
+
+    zero_weights(model)
+    torch.testing.assert_close(model.kept, torch.zeros(2))
+    torch.testing.assert_close(model.skipped_param, torch.full((2,), 2.0))
+    torch.testing.assert_close(model.empty_view_base, torch.full((2,), 2.5))
+    torch.testing.assert_close(model.skipped_buf, torch.full((2,), 3.0))
+    torch.testing.assert_close(skipped_derived, torch.full((2,), 4.0))
+
+
+def test_skip_weight_check_on_wrapper_subclass():
+    model = nn.Module()
+    outer = nn.Parameter(
+        TwoTensor(torch.full((2,), 5.0), torch.full((2,), 6.0)), requires_grad=False
+    )
+    outer._skip_weight_check = True
+    model.outer = outer
+
+    model.partial = nn.Parameter(
+        TwoTensor(torch.full((2,), 7.0), torch.full((2,), 8.0)), requires_grad=False
+    )
+    model.partial.a._skip_weight_check = True
+
+    assert set(compute_tensor_digests(model)) == {"partial.b"}
+
+    zero_weights(model)
+    torch.testing.assert_close(outer.a, torch.full((2,), 5.0))
+    torch.testing.assert_close(outer.b, torch.full((2,), 6.0))
+    torch.testing.assert_close(model.partial.a, torch.full((2,), 7.0))
+    torch.testing.assert_close(model.partial.b, torch.zeros(2))
 
 
 def test_shared_weight_partitions_are_hashed_and_reset(monkeypatch):
@@ -209,12 +346,20 @@ _ACCEL_COUNT = torch.accelerator.device_count() if _ACCEL_TYPE is not None else 
 
 def _serial_digests(model: nn.Module) -> dict[str, str]:
     expected = {}
-    for name, param in model.named_parameters():
-        parts = [(name, param)]
-        if isinstance(param, TwoTensor):
-            parts = [(f"{name}.{a}", getattr(param, a)) for a in ("a", "b")]
+    for name, tensor in model.state_dict(keep_vars=True).items():
+        parts = [(name, tensor)]
+        if isinstance(tensor, TwoTensor):
+            parts = [(f"{name}.{a}", getattr(tensor, a)) for a in ("a", "b")]
         for key, t in parts:
-            data = t.detach().cpu().contiguous().view(-1).view(torch.uint8).numpy()
+            data = (
+                t.detach()
+                .cpu()
+                .contiguous()
+                .unsqueeze(-1)
+                .view(torch.uint8)
+                .flatten()
+                .numpy()
+            )
             expected[key] = hashlib.sha256(data).hexdigest()
     return expected
 

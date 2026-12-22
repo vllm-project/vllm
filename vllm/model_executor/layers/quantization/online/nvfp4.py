@@ -44,7 +44,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.offloader import UVAOffloader, get_offloader
-from vllm.model_executor.utils import replace_parameter
+from vllm.model_executor.utils import refill_derived, replace_parameter
 from vllm.platforms import current_platform
 
 FLOAT8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
@@ -383,6 +383,10 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
             assert self.moe_quant_config.g2_alphas is not None
             self.moe_quant_config.g1_alphas.copy_(w13_scale_2)
             self.moe_quant_config.g2_alphas.copy_(w2_scale_2)
+            if isinstance(getattr(layer, "_a1_gscale", None), torch.Tensor):
+                refill_derived(layer, "_a1_gscale", 1.0 / a13_scale)
+            if isinstance(getattr(layer, "_a2_gscale", None), torch.Tensor):
+                refill_derived(layer, "_a2_gscale", 1.0 / a2_scale)
 
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 

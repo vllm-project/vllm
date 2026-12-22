@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import functools
 import mmap
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, overload
@@ -307,15 +308,21 @@ def register_or_replace_parameter(
 
 
 @overload
-def refill_derived(obj: object, name: str, new: None) -> None: ...
+def refill_derived(
+    obj: object, name: str, new: None, *, is_constant: bool = False
+) -> None: ...
 
 
 @overload
-def refill_derived(obj: object, name: str, new: torch.Tensor) -> torch.Tensor: ...
+def refill_derived(
+    obj: object, name: str, new: torch.Tensor, *, is_constant: bool = False
+) -> torch.Tensor: ...
 
 
 @overload
-def refill_derived(obj: object, name: str, new: Any) -> Any: ...
+def refill_derived(
+    obj: object, name: str, new: Any, *, is_constant: bool = False
+) -> Any: ...
 
 
 def _iter_leaf_tensors(obj: Any):
@@ -332,12 +339,17 @@ def _iter_leaf_tensors(obj: Any):
             yield from _iter_leaf_tensors(v)
 
 
-def refill_derived(obj: object, name: str, new: Any) -> Any:
-    """Set `obj.name` (a plain attribute, never a parameter or buffer) to a
+def refill_derived(
+    obj: object, name: str, new: Any, *, is_constant: bool = False
+) -> Any:
+    """Set `obj.name` (a plain attribute or non-persistent buffer) to a
     tensor or handle derived from the weights. Matching leaf tensors are
     refilled in place so captured CUDA graphs keep their addresses; they must
-    own their storage. Returns the value now held under `name`."""
+    own their storage. Pass `is_constant=True` on each call for tensors
+    that weight checksums hash but reset must not zero (such as
+    `keep_constants`). Returns the value now held under `name`."""
     old = getattr(obj, name, None)
+    result: Any = None
     if old is not None and new is not None and type(old) is type(new):
         old_ts, new_ts = list(_iter_leaf_tensors(old)), list(_iter_leaf_tensors(new))
         if (
@@ -357,9 +369,25 @@ def refill_derived(obj: object, name: str, new: Any) -> Any:
             for a, b in zip(old_ts, new_ts):
                 if a is not None and b is not None and a.data_ptr() != b.data_ptr():
                     a.copy_(b)
-            return old
-    setattr(obj, name, new)
-    return new
+            result = old
+    if result is None:
+        setattr(obj, name, new)
+        result = new
+    if isinstance(obj, torch.nn.Module):
+        tracked = obj.__dict__.get("_derived_tensors")
+        if isinstance(result, torch.Tensor):
+            if tracked is None:
+                tracked = {}
+                obj.__dict__["_derived_tensors"] = tracked
+            tracked[name] = is_constant
+        elif tracked is not None:
+            tracked.pop(name, None)
+    return result
+
+
+def derived_tensors(module: torch.nn.Module) -> Mapping[str, bool]:
+    """Return `{attr: is_constant}` for tensors tracked by `refill_derived`."""
+    return module.__dict__.get("_derived_tensors") or {}
 
 
 def move_parameter(layer: torch.nn.Module, src_name: str, dst_name: str) -> None:
