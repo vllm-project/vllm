@@ -849,6 +849,10 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     its [DFlash](../features/speculative_decoding/README.md) path.
 
 !!! note
+    For Muse Spark text attention on NVIDIA GPUs, use `--lora-target-modules qkv_proj o_proj`.
+    The packed `qkv_proj` includes the attention output gate. Routed expert LoRA is unsupported.
+
+!!! note
     On ROCm gfx950 (MI355X) with AITER and tensor parallelism,
     `MuseSparkForConditionalGeneration` can run large eager prefill steps with Ulysses
     sequence parallelism on top of the token-sharded residual stream
