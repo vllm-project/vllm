@@ -143,10 +143,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             # The chunks this admission's own lookup confirmed are readable
             # from the offload tiers need not be stored again. This also
             # covers a sibling connector (e.g. the decode side of PD) loading
-            # the prefix into the GPU cache instead of this connector. A local
-            # GPU prefix hit alone leaves the lookup at 0 and stores as before.
+            # the prefix into the GPU cache instead of this connector. Lookup
+            # starts after any GPU hit, so it cannot certify that local prefix.
             if (
                 req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
+                and req_status.num_locally_computed_tokens == 0
                 and req_status.num_offload_hit_tokens > 0
             ):
                 # The hit boundary in chunks for this admission, as recorded by
