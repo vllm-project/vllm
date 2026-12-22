@@ -518,20 +518,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       "csrc/quantization/awq/gemm_kernels.cu"
       "csrc/minimax_reduce_rms_kernel.cu")
 
-    # Arch sets shared by the kernels below, see cuda_archs_for_compiler.
-    set(SM100_ARCHS
-      12.8: 10.0a 10.1a 10.3a
-      13.0: 10.0f 11.0f # 10.0f overrides 10.0a and 10.3a
-      13.4: 10.7f
-    )
-    set(SM120_ARCHS
-      12.8: 12.0a 12.1a
-      13.0: 12.0f # overrides 12.0a 12.1a
-    )
-    set(SM90_PLUS_ARCHS 12.8: 9.0a ${SM100_ARCHS} ${SM120_ARCHS})
-    set(SM80_SM90_ARCHS 8.0 9.0+PTX)
-    set(NVLINK_MULTICAST_ARCHS 9.0a 10.0a 10.3a 13.0: 10.0f 10.3f)
-
     #
     # Machete kernels (Hopper only)
     #
@@ -582,7 +568,6 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     # Marlin is also built for 9.0, since Machete does not support all of its
     # group sizes and shapes.
-    set(MARLIN_ARCHS 7.5 8.0+PTX)
     cuda_archs_for_compiler(MARLIN_OTHER_ARCHS "${CUDA_ARCHS}" ${MARLIN_ARCHS})
     if(MARLIN_OTHER_ARCHS)
       # Sources are generated for preselected input type pairs and schedules.

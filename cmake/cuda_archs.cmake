@@ -1,6 +1,6 @@
 # CUDA architecture selection helpers, also usable with cmake -P.
 #
-# Register CUDA kernels with optional_cuda_sources in utils.cmake. Selection
+# Register CUDA kernels with optional_cuda_sources in cuda.cmake. Selection
 # starts from CUDA_ARCHS after the build has filtered the requested targets.
 # Reuse a shared list such as SM90_PLUS_ARCHS when its requirements match.
 #
@@ -29,6 +29,37 @@
 #     Neither 10.0a nor 10.7 alone would trigger it. Extras cannot trigger
 #     other extras.
 include_guard(GLOBAL)
+
+# Shared kernel targets for cuda_archs_for_compiler.
+set(SM100_ARCHS
+  12.8: 10.0a 10.1a 10.3a
+  13.0: 10.0f 11.0f # 10.0f overrides 10.0a and 10.3a
+  13.4: 10.7f
+)
+set(SM120_ARCHS
+  12.8: 12.0a 12.1a
+  13.0: 12.0f # overrides 12.0a 12.1a
+)
+set(SM90_PLUS_ARCHS 12.8: 9.0a ${SM100_ARCHS} ${SM120_ARCHS})
+set(SM80_SM90_ARCHS 8.0 9.0+PTX)
+set(NVLINK_MULTICAST_ARCHS 9.0a 10.0a 10.3a 13.0: 10.0f 10.3f)
+set(MARLIN_ARCHS 7.5 8.0+PTX)
+
+# Prefer the SASS target when Torch emits mismatched virtual and real
+# architectures. PTX-only flags have just the virtual architecture.
+function(extract_unique_cuda_archs_ascending OUT_ARCHES CUDA_ARCH_FLAGS)
+  set(_archs)
+  foreach(_flag IN LISTS CUDA_ARCH_FLAGS)
+    if(_flag MATCHES "code=sm_([0-9]+)([0-9][af]?)")
+      list(APPEND _archs "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}")
+    elseif(_flag MATCHES "arch=compute_([0-9]+)([0-9][af]?)")
+      list(APPEND _archs "${CMAKE_MATCH_1}.${CMAKE_MATCH_2}")
+    endif()
+  endforeach()
+  list(REMOVE_DUPLICATES _archs)
+  list(SORT _archs COMPARE NATURAL ORDER ASCENDING)
+  set(${OUT_ARCHES} ${_archs} PARENT_SCOPE)
+endfunction()
 
 # Parse <major>.<minor>[a|f][+PTX].
 macro(_vllm_cuda_arch_parse ARCH VER SFX PTX)
