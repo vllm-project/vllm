@@ -213,6 +213,8 @@ When the head block (least recently used block) of the free queue is cached, we 
 
 In this example, we assume the block size is 4 (each block can cache 4 tokens), and we have 10 blocks in the KV-cache manager in total.
 
+In the figures, the `Ref cnt` column next to Cache Blocks shows the `ref_cnt` of each cached block. It is a field of the block, not of the dict. A block with a count of 0 is in the free queue. A cached block in use is not in the free queue, but it is still in the cache and can be hit by other requests. Blocks without a hash are not in Cache Blocks, so their count is not shown.
+
 **Time 1: The cache is empty and a new request comes in.** We allocate 4 blocks. 3 of them are already full and cached. The fourth block is partially full with 3 of 4 tokens.
 
 ![Example Time 1](../assets/design/prefix_caching/example-time-1.png)
@@ -233,6 +235,6 @@ In this example, we assume the block size is 4 (each block can cache 4 tokens), 
 
 ![Example Time 5](../assets/design/prefix_caching/example-time-6.png)
 
-**Time 6: Request 2 comes in with the 29 prompt tokens, where the first 12 tokens are the same as request 0\.** Note that even the block order in the free queue was `6 - 4 - 7 - 8 - 9 - 3 - 2 - 5 - 1 - 0`, the cache hit blocks (i.e., 0, 1, 2) are touched and removed from the queue before allocation, so the free queue becomes `6 - 4 - 7 - 8 - 9 - 3 - 5`. As a result, the allocated blocks are 0 (cached), 1 (cached), 2 (cached), 6, 4, 7, 8, 9. Blocks 6 and 4 have no hash and are reused first, so no cached block is evicted. If the request needed one more block, block 3, the new head of the free queue, would be evicted.
+**Time 6: Request 2 comes in with the 29 prompt tokens, where the first 12 tokens are the same as request 0\.** Note that even the block order in the free queue was `6 - 4 - 7 - 8 - 9 - 3 - 2 - 5 - 1 - 0`, the cache hit blocks (i.e., 0, 1, 2) are touched and removed from the queue before allocation, so the free queue becomes `6 - 4 - 7 - 8 - 9 - 3 - 5`. As a result, the allocated blocks are 0 (cached), 1 (cached), 2 (cached), 4, 6, 7, 8, 9 (new blocks are sorted by ID after they are popped). Blocks 6 and 4 have no hash and are reused first, so no cached block is evicted. If the request needed one more block, block 3, the new head of the free queue, would be evicted.
 
 ![Example Time 6](../assets/design/prefix_caching/example-time-7.png)
