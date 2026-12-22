@@ -590,8 +590,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     topk_ids=topk_ids,
                     topk_weights=topk_weights,
                     expert_map=expert_map,
-                    w1=w1,
-                    w2=w2,
                     num_tokens=num_tokens,
                     top_k_num=top_k_num,
                     add_inputs=False,
@@ -627,8 +625,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     topk_ids=topk_ids,
                     topk_weights=topk_weights,
                     expert_map=expert_map,
-                    w1=w1,
-                    w2=w2,
                     num_tokens=num_tokens,
                     top_k_num=top_k_num,
                 )
@@ -786,8 +782,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     num_tokens_post_padded_lora=num_tokens_post_padded_lora,
                     token_lora_mapping=token_lora_mapping,
                     num_tokens=num_tokens,
-                    w1=w1,
-                    w2=w2,
                     top_k_num=top_k_num,
                     add_inputs=False,
                 )
@@ -814,8 +808,6 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                     num_tokens_post_padded_lora=num_tokens_post_padded_lora,
                     token_lora_mapping=token_lora_mapping,
                     num_tokens=num_tokens,
-                    w1=w1,
-                    w2=w2,
                     top_k_num=top_k_num,
                 )
 
@@ -1016,8 +1008,6 @@ class TritonWNA16Experts(TritonExperts):
                 topk_ids=topk_ids,
                 topk_weights=topk_weights,
                 expert_map=expert_map,
-                w1=w1,
-                w2=w2,
                 num_tokens=num_tokens,
                 top_k_num=top_k_num,
             )
@@ -1067,8 +1057,6 @@ class TritonWNA16Experts(TritonExperts):
                 num_tokens_post_padded_lora=lora_meta[2],
                 token_lora_mapping=lora_meta[3],
                 num_tokens=num_tokens,
-                w1=w1,
-                w2=w2,
                 top_k_num=top_k_num,
             )
 
