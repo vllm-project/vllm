@@ -9,7 +9,11 @@ from transformers import Qwen3Config
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
-from vllm.model_executor.models.qwen4_dspine2 import Qwen4DSpine2DraftModel
+from vllm.model_executor.models.qwen4_dspine2 import (
+    Qwen4DSpine2DraftModel,
+    _gdn_conv,
+    _sublayer_conv,
+)
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.worker.gpu.spec_decode.dspine.config import (
@@ -20,6 +24,7 @@ from vllm.v1.worker.gpu.spec_decode.dspine.speculator import (
     DSpine2Speculator,
     DSpineSpeculator,
     _full_vocab_weight,
+    _maybe_override_dspine_config,
     check_dspine_lm_head,
 )
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
@@ -27,6 +32,38 @@ from vllm.v1.worker.gpu.spec_decode.speculator_config import (
     get_method_config_class,
     get_speculator_config_class,
 )
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_sublayer_conv_respects_proposal_boundaries(side):
+    # Check the b8 checkpoint layout against independent per-request shifts.
+    rng = torch.Generator().manual_seed(42)
+    x = torch.randn(2, 7, 2048, generator=rng, dtype=torch.bfloat16)
+    projection = torch.randn(2, 7, 512, generator=rng, dtype=torch.bfloat16)
+    base = torch.randn(2, 2, 2048, generator=rng, dtype=torch.bfloat16)
+    delta = projection.chunk(2, dim=-1)[side].float().repeat_interleave(16, dim=-1)
+    current, previous = delta.chunk(2, dim=-1)
+    expected = (current + base[side, 0]) * x
+    expected[:, 1:] += (previous[:, 1:] + base[side, 1]) * x[:, :-1]
+    actual = _sublayer_conv(x, projection, base.float(), side)
+    torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
+
+
+def test_gdn_conv_masks_uncommitted_history():
+    x = torch.arange(42, dtype=torch.bfloat16).view(2, 7, 3)
+    boundary = torch.full((2, 3, 3), float("nan"), dtype=x.dtype)
+    boundary[0, -1] = 2
+    valid = torch.tensor([[False, False, True], [False, False, False]])
+    weight = torch.arange(12, dtype=x.dtype).view(3, 4)
+    history = torch.zeros_like(boundary)
+    history[0, -1] = 2
+    rows = torch.cat((history, x), dim=1).float()
+    expected = torch.stack(
+        [(rows[:, i : i + 4] * weight.T).sum(dim=1) for i in range(7)], dim=1
+    )
+    torch.testing.assert_close(
+        _gdn_conv(x, boundary, valid, weight), torch.nn.functional.silu(expected)
+    )
 
 
 def _draft_config() -> dict:
@@ -100,7 +137,37 @@ def test_dspine_checkpoint_dispatch(method, second):
     arch = "Qwen4DSpine2DraftModel" if second else "DSpineDraftModel"
     model_cls = ModelRegistry.models[arch].load_model_cls()
     declared = model_cls.speculator_config_class
-    hf = Qwen3Config(**(_draft_config() if second else {"architectures": [arch]}))
+    # The original Tencent b16 checkpoint also has model_type=qwen3.
+    hf = (
+        Qwen3Config(**_draft_config())
+        if second
+        else Qwen3Config(
+            architectures=[arch],
+            block_size=16,
+            num_hidden_layers=5,
+            code_bridge_second_pass={
+                "mode": "serial_table",
+                "first_exact": 4,
+                "head_topk": 16,
+            },
+            dflash_config={
+                "draft_block_causal": True,
+                "selected_prefix_code_bridge": {
+                    "code_size": 1024,
+                    "rank": 512,
+                    "eps": 1e-6,
+                },
+                "selected_prefix_feature_layers": [1, 2, 3, 4, 5],
+                "selected_prefix_feature_write_mode": "independent",
+                "selected_prefix_feature_writes": True,
+                "selected_prefix_terminal": False,
+                "selected_prefix_last_write_refine": {
+                    "kind": "exact_sender",
+                    "head_topk": 16,
+                },
+            },
+        )
+    )
     draft = SimpleNamespace(
         model="local-draft",
         hf_config=hf,
@@ -110,7 +177,7 @@ def test_dspine_checkpoint_dispatch(method, second):
     spec = SimpleNamespace(
         method=method,
         custom_method=None,
-        num_speculative_tokens=7,
+        num_speculative_tokens=hf.block_size - 1,
         prefill_context_kv_only=False,
         draft_model_config=draft,
         update_arch_=lambda: None,
@@ -131,14 +198,21 @@ def test_dspine_checkpoint_dispatch(method, second):
     assert config.parallel_drafting and config.uses_aux_hidden_states
     assert not config.supports_watermarking
     assert config.projects_context_kv is not second
-    assert config.num_lookahead_tokens == (0 if second else 8)
+    assert config.num_lookahead_tokens == (0 if second else 16)
     assert config.num_prefill_lookahead_tokens == (0 if second else 1)
-    assert config.max_num_draft_seqs(128) == (None if second else 16)
+    assert config.max_num_draft_seqs(128) == (None if second else 8)
     if second:
         assert draft.hf_config.aux_hidden_state == "hc_mix"
         spec.num_speculative_tokens = 8
         with pytest.raises(ValueError, match="num_speculative_tokens=7"):
             cls.apply_options(spec)
+    else:
+        _maybe_override_dspine_config(draft.hf_config)
+        settings = draft.hf_config.dflash_config
+        assert settings["block_size"] == 16
+        assert settings["transition_top_k"] == 16
+        assert settings["transfer_dim"] == 1024
+        assert settings["message_dim"] == 512
 
 
 def test_dspine_lm_head_must_allow_direct_weight_reads():

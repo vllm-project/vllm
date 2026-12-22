@@ -13,27 +13,16 @@ from torch import nn
 
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.model_executor.models.qwen3_dflash2 import _grouped_conv
 from vllm.v1.worker.gpu.spec_decode.dspine.config import (
     DSpine2SpeculatorConfig,
 )
 
 
-def _rmsnorm(
-    x: torch.Tensor, weight: torch.Tensor, eps: float, *, one_plus: bool = False
-) -> torch.Tensor:
+def _rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     xf = x.float()
-    w = (1.0 + weight.float()) if one_plus else weight.float()
     inv = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
-    return (xf * inv * w).to(x.dtype)
-
-
-def _rmsnorm_f32(
-    x: torch.Tensor, weight: torch.Tensor, eps: float, *, one_plus: bool = False
-) -> torch.Tensor:
-    xf = x.float()
-    w = (1.0 + weight.float()) if one_plus else weight.float()
-    inv = torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps)
-    return xf * inv * w
+    return (xf * inv * weight.float()).to(x.dtype)
 
 
 def _swiglu(gu: torch.Tensor, d_ff: int) -> torch.Tensor:
@@ -63,43 +52,35 @@ def _apply_rope(
     return out.to(x.dtype)
 
 
-def _dflash_conv_prep(
-    hn: torch.Tensor,
-    proj_out: torch.Tensor,
-    base: torch.Tensor,
+def _sublayer_conv(
+    x: torch.Tensor, projection: torch.Tensor, base: torch.Tensor, side: int
 ) -> torch.Tensor:
-    """Apply the 2-tap sublayer convolution."""
-    c, bsz, hidden = hn.shape
-    # c_ptr layout: [prep0(128), prep1(128), finish0(128), finish1(128)].
-    prep0 = proj_out[..., :128].float().repeat_interleave(16, dim=-1)
-    prep1 = proj_out[..., 128:256].float().repeat_interleave(16, dim=-1)
-    base_flat = base.reshape(-1, hidden)
-    out = (base_flat[0].float() + prep0) * hn.float()
-    if bsz > 1:
-        out[:, 1:] += (base_flat[1].float() + prep1[:, 1:]) * hn[:, :-1].float()
-    return out.to(torch.bfloat16)
+    """Apply the prepare (0) or finish (1) half of a DFlash2 kernel."""
+    # Only proposal rows enter the convolution. The anchor is external.
+    _, width, hidden = x.shape
+    taps, group_size = 2, 16
+    groups = hidden // group_size
+    delta = projection.reshape(-1, 2, taps, groups)[:, side]
+    kernel = base.view(2, taps, hidden)[side]
+    out = _grouped_conv(x.flatten(0, 1), delta, kernel, width, groups, group_size, taps)
+    return out.to(x.dtype).view_as(x)
 
 
-def _dflash_conv_finish(
-    sub: torch.Tensor,
-    proj_out: torch.Tensor,
-    base: torch.Tensor,
-    res: torch.Tensor,
-    *,
-    extra: torch.Tensor | None = None,
+def _gdn_conv(
+    x: torch.Tensor, boundary: torch.Tensor, valid: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
-    """Finish the 2-tap sublayer convolution and add the residual."""
-    c, bsz, hidden = sub.shape
-    base_flat = base.reshape(-1, hidden)
-    finish0 = proj_out[..., 256:384].float().repeat_interleave(16, dim=-1)
-    finish1 = proj_out[..., 384:512].float().repeat_interleave(16, dim=-1)
-    acc = (base_flat[2].float() + finish0) * sub.float()
-    if bsz > 1:
-        acc[:, 1:] += (base_flat[3].float() + finish1[:, 1:]) * sub[:, :-1].float()
-    out = (res.float() + acc.to(torch.bfloat16).float()).to(torch.bfloat16)
-    if extra is not None:
-        out = (out.float() + extra.unsqueeze(1)).to(torch.bfloat16)
-    return out
+    """Causal four-tap convolution over Q or packed QKV, followed by SiLU."""
+    history = torch.where(valid.bool().unsqueeze(-1), boundary, 0.0)
+    rows = torch.cat((history, x), dim=1).float()
+    w = weight.float()
+    out = rows[:, 3:] * w[:, 3]
+    for tap in (2, 1, 0):
+        out += rows[:, tap : tap + x.shape[1]] * w[:, tap]
+    return F.silu(out)
+
+
+def _normalize_head(x: torch.Tensor) -> torch.Tensor:
+    return x * torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + 1e-6)
 
 
 def _expected_weight_keys() -> set[str]:
@@ -198,14 +179,13 @@ def _expected_weight_keys() -> set[str]:
                 f"{p}.clsm_gate.s_down.bias",
                 f"{p}.clsm_gate.s_down.weight",
                 f"{p}.gdn_reader.conv_q_weight",
+                f"{p}.gdn_reader.in_proj_z.weight",
                 f"{p}.gdn_reader.norm.weight",
                 f"{p}.gdn_reader.out_proj.weight",
                 f"{p}.gdn_reader.q_proj.weight",
             }
         )
-        if mode == "readonly":
-            keys.add(f"{p}.gdn_reader.in_proj_z.weight")
-        else:
+        if mode != "readonly":
             keys.update(
                 {
                     f"{p}.gdn_reader.A_log",
@@ -213,7 +193,6 @@ def _expected_weight_keys() -> set[str]:
                     f"{p}.gdn_reader.dt_bias",
                     f"{p}.gdn_reader.in_proj_a.weight",
                     f"{p}.gdn_reader.in_proj_b.weight",
-                    f"{p}.gdn_reader.in_proj_z.weight",
                     f"{p}.gdn_reader.kv_proj.weight",
                 }
             )
@@ -260,17 +239,15 @@ class Qwen4DSpine2DraftModel(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded: set[str] = set()
-        seen: set[str] = set()
         raw: dict[str, torch.Tensor] = {}
         for name, tensor in weights:
-            clean = name[len("model.") :] if name.startswith("model.") else name
-            if clean in seen:
+            clean = name.removeprefix("model.")
+            if clean in raw:
                 raise ValueError(f"Duplicate DSpine2 checkpoint weight: {clean}")
-            seen.add(clean)
             raw[clean] = tensor.detach()
             loaded.add(name)
-        unknown = sorted(seen - self._expected_keys)
-        missing = sorted(self._expected_keys - seen)
+        unknown = sorted(raw.keys() - self._expected_keys)
+        missing = sorted(self._expected_keys - raw.keys())
         if unknown or missing:
             raise ValueError(
                 "DSpine2 checkpoint key mismatch: "
@@ -311,16 +288,11 @@ class Qwen4DSpine2DraftModel(nn.Module):
             raise ValueError(
                 "DSpine2 bridge.cluster_is_novel must equal valid & ~in_core."
             )
-        if tuple(raw["bridge.centroids_raw"].shape) != (1024, self.hidden_size):
-            raise ValueError("DSpine2 bridge.centroids_raw has an invalid shape.")
-        if tuple(raw["bridge.centroids_unit"].shape) != (1024, self.hidden_size):
-            raise ValueError("DSpine2 bridge.centroids_unit has an invalid shape.")
-        if not torch.isfinite(raw["bridge.centroids_raw"]).all():
-            raise ValueError("DSpine2 bridge.centroids_raw contains non-finite values.")
-        if not torch.isfinite(raw["bridge.centroids_unit"]).all():
-            raise ValueError(
-                "DSpine2 bridge.centroids_unit contains non-finite values."
-            )
+        for name in ("bridge.centroids_raw", "bridge.centroids_unit"):
+            if raw[name].shape != (1024, self.hidden_size):
+                raise ValueError(f"DSpine2 {name} has an invalid shape.")
+            if not torch.isfinite(raw[name]).all():
+                raise ValueError(f"DSpine2 {name} contains non-finite values.")
 
     @torch.no_grad()
     def bind_target_vocab_and_pack(
@@ -357,6 +329,12 @@ class Qwen4DSpine2DraftModel(nn.Module):
             raise RuntimeError("DSpine2 draft weights were not loaded.")
         raw = {k: v.to(device) for k, v in self._raw_state.items()}
         self._validate_codebook(raw)
+
+        def bf16(name: str) -> torch.Tensor:
+            return raw[name].to(torch.bfloat16).contiguous()
+
+        def packed(*names: str) -> torch.Tensor:
+            return torch.cat([bf16(name) for name in names])
 
         self.device = device
         self.tp_rank = tp_rank
@@ -395,15 +373,13 @@ class Qwen4DSpine2DraftModel(nn.Module):
             raw["bridge.cluster_is_novel"].to(torch.bool).contiguous()
         )
 
-        self.aux_norm_w5 = (
-            torch.stack([raw[f"aux_fusion.norms.{i}.weight"] for i in range(5)], dim=0)
-            .to(torch.bfloat16)
-            .contiguous()
+        self.aux_norm_w5 = torch.stack(
+            [bf16(f"aux_fusion.norms.{i}.weight") for i in range(5)]
         )
-        self.aux_down_w = raw["aux_fusion.down.weight"].to(torch.bfloat16).contiguous()
-        self.aux_up_w = raw["aux_fusion.up.weight"].to(torch.bfloat16).contiguous()
-        self.mtp_ew = raw["mtp_slot0.enorm.weight"].to(torch.bfloat16).contiguous()
-        self.mtp_hw = raw["mtp_slot0.hnorm.weight"].to(torch.bfloat16).contiguous()
+        self.aux_down_w = bf16("aux_fusion.down.weight")
+        self.aux_up_w = bf16("aux_fusion.up.weight")
+        self.mtp_ew = bf16("mtp_slot0.enorm.weight")
+        self.mtp_hw = bf16("mtp_slot0.hnorm.weight")
         self.mtp_eh_w = (
             (
                 raw["mtp_slot0.eh_proj.weight"].float()
@@ -412,13 +388,13 @@ class Qwen4DSpine2DraftModel(nn.Module):
             .to(torch.bfloat16)
             .contiguous()
         )
-        self.si_ew = raw["slot_init.enorm.weight"].to(torch.bfloat16).contiguous()
-        self.si_hw = raw["slot_init.hnorm.weight"].to(torch.bfloat16).contiguous()
-        self.si_down_w = raw["slot_init.down.weight"].to(torch.bfloat16).contiguous()
-        self.si_up = raw["slot_init.up"].to(torch.bfloat16).contiguous()
-        self.si_embed = raw["slot_init.slot_embed"].to(torch.bfloat16).contiguous()
-        self.ctx_proj_w = raw["context_proj.weight"].to(torch.bfloat16).contiguous()
-        self.ctx_norm_w = raw["context_norm.weight"].to(torch.bfloat16).contiguous()
+        self.si_ew = bf16("slot_init.enorm.weight")
+        self.si_hw = bf16("slot_init.hnorm.weight")
+        self.si_down_w = bf16("slot_init.down.weight")
+        self.si_up = bf16("slot_init.up")
+        self.si_embed = bf16("slot_init.slot_embed")
+        self.ctx_proj_w = bf16("context_proj.weight")
+        self.ctx_norm_w = bf16("context_norm.weight")
         probs_5x6 = F.softmax(raw["layer_fusion_weights"].float(), dim=-1)
         self.probs_5x6_t = probs_5x6.t().to(torch.bfloat16).contiguous()
         w_ctx_list = []
@@ -440,14 +416,9 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self.layers: list[dict[str, Any]] = []
         for li in range(5):
             p = f"layers.{li}"
-            wq_full = raw[f"{p}.qsa_reader.q_proj.weight"]
-            wk_full = raw[f"{p}.qsa_reader.k_proj.weight"]
-            wv_full = raw[f"{p}.qsa_reader.v_proj.weight"]
-            wq = wq_full[q_h0 * 512 : q_h1 * 512].contiguous()
-            wk = wk_full[kv_h0 * 256 : kv_h1 * 256].contiguous()
-            wv = wv_full[kv_h0 * 256 : kv_h1 * 256].contiguous()
-            w_qkv = torch.cat((wq, wk, wv), dim=0).contiguous()
-            w_kv = torch.cat((wk, wv), dim=0).contiguous()
+            wq = raw[f"{p}.qsa_reader.q_proj.weight"][q_h0 * 512 : q_h1 * 512]
+            wk = raw[f"{p}.qsa_reader.k_proj.weight"][kv_h0 * 256 : kv_h1 * 256]
+            wv = raw[f"{p}.qsa_reader.v_proj.weight"][kv_h0 * 256 : kv_h1 * 256]
             o_proj = raw[f"{p}.qsa_reader.o_proj.weight"][
                 :, q_h0 * 256 : q_h1 * 256
             ].contiguous()
@@ -463,13 +434,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 .contiguous()
             )
             sink = raw[f"{p}.qsa_reader.sink_logits"].float()[q_h0:q_h1].contiguous()
-            w_gu = torch.cat(
-                (
-                    raw[f"{p}.mlp.gate_proj.weight"],
-                    raw[f"{p}.mlp.up_proj.weight"],
-                ),
-                dim=0,
-            ).contiguous()
+            w_gu = packed(f"{p}.mlp.gate_proj.weight", f"{p}.mlp.up_proj.weight")
 
             gdn: dict[str, Any] | None = None
             mode = self.speculator_config_class.gdn_modes[li]
@@ -482,57 +447,30 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 gout = raw[f"{gp}.out_proj.weight"][
                     :, hv0 * 128 : hv1 * 128
                 ].contiguous()
-                conv_q = (
-                    raw[f"{gp}.conv_q_weight"][hk0 * 128 : hk1 * 128]
-                    .to(torch.bfloat16)
-                    .contiguous()
-                )
+                conv_q = bf16(f"{gp}.conv_q_weight")[hk0 * 128 : hk1 * 128]
+                gdn = {
+                    "mode": mode,
+                    "target_lid": target_lid,
+                    "w_q": gq,
+                    "norm_w": bf16(f"{gp}.norm.weight"),
+                    "out_proj": gout,
+                }
                 if mode == "readonly":
-                    gdn = {
-                        "mode": mode,
-                        "target_lid": int(target_lid),
-                        "w_qz": torch.cat((gq, gz), dim=0).contiguous(),
-                        "w_q": gq,
-                        "conv_w": conv_q,
-                        "norm_w": raw[f"{gp}.norm.weight"]
-                        .to(torch.bfloat16)
-                        .contiguous(),
-                        "out_proj": gout,
-                    }
+                    gdn["w_z"] = gz
+                    gdn["conv_w"] = conv_q
                 else:
-                    kv_full = raw[f"{gp}.kv_proj.weight"]
-                    gk = kv_full[hk0 * 128 : hk1 * 128].contiguous()
-                    gv = kv_full[2048 + hv0 * 128 : 2048 + hv1 * 128].contiguous()
-                    gkv = torch.cat((gk, gv), dim=0).contiguous()
-                    ga = raw[f"{gp}.in_proj_a.weight"][hv0:hv1].contiguous()
-                    gb = raw[f"{gp}.in_proj_b.weight"][hv0:hv1].contiguous()
-                    w_kvzab = torch.cat((gkv, gz, ga, gb), dim=0).contiguous()
-                    w_qkv_bnd = torch.cat((gq, gkv), dim=0).contiguous()
-                    ckv_full = raw[f"{gp}.conv_kv_weight"]
-                    conv_qkv = torch.cat(
-                        (
-                            conv_q,
-                            ckv_full[hk0 * 128 : hk1 * 128].to(torch.bfloat16),
-                            ckv_full[2048 + hv0 * 128 : 2048 + hv1 * 128].to(
-                                torch.bfloat16
-                            ),
-                        ),
-                        dim=0,
-                    ).contiguous()
-                    gdn = {
-                        "mode": mode,
-                        "target_lid": int(target_lid),
-                        "w_q": gq,
-                        "w_kvzab": w_kvzab,
-                        "w_qkv_bnd": w_qkv_bnd,
-                        "conv_w": conv_qkv,
-                        "dt_bias": raw[f"{gp}.dt_bias"].float()[hv0:hv1].contiguous(),
-                        "A_log": raw[f"{gp}.A_log"].float()[hv0:hv1].contiguous(),
-                        "norm_w": raw[f"{gp}.norm.weight"]
-                        .to(torch.bfloat16)
-                        .contiguous(),
-                        "out_proj": gout,
-                    }
+                    k_rows = slice(hk0 * 128, hk1 * 128)
+                    v_rows = slice(2048 + hv0 * 128, 2048 + hv1 * 128)
+                    kv = raw[f"{gp}.kv_proj.weight"]
+                    gkv = torch.cat((kv[k_rows], kv[v_rows]))
+                    ga = raw[f"{gp}.in_proj_a.weight"][hv0:hv1]
+                    gb = raw[f"{gp}.in_proj_b.weight"][hv0:hv1]
+                    gdn["w_kvzab"] = torch.cat((gkv, gz, ga, gb))
+                    gdn["w_qkv_bnd"] = torch.cat((gq, gkv))
+                    ckv = bf16(f"{gp}.conv_kv_weight")
+                    gdn["conv_w"] = torch.cat((conv_q, ckv[k_rows], ckv[v_rows]))
+                    gdn["dt_bias"] = raw[f"{gp}.dt_bias"][hv0:hv1].float()
+                    gdn["A_log"] = raw[f"{gp}.A_log"][hv0:hv1].float()
                 s_down_full = raw[f"{cp}.s_down.weight"].float()
                 s_down_tp = torch.cat(
                     (
@@ -542,100 +480,64 @@ class Qwen4DSpine2DraftModel(nn.Module):
                     dim=1,
                 ).contiguous()
                 gdn["gate_base_scale"] = raw[f"{cp}.base_scale"].float().contiguous()
-                gdn["gate_h_down_w"] = (
-                    raw[f"{cp}.h_down.weight"].to(torch.bfloat16).contiguous()
-                )
+                gdn["gate_h_down_w"] = bf16(f"{cp}.h_down.weight")
                 gdn["gate_s_down_w"] = s_down_tp
                 gdn["gate_s_down_b"] = raw[f"{cp}.s_down.bias"].float().contiguous()
-                gdn["gate_up_w"] = (
-                    raw[f"{cp}.gate_up.weight"].to(torch.bfloat16).contiguous()
-                )
+                gdn["gate_up_w"] = bf16(f"{cp}.gate_up.weight")
 
             self.layers.append(
                 {
                     "qsa_lid": self.speculator_config_class.qsa_layers[li],
-                    "in_norm_w": raw[f"{p}.input_layernorm.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "post_norm_w": raw[f"{p}.post_attention_layernorm.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "attn_conv_base": raw[f"{p}.attn_conv.base_kernel"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "attn_conv_proj": raw[f"{p}.attn_conv.kernel_projection.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "mlp_conv_base": raw[f"{p}.mlp_conv.base_kernel"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "mlp_conv_proj": raw[f"{p}.mlp_conv.kernel_projection.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "qsa_w_qkv": w_qkv,
-                    "qsa_w_q": wq,
-                    "qsa_w_kv": w_kv,
+                    "in_norm_w": bf16(f"{p}.input_layernorm.weight"),
+                    "post_norm_w": bf16(f"{p}.post_attention_layernorm.weight"),
+                    # FP32 bases keep the DFlash2 tensor fallback in FP32.
+                    "attn_conv_base": bf16(f"{p}.attn_conv.base_kernel").float(),
+                    "attn_conv_proj": bf16(f"{p}.attn_conv.kernel_projection.weight"),
+                    "mlp_conv_base": bf16(f"{p}.mlp_conv.base_kernel").float(),
+                    "mlp_conv_proj": bf16(f"{p}.mlp_conv.kernel_projection.weight"),
+                    "qsa_w_qkv": torch.cat((wq, wk, wv)),
                     "qsa_o_proj": o_proj,
                     "qsa_q_norm_1p": q_norm_1p,
                     "qsa_k_norm_1p": k_norm_1p,
                     "qsa_q_scale_1p": q_scale_1p,
                     "qsa_sink": sink,
-                    "qsa_oadapt_down": raw[f"{p}.qsa_reader.o_adapt_down.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "qsa_oadapt_up": raw[f"{p}.qsa_reader.o_adapt_up.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
+                    "qsa_oadapt_down": bf16(f"{p}.qsa_reader.o_adapt_down.weight"),
+                    "qsa_oadapt_up": bf16(f"{p}.qsa_reader.o_adapt_up.weight"),
                     "gdn": gdn,
                     "mlp_w_gu": w_gu,
-                    "mlp_down": raw[f"{p}.mlp.down_proj.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
+                    "mlp_down": bf16(f"{p}.mlp.down_proj.weight"),
                 }
             )
-        self.final_norm_w = raw["norm.weight"].to(torch.bfloat16).contiguous()
+        self.final_norm_w = bf16("norm.weight")
 
-        slopes_q = torch.tensor(
-            [-0.25 * (2.0 ** (i / 7.0)) for i in range(8)],
-            device=device,
-            dtype=torch.float32,
-        )
-        dist = (
-            (
-                torch.arange(7, device=device).unsqueeze(1)
-                - torch.arange(7, device=device).unsqueeze(0)
+        positions = torch.arange(self.num_proposals, device=device)
+        dist = (positions[:, None] - positions).clamp_min(0).float()
+
+        def alibi(heads: int) -> torch.Tensor:
+            slopes = [-0.25 * 2 ** (i / (heads - 1)) for i in range(heads)]
+            return (
+                torch.tensor(slopes, device=device, dtype=torch.float32)[:, None, None]
+                * dist
             )
-            .clamp_min(0)
-            .float()
-        )
-        self.qsp_alibi = (slopes_q.view(8, 1, 1) * dist.unsqueeze(0)).contiguous()
+
+        self.qsp_alibi = alibi(8)
         self.qsp_hops: list[dict[str, Any]] = []
         for hop in range(4):
-            w_rgd = torch.cat(
-                (
-                    raw[f"bridge.read_gate.{hop}.weight"],
-                    raw[f"bridge.read_down.{hop}.weight"],
-                ),
-                dim=0,
-            ).contiguous()
-            w_hna = torch.cat(
-                (
-                    raw["bridge.pfx_q.weight"],
-                    raw["bridge.gate_q.weight"],
-                    raw[f"bridge.ctx_mods.{hop}.weight"],
-                ),
-                dim=0,
-            ).contiguous()
-            w_ena = torch.cat(
-                (
-                    raw["bridge.pfx_k.weight"],
-                    raw["bridge.pfx_v.weight"],
-                    raw["bridge.adj_v.weight"],
-                    raw["bridge.gate_e.weight"],
-                    raw[f"bridge.steer_e_projs.{hop}.weight"],
-                ),
-                dim=0,
-            ).contiguous()
+            w_rgd = packed(
+                f"bridge.read_gate.{hop}.weight", f"bridge.read_down.{hop}.weight"
+            )
+            w_hna = packed(
+                "bridge.pfx_q.weight",
+                "bridge.gate_q.weight",
+                f"bridge.ctx_mods.{hop}.weight",
+            )
+            w_ena = packed(
+                "bridge.pfx_k.weight",
+                "bridge.pfx_v.weight",
+                "bridge.adj_v.weight",
+                "bridge.gate_e.weight",
+                f"bridge.steer_e_projs.{hop}.weight",
+            )
             beta = float(
                 (
                     0.5 + 11.5 * torch.sigmoid(raw["bridge.raw_inv_temp"][hop].float())
@@ -656,92 +558,44 @@ class Qwen4DSpine2DraftModel(nn.Module):
             )
             self.qsp_hops.append(
                 {
-                    "read_norm_w": raw[f"bridge.read_norms.{hop}.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
+                    "read_norm_w": bf16(f"bridge.read_norms.{hop}.weight"),
                     "w_read_gd": w_rgd,
                     "read_up_w": read_up,
-                    "router_w": raw[f"bridge.cluster_routers.{hop}.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
+                    "router_w": bf16(f"bridge.cluster_routers.{hop}.weight"),
                     "beta": beta,
-                    "emb_norm_w": raw[f"bridge.emb_norms.{hop}.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
-                    "state_norm_w": raw[f"bridge.state_norms.{hop}.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
+                    "emb_norm_w": bf16(f"bridge.emb_norms.{hop}.weight"),
+                    "state_norm_w": bf16(f"bridge.state_norms.{hop}.weight"),
                     "w_hn_all": w_hna,
                     "w_en_all": w_ena,
                     "gate_bias": raw["bridge.gate_biases"][hop].float().contiguous(),
                     "rec_bias": raw["bridge.rec_gate_biases"][max(0, hop - 1)]
                     .float()
                     .contiguous(),
-                    "write_proj": raw[f"bridge.write_projs.{hop}.weight"]
-                    .to(torch.bfloat16)
-                    .contiguous(),
+                    "write_proj": bf16(f"bridge.write_projs.{hop}.weight"),
                     "write_scale": write_scale,
                     "steer_out": steer_out,
                 }
             )
-        self.innov_norm_w = (
-            raw["bridge.innov_norm.weight"].to(torch.bfloat16).contiguous()
-        )
-        self.spine_norm_w = (
-            raw["bridge.spine_norm.weight"].to(torch.bfloat16).contiguous()
-        )
-        self.innov_down_w = (
-            raw["bridge.innov_down.weight"].to(torch.bfloat16).contiguous()
-        )
-        self.innov_up_w = raw["bridge.innov_up.weight"].to(torch.bfloat16).contiguous()
+        self.innov_norm_w = bf16("bridge.innov_norm.weight")
+        self.spine_norm_w = bf16("bridge.spine_norm.weight")
+        self.innov_down_w = bf16("bridge.innov_down.weight")
+        self.innov_up_w = bf16("bridge.innov_up.weight")
 
-        self.tail_hn_w = (
-            raw["tail_corrector.h_norm.weight"].to(torch.bfloat16).contiguous()
+        self.tail_hn_w = bf16("tail_corrector.h_norm.weight")
+        self.tail_en_w = bf16("tail_corrector.embed_norm.weight")
+        self.tail_ln_w = bf16("tail_corrector.lm_norm.weight")
+        self.tail_w_gu = packed(
+            "tail_corrector.gate_proj.weight", "tail_corrector.up_proj.weight"
         )
-        self.tail_en_w = (
-            raw["tail_corrector.embed_norm.weight"].to(torch.bfloat16).contiguous()
+        self.tail_down_w = bf16("tail_corrector.down_proj.weight")
+        self.tail_pfx_norm_w = bf16("tail_corrector.pfx_norm.weight")
+        self.tail_w_qkv = packed(
+            "tail_corrector.pfx_q.weight",
+            "tail_corrector.pfx_k.weight",
+            "tail_corrector.pfx_v.weight",
         )
-        self.tail_ln_w = (
-            raw["tail_corrector.lm_norm.weight"].to(torch.bfloat16).contiguous()
-        )
-        self.tail_w_gu = (
-            torch.cat(
-                (
-                    raw["tail_corrector.gate_proj.weight"],
-                    raw["tail_corrector.up_proj.weight"],
-                ),
-                dim=0,
-            )
-            .to(torch.bfloat16)
-            .contiguous()
-        )
-        self.tail_down_w = (
-            raw["tail_corrector.down_proj.weight"].to(torch.bfloat16).contiguous()
-        )
-        self.tail_pfx_norm_w = (
-            raw["tail_corrector.pfx_norm.weight"].to(torch.bfloat16).contiguous()
-        )
-        self.tail_w_qkv = (
-            torch.cat(
-                (
-                    raw["tail_corrector.pfx_q.weight"],
-                    raw["tail_corrector.pfx_k.weight"],
-                    raw["tail_corrector.pfx_v.weight"],
-                ),
-                dim=0,
-            )
-            .to(torch.bfloat16)
-            .contiguous()
-        )
-        self.tail_pfx_o_w = (
-            raw["tail_corrector.pfx_o.weight"].to(torch.bfloat16).contiguous()
-        )
-        slopes_t = torch.tensor(
-            [-0.25 * (2.0 ** (i / 15.0)) for i in range(16)],
-            device=device,
-            dtype=torch.float32,
-        )
-        self.tail_alibi = (slopes_t.view(16, 1, 1) * dist.unsqueeze(0)).contiguous()
+        self.tail_pfx_o_w = bf16("tail_corrector.pfx_o.weight")
+        self.tail_alibi = alibi(16)
 
         self._raw_state.clear()
         self._packed = True
@@ -766,13 +620,13 @@ class Qwen4DSpine2DraftModel(nn.Module):
         q_cols = n_qh * 512
         kv_cols = n_kvh * 512
 
+        w_qkv = lp["qsa_w_qkv"]
         if q_steer is None:
-            qkv = F.linear(hn_conv, lp["qsa_w_qkv"])
-            q_src = qkv[..., :q_cols]
-            kv_src = qkv[..., q_cols : q_cols + kv_cols]
+            q_src, kv_src = F.linear(hn_conv, w_qkv).split((q_cols, kv_cols), dim=-1)
         else:
-            q_src = F.linear(hn_conv + q_steer, lp["qsa_w_q"])
-            kv_src = F.linear(hn_conv + 0.5 * q_steer, lp["qsa_w_kv"])
+            w_q, w_kv = w_qkv.split((q_cols, kv_cols))
+            q_src = F.linear(hn_conv + q_steer, w_q)
+            kv_src = F.linear(hn_conv + 0.5 * q_steer, w_kv)
 
         q_raw = q_src.reshape(n_rows, n_qh, 512)
         q_vec_raw = q_raw[..., :256].float()
@@ -780,12 +634,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
         # Projection rows are [K0, K1, ..., V0, V1, ...].
         k_vec_raw, v_blk = kv_src.reshape(n_rows, 2, n_kvh, 256).unbind(1)
 
-        q_norm = _rmsnorm_f32(q_vec_raw, lp["qsa_q_norm_1p"], self.eps).to(
-            torch.bfloat16
-        )
-        k_norm = _rmsnorm_f32(k_vec_raw, lp["qsa_k_norm_1p"], self.eps).to(
-            torch.bfloat16
-        )
+        q_norm = _rmsnorm(q_vec_raw, lp["qsa_q_norm_1p"], self.eps).to(torch.bfloat16)
+        k_norm = _rmsnorm(k_vec_raw, lp["qsa_k_norm_1p"], self.eps).to(torch.bfloat16)
 
         positions = (
             anc_pos[:, None] + torch.arange(bsz, device=anc_pos.device)
@@ -871,174 +721,71 @@ class Qwen4DSpine2DraftModel(nn.Module):
     ) -> torch.Tensor:
         gd = lp["gdn"]
         assert gd is not None
-        c, bsz, hidden = hn_conv.shape
-        n_rows = c * bsz
+        c, bsz, _ = hn_conv.shape
         n_hk = self.local_k_heads
         n_hv = self.local_v_heads
         k_dim = n_hk * 128
         v_dim = n_hv * 128
         mode = gd["mode"]
 
+        q_in = hn_conv if q_steer is None else hn_conv + q_steer
+        q = F.linear(q_in, gd["w_q"])
+        k = v = decay = beta = None
         if mode == "readonly":
-            if q_steer is None:
-                qz = F.linear(hn_conv, gd["w_qz"]).view(c, bsz, k_dim + v_dim)
-                q_d = qz
-                z_src = qz.reshape(n_rows, k_dim + v_dim)
-                z_off = k_dim
-            else:
-                q_d = F.linear(hn_conv + q_steer, gd["w_q"]).view(c, bsz, k_dim)
-                z_src = F.linear(hn_conv, gd["w_qz"][k_dim:]).view(n_rows, v_dim)
-                z_off = 0
-            kvzab = None
-            conv_w = gd["conv_w"]
+            z = F.linear(hn_conv, gd["w_z"])
         else:
-            q_in = hn_conv + q_steer if q_steer is not None else hn_conv
-            q_d = F.linear(q_in, gd["w_q"]).view(c, bsz, k_dim)
-            kvzab = F.linear(hn_conv, gd["w_kvzab"]).view(c, bsz, -1)
-            z_src = kvzab.reshape(n_rows, -1)
-            z_off = k_dim + v_dim
-            conv_w = gd["conv_w"]
-
-        # Conv4 + SiLU (+ L2 norm for Q/K) and WY gates.
-        q_hv = torch.empty(
-            (c, n_hv, bsz, 128), device=hn_conv.device, dtype=torch.float32
-        )
-        k_hv = torch.empty_like(q_hv) if mode != "readonly" else None
-        v_hv = torch.empty_like(q_hv) if mode != "readonly" else None
-        g_buf = (
-            torch.empty((c, n_hv, bsz), device=hn_conv.device, dtype=torch.float32)
-            if mode != "readonly"
-            else None
-        )
-        beta_buf = torch.empty_like(g_buf) if mode != "readonly" else None
-
-        bnd_valid_f = bnd_valid.bool()
-        qb = qkv_bnd.float()
-        for hv in range(n_hv):
-            hk = hv // 2
-            q_col = hk * 128
-            cwq = conv_w[q_col : q_col + 128].float()
-            qm3 = torch.where(
-                bnd_valid_f[:, 0, None], qb[:, 0, q_col : q_col + 128], 0.0
+            kv, z, a, b = F.linear(hn_conv, gd["w_kvzab"]).split(
+                (k_dim + v_dim, v_dim, n_hv, n_hv), dim=-1
             )
-            qm2 = torch.where(
-                bnd_valid_f[:, 1, None], qb[:, 1, q_col : q_col + 128], 0.0
-            )
-            qm1 = torch.where(
-                bnd_valid_f[:, 2, None], qb[:, 2, q_col : q_col + 128], 0.0
-            )
-            if mode != "readonly":
-                k_col = k_dim + hk * 128
-                v_col = 2 * k_dim + hv * 128
-                cwk = conv_w[k_col : k_col + 128].float()
-                cwv = conv_w[v_col : v_col + 128].float()
-                km3 = torch.where(
-                    bnd_valid_f[:, 0, None], qb[:, 0, k_col : k_col + 128], 0.0
-                )
-                km2 = torch.where(
-                    bnd_valid_f[:, 1, None], qb[:, 1, k_col : k_col + 128], 0.0
-                )
-                km1 = torch.where(
-                    bnd_valid_f[:, 2, None], qb[:, 2, k_col : k_col + 128], 0.0
-                )
-                vm3 = torch.where(
-                    bnd_valid_f[:, 0, None], qb[:, 0, v_col : v_col + 128], 0.0
-                )
-                vm2 = torch.where(
-                    bnd_valid_f[:, 1, None], qb[:, 1, v_col : v_col + 128], 0.0
-                )
-                vm1 = torch.where(
-                    bnd_valid_f[:, 2, None], qb[:, 2, v_col : v_col + 128], 0.0
-                )
-                exp_a = torch.exp(gd["A_log"][hv])
-                dtb = gd["dt_bias"][hv]
-                ab_off = k_dim + 2 * v_dim
-                a_val = kvzab[..., ab_off + hv].float()
-                b_val = kvzab[..., ab_off + n_hv + hv].float()
-                x_sp = a_val + dtb
-                sp = torch.where(x_sp > 20.0, x_sp, torch.log1p(torch.exp(x_sp)))
-                g_buf[:, hv] = -exp_a * sp
-                beta_buf[:, hv] = torch.sigmoid(b_val)
+            q = torch.cat((q, kv), dim=-1)
+            decay = -gd["A_log"].exp() * F.softplus(a.float() + gd["dt_bias"])
+            beta = b.float().sigmoid()
 
-            for s in range(bsz):
-                q_cur = q_d[:, s, q_col : q_col + 128].float()
-                qc = (
-                    cwq[:, 3] * q_cur
-                    + cwq[:, 2] * qm1
-                    + cwq[:, 1] * qm2
-                    + cwq[:, 0] * qm3
-                )
-                q_silu = F.silu(qc)
-                q_hv[:, hv, s] = q_silu * torch.rsqrt(
-                    q_silu.square().sum(dim=-1, keepdim=True) + 1e-6
-                )
-                qm3, qm2, qm1 = qm2, qm1, q_cur
-                if mode != "readonly":
-                    k_cur = kvzab[:, s, hk * 128 : (hk + 1) * 128].float()
-                    v_cur = kvzab[
-                        :, s, k_dim + hv * 128 : k_dim + (hv + 1) * 128
-                    ].float()
-                    kc = (
-                        cwk[:, 3] * k_cur
-                        + cwk[:, 2] * km1
-                        + cwk[:, 1] * km2
-                        + cwk[:, 0] * km3
-                    )
-                    k_silu = F.silu(kc)
-                    k_hv[:, hv, s] = k_silu * torch.rsqrt(
-                        k_silu.square().sum(dim=-1, keepdim=True) + 1e-6
-                    )
-                    vc = (
-                        cwv[:, 3] * v_cur
-                        + cwv[:, 2] * vm1
-                        + cwv[:, 1] * vm2
-                        + cwv[:, 0] * vm3
-                    )
-                    v_hv[:, hv, s] = F.silu(vc)
-                    km3, km2, km1 = km2, km1, k_cur
-                    vm3, vm2, vm1 = vm2, vm1, v_cur
+        # Convolve all projected channels once, before sharing each Q/K head
+        # between two V heads. The three boundary rows are read-only.
+        projected = _gdn_conv(q, qkv_bnd, bnd_valid, gd["conv_w"])
+        q = _normalize_head(projected[..., :k_dim].unflatten(-1, (n_hk, 128)))
+        if mode != "readonly":
+            k = _normalize_head(
+                projected[..., k_dim : 2 * k_dim].unflatten(-1, (n_hk, 128))
+            )
+            v = projected[..., 2 * k_dim :].unflatten(-1, (n_hv, 128))
+        z = z.unflatten(-1, (n_hv, 128))
 
         scale = 128.0**-0.5
-        out = torch.empty((n_rows, v_dim), device=hn_conv.device, dtype=torch.bfloat16)
-        z_flat = z_src.view(n_rows, -1)
+        out = torch.empty(
+            (c, bsz, n_hv, 128), device=hn_conv.device, dtype=torch.bfloat16
+        )
+        safe_slot = state_slot.clamp_min(0).long()
+        state_valid = valid_prev & (state_slot > 0)
+        eye = torch.eye(bsz, device=hn_conv.device, dtype=torch.float32)
+        # Gather one head at a time to bound the temporary state size.
         for hv in range(n_hv):
-            q_vec = q_hv[:, hv]  # [c, bsz, 128]
+            q_vec = q[:, :, hv // 2]
+            state = None
             if ssm_pool is not None:
-                safe_slot = state_slot.clamp_min(0).long()
                 state = ssm_pool[safe_slot, hv].float()  # [c, 128(V), 128(K)]
-                state_valid = valid_prev & (state_slot > 0)
                 state = torch.where(state_valid[:, None, None], state, 0.0)
                 r_q = torch.einsum("csk,cvk->csv", q_vec, state)
             else:
-                r_q = torch.zeros(
-                    (c, bsz, 128), device=hn_conv.device, dtype=torch.float32
-                )
+                r_q = torch.zeros_like(q_vec)
 
             if mode == "readonly":
                 o_s = r_q * scale
             else:
-                assert k_hv is not None and v_hv is not None
-                assert g_buf is not None and beta_buf is not None
-                k_vec = k_hv[:, hv]
-                v_vec = v_hv[:, hv]
-                if ssm_pool is not None:
-                    state = ssm_pool[state_slot.clamp_min(0).long(), hv].float()
-                    state_valid = valid_prev & (state_slot > 0)
-                    state = torch.where(state_valid[:, None, None], state, 0.0)
-                    r_k = torch.einsum("csk,cvk->csv", k_vec, state)
-                else:
-                    r_k = torch.zeros_like(r_q)
-                g_s = g_buf[:, hv]  # [c, bsz]
-                beta_s = beta_buf[:, hv]
-                cg = g_s.cumsum(dim=1)
-                exp_cg = torch.exp(cg)
-                pd = torch.zeros(
-                    (c, bsz, bsz), device=hn_conv.device, dtype=torch.float32
+                assert k is not None and v is not None
+                assert decay is not None and beta is not None
+                k_vec = k[:, :, hv // 2]
+                v_vec = v[:, :, hv]
+                r_k = (
+                    torch.einsum("csk,cvk->csv", k_vec, state)
+                    if state is not None
+                    else torch.zeros_like(r_q)
                 )
-                for i in range(bsz):
-                    for j in range(i):
-                        pd[:, i, j] = torch.exp(cg[:, i] - cg[:, j])
-                eye = torch.eye(bsz, device=hn_conv.device, dtype=torch.float32)[None]
+                beta_s = beta[:, :, hv]
+                cg = decay[:, :, hv].cumsum(dim=1)
+                exp_cg = torch.exp(cg)
+                pd = (cg[:, :, None] - cg[:, None, :]).exp().tril(-1)
                 kkT = torch.einsum("cik,cjk->cij", k_vec, k_vec)
                 qkT = torch.einsum("cik,cjk->cij", q_vec * scale, k_vec)
                 L_mat = kkT * beta_s[:, :, None] * pd
@@ -1051,18 +798,10 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 intra = qk_mat @ delta
                 o_s = (r_q * scale) * exp_cg[:, :, None] + intra
 
-            z_hv = z_flat[:, z_off + hv * 128 : z_off + (hv + 1) * 128].view(
-                c, bsz, 128
+            out[:, :, hv] = (
+                _rmsnorm(o_s, gd["norm_w"], self.eps) * z[:, :, hv].float().sigmoid()
             )
-            inv_o = torch.rsqrt(o_s.square().mean(dim=-1, keepdim=True) + self.eps)
-            o_gated = (
-                o_s
-                * inv_o
-                * gd["norm_w"].float()[None, None, :]
-                * torch.sigmoid(z_hv.float())
-            ).to(torch.bfloat16)
-            out[:, hv * 128 : (hv + 1) * 128] = o_gated.reshape(n_rows, 128)
-        return F.linear(out, gd["out_proj"]).view(c, bsz, hidden)
+        return F.linear(out.flatten(-2), gd["out_proj"])
 
     def _qsp_hop(
         self,
@@ -1262,9 +1001,8 @@ class Qwen4DSpine2DraftModel(nn.Module):
         u_spine: torch.Tensor | None = None
         e_in_last: torch.Tensor | None = None
         for li, lp in enumerate(self.layers):
-            res_attn = h
             ak = F.linear(hn, lp["attn_conv_proj"])
-            hn_conv = _dflash_conv_prep(hn, ak, lp["attn_conv_base"])
+            hn_conv = _sublayer_conv(hn, ak, lp["attn_conv_base"], 0)
             ao, qsa_stats = self._qsa_attention(
                 lp,
                 hn_conv,
@@ -1333,15 +1071,14 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 )
                 ao = (ao + gated).to(torch.bfloat16)
 
-            h = _dflash_conv_finish(ao, ak, lp["attn_conv_base"], res_attn)
+            h = h + _sublayer_conv(ao, ak, lp["attn_conv_base"], 1)
             hn = _rmsnorm(h, lp["post_norm_w"], eps)
-            res_mlp = h
             mk = F.linear(hn, lp["mlp_conv_proj"])
-            hn_conv = _dflash_conv_prep(hn, mk, lp["mlp_conv_base"])
+            hn_conv = _sublayer_conv(hn, mk, lp["mlp_conv_base"], 0)
             gu = F.linear(hn_conv, lp["mlp_w_gu"])
             act = _swiglu(gu, 6144)
             mo = F.linear(act, lp["mlp_down"]).view(c, bsz, hidden)
-            h = _dflash_conv_finish(mo, mk, lp["mlp_conv_base"], res_mlp)
+            h = h + _sublayer_conv(mo, mk, lp["mlp_conv_base"], 1)
             if li == 4:
                 hn = _rmsnorm(h, self.final_norm_w, eps)
             else:
@@ -1365,52 +1102,31 @@ class Qwen4DSpine2DraftModel(nn.Module):
             (c, 16, bsz, 128), device=anc_tok.device, dtype=torch.float32
         )
         v_tail = torch.empty_like(k_tail)
+        # The b8 checkpoint always runs four QSP hops before the tail.
+        assert e_in_last is not None and u_spine is not None
         for s in range(bsz):
             hs = h_raw[:, s]
-            if e_in_last is None or u_spine is None:
-                cat = torch.cat(
-                    (
-                        _rmsnorm(hs, self.tail_hn_w, eps),
-                        _rmsnorm(
-                            F.embedding(cur_tok, self.embed_w),
-                            self.tail_en_w,
-                            eps,
-                        ),
-                        _rmsnorm(
-                            self.lm_head_w[cur_tok.long()],
-                            self.tail_ln_w,
-                            eps,
-                        ),
-                    ),
-                    dim=-1,
-                )
-                h_base = hs
-            else:
-                e = F.embedding(cur_tok, self.embed_w).float()
-                w = self.lm_head_w[cur_tok.long()].float()
-                eh = e_in_last[:, s].float()
-                u = u_spine[:, s].float()
-                en = _rmsnorm(e, self.tail_en_w, eps).float()
-                wn = _rmsnorm(w, self.tail_ln_w, eps).float()
-                diff = (e - eh).to(torch.bfloat16).float()
-                d_inv = torch.rsqrt(diff.square().mean(dim=-1, keepdim=True) + eps)
-                u_bf = u.to(torch.bfloat16).float()
-                u_inv = torch.rsqrt(u_bf.square().mean(dim=-1, keepdim=True) + eps)
-                innov = torch.cat(
-                    (
-                        diff * d_inv * self.innov_norm_w.float()[None],
-                        u_bf * u_inv * self.spine_norm_w.float()[None],
-                    ),
-                    dim=-1,
-                ).to(torch.bfloat16)
-                in_lat = F.silu(F.linear(innov, self.innov_down_w).float()).to(
-                    torch.bfloat16
-                )
-                in_delta = F.linear(in_lat, self.innov_up_w)
-                h_base = (hs.float() + in_delta.float()).to(torch.bfloat16)
-                cat = torch.cat(
-                    (_rmsnorm(h_base, self.tail_hn_w, eps), en, wn), dim=-1
-                ).to(torch.bfloat16)
+            e = F.embedding(cur_tok, self.embed_w).float()
+            w = self.lm_head_w[cur_tok].float()
+            diff = (e - e_in_last[:, s].float()).bfloat16().float()
+            u = u_spine[:, s].bfloat16().float()
+            innov = torch.cat(
+                (
+                    _rmsnorm(diff, self.innov_norm_w, eps),
+                    _rmsnorm(u, self.spine_norm_w, eps),
+                ),
+                dim=-1,
+            ).bfloat16()
+            in_lat = F.silu(F.linear(innov, self.innov_down_w).float()).bfloat16()
+            h_base = hs + F.linear(in_lat, self.innov_up_w)
+            cat = torch.cat(
+                (
+                    _rmsnorm(h_base, self.tail_hn_w, eps),
+                    _rmsnorm(e, self.tail_en_w, eps),
+                    _rmsnorm(w, self.tail_ln_w, eps),
+                ),
+                dim=-1,
+            ).bfloat16()
 
             gu_t = F.linear(cat, self.tail_w_gu)
             sw = _swiglu(gu_t, 2048)
