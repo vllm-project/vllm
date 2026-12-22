@@ -146,8 +146,8 @@ class StoreTriggerHandler(ABC):
         """The first chunk of a group whose GPU block ids this handler may
         still read.
 
-        The scheduler zeroes stale sliding-window and R-SWA block ids only
-        from the lowest of these chunks on.
+        The scheduler zeroes stale block ids of groups that free running
+        blocks only from the lowest of these chunks on.
 
         Args:
             req_status: the request that holds the group.

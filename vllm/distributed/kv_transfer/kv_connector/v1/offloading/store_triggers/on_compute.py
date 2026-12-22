@@ -338,12 +338,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     ) -> frozenset[tuple[int, int]]:
         """The chunks past the stored progress that hold a 0.
 
-        Only groups that do not free running blocks are checked.
-        Such a group's storable chunks are fully allocated, so a 0 there can
-        only come from the drain zeroing a chunk whose source block was
+        Groups that free running blocks are skipped: a 0 there can be a
+        reused gap block rather than a dropped store.
+        Any other group's storable chunks are fully allocated, so a 0 there
+        can only come from the drain zeroing a chunk whose source block was
         reused.
-        Groups that free running blocks hold a 0 for every freed block, so
-        they are skipped.
         Reading the block table rather than the offered keys keeps this
         independent of how the candidates are filtered.
 
