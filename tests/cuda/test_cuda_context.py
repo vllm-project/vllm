@@ -103,6 +103,7 @@ def test_get_device_capability_uses_visible_device_ordinal(monkeypatch):
     )
     monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
     monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetCount", lambda: 2)
     monkeypatch.setattr(
         pynvml,
         "nvmlDeviceGetHandleByIndex",
@@ -238,6 +239,93 @@ def test_sparse_mqa_lookup_configures_pdl_after_cuda_init():
 
         assert deep_gemm.has_deep_gemm_sparse_mqa()
         mock_deep_gemm.set_pdl.assert_called_once_with(True)
+
+
+def test_mig_devices_resolve_to_their_own_slice(monkeypatch):
+    """NVML indexes a MIG device by its slot within the GPU, not by GPU index."""
+    from types import SimpleNamespace
+
+    import vllm.platforms.interface as platform_interface
+    from vllm.platforms.cuda import NvmlCudaPlatform, pynvml
+
+    # Two MIG devices of GPU 0: slot 1 was looked up as GPU 1 before.
+    slots = {"MIG-a": 1, "MIG-b": 2}
+    memory = {"MIG-a": 17, "MIG-b": 18}
+    monkeypatch.setattr(platform_interface, "_assigned_physical_gpu_ids", None)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "MIG-a,MIG-b")
+    for name, fake in {
+        "nvmlInit": lambda: None,
+        "nvmlShutdown": lambda: None,
+        "nvmlDeviceGetCount": lambda: 2,
+        "nvmlDeviceGetHandleByUUID": lambda uuid: uuid,
+        "nvmlDeviceGetIndex": lambda h: slots.get(h, 0),
+        "nvmlDeviceGetDeviceHandleFromMigDeviceHandle": lambda h: "GPU-0",
+        "nvmlDeviceGetName": lambda h: "name-0",
+        "nvmlDeviceGetCudaComputeCapability": lambda h: (9, 0),
+        "nvmlDeviceGetMemoryInfo": lambda h: SimpleNamespace(total=memory[h]),
+    }.items():
+        monkeypatch.setattr(pynvml, name, fake)
+
+    platform = NvmlCudaPlatform
+    get_capability = platform.get_device_capability.__wrapped__
+    for device_id, uuid in enumerate(["MIG-a", "MIG-b"]):
+        assert platform.get_device_total_memory(device_id) == memory[uuid]
+        assert platform.get_device_name(device_id) == "name-0"
+        assert get_capability(platform, device_id) == (9, 0)
+
+
+def test_unnamed_mig_device_of_one_gpu(monkeypatch):
+    """Without a MIG UUID, the device ID is a CUDA ordinal, not a GPU index."""
+    from types import SimpleNamespace
+
+    import vllm.platforms.cuda as cuda_platform
+    import vllm.platforms.interface as platform_interface
+
+    monkeypatch.setattr(platform_interface, "_assigned_physical_gpu_ids", None)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    for name, fake in {
+        "nvmlInit": lambda: None,
+        "nvmlShutdown": lambda: None,
+        "nvmlDeviceGetCount": lambda: 1,
+        "nvmlDeviceGetHandleByIndex": ["GPU-0"].__getitem__,
+        "nvmlDeviceGetMigMode": lambda h: [1, 1],
+        "nvmlDeviceGetMemoryInfo": lambda h: SimpleNamespace(total=140),
+        "nvmlDeviceGetName": lambda h: "name-0",
+    }.items():
+        monkeypatch.setattr(cuda_platform.pynvml, name, fake)
+    monkeypatch.setattr(
+        cuda_platform, "cuda_get_device_properties", lambda device, names: (32,)
+    )
+
+    # Device 1 is the second MIG device of GPU 0, not GPU 1.
+    platform = cuda_platform.NvmlCudaPlatform
+    assert platform.get_device_total_memory(1) == 32
+    assert platform.get_device_name(1) == "name-0"
+
+
+def test_devices_sharing_a_physical_id_stay_distinct(monkeypatch):
+    """Slot 1 of GPU 0 and GPU 1 both have physical ID 1."""
+    import vllm.platforms.interface as platform_interface
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.platforms.cuda import NvmlCudaPlatform, pynvml
+
+    platform = NvmlCudaPlatform()
+    monkeypatch.setattr("vllm.engine.arg_utils.current_platform", platform)
+    monkeypatch.setattr(platform_interface, "_assigned_physical_gpu_ids", None)
+    monkeypatch.setattr(platform_interface, "_assigned_visible_device_ids", None)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "MIG-a,GPU-b")
+    monkeypatch.setattr(pynvml, "nvmlInit", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlShutdown", lambda: None)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByUUID", lambda uuid: uuid)
+    monkeypatch.setattr(pynvml, "nvmlDeviceGetIndex", lambda h: 1)
+
+    args = EngineArgs(model="m", device_ids=["GPU-b", "MIG-a"])
+    platform_interface.set_assigned_physical_gpu_ids(
+        args._resolve_device_ids(), args._resolve_visible_device_ids()
+    )
+
+    assert platform.logical_device_id_to_visible_device_id(0) == 1
+    assert platform.logical_device_id_to_visible_device_id(1) == 0
 
 
 if __name__ == "__main__":
