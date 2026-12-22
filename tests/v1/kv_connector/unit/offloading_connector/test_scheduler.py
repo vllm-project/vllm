@@ -10030,6 +10030,86 @@ def _sparse_mamba_runner_output(request, completed_stores=()):
 
 
 @pytest.mark.cpu_test
+@pytest.mark.parametrize("lookahead", [2, 3])
+@pytest.mark.parametrize("retention", [None, 0])
+def test_mamba_prompt_handoff_survives_same_step_allocation(lookahead, retention):
+    """A second request must not overwrite the first prompt's pending store."""
+    num_blocks = 7 + 2 * lookahead  # A second prefill needs the retiring block.
+    config = create_vllm_config(
+        block_size=16,
+        max_num_batched_tokens=160,
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={"cpu_bytes_to_use": 1 << 20},
+    )
+    config.scheduler_config.async_scheduling = False
+    config.scheduler_config.scheduler_reserve_full_isl = False
+    config.cache_config.prefix_cache_retention_interval = retention
+    set_mtp_config(config, lookahead)
+    caches = make_kv_cache_config(
+        block_size=16,
+        num_blocks=num_blocks,
+        mamba_enabled=True,
+        enable_prefix_caching=True,
+    )
+    caches.prefix_cache_retention_interval = retention
+    caches.cache_hit_alignment_tokens = 16
+    group = caches.kv_cache_groups[1]
+    group.manager_config = group.manager_config.replace_params(
+        num_speculative_blocks=lookahead
+    )
+    init_none_hash(sha256)
+    engine = create_scheduler(
+        config, num_blocks=num_blocks, kv_cache_config=caches, hash_block_size=16
+    )
+    hasher = get_request_block_hasher(16, sha256, lookahead)
+
+    def request(req_id, start):
+        return Request(
+            req_id,
+            list(range(start, start + 16)),
+            SamplingParams(max_tokens=40),
+            None,
+            block_hasher=hasher,
+        )
+
+    try:
+        producer = request("producer", 1)
+        engine.add_request(producer)
+        prefill = engine.schedule()
+        engine.update_from_output(prefill, _sparse_mamba_runner_output(producer))
+        source = engine.kv_cache_manager.get_block_ids(producer.request_id)[1][0]
+        drafts = list(range(100, 100 + lookahead))
+        engine.update_draft_token_ids(DraftTokenIds([producer.request_id], [drafts]))
+        decode = engine.schedule()
+        result = _sparse_mamba_runner_output(producer)
+        result.sampled_token_ids = [drafts + [200]]
+        engine.update_from_output(decode, result)
+
+        other = request("other", 501)
+        engine.add_request(other)
+        step = engine.schedule()
+        meta = step.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        assert any(
+            job.req_id == producer.request_id
+            and isinstance(job.src_spec, GPULoadStoreSpec)
+            and list(job.src_spec.group_sizes) == [0, 1]
+            and list(job.src_spec.block_ids) == [source]
+            for job in meta.store_jobs.values()
+        )
+        if other.request_id in step.num_scheduled_tokens:
+            assert (
+                source not in engine.kv_cache_manager.get_block_ids(other.request_id)[1]
+            )
+        assert (
+            engine.kv_cache_manager.get_block_ids(producer.request_id)[1][0] == source
+        )
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.cpu_test
 @pytest.mark.parametrize("scheduler_block_size", [16, 32])
 @pytest.mark.parametrize("abort_before_handoff", [False, True])
 @pytest.mark.parametrize("lookahead", [1, 3])
