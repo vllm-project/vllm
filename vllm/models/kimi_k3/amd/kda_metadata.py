@@ -216,6 +216,7 @@ class KimiK3ROCmKDAMetadataBuilder(GDNAttentionMetadataBuilder):
         prefill_query_start_loc: torch.Tensor,
         prefill_query_start_loc_cpu: torch.Tensor,
         device: torch.device,
+        force_fla: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         return prepare_chunk_metadata_device(
             prefill_query_start_loc,
