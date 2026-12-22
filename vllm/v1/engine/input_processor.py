@@ -31,7 +31,10 @@ from vllm.tasks import GENERATION_TASKS, POOLING_TASKS, SupportedTask
 from vllm.tokenizers import TokenizerLike
 from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
 from vllm.utils.async_utils import make_async
-from vllm.utils.diffusion import validate_diffusion_sampling_params
+from vllm.utils.diffusion import (
+    pad_diffusion_prompt,
+    validate_diffusion_sampling_params,
+)
 from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
@@ -459,6 +462,10 @@ class InputProcessor:
             )
 
         encoder_input, decoder_input = split_enc_dec_input(engine_input)
+        if self.diffusion_config is not None:
+            decoder_input = pad_diffusion_prompt(
+                decoder_input, self.diffusion_config, self.model_config
+            )
         try:
             current_platform.validate_request(engine_input, params)
             self._validate_model_inputs(encoder_input, decoder_input)

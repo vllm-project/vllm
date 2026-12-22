@@ -11,6 +11,7 @@ from torch import nn
 from vllm import SamplingParams
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.basil import (
+    BasilBackbone,
     BasilDecodeStates,
     BasilSampler,
     block_ranges,
@@ -266,6 +267,50 @@ def test_lossless_mode_config(mode, backend, max_num_seqs):
     assert isinstance(options, BasilDiffusionOptions) and options.mode == mode
     assert config.attention_config.backend == AttentionBackendEnum.TRITON_ATTN
     assert config.scheduler_config.max_num_seqs == (max_num_seqs or 2048 // width)
+
+
+@pytest.mark.parametrize(
+    "prompt_len,padded_len", [(1, 32), (32, 32), (70, 96), (995, None)]
+)
+def test_prompts_are_padded_to_whole_blocks(prompt_len, padded_len):
+    """Prompts are served left-padded to whole blocks, as Basil was trained,
+    without changing the caller's; one that then leaves no room is rejected."""
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.inputs.engine import tokens_input
+    from vllm.v1.engine.input_processor import InputProcessor
+
+    config = VllmConfig(model_config=ModelConfig(MODEL, max_model_len=1000))
+    prompt = tokens_input(list(range(100, 100 + prompt_len)))
+
+    def process():
+        return InputProcessor(config).process_inputs(
+            "0", prompt, SamplingParams(max_tokens=8), ("generate",)
+        )
+
+    if padded_len is None:
+        with pytest.raises(VLLMValidationError, match="length 1024"):
+            process()
+        return
+    token_ids = process().prompt_token_ids
+    pad = padded_len - prompt_len
+    assert token_ids == [1] * pad + prompt["prompt_token_ids"]
+    assert len(prompt["prompt_token_ids"]) == prompt_len
+
+
+@pytest.mark.parametrize(
+    "name,value",
+    [("causal_x0", True), ("causal_xt", True), ("align_prompt_to_block", False)],
+)
+def test_unsupported_checkpoints_are_rejected(name, value):
+    """Basil's pretraining checkpoints may use another attention mask or prompt
+    layout, which would be served with silently wrong outputs."""
+    from vllm.config import ModelConfig, VllmConfig
+
+    config = VllmConfig(
+        model_config=ModelConfig(MODEL, max_model_len=1024, hf_overrides={name: value})
+    )
+    with pytest.raises(ValueError, match=f"Basil needs {name}="):
+        BasilBackbone(vllm_config=config)
 
 
 def test_prompt_embeds_are_rejected():

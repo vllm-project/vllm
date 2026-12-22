@@ -192,17 +192,20 @@ class BasilBackbone(nn.Module):
         config = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         loop = config.loop_layers
-        if not (
-            loop
-            and config.loophole
-            and config.loop_state_init == "noise"
-            and config.loop_input_injection == "prelude"
-            and not getattr(config, "loop_iter_conditioning", False)
-        ):
-            raise ValueError(
-                "vLLM supports Basil checkpoints whose loop starts from noise, "
-                "is written from the prelude, and uses loopholing."
-            )
+        supported = {
+            "loophole": True,
+            "loop_state_init": "noise",
+            "loop_input_injection": "prelude",
+            "loop_iter_conditioning": False,
+            "causal_x0": False,
+            "causal_xt": False,
+            "align_prompt_to_block": True,
+        }
+        for name, value in supported.items():
+            if (actual := getattr(config, name, value)) != value:
+                raise ValueError(f"Basil needs {name}={value!r}, not {actual!r}.")
+        if not loop:
+            raise ValueError("Basil needs loop_layers.")
         self.loop_start = loop[0]
         self.schedule = [
             *range(loop[0]),

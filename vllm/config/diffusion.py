@@ -9,6 +9,8 @@ from pydantic import Field
 from vllm.config.utils import config
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedConfig
+
     from vllm.sampling_params import SamplingParams
 
 
@@ -21,6 +23,12 @@ class DiffusionModelOptions:
 
     def validate_request(self, params: "SamplingParams") -> None:
         """Reject request options the model's sampler does not support."""
+
+    def pad_prompt(
+        self, prompt_token_ids: list[int], hf_config: "PreTrainedConfig"
+    ) -> list[int]:
+        """Lay out a prompt as the model was trained on."""
+        return prompt_token_ids
 
 
 @config

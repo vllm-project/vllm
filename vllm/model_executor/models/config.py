@@ -1081,6 +1081,13 @@ class BasilDiffusionOptions(DiffusionModelOptions):
                 parameter=names[0],
             )
 
+    def pad_prompt(
+        self, prompt_token_ids: list[int], hf_config: "PreTrainedConfig"
+    ) -> list[int]:
+        """Left-pad to whole blocks, as in the reference; the pads are attended."""
+        pad = -len(prompt_token_ids) % hf_config.block_size
+        return [hf_config.pad_token_id] * pad + prompt_token_ids
+
 
 class BasilForBlockDiffusionConfig(VerifyAndUpdateConfig):
     @staticmethod

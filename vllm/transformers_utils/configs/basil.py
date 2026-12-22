@@ -64,6 +64,7 @@ class BasilConfig(PreTrainedConfig):
         kwargs.setdefault("architectures", ["BasilForBlockDiffusion"])
         # Chat turns end with <|im_end|> (3), not the tokenizer's eos (0).
         kwargs.setdefault("eos_token_id", 3)
+        kwargs.setdefault("pad_token_id", 1)
         kwargs["tie_word_embeddings"] = False
         super().__init__(**kwargs)
 

@@ -9,7 +9,31 @@ from vllm.exceptions import VLLMValidationError
 from vllm.sampling_params import _SAMPLING_EPS
 
 if TYPE_CHECKING:
+    from vllm.config import ModelConfig
+    from vllm.inputs.engine import SingletonInput
     from vllm.sampling_params import SamplingParams
+
+
+def _model_options(diffusion_config: DiffusionConfig | None) -> DiffusionModelOptions:
+    """The model's parsed options, or the defaults if it has none."""
+    options = diffusion_config.model_options if diffusion_config else None
+    if isinstance(options, DiffusionModelOptions):
+        return options
+    return DiffusionModelOptions()
+
+
+def pad_diffusion_prompt(
+    prompt: "SingletonInput",
+    diffusion_config: DiffusionConfig,
+    model_config: "ModelConfig",
+) -> "SingletonInput":
+    """Pad a token prompt as the diffusion model's options ask."""
+    if prompt["type"] != "token":
+        return prompt
+    token_ids = _model_options(diffusion_config).pad_prompt(
+        prompt["prompt_token_ids"], model_config.hf_config
+    )
+    return {**prompt, "prompt_token_ids": token_ids}
 
 
 def validate_diffusion_sampling_params(
@@ -24,11 +48,10 @@ def validate_diffusion_sampling_params(
     sampling parameters are not supported. Models whose sampler ignores the
     request temperature or penalties warn about it.
     """
-    options = diffusion_config.model_options if diffusion_config else None
-    seeded = isinstance(options, DiffusionModelOptions) and options.supports_seed
+    options = _model_options(diffusion_config)
     if (
         params.min_p > _SAMPLING_EPS
-        or (params.seed is not None and not seeded)
+        or (params.seed is not None and not options.supports_seed)
         or params.min_tokens > 0
         or params.logit_bias
         or params.bad_words
@@ -39,11 +62,8 @@ def validate_diffusion_sampling_params(
             "bad_words, and allowed_token_ids sampling parameters "
             "are not yet supported with diffusion models."
         )
-    canvas_length = None
-    if diffusion_config is not None:
-        canvas_length = diffusion_config.canvas_length
-        if isinstance(diffusion_config.model_options, DiffusionModelOptions):
-            diffusion_config.model_options.validate_request(params)
+    options.validate_request(params)
+    canvas_length = diffusion_config.canvas_length if diffusion_config else None
 
     extra = params.extra_args
     if not extra:
