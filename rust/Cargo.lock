@@ -5407,9 +5407,11 @@ name = "vllm-cmd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
  "educe",
  "expect-test",
+ "futures",
  "itertools 0.14.0",
  "libc",
  "mimalloc",
@@ -5431,6 +5433,7 @@ dependencies = [
  "vllm-build-info",
  "vllm-chat",
  "vllm-engine-core-client",
+ "vllm-llm",
  "vllm-managed-engine",
  "vllm-mm-cache",
  "vllm-remote-llm",
