@@ -28,34 +28,24 @@ from vllm.v1.kv_offload.cpu.platforms.base import (
 
 logger = init_logger(__name__)
 
-# Triton fast path constants (crossover and occupancy budget are device
-# dependent; the numbers below were measured on H100 PCIe Gen5):
-#   THRESHOLD_BYTES - max payload per descriptor where Triton beats DMA; above
-#                     this the C++ cuMemcpyBatchAsync path takes the lead.
-#                     Overridable per deployment via
-#                     VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES.
-#   MIN_N           - minimum batch size where Triton's per-launch cost is
-#                     amortized; below this DMA wins
-# The grid is sized from the device's SM occupancy budget: OCCUPANCY_FRACTION
-# of its resident block slots (SM count x blocks per SM), with 256 threads per
-# program. The copy runs on its own stream and can overlap with compute, so the
-# default leaves most of the device to GEMM; deployments where transfers are
-# the bottleneck can raise it via VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION.
+# Small batches cannot amortize the Triton launch cost.
 THRESHOLD_BYTES = envs.VLLM_KV_OFFLOAD_TRITON_THRESHOLD_BYTES
 MIN_N = 16
-NUM_WARPS = 8
 OCCUPANCY_FRACTION = envs.VLLM_KV_OFFLOAD_TRITON_OCCUPANCY_FRACTION
 
 
 @functools.cache
-def _resolve_num_sms(device_index: int) -> int:
-    """Program count from the current device's SM occupancy budget."""
+def _resolve_launch(device_index: int) -> tuple[int, int]:
+    """Return the program count and warps per program for CPU-to-GPU copies."""
+    if OCCUPANCY_FRACTION <= 0:
+        return 12, 4
+
     props = torch.cuda.get_device_properties(device_index)
-    num_sms = int(props.multi_processor_count)
-    threads_per_sm = int(props.max_threads_per_multi_processor)
-    blocks_per_sm = max(1, threads_per_sm // (32 * NUM_WARPS))
-    fraction = min(max(OCCUPANCY_FRACTION, 0.0), 1.0)
-    return max(1, int(fraction * num_sms * blocks_per_sm))
+    num_warps = 8
+    blocks_per_sm = max(1, props.max_threads_per_multi_processor // (32 * num_warps))
+    fraction = min(OCCUPANCY_FRACTION, 1.0)
+    programs = int(fraction * props.multi_processor_count * blocks_per_sm)
+    return max(1, programs), num_warps
 
 
 @triton.jit
@@ -105,14 +95,14 @@ def swap_blocks_batch(
             is_src_access_order_any=is_src_access_order_any,
         )
         return
-    num_sms = _resolve_num_sms(torch.accelerator.current_device_index())
-    _swap_blocks_kernel[(min(num_sms, n),)](
+    programs, num_warps = _resolve_launch(torch.accelerator.current_device_index())
+    _swap_blocks_kernel[(min(programs, n),)](
         src_addrs.to("cuda", non_blocking=True),
         dst_addrs.to("cuda", non_blocking=True),
         sizes.to("cuda", non_blocking=True),
         n,
         BYTES_PER_CHUNK=bytes_per_chunk,
-        num_warps=NUM_WARPS,
+        num_warps=num_warps,
     )
 
 
