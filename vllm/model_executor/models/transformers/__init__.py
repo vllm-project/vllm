@@ -71,8 +71,7 @@ def check_sinks(
 def check_mask(module: "torch.nn.Module", attention_mask: "torch.Tensor | None"):
     """Fail loudly if the model passes a mask per head, which vLLM ignores.
 
-    `Attention` applies the causal mask itself, so ignoring a plain causal mask (one
-    head) is fine. A mask per head holds something else, such as a learned bias.
+    A mask with one head can be the plain causal mask, which `Attention` applies itself.
     """
     if (
         attention_mask is not None
