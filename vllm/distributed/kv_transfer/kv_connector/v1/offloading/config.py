@@ -134,11 +134,9 @@ def _shared_region_layout_supported(vllm_config: "VllmConfig") -> bool:
         return False
     if _is_external_launcher(vllm_config):
         return True
-    # mp and Ray keep one scheduler for the engine, so world_size must be
-    # that engine's workers rather than a larger DP world.
-    return (
-        _is_mp_or_ray(vllm_config) and parallel_config.world_size == workers_per_engine
-    )
+    # mp and Ray keep one scheduler for the engine. ParallelConfig already
+    # sets world_size to that engine's workers.
+    return _is_mp_or_ray(vllm_config)
 
 
 def use_replicated_offload_layout(
