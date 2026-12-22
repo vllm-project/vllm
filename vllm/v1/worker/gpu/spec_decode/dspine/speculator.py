@@ -19,7 +19,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.models.qwen4_exp.common.qsa_indexer import _logical_to_physical_qsa_slots
-from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import (
+    DFlash2Speculator,
+    context_anchor_rows,
+)
 from vllm.v1.worker.gpu.spec_decode.dspine.config import DSpine2SpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import get_target_lm_head
 from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
@@ -292,11 +295,7 @@ class DSpine2Speculator(DraftModelSpeculator):
         self.attn_cg_support = None
         self.supports_decode_metadata_update = False
         # Indexer and main KV groups can both contain the same decoder layer.
-        group_by_name = {
-            name: gid
-            for gid, group in enumerate(kv_cache_config.kv_cache_groups)
-            for name in group.layer_names
-        }
+        group_by_name = kv_cache_config.group_id_by_layer
         self._kv_group_by_qsa_lid = {}
         for lid, attn in self._qsa_layers.items():
             gid = group_by_name.get(attn.layer_name)
@@ -319,78 +318,72 @@ class DSpine2Speculator(DraftModelSpeculator):
     def _gdn_state_slots(
         self,
         md: Any,
-        c: torch.Tensor,
+        committed: torch.Tensor,
         commit_row: torch.Tensor,
         num_reqs: int,
     ) -> torch.Tensor:
-        device = self.device
-        spec_state = getattr(md, "spec_state_indices_tensor", None)
-        non_spec_state = getattr(md, "non_spec_state_indices_tensor", None)
-        if spec_state is None or spec_state.numel() == 0:
-            if non_spec_state is None:
+        spec = getattr(md, "spec_state_indices_tensor", None)
+        other = getattr(md, "non_spec_state_indices_tensor", None)
+        if spec is None or not spec.numel():
+            if other is None or not other.numel():
                 raise RuntimeError("No GDN state indices in target metadata.")
-            slot = non_spec_state[:num_reqs].to(device=device, dtype=torch.int32)
+            slot = other[:num_reqs].to(self.device)
         else:
-            col = (c.long() - 1).clamp(0, spec_state.shape[1] - 1)
-            if non_spec_state is None or non_spec_state.numel() == 0:
-                slot = spec_state[:num_reqs].gather(1, col[:, None]).squeeze(1)
+            col = (committed.long() - 1).clamp(0, spec.shape[1] - 1)
+            if other is None or not other.numel():
+                # The GDN builder can trim trailing padding from spec-only batches.
+                spec = spec[:num_reqs]
+                slot = spec.gather(1, col[: len(spec), None]).squeeze(1)
             else:
                 mask = md.spec_sequence_masks[:num_reqs].bool()
-                spec_row = mask.long().cumsum(0) - 1
-                other_row = (~mask).long().cumsum(0) - 1
-                slot = torch.where(
-                    mask,
-                    spec_state[spec_row.clamp_min(0), col],
-                    non_spec_state[other_row.clamp_min(0)],
-                )
-            slot = slot.int()
-        return torch.where((slot > 0) & commit_row, slot, 0)
+                spec_row = (mask.long().cumsum(0) - 1).clamp_min(0)
+                other_row = ((~mask).long().cumsum(0) - 1).clamp_min(0)
+                slot = torch.where(mask, spec[spec_row, col], other[other_row])
+        if slot.shape[0] < num_reqs:
+            slot = torch.nn.functional.pad(slot, (0, num_reqs - slot.shape[0]))
+        return slot.int().clamp_min(0).masked_fill(~commit_row, 0)
 
     def _normalize_qsa_positions(
         self, raw_groups: torch.Tensor, committed_len: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        device = raw_groups.device
-        batch = raw_groups.shape[0]
-        k_arange = torch.arange(_K_SEL, device=device)
-        short = k_arange[None].expand(batch, -1)
-        short = torch.where(short < committed_len[:, None], short, -1)
-        short_cnt = committed_len.clamp(0, _K_SEL)
-
+        columns = torch.arange(_K_SEL, device=raw_groups.device)
         tail_start = committed_len - _W_LOC
-        sub = torch.arange(_COMPRESS_RATIO, device=device)
-        groups = raw_groups.long()
-        cand = (groups[..., None] * _COMPRESS_RATIO + sub[None, None]).reshape(
-            batch, _K_SEL
-        )
+        # Expand Qwen4's selected groups, reserving the last 512 positions
+        # for the contiguous window required by b8.
+        cand = raw_groups.long().repeat_interleave(_COMPRESS_RATIO, dim=1)
+        cand = cand * _COMPRESS_RATIO + columns % _COMPRESS_RATIO
         valid = (cand >= 0) & (cand < tail_start[:, None])
         # Keep the first sparse hits in selection order, then append the
         # contiguous tail immediately after the last valid sparse token.
-        order = torch.where(valid, k_arange, _K_SEL).argsort(dim=1)
+        order = torch.where(valid, columns, _K_SEL).argsort(dim=1)
         long_out = cand.masked_fill(~valid, -1).gather(1, order)
         long_out[:, _N_SPARSE:] = -1
         n_sp = valid.sum(dim=1).clamp_max(_N_SPARSE)
-        offsets = k_arange[:_W_LOC]
+        offsets = columns[:_W_LOC]
         long_out.scatter_(1, n_sp[:, None] + offsets, tail_start[:, None] + offsets)
-        long_cnt = n_sp + _W_LOC
         use_long = committed_len > _K_SEL
+        short = torch.where(columns < committed_len[:, None], columns, -1)
         out = torch.where(use_long[:, None], long_out, short)
-        cnt = torch.where(use_long, long_cnt, short_cnt)
-        return out.to(torch.int32), cnt.to(torch.int32)
+        cnt = torch.where(use_long, n_sp + _W_LOC, committed_len.clamp_min(0))
+        return out.int(), cnt.int()
 
     def _make_qsa_kv_reader(self, num_reqs: int):
+        reqs = torch.arange(num_reqs, device=self.device)[:, None]
+        columns = torch.arange(_K_SEL, device=self.device)
+
         def _reader(
             lid: int, positions: torch.Tensor, counts: torch.Tensor
         ) -> tuple[torch.Tensor, torch.Tensor]:
             gid = self._kv_group_by_qsa_lid[lid]
             table = self.block_tables.input_block_tables[gid][:num_reqs]
             block_size = int(self.block_tables.block_sizes[gid])
-            reqs = torch.arange(num_reqs, device=positions.device)[:, None]
             physical = _logical_to_physical_qsa_slots(
                 table, reqs, positions, block_size
             )
             # Page zero is reserved. The shared mapper also returns -1 for padding.
-            columns = torch.arange(positions.shape[1], device=positions.device)
-            valid = (physical >= block_size) & (columns < counts[:, None])
+            valid = (physical >= block_size) & (
+                columns[: positions.shape[1]] < counts[:, None]
+            )
             return self._read_qsa_rows(self._qsa_layers[lid], physical, valid)
 
         return _reader
@@ -416,22 +409,39 @@ class DSpine2Speculator(DraftModelSpeculator):
         rows.masked_fill_(~valid[..., None, None], 0)
         return rows[..., : attn.head_dim], rows[..., attn.head_dim :]
 
-    def _dummy_qsa_kv_reader(self, num_reqs: int):
-        shape = (
-            num_reqs,
+    def _profile_draft(self, n: int) -> torch.Tensor:
+        # Profiling runs before KV binding. All zero inputs are read-only.
+        hidden = torch.zeros(
+            (n, self.hidden_size), device=self.device, dtype=torch.bfloat16
+        )
+        tokens = torch.zeros(n, device=self.device, dtype=torch.long)
+        counts = tokens.int()
+        positions = counts.new_full((n, _K_SEL), -1)
+        boundary = hidden.new_zeros((n, 3, self.hidden_size))
+        kv_shape = (
+            n,
             _K_SEL,
             self.model.local_kv_heads,
             DSpine2SpeculatorConfig.qsa_head_dim,
         )
-
-        def _reader(lid: int, positions: torch.Tensor, counts: torch.Tensor):
-            del lid, positions, counts
-            return (
-                torch.zeros(shape, dtype=torch.bfloat16, device=self.device),
-                torch.zeros(shape, dtype=torch.bfloat16, device=self.device),
-            )
-
-        return _reader
+        out, _ = self.model.forward_draft_step(
+            anc_tok=tokens,
+            anc_pos=tokens + 1,
+            valid_prev=tokens.bool(),
+            h_prev=hidden,
+            aux_prev=hidden.new_zeros((n, len(_AUX_INDICES), self.hidden_size)),
+            qsa_sel_positions=dict.fromkeys(self._qsa_layer_ids, positions),
+            qsa_sel_counts=dict.fromkeys(self._qsa_layer_ids, counts),
+            qsa_kv_reader=lambda *_: (
+                hidden.new_zeros(kv_shape),
+                hidden.new_zeros(kv_shape),
+            ),
+            gdn_ssm_pools={},
+            gdn_state_slots=dict.fromkeys(_GDN_LAYERS, counts),
+            gdn_bnd_x=dict.fromkeys(_GDN_LAYERS, boundary),
+            gdn_bnd_valid=tokens.bool()[:, None].expand(-1, 3),
+        )
+        return out
 
     def _update_gdn_history(
         self,
@@ -440,22 +450,18 @@ class DSpine2Speculator(DraftModelSpeculator):
         committed: torch.Tensor,
         aux: list[torch.Tensor],
     ) -> None:
-        # Relative to the first committed row, negative offsets refer to
-        # the previous chunk's three most recent convolution inputs.
+        # Shift by the number of verified tokens and retain only the last
+        # three rows. Rejected draft rows never enter the next convolution.
         columns = torch.arange(3, device=self.device)
-        offsets = committed[:, None] + columns - 3
-        from_new = offsets >= 0
-        old_cols = (offsets + 3).clamp_max(2).long()
+        shifted = committed[:, None] + columns
+        from_new = shifted >= 3
+        old = (state_idx[:, None], shifted.clamp_max(2))
         new_rows = (last_rows[:, None] + columns - 2).clamp_min(0)
-        valid = self._bnd_valid[state_idx].gather(1, old_cols)
-        self._bnd_valid[state_idx] = from_new | valid
+        self._bnd_valid[state_idx] = from_new | self._bnd_valid[old]
         for lid, tap in zip(_GDN_LAYERS, _GDN_AUX_INDICES):
             history = self._bnd[lid]
-            old = history[state_idx].gather(
-                1, old_cols[..., None].expand(-1, -1, self.hidden_size)
-            )
             history[state_idx] = torch.where(
-                from_new[..., None], aux[tap][new_rows].to(history.dtype), old
+                from_new[..., None], aux[tap][new_rows].to(history.dtype), history[old]
             )
 
     def propose(
@@ -478,56 +484,19 @@ class DSpine2Speculator(DraftModelSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        del slot_mappings, next_prefill_tokens, temperature, seeds
-        del dp_sync_state, mm_inputs
         num_reqs = input_batch.num_reqs
         if num_speculative_tokens not in (None, self.num_speculative_steps):
             raise ValueError(
                 f"Qwen4 DSpine2 requires 7 proposals, got {num_speculative_tokens}."
             )
-        if num_reqs == 0:
-            return torch.empty(
-                (0, self.num_speculative_steps),
-                dtype=torch.int64,
-                device=self.device,
-            )
+        if dummy_run and dp_sync_state is not None:
+            num_reqs = min(num_reqs, dp_sync_state.num_reqs)
+        if not num_reqs:
+            return self.draft_tokens[:0]
+        if dummy_run or is_profile or skip_attn_for_dummy_run:
+            return self._profile_draft(num_reqs)
 
         hidden = self.hidden_size
-        if dummy_run or is_profile or skip_attn_for_dummy_run:
-            c = num_reqs
-            qsa_pos = {
-                lid: torch.full((c, _K_SEL), -1, dtype=torch.int32, device=self.device)
-                for lid in self._qsa_layer_ids
-            }
-            qsa_cnt = {
-                lid: torch.zeros(c, dtype=torch.int32, device=self.device)
-                for lid in self._qsa_layer_ids
-            }
-            zeros_h = torch.zeros((c, hidden), dtype=torch.bfloat16, device=self.device)
-            zeros_bnd = torch.zeros(
-                (c, 3, hidden), dtype=torch.bfloat16, device=self.device
-            )
-            out, _ = self.model.forward_draft_step(
-                anc_tok=torch.zeros(c, dtype=torch.int64, device=self.device),
-                anc_pos=torch.ones(c, dtype=torch.int64, device=self.device),
-                valid_prev=torch.zeros(c, dtype=torch.bool, device=self.device),
-                h_prev=zeros_h,
-                aux_prev=torch.zeros(
-                    (c, 5, hidden), dtype=torch.bfloat16, device=self.device
-                ),
-                qsa_sel_positions=qsa_pos,
-                qsa_sel_counts=qsa_cnt,
-                qsa_kv_reader=self._dummy_qsa_kv_reader(c),
-                gdn_ssm_pools={},
-                gdn_state_slots={
-                    lid: torch.zeros(c, dtype=torch.int32, device=self.device)
-                    for lid in _GDN_LAYERS
-                },
-                gdn_bnd_x={lid: zeros_bnd for lid in _GDN_LAYERS},
-                gdn_bnd_valid=torch.zeros((c, 3), dtype=torch.bool, device=self.device),
-            )
-            return out
-
         if aux_hidden_states is None or len(aux_hidden_states) != len(_AUX_LAYERS):
             raise RuntimeError(
                 "Qwen4 DSpine2 requires exactly seven target auxiliary states, "
@@ -544,53 +513,43 @@ class DSpine2Speculator(DraftModelSpeculator):
 
         idx = input_batch.idx_mapping[:num_reqs].long()
         state_idx = idx.masked_fill(idx < 0, self.max_num_reqs)
-        qsl = input_batch.query_start_loc
-        q_lens = (qsl[1 : num_reqs + 1] - qsl[:num_reqs]).int()
-        rejected = num_rejected[:num_reqs].int()
-        c_rows = (q_lens - rejected).clamp_min(0)
-        committed_len = (
-            input_batch.seq_lens[:num_reqs].long() - rejected.long()
-        ).clamp_min(0)
-        last_rows = (qsl[1 : num_reqs + 1] - rejected - 1).clamp(
-            0, last_hidden_states.shape[0] - 1
+        last_rows, c_rows = context_anchor_rows(
+            num_reqs, input_batch.query_start_loc, num_rejected
         )
+        last_rows.clamp_max_(last_hidden_states.shape[0] - 1)
+        committed_len = (
+            input_batch.seq_lens[:num_reqs].long() - num_rejected[:num_reqs]
+        ).clamp_min(0)
         commit_row = (idx >= 0) & (c_rows > 0)
         should_draft = commit_row & (num_sampled[:num_reqs] > 0)
 
-        # Every drafting row has a committed feature in this batch. Only
-        # GDN convolution history has to survive across batches.
-        self._update_gdn_history(
-            state_idx, last_rows, c_rows.masked_fill(~commit_row, 0), aux_hidden_states
-        )
-        # Normalize each QSA layer's selected compressed groups to logical positions.
-        qsa_positions: dict[int, torch.Tensor] = {}
-        qsa_counts: dict[int, torch.Tensor] = {}
+        qsa_positions, qsa_counts = {}, {}
         for lid in self._qsa_layer_ids:
-            raw = self._qsa_snapshots[lid][last_rows]
-            pos, cnt = self._normalize_qsa_positions(raw, committed_len)
-            qsa_positions[lid] = pos
-            qsa_counts[lid] = cnt
+            qsa_positions[lid], qsa_counts[lid] = self._normalize_qsa_positions(
+                self._qsa_snapshots[lid][last_rows], committed_len
+            )
 
         gdn_state_slots: dict[int, torch.Tensor] = {}
         gdn_ssm_pools: dict[int, torch.Tensor] = {}
         for lid in _GDN_LAYERS:
             gdn = self._gdn_layers[lid]
-            md = attn_metadata.get(getattr(gdn, "prefix", None))
+            md = attn_metadata.get(gdn.prefix)
             if md is None:
                 raise RuntimeError(
-                    f"Missing target GDN metadata for layer {lid} "
-                    f"(prefix={getattr(gdn, 'prefix', None)!r})."
+                    f"Missing target GDN metadata for layer {lid} ({gdn.prefix})."
                 )
             gdn_state_slots[lid] = self._gdn_state_slots(
                 md, c_rows, commit_row, num_reqs
             )
             cache = getattr(gdn, "kv_cache", None)
-            if not (isinstance(cache, (tuple, list)) and len(cache) > 1):
-                raise RuntimeError(
-                    f"Qwen4 GDN layer {lid} does not expose a bound SSM state pool."
-                )
+            if not isinstance(cache, (tuple, list)) or len(cache) < 2:
+                raise RuntimeError(f"Missing GDN state pool for layer {lid}.")
             gdn_ssm_pools[lid] = cache[1]
 
+        # Advance prefill history too, but only after validating both GDN layers.
+        self._update_gdn_history(
+            state_idx, last_rows, c_rows.masked_fill(~commit_row, 0), aux_hidden_states
+        )
         anc_tok = (
             last_sampled[idx.clamp_min(0)]
             .reshape(num_reqs)

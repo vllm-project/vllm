@@ -475,6 +475,57 @@ def test_draft_mlp_keeps_fp32_activation():
     torch.testing.assert_close(_mlp(x, gate_up, down), expected, rtol=0, atol=0)
 
 
+def test_gdn_spec_only_metadata_can_omit_padded_rows():
+    spec = object.__new__(DSpine2Speculator)
+    md = SimpleNamespace(spec_state_indices_tensor=torch.tensor([[7, 8], [11, 12]]))
+    slots = spec._gdn_state_slots(
+        md, torch.tensor([2, 1, 0]), torch.tensor([True, True, False]), 3
+    )
+    assert slots.tolist() == [8, 11, 0]
+
+
+def test_profile_does_not_read_target_cache_or_advance_history():
+    spec = object.__new__(DSpine2Speculator)
+    spec.device = torch.device("cpu")
+    spec._qsa_layer_ids = (23,)
+    spec.hidden_size = 4
+    spec.num_speculative_steps = 7
+    spec.draft_tokens = torch.empty(3, 7, dtype=torch.long)
+
+    def capture(**inputs):
+        assert inputs["anc_tok"].shape == (2,)
+        assert not inputs["valid_prev"].any()
+        assert not inputs["gdn_bnd_valid"].any()
+        assert not inputs["gdn_ssm_pools"]
+        k, v = inputs["qsa_kv_reader"](23, None, None)
+        assert k.shape == v.shape == (2, 2048, 1, 256)
+        assert not k.any() and not v.any()
+        return spec.draft_tokens[:2], None
+
+    spec.model = SimpleNamespace(forward_draft_step=capture, local_kv_heads=1)
+    batch = SimpleNamespace(num_reqs=3)
+
+    def run(n):
+        return spec.propose(
+            batch,
+            {},
+            {},
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            dummy_run=True,
+            dp_sync_state=SimpleNamespace(num_reqs=n),
+        )
+
+    assert run(2).shape == (2, 7)
+    assert run(0).shape == (0, 7)
+
+
 def test_gdn_mixed_batch_uses_backend_mask_and_committed_column():
     spec = object.__new__(DSpine2Speculator)
     spec.device = torch.device("cpu")
@@ -617,9 +668,7 @@ def test_qsa_two_heads_with_packed_norm_and_no_history():
 def test_qsa_cannot_substitute_indexer_group_for_missing_main_cache():
     spec = object.__new__(DSpine2Speculator)
     spec._qsa_layers = {23: SimpleNamespace(layer_name="layers.23.self_attn.attn")}
-    config = SimpleNamespace(
-        kv_cache_groups=[SimpleNamespace(layer_names=["layers.23.self_attn.indexer"])]
-    )
+    config = SimpleNamespace(group_id_by_layer={"layers.23.self_attn.indexer": 0})
     with pytest.raises(ValueError, match="QSA layer 23"):
         spec.set_attn(None, config, None, None, None, [])
 
