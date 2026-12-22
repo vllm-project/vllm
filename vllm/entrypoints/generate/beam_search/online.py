@@ -11,6 +11,7 @@ import numpy as np
 from vllm import CompletionOutput, RequestOutput
 from vllm.engine.protocol import EngineClient
 from vllm.inputs import EngineInput
+from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
 from vllm.renderers import BaseRenderer
 from vllm.sampling_params import BeamSearchParams, SamplingParams
@@ -22,6 +23,8 @@ from .utils import (
     create_sort_beams_key_function,
     get_beam_search_eos_token_ids,
 )
+
+logger = init_logger(__name__)
 
 
 class BeamSearchOnlineMixin(ABC):
@@ -252,6 +255,13 @@ class BeamSearchOnlineMixin(ABC):
                 tokens, skip_special_tokens=params.skip_special_tokens
             )
 
+        if watermarking:
+            self._log_watermarking_report(
+                request_id=request_id,
+                best_beams=best_beams,
+                tokenized_length=tokenized_length,
+            )
+
         yield RequestOutput(
             request_id=request_id,
             prompt=prompt_text,
@@ -272,4 +282,53 @@ class BeamSearchOnlineMixin(ABC):
             finished=True,
             prompt_token_ids=prompt_token_ids,
             prompt_logprobs=None,
+        )
+
+    def _log_watermarking_report(
+        self,
+        request_id: str,
+        best_beams: list[BeamSearchSequence],
+        tokenized_length: int,
+    ) -> None:
+        """Log the beam search settings and detection results for its winners."""
+        from vllm.v1.watermarking.sbw import SBWWatermarkDetector
+
+        config = self.engine_client.input_processor.vllm_config
+        watermark_config = config.watermark_config
+        assert watermark_config is not None and watermark_config.algorithm == "sbw"
+
+        detector = SBWWatermarkDetector(
+            key=watermark_config.key,
+            context_width=watermark_config.context_width,
+            scheme=watermark_config.sbw_scheme,
+            gamma=watermark_config.sbw_gamma,
+            deduplicate_contexts=watermark_config.deduplicate_contexts != "none",
+        )
+        flagged = 0
+        z_scores: list[float] = []
+        gamma = detector.gamma
+        for beam in best_beams:
+            detection = detector.detect(beam.tokens[tokenized_length:])
+            flagged += detection.is_watermarked
+            if detection.num_scored_tokens > 0:
+                t = detection.num_scored_tokens
+                expected = t * gamma
+                std = (t * gamma * (1 - gamma)) ** 0.5
+                z_scores.append((detection.score - expected) / std)
+
+        mean_z = (
+            f"mean z {sum(z_scores) / len(z_scores):+.2f}"
+            if z_scores
+            else "no scored tokens"
+        )
+        logger.info(
+            "Watermarking report for %s: frontend=python "
+            "logprobs_mode=%s watermarking=enabled scheme=%s "
+            "winners detected %d/%d (%s)",
+            request_id,
+            config.model_config.logprobs_mode,
+            watermark_config.algorithm,
+            flagged,
+            len(best_beams),
+            mean_z,
         )

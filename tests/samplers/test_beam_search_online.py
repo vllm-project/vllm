@@ -11,6 +11,7 @@ from typing import Any, cast
 from unittest.mock import MagicMock
 
 import pytest
+import regex as re
 import torch
 
 from vllm import (
@@ -66,7 +67,7 @@ class _Renderer:
 class _VllmConfig:
     watermark_config = WatermarkConfig(key=42)
     speculative_config = None
-    model_config = SimpleNamespace(is_diffusion=False)
+    model_config = SimpleNamespace(is_diffusion=False, logprobs_mode="raw_logprobs")
 
     def _check_supports_watermarking(self, params: BeamSearchParams) -> bool:
         return VllmConfig._check_supports_watermarking(cast(VllmConfig, self), params)
@@ -115,6 +116,7 @@ class _EngineClient:
 class _AsyncServing(BeamSearchOnlineMixin):
     renderer = _Renderer()
     engine_client = _EngineClient()
+    input_processor = _InputProcessor()
 
 
 @pytest.mark.asyncio
@@ -821,3 +823,109 @@ def test_beam_allowlist_rejects_unsupported_requests(case):
     with pytest.raises((ValueError, VLLMValidationError)):
         params.configure_logprobs(sampling, config)
         sampling._validate_logprobs(config.model_config)
+
+
+def _step_output(request_id: str, logprobs: dict[int, Logprob]) -> RequestOutput:
+    """One 1-token beam step: token 11 wins unless the caller overrides."""
+    if logprobs is None:
+        logprobs = {11: Logprob(0.0), 0: Logprob(-1.0)}
+    return RequestOutput(
+        request_id=request_id,
+        prompt=None,
+        prompt_token_ids=[1],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="",
+                token_ids=[],
+                cumulative_logprob=None,
+                logprobs=[logprobs],
+                finish_reason=None,
+            )
+        ],
+        finished=True,
+    )
+
+
+class _SbwVllmConfig(_VllmConfig):
+    """The one configuration that can watermark an online beam request:
+    logit-bias sbw on a processed logprobs mode."""
+
+    watermark_config = WatermarkConfig(key=42, algorithm="sbw")
+    model_config = SimpleNamespace(
+        is_diffusion=False, logprobs_mode="processed_logprobs"
+    )
+
+
+@pytest.mark.asyncio
+async def test_online_watermarked_beam_logs_conditions(
+    caplog_vllm, reset_warning_once, monkeypatch
+):
+    """Log the serving frontend, logprobs mode, and detected winner count."""
+    monkeypatch.setattr(
+        _InputProcessor, "generation_config_fields", {"eos_token_id": 0}
+    )
+    monkeypatch.setattr(_InputProcessor, "vllm_config", _SbwVllmConfig())
+    serving = _AsyncServing()
+
+    async def generate(prompt, params, *args, **kwargs):
+        yield _step_output("beam-report-test", None)
+
+    monkeypatch.setattr(serving.engine_client, "generate", generate)
+    with caplog_vllm.at_level("INFO"):
+        result = await anext(
+            serving.beam_search(
+                {"type": "token", "prompt_token_ids": [1]},
+                "beam-report-test",
+                BeamSearchParams(
+                    beam_width=2, max_tokens=8, temperature=0.8, ignore_eos=True
+                ),
+            )
+        )
+    assert len(result.outputs) == 2
+    assert result.outputs[0].token_ids == [11] * 8
+    assert "frontend=python" in caplog_vllm.text
+    assert "logprobs_mode=processed_logprobs" in caplog_vllm.text
+    assert "watermarking=enabled" in caplog_vllm.text
+    assert "scheme=sbw" in caplog_vllm.text
+    assert re.search(r"winners detected \d+/2", caplog_vllm.text)
+    assert "mean z" in caplog_vllm.text
+
+
+@pytest.mark.asyncio
+async def test_online_watermarked_beam_logs_no_scored_tokens(
+    caplog_vllm, reset_warning_once, monkeypatch
+):
+    """A watermarked beam request whose winner generated no tokens (stopped
+    at the first step) reports zero flagged winners without dividing by
+    zero."""
+    monkeypatch.setattr(
+        _InputProcessor, "generation_config_fields", {"eos_token_id": 0}
+    )
+    monkeypatch.setattr(_InputProcessor, "vllm_config", _SbwVllmConfig())
+    serving = _AsyncServing()
+
+    async def generate(prompt, params, *args, **kwargs):
+        if len(prompt["prompt_token_ids"]) == 1:
+            # EOS wins step one: the returned winner strips it, leaving no
+            # generated tokens to score.
+            yield _step_output(
+                "beam-report-empty", {0: Logprob(0.0), 11: Logprob(-1.0)}
+            )
+        else:
+            yield _step_output("beam-report-empty", None)
+
+    monkeypatch.setattr(serving.engine_client, "generate", generate)
+    with caplog_vllm.at_level("INFO"):
+        result = await anext(
+            serving.beam_search(
+                {"type": "token", "prompt_token_ids": [1]},
+                "beam-report-empty",
+                BeamSearchParams(beam_width=1, max_tokens=1, temperature=0.8),
+            )
+        )
+    assert len(result.outputs) == 1
+    assert result.outputs[0].token_ids == []
+    assert "winners detected 0/1" in caplog_vllm.text
+    assert "no scored tokens" in caplog_vllm.text
