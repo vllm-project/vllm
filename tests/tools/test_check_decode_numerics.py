@@ -18,12 +18,16 @@ fed to the check's own reader, so this file runs on a CPU agent without the
 contract.
 """
 
-import re
 import subprocess
 import textwrap
 from pathlib import Path
 
 import pytest
+
+# `regex` rather than the stdlib `re`, which `check_forbidden_strings` rejects
+# across the tree. It is in `requirements/common.txt`, so it is present
+# wherever this suite runs.
+import regex as re
 
 import tools.pre_commit.check_decode_numerics as checker
 from tools.pre_commit.check_decode_numerics import (
