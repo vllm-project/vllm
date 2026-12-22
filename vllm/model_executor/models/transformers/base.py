@@ -998,8 +998,7 @@ class Base(
     def _bind_compressed_attention(
         self, module: nn.Module, fuser: AttentionFuser, attn: CompressedAttention
     ):
-        """Load the sinks and the compressor of `module` into `attn`, which applies
-        them."""
+        """Load the sinks and the compressor of `module` into `attn`."""
         if fuser.sinks(module) is not None:
             fuser.set_sinks(module, attn.attn_sink)
             attn.has_sink = True

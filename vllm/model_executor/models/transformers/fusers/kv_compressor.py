@@ -28,8 +28,7 @@ class KVCompressor(nn.Module):
     attn: "CompressedAttention"
 
     def bind(self, attn: "CompressedAttention") -> None:
-        """Set the layer to compress for, and expose the weights of its compressor
-        under their Transformers names for weight loading."""
+        """Compress for `attn` and load its weights by their Transformers names."""
         assert attn.compressor is not None
         # Not a submodule here, the Transformers attention module holds it
         object.__setattr__(self, "attn", attn)
@@ -66,8 +65,7 @@ class KVCompressor(nn.Module):
 
 @dataclass
 class KVCompressorFuser(BaseFuser):
-    """A Transformers KV compressor replaced with vLLM's, found by its kernel layer
-    name. `_create_attention_instances` binds it to the attention it compresses for."""
+    """Fuser for a KV compressor, found by its Transformers kernel layer name."""
 
     source_cls: str
     """Class of the HF module (for logging)."""
