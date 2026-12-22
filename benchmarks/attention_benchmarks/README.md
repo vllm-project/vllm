@@ -151,6 +151,36 @@ python benchmark.py \
     --output-csv threshold_sweep.csv
 ```
 
+### FlashMLA Sparse Small-Head A/B
+
+Compares the native small-head ETAP kernel with the padded kernel (8/16/32
+heads padded to 64) at the attention-layer level. The config sweeps
+`num_q_heads` over 8/16/32/64; 64 heads are a sanity anchor because both arms
+run the same 64-head kernel.
+
+```bash
+# Native arm (ETAP kernel for 8/16/32 heads at every batch size)
+python benchmark.py --config configs/mla_sparse_small_heads.yaml \
+    --flashmla-small-head-kernel native
+
+# Padded arm (always pad to 64 heads)
+python benchmark.py --config configs/mla_sparse_small_heads.yaml \
+    --flashmla-small-head-kernel padded
+
+# Sweep the top-k width (the padded arm requires a multiple of 128)
+python benchmark.py --config configs/mla_sparse_small_heads.yaml \
+    --flashmla-small-head-kernel native --index-topk 8192 \
+    --output-csv native_topk8192.csv
+```
+
+`--flashmla-small-head-kernel native|padded` forces the kernel choice for
+8/16/32 heads on the benchmarked impl instance. Without it the config follows
+the production dispatch.
+
+The config sets `cuda_graphs: false`: with CUDA graphs the capture fails for
+`FLASHMLA_SPARSE` in `IndexGroup._convert_once`, which runs the layer-0 index
+conversion on a side stream.
+
 ### All Command-Line Options
 
 ```text
@@ -170,6 +200,8 @@ python benchmark.py \
 --kv-lora-rank N                    # MLA KV LoRA rank
 --qk-nope-head-dim N                # MLA non-RoPE QK head dim
 --qk-rope-head-dim N                # MLA RoPE QK head dim
+--index-topk N                      # Sparse MLA top-k width (default 2048)
+--flashmla-small-head-kernel K     # Force native/padded FlashMLA small-head kernel
 
 # Benchmark settings
 --device DEVICE                     # Device (default: cuda:0)

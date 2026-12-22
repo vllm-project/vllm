@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.config_utils import create_test_model_config
 from tests.quantization.utils import (
     is_quant_method_supported,
     load_model_without_vllm_runner,
@@ -153,11 +154,9 @@ def test_humming_fp8_matches_checkpoint_forward(
 @pytest.mark.skip_global_cleanup
 @override_parallel_groups(SingleRankGroup())
 def test_deepseek_v41_mxfp8_scale_loading(
-    default_vllm_config, monkeypatch, tmp_path, tp_rank, scale_dtype
+    default_vllm_config, monkeypatch, tp_rank, scale_dtype
 ):
     """Expand linear scales before TP slicing, including padded shared experts."""
-    from transformers import LlamaConfig
-
     from vllm.model_executor.layers import linear as linear_module
     from vllm.model_executor.layers.linear import (
         ColumnParallelLinear,
@@ -167,10 +166,7 @@ def test_deepseek_v41_mxfp8_scale_loading(
     from vllm.models.deepseek_v41 import quant_config as quant_module
     from vllm.models.deepseek_v41.nvidia import model as model_module
 
-    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
-    default_vllm_config.model_config = ModelConfig(
-        model=str(tmp_path), dtype="bfloat16", skip_tokenizer_init=True
-    )
+    default_vllm_config.model_config = create_test_model_config(dtype=torch.bfloat16)
     quant_config = quant_module.DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[32, 32]
     )
@@ -588,7 +584,7 @@ def test_mxfp8_bmm_loads_and_projects_grouped_weights(
     ):
         pytest.skip("DeepGEMM MXFP8 BMM requires Blackwell")
 
-    default_vllm_config.model_config = SimpleNamespace(dtype=torch.bfloat16)
+    default_vllm_config.model_config = create_test_model_config(dtype=torch.bfloat16)
     deepseek_config = DeepseekV4FP8Config(
         is_checkpoint_fp8_serialized=True, weight_block_size=[32, 32]
     )
@@ -1107,3 +1103,48 @@ def test_kv_cache_dtype_skip_layers(monkeypatch, dist_init, workspace_init):
     for i, layer in enumerate(model.model.decoder.layers):
         expected = "auto" if str(i) in ["0", "2"] else "fp8"
         assert layer.self_attn.attn.kv_cache_dtype == expected
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="NVFP4 KV cache requires SM100.",
+)
+@pytest.mark.parametrize(
+    ("recipe", "full_attention_dtype"),
+    [("nvfp4_swa_fp8", "nvfp4"), ("nvfp4_4over6_swa_fp8", "nvfp4_4over6")],
+)
+@pytest.mark.parametrize(
+    ("skip_layers", "sliding_window_dtype"), [([], "fp8"), (["0"], "auto")]
+)
+def test_kv_cache_dtype_recipe(
+    recipe,
+    full_attention_dtype,
+    skip_layers,
+    sliding_window_dtype,
+    monkeypatch,
+    dist_init,
+    workspace_init,
+):
+    """A recipe stores sliding-window layers in FP8 and full-attention layers in
+    its NVFP4 variant; skip layers keep the model dtype."""
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+
+    model, _ = load_model_without_vllm_runner(
+        "hmellor/tiny-random-LlamaForCausalLM",
+        model_config_kwargs={
+            "hf_overrides": {
+                "layer_types": ["sliding_attention", "full_attention"],
+                "sliding_window": 16,
+            }
+        },
+        vllm_config_kwargs={
+            "cache_config": CacheConfig(
+                cache_dtype=recipe, kv_cache_dtype_skip_layers=skip_layers
+            )
+        },
+    )
+    sliding_layer, full_layer = (layer.self_attn.attn for layer in model.model.layers)
+    assert sliding_layer.sliding_window == 16
+    assert sliding_layer.kv_cache_dtype == sliding_window_dtype
+    assert full_layer.sliding_window is None
+    assert full_layer.kv_cache_dtype == full_attention_dtype

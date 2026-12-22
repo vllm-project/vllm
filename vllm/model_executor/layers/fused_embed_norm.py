@@ -10,7 +10,7 @@ the full on-rank table unlocks --
     layer's `input_layernorm`), and
   * `fused_embed_eh_norm`: gather + pos-0 zeroing + enorm/hnorm + cat, the
     embed/previous-hidden input norm for a speculative (MTP/eagle) depth layer
-    (the replicated-table analogue of the model-local `fused_eh_norm`, which
+    (the replicated-table analogue of the `fused_eh_norm`, which
     takes precomputed embeds).
 
 Self-contained (no model-local imports) so it can live under `layers/`.
@@ -203,7 +203,7 @@ def fused_embed_eh_norm(
 
     Folds the embedding row gather into the MTP eh-norm launch; requires the full
     table on-rank (replicated embedding). Bit-exact vs gathering `embed_table[
-    input_ids]` and passing it to the model-local `fused_eh_norm`.
+    input_ids]` and passing it to the `fused_eh_norm`.
     """
     assert previous_hidden.ndim == 2 and embed_table.ndim == 2
     n, h = previous_hidden.shape

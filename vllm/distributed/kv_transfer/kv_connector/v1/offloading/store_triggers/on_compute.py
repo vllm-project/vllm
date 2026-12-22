@@ -20,6 +20,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
     StoreTriggerHandler,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
+    build_aligned_boundary_store_jobs,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     StoreCandidates,
     add_store_job,
@@ -35,9 +38,9 @@ from vllm.v1.kv_offload.base import (
 
 logger = init_logger(__name__)
 
-# A drain that stores nothing for this many consecutive passes is abandoned:
-# the tier cannot make room, and the request state would otherwise be retained
-# indefinitely. Only passes that call prepare_store and get nothing count.
+# A drain declined after this many completed transfers is abandoned: the tier
+# cannot make room for it. Idle steps waiting on an in-flight transfer do not
+# count; with no completions, the drain ends when its source blocks are reused.
 _MAX_DRAIN_DECLINES = 64
 
 
@@ -54,7 +57,7 @@ class _OfferResult(NamedTuple):
 
 
 class OnComputeStoreHandler(StoreTriggerHandler):
-    """Offers each chunk when its KV data is computed (StoreTrigger.ON_COMPUTE)."""
+    """Stores computed chunks and retained recurrent states at request finish."""
 
     trigger = StoreTrigger.ON_COMPUTE
 
@@ -105,7 +108,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     @override
     def reset(self) -> None:
         # Active requests store again from chunk 0.
-        self._next_stored_chunk_idxs.clear()
+        for next_idxs in self._next_stored_chunk_idxs.values():
+            next_idxs[:] = [0] * len(next_idxs)
         self._draining.clear()
         self._dropped_chunks.clear()
         self._drain_declines.clear()
@@ -131,11 +135,27 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         return min(next_idxs[config_group_idx], tail_start)
 
     def _next_idxs(self, req_status: RequestOffloadState) -> list[int]:
-        """The next chunk to offer in each group, created at 0."""
+        """The next chunk to offer in each group."""
         req_id = req_status.req.request_id
         next_idxs = self._next_stored_chunk_idxs.get(req_id)
         if next_idxs is None:
             next_idxs = [0] * len(req_status.group_states)
+            # The chunks this admission's own lookup confirmed are readable
+            # from the offload tiers need not be stored again. This also
+            # covers a sibling connector (e.g. the decode side of PD) loading
+            # the prefix into the GPU cache instead of this connector. Lookup
+            # starts after any GPU hit, so it cannot certify that local prefix.
+            if (
+                req_status.offloading_context.policy == OffloadPolicy.CHUNK_LEVEL
+                and req_status.num_locally_computed_tokens == 0
+                and req_status.num_offload_hit_tokens > 0
+            ):
+                # The hit boundary in chunks for this admission, as recorded by
+                # update_num_hit_chunks().
+                next_idxs = [
+                    group_state.num_hit_chunks
+                    for group_state in req_status.group_states
+                ]
             self._next_stored_chunk_idxs[req_id] = next_idxs
         return next_idxs
 
@@ -187,12 +207,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 continue
             if result.progressed:
                 self._drain_declines.pop(req_id, None)
-            else:
+            elif sink.transfers_completed or not sink.may_free_room:
                 declines = self._drain_declines.get(req_id, 0) + 1
-                if declines >= _MAX_DRAIN_DECLINES:
+                if declines >= _MAX_DRAIN_DECLINES or not sink.may_free_room:
                     logger.warning(
-                        "Request %s: abandoning its drain after %d passes "
-                        "without a store",
+                        "Request %s: abandoning its drain after %d declined pass(es)",
                         req_id,
                         declines,
                     )
@@ -210,6 +229,25 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             req_status = req_states.get(req_id)
             if req_status is not None:
                 self._offer(req_status, scheduler_output, sink, drain=False)
+
+        # Recurrent groups are not in the chunk drain. The finish callback
+        # snapshotted the last retained decode block before Core freed it.
+        finished_boundary_state_offloads = {}
+        for req_id in finished:
+            req_status = req_states.get(req_id)
+            if req_status is not None and req_status.finished_boundary_state_offloads:
+                finished_boundary_state_offloads[req_id] = (
+                    req_status.finished_boundary_state_offloads
+                )
+        if finished_boundary_state_offloads:
+            build_aligned_boundary_store_jobs(
+                self._config,
+                self._events_tracker,
+                finished_boundary_state_offloads,
+                req_states,
+                sink,
+                finished_source=True,
+            )
 
     @override
     def draining_req_ids(self) -> Collection[ReqId]:
@@ -253,7 +291,10 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             return _OfferResult(True, dropped)
 
         store_output = sink.prepare_store(
-            new_offload_keys, req_status.make_req_context(), drain=drain
+            new_offload_keys,
+            candidates.positions,
+            req_status.make_req_context(),
+            drain=drain,
         )
         if store_output is None:
             if not drain:
@@ -301,6 +342,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             self._events_tracker,
             req_status,
             new_offload_keys,
+            candidates.positions,
             candidates.key_chunks,
             store_output,
             sink,
