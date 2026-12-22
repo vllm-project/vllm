@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import OrderedDict
-from collections.abc import Collection, Mapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
@@ -116,13 +116,14 @@ class EncoderCacheManager:
         if self.enable_events:
             self.events.append(event)
 
-    def _has_other_references(self, request: Request, mm_hash: str) -> bool:
-        return any(req_id != request.request_id for req_id in self.cached[mm_hash])
-
     def try_rollback_allocations(self, request: Request, input_ids: list[int]) -> bool:
         """Undo unexecuted allocations if no other request depends on them."""
         cancelled = dict.fromkeys(request.mm_features[i].identifier for i in input_ids)
-        if any(self._has_other_references(request, mm_hash) for mm_hash in cancelled):
+        if any(
+            req_id != request.request_id
+            for mm_hash in cancelled
+            for req_id in self.cached[mm_hash]
+        ):
             return False
 
         for input_id in list(self.get_cached_input_ids(request)):
@@ -137,23 +138,18 @@ class EncoderCacheManager:
             if mm_hash not in self.freed:
                 self.freed.append(mm_hash)
 
-        self._discard_events(ECStored, cancelled.keys())
-        return True
-
-    def _discard_events(
-        self, event_type: type[ECStored] | type[ECRemoved], hashes: Collection[str]
-    ) -> None:
         if self.enable_events:
             self.events = [
                 event
                 for event in self.events
                 if not (
-                    isinstance(event, event_type)
+                    isinstance(event, ECStored)
                     and event.medium == MEDIUM_GPU
                     and len(event.mm_hashes) == 1
-                    and event.mm_hashes[0] in hashes
+                    and event.mm_hashes[0] in cancelled
                 )
             ]
+        return True
 
     def take_events(self) -> list[ECCacheEvent]:
         """Take the encoder cache events collected since the last call.
