@@ -467,22 +467,25 @@ def test_kvcr_tier_refreshes_processed_prefix(
 
 def test_kvcr_tier_aligns_untransferred_keys_after_request_finished(monkeypatch):
     """A job that transfers only the tail aligns the request's earlier keys, even
-    when it completes after the request finished and its ID was reused."""
+    ones reported after its submission, and even when it completes after the
+    request finished and its ID was reused."""
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr)
     head, tail, reused = map(OffloadKey, (b"h", b"t", b"r"))
     ctx = ReqContext(req_id="req")
-    tier.on_request_keys([head], [16], ctx)
     tier.on_request_keys([tail], [32], ctx)
     tier.submit_store(_store_job(1, ctx, key=tail, position=32))
+    tier.on_request_keys([head], [16], ctx)
     tier.on_request_finished(ctx)
     tier.on_request_keys([reused], [16], ctx)
+    tier.submit_store(_store_job(2, ctx, key=reused, position=16))
 
-    assert list(tier.get_finished_jobs()) == [JobResult(1, True)]
+    assert list(tier.get_finished_jobs()) == [JobResult(1, True), JobResult(2, True)]
     tier.on_request_finished(ctx)
     assert kvcr.align_sequence_calls == [
         ([head, tail], True),
         ([head, tail], False),
+        ([reused], False),
         ([reused], True),
     ]
 

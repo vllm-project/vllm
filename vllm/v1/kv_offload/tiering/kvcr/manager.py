@@ -648,7 +648,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
                 )
             )
         for positions, end_token in completed_prefixes:
-            # Include earlier resident keys, even when only the tail transferred.
+            # Include earlier keys, even when only the tail transferred.
             self._align_prefix(positions, end_token)
         results.extend(self._framework_pin_adapter.take_pin_job_results())
         return results
