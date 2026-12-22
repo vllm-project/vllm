@@ -148,10 +148,20 @@ def _worker(rank, world_size, port):
     # Two sockets of world_size / 2 GPUs, whatever the host's topology.
     half = world_size // 2
     layout = [list(range(half)), list(range(half, world_size))]
+    min_rows, max_rows, row_bytes = 1, 2048, 8192 * 2
     comm = HierarchicalAllReduce(
-        dist.new_group(backend="gloo"), torch.device("cuda", rank), layout, 1
+        dist.new_group(backend="gloo"),
+        torch.device("cuda", rank),
+        layout,
+        min_bytes=min_rows * row_bytes,
+        max_bytes=max_rows * row_bytes,
     )
     assert not comm.disabled
+    # Both size limits are inclusive.
+    for size, used in ((4096, False), (8192, True), (max_rows * 8192, True)):
+        assert comm.should_use(torch.empty(size, dtype=torch.bfloat16)) is used
+    over = torch.empty((max_rows + 1) * 8192, dtype=torch.bfloat16)
+    assert not comm.should_use(over)
 
     def check(x, out):
         ref = x.float()
@@ -163,7 +173,7 @@ def _worker(rank, world_size, port):
         assert all(torch.equal(o, outs[0]) for o in outs)
 
     gen = torch.Generator(device="cuda").manual_seed(rank)
-    for rows in (1, 56, 2048):
+    for rows in (min_rows, 56, max_rows):
         x = torch.randn(rows, 8192, generator=gen, device="cuda").bfloat16()
         assert comm.should_use(x)
         check(x, comm.all_reduce(x))

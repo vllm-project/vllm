@@ -21,8 +21,9 @@ from .pynccl_wrapper import NCCLLibrary
 
 logger = init_logger(__name__)
 
-# From about 256 MiB the flat RCCL all-reduce is as fast, and the per-call
-# buffers here would only add allocations to eager prefill.
+# The upper size limit on MI350P: from about 256 MiB the flat RCCL all-reduce is
+# as fast, and the per-call buffers here would only add allocations to eager
+# prefill.
 MAX_BYTES = 192 * 1024 * 1024
 
 
@@ -86,9 +87,9 @@ def pcie_socket_layout(
 
 class HierarchicalAllReduce:
     """The two-level all-reduce of `group` (its Gloo group) over `layout` (group
-    ranks per socket), for messages of at least `min_bytes` bytes. Both levels
-    are PyNccl communicators, so it also runs inside CUDA graphs. Collective
-    over `group`."""
+    ranks per socket), for messages of `min_bytes` to `max_bytes` bytes. Both
+    levels are PyNccl communicators, so it also runs inside CUDA graphs.
+    Collective over `group`."""
 
     def __init__(
         self,
@@ -96,8 +97,10 @@ class HierarchicalAllReduce:
         device: torch.device,
         layout: list[list[int]],
         min_bytes: int,
+        max_bytes: int = MAX_BYTES,
     ):
         self.min_bytes = min_bytes
+        self.max_bytes = max_bytes
         self.socket_size = len(layout[0])
         rank = dist.get_rank(group)
         my_socket = next(s for s, ranks in enumerate(layout) if rank in ranks)
@@ -130,9 +133,10 @@ class HierarchicalAllReduce:
             )
 
     def should_use(self, input_: torch.Tensor) -> bool:
+        nbytes = input_.numel() * input_.element_size()
         return (
             not self.disabled
-            and self.min_bytes <= input_.numel() * input_.element_size() <= MAX_BYTES
+            and self.min_bytes <= nbytes <= self.max_bytes
             and input_.numel() % self.socket_size == 0
             and input_.is_contiguous()
         )
