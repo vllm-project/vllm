@@ -49,12 +49,12 @@ def _resolve_models(
 
     draft: nn.Module | None = None
     if model in ("draft", "both"):
-        if not worker._has_resident_draft_config():
+        if not worker.has_resident_draft_config():
             raise WeightCheckerConflictError(
                 "Weight Checker requires a resident speculative draft model."
             )
         # The draft runs on the last PP stage, including when its own PP size is 1.
-        draft = worker._resident_draft()
+        draft = worker.get_resident_draft_model()
         if draft is None and get_pp_group().is_last_rank:
             raise WeightCheckerConflictError(
                 f"Missing resident draft model on "

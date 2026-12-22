@@ -1458,7 +1458,7 @@ class Worker(WorkerBase):
     def get_draft_model(self) -> nn.Module | None:
         return self.model_runner.get_draft_model()
 
-    def _has_resident_draft_config(self) -> bool:
+    def has_resident_draft_config(self) -> bool:
         spec = self.speculative_config
         return (
             spec is not None
@@ -1466,20 +1466,20 @@ class Worker(WorkerBase):
             and not spec.prefill_context_kv_only
         )
 
-    def _resident_draft(self) -> nn.Module | None:
-        return self.get_draft_model() if self._has_resident_draft_config() else None
+    def get_resident_draft_model(self) -> nn.Module | None:
+        return self.get_draft_model() if self.has_resident_draft_config() else None
 
     def supports_draft_weight_updates(self) -> bool:
         engine = self.weight_transfer_engine
         return (
             engine is not None
             and engine.supports_draft_weight_update
-            and self._resident_draft() is not None
+            and self.get_resident_draft_model() is not None
         )
 
     def _set_draft_weight_update_target(self) -> None:
         assert self.weight_transfer_engine is not None
-        draft_model = self._resident_draft()
+        draft_model = self.get_resident_draft_model()
         if draft_model is None:
             raise RuntimeError(
                 "Draft model weight update requested, but no resident draft model "
