@@ -254,7 +254,7 @@ class OffloadingEvent:
         locality: Locality | None = None,
         removal_expected: bool = False,
     ) -> "OffloadingEvent":
-        """Build the stored event of keys a request stored."""
+        """Build the stored event for keys a request stored."""
         return cls(
             keys=list(keys),
             medium=medium,
