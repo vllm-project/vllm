@@ -168,6 +168,21 @@ class TestLSEWeightedCombine:
         assert result.shape == (2, 4, 8)
         torch.testing.assert_close(result, outputs.squeeze(0), rtol=1e-5, atol=1e-5)
 
+    @pytest.mark.parametrize("batch_size", [1, 2])
+    def test_single_rank_ag_preserves_batch_and_lse(self, dist_init, batch_size):
+        from vllm.distributed import get_dcp_group
+        from vllm.v1.attention.ops.dcp import cp_lse_ag_out_ar, cp_lse_ag_out_rs
+
+        # Unpacking a bare tensor silently splits the batch when it has two rows.
+        output = torch.arange(batch_size * 4 * 8).view(batch_size, 4, 8).float()
+        lse = torch.arange(batch_size * 4).view(batch_size, 4).float()
+        group = get_dcp_group()
+        for combine in (cp_lse_ag_out_rs, cp_lse_ag_out_ar):
+            result, result_lse = combine(output, lse, group, return_lse=True)
+            torch.testing.assert_close(result, output)
+            torch.testing.assert_close(result_lse, lse)
+            torch.testing.assert_close(combine(output, lse, group), output)
+
     def test_equal_lse(self):
         """Equal LSE values: outputs averaged equally."""
         from vllm.v1.attention.ops.dcp import _lse_weighted_combine
