@@ -10,6 +10,7 @@ import asyncio
 import ctypes
 from unittest.mock import AsyncMock, patch
 
+import msgspec
 import pytest
 import torch
 
@@ -703,13 +704,20 @@ async def test_hisparse_full_prefix_hit_completes_without_writes(
 @_hisparse_producer_cases
 def test_hisparse_import_rejects_incompatible_layout(hisparse_producer):
     """An incompatible indexer payload must reject the entire peer layout."""
-    producer, caches, page = hisparse_producer
+    producer, _, page = hisparse_producer
     targets = torch.zeros((2, 8, page + 1), dtype=torch.uint8)
     regions = [
-        TransferRegion(name, targets[i].data_ptr(), page + 1, page + i, i)
-        for i, name in enumerate(caches)
+        msgspec.structs.replace(
+            region,
+            base_addr=targets[i].data_ptr(),
+            block_stride=page + 1,
+            page_size=page + i,
+            group_index=i,
+        )
+        for i, region in enumerate(producer.registered_regions)
     ]
-    meta = _xfer_meta(regions, {"d": ("x", [[5, 6], [7]])}, remote_tp_size=2)
+    meta = _xfer_meta(regions, {"d": ("x", [[5, 6], [7]])})
+    meta.remote_tp_size = 2
     with pytest.raises(ValueError) as exc:
         producer._prepare_transfer_plan(meta)
     error = str(exc.value)

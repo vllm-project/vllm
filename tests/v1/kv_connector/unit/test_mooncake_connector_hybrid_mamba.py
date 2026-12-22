@@ -444,7 +444,7 @@ def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
         physical_page_bytes = fa_spec.page_size_bytes // factor
 
         worker.register_kv_caches(kv_caches)
-        assert worker._physical_blocks_per_logical_kv_block == [factor, 1]
+        assert worker._layout.splits == [factor, 1]
 
         # The attention layer's region is in kernel blocks; the GDN state's not.
         assert worker.registered_regions[0].block_stride == physical_page_bytes

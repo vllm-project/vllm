@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, cast
 from unittest.mock import patch
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -32,7 +33,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeXferResponseStatus,
     PullReqMeta,
     SendBlockMeta,
-    TransferRegion,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_pull_connector import (  # noqa: E501
     MooncakePullConnector,
@@ -353,15 +353,16 @@ def pull_meta(
 
 
 @contextlib.contextmanager
-def decoder_worker(
-    kv_cache_config: KVCacheConfig | None = None,
-) -> Generator[MooncakePullConnectorWorker, None, None]:
+def decoder_worker() -> Generator[MooncakePullConnectorWorker, None, None]:
     vllm_config = create_vllm_config(
         kv_connector="MooncakePullConnector", kv_role="kv_consumer"
     )
     with patch_pull_worker_dependencies():
-        worker = make_worker(vllm_config, kv_cache_config or make_kv_cache_config())
-        worker.registered_regions = [TransferRegion(LAYER, 0x2000, 4096, 4096)]
+        config, caches = allocate_layer(
+            vllm_config, make_kv_cache_config(num_kv_heads=1), 12
+        )
+        worker = make_worker(vllm_config, config)
+        worker.register_kv_caches(caches)
         try:
             yield worker
         finally:
@@ -539,7 +540,8 @@ def test_plan_reads_addresses_producer_and_local_blocks(
     pull_metas = {"d-req": pull_meta("d-req", "xfer", [[10, 11]], "p-engine", 1)}
     with decoder_worker() as worker:
         meta = worker._build_xfer_metadata({}, include_regions=True)
-        meta.regions = [TransferRegion(LAYER, 0x1000, block_len, block_len)]
+        (region,) = meta.regions
+        meta.regions = [msgspec.structs.replace(region, base_addr=0x1000)]
         plan = worker._prepare_transfer_plan(meta, is_pull=True)
         local_ptrs, remote_ptrs, lengths, err_reqs, err_msg = worker._plan_reads(
             pull_metas,
@@ -549,7 +551,7 @@ def test_plan_reads_addresses_producer_and_local_blocks(
 
     assert (err_reqs, err_msg) == ([], None)
     np.testing.assert_array_equal(remote_ptrs, expected_remote)
-    np.testing.assert_array_equal(local_ptrs, [0x2000 + 10 * block_len])
+    np.testing.assert_array_equal(local_ptrs, [region.base_addr + 10 * block_len])
     np.testing.assert_array_equal(lengths, expected_lengths)
 
 
