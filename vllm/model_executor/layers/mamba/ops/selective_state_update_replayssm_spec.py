@@ -14,6 +14,8 @@ from vllm.model_executor.layers.mamba.ops.replayssm_config import get_replayssm_
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 
+_IS_CUDA = tl.constexpr(torch.version.cuda is not None)
+
 
 @triton.jit
 def _replay_ring(
@@ -36,7 +38,7 @@ def _replay_ring(
     RING_BUFFER_LEN: tl.constexpr,
     MAX_WINDOW: tl.constexpr,
 ):
-    # Replay history in BF16 MMA-sized tiles, independent of the verify width.
+    # Replay history in MMA-sized tiles, independent of the verify width.
     TILE: tl.constexpr = 16
     # A single tile needs no runtime loop, even for a partially filled ring.
     end = TILE if MAX_WINDOW <= TILE else num_tokens
@@ -65,7 +67,11 @@ def _replay_ring(
         g = A * dt
         total = tl.sum(g, axis=0)
         scaled_x = (tl.exp(total - tl.cumsum(g, axis=0)) * dt)[:, None] * x
-        if B.dtype == tl.bfloat16:
+        if B.dtype == tl.bfloat16 and _IS_CUDA:
+            update = tl.dot(
+                tl.trans(scaled_x), B.to(tl.float32), input_precision="tf32x3"
+            )
+        elif B.dtype == tl.bfloat16:
             hi = scaled_x.to(tl.bfloat16)
             lo = (scaled_x - hi.to(tl.float32)).to(tl.bfloat16)
             update = tl.dot(tl.trans(hi), B, tl.dot(tl.trans(lo), B))
