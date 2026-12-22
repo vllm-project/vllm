@@ -3,10 +3,15 @@ name = "vllm-cmd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+default-run = "vllm-rs"
 
 [[bin]]
 name = "vllm-rs"
 path = "src/main.rs"
+
+[[bin]]
+name = "vllm-bench"
+required-features = ["bench"]
 
 [features]
 default = ["frontend", "bench"]
@@ -21,8 +26,8 @@ frontend = [
     "dep:vllm-server",
     "dep:vllm-text",
 ]
-# Command `bench`.
-bench = ["dep:vllm-bench"]
+# Command `bench`, and the `vllm-bench` binary.
+bench = ["dep:vllm-bench", "dep:vllm-chat"]
 native-tls-vendored = ["dep:native-tls-vendored"]
 
 [dependencies]
@@ -69,6 +74,10 @@ zeromq.workspace = true
 name = "provided_llm"
 required-features = ["frontend"]
 test = true
+
+[[test]]
+name = "bench"
+required-features = ["bench"]
 
 [[test]]
 name = "frontend"
