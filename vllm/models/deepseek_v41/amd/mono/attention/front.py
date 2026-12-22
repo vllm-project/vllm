@@ -594,35 +594,63 @@ def stage_q_k1(c, t):
     q partials (both K halves) -> bf16 -> q_norm -> MXFP8 (QX8), QRDY in
     every copy. The same values as `stage_qkv`; its kv half runs on another
     CTA (`stage_kv_k1`), so this one polls the q pairs only and moves on to
-    its wq_b task once QRDY is out. Waves 0 .. 3 poll (a thread q values
-    8 tt .., `stage_qkv`'s sum of squares) and stage the values in LDS (`xl`:
-    no wqkv part on this CTA); the norm and quantization run 4 values a
-    thread on waves 0 .. 4 (8 threads a 32-group), half a wave's work."""
+    its wq_b task once QRDY is out. Waves 0 .. 3 poll each K half's pairs as
+    16 B items in order (an item two rows; item tt + 256 k on thread tt), so a
+    load covers a wave's 1 KB in a row instead of a 16 B piece of each lane's
+    own line, and stage the rows' sums in LDS (`xl`: no wqkv part on this
+    CTA); a thread then takes its q values 8 tt .. back for `stage_qkv`'s sum
+    of squares. The norm and quantization run 4 values a thread on waves
+    0 .. 4 (8 threads a 32-group), half a wave's work."""
     tid, lane, wave, red = c["tid"], c["lane"], c["wave"], c["red"]
     a, s = c["args"], c["S"]
     tt = fx.min(tid, 255)
     swave = uniform(wave)
     assert Q_RANK % 256 == 0
     qw = [c["ldbf"](a["qn_w"], fx.min(tid * 4 + e, Q_RANK - 1)) for e in range(4)]
-    q0 = fx.min(tt * 8, Q_RANK - 8)
+    items = Q_RANK // 2
+    per = -(-items // 256)
+    its = [tt + 256 * k for k in range(per)]
     specs = []
     for p in range_constexpr(2):
         r = (p * s + t) * QKV_ROWS
-        specs += [(c["qkvp"], r + q0 + 2 * m, 2) for m in range(4)]
+        specs += [(c["qkvp"], r + 2 * fx.min(i, items - 1), 2) for i in its]
     # (a dynamic branch's body must not call a method of `c`)
     mbpoll, index = c["mb"].poll, c.get("index", False)
     # QX8 as mailbox pairs (`rows_poll`): QRDY with no store drain
     qx8, qx8s, qr_out, xql = c["qx8p"], c["qx8sp"], a["qr_out"], c["xl"]
     putw = c["mb"].put_words
-    # waves 4 .. 7 would only mirror thread 255's poll
+    # waves 4 .. 7 would only mirror waves 0 .. 3's polls
     if swave < 4:
-        got = [w for pair in mbpoll(specs) for w in pair]  # [p][8 words]
-        vals = [
-            bf16_round(got[j].bitcast(fx.Float32) + got[8 + j].bitcast(fx.Float32))
-            for j in range(8)
+        got = [w for pair in mbpoll(specs) for w in pair]  # [p][item][2 words]
+        for k in range_constexpr(per):
+            # rows 2 i, 2 i + 1: the K halves summed -> bf16, as `stage_qkv`
+            v2 = [
+                bf16_round(
+                    got[2 * k + e].bitcast(fx.Float32)
+                    + got[2 * per + 2 * k + e].bitcast(fx.Float32)
+                )
+                for e in range(2)
+            ]
+            if its[k] < items:
+                fx.ptr_store(
+                    fx.Vector.from_elements(v2, fx.Float32).bitcast(fx.Int32),
+                    xql + 2 * its[k],
+                )
+    gpu.barrier()
+    if swave < 4:
+        # this thread's q values 8 tt .. (zeros past the row)
+        q8 = fx.min(tt, Q_RANK // 8 - 1) * 8
+        own = [
+            fx.Vector(
+                fx.ptr_load(
+                    xql + q8 + 4 * h, result_type=fx.Vector.make_type(4, fx.Int32)
+                )
+            ).bitcast(fx.Float32)
+            for h in range(2)
         ]
         xq = [
-            ((tt * 8 + j) < Q_RANK).select(vals[j], fx.Float32(0.0)) for j in range(8)
+            ((tt * 8 + j) < Q_RANK).select(own[j // 4][j % 4], fx.Float32(0.0))
+            for j in range(8)
         ]
         ssq = xq[0] * xq[0]
         for j in range_constexpr(1, 8):
@@ -630,14 +658,6 @@ def stage_q_k1(c, t):
         ssq = butterfly(ssq, (32, 16, 8, 4, 2, 1))
         if lane == 0:
             fx.ptr_store(ssq, red + wave)
-        if tt * 8 < Q_RANK:
-            for h in range_constexpr(2):
-                fx.ptr_store(
-                    fx.Vector.from_elements(xq[4 * h : 4 * h + 4], fx.Float32).bitcast(
-                        fx.Int32
-                    ),
-                    xql + tt * 8 + 4 * h,
-                )
     gpu.barrier()
     if swave < Q_RANK // 256:
         tq = (fx.ptr_load(red + 0) + fx.ptr_load(red + 1)) + (
