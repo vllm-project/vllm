@@ -2263,12 +2263,9 @@ def _step(scheduler: Scheduler) -> dict[str, int]:
     return output.num_scheduled_tokens
 
 
-@pytest.mark.parametrize("policy", ["fcfs", "priority"])
-@pytest.mark.parametrize("throttle", [False, True])
-def test_no_mm_input_chunking_item_goes_before_later_decodes(policy, throttle):
-    """Requests that start after a multimodal item that cannot be split must not
-    decode before it: with new ones arriving, they could leave less budget than
-    its length forever. A step that defers prefills still defers it."""
+def _scheduler_with_unsplittable_image(policy="fcfs"):
+    """A scheduler that cannot split a multimodal item, and a request with 100
+    text tokens before a 576 token image and 8 after it."""
     scheduler = create_scheduler(
         max_num_batched_tokens=600,
         max_num_seqs=64,
@@ -2284,19 +2281,43 @@ def test_no_mm_input_chunking_item_goes_before_later_decodes(policy, throttle):
         mm_positions=[[PlaceholderRange(offset=100, length=576)]],
         req_ids=["image"],
     )[0]
-    scheduler.add_request(image)
-    for request in create_requests(num_requests=40, num_tokens=4):
+    return scheduler, image
+
+
+@pytest.mark.parametrize("policy", ["fcfs", "priority"])
+@pytest.mark.parametrize("throttle", [False, True])
+def test_no_mm_input_chunking_item_keeps_its_place_among_decodes(policy, throttle):
+    """Requests that start after a multimodal item that cannot be split must not
+    decode before it: with new ones arriving, they could leave less budget than
+    its length forever. Those that started earlier still do, and a step that
+    defers prefills still defers it."""
+    scheduler, image = _scheduler_with_unsplittable_image(policy)
+    texts = create_requests(num_requests=50, num_tokens=4)
+    for i, request in enumerate((*texts[:10], image, *texts[10:])):
+        request.arrival_time = float(i)
         scheduler.add_request(request)
-    # The text before the image, and the 40 prompts in the budget it leaves.
+    # The text before the image, and all the other prompts.
     scheduled = _step(scheduler)
-    assert len(scheduled) == 41 and scheduled["image"] == 100
+    assert len(scheduled) == 51 and scheduled["image"] == 100
 
     scheduled = scheduler.schedule(throttle_prefills=throttle).num_scheduled_tokens
+    text_ids = [request.request_id for request in texts]
     if throttle:
-        assert len(scheduled) == 40 and "image" not in scheduled
+        assert list(scheduled) == text_ids
     else:
-        # The rest of the image prompt, and 16 decodes in the budget it leaves.
-        assert len(scheduled) == 17 and scheduled["image"] == 576 + 8
+        # The image leaves budget for 6 of the later decodes.
+        assert list(scheduled) == [*text_ids[:10], "image", *text_ids[10:16]]
+        assert scheduled["image"] == 576 + 8
+
+
+def test_no_mm_input_chunking_item_is_not_deferred_without_decodes():
+    """A step has no reason to defer prefills when nothing is decoding."""
+    scheduler, image = _scheduler_with_unsplittable_image()
+    scheduler.add_request(image)
+    assert _step(scheduler) == {"image": 100}
+
+    output = scheduler.schedule(throttle_prefills=True)
+    assert output.num_scheduled_tokens == {"image": 576 + 8}
 
 
 @pytest.mark.parametrize("enable_prefix_caching", [True, False])
@@ -2690,21 +2711,23 @@ def test_priority_running_prefill_goes_before_kv_loads_when_no_slot_is_free():
     scheduler.scheduler_config.max_num_inflight_kv_loads = 1
     (high,) = create_requests(1, num_tokens=200, req_ids=["high"])
     high.priority = 0
-    local_hits = []
-
-    def match(request, num_local_tokens):
-        local_hits.append(num_local_tokens)
-        return 160 - num_local_tokens, True
-
-    assert scheduler.connector is not None
-    scheduler.connector.may_load_async = lambda request: True
-    scheduler.connector.get_num_new_matched_tokens = match
+    connector = scheduler.connector
+    assert connector is not None
+    connector.may_load_async = lambda request: True
+    connector.get_num_new_matched_tokens = lambda request, num_local: (
+        160 - num_local,
+        True,
+    )
+    loads = []
+    connector.update_state_after_alloc = lambda request, blocks, num_external: (
+        loads.append((request.request_id, num_external))
+    )
     scheduler.add_request(high)
 
     assert _step(scheduler) == {"low": 32}
     assert high.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-    # The chunk of this step included.
-    assert local_hits == [48 + 32]
+    # All but the 48 + 32 tokens `low` has computed after this step.
+    assert loads == [("high", 160 - 80)]
 
 
 def test_prefill_progress_reports_nothing_when_disabled():
