@@ -1847,6 +1847,15 @@ class VllmConfig:
             # Every prompt token attends to the prompt tokens after it, so the
             # prompt is prefilled in one step and its KV cannot be reused.
             if (
+                self.kv_transfer_config is not None
+                or self.cache_config.kv_offloading_size is not None
+            ):
+                raise ValueError(
+                    f"{self.model_config.architecture} does not support KV transfer "
+                    "connectors or --kv-offloading-size: it attends bidirectionally "
+                    "over the whole prompt."
+                )
+            if (
                 self.scheduler_config.enable_chunked_prefill
                 or self.cache_config.enable_prefix_caching
             ):

@@ -3288,6 +3288,18 @@ def test_draft_model_enables_async_scheduling_by_default():
     assert cfg.scheduler_config.async_scheduling is True
 
 
+def _paligemma_model_config(tmp_path: Path, runner: str = "generate") -> ModelConfig:
+    from transformers import PaliGemmaConfig
+
+    _write_json(
+        tmp_path / "config.json",
+        PaliGemmaConfig(architectures=["PaliGemmaForConditionalGeneration"]).to_dict(),
+    )
+    return ModelConfig(
+        model=str(tmp_path), runner=runner, skip_tokenizer_init=True, max_model_len=4096
+    )
+
+
 @pytest.mark.parametrize("runner", ["generate", "pooling"])
 def test_whole_prompt_prefix_lm_disables_chunked_prefill_and_prefix_caching(
     tmp_path: Path, runner: str
@@ -3295,19 +3307,8 @@ def test_whole_prompt_prefix_lm_disables_chunked_prefill_and_prefix_caching(
     """PaliGemma's prompt is one bidirectional block, so it cannot be split
     across steps and its KV cannot be reused by a request with another text,
     even when both features are requested explicitly."""
-    from transformers import PaliGemmaConfig
-
-    _write_json(
-        tmp_path / "config.json",
-        PaliGemmaConfig(architectures=["PaliGemmaForConditionalGeneration"]).to_dict(),
-    )
     cfg = VllmConfig(
-        model_config=ModelConfig(
-            model=str(tmp_path),
-            runner=runner,
-            skip_tokenizer_init=True,
-            max_model_len=4096,
-        ),
+        model_config=_paligemma_model_config(tmp_path, runner),
         scheduler_config=SchedulerConfig(
             max_model_len=4096,
             is_encoder_decoder=False,
@@ -3321,6 +3322,23 @@ def test_whole_prompt_prefix_lm_disables_chunked_prefill_and_prefix_caching(
     assert not cfg.model_config.is_prefix_caching_supported
     assert not cfg.scheduler_config.enable_chunked_prefill
     assert not cfg.cache_config.enable_prefix_caching
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {
+            "kv_transfer_config": KVTransferConfig(
+                kv_connector="NixlConnector", kv_role="kv_both"
+            )
+        },
+        {"cache_config": CacheConfig(kv_offloading_size=1)},
+    ],
+    ids=["kv-connector", "kv-offloading-size"],
+)
+def test_whole_prompt_prefix_lm_rejects_kv_connectors(tmp_path: Path, kwargs: dict):
+    with pytest.raises(ValueError, match="does not support KV transfer connectors"):
+        VllmConfig(model_config=_paligemma_model_config(tmp_path), **kwargs)
 
 
 def test_dflash_allows_async_scheduling(tmp_path: Path):
