@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import torch
 
+from tests.v1.attention.utils import BatchSpec, create_common_attn_metadata
 from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization import get_quantization_config
 from vllm.models.mistral.common.layer_pattern import (
@@ -27,6 +28,7 @@ from vllm.models.mistral.mistral5.nvidia.model import (
 from vllm.models.mistral.mistral5.nvidia.mtp import map_mistral5_mtp_weight_name
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
+    SparseMQAMetadataBuilder,
 )
 from vllm.models.mistral.mistral5.quant_config import Mistral5QuantConfig
 from vllm.platforms import current_platform
@@ -34,6 +36,7 @@ from vllm.transformers_utils.configs.mistral import (
     adapt_config_dict,
     get_mistral5_mtp_config,
 )
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 MISTRAL5_FLASH_PATTERN = (
     "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM"
@@ -722,6 +725,35 @@ def test_mistral5_sparse_mqa_sm100_kernel_selection():
             assert kernels is None
     finally:
         sparse_mqa._sm100_sparse_mqa_kernels.cache_clear()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("monokernel,tp_size", [(True, 1), (True, 4), (False, 1)])
+def test_mistral5_sparse_mqa_draft_decode_update(monokernel, tp_size):
+    """Only the specialized decode without tensor parallelism updates draft metadata
+    in place. The update undoes what a later build left in the builder's buffer."""
+    config = SimpleNamespace(
+        kernel_config=SimpleNamespace(monokernel=monokernel),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1, tensor_parallel_size=tp_size
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+    )
+    spec = AttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    builder = SparseMQAMetadataBuilder(spec, [], config, torch.device("cuda"))
+    supported = monokernel and tp_size == 1
+    assert builder.supports_draft_decode_metadata_update is supported
+
+    def build(query_lens: list[int]):
+        batch = BatchSpec(seq_lens=[100, 200, 300], query_lens=query_lens)
+        return builder.build(0, create_common_attn_metadata(batch, 64, "cuda"))
+
+    metadata = build([1, 1, 1])
+    build([2, 1, 1])
+    builder.update_draft_decode_metadata(metadata)
+    assert metadata.token_to_req.tolist() == [0, 1, 2]
 
 
 def test_mistral5_clamped_relu2_moe_activation_plumbing():
