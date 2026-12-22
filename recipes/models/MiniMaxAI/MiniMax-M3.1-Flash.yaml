@@ -2,7 +2,7 @@ meta:
   title: "MiniMax-M3.1-Flash"
   slug: "minimax-m3.1-flash"
   provider: "MiniMax"
-  description: "MiniMax M3.1-Flash vision-language MoE (~428B total / 23B active) with MSA sparse attention throughout and a built-in DSpark draft; quantization-aware trained, MXFP8 dense layers and NVFP4 experts. Served TP4 on NVIDIA Blackwell or AMD MI355X, prefill/decode disaggregated as TP4 + TP4 on MI355X or DEP2 + DEP4 on GB200/GB300, and TP8 on NVIDIA Hopper. AMD MI300X and MI325X (gfx942) have a separate TP4 path."
+  description: "MiniMax M3.1-Flash vision-language MoE (~428B total / 23B active) with MSA sparse attention throughout and a built-in DSpark draft; quantization-aware trained, MXFP8 dense layers and NVFP4 experts. Served TP4 on NVIDIA Blackwell or AMD MI355X, prefill/decode disaggregated as TP4 + TP4 on MI355X or DEP2 + DEP4 on GB200/GB300, and TP8 on NVIDIA Hopper. AMD MI325X (gfx942) has a separate TP4 path."
   date_added: 2026-10-23
   date_updated: 2026-12-18
   tasks:
@@ -12,7 +12,6 @@ meta:
   related_recipes: ["MiniMaxAI/MiniMax-M3"]
   default_hardware: b300
   hardware:
-    mi300x: supported
     mi325x: verified
     mi355x: verified
     b300: verified
@@ -56,8 +55,6 @@ features:
       - "minimax_m3"
   spec_decoding:
     description: "DSpark speculative decoding with the draft shipped in the checkpoint (`dspark/`), FP8 draft KV cache. Per brand: seven speculative tokens with FLASHINFER_TS draft attention on NVIDIA, three with TRITON_ATTN on AMD."
-    hardware:
-      mi300x: unsupported
     # Per-brand draft attention backend (a feature's top-level `args` is the
     # fallback when no hardware_overrides.<gen> matches; both brands are
     # covered here).
@@ -83,7 +80,6 @@ features:
     # Tested on the single-node TP4 engine only (not on a PD prefill node).
     strategies: [single_node_tp]
     hardware:
-      mi300x: unsupported
       mi325x: unsupported
     default_mode: sp_dbo
     # SP + DBO and SP were run on the default checkpoint only (MXFP8 MoE).
@@ -203,7 +199,6 @@ variants:
     precision: nvfp4
     precision_hardware: {}
     supported_hardware:
-      - mi300x
       - mi325x
       - mi355x
       - gb200
@@ -217,18 +212,18 @@ variants:
     description: >-
       MXFP8 dense layers and NVFP4 expert weights. NVIDIA runs the experts
       natively; AMD re-quantizes them to MXFP8 for AITER MoE. The main and
-      indexer K caches default to BF16 on MI300X and MI325X, and to NVFP4
+      indexer K caches default to BF16 on MI325X, and to NVFP4
       on MI355X and NVIDIA.
     hardware_overrides:
       # MI355X re-quantizes the experts to MXFP8 at load: 413.1B x 1.03 bytes
       # + 17.5 GB ≈ 444 GB (measured 105.0 GiB per TP4 rank), x 1.2 ≈ 533 GB.
       mi355x:
         vram_minimum_gb: 533
-      mi300x: &m31_gfx942
+      mi325x:
         # 106.7 GiB of model weights per TP4 rank, plus 20% headroom.
         vram_minimum_gb: 550
+        # Pin the ROCm nightly used to validate the MI325X launch.
         docker_image: "vllm/vllm-openai-rocm:nightly-124544149d2b97548cbac09ded95dbe51da9255f"
-      mi325x: *m31_gfx942
       # The CUDA 13.4 build of this model's image; the Rubin stack needs CUDA 13.4.
       vr200:
         docker_image: "vllm/vllm-openai:minimax-m31-flash-cu134"
@@ -291,13 +286,14 @@ compatible_strategies:
   - pd_cluster
 
 strategy_hardware:
-  # The gfx942 path is configured only for a single TP4 engine.
-  single_node_tep: { mi300x: unsupported, mi325x: unsupported }
-  single_node_dep: { mi300x: unsupported, mi325x: unsupported }
-  multi_node_tp: { mi300x: unsupported, mi325x: unsupported }
-  multi_node_dep: { mi300x: unsupported, mi325x: unsupported }
-  multi_node_tep: { mi300x: unsupported, mi325x: unsupported }
-  pd_cluster: { mi300x: unsupported, mi325x: unsupported }
+  # AITER Triton MXFP8 MoE on gfx942 rejects EP and DP > 1.
+  single_node_tep: { mi325x: unsupported }
+  single_node_dep: { mi325x: unsupported }
+  multi_node_dep: { mi325x: unsupported }
+  multi_node_tep: { mi325x: unsupported }
+  # Multi-node TP and PD would otherwise inherit the MI355X AMD settings.
+  multi_node_tp: { mi325x: unsupported }
+  pd_cluster: { mi325x: unsupported }
 
 hardware_overrides:
   blackwell: &m31_blackwell
@@ -328,12 +324,11 @@ strategy_overrides:
   # VR200 serves TP4 on its tray.
   single_node_tp:
     tp:
-      mi300x: 4
       mi325x: 4
       mi355x: 4
       vr200: 4
     hardware_overrides:
-      mi300x: &m31_gfx942_tp
+      mi325x:
         extra_args:
           - "--kv-cache-dtype"
           - "auto"
@@ -341,6 +336,8 @@ strategy_overrides:
           - '{"indexer_kv_dtype":"bf16"}'
           - "--moe-backend"
           - "aiter_triton_mxfp8_mxfp8"
+          # Match the validated launch: read shards eagerly and capture
+          # graphs for decode only, leaving prefill and mixed steps eager.
           - "--safetensors-load-strategy"
           - "eager"
           - "--compilation-config"
@@ -349,7 +346,6 @@ strategy_overrides:
           VLLM_ROCM_USE_AITER: "1"
           VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS: "0"
           VLLM_ROCM_USE_AITER_MOE: "1"
-      mi325x: *m31_gfx942_tp
   # MI355X 1P1D as in the guide's AMD PD section: one TP4 engine per role, on
   # GPUs 0-3 of its node. Exact-GPU role blocks layer after the `amd` baseline
   # and win the last-wins dedupe: the prefill node drops indexer_decode_cp (it
@@ -457,6 +453,10 @@ strategy_overrides:
 
 kv_offload_support:
   umbp: verified
+kv_cache_strategy_hardware:
+  # The verified MI325X path keeps KV on the GPUs.
+  kv_store_distributed_mooncake: { mi325x: unsupported }
+  kv_store_centralized_mooncake: { mi325x: unsupported }
 
 presets:
   # GB300 AgentX under Dynamo: aggregated TP4 workers, and DEP4 prefill
@@ -2152,9 +2152,9 @@ guide: |
 
   ## Prerequisites
 
-  - **AMD:** MI355X (gfx950), ROCm 7.2+, TP4. For gfx942, use the
-    [MI325X](?hardware=mi325x&kv_offload=off) or [MI300X](?hardware=mi300x&kv_offload=off)
-    TP4 command with the ROCm image shown in Install.
+  - **AMD:** MI355X (gfx950), ROCm 7.2+, TP4. For
+    [MI325X (gfx942)](?hardware=mi325x&kv_offload=off), use the TP4
+    command with the ROCm image shown in Install.
   - **NVIDIA Blackwell:** GB200, GB300, B200 or B300, TP4; NVFP4 MoE runs
     natively on the FP4 tensor cores.
   - **NVIDIA Rubin (preview):** VR200, TP4, with the
@@ -2241,10 +2241,11 @@ guide: |
     --disable-hybrid-kv-cache-manager
   ```
 
-  ### Single node (TP4, AMD MI300X and MI325X gfx942)
+  ### Single node (TP4, AMD MI325X gfx942)
 
   The TP4 recipe uses the official checkpoint with AITER Triton MXFP8 for
-  routed experts and BF16 for both caches by default.
+  routed experts and BF16 for both caches by default. Keep **KV Offload**
+  set to **Off** to match the verified GPU-resident configuration.
 
   To use FP8 for the main KV cache, replace `--kv-cache-dtype auto` with
   `--kv-cache-dtype fp8` and keep the indexer K cache in BF16. On four
@@ -2258,14 +2259,15 @@ guide: |
   three-token DSpark draft with Triton attention and an FP8 draft KV cache.
   Full four-shot GSM8K scored 96.66% (1,275/1,319) with BF16 main KV and
   96.29% (1,270/1,319) with FP8, versus 96.74% and 96.13% with DSpark off.
+  These are single runs at temperature 1.
   In short runs with 1,024 input and 128 generated tokens per request
   (EOS ignored), DSpark raised concurrency-1 throughput from 61.8 to 94.2
   output tokens/s with BF16 and from 61.0 to 86.6 with FP8. At concurrency
   16, turning off **Speculative decoding** was faster in this test
   (559.4 vs. 404.5 with BF16; 508.6 vs. 313.7 with FP8).
 
-  Allow about 253 GB for the official checkpoint. To stage it in the cache
-  mounted by the Docker command, run
+  Allow about 253 GB on disk for the full checkpoint, including the draft.
+  To stage it in the cache mounted by the Docker command, run
   `HF_HOME="$HOME/.cache/huggingface" hf download MiniMaxAI/MiniMax-M3.1-Flash`.
   On an eight-GPU host, use `ROCR_VISIBLE_DEVICES` in the container environment
   to select four devices when sharing the node.
