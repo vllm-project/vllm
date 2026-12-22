@@ -540,11 +540,15 @@ def run_check() -> int:
         )
         return 1
 
+    # Named by vendor, because `pre-commit run --all-files` prints this on every
+    # PR in the repo. Someone who has never touched a specialized decode has to
+    # be able to tell from the line alone that it is not about their change.
     pending = len(enforced - covered)
     print(
-        f"note: {len(covered & enforced)} of {len(enforced)} enforced "
-        f"specialized-decode packages have a {BASE_CLASS} adapter, "
-        f"{pending} pending"
+        f"note: {len(covered & enforced)} of {len(enforced)} "
+        f"{VENDOR_SEGMENT.upper()} specialized-decode packages have a "
+        f"{BASE_CLASS} adapter, {pending} pending "
+        f"({MODELS_PREFIX}**/{VENDOR_SEGMENT}/, see #68016)"
     )
     return 0
 

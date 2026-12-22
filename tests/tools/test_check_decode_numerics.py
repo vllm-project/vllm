@@ -18,6 +18,7 @@ fed to the check's own reader, so this file runs on a CPU agent without the
 contract.
 """
 
+import re
 import subprocess
 import textwrap
 from pathlib import Path
@@ -647,7 +648,7 @@ def test_an_adapter_covers_its_package(fake_repo, capsys):
     )
 
     assert main([]) == 0
-    assert "1 of 1 enforced" in capsys.readouterr().out
+    assert "1 of 1 AMD" in capsys.readouterr().out
 
 
 def test_an_allowlisted_package_passes(fake_repo, capsys):
@@ -656,6 +657,20 @@ def test_an_allowlisted_package_passes(fake_repo, capsys):
 
     assert main([]) == 0
     assert "1 pending" in capsys.readouterr().out
+
+
+def test_the_passing_note_names_the_vendor_it_counts(fake_repo, capsys):
+    # `pre-commit run --all-files` prints this on every PR in the repo, so a
+    # reader who has never touched a specialized decode has to be able to tell
+    # from the line alone that it is not about their change.
+    _write(fake_repo, "vllm/models/ergo/amd/mono/__init__.py")
+    _write(fake_repo, "allowlist.txt", "vllm/models/ergo/amd/mono  # no adapter\n")
+
+    assert main([]) == 0
+
+    note = capsys.readouterr().out
+    assert "AMD specialized-decode packages" in note
+    assert "vllm/models/**/amd/" in note
 
 
 def test_an_allowlisted_package_that_gained_an_adapter_fails(fake_repo, capsys):
@@ -844,3 +859,39 @@ def test_the_contract_self_test_is_not_counted_as_a_model():
 
     assert errors == []
     assert covered == set()
+
+
+def test_the_pre_commit_trigger_covers_every_declaring_test():
+    # The hook's `files:` is narrowed to tests/models/ and tests/tools/ so it
+    # stays quiet for the ~2300 test files under tests/v1/, tests/entrypoints/
+    # and the rest, whose authors cannot act on the pending count. CI runs
+    # `pre-commit run --all-files`, so a declaration parked outside that
+    # narrowing is still caught; it is caught a push later than it should be.
+    # This test is what keeps the narrowing honest as adapters land.
+    config = (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+    block = config.split("- id: check-decode-numerics", 1)[1]
+    trigger = re.compile(re.search(r"^\s*files: (\S+)$", block, re.M).group(1))
+
+    assert trigger.match("tools/pre_commit/check_decode_numerics.py")
+    assert trigger.match("tools/pre_commit/decode_numerics_allowlist.txt")
+    assert trigger.match("vllm/models/ergo/amd/mono/__init__.py")
+
+    # Bytes first, the way `covered_packages` does it: parsing all ~3000 test
+    # modules costs five seconds, and only the handful naming the base class
+    # can declare anything.
+    needle = checker.BASE_CLASS.encode()
+    unseen = []
+    for path in checker._tracked(checker.TESTS_PREFIX):
+        if not is_test_module(path) or trigger.match(path):
+            continue
+        data = (REPO_ROOT / path).read_bytes()
+        if needle not in data:
+            continue
+        if declarations_in(data.decode("utf-8"), path)[0]:
+            unseen.append(path)
+
+    assert not unseen, (
+        f"{sorted(unseen)} declare a package the local hook never re-reads. "
+        "Move the adapter under tests/models/, or widen `files:` in "
+        ".pre-commit-config.yaml to cover it."
+    )
