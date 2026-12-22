@@ -123,8 +123,11 @@ class OffloadingParallelConfig:
 
     @property
     def local_workers_per_engine(self) -> int:
-        """Workers of this engine on this host."""
-        return min(self.local_world_size, self.workers_per_engine)
+        """Ranks of this engine on this host."""
+        if not self.per_rank_engine:
+            return self.local_world_size
+        # External-launcher local_world_size also counts other DP replicas.
+        return self.workers_per_engine // (self.world_size // self.local_world_size)
 
 
 @dataclass(frozen=True, slots=True)

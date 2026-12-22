@@ -126,17 +126,13 @@ def _is_mp_or_ray(vllm_config: "VllmConfig") -> bool:
 def _shared_region_layout_supported(vllm_config: "VllmConfig") -> bool:
     """Whether ranks of one engine can share one host mmap copy."""
     parallel_config = vllm_config.parallel_config
-    workers_per_engine = _workers_per_engine(parallel_config)
-    # External launcher counts other DP engines in local_world_size. Only
-    # ranks of this engine can share its mmap, and one rank has nothing to share.
-    local_workers_per_engine = min(parallel_config.local_world_size, workers_per_engine)
-    if local_workers_per_engine <= 1:
-        return False
     if _is_external_launcher(vllm_config):
-        return True
-    # mp and Ray keep one scheduler for the engine. ParallelConfig already
-    # sets world_size to that engine's workers.
-    return _is_mp_or_ray(vllm_config)
+        # This engine's ranks are split across the replica's nodes.
+        return (
+            _workers_per_engine(parallel_config) // parallel_config.nnodes_within_dp > 1
+        )
+    # mp/Ray local ranks all belong to this engine.
+    return _is_mp_or_ray(vllm_config) and parallel_config.local_world_size > 1
 
 
 def use_replicated_offload_layout(

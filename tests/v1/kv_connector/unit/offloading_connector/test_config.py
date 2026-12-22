@@ -1219,6 +1219,54 @@ def test_replicated_layout_enabled_for_external_launcher_dp():
     )
 
 
+@pytest.mark.parametrize(
+    (
+        "backend",
+        "tensor_parallel_size",
+        "nnodes",
+        "data_parallel_size",
+        "expected",
+    ),
+    [
+        ("mp", 8, 2, 1, 4),
+        ("external_launcher", 2, 1, 2, 2),
+        ("external_launcher", 2, 4, 2, 1),
+    ],
+)
+def test_local_workers_per_engine_follows_launch_mode(
+    backend: str,
+    tensor_parallel_size: int,
+    nnodes: int,
+    data_parallel_size: int,
+    expected: int,
+):
+    config = _make_vllm_config(tensor_parallel_size=tensor_parallel_size, use_mla=True)
+    config.parallel_config.distributed_executor_backend = backend
+    config.parallel_config.nnodes = nnodes
+    config.parallel_config.data_parallel_size = data_parallel_size
+    if backend == "external_launcher":
+        config.parallel_config.world_size *= data_parallel_size
+    kv_cache_config = _make_mla_kv_cache_config()
+    kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
+        kv_cache_config.kv_cache_groups,
+        tensor_parallel_size,
+        config.parallel_config.decode_context_parallel_size,
+    )
+
+    parallel = build_offloading_config(config, kv_cache_config).parallel
+    assert parallel.local_workers_per_engine == expected
+
+
+def test_external_launcher_one_engine_rank_per_host_disables_replication():
+    assert not _replicated_layout(
+        _make_mla_kv_cache_config(),
+        tensor_parallel_size=2,
+        distributed_executor_backend="external_launcher",
+        nnodes=4,
+        data_parallel_size=2,
+    )
+
+
 def test_replicated_layout_uses_executor_topology_types():
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
