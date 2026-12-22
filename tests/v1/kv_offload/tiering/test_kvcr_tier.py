@@ -50,6 +50,7 @@ from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.kvcr import manager as kvcr_manager
 from vllm.v1.kv_offload.tiering.kvcr.manager import KVCRSecondaryTierManager
 from vllm.v1.kv_offload.tiering.manager import (
+    JobKind,
     TieringTransferJob,
 )
 
@@ -177,33 +178,36 @@ class _ExternalPolicy(FIFOPolicy):
 def _job(
     job_id: int,
     req_context: ReqContext,
-    key: OffloadKey | None = None,
+    key: OffloadKey,
     chunk_id: int = 0,
+    position: int | None = None,
 ) -> TransferJob:
     chunk_ids = np.array([chunk_id], dtype=np.int64)
     return TieringTransferJob(
         job_id=job_id,
-        keys=[key if key is not None else OffloadKey(b"k0")],
-        is_promotion=True,
+        keys=[key],
+        kind=JobKind.PROMOTION,
         req_context=req_context,
-        alloc_fn=lambda keys, ctx: (list(keys), chunk_ids),
+        alloc_fn=lambda keys, _positions, ctx: (list(keys), chunk_ids),
+        positions={key: position} if position is not None else {},
     )
 
 
 def _store_job(
     job_id: int,
     req_context: ReqContext,
-    key: OffloadKey | None = None,
+    key: OffloadKey,
     chunk_id: int = 0,
+    position: int | None = None,
 ) -> TransferJob:
-    keys = [key if key is not None else OffloadKey(b"k0")]
     chunk_ids = np.array([chunk_id], dtype=np.int64)
     return TieringTransferJob(
         job_id=job_id,
         req_context=req_context,
-        keys=keys,
-        is_promotion=False,
+        keys=[key],
+        kind=JobKind.STORE,
         chunk_ids=chunk_ids,
+        positions={key: position} if position is not None else {},
     )
 
 
@@ -474,10 +478,10 @@ def test_kvcr_tier_batches_consecutive_completions(monkeypatch):
     )
     ctx_next = ReqContext(req_id="req", _offload_key_positions={head: 16, middle: 32})
     other = ReqContext(req_id="other", _offload_key_positions={head: 16})
-    tier.submit_store(_store_job(7, ctx, key=tail))
-    tier.submit_load(_job(8, ctx_next, key=middle))
-    tier.submit_store(_store_job(9, other, key=head))
-    tier.submit_load(_job(10, ctx_next, key=middle))
+    tier.submit_store(_store_job(7, ctx, key=tail, position=48))
+    tier.submit_load(_job(8, ctx_next, key=middle, position=32))
+    tier.submit_store(_store_job(9, other, key=head, position=16))
+    tier.submit_load(_job(10, ctx_next, key=middle, position=32))
 
     assert [job.job_id for job in tier.get_finished_jobs()] == [7, 8, 9, 10]
     assert kvcr.align_sequence_calls == [
@@ -544,7 +548,7 @@ def test_kvcr_tier_serves_primary_pin_request(
                     job_id=11,
                     keys=claimed,
                     chunk_ids=np.array(chunk_ids, dtype=np.int32),
-                    is_promotion=False,
+                    kind=JobKind.SERVE,
                     req_context=req_context,
                 ),
                 pending_keys=[],
@@ -726,6 +730,20 @@ def test_kvcr_tier_requires_self_describing_inventory_events(monkeypatch):
         )
 
 
+def test_kvcr_tier_reports_failed_store_when_deposit_raises(monkeypatch):
+    """A deposit failure is surfaced as a failed JobResult to release pins."""
+    kvcr = RecordingKVCR()
+    tier = _make_tier(monkeypatch, kvcr)
+
+    def deposit_raises(blocks):
+        raise RuntimeError("deposit rejected")
+
+    monkeypatch.setattr(kvcr, "deposit", deposit_raises)
+    tier.submit_store(_store_job(11, ReqContext(req_id="req"), OffloadKey(b"k0"), 2))
+
+    assert list(tier.get_finished_jobs()) == [JobResult(11, False)]
+
+
 @pytest.mark.parametrize(
     ("successes", "expected"),
     [
@@ -744,9 +762,9 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
         TieringTransferJob(
             job_id=13,
             keys=keys,
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             req_context=ReqContext(req_id="req"),
-            alloc_fn=lambda keys, ctx: (
+            alloc_fn=lambda keys, _positions, ctx: (
                 list(keys),
                 np.array([0, 1], dtype=np.int64),
             ),

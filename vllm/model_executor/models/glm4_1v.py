@@ -239,7 +239,7 @@ class Glm4vVisionMLP(nn.Module):
             prefix=f"{prefix}.down_proj",
             disable_tp=use_data_parallel,
         )
-        self.act_fn = SiluAndMul()
+        self.act_fn = SiluAndMul(enforce_enable=True)
 
     def forward(self, x: torch.Tensor):
         x, _ = self.gate_up_proj(x)
@@ -483,7 +483,7 @@ class Glm4vPatchMerger(nn.Module):
             prefix=f"{prefix}.down_proj",
             disable_tp=use_data_parallel,
         )
-        self.act_fn = SiluAndMul()
+        self.act_fn = SiluAndMul(enforce_enable=True)
         self.extra_activation_func = nn.GELU()
 
     def forward(self, x: torch.Tensor):
@@ -635,7 +635,7 @@ class Glm4vVisionTransformer(nn.Module):
         )
         self.input_norm = input_norm if input_norm is not None else IdentityInputNorm()
 
-        norm_layer = partial(RMSNorm, eps=norm_eps)
+        norm_layer = partial(RMSNorm, eps=norm_eps, enforce_enable=True)
         head_dim = self.hidden_size // self.num_heads
         self.rotary_pos_emb = get_rope(
             head_size=head_dim,
@@ -666,7 +666,9 @@ class Glm4vVisionTransformer(nn.Module):
         self.embeddings = Glm4vVisionEmbeddings(vision_config)
 
         self.post_conv_layernorm = RMSNorm(
-            vision_config.hidden_size, eps=vision_config.rms_norm_eps
+            vision_config.hidden_size,
+            eps=vision_config.rms_norm_eps,
+            enforce_enable=True,
         )
         self.downsample = Conv2dLayer(
             in_channels=vision_config.hidden_size,
@@ -675,7 +677,9 @@ class Glm4vVisionTransformer(nn.Module):
             stride=vision_config.spatial_merge_size,
         )
         self.post_layernorm = RMSNorm(
-            vision_config.hidden_size, eps=vision_config.rms_norm_eps
+            vision_config.hidden_size,
+            eps=vision_config.rms_norm_eps,
+            enforce_enable=True,
         )
 
         self.attn_backend = get_vit_attn_backend(
@@ -1090,6 +1094,14 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
 
         return int(longest_edge)
 
+    def _get_max_video_vision_tokens(self, max_pixels: int, max_frames: int) -> int:
+        vision_config = self.get_hf_config().vision_config
+        return max_pixels // (
+            vision_config.temporal_patch_size
+            * vision_config.patch_size**2
+            * vision_config.spatial_merge_size**2
+        )
+
     def get_mm_max_tokens_per_item(
         self,
         seq_len: int,
@@ -1111,18 +1123,14 @@ class Glm4vProcessingInfo(BaseProcessingInfo):
 
         if mm_counts.get("video", 0) > 0:
             max_pixels = self._get_video_max_pixels()
-
-            vision_config = self.get_hf_config().vision_config
-            temporal_patch_size = vision_config.temporal_patch_size
-            patch_size = vision_config.patch_size
-            merge_size = vision_config.spatial_merge_size
-
-            max_vision_tokens = max_pixels // (
-                temporal_patch_size * patch_size**2 * merge_size**2
+            max_frames = 640
+            temporal_patch_size = self.get_hf_config().vision_config.temporal_patch_size
+            max_vision_tokens = self._get_max_video_vision_tokens(
+                max_pixels, max_frames
             )
 
             # GLMGA supports up to 640 frames (max_frames).
-            max_grid_t = 640 // temporal_patch_size
+            max_grid_t = max_frames // temporal_patch_size
 
             tokenizer = self.get_tokenizer()
             max_ts_tokens = max(
