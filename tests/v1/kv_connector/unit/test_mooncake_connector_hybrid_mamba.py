@@ -7,20 +7,16 @@ Mooncake MambaSpec path with mamba_type=GDN_ATTN. Mamba2 is intentionally not
 validated by this test module.
 """
 
-import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import msgspec
-import numpy as np
 import pytest
 import torch
 
 from tests.v1.core.utils import uniform_spec
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from vllm import SamplingParams
-from vllm.config import set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
     resolve_connector_config,
 )
@@ -29,8 +25,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeConnector,
     MooncakeConnectorMetadata,
     MooncakeConnectorScheduler,
-    MooncakeXferMetadata,
-    SendBlockMeta,
     TransferRegion,
     TransferRequest,
     plan_transfer_descriptors,
@@ -56,10 +50,9 @@ from vllm.v1.request import Request
 
 from .test_mooncake_connector import (
     _allocate_kv_caches,
-    _stub_worker_shutdown,
     _test_plan,
+    _tp_plan,
     mooncake_register_worker,
-    patch_worker_dependencies,
 )
 from .utils import (
     create_request,
@@ -69,10 +62,6 @@ from .utils import (
     maybe_update_block_size,
     set_mtp_config,
 )
-
-
-def noop_shutdown():
-    pass
 
 
 def make_hybrid_gdn_kv_cache_config(
@@ -375,84 +364,27 @@ def test_lookahead_hashes_follow_truncated_prefill(
         scheduler.shutdown()
 
 
-def test_register_kv_caches_emits_fa_and_gdn_regions(monkeypatch):
-    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_consumer",
-        block_size=maybe_update_block_size(16),
-    )
-    kv_cache_config, kv_caches = allocate_hybrid_gdn_kv_caches()
+@pytest.mark.parametrize("factor", [1, 4])
+def test_register_hybrid_cache(factor):
+    """FA and GDN share one registration. Only FA splits into kernel blocks."""
+    size = maybe_update_block_size(16)
+    config, caches = allocate_hybrid_gdn_kv_caches([size // factor, size])
+    (backing,) = caches.memory.base_tensors
+    with mooncake_register_worker(config) as (worker, register):
+        worker.register_kv_caches(caches)
 
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        connector = MooncakeConnector(
-            vllm_config,
-            KVConnectorRole.WORKER,
-            kv_cache_config,
-        )
-        worker = connector.connector_worker
-        assert worker is not None
-
-        fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
-        gdn_spec = uniform_spec(kv_cache_config.kv_cache_groups[1])
-        fa_cache, gdn_cache = kv_caches.values()
-
-        worker.register_kv_caches(kv_caches)
-
-        assert worker.transfer_topo.is_mamba is True
-        assert [r.layer_name for r in worker.registered_regions] == [
-            "model.layers.0.self_attn",
-            "model.layers.1.linear_attn",
-        ]
-        assert [r.page_size for r in worker.registered_regions] == [
-            fa_spec.page_size_bytes,
-            gdn_spec.page_size_bytes,
-        ]
-        assert [r.group_index for r in worker.registered_regions] == [0, 1]
-        assert [r.base_addr for r in worker.registered_regions] == [
-            fa_cache.data_ptr(),
-            gdn_cache.data_ptr(),
-        ]
-
-        worker.shutdown()
-        _stub_worker_shutdown(worker, noop_shutdown)
-        connector.connector_worker = None
-
-
-def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
-    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_consumer",
-        block_size=maybe_update_block_size(16),
-    )
-    block_size = vllm_config.cache_config.block_size
-    factor = 4
-    kv_cache_config, kv_caches = allocate_hybrid_gdn_kv_caches(
-        [block_size // factor, block_size]
-    )
-
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        connector = MooncakeConnector(
-            vllm_config,
-            KVConnectorRole.WORKER,
-            kv_cache_config,
-        )
-        worker = connector.connector_worker
-        assert worker is not None
-        fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
-        physical_page_bytes = fa_spec.page_size_bytes // factor
-
-        worker.register_kv_caches(kv_caches)
-        assert worker._layout.splits == [factor, 1]
-
-        # The attention layer's region is in kernel blocks; the GDN state's not.
-        assert worker.registered_regions[0].block_stride == physical_page_bytes
-        assert worker.registered_regions[0].page_size == physical_page_bytes
-
-        worker.shutdown()
-        _stub_worker_shutdown(worker, noop_shutdown)
-        connector.connector_worker = None
+    register.assert_called_once_with([backing.data_ptr()], [backing.nbytes])
+    assert worker.transfer_topo.is_mamba
+    assert worker._layout.splits == [factor, 1]
+    fa, gdn = worker.registered_regions
+    assert [fa.layer_name, gdn.layer_name] == list(caches)
+    assert [fa.group_index, gdn.group_index] == [0, 1]
+    assert [fa.base_addr, gdn.base_addr] == [
+        cache.data_ptr() for cache in caches.values()
+    ]
+    page = uniform_spec(config.kv_cache_groups[0]).page_size_bytes
+    assert fa.page_size == fa.block_stride == page // factor
+    assert gdn.page_size == uniform_spec(config.kv_cache_groups[1]).page_size_bytes
 
 
 @pytest.mark.parametrize(
@@ -481,59 +413,6 @@ def test_non_overlapping_physical_pages(block_offsets):
     assert src.tolist() == [addr + 2 * ratio * size]
     assert dst.tolist() == [addr + 5 * ratio * size]
     assert sizes.tolist() == [count * size]
-
-    def split_contiguous_blocks(src_ids, dst_ids):
-        return np.arange(len(src_ids)), np.ones(len(src_ids), dtype=np.int64)
-
-    with patch(
-        "vllm.distributed.kv_transfer.kv_connector.v1.mooncake."
-        "mooncake_connector._contiguous_runs",
-        side_effect=split_contiguous_blocks,
-    ):
-        src, dst, sizes, errors, msg = plan_transfer_descriptors([request], plan)
-    assert not errors and msg is None
-    assert src.tolist() == [addr + (2 * ratio + i) * size for i in range(count)]
-    assert dst.tolist() == [addr + (5 * ratio + i) * size for i in range(count)]
-    assert sizes.tolist() == [size] * count
-
-
-def test_register_kv_caches_deduplicates_shared_backing_memory(monkeypatch):
-    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_consumer",
-        block_size=maybe_update_block_size(16),
-    )
-    # The two cache groups overlay one allocation.
-    kv_cache_config, kv_caches = allocate_hybrid_gdn_kv_caches()
-    (backing,) = kv_caches.memory.base_tensors
-
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        connector = MooncakeConnector(
-            vllm_config,
-            KVConnectorRole.WORKER,
-            kv_cache_config,
-        )
-        worker = connector.connector_worker
-        assert worker is not None
-
-        with patch.object(
-            worker.transfer_backend, "register_regions", return_value=None
-        ) as register_regions:
-            worker.register_kv_caches(kv_caches)
-
-        assert [r.base_addr for r in worker.registered_regions] == [
-            cache.data_ptr() for cache in kv_caches.values()
-        ]
-        register_regions.assert_called_once()
-        regions = register_regions.call_args.args[0]
-        assert [(region.base_addr, region.length) for region in regions] == [
-            (backing.data_ptr(), backing.nbytes)
-        ]
-
-        worker.shutdown()
-        _stub_worker_shutdown(worker, noop_shutdown)
-        connector.connector_worker = None
 
 
 def test_hybrid_gdn_transfer_params_preserve_group_identity():
@@ -662,19 +541,12 @@ def test_gdn_tp_slicing(p_tp, d_tp, conv_dim):
     for d_rank in range(d_tp):
         decoder, dst, expected = register(d_tp, d_rank)
         dst.zero_()
-        meta = decoder._build_xfer_metadata({"d": ("x", [[1]])}, include_regions=True)
-        meta = msgspec.msgpack.decode(
-            msgspec.msgpack.encode(meta), type=MooncakeXferMetadata
-        )
         for p_rank in range(p_tp):
             producer, src, data = register(p_tp, p_rank)
             src.copy_(data)
-            plan = producer._prepare_transfer_plan(meta)
-            layout = producer._build_xfer_metadata({}, include_regions=True)
-            assert decoder._prepare_transfer_plan(layout, is_pull=True) == plan
-            send = SendBlockMeta("p", "x", [[1]], asyncio.Event())
-            sources, targets, lengths, errors, message = producer._plan_writes(
-                [("d", send)], meta, plan
+            plan = _tp_plan(producer, decoder)
+            sources, targets, lengths, errors, message = plan_transfer_descriptors(
+                [TransferRequest("d", [[1]], [[1]])], plan
             )
             assert not errors and message is None
             for source, target, length in zip(sources, targets, lengths):

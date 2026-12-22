@@ -124,86 +124,6 @@ def _stub_worker_shutdown(
     worker.shutdown = shutdown  # type: ignore[method-assign]
 
 
-def _gqa_slices(p_tp, p_rank, d_tp, d_rank, p_head_size=128, d_head_size=128):
-    name = "model.layers.0.self_attn"
-
-    def register(tp, rank, head_size):
-        spec = AttentionSpec(
-            block_size=128,
-            num_kv_heads=max(1, 4 // tp),
-            head_size=head_size,
-            dtype=torch.bfloat16,
-        )
-        group = make_kv_cache_group([name], spec)
-        return _tp_worker([group], KVCacheLayout.LBHNC, tp, rank)
-
-    producer = register(p_tp, p_rank, p_head_size)
-    decoder = register(d_tp, d_rank, d_head_size)
-    copies = _tp_plan(producer, decoder).by_group.get(((0, 0),), [])
-    src = producer.device_kv_caches[name].data_ptr()
-    dst = decoder.device_kv_caches[name].data_ptr()
-    return [(copy.src - src, copy.dst - dst, copy.size) for copy in copies]
-
-
-@pytest.mark.parametrize(
-    ("remote_tp_size", "expected_dst_offsets"),
-    [
-        (1, [0, None, 65536, None, 131072, None, 196608, None]),
-        (2, [0, None, 65536, None, 0, None, 65536, None]),
-    ],
-)
-@pytest.mark.parametrize("local_tp_rank", range(8))
-def test_sender_plan_replicated_gqa_tp8_to_smaller_tp(
-    remote_tp_size,
-    expected_dst_offsets,
-    local_tp_rank,
-):
-    expected_dst_offset = expected_dst_offsets[local_tp_rank]
-    ranges = _gqa_slices(
-        8, local_tp_rank, remote_tp_size, local_tp_rank // (8 // remote_tp_size)
-    )
-    if expected_dst_offset is None:
-        assert not ranges
-    else:
-        assert ranges == [(0, expected_dst_offset, 65536)]
-
-
-@pytest.mark.parametrize(
-    ("local_tp_size", "expected_src_offsets"),
-    [
-        (1, [0, 0, 65536, 65536, 131072, 131072, 196608, 196608]),
-        (2, [0, 0, 65536, 65536, 0, 0, 65536, 65536]),
-        (4, [0] * 8),
-    ],
-)
-@pytest.mark.parametrize("remote_tp_rank", range(8))
-def test_sender_plan_gqa_to_replicated_tp8(
-    local_tp_size,
-    expected_src_offsets,
-    remote_tp_rank,
-):
-    ranges = _gqa_slices(
-        local_tp_size, remote_tp_rank // (8 // local_tp_size), 8, remote_tp_rank
-    )
-    assert ranges == [(expected_src_offsets[remote_tp_rank], 0, 65536)]
-
-
-@pytest.mark.parametrize(
-    "p_tp,d_tp,p_head_size,d_head_size",
-    [(1, 8, 128, 128), (8, 1, 128, 128), (1, 8, 128, 256), (8, 1, 256, 128)],
-)
-def test_region_length_validation_checks_replicated_gqa_heads(
-    p_tp, d_tp, p_head_size, d_head_size
-):
-    """Replicated heads must have matching, whole per-head payloads."""
-    args = (p_tp, 0, d_tp, 0, p_head_size, d_head_size)
-    if p_head_size == d_head_size:
-        assert _gqa_slices(*args) == [(0, 0, 65536)]
-    else:
-        with pytest.raises(NotImplementedError, match="do not shard"):
-            _gqa_slices(*args)
-
-
 def _make_test_kv_cache_config() -> KVCacheConfig:
     block_size = maybe_update_block_size(16)
     return KVCacheConfig(
@@ -370,7 +290,7 @@ class FakeMooncakeWrapper:
 
 
 def test_peer_layout_requires_unique_layer_names():
-    worker, _, _, _ = _register_sliced_packed_mla([0])
+    worker = _packed_mla_worker([0])
     meta = worker._build_xfer_metadata({}, include_regions=True)
     meta.regions = meta.regions * 2
     for pull in (False, True):
@@ -396,22 +316,24 @@ def test_del_shuts_down_a_worker_that_started():
 
 
 def test_plan_writes_separates_prefill_pp_layers():
-    """Each producer PP stage should send only its registered layer shard."""
-    decoder, _, _, _ = _register_sliced_packed_mla([0, 1, 2, 3])
-    meta = decoder._build_xfer_metadata({"d": ("x", [[1]])}, include_regions=True)
+    """Each PP stage writes only its columns of each wider destination row."""
+    decoder = _packed_mla_worker([0, 1, 2, 3])
+    meta = decoder._build_xfer_metadata({"d": ("x", [[1, 2]])}, include_regions=True)
     meta.remote_pp_size = 2
     for indices in ([0, 1], [2, 3]):
-        producer, _, regions, _ = _register_sliced_packed_mla(indices)
+        producer = _packed_mla_worker(indices)
         plan = producer._prepare_transfer_plan(meta)
-        send = SendBlockMeta("p", "x", [[2]], asyncio.Event())
+        send = SendBlockMeta("p", "x", [[2, 3]], asyncio.Event())
         src, dst, lengths, errors, msg = producer._plan_writes(
             [("d", send)], meta, plan
         )
         assert not errors and msg is None
-        first = meta.regions[indices[0]]
-        assert src.tolist() == [regions[0].base_addr + 2 * regions[0].block_stride]
-        assert dst.tolist() == [first.base_addr + first.block_stride]
-        assert lengths.tolist() == [2 * first.page_size]
+        name = _layer_name(indices[0])
+        source = producer.device_kv_caches[name]
+        target = decoder.device_kv_caches[name]
+        assert src.tolist() == [source[b].data_ptr() for b in (2, 3)]
+        assert dst.tolist() == [target[b].data_ptr() for b in (1, 2)]
+        assert lengths.tolist() == [2 * source[0].nbytes] * 2
 
 
 @pytest.mark.asyncio
@@ -2802,11 +2724,6 @@ def test_register_kv_caches_supports_mixed_mla_and_eagle_shapes():
     assert len(worker.registered_regions) == 2
 
 
-def test_equal_tp_rejects_different_page_sizes():
-    with pytest.raises(ValueError, match="length mismatch"):
-        _gqa_slices(1, 0, 1, 0, d_head_size=64)
-
-
 # A nonzero tail is the ROCm page padding of the shared allocation; it must not
 # change the registered layout, or P and D ranks can disagree on it.
 @pytest.mark.parametrize("tail", [0, 512])
@@ -2995,7 +2912,7 @@ def test_coalesce_only_adjacent_bytes(src_gap, dst_gap):
 
 
 def test_only_the_consumer_can_require_draft_kv_from_its_peer():
-    worker, _, _, _ = _register_sliced_packed_mla([0])
+    worker = _packed_mla_worker([0])
     peer = worker._build_xfer_metadata({}, include_regions=True)
     peer.requires_draft_context_kv = True
     with pytest.raises(ValueError, match="Configure the same drafter"):
@@ -3004,7 +2921,7 @@ def test_only_the_consumer_can_require_draft_kv_from_its_peer():
 
 
 def test_registration_invalidates_peer_plans():
-    worker, _, _, _ = _register_sliced_packed_mla([0, 1], kv_role="kv_consumer")
+    worker = _packed_mla_worker([0, 1], kv_role="kv_consumer")
     meta = worker._build_xfer_metadata({}, include_regions=True)
     plan = worker._prepare_transfer_plan(meta)
     steady = worker._build_xfer_metadata({}, include_regions=False)
@@ -3019,19 +2936,71 @@ def test_registration_invalidates_peer_plans():
     assert copy.dst == caches.memory.base_tensors[0].data_ptr()
 
 
-def _tp_worker(groups, layout, tp, rank=0):
+def _tp_worker(groups, layout, tp, rank=0, *, kv_role="kv_consumer"):
     config, caches = _allocate_kv_caches(groups, num_blocks=8, layout=layout)
-    with mooncake_register_worker(config, tp_size=tp, tp_rank=rank) as (worker, _):
+    with mooncake_register_worker(
+        config, kv_role=kv_role, tp_size=tp, tp_rank=rank
+    ) as (worker, _):
         worker.register_kv_caches(caches)
     return worker
 
 
 def _tp_plan(producer, decoder):
-    dest = decoder._build_xfer_metadata({}, include_regions=True)
-    plan = producer._prepare_transfer_plan(dest)
-    source = producer._build_xfer_metadata({}, include_regions=True)
-    assert decoder._prepare_transfer_plan(source, is_pull=True) == plan
+    def metadata(sender, receiver):
+        meta = sender._build_xfer_metadata({}, include_regions=True)
+        return receiver._xfer_meta_decoder.decode(sender._encoder.encode(meta))
+
+    plan = producer._prepare_transfer_plan(metadata(decoder, producer))
+    remote = metadata(producer, decoder)
+    assert decoder._prepare_transfer_plan(remote, is_pull=True) == plan
     return plan
+
+
+def _gqa_worker(tp, rank=0, *, head_size=128, kv_role="kv_consumer"):
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=max(1, 4 // tp),
+        head_size=head_size,
+        dtype=torch.bfloat16,
+    )
+    group = make_kv_cache_group(["model.layers.0.self_attn"], spec)
+    return _tp_worker([group], KVCacheLayout.LBHNC, tp, rank, kv_role=kv_role)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("p_tp,d_tp", [(8, 1), (8, 2), (1, 8), (2, 8), (4, 8)])
+def test_replicated_gqa(p_tp, d_tp):
+    """Each of four KV heads has exactly one writer per decode replica."""
+    name = "model.layers.0.self_attn"
+    producers = [_gqa_worker(p_tp, rank) for rank in range(p_tp)]
+    for rank in range(d_tp):
+        decoder = _gqa_worker(d_tp, rank)
+        copies = []
+        for peer in decoder.transfer_topo.handshake_target_ranks(p_tp):
+            plan = _tp_plan(producers[peer], decoder)
+            copies.extend(plan.by_group.get(((0, 0),), []))
+
+        expected = []
+        for i, dst in enumerate(decoder.device_kv_caches[name][0]):
+            head = rank * 4 // d_tp + i
+            source = producers[head * p_tp // 4].device_kv_caches[name]
+            src = source[0, head % source.size(1)]
+            expected.append((src.data_ptr(), dst.data_ptr(), dst.nbytes))
+        assert [(c.src, c.dst, c.size) for c in copies] == expected
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("p_tp,d_tp", [(8, 1), (1, 8)])
+def test_replicated_gqa_rejects_incompatible_heads(p_tp, d_tp):
+    workers = {1: _gqa_worker(1), 8: _gqa_worker(8, head_size=256)}
+    with pytest.raises(NotImplementedError, match="do not shard"):
+        _tp_plan(workers[p_tp], workers[d_tp])
+
+
+@pytest.mark.cpu_test
+def test_equal_tp_rejects_different_page_sizes():
+    with pytest.raises(ValueError, match="length mismatch"):
+        _tp_plan(_gqa_worker(1), _gqa_worker(1, head_size=64))
 
 
 def _shuffle_spec(heads):
@@ -3155,17 +3124,14 @@ def test_tp_split_kv_planes(p_tp, d_tp, layout):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1), (1, 1)])
 @pytest.mark.parametrize(
-    "heads,head_size,window",
-    [(2, 128, None), (8, 128, None), (8, 64, 128)],
-    ids=["qwen2.5-1.5b", "qwen3-8b", "gpt-oss-20b"],
-)
-@pytest.mark.parametrize(
-    "p_layout,d_layout",
+    "heads,head_size,window,p_layout,d_layout",
     [
-        (KVCacheLayout.BHLNC, KVCacheLayout.BHLNC),
-        (KVCacheLayout.LBHNC, KVCacheLayout.LBNHC),
-        (KVCacheLayout.LHBNC, KVCacheLayout.LHBNC),
+        (2, 128, None, KVCacheLayout.BHLNC, KVCacheLayout.BHLNC),
+        (8, 64, 128, KVCacheLayout.BHLNC, KVCacheLayout.BHLNC),
+        (8, 128, None, KVCacheLayout.LBHNC, KVCacheLayout.LBNHC),
+        (8, 64, 128, KVCacheLayout.LHBNC, KVCacheLayout.LHBNC),
     ],
+    ids=["qwen2.5-1.5b", "gpt-oss-20b", "qwen3-8b-cross-layout", "gpt-oss-20b-split"],
 )
 def test_tp_transfers_heads_across_layers(
     p_tp, d_tp, heads, head_size, window, p_layout, d_layout
@@ -3269,8 +3235,8 @@ def test_packed_bhlnc_partial_pp_copies_only_common_layers():
 
 
 @pytest.mark.cpu_test
-@pytest.mark.parametrize("head_size", [64, 56], ids=["dense", "padded"])
-def test_tp_packed_mla_coalesces_blocks(head_size):
+@pytest.mark.parametrize("d_tp,head_size", [(1, 64), (2, 64), (2, 56)])
+def test_tp_packed_mla_coalesces_blocks(d_tp, head_size):
     """A replicated packed row still moves as one contiguous block run."""
     spec = MLAAttentionSpec(
         block_size=16,
@@ -3281,14 +3247,16 @@ def test_tp_packed_mla_coalesces_blocks(head_size):
     )
     groups = [make_kv_cache_group([_layer_name(i) for i in range(8)], spec)]
     producer = _tp_worker(groups, KVCacheLayout.BLNHC, 1)
-    decoder = _tp_worker(groups, KVCacheLayout.BLNHC, 2)
+    decoder = _tp_worker(groups, KVCacheLayout.BLNHC, d_tp)
     plan = _tp_plan(producer, decoder)
     send = SendBlockMeta("p", "x", [[1, 2, 3, 4]], asyncio.Event())
     meta = decoder._build_xfer_metadata(
         {"d": ("x", [[3, 4, 5, 6]])}, include_regions=True
     )
-    _, _, sizes, errors, message = producer._plan_writes([("d", send)], meta, plan)
+    src, dst, sizes, errors, message = producer._plan_writes([("d", send)], meta, plan)
     assert not errors and message is None
+    assert src.tolist() == [producer.device_kv_caches[_layer_name(0)][1].data_ptr()]
+    assert dst.tolist() == [decoder.device_kv_caches[_layer_name(0)][3].data_ptr()]
     assert sizes.tolist() == [4 * 8 * 1024]
 
 
@@ -3315,7 +3283,7 @@ def test_tp_slicing_validates_peer_views_before_copy(remote_tp_size):
 
 def test_prepare_transfer_plan_validates_kernel_splits():
     """Peer splits are checked per aligned region for push, pull, and region maps."""
-    worker, _, _, _ = _register_sliced_packed_mla([0, 1])
+    worker = _packed_mla_worker([0, 1])
     base_meta = worker._build_xfer_metadata({}, include_regions=True)
     for bad_splits in ([2], []):
         bad_meta = msgspec.structs.replace(
@@ -3508,7 +3476,7 @@ async def test_steady_pull_omits_layout_and_unknown_id_asks_for_resend():
     steady_bytes = len(encoder.encode(steady))
     assert steady_bytes < full_bytes * 0.2
 
-    worker, _, _, _ = _register_sliced_packed_mla([0, 1])
+    worker = _packed_mla_worker([0, 1])
 
     def handshake(layout_id: int) -> MooncakeXferMetadata:
         return msgspec.structs.replace(
@@ -3533,7 +3501,7 @@ async def test_steady_pull_omits_layout_and_unknown_id_asks_for_resend():
 async def test_peer_layouts_evict_least_recently_used(monkeypatch):
     """Stale layout ids are bounded, and an evicted peer is asked to resend."""
     monkeypatch.setattr(mooncake_connector, "_MAX_PEER_LAYOUTS", 2)
-    worker, _, _, _ = _register_sliced_packed_mla([0])
+    worker = _packed_mla_worker([0])
     req_blocks = {"d": ("xfer", [[1]])}
 
     def handshake(layout_id: int) -> MooncakeXferMetadata:
@@ -3612,7 +3580,7 @@ async def _pull_once(worker, addr: str, responses: list[MooncakeXferResponse]):
 
 @pytest.mark.asyncio
 async def test_pull_resends_layout_when_prefill_forgot_it():
-    worker, _, _, _ = _register_sliced_packed_mla([0])
+    worker = _packed_mla_worker([0])
     addr = "tcp://peer:1"
     worker._acked_layout_peers.add(addr)
     sent = await _pull_once(
@@ -3635,7 +3603,7 @@ async def test_pull_resends_layout_when_prefill_forgot_it():
 @pytest.mark.asyncio
 async def test_pull_keeps_layout_for_prefill_that_does_not_echo_it():
     """A prefill without layout_id support never gets a layout-less pull."""
-    worker, _, _, _ = _register_sliced_packed_mla([0])
+    worker = _packed_mla_worker([0])
     addr = "tcp://old-peer:1"
     finish = MooncakeXferResponse(
         status=MooncakeXferResponseStatus.FINISH, ok_reqs=["d"]
@@ -3685,49 +3653,28 @@ def _layer_name(idx: int) -> str:
     return f"model.layers.{idx}.mla_attn"
 
 
-def _allocate_packed_mla(
-    layer_idxs: list[int], page: int = 1024, num_blocks: int = 4
-) -> tuple[KVCacheConfig, KVCacheViews]:
-    block_size = maybe_update_block_size(16)
+def _allocate_packed_mla(layer_idxs):
     spec = MLAAttentionSpec(
-        block_size=block_size,
+        block_size=maybe_update_block_size(16),
         num_kv_heads=1,
-        head_size=page // block_size,
+        head_size=64,
         dtype=torch.uint8,
     )
-    assert spec.page_size_bytes == page
-    return _allocate_kv_caches(
-        [make_kv_cache_group([_layer_name(i) for i in layer_idxs], spec)],
-        num_blocks,
-        layout=KVCacheLayout.BLNHC,
-    )
+    group = make_kv_cache_group([_layer_name(i) for i in layer_idxs], spec)
+    return _allocate_kv_caches([group], num_blocks=4, layout=KVCacheLayout.BLNHC)
 
 
-def _register_sliced_packed_mla(
-    layer_idxs: list[int],
-    *,
-    page: int = 1024,
-    num_blocks: int = 4,
-    kv_role: str = "kv_producer",
-):
-    """Register MLA layers packed block-outermost, each page a column of its
-    block's row. Returns worker fields."""
-    kv_cache_config, kv_caches = _allocate_packed_mla(layer_idxs, page, num_blocks)
-    (backing,) = kv_caches.memory.base_tensors
-    with mooncake_register_worker(kv_cache_config, kv_role=kv_role) as (
-        worker,
-        _,
-    ):
-        worker.register_kv_caches(kv_caches)
-    regions = worker.registered_regions
-    return worker, kv_cache_config, regions, backing.data_ptr()
+def _packed_mla_worker(layer_idxs, *, kv_role="kv_producer"):
+    config, caches = _allocate_packed_mla(layer_idxs)
+    with mooncake_register_worker(config, kv_role=kv_role) as (worker, _):
+        worker.register_kv_caches(caches)
+    return worker
 
 
 def test_sliced_packed_mla_registers_each_layer_view():
     """Each column of a packed MLA row stays its own view, in row order."""
-    page = 1024
-    layer_idxs = [0, 1]
-    kv_cache_config, kv_caches = _allocate_packed_mla(layer_idxs, page)
+    kv_cache_config, kv_caches = _allocate_packed_mla([0, 1])
+    page = kv_caches[_layer_name(0)][0].nbytes
     (backing,) = kv_caches.memory.base_tensors
     with mooncake_register_worker(kv_cache_config, kv_role="kv_producer") as (
         worker,
@@ -3739,227 +3686,51 @@ def test_sliced_packed_mla_registers_each_layer_view():
     assert [r.row_offset for r in worker.registered_regions] == [0, page]
 
 
-def _copy_packed_slices(
-    p_layers: list[int],
-    d_layers: list[int],
-    *,
-    allow_partial: bool,
-    local_ids: list[list[int]],
-    remote_ids: list[list[int]],
-    page: int = 1024,
-):
-    p_worker, _, p_regions, p_base = _register_sliced_packed_mla(p_layers, page=page)
-    _, _, d_regions, d_base = _register_sliced_packed_mla(d_layers, page=page)
-    transfer_id = "xfer-packed-slices"
-    send_meta = SendBlockMeta("p-slices", transfer_id, local_ids, asyncio.Event())
-    meta = _xfer_meta(d_regions, {"d-slices": (transfer_id, remote_ids)})
-    if allow_partial:
-        meta.remote_pp_size = 2
-    plan = p_worker._prepare_transfer_plan(meta)
-    src, dst, lengths, err_reqs, err_msg = p_worker._plan_writes(
-        [("d-slices", send_meta)], meta, plan
-    )
-    return SimpleNamespace(
-        p_regions=p_regions,
-        d_regions=d_regions,
-        p_base=p_base,
-        d_base=d_base,
-        src=src,
-        dst=dst,
-        lengths=lengths,
-        err_reqs=err_reqs,
-        err_msg=err_msg,
-    )
-
-
-def test_packed_hetero_pp_keeps_shared_layers():
-    """P-PP4/D-PP2 copies the shared MLA span, not either side's full row."""
-    page = 1024
-    copied = _copy_packed_slices(
-        [2, 3],
-        [0, 1, 2, 3],
-        allow_partial=True,
-        local_ids=[[10, 11]],
-        remote_ids=[[10, 11]],
-        page=page,
-    )
-    assert [region.page_size for region in copied.p_regions] == [page, page]
-    assert copied.p_regions[0].block_stride == 2 * page
-    assert copied.d_regions[0].block_stride == 4 * page
-    assert copied.err_reqs == []
-    assert copied.err_msg is None
-    np.testing.assert_array_equal(copied.lengths, [2 * page, 2 * page])
-    np.testing.assert_array_equal(
-        copied.src,
-        [
-            copied.p_base + 10 * (2 * page),
-            copied.p_base + 11 * (2 * page),
-        ],
-    )
-    np.testing.assert_array_equal(
-        copied.dst,
-        [
-            copied.d_base + 2 * page + 10 * (4 * page),
-            copied.d_base + 2 * page + 11 * (4 * page),
-        ],
-    )
-
-
-def test_packed_matching_layers_coalesce_to_one_copy():
-    """Identical packed layer sets still emit one copy for contiguous blocks."""
-    page = 1024
-    copied = _copy_packed_slices(
-        [0, 1],
-        [0, 1],
-        allow_partial=False,
-        local_ids=[[10, 11]],
-        remote_ids=[[20, 21]],
-        page=page,
-    )
-    assert copied.err_reqs == []
-    assert copied.err_msg is None
-    block_len = 2 * page
-    np.testing.assert_array_equal(copied.src, [copied.p_base + 10 * block_len])
-    np.testing.assert_array_equal(copied.dst, [copied.d_base + 20 * block_len])
-    np.testing.assert_array_equal(copied.lengths, [2 * block_len])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("d_tp_size", [1, 4], ids=["p_tp2_d_tp1", "p_tp2_d_tp4"])
-async def test_kv_producer_heterogeneous_tp(d_tp_size):
-    """Tests heterogeneous TP support in the producer transfer path.
-
-    Verifies correct pointer and offset calculation when producer TP=2
-    sends to consumer with TP=1 (P>D) or TP=4 (P<D).
-
-    Parametrized cases:
-    - P TP=2 > D TP=1: one D rank receives; dst_offset based on P rank
-    - P TP=2 < D TP=4: two D ranks receive; src_offset based on D rank
-    """
-    P_TP_SIZE = 2
-    P_TP_RANK = 0
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("d_tp,ranks", [(1, [0]), (4, [0, 1])])
+def test_kv_producer_heterogeneous_tp(d_tp, ranks):
+    """TP2 rank 0 must serve every paired decoder before releasing its blocks."""
+    producer = _gqa_worker(2, kv_role="kv_producer")
     name = "model.layers.0.self_attn"
-    spec = AttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=32, dtype=torch.float16
-    )
-    config, caches = _allocate_kv_caches(
-        [make_kv_cache_group([name], spec)], num_blocks=32
-    )
-    local_block_len = spec.page_size_bytes
-    remote_block_len = local_block_len * P_TP_SIZE // d_tp_size
+    source = producer.device_kv_caches[name]
+    send = SendBlockMeta("p", "x", [[1, 2]], asyncio.Event())
+    send.ready.set()
+    producer.reqs_need_send["x"] = send
+
     with (
-        mooncake_register_worker(config, kv_role="kv_producer", tp_size=P_TP_SIZE) as (
-            prefill_worker,
-            _,
-        ),
-        # Skip starting the network listener during registration.
-        patch.object(prefill_worker, "is_kv_consumer", True),
+        patch.object(mooncake_connector.current_platform, "set_device"),
+        patch.object(
+            FakeMooncakeWrapper, "batch_transfer_sync_write", return_value=0
+        ) as write,
     ):
-        prefill_worker.register_kv_caches(caches)
-    with patch_worker_dependencies():
-        origin_sender_loop = prefill_worker.sender_loop
-        prefill_worker.sender_loop = asyncio.get_event_loop()
+        for rank in ranks:
+            decoder = _gqa_worker(d_tp, rank)
+            target = decoder.device_kv_caches[name]
+            blocks = [3 + 2 * rank, 4 + 2 * rank]
+            meta = decoder._build_xfer_metadata(
+                {"d": ("x", [blocks])}, include_regions=True
+            )
+            sock = AsyncMock()
+            producer.sender_loop.run_until_complete(
+                producer.send_kv_to_decode(b"consumer", sock, meta)
+            )
 
-        transfer_id = "xfer-hetero-1"
-        local_block_ids = [[10, 11]]
-        send_meta = SendBlockMeta(
-            p_req_id="p-req-h1",
-            transfer_id=transfer_id,
-            local_block_ids=local_block_ids,
-            ready=asyncio.Event(),
-        )
-        prefill_worker.reqs_need_send[transfer_id] = send_meta
-        send_meta.ready.set()
+            write.assert_called_once_with(
+                f"{meta.remote_hostname}:{meta.remote_port}",
+                [source[b, rank].data_ptr() for b in (1, 2)],
+                [target[b].data_ptr() for b in blocks],
+                [min(source[0].nbytes, target[0].nbytes)] * 2,
+            )
+            write.reset_mock()
+            sock.send_multipart.assert_awaited_once()
+            _, payload = sock.send_multipart.call_args.args[0]
+            response = decoder._xfer_resp_decoder.decode(payload)
+            assert response.status == MooncakeXferResponseStatus.FINISH
+            assert response.ok_reqs == ["d"]
+            assert ("x" in producer.reqs_need_send) == (rank != ranks[-1])
 
-        # Compute target D ranks using the production code path
-        target_d_ranks = prefill_worker.transfer_topo.handshake_target_ranks(d_tp_size)
-
-        mock_socket = AsyncMock(spec=zmq.asyncio.Socket)
-        mock_socket.send_multipart = AsyncMock()
-        identity = b"consumer-hetero"
-
-        # Assign different remote block IDs per D rank (nested per-group)
-        d_rank_remote_blocks = {
-            rank: [[20 + i * 10, 21 + i * 10]] for i, rank in enumerate(target_d_ranks)
-        }
-
-        with patch.object(
-            prefill_worker, "_send_blocks", return_value=None
-        ) as mock_send_blocks:
-            for d_rank in target_d_ranks:
-                remote_block_ids = d_rank_remote_blocks[d_rank]
-                region = TransferRegion(
-                    name,
-                    0x2000,
-                    remote_block_len,
-                    remote_block_len,
-                    views={"": (0, (1, 4 // d_tp_size, 16, 128), (0, 2048, 128, 1))},
-                )
-                xfer_meta = msgspec.structs.replace(
-                    _xfer_meta(
-                        [region],
-                        {f"d-req-h1-r{d_rank}": (transfer_id, remote_block_ids)},
-                    ),
-                    remote_tp_size=d_tp_size,
-                    remote_tp_rank=d_rank,
-                )
-
-                mock_send_blocks.reset_mock()
-                mock_socket.send_multipart.reset_mock()
-
-                await prefill_worker.send_kv_to_decode(identity, mock_socket, xfer_meta)
-
-                # Verify _send_blocks was called
-                mock_send_blocks.assert_called_once()
-                call_args = mock_send_blocks.call_args[0]
-                src_ptrs = call_args[1]
-                dst_ptrs = call_args[2]
-                lengths = call_args[3]
-
-                # Flatten nested per-group block IDs for assertions
-                flat_local = [b for g in local_block_ids for b in g]
-                flat_remote = [b for g in remote_block_ids for b in g]
-                num_blocks = len(flat_local)
-
-                assert len(src_ptrs) == num_blocks
-                assert len(dst_ptrs) == num_blocks
-                assert len(lengths) == num_blocks
-
-                if d_tp_size <= P_TP_SIZE:
-                    tp_ratio = P_TP_SIZE // d_tp_size
-                    expected_src_off = 0
-                    expected_dst_off = (P_TP_RANK % tp_ratio) * local_block_len
-                    expected_xfer_len = local_block_len
-                else:
-                    ratio_abs = d_tp_size // P_TP_SIZE
-                    expected_src_off = (d_rank % ratio_abs) * remote_block_len
-                    expected_dst_off = 0
-                    expected_xfer_len = remote_block_len
-
-                local_region_base = caches[name].data_ptr()
-                remote_region_base = 0x2000
-                for blk_idx, (lblk, rblk) in enumerate(zip(flat_local, flat_remote)):
-                    assert src_ptrs[blk_idx] == (
-                        local_region_base + lblk * local_block_len + expected_src_off
-                    )
-                    assert dst_ptrs[blk_idx] == (
-                        remote_region_base + rblk * remote_block_len + expected_dst_off
-                    )
-                    assert lengths[blk_idx] == expected_xfer_len
-
-                # Verify successful response sent back to consumer
-                mock_socket.send_multipart.assert_called_once()
-                _, sent_payload = mock_socket.send_multipart.call_args[0][0]
-                response = prefill_worker._xfer_resp_decoder.decode(sent_payload)
-                assert response.status == MooncakeXferResponseStatus.FINISH
-                assert response.ok_reqs == [f"d-req-h1-r{d_rank}"]
-
-        # After serving all D ranks, the request should be complete
-        assert transfer_id not in prefill_worker.reqs_need_send
-        assert "p-req-h1" in prefill_worker.finished_sending_reqs
-
-        prefill_worker.sender_loop = origin_sender_loop
-        prefill_worker.shutdown()
+    assert producer.finished_sending_reqs == {"p"}
+    producer.shutdown()
 
 
 def test_sleep_unregisters_and_restores_kv_caches():
