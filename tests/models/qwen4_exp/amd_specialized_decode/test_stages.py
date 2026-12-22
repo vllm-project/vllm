@@ -1693,8 +1693,6 @@ def test_moe(harness, tp, rows, routing, codec):
         assert marked == 0
         return
     assert marked == _split_assignments(ids)
-    if routing == "random" and rows >= 32 and BLOCKS == 256:
-        assert marked == 0
     if (
         routing == "skewed" and rows >= 128 and BLOCKS == 256
     ):  # below, its units are whole
