@@ -135,3 +135,25 @@ For per-request counts, start the server with `--enable-prompt-tokens-details` t
 ## Limits
 
 APC in general does not reduce the performance of vLLM. With that being said, APC only reduces the time of processing the queries (the prefilling phase) and does not reduce the time of generating new tokens (the decoding phase). So APC does not bring performance gain when vLLM spends most of the time generating answers to the queries (e.g. when the length of the answer is long), or new queries do not share the same prefix with any of existing queries (so that the computation cannot be reused).
+
+## Check whether a subscriber can replay a known gap
+
+For a running engine with KV events and a ZMQ replay endpoint enabled,
+check whether the publisher retains batches that a subscriber missed.
+Use the exact endpoint and topic for one data parallel rank. For example,
+if you received batches 40 and 44 from the same process, check 41 through 43:
+
+```bash
+python examples/features/kv_events/kv_replay_audit.py tcp://localhost:5558 \
+  --rank 0 --topic kv-events --from-seq 41 --through-seq 43
+```
+
+The report counts stores and removals by medium and group without saving
+tokens or hashes. A complete interval returns `covered` (exit 0), a confirmed
+gap returns `gap` with inclusive missing ranges (exit 1), and a timeout,
+wrong rank or invalid reply returns `unknown` (exit 2). The command waits
+for the publisher's end marker even when later batches are outside the interval.
+
+This checks replay availability, not the current contents of the cache.
+Sequence numbers restart with the publisher. Do not compare different engine
+lifetimes. A clear event invalidates earlier state even with continuous delivery.
