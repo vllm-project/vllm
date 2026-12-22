@@ -33,11 +33,11 @@ def test_triton_swap_copies_source_bytes():
 
 
 @pytest.mark.parametrize(
-    ("multi_processor_count", "max_threads_per_sm"),
-    [(7, 768), (11, 1280), (110, 1536), (152, 2048)],
+    ("multi_processor_count", "max_threads_per_sm", "expected_programs"),
+    [(7, 768, 2), (11, 1280, 5), (110, 1536, 66), (152, 2048, 121)],
 )
-def test_resolve_num_sms_uses_device_budget(
-    monkeypatch, multi_processor_count, max_threads_per_sm
+def test_resolve_launch_uses_device_budget(
+    monkeypatch, multi_processor_count, max_threads_per_sm, expected_programs
 ):
     class _Props:
         pass
@@ -47,33 +47,22 @@ def test_resolve_num_sms_uses_device_budget(
     props.max_threads_per_multi_processor = max_threads_per_sm
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: props)
-    cuda_module._resolve_num_sms.cache_clear()
-    blocks_per_sm = max(1, max_threads_per_sm // (32 * cuda_module.NUM_WARPS))
-    expected = max(
-        1,
-        int(cuda_module.OCCUPANCY_FRACTION * multi_processor_count * blocks_per_sm),
-    )
-    assert cuda_module._resolve_num_sms(0) == expected
-    cuda_module._resolve_num_sms.cache_clear()
+    monkeypatch.setattr(cuda_module, "OCCUPANCY_FRACTION", 0.1)
+    cuda_module._resolve_launch.cache_clear()
+    assert cuda_module._resolve_launch(0) == (expected_programs, 8)
+    cuda_module._resolve_launch.cache_clear()
 
 
 def test_occupancy_fraction_override(monkeypatch):
-    """Transfer-bound deployments can raise the grid's SM occupancy budget."""
+    """Only a positive occupancy budget changes the grid and warp count."""
 
     class _Props:
         multi_processor_count = 48
         max_threads_per_multi_processor = 1536
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda idx: _Props())
-    blocks_per_sm = 1536 // (32 * cuda_module.NUM_WARPS)
-
-    monkeypatch.setattr(cuda_module, "OCCUPANCY_FRACTION", 0.3)
-    cuda_module._resolve_num_sms.cache_clear()
-    assert cuda_module._resolve_num_sms(0) == int(0.3 * 48 * blocks_per_sm)
-
-    # More than the device's resident block slots is capped at one full pass.
-    monkeypatch.setattr(cuda_module, "OCCUPANCY_FRACTION", 2.0)
-    cuda_module._resolve_num_sms.cache_clear()
-    assert cuda_module._resolve_num_sms(0) == 48 * blocks_per_sm
-
-    cuda_module._resolve_num_sms.cache_clear()
+    for fraction, expected in [(0.0, (12, 4)), (0.3, (86, 8)), (2.0, (288, 8))]:
+        monkeypatch.setattr(cuda_module, "OCCUPANCY_FRACTION", fraction)
+        cuda_module._resolve_launch.cache_clear()
+        assert cuda_module._resolve_launch(0) == expected
+    cuda_module._resolve_launch.cache_clear()
