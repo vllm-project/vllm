@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Weight-layout normalization for the FlashInfer CuTeDSL MoE backends."""
 
+import gc
+import weakref
+
 import pytest
 import torch
 
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+    nvfp4_swizzled_scale_to_cutedsl_mma_view,
     reorder_w13_to_w31_for_flashinfer_cutedsl,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
@@ -60,3 +64,30 @@ def test_interleave_w13_up_gate_for_flashinfer_cutedsl_sm90():
     torch.testing.assert_close(out, expected)
     with pytest.raises(ValueError, match="multiple of 32"):
         interleave_w13_up_gate_for_flashinfer_cutedsl_sm90(torch.zeros(1, 2 * 48, 1))
+
+
+class _ScaleLayer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w13_weight_scale = torch.nn.Parameter(
+            torch.zeros(2, 128, 4, dtype=torch.uint8), requires_grad=False
+        )
+        self.w13_weight_scale.weight_loader = self.weight_loader
+        self.mma_scale = nvfp4_swizzled_scale_to_cutedsl_mma_view(self.w13_weight_scale)
+
+    def weight_loader(self, *args):
+        pass
+
+
+def test_cutedsl_mma_scale_view_does_not_leak_layer():
+    """The MMA view tracks in-place scale updates without keeping the layer,
+    whose parameters hold bound weight loaders, alive after it is dropped."""
+    pytest.importorskip("flashinfer.cute_dsl.utils")
+    layer = _ScaleLayer()
+    layer.w13_weight_scale.fill_(7)
+    assert torch.all(layer.mma_scale == 7)
+
+    layer_ref = weakref.ref(layer)
+    del layer
+    gc.collect()
+    assert layer_ref() is None
