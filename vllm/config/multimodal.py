@@ -766,21 +766,18 @@ class MultiModalConfig:
     def merge_mm_processor_kwargs(
         self,
         inference_kwargs: Mapping[str, object],
-        *,
-        force_raw_pixels: bool = True,
     ) -> dict[str, object]:
         """Get the keyword arguments to pass to the multi-modal processor
         according to the extra arguments passed during inference.
 
         Nested mappings are merged recursively, with inference-time values taking
-        precedence over configured values. `force_raw_pixels` turns off the
-        processor's own normalization if `mm_device_do_normalize` is enabled.
+        precedence over configured values.
         """
         merged = _merge_mm_processor_kwargs(
             self.mm_processor_kwargs or {},
             inference_kwargs,
         )
-        if force_raw_pixels and self.mm_device_do_normalize:
+        if self.mm_device_do_normalize:
             # The model expects raw pixels and normalises on device;
             # overriding these per request would silently double-normalise.
             for key in ("do_normalize", "do_rescale"):

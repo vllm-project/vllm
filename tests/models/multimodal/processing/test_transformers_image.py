@@ -396,11 +396,12 @@ def test_mm_device_do_normalize(
     kwargs = {"model": model_id, "mm_processor_kwargs": mm_processor_kwargs}
     info, item = _process_image(**kwargs)
     pixel_values = item["pixel_values"].data
-    norms = info.get_input_norms()
-    assert ("image" in norms) == (pixel_values.dtype == torch.uint8) == supported
+    assert info.ctx.get_mm_config().mm_device_do_normalize == supported
+    assert (pixel_values.dtype == torch.uint8) == supported
     if supported:
         flat = _flatten_pixels(pixel_values[None])
-        normalized = norms["image"].forward_native(flat, torch.bfloat16)
+        input_norm = info.get_input_norms()["image"].forward_native
+        normalized = input_norm(flat, torch.bfloat16)
         pixel_values = normalized.view(pixel_values.shape)
     _, expected = _process_image(**kwargs, mm_device_do_normalize=False)
     torch.testing.assert_close(pixel_values, expected["pixel_values"].data)
@@ -414,7 +415,6 @@ def test_mm_device_do_normalize_mixed_batch(default_vllm_config):
     inputs = [
         (image, {}),
         (image, {"image_mean": [0.1, 0.2, 0.3]}),
-        (image, {"images_kwargs": {"do_normalize": True}}),
         (np.asarray(image, dtype=np.float32), {}),
     ]
     results = [_process_image(*args, model=model_id) for args in inputs]
