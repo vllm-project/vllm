@@ -175,6 +175,8 @@ class PrefetchOffloader(BaseOffloader):
 
         # Module offloaders and buffer pool (populated in wrap_modules/post_init)
         self.module_offloaders: list[_ModuleOffloader] = []
+        self.weight_stagers: dict[nn.Module, WeightStager | None] = {}
+        """Set a layer's (gpu_buffer, cpu_weight) callback before post_init()."""
         self.buffer_pool: StaticBufferPool | None = None
         self.total_offloaded_bytes = 0
 
@@ -192,7 +194,6 @@ class PrefetchOffloader(BaseOffloader):
             prefix = f"{prefix}."
 
         all_modules = []
-        offload_modules = []
 
         for module_index, module in enumerate(modules_generator):
             all_modules.append(module)
@@ -214,7 +215,6 @@ class PrefetchOffloader(BaseOffloader):
                 if not whitelist:
                     continue  # skip layers with no matching params
 
-                offload_modules.append(module)
                 self.module_offloaders.append(
                     _ModuleOffloader(
                         mode=self.mode,
@@ -225,21 +225,11 @@ class PrefetchOffloader(BaseOffloader):
                     )
                 )
 
-        for index, module in enumerate(offload_modules):
-            self._hook_module_forward(index, module)
+        for offloader in self.module_offloaders:
+            self.weight_stagers[offloader.module] = None
+            self._hook_module_forward(offloader.layer_idx, offloader.module)
 
         return all_modules
-
-    def offloaded_modules(self) -> list[tuple[nn.Module, torch.device]]:
-        """Return selected modules and their original devices in prefetch order."""
-        return [(entry.module, entry.device) for entry in self.module_offloaders]
-
-    def register_weight_stager(self, index: int, callback: WeightStager) -> None:
-        """Call callback(gpu_buffer, cpu_weight) on the copy stream for this layer.
-
-        Register before post_init(). The model must finish partial copies before use.
-        """
-        self.module_offloaders[index].stage_weight = callback
 
     def _hook_module_forward(self, index: int, module: nn.Module):
         """Hook module's forward with torch.compile-compatible sync."""
@@ -383,6 +373,7 @@ class PrefetchOffloader(BaseOffloader):
 
         # Assign buffer slots and point parameters to GPU buffers
         for idx, offloader in enumerate(self.module_offloaders):
+            offloader.stage_weight = self.weight_stagers[offloader.module]
             slot_idx = idx % self.prefetch_step
             offloader.assign_buffer_slot(self.buffer_pool, slot_idx)
 
