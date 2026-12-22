@@ -68,16 +68,12 @@ def check_sinks(
     )
 
 
-def check_mask(module: "torch.nn.Module", attention_mask: "torch.Tensor | None"):
+def check_mask(module: "torch.nn.Module", mask: "torch.Tensor | None"):
     """Fail loudly if the model passes a mask per head, which vLLM ignores.
 
     A mask with one head can be the plain causal mask, which `Attention` applies itself.
     """
-    if (
-        attention_mask is not None
-        and attention_mask.ndim == 4
-        and attention_mask.shape[1] > 1
-    ):
+    if mask is not None and mask.ndim == 4 and mask.shape[1] > 1:
         raise ValueError(
             f"{type(module).__name__} passes an attention mask per head, which the "
             "Transformers modeling backend does not support."
