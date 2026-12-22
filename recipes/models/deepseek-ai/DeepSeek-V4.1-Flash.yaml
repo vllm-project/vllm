@@ -2189,7 +2189,10 @@ presets:
       [this sweep](https://github.com/SemiAnalysisAI/InferenceX/actions/runs/43089248484).
       The image is vLLM main at `01fba62` with
       [vllm-project/vllm#66552](https://github.com/vllm-project/vllm/pull/66552)
-      applied; main from `2acfc19` on carries every flag here.
+      applied.
+      [vllm-project/vllm#66234](https://github.com/vllm-project/vllm/pull/66234)
+      (`7fb48d1`) later removed `disable_eagle_block_drop`, so builds from that
+      commit on reject this preset's `--speculative-config`.
 
       ### Worker layout
 
