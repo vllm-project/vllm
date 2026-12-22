@@ -1795,9 +1795,7 @@ def test_merged_linear_is_sharded_only_if_its_consumer_is(
 def test_projections_follow_a_mixed_tp_plan(
     cls, style, split, default_vllm_config, monkeypatch
 ):
-    """Projections of the same input follow a plan that styles them differently, e.g.
-    MiniCPM5's `q_gate_proj` and `k_proj`, or Dots3 Note's `g_proj` and
-    `kv_a_proj_with_mqa`."""
+    """The plan can style projections of one input differently, as MiniCPM5's does."""
     from vllm.model_executor import parameter
     from vllm.model_executor.layers import linear
     from vllm.model_executor.layers.utils import default_unquantized_gemm
