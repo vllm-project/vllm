@@ -665,6 +665,7 @@ class BaseRenderer(ABC, Generic[_T]):
             kwargs.setdefault("enable_thinking", effort != "none")
         if template_defaults:
             kwargs = template_defaults | kwargs
+        chat_params.resolve(kwargs)
 
         resolved_mm_kwargs = chat_params.mm_processor_kwargs
         if mm_processor_kwargs:
