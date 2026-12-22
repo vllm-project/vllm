@@ -43,8 +43,9 @@ def launch_arch() -> str | None:
     if cdna != 3:
         return None
     # the platform's logical ids: the GPUs of this deployment, which can be
-    # fewer than the visible ones (TP4 on an 8-GPU node); the ranks of a TP
-    # group are given the same GPUs, so they agree
+    # fewer than the visible ones (--device-ids, also as the data-parallel
+    # launcher passes it to each shard); the ranks of a TP group are given
+    # the same GPUs, so they agree
     assigned = get_assigned_physical_gpu_ids()
     count = current_platform.device_count() if assigned is None else len(assigned)
     try:

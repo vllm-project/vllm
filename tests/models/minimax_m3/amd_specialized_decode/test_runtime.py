@@ -121,9 +121,9 @@ def test_launch_runs_on_gfx950_and_on_mi300x_only(monkeypatch, cdna, names, arch
     ],
 )
 def test_gfx942_judges_the_gpus_the_deployment_is_given(monkeypatch, assigned, arch):
-    """A deployment's GPUs can be fewer than the visible ones (TP4 on an
-    8-GPU node): the names are read by the platform's logical ids, which end
-    at the assigned GPUs, and only those are judged."""
+    """A deployment's GPUs can be fewer than the visible ones (--device-ids
+    on an 8-GPU node): the names are read by the platform's logical ids,
+    which end at the assigned GPUs, and only those are judged."""
     names = (MI300X,) * 4 + ("AMD_Instinct_MI325X",) * 4
     _gpu(monkeypatch, 3, names, assigned=assigned)
     assert guards.launch_arch() == arch
