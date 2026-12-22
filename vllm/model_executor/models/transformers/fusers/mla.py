@@ -6,6 +6,7 @@ import ast
 import inspect
 import textwrap
 from dataclasses import dataclass
+from itertools import takewhile
 from typing import TYPE_CHECKING, ClassVar
 
 from torch import fx, nn
@@ -18,7 +19,9 @@ from vllm.model_executor.models.transformers.fusers.rms_norm import RMSNormFuser
 from vllm.model_executor.models.transformers.fx_utils import (
     compile_forward,
     downstream_linear,
+    is_leaf_call,
     is_linear,
+    peel,
     recover_forward,
     replace_expr,
     returned_linear,
@@ -46,11 +49,6 @@ def _consumes_placeholder(node: fx.Node) -> bool:
     )
 
 
-def _norm_size(norm: nn.Module) -> int:
-    weight = getattr(norm, "weight", None)
-    return weight.numel() if weight is not None else -1
-
-
 def _is_rms_norm(module: nn.Module) -> bool:
     """Whether `module` computes an RMSNorm, verified by `RMSNormFuser`'s matcher."""
     # Go via `get_fuser` because it caches
@@ -70,8 +68,9 @@ def _top_level_index(funcdef: ast.FunctionDef, node: ast.AST) -> int:
 def _single_expand_call(
     funcdef: ast.FunctionDef, module: nn.Module, kv_b_proj_name: str
 ) -> ast.Call:
-    """The KV expansion call `self.<method>(kv_c_normed, k_pe)`: the unique
-    two-argument call to a method of `module` with the expansion's signature.
+    """The KV expansion call `self.<method>(kv_c_normed, k_pe, ...)`: the unique
+    call with two positional arguments to a method of `module` with the
+    expansion's signature.
 
     The expansion is `kv_c_normed, k_pe -> key, value`: two inputs, every
     `return` a pair, and it applies `kv_b_proj` -- the projection `MLAAttention`
@@ -107,7 +106,6 @@ def _single_expand_call(
         and isinstance(node.func.value, ast.Name)
         and node.func.value.id == "self"
         and len(node.args) == 2
-        and not node.keywords
         and is_expansion_method(node.func.attr)
     ]
     if len(calls) != 1:
@@ -158,7 +156,7 @@ class MLAFuser(StackedFuser):
     @classmethod
     def match(cls, graph: fx.Graph, module: nn.Module) -> "MLAFuser | None":
         # Find all `rms_norm(linear(placeholder))` chains.
-        chains = []
+        q_a_chains, kv_a_chains = [], []
         for node in graph.nodes:
             if node.op != "call_module" or is_linear(node, module) or not node.args:
                 continue
@@ -167,21 +165,18 @@ class MLAFuser(StackedFuser):
                 continue
             if not _is_rms_norm(module.get_submodule(node.target)):
                 continue
-            chains.append((source, node))
+            # The query latent is normalized whole, the KV latent after splitting off
+            # the rotary key. Widths can't tell them apart without RoPE (GLM-5-Next).
+            if peel(node.args[0]) is source:
+                q_a_chains.append((source, node))
+            # A norm on the rotary key (Dots3 Note) feeds no linear.
+            elif (kv_b_proj := downstream_linear(node, module)) is not None:
+                kv_a_chains.append((source, node, kv_b_proj))
 
-        # Tell the chains apart by width.
-        def is_kv_a(chain) -> bool:
-            source, rms_norm = chain
-            source_mod = module.get_submodule(source.target)
-            rms_norm_mod = module.get_submodule(rms_norm.target)
-            return source_mod.out_features != _norm_size(rms_norm_mod)
-
-        kv_a_chains = [chain for chain in chains if is_kv_a(chain)]
-        q_a_chains = [chain for chain in chains if not is_kv_a(chain)]
         # Exactly one KV chain is MLA's signature. The query chain is optional.
         if len(kv_a_chains) != 1 or len(q_a_chains) > 1:
             return None
-        kv_a_proj, kv_a_layernorm = kv_a_chains[0]
+        kv_a_proj, kv_a_layernorm, kv_b_proj = kv_a_chains[0]
 
         # Linear children claimed for a role so far; the rest resolve by elimination.
         claimed_linears = {kv_a_proj.target}
@@ -203,10 +198,11 @@ class MLAFuser(StackedFuser):
                 return None
             indexer = indexers[0] if indexers else None
         else:
-            # Find `q_proj(placeholder)`.
+            # Find `q_proj(placeholder)`. An output gate (Ling 3.0) also reads the
+            # input, but only after the attention interface.
             placeholder_linears = {
                 node.target
-                for node in graph.nodes
+                for node in takewhile(lambda n: not is_leaf_call(n), graph.nodes)
                 if is_linear(node, module) and _consumes_placeholder(node)
             }
             if len(q_proj_candidates := placeholder_linears - claimed_linears) != 1:
@@ -214,9 +210,7 @@ class MLAFuser(StackedFuser):
             q_proj_name = next(iter(q_proj_candidates))
             claimed_linears.add(q_proj_name)
 
-        # Find `kv_b_proj(kv_a_layernorm(...))`.
-        kv_b_proj = downstream_linear(kv_a_layernorm, module)
-        if kv_b_proj is None or kv_b_proj.target in claimed_linears:
+        if kv_b_proj.target in claimed_linears:
             return None
         claimed_linears.add(kv_b_proj.target)
 
