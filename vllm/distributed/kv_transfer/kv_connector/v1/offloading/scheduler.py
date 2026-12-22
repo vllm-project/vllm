@@ -1169,6 +1169,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             group_state.block_ids.clear()
         for handler in self._store_handlers.values():
             handler.on_request_restarted(request.request_id)
+        req_status.num_offload_hit_tokens = 0
 
         if req_status.transfer_jobs:
             logger.debug(
@@ -1208,6 +1209,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if num_hit_tokens == 0:
             self._release_plan(req_status)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
+        # The tokens this connector's own lookup committed are readable from
+        # its tiers, so the store path may start after them.
+        req_status.num_offload_hit_tokens = num_hit_tokens or 0
 
         sync_load = self._reserve_sync_load(
             req_status, num_computed_tokens, num_hit_tokens
@@ -2483,6 +2487,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         for req_id, status in self._req_status.items():
             status.transfer_jobs.clear()
+            # The reset evicts every stored chunk, including the ones this
+            # admission's lookup had confirmed.
+            status.num_offload_hit_tokens = 0
             status.partial_tail_boundary = None
             status.committed_plan = None
             # The ON_COMPUTE store handler restarts from chunk 0 below.
