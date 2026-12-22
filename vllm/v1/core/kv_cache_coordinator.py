@@ -169,6 +169,7 @@ class KVCacheCoordinator(ABC):
         apply_admission_cap: bool = False,
         prefill_end: int = 0,
         num_prompt_tokens: int | None = None,
+        is_chunked_prefill: bool = False,
         reachable_boundaries: Sequence[int] = (),
     ) -> int:
         """Get the number of device blocks needed to be allocated for the request.
@@ -195,6 +196,7 @@ class KVCacheCoordinator(ABC):
                 same value the scheduler splits chunks against.
             num_prompt_tokens: Prompt token count of the request, used by Mamba
                 to select reusable prefill checkpoints.
+            is_chunked_prefill: Whether admission must account for another chunk.
             reachable_boundaries: Token positions a sparse sliding-window
                 manager's cached prefix can be hit at.
 
@@ -228,6 +230,7 @@ class KVCacheCoordinator(ABC):
                     prefill_end=prefill_end,
                     num_prompt_tokens=num_prompt_tokens,
                     retention_interval=self.retention_interval,
+                    is_chunked_prefill=is_chunked_prefill,
                 )
             else:
                 num_blocks_to_allocate += manager.get_num_blocks_to_allocate(

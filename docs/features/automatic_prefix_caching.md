@@ -43,6 +43,10 @@ With prefix caching enabled, vLLM automatically deprioritizes superseded Mamba c
 - **One-turn fallback protection**: when a finished request advances a conversation's cached Mamba tip, the immediate predecessor (`t-1`) stays in normal LRU to shield against small tail rollbacks (such as tool retries), while states two or more turns behind (`t-2` and older) are deprioritized.
 - **Shared-prefix protection**: shared-prefix junctions and multi-branch fork points keep normal LRU priority.
 
+### Admission headroom
+
+For hybrid models using prefix caching with retention interval zero, the scheduler budgets one extra block per sliding-window or Mamba target group for each running request before admitting new or preempted work. Groups with identical lookup requirements count once. Running requests can still use this space. This allowance adds to `--watermark` and scales with concurrency. Use `--no-per-request-admission-headroom` to disable it.
+
 ### FlashInfer ReplaySSM
 
 FlashInfer ReplaySSM caches recent inputs to reduce full-state writes during Mamba2 decoding. It is disabled by default. Both Model Runners V1 and V2 support prefix caching with ReplaySSM, including MTP speculative decoding.
