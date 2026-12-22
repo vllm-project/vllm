@@ -52,6 +52,43 @@ it can satisfy a resident hit directly and is the required staging tier for
 secondary-to-GPU loads. Consequently, an empty tier list allows CPU hits but
 does not query any secondary tier.
 
+## Prefetch hints
+
+A request can carry a `KvHintsEnvelope` with a `cpu.prefetch` action that names
+offloaded KV, so the manager can start moving it into the CPU primary tier while
+the request that will read it is still on its way:
+
+```json
+{
+  "protocol_version": "0.1",
+  "message_id": "hint-1",
+  "actions": [
+    {
+      "action_id": "prefetch-1",
+      "action_type": "cpu.prefetch",
+      "action_version": "1.0",
+      "payload": {"block_hashes": ["<hex block hash>", "..."]}
+    }
+  ]
+}
+```
+
+The payload lists prefix block hashes in token order. The connector commits the
+whole chunks named by the hashes under a request context of its own, so the
+manager starts promoting them from secondary tiers into the CPU primary tier
+ahead of the request. The hint keeps that context open until every committed
+chunk is readable in the primary tier, and closes it as soon as one of them is
+gone. Nothing is loaded into GPU memory and no GPU block is reserved: the
+request later loads the chunks through the ordinary load path.
+
+The connector probes the tiers first and commits only the leading prefix they
+can still serve. A hint that leaves no whole chunk to commit opens no context,
+and a hint that arrives while the offloading workers are not ready yet is
+dropped.
+
+!!! warning
+    Prefetch hints are experimental and subject to change.
+
 ## Terminology: Chunks
 
 The unit of operation is a **chunk** — a fixed-size piece of KV data covering a group of tokens. By default, a chunk maps to a single accelerator block. A configurable `blocks_per_chunk` parameter allows larger chunks, yielding larger I/Os to the host and secondary tiers.
