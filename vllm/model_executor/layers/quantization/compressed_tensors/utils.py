@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
+from functools import cached_property
 from types import MappingProxyType
 
 from compressed_tensors import CompressionFormat
@@ -51,11 +52,28 @@ def is_activation_quantization_format(format: str) -> bool:
     return format in _ACTIVATION_QUANTIZATION_FORMATS
 
 
-def matches_projection(name: str, target: str, components: Iterable[str] = ()) -> bool:
-    """A pattern matching a component applies to that component alone."""
-    return is_equal_or_regex_match(name, target) and not any(
-        is_equal_or_regex_match(part, target) for part in components
-    )
+class ProjectionMatcher:
+    """Resolve checkpoint names and their aliases with the same rule order."""
+
+    def __init__(self, targets: Iterable[str]):
+        self.targets = targets if isinstance(targets, Collection) else tuple(targets)
+
+    @cached_property
+    def patterns(self) -> list[str]:
+        # compressed-tensors breaks ties between regexes in lexical order.
+        return sorted(t for t in self.targets if t.startswith("re:"))
+
+    def match(self, name: str, components: Iterable[str] = ()) -> str | None:
+        if name in self.targets:
+            return name
+        for pattern in self.patterns:
+            # A broad regex can also match a fused name. Apply it only to
+            # matching components so it cannot spread to sibling projections.
+            if is_equal_or_regex_match(name, pattern) and not any(
+                is_equal_or_regex_match(part, pattern) for part in components
+            ):
+                return pattern
+        return None
 
 
 def should_ignore_layer(
@@ -72,16 +90,13 @@ def should_ignore_layer(
         )
         shards_ignored = [bool(match) for match in matches]
     else:
-        rules = tuple(ignore)
-        if not rules:
+        rules = ProjectionMatcher(ignore)
+        if not rules.targets:
             return False
         shards = get_fused_shard_names(layer_name, fused_mapping)
-        if any(matches_projection(layer_name, rule, shards) for rule in rules):
+        if rules.match(layer_name, shards) is not None:
             return True
-        shards_ignored = [
-            any(is_equal_or_regex_match(name, rule) for rule in rules)
-            for name in shards
-        ]
+        shards_ignored = [rules.match(name) is not None for name in shards]
     if any(shards_ignored) and not all(shards_ignored):
         raise ValueError(
             f"Found different quantization schemes for the shards of "
@@ -105,25 +120,16 @@ def find_matched_target(
     If provided, `scheme_key` describes the settings the loader uses.
     """
     layer_name = layer_name or ""
-    if isinstance(targets, Iterator):
-        targets = tuple(targets)
-
-    if layer_name in targets:
-        return layer_name
-
+    rules = ProjectionMatcher(targets)
     shards = get_fused_shard_names(layer_name, fused_mapping)
-    # compressed-tensors breaks ties between regexes in lexical order.
-    patterns = sorted(target for target in targets if target.startswith("re:"))
-    # A broad regex can also match vLLM's synthetic fused name. Resolve it
-    # per shard so that explicit checkpoint targets still take precedence.
-    for pattern in patterns:
-        if matches_projection(layer_name, pattern, shards):
-            return pattern
+    direct = rules.match(layer_name, shards)
+    if direct is not None:
+        return direct
 
     default = next(
         (
             target
-            for target in targets
+            for target in rules.targets
             if is_equal_or_regex_match(
                 module.__class__.__name__, target, check_contains=True
             )
@@ -133,12 +139,7 @@ def find_matched_target(
     if not shards:
         return default
 
-    def match_shard(name: str) -> str | None:
-        if name in targets:
-            return name
-        return next((p for p in patterns if is_equal_or_regex_match(name, p)), default)
-
-    matches = [match_shard(name) for name in shards]
+    matches = [rules.match(name) or default for name in shards]
     if scheme_key is not None and len(set(matches)) > 1:
         keys = [
             scheme_key(target) if target is not None else None for target in matches

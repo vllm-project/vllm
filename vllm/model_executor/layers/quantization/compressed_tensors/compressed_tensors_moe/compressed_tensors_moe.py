@@ -19,7 +19,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
     WNA16_SUPPORTED_BITS,
 )
 from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
-    matches_projection,
+    ProjectionMatcher,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
@@ -38,52 +38,60 @@ def _moe_projection_targets(
     if not any(rule.startswith(("re:", f"{layer_name}.")) for rule in rules):
         return {None: layer_name}
 
-    # The loader maps a split projection, a fused projection and a stacked
-    # tensor to the same shard. Replicas share the logical checkpoint path.
-    indexed: dict[tuple[str, str], list[str]] = {}
+    # A logical shard can be stored separately, fused within one expert,
+    # or stacked across experts. Replicas share the logical checkpoint ID.
+    split: dict[tuple[str, str], str] = {}
+    fused: dict[tuple[str, str], str] = {}
     stacked: dict[str, str] = {}
+    projections = {
+        layer.ckpt_gate_proj_name,
+        layer.ckpt_up_proj_name,
+        layer.ckpt_down_proj_name,
+    }
     for _, path, _, shard in layer.get_expert_mapping(include_fused=True):
         suffix = path.removeprefix("experts.").removesuffix(".")
         name = f"{layer_name}.{suffix}"
-        expert, _, _ = suffix.partition(".")
-        if expert.isdecimal():
-            names = indexed.setdefault((expert, shard), [])
-            if name not in names:
-                names.append(name)
-        else:
+        expert, _, projection = suffix.partition(".")
+        if not expert.isdecimal():
             stacked[shard] = name
+        elif projection in projections:
+            split[expert, shard] = name
+        else:
+            fused[expert, shard] = name
 
-    # The loader lists fused aliases first. A regex matching a constituent
-    # (e.g. up_proj$) must not spread to its siblings through gate_up_proj.
+    # Determine which names each alias covers from the loader's mapping.
+    aliases = []
     children: dict[str, set[str]] = {}
-    for (_, shard), names in indexed.items():
-        names.reverse()
-        if shard in stacked:
-            names.append(stacked[shard])
-        for i, name in enumerate(names):
-            children.setdefault(name, set()).update(names[:i])
+    for key, name in split.items():
+        names = [name]
+        for alias in (fused.get(key), stacked.get(key[1])):
+            if alias is not None:
+                names.append(alias)
+        for i, alias in enumerate(names):
+            children.setdefault(alias, set()).update(names[:i])
+        aliases.append(names)
 
-    patterns = sorted(rule for rule in rules if rule.startswith("re:"))
-    matches = {
-        name: [p for p in patterns if matches_projection(name, p, parts)]
-        for name, parts in children.items()
-    }
+    # Resolve a stacked name once even when it covers hundreds of experts.
+    def match_all(matcher: ProjectionMatcher) -> dict[str, str | None]:
+        return {name: matcher.match(name, parts) for name, parts in children.items()}
 
+    matches = [match_all(ProjectionMatcher(rules)) for rules in (ignore, targets)]
+
+    # Exclusions win over targets. Within each group, exact names win over
+    # regexes, and a split name wins a tie with a fused name.
     def resolve(names: list[str]) -> str | None:
-        # Ignore rules apply before target selection. Prefer the split name
-        # when a regex matches both it and a fused alias.
-        for rule_set in (ignore, targets):
+        for by_name in matches:
             for name in names:
-                if name in rule_set:
+                if by_name[name] == name:
                     return name
             for name in names:
-                for pattern in matches[name]:
-                    if pattern in rule_set:
-                        return pattern
+                rule = by_name[name]
+                if rule is not None:
+                    return rule
         return None
 
     representatives: dict[str | None, str] = {}
-    for names in indexed.values():
+    for names in aliases:
         representatives.setdefault(resolve(names), names[0])
     return representatives or {None: layer_name}
 

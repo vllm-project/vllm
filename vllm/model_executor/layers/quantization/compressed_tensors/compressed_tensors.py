@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from functools import partial
+from functools import partial, wraps
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import regex as re
@@ -74,7 +74,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.utils import is_weights_pre_processed
+from vllm.model_executor.utils import (
+    check_weight_dtype,
+    is_plain_float,
+    is_weights_pre_processed,
+)
 from vllm.platforms import current_platform
 from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
@@ -1166,14 +1170,9 @@ class CompressedTensorsConfig(QuantizationConfig):
             ):
                 args.group_size = -1
 
-            # Integer loaders cast ordinary floating-point scales to
-            # the destination dtype. Encoded scales affect kernel selection.
-            if (
-                args.type == QuantizationType.INT
-                and args.scale_dtype is not None
-                and args.scale_dtype.is_floating_point
-                and args.scale_dtype.itemsize >= 2
-            ):
+            # Numeric scales are cast to the layer's scale parameter dtype.
+            # Encoded scales and implicit MX/NV encodings affect the layout.
+            if args.scale_dtype is not None and is_plain_float(args.scale_dtype):
                 args.scale_dtype = None
             elif name == "weights" and args.scale_dtype is None:
                 if self._is_nvfp4_format(args):
@@ -1265,6 +1264,20 @@ class CompressedTensorsLinearMethod(LinearMethodBase):
         details
         """
         weight_loader = extra_weight_attrs.get("weight_loader")
+        if weight_loader is not None and len(output_partition_sizes) > 1:
+            loader = weight_loader
+
+            @wraps(loader)
+            def checked_weight_loader(param, loaded_weight, *args, **kwargs):
+                if loaded_weight.dtype != param.dtype and (
+                    param is getattr(layer, "weight", None)
+                    or param is getattr(layer, "weight_packed", None)
+                ):
+                    check_weight_dtype(layer.prefix, loaded_weight.dtype, param.dtype)
+                return loader(param, loaded_weight, *args, **kwargs)
+
+            weight_loader = checked_weight_loader
+
         layer.scheme.create_weights(
             layer=layer,
             input_size=input_size,

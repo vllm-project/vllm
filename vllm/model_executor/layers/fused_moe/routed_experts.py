@@ -30,7 +30,11 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     resolve_quant_method,
 )
-from vllm.model_executor.utils import copy_weight_, kernel_parameters
+from vllm.model_executor.utils import (
+    check_weight_dtype,
+    copy_weight_,
+    kernel_parameters,
+)
 from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
@@ -1020,6 +1024,17 @@ class RoutedExperts(PluggableLayer):
 
         # Case model weights
         if "weight" in weight_name:
+            # Alias matching cannot tell which projections the checkpoint
+            # actually stores. Check the incoming shard before copy_ casts it.
+            if (
+                quant_config_name == "compressed-tensors"
+                and loaded_weight.dtype != param.dtype
+            ):
+                check_weight_dtype(
+                    f"{weight_name}, expert {global_expert_id}, shard {shard_id}",
+                    loaded_weight.dtype,
+                    param.dtype,
+                )
             self._load_model_weight_or_group_weight_scale(
                 shard_id=shard_id,
                 shard_dim=shard_dim,
