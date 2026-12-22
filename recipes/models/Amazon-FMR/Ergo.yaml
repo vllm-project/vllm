@@ -826,6 +826,40 @@ presets:
       - "64"
       - "--quantization-config.moe.activation"
       - "mxfp8"
+  mi350x_dep8_fused_ep:
+    label: "DP8, EP8, fused EP with DSpark (1M context)"
+    hardware: mi350x
+    strategy: single_node_dep
+    variants: [mxfp4_rocm]
+    workload: "Chat / agentic"
+    description: "Eight data-parallel ranks with EP8 experts and 1M context. Decode CUDA graphs use the amd-kernels fused EP MoE (dispatch, MXFP4 experts and combine in one kernel) and the flat top-8 router."
+    source: { label: "vllm#71957", href: "https://github.com/vllm-project/vllm/pull/71957" }
+    env: { VLLM_USE_RUST_FRONTEND: "0" }
+    select:
+      frontend: python
+      features: { tool_calling: true, reasoning: true, spec_decoding: true }
+    args:
+      - "--tensor-parallel-size"
+      - "1"
+      - "--data-parallel-size"
+      - "8"
+      - "--enable-expert-parallel"
+      - "--all2all-backend"
+      - "allgather_reducescatter"
+      - "--attention-backend"
+      - "ROCM_AITER_FA"
+      - "--max-model-len"
+      - "1048576"
+      - "--max-num-seqs"
+      - "32"
+      - "--quantization-config.moe.activation"
+      - "mxfp8"
+    json_args:
+      --compilation-config: { mode: 0, cudagraph_mode: FULL_DECODE_ONLY }
+      --speculative-config: { attention_backend: TRITON_ATTN }
+    runbook: |
+      This preset enables fused EP with MXFP8 activations. The flat top-8 router (`ergo_flat_router`) runs when the largest padded batch across ranks has at most 384 rows. LoRA and route recording use the standard router. To keep fused EP with the standard router, add `--kernel-config '{"amd_kernels":{"disabled_routes":["ergo_flat_router"]}}'`.
+
 
   mi355x_agentx:
     label: "AgentX TP8, EP8, amd_kernels + mono + sharded prefill"
@@ -966,40 +1000,6 @@ presets:
       | 16 | 351.8 / 250.3 | 14,225 | 0.56 / 1.33 s | 240.8 / 14,035 |
       | 32 | 247.7 / 149.4 | 28,743 | 0.41 / 1.20 s | 129.4 / 28,402 |
       | 64 | 99.8 / 62.6 | 44,202 | 0.45 / 1.64 s | 51.2 / 39,300 |
-
-  mi350x_dep8_fused_ep:
-    label: "DP8, EP8, fused EP with DSpark (1M context)"
-    hardware: mi350x
-    strategy: single_node_dep
-    variants: [mxfp4_rocm]
-    workload: "Chat / agentic"
-    description: "Eight data-parallel ranks with EP8 experts and 1M context. Decode CUDA graphs use the amd-kernels fused EP MoE (dispatch, MXFP4 experts and combine in one kernel) and the flat top-8 router."
-    source: { label: "vllm#71957", href: "https://github.com/vllm-project/vllm/pull/71957" }
-    env: { VLLM_USE_RUST_FRONTEND: "0" }
-    select:
-      frontend: python
-      features: { tool_calling: true, reasoning: true, spec_decoding: true }
-    args:
-      - "--tensor-parallel-size"
-      - "1"
-      - "--data-parallel-size"
-      - "8"
-      - "--enable-expert-parallel"
-      - "--all2all-backend"
-      - "allgather_reducescatter"
-      - "--attention-backend"
-      - "ROCM_AITER_FA"
-      - "--max-model-len"
-      - "1048576"
-      - "--max-num-seqs"
-      - "32"
-      - "--quantization-config.moe.activation"
-      - "mxfp8"
-    json_args:
-      --compilation-config: { mode: 0, cudagraph_mode: FULL_DECODE_ONLY }
-      --speculative-config: { attention_backend: TRITON_ATTN }
-    runbook: |
-      This preset enables fused EP with MXFP8 activations. The flat top-8 router (`ergo_flat_router`) runs when the largest padded batch across ranks has at most 384 rows. LoRA and route recording use the standard router. To keep fused EP with the standard router, add `--kernel-config '{"amd_kernels":{"disabled_routes":["ergo_flat_router"]}}'`.
 
 notes:
   - title: "Ergo on AMD Instinct MI350X and MI355X"
