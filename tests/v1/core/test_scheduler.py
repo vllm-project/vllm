@@ -9722,6 +9722,139 @@ def test_failed_load_reservation_keeps_new_async_loads_out():
     assert failed.status == RequestStatus.RUNNING
 
 
+def test_mamba_prefix_caching_off_async_load_failure_uses_failed_recving():
+    """A Mamba group with prefix caching off nulls every block but the last.
+
+    An async load of that state block must fail the request, not rewind to the
+    null prefix. The failure is classified by the offloading worker.
+    """
+    from unittest.mock import MagicMock
+
+    from tests.v1.kv_connector.unit.utils import create_model_runner_output
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingConnectorMetadata,
+        TransferJob,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        OffloadingConnectorWorker,
+    )
+    from vllm.v1.kv_offload.base import (
+        CanonicalKVCacheRef,
+        CanonicalKVCaches,
+        CanonicalKVCacheTensor,
+        GPULoadStoreSpec,
+        LoadStoreSpec,
+        TransferResult,
+    )
+
+    block_size = 4
+    num_computed_tokens = 12
+    num_tokens = 13
+    scheduler = create_scheduler(
+        enable_prefix_caching=False,
+        block_size=block_size,
+        use_kv_connector=mock_kv(matched_tokens=num_computed_tokens, is_async=True),
+        kv_cache_layer_config=MambaManager.layer_config(
+            MambaSpec(
+                block_size=block_size,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+            ),
+            enable_prefix_caching=False,
+        ),
+    )
+    # kv_load_failure_policy="recompute".
+    scheduler.recompute_kv_load_failures = True
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=num_tokens,
+        block_size=block_size,
+        req_ids=["mamba"],
+    )
+    scheduler.add_request(request)
+
+    parked = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert request.num_computed_tokens == num_computed_tokens
+    manager = scheduler.kv_cache_manager.coordinator.single_type_managers[0]
+    blocks = manager.req_to_blocks[request.request_id]
+    assert [block.is_null for block in blocks] == [True, True, False]
+    state_block_id = blocks[-1].block_id
+
+    spec = MagicMock()
+    spec.replicated_layout = False
+    spec.async_init = False
+    spec.config.canonical_layout = False
+    spec.config.replicated_layout = False
+    spec.config.parallel.rank = 0
+    spec.config.parallel.local_world_size = 1
+    worker = OffloadingConnectorWorker(
+        spec=spec,
+        vllm_config=scheduler.vllm_config,
+        kv_cache_config=scheduler.kv_cache_config,
+    )
+    worker.worker = MagicMock()
+    page = torch.zeros(scheduler.kv_cache_config.num_blocks, 16, dtype=torch.int8)
+    worker._kv_caches = CanonicalKVCaches(
+        tensors=[CanonicalKVCacheTensor(tensor=page, page_size_bytes=16)],
+        group_data_refs=[[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=16)]],
+    )
+    worker.worker.get_finished.return_value = [TransferResult(job_id=1, success=False)]
+    worker.start_kv_transfers(
+        OffloadingConnectorMetadata(
+            load_jobs={
+                1: TransferJob(
+                    req_id=request.request_id,
+                    src_spec=LoadStoreSpec(),
+                    dst_spec=GPULoadStoreSpec(
+                        [state_block_id],
+                        group_sizes=(1,),
+                        block_indices=(len(blocks) - 1,),
+                    ),
+                )
+            },
+            store_jobs={},
+        )
+    )
+    _, finished_recving = worker.get_finished(set())
+    failed_recving = worker.take_failed_recving()
+    invalid_block_ids = worker.get_block_ids_with_load_errors()
+    assert finished_recving == {request.request_id}
+    assert failed_recving == {request.request_id}
+    assert not invalid_block_ids
+
+    scheduler.update_from_output(
+        parked,
+        create_model_runner_output(
+            [],
+            finished_recving=finished_recving,
+            failed_recving=failed_recving,
+            invalid_block_ids=invalid_block_ids,
+        ),
+    )
+    assert request.num_computed_tokens == 0
+    assert request.request_id in scheduler.failed_recving_kv_req_ids
+
+    external_tokens: list[int] = []
+
+    def record_alloc(_request, _blocks, num_external_tokens):
+        external_tokens.append(num_external_tokens)
+
+    assert scheduler.connector is not None
+    scheduler.connector.update_state_after_alloc = record_alloc  # type: ignore[method-assign]
+    resumed = scheduler.schedule()
+    # Scheduling counts the new prefill as computed. A partial rewind would
+    # also reach the prompt length, but only by keeping the null prefix and
+    # the block whose load failed.
+    assert request.status == RequestStatus.RUNNING
+    assert request.num_computed_tokens == num_tokens
+    assert resumed.num_scheduled_tokens[request.request_id] == num_tokens
+    assert request.request_id not in scheduler._kv_transfer_req_ids
+    assert external_tokens == [0]
+    resumed_blocks = manager.req_to_blocks[request.request_id]
+    assert [block.is_null for block in resumed_blocks[:2]] == [False, False]
+
+
 def _run_async_load_events(spec, num_spec_tokens, seed, on_demand):
     """Random receives, failed loads, invalid blocks and aborts on a tight pool.
     Returns every step's decisions and the events that occurred."""

@@ -17,8 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
-from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheBlockSpan,
@@ -55,10 +54,9 @@ def _supports_block_error_recovery(kv_cache_config: KVCacheConfig) -> bool:
     groups = kv_cache_config.kv_cache_groups
     if len(groups) != 1:
         return False
-    group = groups[0]
-    if isinstance(group.manager_config.params, SlidingWindowManager.Params):
-        return False
-    return not is_mamba_prefix_caching_group(group)
+    # Identity, not isinstance(params, FullAttentionManager.Params): that Params
+    # class is the empty base, and SWA, Mamba, chunked local, and RSWA subclass it.
+    return groups[0].manager_cls is FullAttentionManager
 
 
 class OffloadingConnectorWorker:

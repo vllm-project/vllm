@@ -344,10 +344,17 @@ def test_load_completion(sync: bool):
 
 
 def _kv_cache_config(num_groups: int) -> KVCacheConfig:
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    groups = []
+    for _ in range(num_groups):
+        group = MagicMock()
+        group.manager_cls = FullAttentionManager
+        groups.append(group)
     return KVCacheConfig(
         num_blocks=0,
         kv_cache_tensors=[],
-        kv_cache_groups=[MagicMock() for _ in range(num_groups)],
+        kv_cache_groups=groups,
     )
 
 
@@ -1204,26 +1211,43 @@ def test_block_error_recovery_requires_one_full_attention_group():
         _supports_block_error_recovery,
     )
     from vllm.v1.core.single_type_kv_cache_manager import (
+        ChunkedLocalAttentionManager,
+        FullAttentionManager,
         MambaManager,
-        SingleTypeKVCacheManager,
+        RSWAManager,
         SlidingWindowManager,
     )
 
-    def config(params, count: int = 1):
+    def config(manager_cls, params, count: int = 1):
         group = SimpleNamespace(
+            manager_cls=manager_cls,
             manager_config=SimpleNamespace(params=params),
         )
         return SimpleNamespace(kv_cache_groups=[group] * count)
 
-    assert _supports_block_error_recovery(config(SingleTypeKVCacheManager.Params()))
-    assert not _supports_block_error_recovery(
-        config(SlidingWindowManager.Params(sliding_window=32))
+    assert _supports_block_error_recovery(
+        config(FullAttentionManager, FullAttentionManager.Params())
     )
     assert not _supports_block_error_recovery(
-        config(MambaManager.Params(enable_prefix_caching=True))
+        config(SlidingWindowManager, SlidingWindowManager.Params(sliding_window=32))
     )
     assert not _supports_block_error_recovery(
-        config(SingleTypeKVCacheManager.Params(), count=2)
+        config(MambaManager, MambaManager.Params(enable_prefix_caching=True))
+    )
+    assert not _supports_block_error_recovery(
+        config(MambaManager, MambaManager.Params(enable_prefix_caching=False))
+    )
+    assert not _supports_block_error_recovery(
+        config(
+            ChunkedLocalAttentionManager,
+            ChunkedLocalAttentionManager.Params(attention_chunk_size=32),
+        )
+    )
+    assert not _supports_block_error_recovery(
+        config(RSWAManager, RSWAManager.Params(rswa_window=32))
+    )
+    assert not _supports_block_error_recovery(
+        config(FullAttentionManager, FullAttentionManager.Params(), count=2)
     )
 
 
