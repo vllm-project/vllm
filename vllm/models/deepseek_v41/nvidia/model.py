@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import typing
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from functools import partial
 from itertools import islice
 
@@ -133,6 +134,7 @@ from .ops.mhc import (
 )
 from .pipeline import PipelineBoundary, PipelineRelay, get_pipeline_boundaries
 from .quantization import DeferringMarlinExperts
+from .sm80_prefill import layer_scope, prefill_ops, step_ops
 from .specialized_decode import records_decode_metadata, specialized_decode_config
 from .specialized_decode.ampere import is_ampere
 
@@ -533,7 +535,17 @@ class DeepseekV4DecoderLayer(nn.Module):
                 else ("fused",)
             )
             for variant in variants:
-                for split_mode in split_modes:
+                # SM80 prefill can produce the normalized input and aux
+                # before projection, leaving only the coefficient epilogue.
+                modes: tuple[str, ...] = split_modes
+                if (
+                    self.ampere_mhc
+                    and variant["use_pre_mix_in"]
+                    and not variant.get("write_aux")
+                    and "mhc" in prefill_ops(vllm_config)
+                ):
+                    modes = ("fused", "stats")
+                for split_mode in modes:
                     MHC_PRE_NORM_KERNEL.register_warmup(
                         split_mode=split_mode,
                         max_tokens=(
@@ -853,6 +865,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.config = config
         self.quant_config = quant_config
         self.parallel_config = vllm_config.parallel_config
+        self.sm80_prefill = prefill_ops(vllm_config)
         pp_size = self.parallel_config.pipeline_parallel_size
         boundaries = (
             get_pipeline_boundaries(
@@ -1484,22 +1497,41 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # hidden states are read back from there instead of recomputed.
         full_num_tokens = positions.shape[0]
         mega_gate_metadata = self._mega_gate_metadata(input_ids)
-        for idx in layer_ids:
-            hidden_states, residual, post_mix, res_mix, pre_mix, previous_aux = (
-                self.layers[idx](
-                    hidden_states,
-                    positions,
-                    input_ids,
-                    pre_mix,
-                    post_mix,
-                    res_mix,
-                    residual,
-                    engram_hashes,
-                    engram_mask,
-                    capture_previous_aux=idx in self.aux_hidden_state_layers,
-                    mega_gate_metadata=mega_gate_metadata,
-                )
+        enabled = self.sm80_prefill
+        if enabled and layer_ids:
+            meta = (
+                get_forward_context().attn_metadata
+                if is_forward_context_available()
+                else None
             )
+            # Bounded replay may have replaced just the replay layers' metadata.
+            prefix = self.layers[layer_ids.start].attn.swa_cache_layer.prefix
+            swa = typing.cast(
+                "DeepseekSparseSWAMetadata | None",
+                meta.get(prefix) if isinstance(meta, dict) else None,
+            )
+            enabled = step_ops(
+                enabled,
+                swa,
+                capturing=torch.cuda.is_current_stream_capturing(),
+            )
+        for idx in layer_ids:
+            with layer_scope(enabled, idx) if enabled else nullcontext():
+                hidden_states, residual, post_mix, res_mix, pre_mix, previous_aux = (
+                    self.layers[idx](
+                        hidden_states,
+                        positions,
+                        input_ids,
+                        pre_mix,
+                        post_mix,
+                        res_mix,
+                        residual,
+                        engram_hashes,
+                        engram_mask,
+                        capture_previous_aux=idx in self.aux_hidden_state_layers,
+                        mega_gate_metadata=mega_gate_metadata,
+                    )
+                )
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
                 if self.use_sequence_parallel:

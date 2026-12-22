@@ -635,6 +635,17 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS "csrc/fp32_router_gemm_entry.cu" "csrc/fp32_router_gemm.cu"
   )
 
+  # V4.1 eager prefill targets SM80. SM90 also runs the SM80 kernel tests.
+  optional_cuda_sources(dsv41_sm80_prefill
+    ARCHS 8.0 9.0
+    SRCS
+      "csrc/deepseek_v41/sm80_candidates.cu"
+      "csrc/deepseek_v41/sm80_mqa.cu"
+      "csrc/deepseek_v41/sm80_mhc.cu"
+      "csrc/deepseek_v41/sm80_routes.cu"
+    COMPILE_OPTIONS --ftz=false
+  )
+
   # iHC boundary (mma.sync BF16).
   optional_cuda_sources(ihc_boundary
     ARCHS ${SM90_PLUS_ARCHS}

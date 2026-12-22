@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+import vllm._custom_ops as ops
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
     MarlinExperts,
@@ -29,13 +30,20 @@ from vllm.model_executor.layers.fused_moe.experts.marlin_moe import (
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+    get_marlin_workspace,
+)
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp8Dynamic,
 )
 from vllm.platforms import current_platform
+from vllm.scalar_type import scalar_types
 from vllm.utils.math_utils import round_up
+
+from .sm80_prefill import use_marlin
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe import FusedMoEConfig
@@ -225,6 +233,116 @@ class DeferringMarlinExperts(MarlinExperts):
                 self.w1_scale.device, max_num_tokens * self.moe_config.experts_per_token
             )
 
+    def _try_split_routes(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        workspace13: torch.Tensor,
+        workspace2: torch.Tensor,
+    ) -> bool:
+        """Run full TP8 prefill chunks with a second tile size for short tails.
+
+        With 4096 x 6 routes over 384 experts, Marlin chooses a 64-row tile.
+        An expert receiving 65 rows then computes 128. Send remainders of
+        1..16 to a separate launch, retaining each route's original output
+        address so both GEMMs share the same activation and reduction.
+        """
+        m, k, e, hidden, n = 4096, 6, 384, 5120, 320
+        s1, s2 = self.w1_scale, self.w2_scale
+        if (
+            not self.quant_config.use_mxfp4_w4a16
+            or s1 is None
+            or s2 is None
+            or not activation.is_gated
+            or not hidden_states.is_cuda
+            or hidden_states.shape != (m, hidden)
+            or output.shape != (m, hidden)
+            or topk_ids.shape != (m, k)
+            or topk_ids.dtype not in (torch.int32, torch.int64)
+            or topk_weights.shape != (m, k)
+            or topk_weights.dtype != torch.float32
+            or w1.shape != (e, hidden // 16, 4 * n)
+            or w2.shape != (e, n // 16, 2 * hidden)
+            or w1.dtype != torch.int32
+            or w2.dtype != torch.int32
+            or s1.shape != (e, hidden // 32, 2 * n)
+            or s2.shape != (e, n // 32, hidden)
+            or s1.dtype != torch.float8_e8m0fnu
+            or s2.dtype != torch.float8_e8m0fnu
+            or workspace2.numel() < m * k * hidden
+            or workspace13.numel() < m * k * n
+        ):
+            return False
+        buffers = (hidden_states, output, workspace13, workspace2)
+        if any(x.dtype != torch.bfloat16 for x in buffers) or any(
+            x.device != hidden_states.device or not x.is_contiguous()
+            for x in (*buffers, w1, w2, s1, s2, topk_weights, topk_ids)
+        ):
+            return False
+
+        ids, labels, padded = torch.ops._C.dsv41_sm80_routes(topk_ids)
+        # Each expert has at most one short tile. Slice at the fixed
+        # capacity boundary to avoid reading either count back to the CPU.
+        schedules = (
+            (64, ids[: -16 * e], labels[:-e], padded[:1]),
+            (16, ids[-16 * e :], labels[-e:], padded[1:]),
+        )
+        workspace = get_marlin_workspace(hidden_states.device)
+        # As in MarlinExperts.apply, the caller swaps the workspaces.
+        first = _resize_cache(workspace2, (m * k, 2 * n))
+        middle = _resize_cache(workspace13, (m * k, n))
+        final = _resize_cache(workspace2, (m * k, hidden))
+
+        def gemm(
+            src: torch.Tensor,
+            dst: torch.Tensor,
+            weight: torch.Tensor,
+            bias: torch.Tensor | None,
+            scale: torch.Tensor,
+            top_k: int,
+        ) -> None:
+            for size, routes, experts, count in schedules:
+                ops.moe_wna16_marlin_gemm(
+                    src,
+                    dst,
+                    weight,
+                    bias,
+                    scale,
+                    None,
+                    None,
+                    workspace,
+                    routes,
+                    experts,
+                    count,
+                    topk_weights,
+                    moe_block_size=size,
+                    top_k=top_k,
+                    mul_topk_weights=top_k == 1,
+                    b_q_type=scalar_types.float4_e2m1f,
+                    size_m=src.size(0),
+                    size_n=dst.size(1),
+                    size_k=src.size(1),
+                    use_atomic_add=False,
+                    use_fp32_reduce=True,
+                    is_zp_float=False,
+                )
+
+        gemm(
+            self._maybe_emulate_act_quant(hidden_states), first, w1, self.w1_bias, s1, k
+        )
+        self.activation(activation, middle, first, topk_ids=topk_ids, expert_map=None)
+        gemm(middle, final, w2, self.w2_bias, s2, 1)
+        # The planner leaves skipped slots untouched. Never reduce a stale row
+        # from the shared workspace, even when a padded route is out of range.
+        valid_ids = topk_ids.masked_fill(topk_ids >= e, -1)
+        ops.moe_sum(final.view(m, k, hidden), output, valid_ids)
+        return True
+
     def apply(
         self,
         output: torch.Tensor,
@@ -246,6 +364,27 @@ class DeferringMarlinExperts(MarlinExperts):
         # The layer routes the output by the same answer, so a call it defers
         # must defer.
         if not self.moe_config.should_defer_moe_finalize(hidden_states.shape[0]):
+            if (
+                hidden_states.shape[0] == 4096
+                and use_marlin()
+                and global_num_experts in (-1, 384)
+                and expert_map is None
+                and not apply_router_weight_on_input
+                and self.post_gemm2_hook is None
+                and self._lora_context is None
+                and self._try_split_routes(
+                    output,
+                    hidden_states,
+                    w1,
+                    w2,
+                    topk_weights,
+                    topk_ids,
+                    activation,
+                    workspace13,
+                    workspace2,
+                )
+            ):
+                return None
             super().apply(
                 output,
                 hidden_states,

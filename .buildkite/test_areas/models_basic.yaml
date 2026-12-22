@@ -960,6 +960,7 @@ steps:
   device: h100
   num_devices: 1
   source_file_dependencies:
+  - csrc/deepseek_v41/
   - vllm/models/deepseek_v41/nvidia/
   - vllm/models/deepseek_v41/attention.py
   - vllm/models/deepseek_v41/common/
@@ -969,6 +970,8 @@ steps:
   commands:
   - >-
     pytest -v -s
+    tests/models/deepseek_v41/nvidia/test_sm80_prefill.py
+    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_candidate_prefill.py
     tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_gemv.py
     tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_indexer_row_shard.py
     tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_kernels.py

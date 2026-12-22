@@ -24,6 +24,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.import_utils import has_cutedsl
 
+from ..sm80_prefill import use_mhc
 from .mega_mhc import (
     can_use_mega_mhc,
     mhc_shifted_post_pre_deep_gemm,
@@ -141,6 +142,34 @@ def _split_projection(
     return supports(width)
 
 
+def _supports_post_norm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    pre: torch.Tensor,
+    norm: torch.Tensor,
+) -> bool:
+    rows = x.shape[0]
+    return (
+        AMPERE_MHC_MAX_TOKENS < rows <= 4096
+        and x.shape == (rows, 5120)
+        and residual.shape == (rows, 4, 5120)
+        and post.shape in ((rows, 4, 1), (rows, 4))
+        and comb.shape == (rows, 4, 4)
+        and pre.shape == (rows, 4)
+        and norm.shape == (5120,)
+        and x.dtype == residual.dtype == norm.dtype == torch.bfloat16
+        and post.dtype == comb.dtype == pre.dtype == torch.float32
+        and x.is_cuda
+        and all(
+            t.device == x.device and t.is_contiguous() and t.data_ptr() % 16 == 0
+            for t in (x, residual, post, comb, pre, norm)
+        )
+        and hasattr(torch.ops._C, "dsv41_sm80_mhc_post_norm")
+    )
+
+
 def _mhc_pre_split(
     residual: torch.Tensor,
     fn: torch.Tensor,
@@ -156,6 +185,7 @@ def _mhc_pre_split(
     norm_weight: torch.Tensor,
     norm_eps: float,
     capture_aux: bool = False,
+    input_aux: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """`mhc_pre_delayed_tilelang` with a norm weight on SM80 prefill: the
     projection on the split-k tensor-core kernel (mhc_projection.py), then
@@ -176,15 +206,13 @@ def _mhc_pre_split(
     comb = torch.empty(
         num_tokens, hc_mult * hc_mult, dtype=torch.float32, device=residual.device
     )
-    layer_input = torch.empty(
-        num_tokens, hidden_size, dtype=torch.bfloat16, device=residual.device
-    )
-    aux = torch.empty(
-        num_tokens if capture_aux else 0,
-        hidden_size,
-        dtype=torch.bfloat16,
-        device=residual.device,
-    )
+    if input_aux is None:
+        layer_input = residual.new_empty(
+            (num_tokens, hidden_size), dtype=torch.bfloat16
+        )
+        aux = layer_input.new_empty((num_tokens if capture_aux else 0, hidden_size))
+    else:
+        layer_input, aux = input_aux
     MHC_PRE_NORM_KERNEL(
         mixes,
         sqrsum,
@@ -209,7 +237,8 @@ def _mhc_pre_split(
         use_pre_mix_in=pre_mix is not None,
         save_pre_mix=True,
         rms_numel=x.shape[1],
-        write_aux=capture_aux,
+        write_aux=capture_aux and input_aux is None,
+        split_mode="fused" if input_aux is None else "stats",
     )
     return (
         post.unsqueeze(-1),
@@ -708,10 +737,30 @@ def mhc_shifted_post_pre(
 
     assert isinstance(x, torch.Tensor)
     if _split_projection(residual, residual.shape[1] * residual.shape[2], norm_weight):
-        # SM80 prefill: the stock post kernel, then the split-k projection
-        # and the stock epilogue.
         assert norm_weight is not None
-        residual = mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
+        input_aux = None
+        if (
+            pre_mix is not None
+            and use_mhc()
+            and _supports_post_norm(
+                x, residual, post_layer_mix, comb_res_mix, pre_mix, norm_weight
+            )
+        ):
+            # The previous pre-mix is already available. Only the next
+            # coefficients still depend on the projection.
+            residual, layer_input, aux = torch.ops._C.dsv41_sm80_mhc_post_norm(
+                x,
+                residual,
+                post_layer_mix,
+                comb_res_mix,
+                pre_mix,
+                norm_weight,
+                norm_eps,
+                capture_aux,
+            )
+            input_aux = layer_input, aux
+        else:
+            residual = mhc_post_tilelang(x, residual, post_layer_mix, comb_res_mix)
         return residual, *_mhc_pre_split(
             residual,
             fn,
@@ -727,6 +776,7 @@ def mhc_shifted_post_pre(
             norm_weight,
             norm_eps,
             capture_aux,
+            input_aux,
         )
     if can_use_mega_mhc(x, residual, pre_mix, norm_weight, capture_aux):
         assert pre_mix is not None and norm_weight is not None

@@ -129,6 +129,33 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
 
+### DeepSeek-V4.1-Flash prefill on NVIDIA A100 and A800
+
+The experimental `sm80_prefill` option selects eager prefill kernels on eight
+SM80 GPUs. It is disabled by default. To try the full set, add these options
+to a DeepSeek-V4.1-Flash server with tensor parallelism only:
+
+```bash
+--tensor-parallel-size 8 --max-num-batched-tokens 4096 \
+--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+--additional-config '{"sm80_prefill":["mqa","compact","mhc","marlin"]}'
+```
+
+Select a subset to measure each change. `mqa` reuses expanded keys across
+four queries and needs up to 288 MiB of extra temporary storage per GPU.
+`compact` scores candidate blocks directly from the paged cache at 32,768
+keys or more. It requires the default `auto` indexer top-k backend and
+2048 candidate blocks of 8 keys. If any chunk is below the threshold,
+all chunks in that step use the existing candidate scorer.
+`mhc` fuses mixing and normalization for 257–4096 rows.
+`marlin` splits short expert tails from full tiles for 4096-row MXFP4 chunks.
+Other shapes use the existing kernels. Only `compact` can run on the prefill
+rows of a mixed batch. Decode stays on the default path.
+
+These options require a build with SM80 support, no LoRA, no microbatching,
+and batch invariance disabled. Candidate ordering and floating-point reductions
+can change generated tokens. Compare workload accuracy as well as latency.
+
 ## Prefill Progress
 
 `--enable-prefill-progress` makes the engine report, per request, how much prefill work it has left, so a router can price a running request by what remains instead of by what it estimated at admission. It is off by default and requires the Rust frontend: the value travels on the request's gRPC stream, which the Python OpenAI server does not serve.
