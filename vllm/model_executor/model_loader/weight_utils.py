@@ -56,9 +56,11 @@ from vllm.model_executor.utils import copy_weight_
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import hf_api, hf_fs
+from vllm.transformers_utils.utils import parse_safetensors_file_metadata
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.file_utils import atomic_writer as atomic_writer
 from vllm.utils.import_utils import PlaceholderModule
+from vllm.utils.mem_constants import GiB_bytes
 
 try:
     from runai_model_streamer import SafetensorsStreamer
@@ -307,7 +309,9 @@ def get_quant_config(
         assert isinstance(online_args, QuantizationConfigArgs)
         # Activation-only overrides apply to pre-quantized checkpoints; without
         # a weight key, standalone online quantization would silently no-op.
-        specs = [(kind, getattr(online_args, kind)) for kind in ("linear", "moe")]
+        specs = [
+            (kind, getattr(online_args, kind)) for kind in ("linear", "moe", "lm_head")
+        ]
         specs += [(f"targets[{p}]", t) for p, t in (online_args.targets or {}).items()]
         for name, spec in specs:
             if isinstance(spec, QuantSpec) and "weight" not in spec.fields_set:
@@ -1126,7 +1130,7 @@ def safetensors_weights_iterator(
     sorted_files = sorted(hf_weights_files, key=_natural_sort_key)
 
     fs_type = _get_fs_type(sorted_files)
-    is_net_fs = fs_type in ("nfs", "nfs4", "lustre")
+    is_net_fs = fs_type in ("nfs", "nfs4", "lustre", "wekafs")
     total_bytes = _get_checkpoints_size_bytes(sorted_files)
     avail_bytes = get_available_memory()
     ram_threshold_pct = 90
@@ -1158,14 +1162,14 @@ def safetensors_weights_iterator(
         elif not is_net_fs and fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre). If you want to force "
+                "recognized network FS (NFS/Lustre/WekaFS). If you want to force "
                 "prefetching, start vLLM with --safetensors-load-strategy=prefetch.",
                 fs_name,
             )
         elif not is_net_fs and not fits_in_ram:
             logger.info_once(
                 "Auto-prefetch is disabled because the filesystem (%s) is not a "
-                "recognized network FS (NFS/Lustre) and the checkpoint size "
+                "recognized network FS (NFS/Lustre/WekaFS) and the checkpoint size "
                 "(%.2f GiB) exceeds %d%% of available RAM (%.2f GiB).",
                 fs_name,
                 total_bytes / 1024**3,
@@ -1324,6 +1328,9 @@ def runai_safetensors_weights_iterator(
             yield name, tensor if owned else tensor.clone()
 
 
+_FASTSAFETENSORS_CHUNK_BYTES = 5 * GiB_bytes
+
+
 @contextmanager
 def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None]:
     # Single-rank loading needs no collectives. Other pipeline stages do not
@@ -1344,22 +1351,12 @@ def _fastsafetensors_process_group(world_size: int) -> Generator[Any, None, None
         torch.distributed.destroy_process_group(pg)
 
 
-_ENGRAM_WEIGHT_RE = re.compile(
-    r"(?:^|\.)(?:engram\.embed\.(?:weight|scale)|"  # DeepSeek-V4.1
-    r"engram(?:_layer)?\.multi_head_embedding\."  # HY4 Flash
-    r"embedding\.weight(?:_scale_inv)?|"  # HY4 Flash
-    r"ple\.ple_embedding\.ngram_embedding\.shard_[0-9]+\.weight)$"  # Qwen4 Exp
-)
-
-
 def fastsafetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
-    *,
-    load_engram_on_cpu: bool = False,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Iterate over the weights in the model safetensor files
-    using fastsafetensor library, optionally mapping Engram tables on CPU.
+    using fastsafetensor library.
 
     Uses ParallelLoader for pipelined loading: the producer thread
     prepares metadata for the next shard while the consumer yields
@@ -1373,51 +1370,35 @@ def fastsafetensors_weights_iterator(
     device = torch.device(f"cuda:{current_platform.current_device()}")
     hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
 
-    gpu_weight_files: list[str] = hf_weights_files
-    cpu_weight_files: dict[str, list[str]] = {}
-    if load_engram_on_cpu:
-        gpu_weight_files = []
-        for path in hf_weights_files:
-            with safe_open(path, framework="pt") as metadata:
-                names = list(metadata.keys())  # noqa: SIM118
-            if any(_ENGRAM_WEIGHT_RE.search(n) for n in names):
-                # Engram tables can exceed device memory before TP sharding.
-                cpu_weight_files[path] = names
-            else:
-                gpu_weight_files.append(path)
-
     # Use nogds=True for TP > 1 to avoid cuFileDriverOpen() which
     # initializes the GDS DMA subsystem for all visible GPUs, creating
     # unwanted CUDA contexts on every device.
     nogds = world_size > 1
 
     queue_size = envs.VLLM_FASTSAFETENSORS_QUEUE_SIZE
+    # Tensors cannot be split, so a chunk must hold the largest one. Ranks must agree
+    # on the chunks they broadcast, so the size depends only on the checkpoint.
+    max_batch_bytes = max(
+        _FASTSAFETENSORS_CHUNK_BYTES,
+        *(
+            info["data_offsets"][1] - info["data_offsets"][0]
+            for path in hf_weights_files
+            for name, info in parse_safetensors_file_metadata(path).items()
+            if name != "__metadata__"
+        ),
+    )
     tqdm_enabled = enable_tqdm(use_tqdm_on_load)
 
     def _make_loader(nogds: bool) -> "ParallelLoader":
         return ParallelLoader(
             pg=pg,
-            hf_weights_files=gpu_weight_files,
+            hf_weights_files=hf_weights_files,
             queue_size=queue_size,
             use_tqdm_on_load=tqdm_enabled,
             device=str(device),
             nogds=nogds,
+            max_batch_bytes=max_batch_bytes,
         )
-
-    def _iter_cpu_weights() -> Generator[tuple[str, torch.Tensor], None, None]:
-        for path, names in tqdm(
-            cpu_weight_files.items(),
-            desc="Loading Engram/PLE safetensors shards on CPU",
-            disable=not tqdm_enabled,
-            mininterval=2,
-        ):
-            with safe_open(path, framework="pt", device="cpu") as f:
-                for name in names:
-                    yield name, f.get_tensor(name)
-
-    if not gpu_weight_files:
-        yield from _iter_cpu_weights()
-        return
 
     # GDS can fail either at construction or lazily inside the producer
     # thread during iteration (e.g. cuFileHandleRegister returning
@@ -1449,7 +1430,13 @@ def fastsafetensors_weights_iterator(
             if pl is not None:
                 pl.close()
 
-    yield from _iter_cpu_weights()
+
+_ENGRAM_WEIGHT_RE = re.compile(
+    r"(?:^|\.)(?:engram\.embed\.(?:weight|scale)|"  # DeepSeek-V4.1
+    r"engram(?:_layer)?\.multi_head_embedding\."  # HY4 Flash
+    r"embedding\.weight(?:_scale_inv)?|"  # HY4 Flash
+    r"ple\.ple_embedding\.ngram_embedding\.shard_[0-9]+\.weight)$"  # Qwen4 Exp
+)
 
 
 def instanttensor_weights_iterator(
@@ -1712,17 +1699,23 @@ def sharded_weight_loader(shard_axis: int) -> LoaderFunction:
     return loader
 
 
-def composed_weight_loader(
+def transformed_weight_loader(
     loader: LoaderFunction, fn: Callable[[torch.Tensor], torch.Tensor]
 ) -> LoaderFunction:
-    """Create a weight loader that post-processes the weights after loading"""
+    """Create a weight loader that applies `fn` to the incoming weight, then loads it.
 
-    def composed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        loader(param, loaded_weight)
-        param.data.copy_(fn(param))
-        return
+    `fn` must commute with `loader`'s sharding and keep NaN as NaN, so sparse
+    checkpoint patches keep their markers. It runs in the param's dtype and device.
+    """
+    # Sparse patches mark unchanged elements with NaN.
+    if not torch.isnan(fn(torch.full((1,), float("nan"), device="cpu"))).all():
+        raise ValueError("transformed_weight_loader: fn must keep NaN as NaN")
 
-    return composed_loader
+    def transformed_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        loaded_weight = loaded_weight.to(param.device).to(param.dtype)
+        return loader(param, fn(loaded_weight))
+
+    return transformed_loader
 
 
 # E8M0 byte 120 encodes 2**-7: with packed FP4 (|x| <= 6) or full-range FP8

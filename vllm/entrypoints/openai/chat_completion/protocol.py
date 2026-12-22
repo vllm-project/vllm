@@ -50,7 +50,7 @@ from vllm.logger import init_logger
 from vllm.logprobs import Logprob
 from vllm.outputs import WeightVersionSpan
 from vllm.renderers import (
-    ChatParams,
+    RawChatParams,
     ReasoningEffort,
     TokenizeParams,
     merge_kwargs,
@@ -662,9 +662,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
         Call after `adjust_request`, which may set `_grammar_from_parser`.
         `True` constrains from the first generated token; `None` lets the
         engine check the prompt with its own reasoning parser.
+        `include_reasoning` only filters the response, so it is not used here.
         """
-        if not self.include_reasoning:
-            return True
         if self._grammar_from_parser:
             # The Mistral grammar already includes an optional `think?`
             # rule that handles both reasoning and non-reasoning outputs.
@@ -673,14 +672,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
             return parser.is_reasoning_end(prompt_token_ids)
         return None
 
-    def build_chat_params(self) -> ChatParams:
+    def build_chat_params(self) -> RawChatParams:
         extra_kwargs: dict[str, Any] = dict(
             add_generation_prompt=self.add_generation_prompt,
             continue_final_message=self.continue_final_message,
             documents=self.documents,
         )
 
-        return ChatParams(
+        return RawChatParams(
             chat_template=self.chat_template,
             chat_template_kwargs=merge_kwargs(
                 self.chat_template_kwargs,
