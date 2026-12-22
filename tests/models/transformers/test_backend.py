@@ -1372,8 +1372,7 @@ def test_mtp_draft_for_multimodal_model(tmp_path, tp_init):
     ],
 )
 def test_tie_word_embeddings_prefers_top_level_config(model_type, tied):
-    """Both configs get the top-level `tie_word_embeddings` if it is set, else the
-    text config's."""
+    """The top-level `tie_word_embeddings` wins if set, else the text config's."""
     config = AutoConfig.for_model(model_type)
     stub = SimpleNamespace(config=config, text_config=config.get_text_config())
     Base._patch_config(stub)

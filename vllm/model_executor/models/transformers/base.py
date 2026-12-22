@@ -320,9 +320,7 @@ class Base(
         `_create_attention_instances` are used
         - Sets the dtype to the default torch dtype set by vLLM because Transformers
         uses the config dtype when creating the model
-        - Sets `tie_word_embeddings` on the top-level config, which the backend reads,
-        and on the text config, which the sequence classification weight loaders and
-        ModelOpt read. The top-level value wins, as in `VllmConfig.with_hf_config`
+        - Sets `tie_word_embeddings` on both configs, the top-level value wins
         """
         self.text_config._attn_implementation = VLLM_ATTN_IMPL
         self.config.dtype = torch.get_default_dtype()
