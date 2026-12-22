@@ -94,21 +94,17 @@ def _select_extend_tile(max_seqlen_q: int, page_size: int) -> tuple[int, int, in
 @aggregate
 class ExtendConfig:
     N_HEADS: gl.constexpr
-    N_KV_HEADS: gl.constexpr
     GROUP_SIZE: gl.constexpr
     HEAD_DIM: gl.constexpr
     SM_SCALE: gl.constexpr
     BLOCK_M: gl.constexpr
     BLOCK_N: gl.constexpr
-    NUM_WARPS: gl.constexpr
     PAGE_SIZE: gl.constexpr
     PAGE_TABLE_STRIDE: gl.constexpr
-    IS_CAUSAL: gl.constexpr
     HAS_LSE: gl.constexpr
     WINDOW_LEFT: gl.constexpr
     REL_EXTENT: gl.constexpr
     REL_BIAS_QK_SCALE: gl.constexpr
-    IS_FP8: gl.constexpr
     q_strides: InputStrides
     rel_strides: InputStrides
     k_strides: PagedKVStrides
@@ -136,7 +132,6 @@ class ExtendConfig:
         NUM_WARPS,
         PAGE_SIZE,
         PAGE_TABLE_STRIDE,
-        IS_CAUSAL,
         HAS_LSE,
         WINDOW_LEFT,
         REL_EXTENT,
@@ -186,21 +181,17 @@ class ExtendConfig:
         )
 
         self.N_HEADS = gl.constexpr(N_HEADS)
-        self.N_KV_HEADS = gl.constexpr(N_KV_HEADS)
         self.GROUP_SIZE = gl.constexpr(N_HEADS // N_KV_HEADS)
         self.HEAD_DIM = gl.constexpr(HEAD_DIM)
         self.SM_SCALE = gl.constexpr(SM_SCALE)
         self.BLOCK_M = gl.constexpr(BLOCK_M)
         self.BLOCK_N = gl.constexpr(BLOCK_N)
-        self.NUM_WARPS = gl.constexpr(NUM_WARPS)
         self.PAGE_SIZE = gl.constexpr(PAGE_SIZE)
         self.PAGE_TABLE_STRIDE = gl.constexpr(PAGE_TABLE_STRIDE)
-        self.IS_CAUSAL = gl.constexpr(IS_CAUSAL)
         self.HAS_LSE = gl.constexpr(HAS_LSE)
         self.WINDOW_LEFT = gl.constexpr(WINDOW_LEFT)
         self.REL_EXTENT = gl.constexpr(REL_EXTENT)
         self.REL_BIAS_QK_SCALE = gl.constexpr(REL_BIAS_QK_SCALE)
-        self.IS_FP8 = gl.constexpr(IS_FP8)
         self.q_strides = q_strides
         self.rel_strides = rel_strides
         self.k_strides = k_strides
@@ -553,7 +544,6 @@ def _rel_mha_extend_fp16(
         NUM_WARPS,
         PAGE_SIZE,
         PAGE_TABLE_STRIDE,
-        IS_CAUSAL,
         HAS_LSE,
         WINDOW_LEFT,
         REL_EXTENT,

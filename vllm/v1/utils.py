@@ -3,7 +3,11 @@
 import argparse
 import contextlib
 import json
+import math
 import multiprocessing
+import os
+import signal
+import sys
 import threading
 import time
 import weakref
@@ -15,7 +19,6 @@ from multiprocessing.queues import Queue
 from typing import (
     TYPE_CHECKING,
     Any,
-    Generic,
     TypeVar,
     Union,
     overload,
@@ -44,7 +47,7 @@ logger = init_logger(__name__)
 T = TypeVar("T")
 
 
-class ConstantList(Generic[T], Sequence):
+class ConstantList(Sequence[T]):
     def __init__(self, x: list[T]) -> None:
         self._x = x
 
@@ -268,12 +271,157 @@ class APIServerProcessManager:
             listeners,
         )
 
+    def start_draining(self) -> None:
+        """Tell the live API servers that the engines will drain (SIGUSR1)."""
+        for proc in self.processes:
+            if proc.pid is not None and proc.is_alive():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(proc.pid, signal.SIGUSR1)
+
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown API server processes with configurable timeout"""
         if self._finalizer.detach() is not None:
             _shutdown_processes_and_cleanup_listeners(
                 self.processes, self._listeners, timeout=timeout
             )
+
+
+# Rust frontend arguments that Python reads only from environment variables,
+# or, for `api_key` and `max_tokenize_tokens`, from the environment when the
+# CLI flag is not given. `vllm.envs` resolves them and --args-json carries the
+# result, so the Rust frontend reads no environment on that path.
+_RUST_FRONTEND_ENV_ARGS = {
+    "api_key": "VLLM_API_KEY",
+    "max_tokenize_tokens": "VLLM_MAX_TOKENIZE_TOKENS",
+    "log_stats_interval": "VLLM_LOG_STATS_INTERVAL",
+    "disable_request_id_randomization": "VLLM_DISABLE_REQUEST_ID_RANDOMIZATION",
+    "http_max_request_body_size": "VLLM_HTTP_MAX_REQUEST_BODY_SIZE",
+    "server_dev_mode": "VLLM_SERVER_DEV_MODE",
+    "allow_runtime_lora_updating": "VLLM_ALLOW_RUNTIME_LORA_UPDATING",
+    "max_n_sequences": "VLLM_MAX_N_SEQUENCES",
+    "max_completion_prompts": "VLLM_MAX_COMPLETION_PROMPTS",
+    "enable_cohere_api": "VLLM_ENABLE_COHERE_API",
+    "enable_responses_api_store": "VLLM_ENABLE_RESPONSES_API_STORE",
+    "use_modelscope": "VLLM_USE_MODELSCOPE",
+    "enforce_strict_tool_calling": "VLLM_ENFORCE_STRICT_TOOL_CALLING",
+    "request_body_log_level": "VLLM_REQUEST_BODY_LOG_LEVEL",
+    "lora_resolver_cache_dir": "VLLM_LORA_RESOLVER_CACHE_DIR",
+    "lora_resolver_hf_repo_list": "VLLM_LORA_RESOLVER_HF_REPO_LIST",
+    "media_cache": "VLLM_MEDIA_CACHE",
+    "media_fetch_max_retries": "VLLM_MEDIA_FETCH_MAX_RETRIES",
+    "media_url_allow_redirects": "VLLM_MEDIA_URL_ALLOW_REDIRECTS",
+    "max_image_pixels": "VLLM_MAX_IMAGE_PIXELS",
+    "max_audio_decode_duration_s": "VLLM_MAX_AUDIO_DECODE_DURATION_S",
+    "max_audio_decode_bytes": "VLLM_MAX_AUDIO_DECODE_BYTES",
+    "video_loader_backend": "VLLM_VIDEO_LOADER_BACKEND",
+    "media_connector": "VLLM_MEDIA_CONNECTOR",
+    "max_media_preprocessing_bytes": "VLLM_MAX_MEDIA_PREPROCESSING_BYTES",
+    "engine_ready_timeout_secs": "VLLM_ENGINE_READY_TIMEOUT_S",
+}
+
+
+def _decisions_read_strategy(model_config: "ModelConfig | None") -> str | None:
+    """The class name of the Decisions API read strategy Python serves this
+    model with, or None where Python answers 501.
+
+    The Rust frontend refuses to start with a strategy it does not implement,
+    so which ones it implements is known to Rust alone.
+    """
+    if model_config is None:
+        return None
+    from vllm.entrypoints.openai.decisions.strategies import (
+        READ_STRATEGIES,
+        select_read_strategy,
+    )
+
+    strategy = READ_STRATEGIES.get(getattr(model_config, "architecture", ""))
+    if strategy is None:
+        return None
+    # The engine reports its supported tasks only once it runs. The runner
+    # type tells whether the model generates; a pooling architecture in the
+    # table pools for its strategy's task.
+    generates = getattr(model_config, "runner_type", None) == "generate"
+    tasks = (strategy.task,) if generates == (strategy.task == "generate") else ()
+    try:
+        strategy = select_read_strategy(model_config, tasks)
+    except ValueError:
+        return None
+    return strategy.__name__
+
+
+def rust_frontend_args(
+    args: argparse.Namespace, model_config: "ModelConfig | None"
+) -> dict[str, Any]:
+    """The `--args-json` object for `vllm-rs frontend`: the non-default
+    arguments and the settings Python resolves for it."""
+    from vllm.entrypoints.common.cli_args import (
+        resolve_keep_alive_on_engine_death,
+        resolve_skip_model_name_validation,
+    )
+    from vllm.entrypoints.common.startup import jsonify_non_default_args
+
+    args_dict = jsonify_non_default_args(
+        args,
+        exclude={
+            "api_server_count",
+            # Python passes the bootstrapped engine range explicitly.
+            "data_parallel_rank",
+            "data_parallel_external_lb",
+            "data_parallel_hybrid_lb",
+        },
+    )
+
+    # `model_tag` is the positional `vllm serve` model argument. When the
+    # model is supplied only through `--config`, argparse populates `model`
+    # while leaving `model_tag` unset. The Rust frontend requires
+    # `model_tag` in its JSON bootstrap payload, so use the resolved model
+    # as a fallback.
+    model_tag = getattr(args, "model_tag", None) or getattr(args, "model", None)
+    if model_tag is not None:
+        args_dict["model_tag"] = model_tag
+
+    if (strategy := _decisions_read_strategy(model_config)) is not None:
+        args_dict["decisions_read_strategy"] = strategy
+
+    # Python always uses native Harmony parsing for GPT-OSS.
+    hf_config = getattr(model_config, "hf_config", None)
+    if getattr(hf_config, "model_type", None) == "gpt_oss":
+        args_dict.setdefault("tool_call_parser", "openai")
+        args_dict.setdefault("reasoning_parser", "openai_gptoss")
+
+    # Object storage models (s3://, gs://, az://) have their config and
+    # tokenizer pulled into a local directory, which the Rust frontend can
+    # read; it can't read the object storage URI. Keep serving the URI as
+    # the model name, like the Python frontend.
+    if model_config is not None and model_config.model_weights:
+        args_dict["model_tag"] = model_config.model
+        args_dict.setdefault("served_model_name", [model_config.served_model_name])
+
+    # The Rust `frontend` subcommand parses --args-json via serde_json,
+    # which bypasses clap and therefore ignores any `#[arg(env = ...)]`
+    # declarations on SharedRuntimeArgs fields. Forward the env-driven
+    # value explicitly so VLLM_HTTP_TIMEOUT_KEEP_ALIVE behaves the same on
+    # both Python and Rust frontends.
+    args_dict["http_timeout_keep_alive"] = envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE
+    if resolve_skip_model_name_validation(args.skip_model_name_validation):
+        args_dict["skip_model_name_validation"] = True
+    if resolve_keep_alive_on_engine_death(args.keep_alive_on_engine_death):
+        args_dict["keep_alive_on_engine_death"] = True
+    for key, name in _RUST_FRONTEND_ENV_ARGS.items():
+        if key in args_dict or not envs.is_set(name):
+            continue
+        value = getattr(envs, name)
+        # An unset value is left out. Every other value is passed as is,
+        # off values included: the Rust frontend's argument types decide
+        # which values it implements.
+        if value is None or value == "":
+            continue
+        # JSON has no infinity; Rust reads a too long interval as never.
+        if value == math.inf:
+            value = sys.float_info.max
+        args_dict[key] = value
+
+    return args_dict
 
 
 class RustFrontendProcessManager:
@@ -331,53 +479,18 @@ class RustFrontendProcessManager:
             inherited_fds.append(grpc_fd)
         if stats_update_address is not None:
             cmd.extend(["--coordinator-address", stats_update_address])
-        from vllm.entrypoints.common.startup import jsonify_non_default_args
-
-        args_dict = jsonify_non_default_args(
-            args,
-            exclude={
-                "api_server_count",
-                # Python passes the bootstrapped engine range explicitly.
-                "data_parallel_rank",
-                "data_parallel_external_lb",
-                "data_parallel_hybrid_lb",
-            },
-        )
-
-        # `model_tag` is the positional `vllm serve` model argument. When the
-        # model is supplied only through `--config`, argparse populates `model`
-        # while leaving `model_tag` unset. The Rust frontend requires
-        # `model_tag` in its JSON bootstrap payload, so use the resolved model
-        # as a fallback.
-        model_tag = getattr(args, "model_tag", None) or getattr(args, "model", None)
-        if model_tag is not None:
-            args_dict["model_tag"] = model_tag
-
-        # Object storage models (s3://, gs://, az://) have their config and
-        # tokenizer pulled into a local directory, which the Rust frontend can
-        # read; it can't read the object storage URI. Keep serving the URI as
-        # the model name, like the Python frontend.
-        if model_config is not None and model_config.model_weights:
-            args_dict["model_tag"] = model_config.model
-            args_dict.setdefault("served_model_name", [model_config.served_model_name])
-
-        # The Rust `frontend` subcommand parses --args-json via serde_json,
-        # which bypasses clap and therefore ignores any `#[arg(env = ...)]`
-        # declarations on SharedRuntimeArgs fields. Forward the env-driven
-        # values explicitly so VLLM_ENGINE_READY_TIMEOUT_S and
-        # VLLM_HTTP_TIMEOUT_KEEP_ALIVE behave the same on both Python and Rust
-        # frontends.
-        args_dict["engine_ready_timeout_secs"] = envs.VLLM_ENGINE_READY_TIMEOUT_S
-        args_dict["http_timeout_keep_alive"] = envs.VLLM_HTTP_TIMEOUT_KEEP_ALIVE
-
         # `--log-level` and `--logging-config` default to
         # argparse.SUPPRESS, so get_non_default_args() never sees them;
         # cli/main.py has already merged them into `args.logging_config`.
+        # Logging is process-level, so it goes on the command line rather than
+        # in `--args-json`: the Rust frontend logs with it while it reads the
+        # frontend arguments.
         if logging_config := getattr(args, "logging_config", None):
-            args_dict["logging_config"] = {
+            rust_logging_config = {
                 "log_level": logging_config.log_level,
                 "formatter": logging_config.formatter,
             }
+            cmd.extend(["--logging-config", json.dumps(rust_logging_config)])
             if (
                 not logging_config.configure_logging
                 or logging_config.pylogging_config_file
@@ -387,6 +500,7 @@ class RustFrontendProcessManager:
                     "Python logging only, not to the Rust frontend's logs."
                 )
 
+        args_dict = rust_frontend_args(args, model_config)
         args_json = json.dumps(args_dict, sort_keys=True)
         cmd.extend(["--args-json", args_json])
 
@@ -554,6 +668,9 @@ def run_api_server_worker_proc(
     # Set process title and process-specific log metadata.
     set_process_title("APIServer", str(server_index))
     decorate_logs()
+
+    # Ignore the launcher's drain signal until serve_http handles it.
+    signal.signal(signal.SIGUSR1, signal.SIG_IGN)
 
     uvloop.run(
         run_server_worker(listen_address, sock, args, client_config, **uvicorn_kwargs)
@@ -730,9 +847,7 @@ def report_usage_stats(
     )
 
     # CompilationMode is an IntEnum; report the name for readability in dashboards.
-    compilation_mode = (
-        compilation_config.mode.name if compilation_config.mode is not None else None
-    )
+    compilation_mode = compilation_config.mode.name
 
     # Speculative decoding fields default to None when spec decode is disabled.
     spec_decode_method = (

@@ -521,8 +521,8 @@ class TestMultiModalDataParserChannelNormalization:
         assert len(audio_item) == 16000
         np.testing.assert_array_equal(audio_item, mono_audio)
 
-    def test_parser_with_target_channels_2(self):
-        """Parser should reduce 6-channel to 2-channel when target_channels=2."""
+    def test_parser_rejects_reduction_to_target_channels_2(self):
+        """Reducing 6 channels to 2 must raise instead of silently slicing."""
         from vllm.multimodal.parse import MultiModalDataParser
 
         # Create parser with stereo target
@@ -534,14 +534,8 @@ class TestMultiModalDataParserChannelNormalization:
         # Create 6-channel audio (5.1 surround)
         surround_audio = np.random.randn(6, 1000).astype(np.float32)
 
-        # Parse audio data
-        result = parser._parse_audio_data((surround_audio, 16000))
-
-        # Check that result is stereo (2 channels)
-        assert result is not None
-        audio_item = result.get(0)
-        assert audio_item.ndim == 2
-        assert audio_item.shape[0] == 2  # 2 channels
+        with pytest.raises(ValueError, match="Cannot reduce 6 channels to 2"):
+            parser._parse_audio_data((surround_audio, 16000))
 
 
 # ============================================================
@@ -968,6 +962,40 @@ class TestAudioChunking:
 
         # Must return start_idx (the safe fallback), not 0
         assert split_idx == start_idx
+
+    @pytest.mark.parametrize("seed", range(4))
+    def test_find_split_point_matches_window_loop(self, seed):
+        """find_split_point picks the same window as the per-window loop it
+        replaced: the first one with the lowest RMS energy, skipping NaN."""
+        from vllm.multimodal.audio import find_split_point
+
+        def loop_find_split_point(wav, start_idx, end_idx, min_energy_window):
+            segment = wav[start_idx:end_idx]
+            min_energy = math.inf
+            quietest_idx = start_idx
+            for i in range(0, len(segment) - min_energy_window, min_energy_window):
+                window = segment[i : i + min_energy_window]
+                energy = (window**2).mean() ** 0.5
+                if not math.isnan(energy) and energy < min_energy:
+                    quietest_idx = i + start_idx
+                    min_energy = energy
+            return quietest_idx
+
+        rng = np.random.default_rng(seed)
+        wav = rng.standard_normal(96000).astype(np.float32)
+        wav *= rng.uniform(0.01, 1.0, size=120).astype(np.float32).repeat(800)
+        wav[8000:9600] = wav[24000:25600] = 0.0  # equal quietest windows
+        wav[rng.integers(0, wav.size, size=3)] = np.nan
+        for start, end, window in [
+            (0, wav.size, 1600),
+            (100, 80000, 1600),
+            (5, 1605, 1600),  # no full window before the end: start_idx
+            (5, 1606, 1600),
+            (1000, 50000, 160),
+        ]:
+            assert find_split_point(wav, start, end, window) == (
+                loop_find_split_point(wav, start, end, window)
+            )
 
     def test_split_audio_nan_input_terminates(self):
         """split_audio must terminate on all-NaN audio (no infinite loop)."""
