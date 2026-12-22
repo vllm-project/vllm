@@ -35,6 +35,7 @@ For two-tower vision encoders (e.g., DeepSeek-OCR's SAM + CLIP with dynamic tili
 | `LlavaNextForConditionalGeneration` | `LLaVA-NeXT` | ✅︎ | ❌︎ | ❌︎ |
 | `LlavaOnevisionForConditionalGeneration` | `LLaVA-OneVision` | ✅︎ | ✅︎ | ❌︎ |
 | `Mistral3ForConditionalGeneration` | `Mistral 3` | ✅︎ | ❌︎ | ❌︎ |
+| `Moondream3ForCausalLM` | `Moondream3` | ✅︎ | ❌︎ | ❌︎ |
 | `NemotronParseForConditionalGeneration` | `Nemotron-Parse` | ✅︎ | ❌︎ | ❌︎ |
 | `PaddleOCRVLForConditionalGeneration` | `PaddleOCR-VL` | ✅︎ | ❌︎ | ❌︎ |
 | `Phi4ForCausalLMV` | `Phi-4-reasoning-vision` | ✅︎ | ❌︎ | ❌︎ |
@@ -70,6 +71,10 @@ Audio frontend optimizations also apply when encoder graphs are disabled.
 ### LLaVA-OneVision capture limits
 
 LLaVA-OneVision declares each vision tile as a fixed-size item on its encoder path. The manager captures integer tile counts using the path's minimum token budget. For the usual 729-token tiles, the default `encoder_cudagraph_max_token_budget` of 5120 covers up to seven image tiles or video frames per batch. Larger any-resolution images and videos with more than seven frames use the eager encoder path. Increase `encoder_cudagraph_max_token_budget` or supply `encoder_cudagraph_token_budgets` to capture larger groups within the model and frame limits. For example, a maximum budget of 8192 covers up to eleven 729-token tiles or frames.
+
+### Moondream3 capture limits
+
+Moondream3 declares each image as one item whose encoder token count is `num_crops * (crop_size / enc_patch_size)^2` — 729 patch features per 378x378 crop. The graph covers only the vision encoder over the flattened crop buffer; crop reconstruction, pooling, projection and the BOS embedding (which produce the fixed 730-token image prefix) are applied outside the graph because they depend on per-image tiling metadata. Budgeting by crop features keeps the captured buffer proportional to the work done at replay. Batches whose encoder token count exceeds the largest captured budget fall back to the eager encoder path.
 
 ## Motivation
 
