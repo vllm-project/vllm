@@ -343,13 +343,15 @@ def test_load_completion(sync: bool):
     assert meta.transfer_stats.store.is_empty()
 
 
-def _kv_cache_config(num_groups: int) -> KVCacheConfig:
+def _kv_cache_config(num_groups: int, manager_cls=None) -> KVCacheConfig:
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
+    if manager_cls is None:
+        manager_cls = FullAttentionManager
     groups = []
     for _ in range(num_groups):
         group = MagicMock()
-        group.manager_cls = FullAttentionManager
+        group.manager_cls = manager_cls
         groups.append(group)
     return KVCacheConfig(
         num_blocks=0,
@@ -483,8 +485,25 @@ def test_fatal_load_is_terminal():
         worker.get_finished(set())
 
 
-def test_async_load_failure_with_multiple_groups_uses_failed_recving():
-    worker, _ = _make_worker(_kv_cache_config(2))
+@pytest.mark.parametrize(
+    "num_groups,manager_name",
+    [
+        (2, "FullAttentionManager"),
+        (1, "MambaManager"),
+        (1, "ChunkedLocalAttentionManager"),
+        (1, "RSWAManager"),
+        (1, "SlidingWindowManager"),
+    ],
+)
+def test_async_load_failure_without_block_recovery_uses_failed_recving(
+    num_groups: int, manager_name: str
+):
+    """Layouts that cannot rewind report the request, not the failed blocks."""
+    from vllm.v1.core import single_type_kv_cache_manager as managers
+
+    worker, _ = _make_worker(
+        _kv_cache_config(num_groups, getattr(managers, manager_name))
+    )
     worker.start_kv_transfers(_load_metadata(20))
     worker.worker.get_finished.return_value = _failed(20)
 
