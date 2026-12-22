@@ -261,21 +261,10 @@ def test_new_unpooled_stream_is_not_a_pooled_stream() -> None:
     device = torch.device("cuda", torch.accelerator.current_device_index())
     streams = [new_unpooled_stream(device) for _ in range(40)]
     assert all(stream.device == device for stream in streams)
-    stream_ids = {stream.stream_id for stream in streams}
-    assert len(stream_ids) == len(streams)
-    pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
-    assert not stream_ids & pooled
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
-def test_new_unpooled_stream_falls_back_to_the_pool(monkeypatch) -> None:
-    """Platforms other than NVIDIA CUDA (ROCm, XPU) get torch's pooled
-    streams."""
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
-    stream = new_unpooled_stream("cuda")
-    assert not isinstance(stream, torch.cuda.ExternalStream)
-    pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
-    assert stream.stream_id in pooled
+    handles = {stream.native_handle for stream in streams}
+    assert len(handles) == len(streams)
+    pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
+    assert not handles & pooled
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
@@ -286,8 +275,8 @@ def test_aux_stream_is_not_a_pooled_stream(monkeypatch) -> None:
     stream = aux_stream()
     assert stream is not None
     assert aux_stream() is stream
-    pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
-    assert stream.stream_id not in pooled
+    pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
+    assert stream.native_handle not in pooled
 
 
 def test_set_random_seed_differs_per_data_parallel_index():

@@ -377,7 +377,7 @@ side stream cannot be the stream of the forward pass or of another index group;
 other platforms get `torch.Stream`. Ordinary events, current-stream queries, and
 synchronization use `torch.Event` and `torch.accelerator` directly. The backend
 provides IPC event creation/import/export only for shared host pools.
-Without HiSparse, sparse attention keeps its normal stream and event path.
+Without HiSparse, sparse attention keeps its normal event path.
 ROCm selects `ROCmHiSparseBackend` (gfx950 only) through
 `ROCM_AITER_MLA_SPARSE`, for bfloat16 models with the 512 + 64 MLA head layout,
 `auto`/`bfloat16`/`fp8` KV caches (not `fp8_ds_mla`) and no attention sinks.

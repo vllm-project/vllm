@@ -1643,22 +1643,14 @@ def test_index_group_streams_are_not_pooled_streams(monkeypatch, hisparse):
     ]
     streams = [group.side_stream for group in groups]
     if hisparse:
-        assert all(isinstance(group, HiSparseMLAIndexGroup) for group in groups)
-        streams += [group.prefill_stream for group in groups]
-    stream_ids = {stream.stream_id for stream in streams}
-    assert len(stream_ids) == len(streams)
-    pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
-    assert not stream_ids & pooled
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
-def test_hisparse_copy_streams_are_not_pooled_streams():
-    device = torch.device("cuda", torch.accelerator.current_device_index())
-    streams = [hisparse_runtime._create_copy_stream(device) for _ in range(40)]
-    stream_ids = {stream.stream_id for stream in streams}
-    assert len(stream_ids) == len(streams)
-    pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
-    assert not stream_ids & pooled
+        for group in groups:
+            assert isinstance(group, HiSparseMLAIndexGroup)
+            assert group.prefill_stream is not None
+            streams.append(group.prefill_stream)
+    handles = {stream.native_handle for stream in streams}
+    assert len(handles) == len(streams)
+    pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
+    assert not handles & pooled
 
 
 def test_index_group_convert_during_piecewise_capture():

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import array
 import contextlib
+import functools
 import os
 import random
 import sys
@@ -844,24 +845,20 @@ def current_stream() -> torch.cuda.Stream:
 _CUDA_STREAM_NON_BLOCKING = 0x01
 
 
+@functools.cache
+def _cuda_rt_library():
+    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+
+    return CudaRTLibrary()
+
+
 def new_unpooled_stream(
     device: torch.device | str | int | None = None,
 ) -> torch.Stream:
-    """Create a stream that no other `torch.Stream()` call can return.
-
-    `torch.Stream()` and `torch.cuda.Stream()` take streams round-robin from a
-    fixed per-device pool of 32 streams. A component that creates many streams
-    (one per layer group, for example) can then get the stream that already
-    runs the forward pass or another side stream. Work on the two "independent"
-    streams then runs in submission order, and CUDA graph capture records that
-    order as a dependency. On NVIDIA GPUs this creates the stream outside the
-    pool; other platforms get `torch.Stream(device=device)`. ROCm (HIP) and XPU
-    streams also come from 32-stream pools, so callers there can still share a
-    stream.
-
-    Each call creates a new stream, and the stream is never destroyed: create
-    them once per process (at model or connector initialization).
-    """
+    """Create a stream that no `torch.Stream()` call can return: on NVIDIA GPUs
+    it is created outside torch's 32-stream pool; other platforms get
+    `torch.Stream(device=device)`. The stream is never destroyed, so create it
+    once per process."""
     from vllm.platforms import current_platform
 
     if device is None:
@@ -870,17 +867,9 @@ def new_unpooled_stream(
         device = torch.device(device)
     if not current_platform.is_cuda() or device.type != "cuda":
         return torch.Stream(device=device)
-
-    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
-
-    index = (
-        torch.accelerator.current_device_index()
-        if device.index is None
-        else device.index
-    )
-    with torch.accelerator.device_index(index):
-        handle = CudaRTLibrary().cudaStreamCreateWithFlags(_CUDA_STREAM_NON_BLOCKING)
-    return torch.cuda.ExternalStream(handle, device=torch.device("cuda", index))
+    with torch.accelerator.device_index(device.index):
+        handle = _cuda_rt_library().cudaStreamCreateWithFlags(_CUDA_STREAM_NON_BLOCKING)
+    return torch.cuda.ExternalStream(handle, device=device)
 
 
 # Global auxiliary stream for running operations in background streams.
@@ -893,13 +882,9 @@ _aux_stream: torch.cuda.Stream | None = None
 
 
 def aux_stream() -> torch.cuda.Stream | None:
-    """Ensures aux_stream is initialized only once.
-
-    On NVIDIA GPUs the stream comes from `new_unpooled_stream()`: the
-    `graph_capture()` stream comes from torch's pool, and if it were the aux
-    stream, work forked to the aux stream would run serialized on the capture
-    stream.
-    """
+    """Ensures aux_stream is initialized only once. On NVIDIA GPUs it is created
+    with `new_unpooled_stream()`, outside torch's stream pool; on other platforms
+    it behaves the same as `torch.Stream`."""
     global _aux_stream
 
     from vllm.platforms import current_platform

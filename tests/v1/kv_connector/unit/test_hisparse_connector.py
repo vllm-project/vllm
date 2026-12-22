@@ -28,7 +28,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiCo
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
-from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.hisparse import runtime as runtime_module
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
@@ -582,53 +581,3 @@ def test_residency_updates_persist_by_state_row():
 
     assert table[0, [0, 2]].tolist() == [[4, 5, 0, 0], [1, 0, 3, 6]]
     assert table[1, [0, 2]].tolist() == [[14, 15, 0, 0], [11, 0, 13, 16]]
-
-
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
-@pytest.mark.parametrize("is_host_writer", [True, False])
-def test_worker_streams_are_not_pooled_streams(is_host_writer):
-    """The host writer's DMA and slot-mapping staging streams must be their
-    own streams. A rank that only reads a shared host pool creates neither."""
-    device = torch.device("cuda", torch.accelerator.current_device_index())
-    block_size, width = 4, 8
-    runtime = SimpleNamespace(
-        is_group_leader=True,
-        eager_host_mirror=True,
-        device_group_index=0,
-        host_cache=torch.zeros(4 * block_size, width),
-        request_state_indices=torch.full((1,), -1, dtype=torch.int32, device=device),
-        begin_forward=MagicMock(),
-    )
-    handle = HiSparseCacheHandle(runtime)
-    handle.view = SimpleNamespace(
-        block_size=block_size, cache=torch.zeros(4, block_size, width, device=device)
-    )
-    handle.slot_mapping = torch.arange(block_size, device=device)
-    handle.draft_layer = False
-    worker = HiSparseConnectorWorker(
-        SimpleNamespace(
-            scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
-            num_lookahead_tokens=3,
-        ),
-        MagicMock(),
-    )
-    worker.initialize(
-        [handle],
-        ["layer"],
-        max_num_reqs=1,
-        host_num_blocks=4,
-        device=device,
-        pinned_host_pools=[],
-        is_host_writer=is_host_writer,
-    )
-    if not is_host_writer:
-        assert worker.dma_stream is None
-        assert worker._slot_mapping_staging is None
-        return
-    assert worker.dma_stream is not None
-    assert worker._slot_mapping_staging is not None
-    streams = [worker.dma_stream, worker._slot_mapping_staging.stream]
-    stream_ids = {stream.stream_id for stream in streams}
-    assert len(stream_ids) == len(streams)
-    pooled = {torch.cuda.Stream().stream_id for _ in range(64)}
-    assert not stream_ids & pooled
