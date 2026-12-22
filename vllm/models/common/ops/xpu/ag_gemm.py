@@ -38,6 +38,8 @@ def _can_import_peer_memory() -> bool:
     from vllm.distributed import get_tp_group
 
     tp_group = get_tp_group()
+    if tp_group.world_size < 2:
+        return False
     reason = "a peer rank failed"
     try:
         tensor = symm.empty(1 << 10, dtype=torch.bfloat16, device=tp_group.device)
@@ -46,9 +48,9 @@ def _can_import_peer_memory() -> bool:
     except RuntimeError as e:
         reason, ok = str(e), 0
     # Every rank must take the same path: the fused ops are collective.
-    flag = torch.tensor([ok], device=tp_group.device)
+    flag = torch.tensor([ok], device="cpu")
     torch.distributed.all_reduce(
-        flag, op=torch.distributed.ReduceOp.MIN, group=tp_group.device_group
+        flag, op=torch.distributed.ReduceOp.MIN, group=tp_group.cpu_group
     )
     if flag.item():
         return True
@@ -129,8 +131,6 @@ class BF16AgGemm(AgGemm):
         ok, reason = super().can_implement(linear)
         if not ok:
             return False, reason
-        if not _has_fused_all_gather_matmul():
-            return False, "fused_all_gather_matmul op is not registered"
         if type(linear.quant_method) is not UnquantizedLinearMethod:
             return False, "requires an unquantized linear"
         return True, ""
@@ -141,6 +141,7 @@ class BF16AgGemm(AgGemm):
             x.shape[0] >= _FUSED_AG_MATMUL_MIN_TOKENS_PER_RANK
             and x.dtype == weight.dtype == torch.bfloat16
             and weight.ndim == 2
+            and _has_fused_all_gather_matmul()
         )
 
     def _fused(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
