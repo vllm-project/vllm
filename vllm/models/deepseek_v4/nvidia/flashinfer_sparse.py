@@ -97,7 +97,7 @@ def pad_to_supported_q_heads(num_heads: int) -> int:
         if num_heads <= supported:
             return supported
     raise ValueError(
-        f"DeepseekV4 FlashInfer MLA Sparse does not support {num_heads} heads "
+        f"FlashInfer MLA Sparse does not support {num_heads} heads "
         "(sparse MLA kernel requires h_q in {8, 16, 32, 64, 128})."
     )
 

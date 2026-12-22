@@ -68,8 +68,7 @@ def _layer_type_for(compress_ratio: int) -> str:
     if compress_ratio == 128:
         return _LAYER_TYPE_C128A
     raise ValueError(
-        f"Unsupported DeepseekV4 compress_ratio={compress_ratio}; "
-        "expected 1, 2, 4, or 128."
+        f"Unsupported compress_ratio={compress_ratio}; expected 1, 2, 4, or 128."
     )
 
 
