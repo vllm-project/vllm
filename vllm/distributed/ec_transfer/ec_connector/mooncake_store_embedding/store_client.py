@@ -147,6 +147,28 @@ def create_mooncake_embedding_store_client(
     return client
 
 
+def create_mooncake_embedding_lookup_client():
+    """Scheduler metadata client, adapted from the former prefetch client."""
+    from mooncake.store import MooncakeDistributedStore
+
+    config = MooncakeStoreConfig.load_from_config()
+    store = MooncakeDistributedStore()
+    result = store.setup(
+        get_ip(),
+        config.metadata_server,
+        0,
+        0,
+        "tcp",
+        "",
+        config.master_server_address,
+        tenant_id=config.tenant_id,
+    )
+    if result != 0:
+        store.close()
+        raise EmbeddingStoreOperationError("Initialize Scheduler lookup client failed")
+    return MooncakeEmbeddingStoreClient(store)
+
+
 class EmbeddingStoreError(RuntimeError):
     """A Store failure that must propagate to the worker."""
 

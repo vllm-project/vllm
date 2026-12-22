@@ -231,6 +231,16 @@ def store_admission_scheduler(monkeypatch, request):
     from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 
     monkeypatch.setattr(scheduler, "ensure_mooncake_available", lambda: None)
+
+    class ExistingStore(MemoryStore):
+        def batch_is_exist(self, keys):
+            return [1] * len(keys)
+
+    monkeypatch.setattr(
+        scheduler,
+        "create_mooncake_embedding_lookup_client",
+        lambda: store_client.MooncakeEmbeddingStoreClient(ExistingStore()),
+    )
     config = create_ec_vllm_config(
         ec_role="ec_producer", dtype=torch.float32, encoder_output_widths={"image": 2}
     )
@@ -357,77 +367,110 @@ def test_demand_read_preserves_reservations_until_completion(
             client.close()
 
 
-@pytest.mark.parametrize("outcome", ["hit", "miss", "evicted", "lookup-error"])
-def test_demand_lookup_is_synchronous_and_skips_missing_get(
-    store_admission_scheduler, outcome
-):
-    """Lookup miss refunds in this feedback step without allocating a GET slab."""
-    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (  # noqa: E501
-        StoreLoadWorker,
+@pytest.mark.parametrize("outcome", ["hit", "miss", "mixed", "error", "evicted"])
+def test_scheduler_lookup_selects_get_or_local_encode(monkeypatch, outcome):
+    """Miss reaches local allocation immediately; only hits reserve restoration."""
+    from vllm.distributed.ec_transfer.ec_connector.mooncake import scheduler as sched
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
+        loading,
     )
+    from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (  # noqa: E501
+        build_embedding_namespace,
+    )
+    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
     from vllm.v1.outputs import ECConnectorOutput
 
     class LookupStore(MemoryStore):
         def __init__(self):
             super().__init__()
-            self.lookup_threads = []
+            self.queries = []
 
         def batch_is_exist(self, keys):
-            self.lookup_threads.append(threading.get_ident())
-            if outcome == "lookup-error":
-                raise OSError("lookup unavailable")
-            states = super().batch_is_exist(keys)
+            self.queries.append((threading.get_ident(), list(keys)))
+            if outcome == "error":
+                raise OSError("lookup failed")
+            results = super().batch_is_exist(keys)
             if outcome == "evicted":
                 self.objects.clear()
-            return states
+            return results
 
     native = LookupStore()
+    lookup = store_client.MooncakeEmbeddingStoreClient(native)
+    monkeypatch.setattr(sched, "ensure_mooncake_available", lambda: None)
+    monkeypatch.setattr(
+        sched, "create_mooncake_embedding_lookup_client", lambda: lookup
+    )
+    config = create_ec_vllm_config(
+        ec_role="ec_producer", dtype=torch.float32, encoder_output_widths={"image": 2}
+    )
+    config.model_config.multimodal_config = None
+    config.lora_config = None
+    config.ec_transfer_config.ec_connector_extra_config.update(
+        cross_encoder_cache=True,
+        store_read_buffer_bytes=80,
+    )
+    scheduler = sched.ECMooncakeScheduler(config)
+    manager = EncoderCacheManager(16)
+    scheduler.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
+    scheduler.bind_encoder_cache_allocator(manager, 8)
+    namespace = build_embedding_namespace(config)
     client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=80)
-    loader = StoreLoadWorker(client, KEY)
-    scheduler, manager = store_admission_scheduler
-    request = _store_request("R", {"a": SPEC})
+    loader = loading.StoreLoadWorker(client, namespace)
+    expected = {"a": SPEC, "b": SPEC} if outcome == "mixed" else {"a": SPEC}
+    request = _store_request("R", expected)
     value = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    hit = outcome in {"hit", "mixed", "evicted"}
     try:
-        if outcome in {"hit", "evicted"}:
-            client.put_tensor(make_embedding_key(KEY, "a"), value)
-        assert not scheduler.ensure_cache_available(request, 0)
-        assert manager.num_free_slots == 14
+        if hit:
+            client.put_tensor(make_embedding_key(namespace, "a"), value)
+        assert scheduler.ensure_cache_available(request, 0) == (not hit)
+        assert native.queries == [
+            (
+                threading.get_ident(),
+                [make_embedding_key(namespace, key) for key in expected],
+            )
+        ]
+        assert manager.num_free_slots == (14 if hit else 16)
         loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
-        for load_id, spec in loads.items():
-            loader.submit(load_id, spec, "cpu")
-        assert native.lookup_threads == [threading.get_ident()]
-        cache = {}
-        deadline = time.monotonic() + 5
-        while True:
-            results, copied = loader.progress(cache, "cpu", lambda *args: None)
-            if results or copied:
-                break
-            assert time.monotonic() < deadline
-            time.sleep(0.001)
-        scheduler.update_connector_output(
-            ECConnectorOutput(
-                ec_connector_worker_meta=ECMooncakeWorkerMetadata(
-                    store_read_results=results, store_copy_done=copied
+        assert [spec.identifier for spec in loads.values()] == (["a"] if hit else [])
+        if hit:
+            for load_id, spec in loads.items():
+                loader.submit(load_id, spec, "cpu")
+            cache = {}
+            deadline = time.monotonic() + 5
+            while True:
+                results, copied = loader.progress(cache, "cpu", lambda *args: None)
+                if results or copied:
+                    break
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+            scheduler.update_connector_output(
+                ECConnectorOutput(
+                    ec_connector_worker_meta=ECMooncakeWorkerMetadata(
+                        store_read_results=results, store_copy_done=copied
+                    )
                 )
             )
+            assert scheduler.ensure_cache_available(request, 0)
+            assert len(native.queries) == 1  # No Worker query or repeated query.
+            if outcome != "evicted":
+                assert torch.equal(cache["a"], value)
+        local_ids = (
+            [1]
+            if outcome == "mixed"
+            else ([0] if outcome in {"miss", "error", "evicted"} else [])
         )
-        if outcome == "hit":
-            assert torch.equal(cache["a"], value)
-            assert manager.num_free_slots == 14
-        else:
-            assert not cache
-            assert manager.num_free_slots == 16
-        assert native.read_keys == (
-            [make_embedding_key(KEY, "a")] if outcome in {"hit", "evicted"} else []
-        )
-        if outcome in {"miss", "lookup-error"}:
-            assert not native.registered
-        assert scheduler.ensure_cache_available(request, 0)
+        for i in local_ids:
+            assert manager.can_allocate(request, i, 8, 0)
+            manager.allocate(request, i)
         scheduler.request_finished(request)
         manager.free(request)
         assert manager.num_freeable_slots == 16
+        # Negative results belong to a request, not a global TTL cache.
+        scheduler.reset()
     finally:
         loader.shutdown()
+        scheduler.close()
         client.close()
 
 

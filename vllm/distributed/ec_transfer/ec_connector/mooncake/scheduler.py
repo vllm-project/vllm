@@ -48,10 +48,16 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake.transfer import (
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data import (
     TensorSpec,
+    build_embedding_namespace,
+    make_embedding_key,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
     EncoderCacheAllocator,
     StoreLoadScheduler,
+)
+from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (  # noqa: E501
+    EmbeddingStoreOperationError,
+    create_mooncake_embedding_lookup_client,
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import (
     PlaceholderMetadataResolver,
@@ -87,6 +93,8 @@ class ECMooncakeScheduler:
         self._store_candidates: list[tuple[str, str, TensorSpec]] = []
         self._cross_encoder_cache = config.cross_encoder_cache
         self._store_loading: StoreLoadScheduler | None = None
+        self._store_lookup_client = None
+        self._store_misses: dict[str, set[str]] = {}
         self._encoder_cache_allocator: EncoderCacheAllocator | None = None
         self._encoder_cache_query: Callable[[Any, int], int | None] = (
             lambda request, index: None
@@ -406,6 +414,29 @@ class ECMooncakeScheduler:
                     != request.get_num_encoder_embeds(index)
                 )
             }
+            misses = self._store_misses.setdefault(request.request_id, set())
+            candidates = self._store_loading.lookup_candidates(
+                request.request_id,
+                {key: spec for key, spec in expected.items() if key not in misses},
+            )
+            if candidates:
+                try:
+                    if self._store_lookup_client is None:
+                        self._store_lookup_client = (
+                            create_mooncake_embedding_lookup_client()
+                        )
+                    namespace = build_embedding_namespace(self._vllm_config)
+                    exists = self._store_lookup_client.batch_exists(
+                        [make_embedding_key(namespace, key) for key in candidates]
+                    )
+                except (EmbeddingStoreOperationError, OSError):
+                    exists = [False] * len(candidates)
+                misses.update(
+                    key for key, hit in zip(candidates, exists, strict=True) if not hit
+                )
+            expected = {
+                key: spec for key, spec in expected.items() if key not in misses
+            }
             indices = {
                 request.mm_features[index].identifier: index for index in input_ids
             }
@@ -420,6 +451,7 @@ class ECMooncakeScheduler:
                     [indices[key] for key in identifiers],
                     num_computed_tokens,
                     input_end=input_ids[-1],
+                    skip_identifiers=misses,
                 )
 
             if not self._store_loading.ensure(request.request_id, expected, reserve):
@@ -594,6 +626,7 @@ class ECMooncakeScheduler:
         )
 
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
+        self._store_misses.pop(request.request_id, None)
         if self._encoder_cache_allocator is not None:
             self._encoder_cache_allocator.request_finished(request.request_id)
         if self._store_loading is not None:
@@ -642,6 +675,7 @@ class ECMooncakeScheduler:
         dispatch and drain worker I/O before resetting scheduling state.
         """
         self._local_cache.clear()
+        self._store_misses.clear()
         if self._store_loading is not None:
             self._store_loading.reset()
         self._transfers.invalidate_local(time.monotonic())
@@ -653,6 +687,9 @@ class ECMooncakeScheduler:
         self._event_ready_shards.clear()
 
     def close(self) -> None:
+        if self._store_lookup_client is not None:
+            self._store_lookup_client.close()
+            self._store_lookup_client = None
         self._control_executor.shutdown(wait=True, cancel_futures=True)
         self._control_client.close()
         self._event_inbox.close()
