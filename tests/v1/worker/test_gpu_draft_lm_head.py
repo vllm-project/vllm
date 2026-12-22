@@ -10,6 +10,7 @@ import torch
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    lm_head_quant_config,
     quantized_lm_head_copy,
     refresh_quantized_lm_heads,
 )
@@ -259,3 +260,22 @@ def test_quantized_draft_head_with_fp32_target_head(
     out = logits_processor(_copy(head, quantization), hidden)
     assert ref.dtype == out.dtype == torch.float32
     assert (out.argmax(-1) == ref.argmax(-1)).float().mean().item() > min_top1
+
+
+@requires_cuda
+def test_quantized_target_head_with_fp32_head_dtype_raises(
+    default_vllm_config, dist_init, monkeypatch
+):
+    """Only the drafter's copy is exempt: a quantized target head cannot run in
+    `head_dtype`, so it must not silently fall back to the model dtype."""
+    _target_head(monkeypatch)
+    spec = QuantizationConfigArgs(lm_head="fp8_per_channel").lm_head
+    assert spec is not None
+    head = ParallelLMHead(
+        VOCAB, HIDDEN, disable_tp=True, quant_config=lm_head_quant_config(spec)
+    )
+    logits_processor = LogitsProcessor(VOCAB)
+    logits_processor.head_dtype = torch.float32
+    hidden = torch.randn(4, HIDDEN, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="unquantized lm_head"):
+        logits_processor(head, hidden)

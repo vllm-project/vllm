@@ -151,11 +151,17 @@ class LogitsProcessor(PluggableLayer):
 
         # A quant config that excludes lm_head hands out UnquantizedLinearMethod
         # rather than UnquantizedEmbeddingMethod, so accept both: either way the
-        # weight is plain and `lm_head.weight` can be cast directly. A quantized
-        # head (e.g. a drafter's copy) runs its own kernel and is cast after.
+        # weight is plain and `lm_head.weight` can be cast directly.
         if not isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
         ):
+            # A drafter's quantized copy only proposes tokens, so it runs its own
+            # kernel and is cast after. The target head must honor head_dtype.
+            if not getattr(lm_head, "is_quantized_draft_copy", False):
+                raise ValueError(
+                    "A head_dtype different from the model dtype is only "
+                    "supported for an unquantized lm_head."
+                )
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias
             ).to(self.head_dtype)
