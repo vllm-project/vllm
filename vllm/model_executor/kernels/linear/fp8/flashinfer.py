@@ -40,6 +40,8 @@ from .deep_gemm import DeepGemmFp8BlockLinearKernel, fp8_gemm_nt
 
 
 class FlashInferFp8LinearKernel(Fp8LinearKernel):
+    backend = "flashinfer_cutlass"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -165,8 +167,14 @@ class FlashInferFp8DeepGemmDynamicBlockLinearKernel(Fp8BlockDynamicLinearKernel)
     BF16 tensor operand list passed by torch.cond.
     """
 
-    base_type: ClassVar[type[Fp8BlockLinearKernel]] = FlashInferFp8BlockLinearKernel
-    fallback_type: ClassVar[type[Fp8BlockLinearKernel]] = DeepGemmFp8BlockLinearKernel
+    backend = "flashinfer_cutlass"
+
+    base_type: ClassVar[type[FlashInferFp8BlockLinearKernel]] = (
+        FlashInferFp8BlockLinearKernel
+    )
+    fallback_type: ClassVar[type[DeepGemmFp8BlockLinearKernel]] = (
+        DeepGemmFp8BlockLinearKernel
+    )
     apply_input_quant: ClassVar[bool] = False
 
     def __init__(self, config: Fp8LinearLayerConfig):
@@ -344,6 +352,8 @@ _dynamic_flashinfer_deepgemm_blockscale_gemm_op = eager_bypass_custom_op(
 
 class FlashInferTrtllmFp8BlockLinearKernel(CutlassFp8BlockLinearKernel):
     """CUTLASS block-FP8 GEMM that runs a planned skinny or TRT-LLM GEMM for small M."""
+
+    backend = "flashinfer_trtllm"
 
     @classmethod
     def is_supported(cls, compute_capability=None):
