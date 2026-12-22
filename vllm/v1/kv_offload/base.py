@@ -263,6 +263,27 @@ class OffloadingEvent:
     req_id: str | None = None
     positions: list[int | None] | None = field(default=None, repr=False)
 
+    @classmethod
+    def stored(
+        cls,
+        keys: Collection[OffloadKey],
+        positions: Sequence[int | None],
+        req_context: ReqContext,
+        medium: Medium,
+        locality: Locality | None = None,
+        removal_expected: bool = False,
+    ) -> "OffloadingEvent":
+        """Build the stored event for keys a request stored."""
+        return cls(
+            keys=list(keys),
+            medium=medium,
+            removed=False,
+            locality=locality,
+            removal_expected=removal_expected,
+            req_id=req_context.req_id,
+            positions=list(positions),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class CompletedTransfer:
