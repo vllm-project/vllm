@@ -25,6 +25,7 @@ from vllm.distributed.weight_transfer.base import (
     WeightTransferUpdateRequest,
 )
 from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer_cutedsl_moe_bf16
 
 # Use a tiny model for fast testing
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
@@ -344,7 +345,8 @@ def test_weight_transfer_config_backend(vllm_runner):
 
 @pytest.mark.skipif(
     not current_platform.is_cuda()
-    or not current_platform.is_device_capability_family(90),
+    or not current_platform.is_device_capability_family(90)
+    or not has_flashinfer_cutedsl_moe_bf16(),
     reason="The default BF16 MoE backend repacks weights on SM90",
 )
 @pytest.mark.parametrize("moe_backend", ["auto", "triton"])
