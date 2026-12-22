@@ -154,7 +154,6 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.num_speculative_steps, dtype=torch.int32, device=device
         ).repeat(self.max_num_reqs)
 
-        self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
 
     @property
@@ -191,7 +190,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         else:
             cudagraph_mode = CUDAGraphMode.NONE
 
-        self.query_cudagraph_manager = DFlashCudaGraphManager(
+        self.cudagraph_manager = DFlashCudaGraphManager(
             self.vllm_config,
             self.device,
             cudagraph_mode,
@@ -206,8 +205,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         self.sample_idx_mapping.fill_(-1)
         # Capture must not write context K/V.
         self._context_slot_mappings.fill_(PAD_SLOT_ID)
-        assert self.query_cudagraph_manager is not None
-        self.query_cudagraph_manager.capture(
+        assert isinstance(self.cudagraph_manager, DFlashCudaGraphManager)
+        self.cudagraph_manager.capture(
             self._generate_draft,
             self.input_buffers,
             self.block_tables,
@@ -688,7 +687,7 @@ class DFlashSpeculator(DraftModelSpeculator):
         )
         # Every DFlash step has exactly num_query_per_req tokens, so we can use FULL CGs
         batch_desc, batch_sync = dispatch_cg_and_sync_dp(
-            self.query_cudagraph_manager,
+            self.cudagraph_manager,
             num_reqs,
             num_batch_tokens,
             uniform_token_count=self.num_query_per_req,
@@ -743,8 +742,8 @@ class DFlashSpeculator(DraftModelSpeculator):
         self._prepare_eplb_forward(num_query_tokens)
 
         if is_full_cudagraph:
-            assert self.query_cudagraph_manager is not None
-            self.query_cudagraph_manager.run_fullgraph(batch_desc)
+            assert self.cudagraph_manager is not None
+            self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             draft_slot_mappings_by_layer = build_slot_mappings_by_layer(
                 self.block_tables.slot_mappings[:, :num_tokens_padded],

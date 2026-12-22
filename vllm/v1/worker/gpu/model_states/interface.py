@@ -145,6 +145,9 @@ class ModelState(ABC):
         """Hook run after the KV cache tensors are allocated and bound."""
         return None
 
+    def release_inner_cudagraphs(self) -> None:
+        return None
+
     def capture_inner_cudagraphs(
         self,
         input_buffers: InputBuffers,

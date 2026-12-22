@@ -177,7 +177,6 @@ class HYV4DFlySpeculator(DraftModelSpeculator):
             self.num_speculative_steps, dtype=torch.int32, device=device
         )
         self.query_model: HYV4DFlyQueryModel | None = None
-        self.cudagraph_manager: CudaGraphManager | None = None
         self.reuse: HYV4DFlyTargetReuse | None = None
         self._storage_validated = False
         self._slot_mappings: torch.Tensor | None = None

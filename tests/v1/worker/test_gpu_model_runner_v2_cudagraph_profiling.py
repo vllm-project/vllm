@@ -29,13 +29,15 @@ GLOBAL_POOL = "global-pool"
 THROWAWAY_POOL = "throwaway-pool"
 
 
-class _FakeCudaGraphManager:
+class _FakeCudaGraphManager(cgu.CudaGraphManager):
     def __init__(
         self, needs_capture: bool, num_full_descs: int, piecewise_only: bool = False
     ) -> None:
         self._needs_capture = needs_capture
-        self.pool: Any = GLOBAL_POOL
-        descs = [object() for _ in range(num_full_descs)]
+        self.graphs = {}
+        self.breakable_cg_runner = None
+        self.pool: Any = None
+        descs: list[Any] = [object() for _ in range(num_full_descs)]
         if piecewise_only:
             self._capture_descs = {CUDAGraphMode.PIECEWISE: descs}
         else:
@@ -68,7 +70,10 @@ def _make_profiling_runner(
     runner.vllm_config = SimpleNamespace()
     runner.model_state = SimpleNamespace(
         supports_mm_inputs=encoder_only,
-        encoder_runner=SimpleNamespace(has_cudagraph=lambda: encoder_only),
+        encoder_runner=SimpleNamespace(
+            has_cudagraph=lambda: encoder_only, clear=lambda: None
+        ),
+        release_inner_cudagraphs=lambda: None,
     )
 
     events: list[str] = []
@@ -118,6 +123,7 @@ def _patch_module(monkeypatch) -> None:
     # The profiler reads free GPU memory before/after to compute what it
     # retained; default to a constant (nothing retained).
     monkeypatch.setattr(cgu.torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(cgu.torch.accelerator, "synchronize", lambda: None)
     monkeypatch.setattr(
         cgu.torch.accelerator, "get_memory_info", lambda: (1 << 30, 1 << 30)
     )
@@ -144,7 +150,7 @@ def test_profile_cudagraph_memory_no_graphs_tears_down(monkeypatch):
     assert result == 0
     # Bootstrapped then cleaned up, without capturing or touching the pool.
     assert runner.events == ["init", "teardown"]
-    assert runner.cudagraph_manager.pool == GLOBAL_POOL
+    assert runner.cudagraph_manager.pool is None
 
 
 def test_profile_cudagraph_memory_samples_and_extrapolates(monkeypatch):
@@ -293,17 +299,15 @@ def test_profile_cudagraph_memory_clears_captured_graphs(monkeypatch):
         "clear_all_graphs",
         classmethod(lambda cls: cleared.append("piecewise")),
     )
-    monkeypatch.setattr(
-        cgu.BreakableCUDAGraphWrapper,
-        "clear_all_graphs",
-        classmethod(lambda cls: cleared.append("breakable")),
+    runner.cudagraph_manager.breakable_cg_runner = SimpleNamespace(
+        clear_graphs=lambda: cleared.append("breakable")
     )
 
     cgu.profile_cudagraph_memory(runner)
 
     # Profiling captures are discarded so the real capture re-captures them
     # against the KV cache.
-    assert cleared == ["piecewise", "breakable"]
+    assert cleared == ["breakable", "piecewise"]
 
 
 def test_profile_cudagraph_memory_redirects_wrapper_pools(monkeypatch):
@@ -343,26 +347,17 @@ def test_profile_cudagraph_memory_redirects_wrapper_pools(monkeypatch):
         cgu.CUDAGraphWrapper._all_instances.discard(wrapper)
 
 
-def test_profile_cudagraph_memory_swaps_and_drops_speculator_managers(monkeypatch):
-    """Speculator cudagraph managers must also capture into the throwaway pool.
-
-    They are created during the profiling KV-cache bootstrap, binding the
-    (swapped) global graph pool, and are re-created by the real
-    initialize_kv_cache; profiling-captured graphs must be dropped at
-    teardown rather than released against the persistent global pool, which
-    would trip the c10 create_or_incref_pool assert at the real capture.
-    """
+def test_profile_cudagraph_memory_releases_speculator_graphs(monkeypatch):
+    """The speculator must use the profiling pool and release its recordings."""
     _patch_module(monkeypatch)
     runner = _make_profiling_runner(CUDAGraphMode.FULL_AND_PIECEWISE)
 
     def _init(r):
         r.events.append("init")
-        # Mirror production: the speculator's cudagraph managers are created
-        # during the profiling KV-cache bootstrap and bind the global pool
-        # (which profiling has already pointed at the throwaway pool).
-        manager = cgu.CudaGraphManager.__new__(cgu.CudaGraphManager)
-        manager.pool = cgu.current_platform.get_global_graph_pool()
-        r.speculator = SimpleNamespace(cudagraph_manager=manager)
+        manager = _FakeCudaGraphManager(True, 1)
+        r.speculator = SimpleNamespace(
+            cudagraph_manager=manager, release_graphs=manager.release_graphs
+        )
 
     monkeypatch.setattr(cgu, "_init_minimal_kv_cache_for_profiling", _init)
 
@@ -370,7 +365,9 @@ def test_profile_cudagraph_memory_swaps_and_drops_speculator_managers(monkeypatc
     capture_model = runner.capture_model
 
     def _capture_model(*, profile_only: bool = False) -> int:
-        pools_seen.append(runner.speculator.cudagraph_manager.pool)
+        manager = runner.speculator.cudagraph_manager
+        pools_seen.append(manager.pool or cgu.current_platform.get_global_graph_pool())
+        manager.graphs[1] = object()
         return capture_model(profile_only=profile_only)
 
     runner.capture_model = _capture_model
@@ -378,7 +375,7 @@ def test_profile_cudagraph_memory_swaps_and_drops_speculator_managers(monkeypatc
     cgu.profile_cudagraph_memory(runner)
 
     assert pools_seen == [THROWAWAY_POOL]
-    assert runner.speculator.cudagraph_manager is None
+    assert not runner.speculator.cudagraph_manager.graphs
     # The real global pool is restored afterwards.
     assert _FakePlatform._global_graph_pool == GLOBAL_POOL
 
@@ -396,7 +393,6 @@ def test_profile_cudagraph_memory_frees_throwaway_pool(monkeypatch):
 
     runner = _make_profiling_runner(CUDAGraphMode.FULL_AND_PIECEWISE)
     runner.compilation_config.static_forward_context = {}
-    runner.model_state = SimpleNamespace(supports_mm_inputs=False)
     runner.cache_config = SimpleNamespace(num_gpu_blocks=1)
     runner.kv_caches = []
     runner.attn_groups = []
@@ -418,9 +414,10 @@ def test_profile_cudagraph_memory_frees_throwaway_pool(monkeypatch):
         r.compilation_config.static_forward_context = {
             "layer": SimpleNamespace(kv_cache=kv_cache)
         }
-        manager = cgu.CudaGraphManager.__new__(cgu.CudaGraphManager)
-        manager.pool = cgu.current_platform.get_global_graph_pool()
-        r.speculator = SimpleNamespace(cudagraph_manager=manager)
+        manager = _FakeCudaGraphManager(True, 1)
+        r.speculator = SimpleNamespace(
+            cudagraph_manager=manager, release_graphs=manager.release_graphs
+        )
 
     def _capture_model(*, profile_only: bool = False) -> int:
         for owner in (
@@ -428,10 +425,11 @@ def test_profile_cudagraph_memory_frees_throwaway_pool(monkeypatch):
             runner.speculator.cudagraph_manager,
         ):
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=owner.pool):
+            pool = owner.pool or cgu.current_platform.get_global_graph_pool()
+            with torch.cuda.graph(graph, pool=pool):
                 output = torch.empty(allocation_bytes, dtype=torch.uint8, device="cuda")
                 output.fill_(1)
-            owner.profiling_resources = (graph, output)
+            owner.graphs[1] = (graph, output)
         torch.accelerator.synchronize()
         memory["captured"] = torch.accelerator.memory_reserved()
         return memory["captured"] - memory["before"]

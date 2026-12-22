@@ -216,7 +216,7 @@ class CudaGraphManager:
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
         self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
-        self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
+        self.pool: tuple[int, int] | None = None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
         self.capture_stream: torch.cuda.Stream | None = None
@@ -456,16 +456,12 @@ class CudaGraphManager:
         return self.vllm_config.parallel_config.data_parallel_size
 
     def release_graphs(self) -> None:
-        """Drop the captured graphs so a later capture() can refill them.
-
-        Elastic EP reallocates the MoE workspace when it grows, which leaves
-        every captured graph holding a stale data pointer. `_capture_descs` is
-        kept, so `needs_capture()` still reports the work to redo.
-        """
+        """Release this manager's recordings, keeping its capture descriptors."""
         self.graphs.clear()
         self._graphs_captured = False
+        self.capture_stream = None
         if self.breakable_cg_runner is not None:
-            BreakableCUDAGraphWrapper.clear_all_graphs()
+            self.breakable_cg_runner.clear_graphs()
 
     def needs_capture(self) -> bool:
         return len(self._capture_descs) > 0
@@ -487,6 +483,9 @@ class CudaGraphManager:
         create_forward_fn: CreateForwardFn,
         progress_bar_desc: str = "Capturing CUDA graphs",
         stream: torch.cuda.Stream | None = None,
+        *,
+        capture_descs: Mapping[CUDAGraphMode, Sequence[BatchExecutionDescriptor]]
+        | None = None,
     ) -> None:
         """Capture CUDA graphs.
 
@@ -497,8 +496,15 @@ class CudaGraphManager:
                 attention metadata for capture.
             progress_bar_desc: Description shown on the capture progress bar.
             stream: Capture on this stream instead of a new one.
+            capture_descs: Descriptors specialized for this capture only.
 
         """
+        if capture_descs is None:
+            capture_descs = self._capture_descs
+        # Profiling and elastic EP can replace the shared pool between captures.
+        graph_pool = self.pool or current_platform.get_global_graph_pool()
+        if self.breakable_cg_runner is not None:
+            self.breakable_cg_runner.graph_pool = graph_pool
         with graph_capture(self.device, stream) as context, ExitStack() as stack:
             self.capture_stream = context.stream
             if self.ubatch_runner is not None:
@@ -508,10 +514,10 @@ class CudaGraphManager:
             # than the widest PIECEWISE graph fit in its already allocated
             # buffers in the graph pool.
             for mode in [CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL]:
-                if mode not in self._capture_descs:
+                if mode not in capture_descs:
                     continue
 
-                descs = self._capture_descs[mode]
+                descs = capture_descs[mode]
                 if (
                     mode == CUDAGraphMode.FULL
                     and self._max_full_descs_to_capture is not None
@@ -554,7 +560,7 @@ class CudaGraphManager:
                             torch.accelerator.synchronize()
                             free_before = torch.accelerator.get_memory_info()[0]
                         with (
-                            capture_pool(self.pool, self.vllm_config) as pool,
+                            capture_pool(graph_pool, self.vllm_config) as pool,
                             torch.cuda.graph(
                                 graph, pool, stream=self._capture_stream(desc)
                             ),
@@ -696,6 +702,14 @@ class ModelCudaGraphManager(CudaGraphManager):
         self.intermediate_tensor_rows: dict[
             BatchExecutionDescriptor, dict[str, int]
         ] = {}
+
+    def release_graphs(self) -> None:
+        super().release_graphs()
+        self.graph_outputs.clear()
+        self.hidden_states = None
+        self.aux_hidden_states.clear()
+        self.intermediate_tensors = None
+        self.intermediate_tensor_rows.clear()
 
     def capture(
         self,
@@ -1117,30 +1131,15 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         # Don't count profiling captures; the real capture_model() runs later.
         saved_num_cudagraph_captured = compilation_counter.num_cudagraph_captured
         saved_capture_triggers = compilation_counter.num_gpu_runner_capture_triggers
-        all_wrappers: list[Any] = []
-        original_pools: dict[int, Any] = {}
-        speculator = runner.speculator
-        spec_manager_names: list[str] = []
+        original_pools = {
+            wrapper: wrapper.graph_pool for wrapper in CUDAGraphWrapper._all_instances
+        }
         try:
             if not runner.needs_cudagraph_capture():
                 return 0
             manager.pool = throwaway_pool
-            if manager.use_breakable_cg:
-                # Create the breakable runner before the wrapper pool swap so
-                # its pool is covered as well.
-                manager.init_breakable_cg_runner(runner.model)
-            all_wrappers = list(CUDAGraphWrapper._all_instances) + list(
-                BreakableCUDAGraphWrapper._all_instances
-            )
-            for wrapper in all_wrappers:
-                original_pools[id(wrapper)] = wrapper.graph_pool
+            for wrapper in original_pools:
                 wrapper.graph_pool = throwaway_pool
-            if speculator is not None:
-                spec_manager_names = [
-                    name
-                    for name, value in vars(speculator).items()
-                    if isinstance(value, CudaGraphManager)
-                ]
             manager._max_full_descs_to_capture = _FULL_GRAPH_PROFILING_SAMPLES
             mem_samples: list[int] = []
             manager._capture_mem_samples = mem_samples
@@ -1159,16 +1158,10 @@ def profile_cudagraph_memory(runner: "GPUModelRunner") -> int:
         finally:
             compilation_counter.num_cudagraph_captured = saved_num_cudagraph_captured
             compilation_counter.num_gpu_runner_capture_triggers = saved_capture_triggers
+            runner.release_graphs()
             CUDAGraphWrapper.clear_all_graphs()
-            BreakableCUDAGraphWrapper.clear_all_graphs()
-            for wrapper in all_wrappers:
-                if id(wrapper) in original_pools:
-                    wrapper.graph_pool = original_pools[id(wrapper)]
-            # Drop the speculator's cudagraph managers; the real
-            # initialize_kv_cache re-creates them. Their profiling graphs
-            # release the throwaway pool here rather than after the real init.
-            for name in spec_manager_names:
-                setattr(speculator, name, None)
+            for wrapper, pool in original_pools.items():
+                wrapper.graph_pool = pool
             # Drop local references before teardown detaches the runner's
             # manager and flushes the allocator.
             del manager
@@ -1213,7 +1206,6 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
 def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
     """Release the profiling KV cache and captured graphs while keeping model
     weights, so the real `initialize_kv_cache` starts from a clean slate."""
-    torch.accelerator.synchronize()
     if hasattr(runner.model_state, "_mamba_ctx"):
         runner.model_state._mamba_ctx = None
     if hasattr(runner, "kv_caches"):
@@ -1222,12 +1214,7 @@ def _teardown_profiling_state(runner: "GPUModelRunner") -> None:
         runner.attn_groups.clear()
     if hasattr(runner, "kv_cache_config"):
         del runner.kv_cache_config
-    # Dropping the manager releases the profiling graphs and throwaway pool.
     runner.cudagraph_manager = None
-    # Release encoder graphs captured during profiling; the real
-    # capture_model() re-captures them.
-    if runner.model_state.supports_mm_inputs:
-        runner.model_state.encoder_runner.clear()
     # Detach profiling KV tensors held by attention layers. The layers live
     # in the static forward context for compiled models.
     layers: Iterable[Any] = runner.compilation_config.static_forward_context.values()
