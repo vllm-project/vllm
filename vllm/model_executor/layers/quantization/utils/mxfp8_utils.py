@@ -144,6 +144,7 @@ def _mxfp8_quant_triton_kernel():
         FP8_MAX: tl.constexpr,
         TINY: tl.constexpr,
         DEQUANT: tl.constexpr,
+        APPLY_RELU2: tl.constexpr = False,
     ):
         offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_k = tl.program_id(1) * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -154,6 +155,10 @@ def _mxfp8_quant_triton_kernel():
             mask=mask,
             other=0.0,
         ).to(tl.float32)
+        if APPLY_RELU2:
+            # Rounded to the input dtype first, as a separate ReLU² would be.
+            x = tl.maximum(x, 0.0)
+            x = (x * x).to(x_ptr.dtype.element_ty).to(tl.float32)
         x = tl.reshape(x, (BLOCK_M, BLOCK_K // 32, 32))
         # Mirror _mxfp8_e4m3_quantize_torch: the scale has to put the block amax
         # at the top of the e4m3 range rather than at 1.0, or small elements of
@@ -235,11 +240,15 @@ def _mxfp8_e4m3_quantize_triton(
 
 
 def mxfp8_e4m3_quant_dequant(
-    x: torch.Tensor, out: torch.Tensor | None = None
+    x: torch.Tensor,
+    out: torch.Tensor | None = None,
+    *,
+    apply_relu2: bool = False,
 ) -> torch.Tensor:
     """Round `x` to MXFP8 values in one pass, returned in `x.dtype`.
 
     Same values as `_mxfp8_e4m3_quantize_torch` followed by dequantization.
+    With `apply_relu2` the values rounded are `relu(x) ** 2` in `x.dtype`.
     `out` may alias `x`.
     """
     from vllm.triton_utils import triton
@@ -256,7 +265,9 @@ def mxfp8_e4m3_quant_dequant(
     M, K = rows.shape
     if M == 0:
         return out
-    BLOCK_M, BLOCK_K = 4, 512
+    # A few rows (a decode step of one or two requests) fill too few programs
+    # of 4 x 512 to spread over the device.
+    BLOCK_M, BLOCK_K = (1, 256) if M <= 32 else (4, 512)
     grid = (triton.cdiv(M, BLOCK_M), triton.cdiv(K, BLOCK_K))
     _MXFP8_QUANT_KERNEL[grid](
         rows,
@@ -275,6 +286,7 @@ def mxfp8_e4m3_quant_dequant(
         FP8_MAX=float(torch.finfo(MXFP8_VALUE_DTYPE).max),
         TINY=float(torch.finfo(torch.float32).tiny),
         DEQUANT=True,
+        APPLY_RELU2=apply_relu2,
         num_warps=2,
     )
     return out

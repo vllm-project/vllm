@@ -5060,6 +5060,92 @@ def test_aiter_w4a16_experts_round_activations_to_mxfp8_for_qat_experts():
     assert rel_err(reference(False)) > 2e-2
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("num_rows", [1, 9, 32, 33, 130])
+@torch.inference_mode()
+def test_mxfp8_quant_dequant_fused_relu2_matches_separate_steps(num_rows: int):
+    """`apply_relu2` rounds the values ReLU² followed by the round trip
+    does, bit for bit, below and above the row count (32) where the kernel
+    changes its block shape."""
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quant_dequant,
+    )
+
+    torch.manual_seed(0)
+    # 35 MX blocks a row: a partial program in either block shape.
+    x = 8 * torch.randn(num_rows, 1120, dtype=torch.bfloat16, device="cuda")
+    x[0, :32] = 0.0
+    x[-1, 32:64] = -3.0
+    expected = mxfp8_e4m3_quant_dequant(torch.relu(x).square())
+    assert torch.equal(mxfp8_e4m3_quant_dequant(x, apply_relu2=True), expected)
+    out = torch.full_like(x, float("nan"))
+    assert mxfp8_e4m3_quant_dequant(x, out=out, apply_relu2=True) is out
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@torch.inference_mode()
+def test_mxfp8_quant_dequant_rounds_small_steps_like_large_ones():
+    """Steps of at most 32 rows take a smaller block shape: same values."""
+    from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+        mxfp8_e4m3_quant_dequant,
+    )
+
+    torch.manual_seed(0)
+    x = 8 * torch.randn(40, 1120, dtype=torch.bfloat16, device="cuda")
+    large = mxfp8_e4m3_quant_dequant(x)
+    for num_rows in (1, 9, 32):
+        small = mxfp8_e4m3_quant_dequant(x[:num_rows].contiguous())
+        assert torch.equal(small, large[:num_rows])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("with_expert_map", [False, True])
+@pytest.mark.parametrize("num_tokens", [1, 9, 700])
+@torch.inference_mode()
+def test_permuted_moe_output_marks_remote_and_padding_routes(
+    num_tokens: int, with_expert_map: bool
+):
+    """`permuted_moe_output` maps padding routes and other ranks' routes to
+    -1 in one launch, as `masked_fill` over the same conditions does, and
+    keeps the rows of the rest."""
+    from vllm.model_executor.layers.fused_moe.moe_output import permuted_moe_output
+
+    torch.manual_seed(0)
+    num_experts, topk, device = 32, 8, "cuda"
+    topk_ids = torch.randint(
+        num_experts, (num_tokens, topk), dtype=torch.int32, device=device
+    )
+    topk_ids[-1] = -1  # a CUDA-graph padding row
+    expert_map = None
+    skipped = topk_ids < 0
+    if with_expert_map:
+        # Every other expert is on another rank.
+        expert_map = torch.arange(num_experts, dtype=torch.int32, device=device)
+        expert_map[1::2] = -1
+        skipped |= expert_map[topk_ids.clamp(min=0).long()] < 0
+    permuted_idx = torch.randperm(num_tokens * topk, device=device).to(torch.int32)
+    expected = permuted_idx.view(num_tokens, topk).masked_fill(skipped, -1)
+    rows = torch.empty(num_tokens * topk, 4, device=device)
+    weights = torch.rand(num_tokens, topk, device=device)
+
+    unmasked = permuted_idx.clone()
+    out = permuted_moe_output(rows, weights, topk_ids, expert_map, permuted_idx)
+    assert torch.equal(out.expanded_idx_to_permuted_idx, expected)
+    assert out.gemm2_permuted is rows and out.expert_weights is weights
+    assert out.topk_ids is topk_ids and not out.route_major
+    # The experts keep using their own map.
+    assert torch.equal(permuted_idx, unmasked)
+
+    for ids in (
+        topk_ids.long(),
+        # Not contiguous: the torch path.
+        torch.stack((topk_ids, topk_ids), dim=-1)[..., 0],
+    ):
+        out = permuted_moe_output(rows, weights, ids, expert_map, permuted_idx)
+        assert torch.equal(out.expanded_idx_to_permuted_idx, expected)
+
+
 @pytest.mark.skipif(not ROCM_AVAILABLE, reason="emulation backend targets ROCm")
 def test_dequant_routed_mxfp4_matches_quark_on_every_code_and_scale():
     """Every packed byte under every e8m0 scale, incl. 0 (subnormal) and 255."""

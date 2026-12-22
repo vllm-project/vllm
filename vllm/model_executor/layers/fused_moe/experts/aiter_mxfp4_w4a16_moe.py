@@ -844,9 +844,13 @@ class AiterW4A16Experts(mk.FusedMoEExpertsModular):
             workspace2,
             (num_gates, self.adjust_N_for_activation(w1.shape[1], activation)),
         )
-        self.activation(activation, act, gemm1)
-        if self.emulate_mxfp8_activations:
-            mxfp8_e4m3_quant_dequant(act, out=act)
+        if self.emulate_mxfp8_activations and activation == MoEActivation.RELU2_NO_MUL:
+            # ReLU² and the MXFP8 rounding in one launch.
+            mxfp8_e4m3_quant_dequant(gemm1, out=act, apply_relu2=True)
+        else:
+            self.activation(activation, act, gemm1)
+            if self.emulate_mxfp8_activations:
+                mxfp8_e4m3_quant_dequant(act, out=act)
         if not self._uses_post_gemm2_hook(num_tokens):
             # `ep_sort_routing` routes padding (`topk_ids == -1`) to expert 0.
             local_route = gate_valid.bool() & (topk_ids.reshape(-1) >= 0)
