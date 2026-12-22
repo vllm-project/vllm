@@ -4570,6 +4570,7 @@ def test_hisparse_invalidation_covers_every_index_group():
         SimpleNamespace(
             index_group=SimpleNamespace(device_global_indices=table),
             cache_ops=torch.ops._C_cache_ops,
+            rows_per_unit=1,
         )
         for table in tables[:2]
     ]
@@ -6002,7 +6003,9 @@ def test_bf16_flash_mla_kernel_limits_non_shardq_head_width(
     torch.testing.assert_close(lse, reference_lse, atol=0, rtol=0)
 
 
-def test_fp8_flash_mla_kernel_takes_padded_sinks(monkeypatch):
+@pytest.mark.parametrize("arch,kernel_heads", [(90, 16), (100, 64)])
+def test_fp8_flash_mla_kernel_takes_padded_sinks(monkeypatch, arch, kernel_heads):
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda c: c == arch)
     impl = object.__new__(FlashMLASparseImpl)
     impl.sinks = torch.arange(16.0)
     impl.softmax_scale = 0.1
@@ -6015,7 +6018,7 @@ def test_fp8_flash_mla_kernel_takes_padded_sinks(monkeypatch):
     impl._fp8_flash_mla_kernel(q, kv, torch.zeros(1, 2, 4), MagicMock())
 
     sinks = kernel.call_args.kwargs["attn_sink"]
-    assert sinks.tolist() == [*range(16)] + [-float("inf")] * 48
+    assert sinks.tolist() == [*range(16)] + [-float("inf")] * (kernel_heads - 16)
 
 
 def test_bf16_flash_mla_kernel_small_head_out_keeps_workspace_layout(workspace_init):
