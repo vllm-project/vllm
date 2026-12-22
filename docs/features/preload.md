@@ -176,6 +176,9 @@ them by benchmarking. vLLM runs that pass during kernel warmup and persists the
 result per rank in the on-disk FlashInfer autotune cache (under
 `VLLM_CACHE_ROOT`, or `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR`), so a later engine
 with the same configuration loads the tuned configs instead of profiling again.
+The cache key leaves out launch settings that don't change what FlashInfer
+tunes, such as `--enable-sleep-mode` and `--language-model-only`, and includes
+FlashInfer's own environment metadata (library versions and GPU name).
 Normally the first serving engine pays for the pass, and on a large MoE model it
 dominates what is left of the startup time once the weights come from the
 daemon.
@@ -674,6 +677,11 @@ Socket paths are derived from the GPU UUID, so they are stable regardless of
   Serialized `compressed-tensors` WNA16 linear layers can reuse Marlin-packed
   weights with FP16/BF16 activations. Humming, other WNA16 backends and MoE
   are not enabled by this support.
+  Serialized `compressed-tensors` MXFP8 dense linear layers support CUDA IPC
+  with the FlashInfer CUTLASS and CuTe-DSL MXFP8 backends. Use the same
+  linear backend on the daemon and engine to reuse processed weights and
+  swizzled scales. MXFP8 MoE and the FlashInfer TRT-LLM MXFP8 backend are
+  not enabled by this support.
   ModelOpt NVFP4 MoE supports the TRT-LLM and vLLM CUTLASS backends. With
   CUTLASS, the daemon fuses activation scales once; engines reuse the fused
   scales without modifying the daemon's shared tensors.
