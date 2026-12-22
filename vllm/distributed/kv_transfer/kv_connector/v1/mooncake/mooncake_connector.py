@@ -22,6 +22,7 @@ import zmq
 import zmq.asyncio
 from huggingface_hub.utils import httpx
 from numpy.typing import NDArray
+
 from vllm import envs
 from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
@@ -1773,6 +1774,7 @@ class MooncakeConnectorWorker:
         connector_config: MooncakeConnectorConfig,
         rd2h_spec: CPUOffloadingSpec | None = None,
     ):
+        self._rd2h: MooncakeRD2HWorker | None = None
         self.connector_config = connector_config
         logger.info("Initializing Mooncake Transfer Engine worker %s", engine_id)
 
@@ -2049,12 +2051,13 @@ class MooncakeConnectorWorker:
             # A loop thread is still alive, so wait for nothing it may never
             # deliver and tear the context down directly.
             self.async_zmq_ctx.destroy(linger=0)
-        if self._rd2h is not None:
+        rd2h = getattr(self, "_rd2h", None)
+        if rd2h is not None:
             # A live receiver can still use the registered host pool.
             if not loops_stopped:
                 logger.warning("Leaving RD2H regions registered until the loops stop.")
                 return
-            self._rd2h.shutdown()
+            rd2h.shutdown()
         if hasattr(self, "transfer_backend"):
             self.transfer_backend.shutdown()
 
@@ -2926,6 +2929,12 @@ class MooncakeConnectorWorker:
         self._layout = replace(
             self._layout, splits=splits, layers=layers, layer_views=layer_views
         )
+        if self._rd2h is not None:
+            self._rd2h.register_kv_caches(
+                kv_caches,
+                physical_blocks_per_logical_kv_block=splits,
+                gpu_regions=layers,
+            )
         if self._layerwise:
             self._init_layerwise_layout()
         self.transfer_backend.register_regions(
@@ -3737,9 +3746,7 @@ class MooncakeConnectorWorker:
         # Host chunk zero is data, not a Mamba placeholder.
         if self.kv_cache_config.has_mamba_layers:
             raise ValueError("RD2H requires full-retention KV groups")
-        local_block_sizes = [
-            g.block_size for g in self.kv_cache_config.transfer_groups
-        ]
+        local_block_sizes = [g.block_size for g in self.kv_cache_config.transfer_groups]
         if meta.rd2h_block_sizes != local_block_sizes:
             raise ValueError(
                 "RD2H block size mismatch between producer "

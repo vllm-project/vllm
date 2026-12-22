@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 import torch
+
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.test_mooncake_connector import (
     mooncake_register_worker,
@@ -20,7 +21,11 @@ from tests.v1.kv_connector.unit.utils import (
     create_vllm_config,
 )
 from vllm import SamplingParams
+from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
+    MooncakeConnectorMetadata,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     _PROTOCOL_VERSION_RD2H,
     MooncakeConnector,
@@ -56,7 +61,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     MLAAttentionSpec,
 )
-from vllm.v1.kv_offload.base import GPULoadStoreSpec
+from vllm.v1.kv_offload.base import CompletedTransfer, GPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime, RuntimeCapabilities
@@ -123,7 +128,7 @@ class _CPUSharedRegionRuntime(DeviceRuntime):
 
 
 @pytest.fixture(autouse=True)
-def _patch_cpu_offload_runtime(monkeypatch):
+def _patch_cpu_offload_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.spec.CPUOffloadingSpec._shared_region_barrier",
         staticmethod(lambda: None),
@@ -135,6 +140,9 @@ def _patch_cpu_offload_runtime(monkeypatch):
     monkeypatch.setattr(
         "vllm.v1.kv_offload.cpu.endpoints.local.get_device_runtime",
         lambda: _CPUSharedRegionRuntime(),
+    )
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.cpu.shared_offload_region.SHM_PATH", str(tmp_path)
     )
 
 
@@ -344,6 +352,63 @@ def _complete_request_via_rd2h(
     meta = connector.build_connector_meta(MagicMock())
     assert len(meta.rd2h.h2d_jobs) == 1
     _settle(connector, next(iter(meta.rd2h.h2d_jobs)))
+    connector.request_finished_all_groups(req, ([],))
+
+
+def test_mooncake_worker_without_rd2h_has_a_complete_lifecycle():
+    kv_cfg = _make_kv_config(num_blocks=8)
+    vllm_cfg = _make_rd2h_vllm_config()
+
+    with mooncake_register_worker(
+        kv_cfg, kv_role="kv_consumer", vllm_config=vllm_cfg
+    ) as (worker, _):
+        assert worker._rd2h is None
+        assert worker.build_connector_worker_meta() is None
+        worker.start_load_kv(MooncakeConnectorMetadata())
+        results = worker.get_transfer_results()
+        assert results.finished_sending == set()
+        assert results.finished_recving == set()
+        assert not results.failed_recving
+        worker.shutdown()
+
+
+def test_rd2h_uses_real_cpu_manager_signatures_and_aligned_positions():
+    connector, _, rd2h = _make_scheduler(num_host_chunks=8)
+    req = _make_remote_request("r-signatures", num_tokens=36, token_offset=321)
+
+    assert connector.get_num_new_matched_tokens(req, 0) == (None, False)
+    pull = _pull_meta(connector, req.request_id)
+    assert pull.rd2h_job_id is not None
+    stage1_job = rd2h._jobs[pull.rd2h_job_id]
+    assert stage1_job.positions == tuple(
+        rd2h._states[req.request_id].positions[key] for key in stage1_job.keys
+    )
+
+    completed: list[CompletedTransfer] = []
+    manager_on_step_end = rd2h.manager.on_step_end
+
+    def capture_step_end(context):
+        completed.extend(context.transfers)
+        return manager_on_step_end(context)
+
+    with patch.object(rd2h.manager, "on_step_end", side_effect=capture_step_end):
+        _settle(connector, pull.rd2h_job_id)
+    assert completed[0].keys == stage1_job.keys
+    assert completed[0].positions == stage1_job.positions
+
+    assert connector.get_num_new_matched_tokens(req, 0) == (32, True)
+    connector.update_state_after_alloc(req, _FakeBlocks([[1, 2, 3]]), 32)
+    h2d_job_id = next(iter(connector.build_connector_meta(MagicMock()).rd2h.h2d_jobs))
+    stage2_job = rd2h._jobs[h2d_job_id]
+    assert stage2_job.positions == tuple(
+        rd2h._states[req.request_id].positions[key] for key in stage2_job.keys
+    )
+
+    completed.clear()
+    with patch.object(rd2h.manager, "on_step_end", side_effect=capture_step_end):
+        _settle(connector, h2d_job_id)
+    assert completed[0].keys == stage2_job.keys
+    assert completed[0].positions == stage2_job.positions
     connector.request_finished_all_groups(req, ([],))
 
 
@@ -593,7 +658,10 @@ def test_rd2h_end_to_end_data_plane_roundtrip_and_row_aligned_host_mrs():
 
 def test_rd2h_protocol_version_and_layout_guards():
     kv_cfg = _make_kv_config(num_blocks=8)
-    vllm_p = _make_rd2h_vllm_config(kv_role="kv_producer")
+    vllm_p = _make_rd2h_vllm_config(
+        kv_role="kv_producer", extra_config={"transfer_mode": "layerwise"}
+    )
+    vllm_p.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     vllm_d = _make_rd2h_vllm_config(rd2h={"cpu_bytes_to_use": 4 * 1024 * 1024})
 
     with (
@@ -628,10 +696,8 @@ def test_rd2h_protocol_version_and_layout_guards():
         xfer = d_worker._build_pull_metadata({"r1": pull}, include_layout=True)
 
         # Layerwise producer fails closed on protocol_version=2.
-        p_worker._layerwise = True
         with pytest.raises(ValueError, match="same transfer_mode"):
             asyncio.run(p_worker.send_kv_to_decode(b"id", MagicMock(), xfer))
-        p_worker._layerwise = False
 
         # Producer rejects block-size mismatch once at layout preparation.
         xfer.rd2h_block_sizes = [32]

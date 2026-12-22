@@ -232,6 +232,7 @@ class _Job:
     req_id: str
     is_rd2h: bool
     keys: tuple[OffloadKey, ...]
+    positions: tuple[int, ...]
     warm_pins: tuple[OffloadKey, ...]
     req_context: ReqContext
     pending_workers: int
@@ -295,6 +296,10 @@ class MooncakeRD2HScheduler:
         self._pending_h2d: dict[int, RD2HLoadJob] = {}
         self._pending_failed_loads: set[str] = set()
         self._job_counter = 0
+
+    @staticmethod
+    def _positions_for(state: _ReqState, keys: Sequence[OffloadKey]) -> tuple[int, ...]:
+        return tuple(state.positions[key] for key in keys)
 
     def _next_job_id(self) -> int:
         job_id = self._job_counter
@@ -433,10 +438,13 @@ class MooncakeRD2HScheduler:
         # Pin warm hits BEFORE prepare_store so LRU/ARC cannot evict this
         # request's own warm chunks while allocating or pulling the holes.
         if warm_hits:
-            self.manager.prepare_load(warm_hits, state.req_context)  # ty: ignore[invalid-argument-type, missing-argument]
+            self.manager.prepare_load(
+                warm_hits, self._positions_for(state, warm_hits), state.req_context
+            )
         prep = (
-            self.manager.prepare_store(  # ty: ignore[invalid-argument-type, missing-argument]
+            self.manager.prepare_store(
                 missing,
+                self._positions_for(state, missing),
                 state.req_context,
                 trigger=StoreTrigger.ON_COMPUTE,
             )
@@ -449,8 +457,9 @@ class MooncakeRD2HScheduler:
             or len(prep.keys_to_store) != len(missing)
         ):
             if prep is not None and prep.keys_to_store:
-                self.manager.complete_store(  # ty: ignore[invalid-argument-type, missing-argument]
+                self.manager.complete_store(
                     prep.keys_to_store,
+                    self._positions_for(state, prep.keys_to_store),
                     state.req_context,
                     trigger=StoreTrigger.ON_COMPUTE,
                     success=False,
@@ -474,6 +483,7 @@ class MooncakeRD2HScheduler:
             req_id=request.request_id,
             is_rd2h=True,
             keys=tuple(missing),
+            positions=self._positions_for(state, missing),
             warm_pins=tuple(warm_hits),
             req_context=state.req_context,
             pending_workers=self.world_size,
@@ -525,7 +535,11 @@ class MooncakeRD2HScheduler:
         # pinned across repeated scheduling attempts (e.g. GPU congestion).
         old_pins = state.held_pins
         if planned_keys:
-            self.manager.prepare_load(planned_keys, state.req_context)  # ty: ignore[invalid-argument-type, missing-argument]
+            self.manager.prepare_load(
+                planned_keys,
+                self._positions_for(state, planned_keys),
+                state.req_context,
+            )
             state.held_pins = tuple(planned_keys)
         else:
             state.held_pins = ()
@@ -598,7 +612,11 @@ class MooncakeRD2HScheduler:
 
             # Transfer holding pin to the stage-2 H2D job (atomically dropping
             # any excess pins from a partial trim).
-            src_spec = self.manager.prepare_load(planned_keys, state.req_context)  # ty: ignore[invalid-argument-type, missing-argument]
+            src_spec = self.manager.prepare_load(
+                planned_keys,
+                self._positions_for(state, planned_keys),
+                state.req_context,
+            )
             self._reset_plan(state)
 
         group_block_ids = blocks.get_block_ids(
@@ -619,6 +637,7 @@ class MooncakeRD2HScheduler:
             req_id=request.request_id,
             is_rd2h=False,
             keys=tuple(planned_keys),
+            positions=self._positions_for(state, planned_keys),
             warm_pins=(),
             req_context=state.req_context,
             pending_workers=self.world_size,
@@ -687,7 +706,7 @@ class MooncakeRD2HScheduler:
                         req_context=job.req_context,
                         trigger=StoreTrigger.ON_COMPUTE if job.is_rd2h else None,
                         success=job.all_ok,
-                        positions=list(job.req_context._offload_key_positions.values()),
+                        positions=job.positions,
                     )
                 )
                 settled.append((job, self._states.get(job.req_id)))
@@ -714,7 +733,11 @@ class MooncakeRD2HScheduler:
                         if self.manager.lookup(k, state.req_context) is LookupResult.HIT
                     )
                     if ready:
-                        self.manager.prepare_load(ready, state.req_context)  # ty: ignore[invalid-argument-type, missing-argument]
+                        self.manager.prepare_load(
+                            ready,
+                            self._positions_for(state, ready),
+                            state.req_context,
+                        )
                     state.held_pins = job.warm_pins + ready
                 elif job.warm_pins:
                     self.manager.complete_load(job.warm_pins, state.req_context)
@@ -827,7 +850,7 @@ class MooncakeRD2HWorker:
         assert isinstance(offload_worker, CPUOffloadingWorker)
         self._offload_worker = offload_worker
 
-        rows = offload_worker.cpu_tensor_rows()
+        rows = offload_worker.cpu_rows
         transfer_group_ids = tuple(self._kv_cache_config.transfer_group_ids)
         expected_layers = sum(
             len(self._kv_cache_config.kv_cache_groups[gid].layer_names)
