@@ -270,7 +270,7 @@ class SpecDecodeMetrics:
 
 
 def _counter_samples(text: str, prefix: str) -> list[Any]:
-    """Prometheus counter samples whose name starts with ``prefix``.
+    """Prometheus counter samples whose name starts with `prefix`.
 
     Text that is not a metrics response has none.
     """
