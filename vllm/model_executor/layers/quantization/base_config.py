@@ -273,8 +273,7 @@ class QuantizationConfig(ABC):
     def get_checkpoint_weight_mapper() -> "WeightsMapper":
         """Discard activation-order metadata unused by supported kernels.
 
-        Applying the mapper to its own output must change nothing: the Transformers
-        modeling backend applies it before converting weights, and the loader again.
+        Must be idempotent: the Transformers backend and the loader both apply it.
         """
         from vllm.model_executor.models.utils import WeightsMapper
 

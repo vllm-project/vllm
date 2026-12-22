@@ -1077,8 +1077,7 @@ class Base(
         mapper = replace(self.hf_to_vllm_mapper, orig_to_new_renaming=[])
         pattern_to_converter = {p: c for c in converters for p in c.source_patterns}
         if converters and self.quant_config is not None:
-            # Before splitting, so that GPTQ's `g_idx` is dropped and CSF scales are
-            # decoded
+            # Before splitting: it drops GPTQ's `g_idx` and decodes CSF scales
             weights = self.quant_config.get_checkpoint_weight_mapper().apply(weights)
 
         def loaded_by(name: str) -> tuple[nn.Module, ShardIds | None] | None:
