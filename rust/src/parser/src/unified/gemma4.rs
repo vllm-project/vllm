@@ -4,7 +4,7 @@
 use serde_json::{Map, Number, Value};
 use vllm_tokenizer::{DecodedText, DynTokenizer};
 use winnow::ascii::multispace0 as ws0;
-use winnow::combinator::{alt, delimited, eof, opt, separated, seq, terminated};
+use winnow::combinator::{alt, delimited, eof, not, opt, separated, seq, terminated};
 use winnow::error::{ContextError, ErrMode, ModalResult};
 use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
@@ -470,6 +470,7 @@ fn gemma4_args(input: &mut &str) -> ModalResult<Map<String, Value>> {
 fn gemma4_pair(input: &mut &str) -> ModalResult<(String, Value)> {
     let (key, value) = seq!(
         _: ws0,
+        _: not('}'),
         gemma4_key,
         _: ws0,
         _: literal(":"),
@@ -808,6 +809,24 @@ mod tests {
     fn gemma4_parse_args_handles_empty_arguments() {
         let parsed = parse_gemma4_args("").unwrap();
         assert_eq!(Value::Object(parsed), json!({}));
+    }
+
+    #[test]
+    fn gemma4_empty_object_before_another_argument() {
+        let output = collect_stream(&[
+            "<|tool_call>call:search{filters:{}",
+            r#",query:<|"|>cats<|"|>}<tool_call|>"#,
+        ]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
+            json!({"filters": {}, "query": "cats"})
+        );
+    }
+
+    #[test]
+    fn gemma4_empty_object_in_a_list() {
+        let parsed = parse_gemma4_args("items:[{},{a:1}]").unwrap();
+        assert_eq!(Value::Object(parsed), json!({"items": [{}, {"a": 1}]}));
     }
 
     #[test]
