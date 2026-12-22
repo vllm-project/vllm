@@ -85,10 +85,11 @@ where the draft model runs.
 
 Supported targets include Llama, Qwen2, dense Qwen3, Qwen3-VL (dense and
 MoE), gpt-oss, Gemma 4, and MiniMax-M3. DeepSeek-V4 and Kimi-K3 are also
-supported on NVIDIA GPUs. Other targets are rejected at startup with
+supported on NVIDIA GPUs. Qwen4Exp supports DFlash and DSpark on NVIDIA
+and AMD. Other targets are rejected at startup with
 `<architecture> does not support <method> with pipeline parallelism`.
 
-Qwen4Exp supports DFlash and DSpark on NVIDIA and AMD with Model Runner V2.
+For Qwen4Exp, keep MoE sequence parallelism disabled when using PP.
 Set the draft's `aux_hidden_state` to the checkpoint's training representation,
 `hc_mean` or `hc_mix`. For P/D disaggregation with a DFlash-family drafter,
 Prefill still computes the draft Context KV before handing it off to Decode.
