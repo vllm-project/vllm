@@ -88,8 +88,8 @@ def admit(capture_sizes, plans):
     model.specialized_decode_config = specialized_decode_config
     plan = SpecializedDecode.plan
 
-    def recording(self, positions, intermediate_tensors):
-        step = plan(self, positions, intermediate_tensors)
+    def recording(self, positions):
+        step = plan(self, positions)
         if torch.cuda.is_current_stream_capturing():
             kinds = sorted({type(a).__name__ for a in self.attention.values()})
             moes = sorted({type(m).__name__ for m in self.wide_moe.values()})

@@ -201,7 +201,10 @@ class MoeTailWeights:
         # the first layer re-arms the largest batch the last layer may have published).
         parity, rearm = ordinal % 3, (ordinal - 1) % count % 3
         if parity == rearm:  # a launch must never re-arm the slots it publishes to
-            raise ValueError(f"MoE tail parities collide for {count} MoE layers")
+            raise ValueError(
+                f"MoE tail parities collide for {count} MoE layers. Under pipeline "
+                "parallelism, choose stages with VLLM_PP_LAYER_PARTITION"
+            )
         self.parity, rearm = Int32(parity), Int32(rearm)
         self.scalars = (Int32(CAP), Float32(eps), rearm)
         self.wrap = 0 if ordinal else max(batches)

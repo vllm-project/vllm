@@ -1750,13 +1750,13 @@ class KimiLinearForCausalLM(
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         decode = self.specialized_decode
         if decode is not None:
-            step = decode.plan(positions, intermediate_tensors)
+            step = decode.plan(positions)
             if step is not None:
-                return decode.run(step, input_ids, inputs_embeds)
+                return decode.run(step, input_ids, inputs_embeds, intermediate_tensors)
         hidden_states = self.model(
             input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
         )
-        if not self.needs_norm_in_logits:
+        if not self.needs_norm_in_logits and get_pp_group().is_last_rank:
             assert decode is not None
             hidden_states = decode.normalize(hidden_states)
         return hidden_states
