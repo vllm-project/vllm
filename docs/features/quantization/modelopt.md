@@ -110,7 +110,7 @@ The kernel also routes the tokens itself (softmax top-10 of the router logits). 
 
 The backend's workspace grows with `--max-num-batched-tokens`, and the KV cache gets smaller by the same amount: per GPU about 0.5 / 1.0 / 1.9 GiB on DEP2 / DEP4 / DEP8 with `--max-num-batched-tokens 16384`, and 2.0 / 3.9 / 7.7 GiB with 65536.
 
-The output is not bitwise reproducible from run to run, even for the same batch, because the kernel adds up the expert outputs with bf16 atomics in a varying order. In our measurements of one MoE layer, 1000 runs of the same batch differed from the first run by up to about 5e-3 per output row (relative L2). For reproducible output, use another `--moe-backend`, for example `flashinfer_trtllm`.
+The output is not bitwise reproducible from run to run, even for the same batch, because the kernel adds up the expert outputs with bf16 atomics in a varying order. In our measurements of one MoE layer, 1000 runs of the same batch differed from the first run by up to about 5e-3 per output row (relative L2). For deterministic output, enable [batch invariance](../batch_invariance.md) (`VLLM_BATCH_INVARIANT=1`), which also keeps `auto` on another backend.
 
 Process checkpoints (`/checkpoint/prepare`) are refused with this backend; use another `--moe-backend` to take them.
 
