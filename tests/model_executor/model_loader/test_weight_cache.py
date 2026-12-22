@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -330,10 +331,88 @@ class WeightCacheDaemon:
         shutil.rmtree(self.socket_dir, ignore_errors=True)
 
 
+def test_ipc_cache_primary_rejects_cumem_before_loading(tmp_path):
+    from transformers import LlamaConfig
+
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.model_executor.model_loader import get_model_loader
+
+    LlamaConfig(architectures=["LlamaForCausalLM"]).save_pretrained(tmp_path)
+    config = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        enable_sleep_mode=True,
+        load_format="ipc_cache",
+        model_loader_extra_config={"primary_socket_dir": str(tmp_path)},
+    ).create_engine_config()
+    assert config.model_config.enable_cumem_allocator
+    loader = get_model_loader(config.load_config)
+    with pytest.raises(ValueError, match="CuMem"):
+        loader.load_model(config, config.model_config)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"primary_socket_dir": "owner"}, {"relay_socket_dir": "relay", "fallback": False}],
+)
+@pytest.mark.parametrize("override", [None, "safetensors"])
+def test_ipc_cache_export_does_not_route_draft_to_target(tmp_path, options, override):
+    from transformers import LlamaConfig
+
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.model_executor.model_loader.utils import get_draft_load_config
+    from vllm.preload.utils import is_draft_model_cacheable
+
+    draft_path = tmp_path / "eagle-llama"
+    hf_config = LlamaConfig(architectures=["LlamaForCausalLM"])
+    hf_config.save_pretrained(tmp_path)
+    hf_config.save_pretrained(draft_path)
+    config = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        load_format="ipc_cache",
+        model_loader_extra_config=options,
+        speculative_config={
+            "method": "eagle",
+            "model": str(draft_path),
+            "draft_load_config": {"load_format": override} if override else None,
+            "num_speculative_tokens": 1,
+        },
+    ).create_engine_config()
+    assert is_draft_model_cacheable(config.speculative_config)
+    draft = get_draft_load_config(config)
+    assert draft.load_format == (override or "auto")
+    assert not draft.model_loader_extra_config
+    assert config.load_config.model_loader_extra_config == options
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"primary_socket_dir": "owner", "socket_dir": "source"},
+        {"primary_socket_dir": "owner", "relay_socket_dir": "relay", "fallback": False},
+        {"relay_socket_dir": "relay", "fallback": True},
+        {"relay_socket_dir": "relay", "fallback": False, "is_draft": True},
+    ],
+)
+def test_ipc_cache_rejects_conflicting_export_roles(options):
+    from vllm.config import LoadConfig
+    from vllm.model_executor.model_loader.ipc_weight_cache_loader import (
+        IpcWeightCacheLoader,
+    )
+
+    config = LoadConfig(load_format="ipc_cache", model_loader_extra_config=options)
+    with pytest.raises(ValueError, match="socket_dir requires"):
+        IpcWeightCacheLoader(config)
+
+
 @pytest.mark.parametrize(
     "backend",
     [
         "torch_ipc",
+        "primary",
+        "primary_sleep",
+        "primary_eagle",
         pytest.param(
             "vmm_ipc",
             marks=pytest.mark.skipif(
@@ -343,8 +422,10 @@ class WeightCacheDaemon:
         ),
     ],
 )
-def test_weight_cache_backend_llm_restart(vllm_runner, tmp_path, monkeypatch, backend):
-    """Both backends load a real checkpoint without fallback and preserve logprobs."""
+def test_weight_cache_backend_llm_restart(
+    vllm_runner, tmp_path, monkeypatch, backend, capfd
+):
+    """A cache hit must preserve the disk-loaded model's greedy logprobs."""
     from transformers import LlamaConfig, LlamaForCausalLM
 
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
@@ -364,6 +445,17 @@ def test_weight_cache_backend_llm_restart(vllm_runner, tmp_path, monkeypatch, ba
             )
         )
         model.save_pretrained(tmp_path)
+        if backend == "primary_eagle":
+            from safetensors.torch import save_file
+
+            draft_path = tmp_path / "eagle-llama"
+            model.config.save_pretrained(draft_path)
+            # EAGLE omits the final norm and first input norm, and projects
+            # concatenated embeddings and target hidden states.
+            weights = model.model.state_dict()
+            del weights["norm.weight"], weights["layers.0.input_layernorm.weight"]
+            weights["fc.weight"] = torch.nn.Linear(256, 128, bias=False).weight
+            save_file(weights, draft_path / "model.safetensors")
     del model
     sampling = SamplingParams(
         temperature=0, max_tokens=4, ignore_eos=True, detokenize=False, logprobs=4
@@ -379,39 +471,112 @@ def test_weight_cache_backend_llm_restart(vllm_runner, tmp_path, monkeypatch, ba
         attention_config={"backend": "TRITON_ATTN"},
         compilation_config={"mode": 0},
     )
+    if backend == "primary_sleep":
+        with tempfile.TemporaryDirectory() as directory:
+            with pytest.raises(RuntimeError, match="Engine core initialization failed"):
+                vllm_runner(
+                    str(tmp_path),
+                    load_format="ipc_cache",
+                    model_loader_extra_config={"primary_socket_dir": directory},
+                    enable_sleep_mode=True,
+                    **kwargs,
+                )
+            out, err = capfd.readouterr()
+            assert "cannot export CuMem allocations" in out + err
+        return
     with vllm_runner(str(tmp_path), **kwargs) as runner:
         baseline = runner.generate([[1, 2, 3]], sampling, return_logprobs=True)
-    with WeightCacheDaemon(
-        str(tmp_path),
-        tp_size=1,
-        extra_args=[
-            "--weight-cache-backend",
-            backend,
-            "--skip-tokenizer-init",
-            "--enable-flashinfer-autotune"
-            if backend == "vmm_ipc"
-            else "--disable-flashinfer-autotune",
-            "--dtype",
-            "float16",
-            "--max-model-len",
-            "128",
-            "--attention-backend",
-            "TRITON_ATTN",
-            "--kernel-config",
-            '{"enable_jit_warmup": false}',
-        ],
-    ) as daemon:
+    if backend == "primary_eagle":
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            vllm_runner(
+                str(tmp_path),
+                load_format="ipc_cache",
+                model_loader_extra_config={"primary_socket_dir": directory},
+                speculative_config={
+                    "method": "eagle",
+                    "model": str(draft_path),
+                    "num_speculative_tokens": 1,
+                },
+                **kwargs,
+            ) as primary,
+        ):
+            assert primary.generate([[1, 2, 3]], sampling) == baseline[0]
+        return
+    if backend == "primary":
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            vllm_runner(
+                str(tmp_path),
+                load_format="ipc_cache",
+                model_loader_extra_config={"primary_socket_dir": directory},
+                **kwargs,
+            ) as primary,
+            vllm_runner(
+                str(tmp_path),
+                load_format="ipc_cache",
+                model_loader_extra_config={
+                    "socket_dir": directory,
+                    "fallback": False,
+                },
+                **kwargs,
+            ) as secondary,
+        ):
+            for engine in (primary, secondary, primary):
+                assert (
+                    engine.generate([[1, 2, 3]], sampling, return_logprobs=True)
+                    == baseline
+                )
+        return
+    with ExitStack() as engines, ExitStack() as producer:
+        daemon = producer.enter_context(
+            WeightCacheDaemon(
+                str(tmp_path),
+                tp_size=1,
+                extra_args=[
+                    "--weight-cache-backend",
+                    backend,
+                    "--skip-tokenizer-init",
+                    "--enable-flashinfer-autotune"
+                    if backend == "vmm_ipc"
+                    else "--disable-flashinfer-autotune",
+                    "--dtype",
+                    "float16",
+                    "--max-model-len",
+                    "128",
+                    "--attention-backend",
+                    "TRITON_ATTN",
+                    "--kernel-config",
+                    '{"enable_jit_warmup": false}',
+                ],
+            )
+        )
         daemon.wait_until_ready()
         extra_config = {"socket_dir": daemon.socket_dir, "fallback": False}
-        with vllm_runner(
-            str(tmp_path),
-            load_format="ipc_cache",
-            model_loader_extra_config=extra_config,
-            **kwargs,
-        ) as runner:
-            assert (
-                runner.generate([[1, 2, 3]], sampling, return_logprobs=True) == baseline
+        if backend == "vmm_ipc":
+            relay_dir = engines.enter_context(tempfile.TemporaryDirectory())
+            extra_config["relay_socket_dir"] = relay_dir
+        runner = engines.enter_context(
+            vllm_runner(
+                str(tmp_path),
+                load_format="ipc_cache",
+                model_loader_extra_config=extra_config,
+                **kwargs,
             )
+        )
+        assert runner.generate([[1, 2, 3]], sampling, return_logprobs=True) == baseline
+        if backend == "vmm_ipc":
+            producer.close()
+            with vllm_runner(
+                str(tmp_path),
+                load_format="ipc_cache",
+                model_loader_extra_config={"socket_dir": relay_dir, "fallback": False},
+                **kwargs,
+            ) as restarted:
+                assert (
+                    restarted.generate([[1, 2, 3]], sampling, return_logprobs=True)
+                    == baseline
+                )
 
 
 def _check_ple_table(

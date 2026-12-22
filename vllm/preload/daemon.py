@@ -92,7 +92,10 @@ import os
 import select
 import signal
 import socket
-from collections.abc import Callable, Iterable
+import threading
+import weakref
+from collections.abc import Callable, Generator, Iterable
+from concurrent.futures import Future
 
 import torch
 
@@ -117,7 +120,7 @@ from vllm.logger import configure_logging, init_logger
 from vllm.model_executor.model_loader import get_model_loader
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.platforms import current_platform
-from vllm.preload.ipc_backends.base import StorageEntry, StorageRecord
+from vllm.preload.ipc_backends.base import IPCBackendBase, StorageEntry, StorageRecord
 from vllm.preload.ipc_backends.memfd_storage import collect_shared_host_entries
 from vllm.preload.ipc_backends.serial_utils import recv_msg, send_msg
 from vllm.preload.model_share import (
@@ -134,6 +137,7 @@ from vllm.preload.protocol import (
     get_current_device_uuid,
     get_socket_path,
     verify_peer_is_owner,
+    verify_private_dir,
 )
 from vllm.preload.transport import SeedConfig
 from vllm.preload.utils import (
@@ -156,7 +160,262 @@ from vllm.v1.worker.workspace import init_workspace_manager
 logger = init_logger(__name__)
 
 
-class WeightCacheDaemon:
+class LocalWeightServer:
+    """Serve immutable weights from a daemon or a live engine."""
+
+    state: WeightCacheState | None
+    cache_key: WeightCacheKey
+    backend: IPCBackendBase
+    backend_name: str
+    socket_dir: str | None
+    role: DaemonRole
+    global_rank: int
+    is_draft: bool
+    _watchers: list[socket.socket]
+    _entries: list[StorageEntry] | None = None
+
+    @contextlib.contextmanager
+    def _listen(self, *, private: bool = False) -> Generator[socket.socket, None, None]:
+        path = self._socket_path
+        directory = os.path.dirname(path)
+        if private:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            verify_private_dir(directory)
+        else:
+            ensure_private_socket_dir(directory, strict_perms=self.socket_dir is None)
+        lock_fd = self._acquire_gpu_lock(path)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+                server.bind(path)
+                try:
+                    os.chmod(path, 0o600)
+                    server.listen()
+                    yield server
+                finally:
+                    for watcher in self._watchers:
+                        watcher.close()
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path)
+        finally:
+            os.close(lock_fd)
+
+    def _serve_connection(self, conn: socket.socket) -> None:
+        with conn:
+            try:
+                verify_peer_is_owner(conn)
+                self._handle_connection(conn)
+            except (ConnectionError, EOFError):
+                logger.warning("Client disconnected mid-request")
+            except Exception as e:
+                # Report the error back instead of just closing the
+                # socket, but don't let it take the daemon down.
+                logger.exception("Error handling weight cache client; continuing")
+                with contextlib.suppress(OSError):
+                    send_msg(conn, {"status": "error", "message": str(e)})
+
+    def _acquire_gpu_lock(self, socket_path: str) -> int:
+        """Take an exclusive lock guarding this GPU's socket path.
+
+        The lock is advisory and released automatically when the daemon exits
+        (or crashes), so a stale socket is only ever removed by whoever owns
+        the lock. A running daemon holding it makes a second daemon fail fast
+        instead of clobbering the live socket.
+        """
+        lock_fd = os.open(f"{socket_path}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            os.close(lock_fd)
+            raise WeightCacheUnavailableError(
+                f"Another weight cache daemon already owns {socket_path}"
+            ) from e
+        return lock_fd
+
+    @property
+    def _socket_path(self) -> str:
+        return get_socket_path(
+            get_current_device_uuid(),
+            self.socket_dir,
+            is_draft=self.is_draft,
+        )
+
+    def _export_state(
+        self,
+    ) -> tuple[list[StorageEntry], dict, dict[str, str], dict[str, bool]]:
+        """Export this rank's storage handles, manifest, aliases and flags."""
+        assert self.state is not None
+        state = self.state
+        return (
+            self._entries
+            if self._entries is not None
+            else [self.backend.export_storage(record) for record in state.storages],
+            state.manifest,
+            state.aliases,
+            state.attrs,
+        )
+
+    def _handle_connection(self, conn: socket.socket) -> None:
+        request = recv_msg(conn)
+        cmd = request.get("cmd")
+        if cmd == "get_state":
+            self._handle_get_state(conn, request)
+        elif cmd == "get_memory":
+            state = self.state
+            send_msg(
+                conn,
+                {
+                    "status": "ok",
+                    "memory_bytes": exported_weight_bytes(
+                        None if state is None else state.storages
+                    ),
+                    # The launcher maps source GPUs to local device indices
+                    # when it places a same-host mirror.
+                    "gpu_uuid": get_current_device_uuid(),
+                },
+            )
+        elif cmd == "seed" and isinstance(self, WeightCacheDaemon):
+            # A same-host peer's D2D request; the pickle plane can carry the
+            # peer_ipc seed's local sharing handles, which JSON cannot.
+            send_msg(conn, self.d2d.handle_request(request))
+        elif cmd == "watch":
+            self._handle_watch(conn)
+        else:
+            send_msg(conn, {"status": "error", "message": f"Unknown command {cmd!r}"})
+
+    def _handle_get_state(self, conn: socket.socket, request: dict) -> None:
+        client_key = request.get("cache_key")
+        if not isinstance(client_key, WeightCacheKey):
+            send_msg(conn, {"status": "error", "message": "Missing cache_key"})
+            return
+        mismatched = self.cache_key.mismatched_fields(client_key)
+        if mismatched:
+            logger.warning("WeightCacheKey mismatch on fields: %s", mismatched)
+            send_msg(conn, {"status": "mismatch", "fields": mismatched})
+            return
+        storages, manifest, aliases, attrs = self._export_state()
+        send_msg(
+            conn,
+            {
+                "status": "ok",
+                "backend": self.backend_name,
+                "storages": storages,
+                "manifest": manifest,
+                "aliases": aliases,
+                "attrs": attrs,
+                "gpu_uuid": get_current_device_uuid(),
+            },
+        )
+        logger.info_once(
+            "Weight cache %s daemon rank %d sent %d storages (+%d aliases) to engine",
+            self.role,
+            self.global_rank,
+            len(storages),
+            len(aliases),
+        )
+
+    def _handle_watch(self, conn: socket.socket) -> None:
+        """Hold the connection open until this daemon exits.
+
+        Zero-copy engines keep serving from the mapped weights after the
+        daemon exits; the closed connection tells them their daemon is gone.
+        """
+        self._prune_watchers()
+        # serve_forever closes conn after the request; keep a duplicate.
+        self._watchers.append(conn.dup())
+        send_msg(conn, {"status": "ok"})
+
+    def _prune_watchers(self) -> None:
+        """Close the watch connections of engines that have exited."""
+        alive = []
+        for watcher in self._watchers:
+            # Engines never write after the request, so a readable watcher
+            # has been closed by its engine.
+            readable, _, _ = select.select([watcher], [], [], 0)
+            if readable:
+                watcher.close()
+            else:
+                alive.append(watcher)
+        self._watchers = alive
+
+
+class EngineWeightServer(LocalWeightServer):
+    """Serve the engine's weight descriptors on a separate, private endpoint."""
+
+    def __init__(
+        self,
+        socket_dir: str,
+        key: WeightCacheKey,
+        state: WeightCacheState,
+        entries: list[StorageEntry] | None,
+    ) -> None:
+        from vllm.preload.ipc_backends import IPC_BACKENDS
+
+        self.socket_dir = socket_dir
+        self.cache_key = key
+        self.state = state
+
+        self.backend_name = "vmm_ipc" if entries is not None else "torch_ipc"
+        self.backend = IPC_BACKENDS[self.backend_name]()
+        self._entries = entries
+        self.role = "target"
+        self.is_draft = False
+        self.global_rank = (
+            torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        )
+        self._watchers = []
+
+    @classmethod
+    def publish(
+        cls, socket_dir: str, key: WeightCacheKey, model: torch.nn.Module
+    ) -> None:
+        check_ipc_quant_support(model)
+        tensors, kinds, aliases = collect_tensors(model)
+        manifest, storages = build_manifest(tensors, kinds)
+        if any(
+            s.device.type == "cpu" and s.nbytes() and s.is_pinned() for s in storages
+        ):
+            raise ValueError("Use vllm preload for pinned host weights")
+        # Keep the live model's allocations. Each client needs a fresh torch
+        # reduction with its own IPC reference counter.
+        records = [StorageRecord(s, s) for s in storages]
+        state = WeightCacheState(manifest, records, aliases, export_model_attrs(model))
+        torch.accelerator.synchronize()
+        cls(socket_dir, key, state, None).start(model)
+
+    def start(self, model: torch.nn.Module) -> None:
+        stopped = threading.Event()
+        ready: Future[None] = Future()
+        device = torch.accelerator.current_device_index()
+
+        def serve() -> None:
+            try:
+                with (
+                    torch.accelerator.device_index(device),
+                    self._listen(private=True) as server,
+                ):
+                    server.settimeout(0.5)
+                    ready.set_result(None)
+                    while not stopped.is_set():
+                        try:
+                            conn, _ = server.accept()
+                        except TimeoutError:
+                            continue
+                        conn.settimeout(30)
+                        self._serve_connection(conn)
+            except Exception as exc:
+                if not ready.done():
+                    ready.set_exception(exc)
+                else:
+                    logger.exception("Engine weight server stopped")
+
+        threading.Thread(target=serve, daemon=True, name="WeightCacheServer").start()
+        ready.result()
+        weakref.finalize(model, stopped.set)
+
+
+class WeightCacheDaemon(LocalWeightServer):
     """Per-GPU process that loads one shard and serves its shared storage handles."""
 
     def __init__(
@@ -402,50 +661,23 @@ class WeightCacheDaemon:
 
         signal.signal(signal.SIGINT, _shutdown)
         signal.signal(signal.SIGTERM, _shutdown)
-        socket_path = self._socket_path
-        ensure_private_socket_dir(
-            os.path.dirname(socket_path), strict_perms=self.socket_dir is None
-        )
-        # Hold an exclusive per-GPU lock for the daemon's lifetime so a second
-        # daemon cannot remove this daemon's live socket and hijack the path.
-        lock_fd = self._acquire_gpu_lock(socket_path)
-        if os.path.exists(socket_path):
-            os.unlink(socket_path)
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(socket_path)
-        os.chmod(socket_path, 0o600)
-        server.listen()
-        logger.info(
-            "Weight cache %s daemon rank %d serving on %s",
-            self.role,
-            self.global_rank,
-            socket_path,
-        )
-        if ready_callback is not None:
-            ready_callback()
-
-        try:
-            while True:
-                conn, _ = server.accept()
-                self._serve_connection(conn)
-        finally:
-            self._shutdown(server, socket_path, lock_fd)
-
-    def _serve_connection(self, conn: socket.socket) -> None:
-        with conn:
+        with self._listen() as server:
+            logger.info(
+                "Weight cache %s daemon rank %d serving on %s",
+                self.role,
+                self.global_rank,
+                self._socket_path,
+            )
+            if ready_callback is not None:
+                ready_callback()
             try:
-                verify_peer_is_owner(conn)
-                self._handle_connection(conn)
-            except (ConnectionError, EOFError):
-                logger.warning("Client disconnected mid-request")
-            except Exception as e:
-                # Report the error back instead of just closing the
-                # socket, but don't let it take the daemon down.
-                logger.exception("Error handling weight cache client; continuing")
-                with contextlib.suppress(OSError):
-                    send_msg(conn, {"status": "error", "message": str(e)})
+                while True:
+                    conn, _ = server.accept()
+                    self._serve_connection(conn)
+            finally:
+                self._shutdown(server)
 
-    def _shutdown(self, server: socket.socket, socket_path: str, lock_fd: int) -> None:
+    def _shutdown(self, server: socket.socket) -> None:
         server.settimeout(0.5)
 
         def _accept_once() -> None:
@@ -456,141 +688,11 @@ class WeightCacheDaemon:
             conn.settimeout(5.0)
             self._serve_connection(conn)
 
-        try:
-            self.model_share.shutdown(
-                drain=_accept_once,
-                timeout_s=WEIGHT_COPY_LEASE_TIMEOUT_S,
-                raise_on_timeout=True,
-            )
-        finally:
-            server.close()
-            for watcher in self._watchers:
-                watcher.close()
-            if os.path.exists(socket_path):
-                os.unlink(socket_path)
-            os.close(lock_fd)
-
-    def _acquire_gpu_lock(self, socket_path: str) -> int:
-        """Take an exclusive lock guarding this GPU's socket path.
-
-        The lock is advisory and released automatically when the daemon exits
-        (or crashes), so a stale socket is only ever removed by whoever owns
-        the lock. A running daemon holding it makes a second daemon fail fast
-        instead of clobbering the live socket.
-        """
-        lock_fd = os.open(f"{socket_path}.lock", os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as e:
-            os.close(lock_fd)
-            raise WeightCacheUnavailableError(
-                f"Another weight cache daemon already owns {socket_path}"
-            ) from e
-        return lock_fd
-
-    @property
-    def _socket_path(self) -> str:
-        return get_socket_path(
-            get_current_device_uuid(),
-            self.socket_dir,
-            is_draft=self.is_draft,
+        self.model_share.shutdown(
+            drain=_accept_once,
+            timeout_s=WEIGHT_COPY_LEASE_TIMEOUT_S,
+            raise_on_timeout=True,
         )
-
-    def _export_state(
-        self,
-    ) -> tuple[list[StorageEntry], dict, dict[str, str], dict[str, bool]]:
-        """Export this rank's storage handles, manifest, aliases and flags."""
-        assert self.state is not None
-        state = self.state
-        return (
-            [self.backend.export_storage(record) for record in state.storages],
-            state.manifest,
-            state.aliases,
-            state.attrs,
-        )
-
-    def _handle_connection(self, conn: socket.socket) -> None:
-        request = recv_msg(conn)
-        cmd = request.get("cmd")
-        if cmd == "get_state":
-            self._handle_get_state(conn, request)
-        elif cmd == "get_memory":
-            state = self.state
-            send_msg(
-                conn,
-                {
-                    "status": "ok",
-                    "memory_bytes": exported_weight_bytes(
-                        None if state is None else state.storages
-                    ),
-                    # The launcher maps source GPUs to local device indices
-                    # when it places a same-host mirror.
-                    "gpu_uuid": get_current_device_uuid(),
-                },
-            )
-        elif cmd == "seed":
-            # A same-host peer's D2D request; the pickle plane can carry the
-            # peer_ipc seed's local sharing handles, which JSON cannot.
-            send_msg(conn, self.d2d.handle_request(request))
-        elif cmd == "watch":
-            self._handle_watch(conn)
-        else:
-            send_msg(conn, {"status": "error", "message": f"Unknown command {cmd!r}"})
-
-    def _handle_get_state(self, conn: socket.socket, request: dict) -> None:
-        client_key = request.get("cache_key")
-        if not isinstance(client_key, WeightCacheKey):
-            send_msg(conn, {"status": "error", "message": "Missing cache_key"})
-            return
-        mismatched = self.cache_key.mismatched_fields(client_key)
-        if mismatched:
-            logger.warning("WeightCacheKey mismatch on fields: %s", mismatched)
-            send_msg(conn, {"status": "mismatch", "fields": mismatched})
-            return
-        storages, manifest, aliases, attrs = self._export_state()
-        send_msg(
-            conn,
-            {
-                "status": "ok",
-                "backend": self.backend_name,
-                "storages": storages,
-                "manifest": manifest,
-                "aliases": aliases,
-                "attrs": attrs,
-                "gpu_uuid": get_current_device_uuid(),
-            },
-        )
-        logger.info_once(
-            "Weight cache %s daemon rank %d sent %d storages (+%d aliases) to engine",
-            self.role,
-            self.global_rank,
-            len(storages),
-            len(aliases),
-        )
-
-    def _handle_watch(self, conn: socket.socket) -> None:
-        """Hold the connection open until this daemon exits.
-
-        Zero-copy engines keep serving from the mapped weights after the
-        daemon exits; the closed connection tells them their daemon is gone.
-        """
-        self._prune_watchers()
-        # serve_forever closes conn after the request; keep a duplicate.
-        self._watchers.append(conn.dup())
-        send_msg(conn, {"status": "ok"})
-
-    def _prune_watchers(self) -> None:
-        """Close the watch connections of engines that have exited."""
-        alive = []
-        for watcher in self._watchers:
-            # Engines never write after the request, so a readable watcher
-            # has been closed by its engine.
-            readable, _, _ = select.select([watcher], [], [], 0)
-            if readable:
-                watcher.close()
-            else:
-                alive.append(watcher)
-        self._watchers = alive
 
 
 def _run_daemon(
