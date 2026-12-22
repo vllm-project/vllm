@@ -5,6 +5,7 @@
 import ctypes
 import time
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import numpy as np
@@ -12,7 +13,7 @@ import numpy as np
 from vllm.distributed.nixl_utils import NixlWrapper as nixl_agent
 from vllm.distributed.nixl_utils import nixl_agent_config
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
+from vllm.v1.kv_offload.async_lookup import AsyncLookupManager, LookupHit
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -104,6 +105,11 @@ def _build_primary_dram_descriptors(
     return descriptors
 
 
+@dataclass(frozen=True, slots=True)
+class _RemoteWriter(LookupHit):
+    tp: int
+
+
 class ObjAsyncLookupManager(AsyncLookupManager):
     """Async lookup manager for ObjectStoreSecondaryTierManager.
 
@@ -119,15 +125,20 @@ class ObjAsyncLookupManager(AsyncLookupManager):
         super().__init__(tier_type=tier_type)
         self._tier = tier
 
+    def source_tp(self, key: OffloadKey) -> int | None:
+        state = self._lookup_state.get(key)
+        if state is not None and isinstance(state.result, _RemoteWriter):
+            return state.result.tp
+        return None
+
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    ) -> Iterable[bool | LookupHit]:
         fm = self._tier._file_mapper
         if fm.source_tp is not None:
             return self._batch_lookup_any_writer_tp(fm, keys)
         descriptors = [
-            (_PROBE_ADDR, _PROBE_LEN, _PROBE_DEV_ID, fm.get_file_name(k))
-            for k in keys
+            (_PROBE_ADDR, _PROBE_LEN, _PROBE_DEV_ID, fm.get_file_name(k)) for k in keys
         ]
         results = self._tier._agent.query_memory(
             descriptors, self._tier._backend, "OBJ"
@@ -136,10 +147,8 @@ class ObjAsyncLookupManager(AsyncLookupManager):
 
     def _batch_lookup_any_writer_tp(
         self, fm: FileMapper, keys: list[OffloadKey]
-    ) -> list[bool]:
-        """Rank-major canonical pages: a block is present when any compatible
-        writer TP published it. The writer TP of the hit is remembered so the
-        load reads that object and re-maps its layout."""
+    ) -> list[bool | LookupHit]:
+        """Return the winning writer with the probe, preferring the local TP."""
         candidates = fm.source_tp_candidates
         origins = [(key, tp) for key in keys for tp in candidates]
         descriptors = [
@@ -154,17 +163,11 @@ class ObjAsyncLookupManager(AsyncLookupManager):
         results = self._tier._agent.query_memory(
             descriptors, self._tier._backend, "OBJ"
         )
-        found = [False] * len(keys)
-        positions = {key: i for i, key in enumerate(keys)}
-        for (key, tp), result in zip(origins, results, strict=True):
-            if result is None:
-                continue
-            index = positions[key]
-            if found[index]:
-                # Writers are tried in candidate order (own TP first).
-                continue
-            found[index] = True
-            self._tier._remember_source_tp(key, tp)
+        found: list[bool | LookupHit] = [False] * len(keys)
+        for i, ((_, tp), result) in enumerate(zip(origins, results, strict=True)):
+            index = i // len(candidates)
+            if result is not None and not found[index]:
+                found[index] = True if tp == fm.source_tp else _RemoteWriter(tp)
         return found
 
 
@@ -267,10 +270,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             parallel_agnostic=True,
             source_tp_namespace=True,
         )
-        # Rank-major canonical pages this engine did not write itself:
-        # key -> writer TP of the object a lookup found. Populated by the
-        # lookup thread, read on the scheduler thread at submit_load.
-        self._source_tps: dict[OffloadKey, int] = {}
         self._next_obj_dev_id: int = 1  # dev_id=0 is reserved for _exists() probes
 
         self._dram_prepped_handle: nixl_prepped_dlist_handle | None = None
@@ -397,13 +396,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             obj_handle=obj_handle,
         )
 
-    def _remember_source_tp(self, key: OffloadKey, source_tp: int) -> None:
-        """Record the writer TP a lookup found (own TP clears the entry)."""
-        if source_tp == self._file_mapper.source_tp:
-            self._source_tps.pop(key, None)
-        else:
-            self._source_tps[key] = source_tp
-
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
         if not self._request_is_ready(req_context):
             return LookupResult.MISS
@@ -436,19 +428,22 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             )
             return
         self._load_job_keys[job_metadata.job_id] = list(job_metadata.keys)
-        source_tps = {
-            key: tp
-            for key in job_metadata.keys
-            if (tp := self._source_tps.get(key)) is not None
-        }
-        if source_tps:
-            self._load_source_tps[job_metadata.job_id] = source_tps
-        obj_keys = (
-            self._file_mapper.get_file_name(
-                k, source_tp=self._source_tps.get(k)
+        fm = self._file_mapper
+        if fm.source_tp is None:
+            obj_keys = (fm.get_file_name(k) for k in job_metadata.keys)
+        else:
+            # Both the object path and the copy plan use the same snapshot.
+            source_tps = {
+                key: tp
+                for key in job_metadata.keys
+                if (tp := self._lookup_manager.source_tp(key)) is not None
+            }
+            if source_tps:
+                self._load_source_tps[job_metadata.job_id] = source_tps
+            obj_keys = (
+                fm.get_file_name(k, source_tp=source_tps.get(k))
+                for k in job_metadata.keys
             )
-            for k in job_metadata.keys
-        )
         self._submit_transfer(
             job_metadata.job_id, job_metadata.chunk_ids, obj_keys, NIXL_READ
         )
@@ -536,10 +531,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             job = self._store_jobs.pop(result.job_id, None)
             if result.success and job is not None:
                 self._lookup_manager.mark_present(job.keys)
-                # This engine publishes pages in its own TP's layout, which a
-                # later load prefers over another writer's TP.
-                for key in job.keys:
-                    self._source_tps.pop(key, None)
                 if self.events is not None and job.keys:
                     keys = list(job.keys)
                     self.events.append(
