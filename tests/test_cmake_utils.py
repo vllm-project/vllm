@@ -336,13 +336,13 @@ def test_clear_cuda_gencode_flags(tmp_path: Path):
 cmake_minimum_required(VERSION 3.26)
 include("{repo_root / "cmake" / "utils.cmake"}")
 set(CMAKE_CUDA_FLAGS "-Wall -gencode arch=compute_80,code=sm_80")
-clear_cuda_gencode_flags(extracted)
+clear_cuda_gencode_flags(CUDA_ARCH_FLAGS)
 if(NOT "${{CMAKE_CUDA_FLAGS}}" STREQUAL "-Wall ")
   message(FATAL_ERROR "Expected '-Wall ', got '${{CMAKE_CUDA_FLAGS}}'")
 endif()
-if(NOT "${{extracted}}" STREQUAL "-gencode arch=compute_80,code=sm_80")
+if(NOT "${{CUDA_ARCH_FLAGS}}" STREQUAL "-gencode arch=compute_80,code=sm_80")
   message(FATAL_ERROR "Expected '-gencode arch=compute_80,code=sm_80', "
-    "got '${{extracted}}'")
+    "got '${{CUDA_ARCH_FLAGS}}'")
 endif()
 """
     )
