@@ -404,10 +404,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -1908,7 +1909,7 @@ steps:
   - vllm/benchmarks/
   - vllm/entrypoints/openai/
   - vllm/entrypoints/serve/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - tests/utils.py
   - tests/benchmarks/test_serve_cli.py
   - tests/entrypoints/e2e/openai/chat_completion/test_chat_completion.py
@@ -2056,7 +2057,7 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/model_executor/layers
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/entrypoints/generate/beam_search/
   - tests/samplers
   - tests/conftest.py
@@ -3793,7 +3794,7 @@ steps:
   - vllm/model_executor/kernels/linear/
   - vllm/third_party/flash_linear_attention/ops/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/
   - vllm/_aiter_ops.py
   - vllm/platforms/rocm.py
@@ -3961,7 +3962,7 @@ steps:
   - vllm/models/deepseek_v4/
   - vllm/model_executor/models/qwen3_dspark.py
   - vllm/model_executor/layers/fused_moe/
-  - vllm/v1/spec_decode/metrics.py
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/dspark/
   - vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
   - vllm/v1/worker/gpu/spec_decode/speculator.py
@@ -4156,7 +4157,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/core/kv_cache_planning.py
@@ -4190,7 +4191,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/core/kv_cache_planning.py
@@ -4224,7 +4225,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/core/kv_cache_planning.py
@@ -4258,7 +4259,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/core/kv_cache_planning.py
@@ -4292,7 +4293,7 @@ steps:
   - vllm/model_executor/layers/quantization/
   - vllm/model_executor/layers/fused_moe/
   - vllm/v1/attention/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/core/kv_cache_utils.py
   - vllm/v1/core/kv_cache_planning.py
@@ -4422,7 +4423,8 @@ steps:
   source_file_dependencies:
   - vllm/model_executor/models/
   - vllm/model_executor/model_loader/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/distributed/eplb
   - vllm/model_executor/layers/fused_moe/
   - vllm/model_executor/layers/quantization/
@@ -5416,8 +5418,9 @@ steps:
     tests/models/multimodal/test_mimo_v2_omni.py
   - VLLM_WORKER_MULTIPROC_METHOD=spawn pytest -v -s tests/models/multimodal/generation/test_whisper.py -m core_model
 
-- label: ":amd: (MI355 DPX) Multimodal Models (PPL)"
+- label: ":amd: (MI355 DPX) Multimodal Models (PPL) Shard %N"
   timeout_in_minutes: 90
+  parallelism: 3
   mirror_hardwares: [amdexperimental, amdproduction, amdgfx950nightly, amdmi355]
   dind: false
   agent_pool: mi355_dpx
@@ -5427,7 +5430,7 @@ steps:
   - vllm/
   - tests/models/multimodal/generation_ppl_test/
   commands:
-  - pytest -v -s tests/models/multimodal/generation_ppl_test/
+  - pytest -v -s tests/models/multimodal/generation_ppl_test/ --shard-id=$$BUILDKITE_PARALLEL_JOB --num-shards=$$BUILDKITE_PARALLEL_JOB_COUNT
 
 #-----------------------------------------------------  mi355 · models / quantized  -----------------------------------------------------#
 
@@ -5485,7 +5488,7 @@ steps:
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
   - vllm/model_executor/layers
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/entrypoints/generate/beam_search/
   - tests/samplers
   - tests/conftest.py
@@ -5538,7 +5541,8 @@ steps:
   - tests/v1/e2e/spec_decode/
   - tests/evals/gsm8k/
   - tests/utils.py
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/v1/worker/gpu/sample/
   - vllm/v1/worker/gpu/model_runner.py
@@ -5563,10 +5567,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -5581,10 +5586,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - vllm/transformers_utils/configs/speculators/
   - tests/v1/e2e/spec_decode/
@@ -5602,10 +5608,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -5620,10 +5627,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -5639,10 +5647,11 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/model_loader/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/layers/
   - tests/v1/e2e/spec_decode/
   - vllm/platforms/rocm.py
@@ -6197,8 +6206,9 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
-  - vllm/v1/sample/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/v1/worker/gpu/
   - vllm/v1/worker/gpu_worker.py
   - vllm/model_executor/model_loader/
@@ -6243,9 +6253,9 @@ steps:
   - vllm/engine/arg_utils.py
   - vllm/transformers_utils/config.py
   - vllm/transformers_utils/configs/speculators/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - vllm/v1/worker/gpu/spec_decode/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/v1/attention/backends/
   - vllm/v1/attention/selector.py
   - vllm/model_executor/model_loader/
@@ -6271,7 +6281,8 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/models/qwen3_dflash.py
   - vllm/model_executor/models/qwen3_dflash2.py
@@ -6279,7 +6290,7 @@ steps:
   - vllm/model_executor/models/laguna_dflash.py
   - tests/v1/e2e/spec_decode/
   - vllm/v1/attention/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/model_loader/
   - vllm/model_executor/layers/
   - vllm/model_executor/models/qwen3.py
@@ -6296,13 +6307,14 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/model_executor/models/qwen3_dspark.py
   - vllm/model_executor/models/gemma4_dspark.py
   - tests/v1/e2e/spec_decode/
   - vllm/v1/attention/
-  - vllm/v1/sample/
+  - vllm/v1/worker/gpu/sample/topk_topp_
   - vllm/model_executor/model_loader/
   - vllm/model_executor/layers/
   - vllm/model_executor/models/qwen3.py
@@ -6333,7 +6345,8 @@ steps:
   - vllm/model_executor/layers/
   - vllm/v1/attention/
   - vllm/v1/engine/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/v1/worker/gpu/spec_decode/
   - vllm/platforms/rocm.py
   commands:
@@ -6347,7 +6360,7 @@ steps:
   optional: true
   working_dir: "/vllm-workspace/"
   source_file_dependencies:
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
   - tests/v1/spec_decode/test_acceptance_length.py
   - vllm/platforms/rocm.py
   commands:
@@ -6468,7 +6481,7 @@ steps:
   - vllm/v1/worker/gpu/
   - vllm/v1/worker/gpu_worker.py
   - vllm/model_executor/warmup/
-  - vllm/v1/sample/ops/topk_topp_sampler.py
+  - vllm/v1/worker/gpu/sample/topk_topp_sampler.py
   - vllm/utils/jit_monitor.py
   - vllm/config/observability.py
   - vllm/platforms/rocm.py

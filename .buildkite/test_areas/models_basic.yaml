@@ -16,6 +16,7 @@ steps:
   - tests/models/test_beam_numerics.py
   - tests/models/test_beam_weight_mapping.py
   - tests/models/test_nemotron_decision.py
+  - tests/config_utils.py
   - tests/v1/spec_decode/test_dflash2.py
   working_dir: "/vllm-workspace/"
   commands:
@@ -104,6 +105,9 @@ steps:
   - tests/models/hy_v4/test_hy_v4_mrope.py
   - tests/models/hy_v4_flash/
   - tests/models/ergo/test_strict_thinking.py
+  - tests/models/ergo/test_compressed_tensors_naming.py
+  - tests/models/ergo/nvidia/test_moe.py
+  - tests/kernels/moe/test_moe_weight_loading_padded.py
   working_dir: "/vllm-workspace/"
   commands:
     - >-
@@ -134,6 +138,8 @@ steps:
       tests/models/hy_v4_flash/test_sm120_sink.py
       tests/models/hy_v4_flash/test_sm120_sink_gpu.py
       tests/models/ergo/test_strict_thinking.py
+      tests/models/ergo/test_compressed_tensors_naming.py
+      tests/models/ergo/nvidia/test_moe.py
   mirror:
     amd:
       label: ":amd: (MI355) Basic Models (Other)"
@@ -459,7 +465,8 @@ steps:
   - vllm/distributed/kv_transfer/kv_connector/v1/mooncake_store/
   - vllm/distributed/mooncake_store.py
   - vllm/v1/simple_kv_offload/
-  - vllm/v1/spec_decode/
+  - vllm/v1/metrics/spec_decode.py
+  - vllm/config/speculative.py
   - vllm/model_executor/layers/mamba/
   - tests/models/kimi_k3/test_prefix_cache.py
   - .buildkite/scripts/check-kv-connectors.sh
@@ -784,6 +791,21 @@ steps:
   commands:
   - pytest -v -s tests/models/nemotron_shortcut/
 
+- label: ":nvidia: (H100) Nemotron Shortcut BF16 Expert Graph Replay"
+  key: nemotron-shortcut-bf16-expert-graph-replay-h100
+  timeout_in_minutes: 20
+  device: h100
+  num_devices: 1
+  source_file_dependencies:
+  - vllm/models/nemotron_shortcut/nvidia/moe/kernels.py
+  - vllm/model_executor/layers/fused_moe/moe_align_block_size.py
+  - tests/models/nemotron_shortcut/moe/test_kernels.py
+  working_dir: "/vllm-workspace/"
+  commands:
+  - >-
+    pytest -v -s
+    tests/models/nemotron_shortcut/moe/test_kernels.py::test_bf16_experts_preserve_route_order_on_graph_replay
+
 - label: ":computer: (CPU) Basic Models Other"
   key: basic-models-test-other-cpu
   automatic_shard: true
@@ -819,7 +841,6 @@ steps:
   - tests/models/transformers/test_layer_registry.py
   - tests/models/test_cohere2_moe.py
   - tests/models/test_cohere2_moe_parallel_block.py
-  - tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
   - tests/models/deepseek_v41/test_quant_config.py
   device: cpu-small
@@ -853,7 +874,6 @@ steps:
       tests/models/test_beam_numerics.py
       tests/models/test_cohere2_moe.py
       tests/models/test_cohere2_moe_parallel_block.py
-      tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
       tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
       tests/models/deepseek_v41/test_quant_config.py
 
@@ -953,6 +973,8 @@ steps:
   device: h100
   num_devices: 1
   source_file_dependencies:
+  - cmake/external_projects/flashmla.cmake
+  - vllm/v1/attention/ops/flashmla.py
   - vllm/models/deepseek_v41/nvidia/
   - vllm/models/deepseek_v41/attention.py
   - vllm/models/deepseek_v41/common/
@@ -962,11 +984,6 @@ steps:
   commands:
   - >-
     pytest -v -s
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_gemv.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_indexer_row_shard.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_kernels.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_mhc.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_mhc_projection.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_selection.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_sparse_mla.py
@@ -990,7 +1007,7 @@ steps:
   - >-
     pytest -v -s tests/models/mistral
     --ignore=tests/models/mistral/mistral_large4/amd_specialized_decode
-  - pytest -v -s tests/models/test_initialization.py -k MistralLarge5
+  - pytest -v -s tests/models/test_initialization.py -k Mistral5
   mirror:
     amd:
       automatic_shard: true
