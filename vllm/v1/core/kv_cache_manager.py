@@ -924,6 +924,27 @@ class KVCacheManager:
         """Get the blocks of a request."""
         return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
 
+    def protect_waiting_prefix(self, request: Request) -> int:
+        """Refresh free cached prefix blocks needed by a waiting request to the
+        MRU tail of the free queue.
+
+        Performs a read-only prefix lookup (no refcount mutations or cache
+        events) and refreshes hit blocks in reverse order so shallower prefix
+        roots sit furthest from eviction.
+        """
+        if not self.prefix_cache_lookup_enabled(request):
+            return 0
+        max_len = request.get_max_cache_hit_length(None)
+        computed, _, _ = self.coordinator.find_longest_cache_hit(
+            request.block_hashes, max_len, request.num_tokens
+        )
+        blocks_to_protect: list[KVCacheBlock] = []
+        for group_blocks in computed:
+            blocks_to_protect.extend(reversed(group_blocks))
+        if not blocks_to_protect:
+            return 0
+        return self.block_pool.protect_blocks(blocks_to_protect)
+
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""
         return self.get_blocks(request_id).get_block_ids()

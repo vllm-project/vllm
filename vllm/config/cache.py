@@ -290,6 +290,10 @@ class CacheConfig:
     `ModelConfig` and that value should be manually duplicated here."""
     enable_prefix_caching: bool = True
     """Whether to enable prefix caching."""
+    waiting_queue_eviction_protect_window: int = Field(default=0, ge=0)
+    """Number of imminent waiting requests whose free cached prefix blocks are
+    refreshed to the MRU tail of the free queue before running-request
+    allocations (0 disables waiting-queue eviction protection)."""
     prefix_caching_hash_algo: PrefixCachingHashAlgo = "sha256"
     """Set the hash algorithm for prefix caching:
 
@@ -472,6 +476,7 @@ class CacheConfig:
             "is_attention_free",
             "num_gpu_blocks_override",
             "enable_prefix_caching",
+            "waiting_queue_eviction_protect_window",
             "prefix_caching_hash_algo",
             "prefix_cache_retention_interval",
             # Prefix-caching implementation detail (doesn't affect compiled graph).
