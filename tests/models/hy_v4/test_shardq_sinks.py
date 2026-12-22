@@ -269,7 +269,7 @@ def test_sinks_need_a_backend_that_applies_them():
     )
     with (
         set_current_vllm_config(config),
-        set_default_torch_dtype(torch.bfloat16),
+        set_default_torch_dtype(torch.float16),
         patch.object(
             type(current_platform),
             "get_device_capability",
@@ -277,4 +277,4 @@ def test_sinks_need_a_backend_that_applies_them():
         ),
         pytest.raises(ValueError, match="attention sinks not supported"),
     ):
-        HYV4MLAAttention._resolve_sink_backend(layer, "fp8_e4m3")
+        HYV4MLAAttention._resolve_sink_backend(layer, "auto")
