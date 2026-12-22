@@ -389,8 +389,6 @@ class ToolParserTests:
     ):
         """Streamed results must not depend on how many tokens each delta carries,
         as with MTP/speculative decoding or `--stream-interval` > 1."""
-        if "test_streaming_reconstruction" in test_config.xfail_streaming:
-            pytest.skip("one-token streaming is already a known failure here")
         self.apply_xfail_mark(request, test_config, "test_multi_token_deltas", True)
         parser_cls = ToolParserManager.get_tool_parser(test_config.parser_name)
 
