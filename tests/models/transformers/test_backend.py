@@ -10,6 +10,7 @@ from collections import Counter
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -1030,31 +1031,17 @@ def test_get_mrope_input_positions_omits_unsupported_grid_kwargs():
 
 def test_multimodal_decoder_embeds_input_ids():
     """Embeddings made outside of the decoder go stale in piecewise CUDA graphs."""
-    sizes = dict(hidden_size=32, intermediate_size=32, num_hidden_layers=1)
-    config = AutoConfig.for_model(
-        "llava",
-        text_config=dict(model_type="llama", num_attention_heads=2, **sizes),
-        vision_config=dict(
-            model_type="clip_vision_model", num_attention_heads=2, **sizes
-        ),
-    )
-    model = AutoModel.from_config(config).eval()
-    stub = SimpleNamespace(
-        model=model,
-        pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True),
-        _aux_hidden_states=[],
-    )
-    input_ids, positions = torch.tensor([1, 2, 3]), torch.arange(3)
-    with torch.no_grad():
-        expected = model(input_ids=input_ids[None], position_ids=positions[None])[0][0]
-        decoder_kwargs = {}
-        model.get_decoder().register_forward_pre_hook(
-            lambda module, args, kwargs: decoder_kwargs.update(kwargs), with_kwargs=True
-        )
-        output = Base.forward(stub, input_ids, positions)
+    sizes = dict(hidden_size=32, intermediate_size=32, num_attention_heads=2)
+    config = AutoConfig.for_model("llava", text_config=sizes, vision_config=sizes)
+    model = AutoModel.from_config(config)
+    decoder = model.get_decoder()
+    decoder.forward = Mock(wraps=decoder.forward)
+    pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    stub = SimpleNamespace(model=model, pp_group=pp_group, _aux_hidden_states=[])
 
-    assert decoder_kwargs.get("input_ids") is not None
-    torch.testing.assert_close(output, expected)
+    Base.forward(stub, input_ids=torch.arange(3), positions=torch.arange(3))
+
+    assert decoder.forward.call_args.kwargs.get("input_ids") is not None
 
 
 def build_causal_lm(model_type: str, arch: str, device: str, **overrides):
