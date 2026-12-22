@@ -1016,6 +1016,28 @@ class TestInlineSystemMessageInMessagesArray:
         assert result.messages[0]["role"] == "user"
         assert result.messages[1]["role"] == "assistant"
 
+    def test_detect_merge_inline_system_allows_generation_tag(self):
+        template = (
+            "{% for m in messages %}"
+            "{% if m['role'] == 'assistant' %}"
+            "{% generation %}{{ m['content'] }}{% endgeneration %}"
+            "{% else %}{{ m['role'] }}:{{ m['content'] }}{% endif %}"
+            "{% endfor %}"
+        )
+        assert AnthropicServingMessages._detect_merge_inline_system(template) is False
+
+    def test_detect_merge_inline_system_rejects_non_leading_with_generation_tag(self):
+        template = (
+            "{% for m in messages %}"
+            "{% if m['role'] == 'system' and not loop.first %}"
+            "{{ raise_exception('system must be first') }}"
+            "{% elif m['role'] == 'assistant' %}"
+            "{% generation %}{{ m['content'] }}{% endgeneration %}"
+            "{% else %}{{ m['role'] }}:{{ m['content'] }}{% endif %}"
+            "{% endfor %}"
+        )
+        assert AnthropicServingMessages._detect_merge_inline_system(template) is True
+
     def test_inline_system_billing_header_mixed_with_content(self):
         """Inline system with billing header block + real content."""
         request = _make_request(

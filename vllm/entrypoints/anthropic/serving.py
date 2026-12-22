@@ -58,7 +58,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.renderers.chat_utils.types import ConversationMessage
-from vllm.renderers.hf import HfRenderer
+from vllm.renderers.hf import AssistantTracker, HfRenderer
 from vllm.renderers.inputs.preprocess import (
     extract_prompt_components,
     parse_dec_only_prompt,
@@ -350,7 +350,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             env = jinja2.sandbox.ImmutableSandboxedEnvironment(
                 trim_blocks=True,
                 lstrip_blocks=True,
-                extensions=[jinja2.ext.loopcontrols],
+                extensions=[AssistantTracker, jinja2.ext.loopcontrols],
             )
             env.from_string(chat_template).render(
                 messages=[

@@ -791,7 +791,7 @@ def resolve_chat_template_content_format(
 
 
 # adapted from https://github.com/huggingface/transformers/blob/v4.56.2/src/transformers/utils/chat_template_utils.py#L398-L412
-# only preserve the parse function used to resolve chat template kwargs
+# preserves parse support and renders the wrapped block unchanged for probes.
 class AssistantTracker(jinja2.ext.Extension):
     tags = {"generation"}
 
@@ -801,6 +801,11 @@ class AssistantTracker(jinja2.ext.Extension):
         call = self.call_method("_generation_support")
         call_block = jinja2.nodes.CallBlock(call, [], [], body)
         return call_block.set_lineno(lineno)
+
+    def _generation_support(  # unref: ignore[unused-method]
+        self, caller: Callable[[], str]
+    ) -> str:
+        return caller()
 
 
 def _resolve_chat_template_kwargs(chat_template: str) -> Set[str]:
