@@ -5,7 +5,7 @@
 # (vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/).
 """Scheduler-side logic for MooncakeStoreConnector."""
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
@@ -181,8 +181,9 @@ class MooncakeStoreScheduler:
         self._kv_cache_manager: KVCacheManager | None = None
         self._num_workers = vllm_config.parallel_config.world_size
         self._next_store_job_id = 0
-        # store_job_id -> (referenced block ids, ranks yet to report completion)
-        self._pinned_saves: dict[int, tuple[list[int], int]] = {}
+        # store_job_id -> (referenced block ids per KV cache group, ranks yet to
+        # report completion)
+        self._pinned_saves: dict[int, tuple[tuple[list[int], ...], int]] = {}
 
         # Per-request state
         self.load_specs: dict[str, LoadSpec] = {}  # to be loaded
@@ -537,7 +538,7 @@ class MooncakeStoreScheduler:
             )
 
     def _reference_save_blocks(self, requests: list[ReqMeta]) -> None:
-        """Take a GPU block reference for every store job this step emits.
+        """Take a block reference for every store job this step emits.
 
         The worker DMAs out of these blocks after the step that scheduled them,
         so a reference keeps them out of the free queue even once the request
@@ -574,29 +575,53 @@ class MooncakeStoreScheduler:
                         + coord.num_hash_lookahead_tokens
                     ]
                 )
-            req_meta.store_job_id = store_job_id = self._next_store_job_id
+            req_meta.store_job_id = self._next_store_job_id
             self._next_store_job_id += 1
-            block_ids = [put.block_id for put in req_meta.boundary_puts or []]
-            assert NULL_BLOCK_ID not in block_ids, (
-                "A null block cannot back a boundary put"
-            )
+            blocks = [
+                (put.group_id, put.block_id) for put in req_meta.boundary_puts or []
+            ]
             if req_meta.token_len_chunk:
                 # Each rank may retry from an earlier successful save offset.
-                block_ids.extend(
-                    block_id
+                blocks.extend(
+                    (group_id, block_id)
                     for group_id, group in enumerate(req_meta.block_ids)
                     if group_id not in self._boundary_state_group_ids
                     for block_id in group
                     if block_id != NULL_BLOCK_ID
                 )
-            # An aligned boundary block may also be present in the request's
-            # block table. Take and release exactly one reference per block.
-            block_ids = list(dict.fromkeys(block_ids))
-            assert NULL_BLOCK_ID not in block_ids
-            if not block_ids:
-                continue
-            self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
-            kv_cache_manager.touch_block_ids(block_ids)
+            self._pin_save_blocks(req_meta.store_job_id, blocks)
+
+    def _pin_save_blocks(
+        self, store_job_id: int, blocks: Iterable[tuple[int, int]]
+    ) -> None:
+        """Reference `(store group id, block id)` pairs until every rank
+        reports the store job done.
+
+        Each group's block ids index that group's own block pool (HiSparse's
+        host group does not use the GPU pool), so references are kept per KV
+        cache group.
+        """
+        kv_cache_manager = self._kv_cache_manager
+        assert kv_cache_manager is not None
+        # An aligned boundary block may also be present in the request's
+        # block table. Take and release exactly one reference per block.
+        by_group: list[dict[int, None]] = [
+            {} for _ in self.kv_cache_config.kv_cache_groups
+        ]
+        kv_cache_group_ids = {
+            store_group_id: group_id
+            for group_id, store_group_id in (
+                self._store_group_id_by_kv_cache_group_id.items()
+            )
+        }
+        for store_group_id, block_id in blocks:
+            assert block_id != NULL_BLOCK_ID, "A null block cannot be stored"
+            by_group[kv_cache_group_ids[store_group_id]][block_id] = None
+        block_ids = tuple(list(ids) for ids in by_group)
+        if not any(block_ids):
+            return
+        self._pinned_saves[store_job_id] = (block_ids, self._num_workers)
+        kv_cache_manager.touch_blocks_by_group(block_ids)
 
     def register_finished_lookahead_save(
         self,
@@ -698,19 +723,16 @@ class MooncakeStoreScheduler:
             ),
             *mamba_puts,
         ]
-        pinned_block_ids = list(
-            dict.fromkeys(put.block_id for put in req_meta.boundary_puts)
-        )
-
-        kv_cache_manager = self._kv_cache_manager
-        assert kv_cache_manager is not None, (
+        assert self._kv_cache_manager is not None, (
             "KVCacheManager must be bound before a finish-time handoff"
         )
         assert request.request_id not in self._finished_partial_tail_metas
         store_job_id = self._next_store_job_id
         self._next_store_job_id += 1
-        self._pinned_saves[store_job_id] = (pinned_block_ids, self._num_workers)
-        kv_cache_manager.touch_block_ids(pinned_block_ids)
+        self._pin_save_blocks(
+            store_job_id,
+            ((put.group_id, put.block_id) for put in req_meta.boundary_puts),
+        )
 
         req_meta.store_job_id = store_job_id
         self._finished_partial_tail_metas[request.request_id] = req_meta
@@ -810,7 +832,7 @@ class MooncakeStoreScheduler:
             )
             del self._pinned_saves[store_job_id]
             # Tail-first, as elsewhere, so the shared prefix is evicted last.
-            kv_cache_manager.free_block_ids(reversed(block_ids))
+            kv_cache_manager.free_blocks_by_group([ids[::-1] for ids in block_ids])
 
     def has_pending_push_work(self) -> bool:
         """Keep the engine stepping while any store job still holds block refs.

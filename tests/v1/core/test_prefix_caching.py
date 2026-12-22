@@ -526,6 +526,38 @@ def test_hisparse_teardown_with_live_request_frees_pools():
     assert [ref() for ref in refs] == [None, None, None]
 
 
+def test_hisparse_touch_and_free_blocks_by_group():
+    """Block IDs of the host group index the host pool, not the GPU pool."""
+    manager = make_hisparse_kv_cache_manager(16, 64, transfer_device_cache=True)
+    gpu_pool = manager.block_pool
+    host_pool = get_hisparse_coordinator(manager).get_host_block_pool()
+    assert host_pool is not None
+    num_free_gpu = gpu_pool.get_num_free_blocks()
+    num_free_host = host_pool.get_num_free_blocks()
+    # Host block 2 shares an ID with an unrelated GPU block; host block 40 is
+    # past the end of the 16-block GPU pool. The null block is never referenced.
+    block_ids = ([2, 40], [0, 3], [], [])
+
+    manager.touch_blocks_by_group(block_ids)
+    assert [host_pool.blocks[i].ref_cnt for i in (2, 40)] == [1, 1]
+    assert gpu_pool.blocks[2].ref_cnt == 0
+    assert gpu_pool.blocks[3].ref_cnt == 1
+    assert host_pool.get_num_free_blocks() == num_free_host - 2
+    assert gpu_pool.get_num_free_blocks() == num_free_gpu - 1
+
+    manager.free_blocks_by_group(block_ids)
+    assert [host_pool.blocks[i].ref_cnt for i in (2, 40)] == [0, 0]
+    assert gpu_pool.blocks[2].ref_cnt == 0
+    assert gpu_pool.blocks[3].ref_cnt == 0
+    assert host_pool.get_num_free_blocks() == num_free_host
+    assert gpu_pool.get_num_free_blocks() == num_free_gpu
+
+    with pytest.raises(ValueError):
+        manager.touch_blocks_by_group(([2], [3]))
+    with pytest.raises(ValueError):
+        manager.free_blocks_by_group(([2], [3]))
+
+
 def test_hisparse_readmitted_request_resends_its_full_residency():
     """A preempted request may resume in a worker state row holding another
     request's residency, so its first update must cover every page again."""
@@ -8187,4 +8219,10 @@ def test_kv_cache_manager_encapsulation_helpers():
     manager.touch_block_ids([fa_bid])
     assert manager.get_num_free_blocks() == initial_free - 1
     manager.free_block_ids([fa_bid])
+    assert manager.get_num_free_blocks() == initial_free
+
+    # Per-group pinning on a pool shared by both groups.
+    manager.touch_blocks_by_group(([fa_bid], [fa_bid + 1]))
+    assert manager.get_num_free_blocks() == initial_free - 2
+    manager.free_blocks_by_group(([fa_bid], [fa_bid + 1]))
     assert manager.get_num_free_blocks() == initial_free

@@ -1003,6 +1003,25 @@ class KVCacheManager:
         for manager, ids in zip(self.coordinator.single_type_managers, block_ids):
             manager.block_pool.evict_blocks(ids)
 
+    def touch_blocks_by_group(self, block_ids: Sequence[Iterable[int]]) -> None:
+        """Increment refcounts given one collection of block IDs per KV cache
+        group. Each group's IDs index its own block pool, which differs from
+        the GPU pool for host-resident groups such as HiSparse's."""
+        for manager, ids in zip(
+            self.coordinator.single_type_managers, block_ids, strict=True
+        ):
+            pool = manager.block_pool
+            pool.touch([pool.blocks[bid] for bid in ids])
+
+    def free_blocks_by_group(self, block_ids: Sequence[Iterable[int]]) -> None:
+        """Release refcounts taken by `touch_blocks_by_group`. Each group's
+        blocks are freed in the given order."""
+        for manager, ids in zip(
+            self.coordinator.single_type_managers, block_ids, strict=True
+        ):
+            pool = manager.block_pool
+            pool.free_blocks(pool.blocks[bid] for bid in ids)
+
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""
         cached_tokens: int | None = None
