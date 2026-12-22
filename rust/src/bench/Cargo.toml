@@ -5,6 +5,19 @@ edition.workspace = true
 description = "High-performance benchmark client for vLLM serving endpoints"
 license.workspace = true
 
+[features]
+default = ["mm-processor"]
+# The offline `mm-processor` benchmark, which drives a managed engine through
+# the frontend's chat pipeline. The online benchmark needs only HTTP.
+mm-processor = [
+    "dep:vllm-chat",
+    "dep:vllm-engine-core-client",
+    "dep:vllm-llm",
+    "dep:vllm-managed-engine",
+    "dep:vllm-mm-cache",
+    "dep:vllm-text",
+]
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
@@ -37,12 +50,12 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 vllm-build-info.workspace = true
-vllm-chat.workspace = true
-vllm-engine-core-client.workspace = true
-vllm-llm.workspace = true
-vllm-managed-engine.workspace = true
-vllm-mm-cache.workspace = true
-vllm-text.workspace = true
+vllm-chat = { workspace = true, optional = true }
+vllm-engine-core-client = { workspace = true, optional = true }
+vllm-llm = { workspace = true, optional = true }
+vllm-managed-engine = { workspace = true, optional = true }
+vllm-mm-cache = { workspace = true, optional = true }
+vllm-text = { workspace = true, optional = true }
 vllm-tracing.workspace = true
 
 [lints]

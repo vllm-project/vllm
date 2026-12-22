@@ -9,7 +9,22 @@ name = "vllm-rs"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["frontend", "bench"]
+# Commands `serve`, `frontend` and `render`, and the arguments they share with
+# embedding applications.
+frontend = [
+    "dep:vllm-chat",
+    "dep:vllm-engine-core-client",
+    "dep:vllm-managed-engine",
+    "dep:vllm-mm-cache",
+    "dep:vllm-remote-llm",
+    "dep:vllm-server",
+    "dep:vllm-text",
+    # Measures the frontend's own preprocessing, so it needs both features.
+    "vllm-bench?/mm-processor",
+]
+# Command `bench`.
+bench = ["dep:vllm-bench"]
 native-tls-vendored = ["dep:native-tls-vendored"]
 
 [dependencies]
@@ -30,15 +45,15 @@ tokio = { workspace = true, features = ["signal"] }
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-vllm-bench.workspace = true
+vllm-bench = { workspace = true, optional = true }
 vllm-build-info.workspace = true
-vllm-chat.workspace = true
-vllm-engine-core-client.workspace = true
-vllm-managed-engine.workspace = true
-vllm-mm-cache.workspace = true
-vllm-remote-llm.workspace = true
-vllm-server.workspace = true
-vllm-text.workspace = true
+vllm-chat = { workspace = true, optional = true }
+vllm-engine-core-client = { workspace = true, optional = true }
+vllm-managed-engine = { workspace = true, optional = true }
+vllm-mm-cache = { workspace = true, optional = true }
+vllm-remote-llm = { workspace = true, optional = true }
+vllm-server = { workspace = true, optional = true }
+vllm-text = { workspace = true, optional = true }
 vllm-tracing.workspace = true
 
 [dev-dependencies]
@@ -54,7 +69,28 @@ zeromq.workspace = true
 
 [[example]]
 name = "provided_llm"
+required-features = ["frontend"]
 test = true
+
+[[test]]
+name = "dry_run"
+required-features = ["frontend"]
+
+[[test]]
+name = "frontend_logging"
+required-features = ["frontend"]
+
+[[test]]
+name = "nofile_limit"
+required-features = ["frontend"]
+
+[[test]]
+name = "remote_generation"
+required-features = ["frontend"]
+
+[[test]]
+name = "server_args"
+required-features = ["frontend"]
 
 [lints]
 workspace = true
