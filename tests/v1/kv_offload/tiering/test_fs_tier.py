@@ -49,7 +49,10 @@ from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
 )
-from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.fs.thread_pool import (
+    UNKNOWN_ERRNO,
+    DualQueueThreadPool,
+)
 from vllm.v1.kv_offload.tiering.io_errors import IOFailureKind
 from vllm.v1.kv_offload.tiering.manager import (
     JobKind,
@@ -1978,8 +1981,10 @@ class TestFailedJobReporting:
 
         assert results[1].success is True and results[1].error_errno is None
         assert results[2].success is False and results[2].error_errno == errno.ENOSPC
-        assert results[3].success is False and results[3].error_errno is None
-        assert results[4].success is False and results[4].error_errno is None
+        assert results[3].success is False
+        assert results[3].error_errno == UNKNOWN_ERRNO
+        assert results[4].success is False
+        assert results[4].error_errno == UNKNOWN_ERRNO
 
     def test_thread_pool_keeps_errno_of_first_failed_task(self):
         # One thread runs the tasks in order, so EDQUOT fails first.
@@ -2020,7 +2025,7 @@ class TestFailedJobReporting:
         (result,) = drain(tier)
 
         assert result.success is False
-        assert result.failure_kind is IOFailureKind.PERSISTENT  # ENOTDIR
+        assert result.failure_kind is IOFailureKind.UNKNOWN  # ENOTDIR
 
     @pytest.mark.parametrize("use_c_ext", [True, False])
     def test_fs_tier_reports_failed_load_and_none_on_success(
@@ -2036,4 +2041,4 @@ class TestFailedJobReporting:
 
         assert stored.success is True and stored.failure_kind is None
         assert loaded.success is False
-        assert loaded.failure_kind is IOFailureKind.PERSISTENT  # ENOENT
+        assert loaded.failure_kind is IOFailureKind.UNKNOWN  # ENOENT

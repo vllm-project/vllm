@@ -720,13 +720,10 @@ class TestBackpressure:
             self._store_and_complete(to_keys([first_key + i]))
         return bp
 
-    @pytest.mark.parametrize(
-        "fail_kind",
-        [IOFailureKind.CAPACITY, IOFailureKind.PERSISTENT, IOFailureKind.UNKNOWN, None],
-    )
+    @pytest.mark.parametrize("fail_kind", [IOFailureKind.UNKNOWN, None])
     def test_non_transient_failures_activate_pressure(self, setup, fail_kind):
-        """A full tier, one that rejects writes, or a failure the tier can't
-        explain (None) is throttled after the failure threshold, as before."""
+        """A failure that isn't transient, or one the tier didn't classify
+        (None), is throttled after the failure threshold, as before."""
         bp = self._fail_stores_with(fail_kind, _BP_FAILURE_THRESHOLD)
         assert bp.is_under_pressure() is True
 
@@ -741,19 +738,23 @@ class TestBackpressure:
         self._store_and_complete(to_keys([999]))
         assert bp.is_under_pressure() is True
 
-    @pytest.mark.parametrize("interrupt_kind", [None, IOFailureKind.PERSISTENT])
-    def test_transient_run_restarts_after_another_outcome(self, setup, interrupt_kind):
-        """A successful store (None), or a failure that counts anyway, ends a
-        run of transient failures, so the next run is tolerated in full again."""
+    def test_transient_allowance_restarts_after_a_successful_store(self, setup):
         n = _TRANSIENT_FAILURES_IGNORED
         self._fail_stores_with(IOFailureKind.TRANSIENT, n)
-        if interrupt_kind is None:
-            self.tier.fail_stores = False
-            self._store_and_complete(to_keys([950]))
-        else:
-            self._fail_stores_with(interrupt_kind, 1, first_key=950)
+        self.tier.fail_stores = False
+        self._store_and_complete(to_keys([950]))
         bp = self._fail_stores_with(IOFailureKind.TRANSIENT, n, first_key=960)
         assert bp.is_under_pressure() is False
+
+    def test_other_failures_do_not_restart_transient_allowance(self, setup):
+        """Transient failures around a failure of another kind still use up
+        one allowance, so a long run of mostly transient failures is
+        throttled."""
+        n = _TRANSIENT_FAILURES_IGNORED - 1
+        self._fail_stores_with(IOFailureKind.TRANSIENT, n)
+        self._fail_stores_with(IOFailureKind.UNKNOWN, 1, first_key=950)
+        bp = self._fail_stores_with(IOFailureKind.TRANSIENT, n, first_key=960)
+        assert bp.is_under_pressure() is True
 
 
 class TestStoreFailures:

@@ -6,10 +6,7 @@ import time
 from abc import ABC, abstractmethod
 
 from vllm.v1.kv_offload.base import Locality
-from vllm.v1.kv_offload.tiering.io_errors import (
-    IOFailureKind,
-    indicates_tier_pressure,
-)
+from vllm.v1.kv_offload.tiering.io_errors import IOFailureKind
 
 
 class BackpressurePolicy(ABC):
@@ -331,7 +328,8 @@ class EMABackpressureDetector(BackpressureDetector):
         # failures.
         self._failure_threshold = failure_threshold
         self._consecutive_failures: int = 0
-        # Consecutive transient failures, up to _TRANSIENT_FAILURES_IGNORED.
+        # Transient failures since the last successful store, up to
+        # _TRANSIENT_FAILURES_IGNORED.
         self._transient_failures: int = 0
         # Failure-induced pressure can start before warmup completes, so it
         # must be allowed to decay during warmup.
@@ -384,17 +382,18 @@ class EMABackpressureDetector(BackpressureDetector):
     def on_store_failed(self, kind: IOFailureKind = IOFailureKind.UNKNOWN) -> None:
         """Enter pressure after `failure_threshold` consecutive failures.
 
-        The first `_TRANSIENT_FAILURES_IGNORED` transient failures in a row
-        don't count; a successful store or a failure of another kind ends
-        the run. Idle decay then lets probe stores through: a failed probe
-        re-enters pressure at once, and a successful one resets the failure
-        streak.
+        The first `_TRANSIENT_FAILURES_IGNORED` transient failures since the
+        last successful store don't count; failures of other kinds in between
+        don't restart that allowance. Idle decay then lets probe stores
+        through: a failed probe re-enters pressure at once, and a successful
+        one resets the failure streak.
         """
         if self._failure_threshold is None:
             return
-        if indicates_tier_pressure(kind):
-            self._transient_failures = 0
-        elif self._transient_failures < self._TRANSIENT_FAILURES_IGNORED:
+        if (
+            kind is IOFailureKind.TRANSIENT
+            and self._transient_failures < self._TRANSIENT_FAILURES_IGNORED
+        ):
             self._transient_failures += 1
             return
         self._consecutive_failures += 1

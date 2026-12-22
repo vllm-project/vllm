@@ -20,14 +20,18 @@ logger = init_logger(__name__)
 _JobIdT = TypeVar("_JobIdT")
 
 
+# FinishedJob.error_errno of a job whose failing task raised no errno.
+UNKNOWN_ERRNO = -1
+
+
 class FinishedJob(NamedTuple, Generic[_JobIdT]):
     job_id: _JobIdT
     success: bool
     transfer_time: float
     # `time.monotonic()` when the job's last task finished.
     finished_at: float
-    # errno of the job's first failing task (None if it succeeded, or the
-    # failure carried no errno).
+    # errno of the job's first failing task: None if no task failed, and
+    # UNKNOWN_ERRNO if it failed without one.
     error_errno: int | None = None
 
 
@@ -65,7 +69,7 @@ class JobState(Generic[_JobIdT]):
         self, success: bool, transfer_time: float, error_errno: int | None = None
     ) -> tuple[bool, bool, float, int | None]:
         """Returns if job completed, success flag, total transfer time and the
-        errno of the first failed task (None if none failed or it is unknown).
+        errno of the first failed task (None if none failed).
         """
         with self._lock:
             self._completed += 1
@@ -217,7 +221,9 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                 job_finished, success, total_time, error_errno = state.task_done(
                     False,
                     transfer_time,
-                    exc.errno if isinstance(exc, OSError) else None,
+                    exc.errno
+                    if isinstance(exc, OSError) and exc.errno is not None
+                    else UNKNOWN_ERRNO,
                 )
 
             if job_finished:
