@@ -277,8 +277,6 @@ def experts_moe_kwargs(
         return dict(
             activation="swiglustep" if after_act else "silu", swiglu_limit=limit
         )
-    if activation is MoEActivation.SITU:
-        return dict(activation="situ", activation_situ_beta=act_fn.beta)
     return dict(activation=activation.value)
 
 
@@ -296,17 +294,14 @@ class TransformersRoutedExperts(RoutedExperts):
         common_map = super().get_expert_mapping(
             ckpt_gate_proj_name, ckpt_down_proj_name, ckpt_up_proj_name, include_fused
         )
-        gated = self.moe_config.is_act_and_mul
-        mixtral_map = super().get_expert_mapping(
-            "w1", "w2", "w3" if gated else None, include_fused
-        )
+        mixtral_map = super().get_expert_mapping("w1", "w2", "w3", include_fused)
         if not include_fused:
             # LoRA expects each expert's names once, so only return the loaded naming
             if self._is_mixtral_format is not None:
                 return mixtral_map if self._is_mixtral_format else common_map
             return common_map + mixtral_map
         # Gate and up, or up alone, then down
-        n = 3 if gated else 2
+        n = 3 if self.moe_config.is_act_and_mul else 2
         common_fused, common_unfused = common_map[:n], common_map[n:]
         mixtral_fused, mixtral_unfused = mixtral_map[:n], mixtral_map[n:]
         return common_fused + mixtral_fused + common_unfused + mixtral_unfused

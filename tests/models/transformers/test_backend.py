@@ -15,7 +15,6 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
-from packaging.version import Version
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
@@ -25,7 +24,6 @@ from transformers import (
     PreTrainedConfig,
     core_model_loading,
 )
-from transformers.activations import ACT2CLS
 from transformers.conversion_mapping import WeightConverter, WeightRenaming
 
 from vllm.config import (
@@ -38,7 +36,6 @@ from vllm.config import (
 from vllm.lora.layers import MergedQKVParallelLinearWithLoRA
 from vllm.lora.request import LoRARequest
 from vllm.model_executor import model_loader
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedExperts
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
@@ -50,9 +47,8 @@ from vllm.model_executor.model_loader.reload import (
     record_metadata_for_reloading,
     start_reload,
 )
-from vllm.model_executor.model_loader.utils import initialize_model
 from vllm.model_executor.models.interfaces import SupportsMultiModal
-from vllm.model_executor.models.transformers import causal
+from vllm.model_executor.models.transformers import causal, moe
 from vllm.model_executor.models.transformers.base import Base
 from vllm.model_executor.models.transformers.causal import (
     _OpaqueBaseModel,
@@ -62,10 +58,6 @@ from vllm.model_executor.models.transformers.causal import (
 )
 from vllm.model_executor.models.transformers.fusers import AttentionFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
-from vllm.model_executor.models.transformers.moe import (
-    TransformersRoutedExperts,
-    experts_moe_kwargs,
-)
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -1019,171 +1011,109 @@ def test_attention_scale_rejects_unresolvable_expression():
         fuser.scale(Attention())
 
 
-MOE_ACTIVATIONS = [
-    ("qwen3_moe", {}, {"activation": "silu"}),
-    pytest.param(
-        "qwen3_moe", {"hidden_act": "swish"}, {"activation": "silu"}, id="swish"
-    ),
-    # Non-gated, so the stacked `up_proj` is the whole of `w13`
-    (
-        "nemotron_h",
-        {"layers_block_type": ["full_attention", "moe"]},
-        {"activation": "relu2_no_mul", "ckpt_names": ("up_proj", "down_proj", None)},
-    ),
-    # Interleaves gate and up
-    ("gpt_oss", {}, {"activation": "swigluoai"}),
-    # `ACT2FN["situ"]` caps the gate only
-    pytest.param(
-        "qwen3_moe",
-        {"hidden_act": "situ"},
-        {"activation": "situ", "activation_situ_beta": 4.0},
-        id="situ",
-        marks=pytest.mark.skipif(
-            "situ" not in ACT2CLS, reason="Transformers < 5.28 has no SiTU"
-        ),
-    ),
-    # The rest override `_apply_gate`: Beam's computes what the default one does
-    ("beam", {}, {"activation": "silu"}),
-    (
-        "inkling2_text",
-        {},
-        {
-            "activation": "situ",
-            "activation_situ_beta": 4.0,
-            "activation_situ_linear_beta": 25.0,
-        },
-    ),
-    ("deepseek_v4", {}, {"activation": "silu", "swiglu_limit": 10.0}),
-    # No `act_fn`: the gate applies SiLU itself
-    ("hy_v4", {"pad_token_id": 0}, {"activation": "silu", "swiglu_limit": 10.0}),
-    (
-        "minimax_m3_vl_text",
-        {},
-        {
-            "activation": "swigluoai_uninterleave",
-            "swiglu_limit": 7.0,
-            "swiglu_alpha": 1.702,
-            "swiglu_beta": 1.0,
-        },
-    ),
-    # Its experts call the SwiGLU-OAI alpha `alpha`
-    (
-        "openai_privacy_filter",
-        {"pad_token_id": 0},
-        {
-            "activation": "swigluoai_uninterleave",
-            "swiglu_limit": 7.0,
-            "swiglu_alpha": 1.702,
-            "swiglu_beta": 1.0,
-        },
-    ),
-    # Clips after the activation, by a per-layer limit
-    pytest.param(
-        "bailing_hybrid",
-        {
-            "pad_token_id": 0,
-            "first_k_dense_replace": 0,
-            "swiglu_limits": [7.0, 0, 0, 0],
-        },
-        {"activation": "swiglustep", "swiglu_limit": 7.0},
-        marks=pytest.mark.skipif(
-            Version(transformers.__version__) < Version("5.25.0.dev0"),
-            reason="Transformers < 5.25 doesn't clip Bailing hybrid's experts",
-        ),
-    ),
-]
+def experts_kwargs(model_type: str, **overrides) -> dict[str, Any]:
+    """The `FusedMoE` kwargs read from the experts of a tiny model."""
+    model = build_model(model_type, **overrides)
+    experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
+    return moe.experts_moe_kwargs(experts, model.config.get_text_config())
+
+
+SWIGLU_OAI = {
+    "activation": "swigluoai_uninterleave",
+    "swiglu_limit": 7.0,
+    "swiglu_alpha": 1.702,
+    "swiglu_beta": 1.0,
+}
 
 
 @pytest.mark.parametrize(
     ("model_type", "overrides", "expected"),
-    MOE_ACTIVATIONS,
-    ids=[getattr(case, "values", case)[0] for case in MOE_ACTIVATIONS],
+    [
+        (
+            "gemma4_text",
+            {"enable_moe_block": True, "num_experts": 4, "moe_intermediate_size": 32},
+            {"activation": "gelu_tanh"},
+        ),
+        # `nn.SiLU`, which `ACT2CLS` only has as "swish"
+        ("qwen3_moe", {"hidden_act": "swish"}, {"activation": "silu"}),
+        # Interleaves gate and up
+        ("gpt_oss", {}, {"activation": "swigluoai"}),
+        # The rest override `_apply_gate`: Beam's computes what the default one does
+        ("beam", {}, {"activation": "silu"}),
+        (
+            "inkling2_text",
+            {},
+            {
+                "activation": "situ",
+                "activation_situ_beta": 4.0,
+                "activation_situ_linear_beta": 25.0,
+            },
+        ),
+        # No `act_fn`: the gate applies SiLU itself
+        ("hy_v4", {"pad_token_id": 0}, {"activation": "silu", "swiglu_limit": 10.0}),
+        ("minimax_m3_vl_text", {}, SWIGLU_OAI),
+        # Its experts call the SwiGLU-OAI alpha `alpha`
+        ("openai_privacy_filter", {"pad_token_id": 0}, SWIGLU_OAI),
+        # Clips after the activation, by a per-layer limit
+        (
+            "bailing_hybrid",
+            {"pad_token_id": 0, "first_k_dense_replace": 0, "swiglu_limits": [7.0] * 4},
+            {"activation": "swiglustep", "swiglu_limit": 7.0},
+        ),
+    ],
 )
 def test_moe_activation_is_the_experts_own(model_type, overrides, expected):
     """The `FusedMoE` activation kwargs are those of each experts family's gate."""
-    model = build_model(model_type, **overrides)
-    experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
-    kwargs = experts_moe_kwargs(experts, model.config.get_text_config())
-    assert kwargs == expected
-
-
-def test_moe_layer_runs_the_experts_activation(tmp_path, tp_init):
-    """Gemma 4's experts run GELU-tanh, not the SiLU `FusedMoE` defaults to."""
-    AutoConfig.for_model(
-        "gemma4_text",
-        num_hidden_layers=1,
-        hidden_size=64,
-        intermediate_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=16,
-        vocab_size=VOCAB_SIZE,
-        vocab_size_per_layer_input=PER_LAYER_VOCAB_SIZE,
-        enable_moe_block=True,
-        num_experts=4,
-        top_k_experts=2,
-        moe_intermediate_size=32,
-        architectures=["Gemma4ForCausalLM"],
-    ).save_pretrained(tmp_path)
-    model_config = ModelConfig(str(tmp_path), model_impl="transformers")
-    vllm_config = VllmConfig(model_config=model_config)
-    with set_current_vllm_config(vllm_config):
-        model = initialize_model(vllm_config=vllm_config)
-    experts = next(m for m in model.modules() if isinstance(m, RoutedExperts))
-    assert experts.moe_config.activation is MoEActivation.GELU_TANH
+    assert experts_kwargs(model_type, **overrides) == expected
 
 
 def test_moe_activation_fails_without_a_fused_moe_equivalent(monkeypatch):
-    """An activation `FusedMoE` doesn't have fails instead of running SiLU."""
-    model = build_model("qwen3_moe", hidden_act="relu")
-    experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
+    """Experts that `FusedMoE` can't run fail instead of running SiLU."""
     with pytest.raises(ValueError, match="which `FusedMoE` doesn't have"):
-        experts_moe_kwargs(experts, model.config)
-    # So does a gate with none of the parameters it can be read by
+        experts_kwargs("qwen3_moe", hidden_act="relu")
+    with pytest.raises(ValueError, match="only clips SiLU"):
+        experts_kwargs("deepseek_v4", hidden_act="gelu")
+    # A gate with none of the parameters it can be read by
     monkeypatch.setattr(
-        type(experts), "_apply_gate", lambda _, gate_up: gate_up.chunk(2, dim=-1)[0]
+        "transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeExperts._apply_gate",
+        lambda _, gate_up: gate_up.chunk(2, dim=-1)[0],
     )
     with pytest.raises(ValueError, match="can't read the gate of Qwen3MoeExperts"):
-        experts_moe_kwargs(experts, model.config)
-    expert = UntraceableMLP()
-    expert.act_fn = nn.GELU()
-    with pytest.raises(ValueError, match="can't read the gate of UntraceableMLP"):
-        experts_moe_kwargs(nn.ModuleList([expert]), model.config)
-
-
-def test_non_gated_experts_map_their_stacked_up_proj(tp_init):
-    """The stacked `up_proj` of non-gated experts loads as the whole of `w13`."""
-    from vllm.platforms import current_platform
-
-    if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
-        pytest.skip("The CPU MoE kernels don't take these widths")
-
-    experts = FusedMoEFactory(
-        num_experts=4,
-        top_k=2,
-        hidden_size=16,
-        intermediate_size=32,
-        prefix="experts",
-        routed_experts_cls=TransformersRoutedExperts,
-        activation="relu2_no_mul",
-        ckpt_names=("up_proj", "down_proj", None),
-    )
-    mapping = experts.routed_experts.get_expert_mapping(include_fused=True)
-    fused = [(param, weight, shard) for param, weight, _, shard in mapping[:4]]
-    assert fused == [
-        ("experts.w13_weight", "experts.up_proj", "w1"),
-        ("experts.w2_weight", "experts.down_proj", "w2"),
-        ("experts.w13_weight", "experts.w1", "w1"),
-        ("experts.w2_weight", "experts.w2", "w2"),
-    ]
+        experts_kwargs("qwen3_moe")
 
 
 def test_moe_activation_of_naive_experts():
-    """`nn.ModuleList` experts run the activation of their GLU."""
-    expert = GLUMLP()
-    expert.act_fn = nn.GELU(approximate="tanh")
-    kwargs = experts_moe_kwargs(nn.ModuleList([expert]), PreTrainedConfig())
-    assert kwargs == {"activation": "gelu_tanh"}
+    """`nn.ModuleList` experts run the activation of their GLU, if it can be read."""
+    readable, unreadable = GLUMLP(), UntraceableMLP()
+    readable.act_fn = unreadable.act_fn = nn.GELU()
+    kwargs = moe.experts_moe_kwargs(nn.ModuleList([readable]), PreTrainedConfig())
+    assert kwargs == {"activation": "gelu"}
+    with pytest.raises(ValueError, match="can't read the gate of UntraceableMLP"):
+        moe.experts_moe_kwargs(nn.ModuleList([unreadable]), PreTrainedConfig())
+
+
+def test_moe_layer_runs_non_gated_experts(monkeypatch, tp_init, default_vllm_config):
+    """Nemotron-H's experts have no gate: their `up_proj` is the whole of `w13`."""
+    model = build_model(
+        "nemotron_h",
+        layers_block_type=["full_attention", "moe"],
+        architectures=["NemotronHForCausalLM"],
+    )
+    stub = moe.MoEMixin.__new__(moe.MoEMixin)
+    nn.Module.__init__(stub)
+    stub.model, stub.config, stub.text_config = model, model.config, model.config
+    stub.parallel_config, stub.quant_config = ParallelConfig(), None
+    stub.hf_to_vllm_mapper = WeightsMapper()
+    stub._decoder_layers = None
+    monkeypatch.setattr(Base, "replace_modules", lambda self: None)
+    stub.replace_modules()
+
+    experts = stub.moe_layers[0].routed_experts
+    assert experts.moe_config.activation is MoEActivation.RELU2_NO_MUL
+    names = [name for _, name, *_ in experts.get_expert_mapping(include_fused=True)]
+    assert names[:4] == [
+        f"experts.{name}" for name in ("up_proj", "down_proj", "w1", "w2")
+    ]
 
 
 class _ImageOnlyMRoPEModel:

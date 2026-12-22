@@ -88,9 +88,8 @@ To make your model compatible with the Transformers modeling backend:
         - Inherit from `nn.ModuleList` (naive).
         - Or contain all 3D `nn.Parameters` (packed).
     3. `MyExperts.forward` must accept `hidden_states`, `top_k_index`, `top_k_weights`.
-    4. vLLM runs the experts in `FusedMoE`, with this activation (loading fails if `FusedMoE` doesn't have it):
-        - `act_fn` (naive experts: their GLU's activation), or SiLU if there is none, on the gate, or on `up_proj` alone with `use_experts_implementation(has_gate=False)`. With `is_concatenated=False`, always SwiGLU-OAI.
-        - If `MyExperts` overrides `_apply_gate`, vLLM only reads its parameters: a softcapped SwiGLU's (the config's `mlp_gate_softcap` and `mlp_up_softcap`), SwiGLU-OAI's (the experts' `swiglu_alpha` or `alpha`, and `limit` or `swiglu_limit`) or a clamped SiLU's (the experts' `limit` or `swiglu_limit`, applied after the activation if the config sets `limit_after_act`). An override with none of them must compute `act_fn(gate) * up`, or loading fails.
+    4. vLLM runs the experts in `FusedMoE`, with their `act_fn` (naive experts: their GLU's activation), or SiLU if there is none, or SwiGLU-OAI with `is_concatenated=False`. Loading fails if `FusedMoE` doesn't have it.
+        - If `MyExperts` overrides `_apply_gate`, it must compute `act_fn(gate) * up` or have parameters that vLLM can read: `limit` or `swiglu_limit` on the experts for a clamp (after the activation if the config sets `limit_after_act`), plus `swiglu_alpha` or `alpha` for SwiGLU-OAI, or `mlp_gate_softcap` and `mlp_up_softcap` in the config for softcaps. With these parameters, vLLM doesn't check what the override computes.
 4. If your model is multimodal:
     1. The config must nest the text config (e.g. in `text_config`), otherwise vLLM uses the text-only class.
     2. The base model (`MyModel`) must implement `get_<modality>_features` (e.g. `get_audio_features`), which accepts `return_dict=True` and returns the embeddings in `pooler_output`.
