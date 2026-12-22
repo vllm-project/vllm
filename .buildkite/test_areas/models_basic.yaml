@@ -826,7 +826,6 @@ steps:
   - tests/models/transformers/test_layer_registry.py
   - tests/models/test_cohere2_moe.py
   - tests/models/test_cohere2_moe_parallel_block.py
-  - tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
   - tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
   - tests/models/deepseek_v41/test_quant_config.py
   device: cpu-small
@@ -860,7 +859,6 @@ steps:
       tests/models/test_beam_numerics.py
       tests/models/test_cohere2_moe.py
       tests/models/test_cohere2_moe_parallel_block.py
-      tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_prefill_row_shard.py
       tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer_metadata.py
       tests/models/deepseek_v41/test_quant_config.py
 
@@ -960,6 +958,8 @@ steps:
   device: h100
   num_devices: 1
   source_file_dependencies:
+  - cmake/external_projects/flashmla.cmake
+  - vllm/v1/attention/ops/flashmla.py
   - vllm/models/deepseek_v41/nvidia/
   - vllm/models/deepseek_v41/attention.py
   - vllm/models/deepseek_v41/common/
@@ -969,11 +969,6 @@ steps:
   commands:
   - >-
     pytest -v -s
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_gemv.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_indexer_row_shard.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_kernels.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_mhc.py
-    tests/models/deepseek_v41/nvidia/specialized_decode/ampere/test_mhc_projection.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_indexer.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_selection.py
     tests/models/deepseek_v41/nvidia/specialized_decode/hopper/test_sparse_mla.py

@@ -285,23 +285,6 @@ class _TrtLlmLoRAExpertsBase(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             )
             return
 
-        # The LoRA tile-config heuristic (try_get_optimal_moe_config) unpacks
-        # w1/w2 as standard 3D MoE weights, but flashinfer stores shuffled
-        # 4D BlockMajorK weights. add_lora_w13/add_lora_w2 only read .shape
-        # from w1/w2 (the actual GEMM uses lora_a/b_stacked), so pass
-        # zero-storage meta tensors carrying the logical 3D shapes:
-        #   w1: (E, 2I, H)  w2: (E, H, I)
-        w1_cfg = torch.empty(
-            (self.local_num_experts, 2 * intermediate_size, K),
-            device="meta",
-            dtype=torch.bfloat16,
-        )
-        w2_cfg = torch.empty(
-            (self.local_num_experts, K, intermediate_size),
-            device="meta",
-            dtype=torch.bfloat16,
-        )
-
         # ---- 1) W13 LoRA delta -> gemm1_lora_delta (bf16, [T, top_k, 2I]) ----
         gemm1_lora_delta = None
         w13_meta = (None, None, None, None)
@@ -337,8 +320,6 @@ class _TrtLlmLoRAExpertsBase(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             topk_ids=topk_ids,
             topk_weights=topk_weights,
             expert_map=expert_map,
-            w1=w1_cfg,
-            w2=w2_cfg,
             num_tokens=num_tokens,
             top_k_num=top_k,
             add_inputs=False,
@@ -400,8 +381,6 @@ class _TrtLlmLoRAExpertsBase(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             num_tokens_post_padded_lora=num_tokens_post_padded_lora,
             token_lora_mapping=token_lora_mapping,
             num_tokens=num_tokens,
-            w1=w1_cfg,
-            w2=w2_cfg,
             top_k_num=top_k,
             add_inputs=False,
         )
