@@ -208,14 +208,14 @@ def can_initialize(
         ):
             pytest.skip("Inkling2 requires Hopper or Blackwell")
 
-    if model_arch in ("MistralLarge5ForConditionalGeneration", "MistralLarge5MTP"):
+    if model_arch in ("Mistral5ForConditionalGeneration", "Mistral5MTP"):
         from vllm.platforms import current_platform
 
         if current_platform.is_rocm():
             from vllm.platforms.rocm import on_gfx950
 
             if not on_gfx950():
-                pytest.skip("Mistral Large 5 on ROCm requires gfx950")
+                pytest.skip("Mistral 5 on ROCm requires gfx950")
         elif not (
             current_platform.is_cuda()
             and (
@@ -223,7 +223,7 @@ def can_initialize(
                 or current_platform.is_device_capability_family(100)
             )
         ):
-            pytest.skip("Mistral Large 5 requires Hopper or datacenter Blackwell")
+            pytest.skip("Mistral 5 requires Hopper or datacenter Blackwell")
 
     if model_arch == "DeepseekV4ForConditionalGeneration":
         from vllm.platforms import current_platform
