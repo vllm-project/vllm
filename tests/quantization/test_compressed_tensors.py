@@ -1048,12 +1048,67 @@ def test_fused_layer_rejects_incompatible_storage_before_copy(
     assert torch.all(weight == 7)
 
 
+def test_fused_layer_checks_split_weights_against_fused_target(default_vllm_config):
+    from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    up = _w8a8_group("mlp.up_proj")
+    up["weights"]["num_bits"] = 4
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"up": up, "fused": _w8a8_group("mlp.gate_up_proj")},
+        }
+    )
+    config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    with (
+        override_parallel_groups(SingleRankGroup()),
+        skip_checkpoint_backend_selection(),
+    ):
+        layer = MergedColumnParallelLinear(
+            64, [32, 32], bias=False, quant_config=config, prefix="mlp.gate_up_proj"
+        )
+    # Both schemes store int8. Only the incoming shard distinguishes them.
+    weight = layer.weight
+    weight.weight_loader(weight, torch.full_like(weight, 7), None)
+    with pytest.raises(ValueError, match=r"mlp\.up_proj"):
+        weight.weight_loader(weight, torch.zeros(32, 64, dtype=torch.int8), 1)
+    assert torch.all(weight == 7)
+
+
 def test_fused_layer_partial_exclusion_matching_the_fused_name():
     config = _make_ct_config()
     config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
     config.ignore = [r"re:.*up_proj$"]
     with pytest.raises(ValueError, match="different quantization schemes"):
         config.get_scheme_dict(torch.nn.Linear(128, 2), "mlp.gate_up_proj")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fused_layer_path_regex_cannot_supply_class_default(reverse):
+    groups = {
+        "up": _w8a8_group(r"re:.*(Linear|\.up_proj)$"),
+        "all": _w8a8_group("Linear"),
+    }
+    groups["up"]["weights"]["num_bits"] = 4
+    if reverse:
+        groups = dict(reversed(groups.items()))
+    config = CompressedTensorsConfig.from_config(
+        {"format": "int-quantized", "config_groups": groups}
+    )
+    config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    with pytest.raises(ValueError, match=r"mlp\.gate_up_proj"):
+        config.get_scheme_dict(torch.nn.Linear(128, 2), "mlp.gate_up_proj")
+
+
+@pytest.mark.parametrize("ignore", ["mlp.up_proj", r"re:.*up_proj$", "Linear"])
+def test_fused_layer_ignored_and_untargeted_shards_stay_unquantized(ignore):
+    config = _make_ct_config(target="mlp.up_proj")
+    config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    config.ignore = [ignore]
+    assert config.get_scheme_dict(torch.nn.Linear(128, 2), "mlp.gate_up_proj") is None
 
 
 @pytest.mark.parametrize("bits", [4, 6, 8])
@@ -1725,6 +1780,64 @@ def test_fused_layer_moe_exclusion_only_applies_to_matching_shards():
     )
     with pytest.raises(ValueError, match="quantization scheme"):
         _make_routed_experts(config, ("gate_proj", "down_proj", "up_proj"))
+
+
+@pytest.mark.parametrize("ignore", [[], [r"re:^lm_head$"]])
+def test_fused_layer_moe_container_exclusion_preserves_child_rules(
+    default_vllm_config, ignore
+):
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"all": _w8a8_group("Linear")},
+            "ignore": ["model.layers.0.ffn.experts", *ignore],
+        }
+    )
+    with skip_checkpoint_backend_selection():
+        layer = _make_routed_experts(config)
+    assert layer.w13_weight.dtype == torch.int8
+    assert set(config.target_scheme_map) == {"Linear"}
+
+
+@pytest.mark.parametrize(
+    "projection", ["1.w3.weight", "1.w13.weight", "w13.weight", "w13"]
+)
+def test_fused_layer_moe_checks_actual_projection_before_copy(
+    default_vllm_config, projection
+):
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    if projection == "1.w3.weight":
+        default = _w8a8_group("Linear")
+        default["targets"].append("model.layers.0.ffn.experts.w13")
+        override = _w8a8_group(r"re:.*\.w3$")
+    else:
+        default = _w8a8_group(r"re:.*\.w[123]$")
+        override = _w8a8_group(r"re:.*\.w13$")
+    override["weights"]["num_bits"] = 4
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"default": default, "override": override},
+        }
+    )
+    with skip_checkpoint_backend_selection():
+        layer = _make_routed_experts(config)
+
+    layer.w13_weight.data.fill_(7)
+    shape = {
+        "1.w3.weight": (32, 64),
+        "1.w13.weight": (64, 64),
+    }.get(projection, (2, 64, 64))
+    with pytest.raises(ValueError, match="Incompatible quantization scheme"):
+        list(layer.load_weights([(projection, torch.zeros(shape, dtype=torch.int8))]))
+    assert torch.all(layer.w13_weight == 7)
 
 
 @pytest.mark.parametrize("ignored", [False, True])

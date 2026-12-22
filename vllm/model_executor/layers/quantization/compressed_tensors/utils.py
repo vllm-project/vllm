@@ -63,6 +63,19 @@ class ProjectionMatcher:
         # compressed-tensors breaks ties between regexes in lexical order.
         return sorted(t for t in self.targets if t.startswith("re:"))
 
+    def match_class(self, module: Module) -> str | None:
+        """Match the module's class hierarchy separately from checkpoint paths."""
+        classes = {
+            cls.__name__ for cls in module.__class__.__mro__ if issubclass(cls, Module)
+        }
+        if "LinearBase" in classes:
+            classes.add("Linear")
+        matched = min((name for name in classes if name in self.targets), default=None)
+        # RoutedExperts combines the checkpoint's Linear projections.
+        if matched is None and "RoutedExperts" in classes and "Linear" in self.targets:
+            return "Linear"
+        return matched
+
     def match(self, name: str, components: Iterable[str] = ()) -> str | None:
         if name in self.targets:
             return name
@@ -112,6 +125,7 @@ def find_matched_target(
     fused_mapping: Mapping[str, list[str]] = MappingProxyType({}),
     *,
     scheme_key: Callable[[str], object] | None = None,
+    ignore: Iterable[str] = (),
 ) -> str | None:
     """Resolve a compressed-tensors target, checking each fused shard.
 
@@ -121,25 +135,20 @@ def find_matched_target(
     """
     layer_name = layer_name or ""
     rules = ProjectionMatcher(targets)
+    excluded = ProjectionMatcher(ignore)
     shards = get_fused_shard_names(layer_name, fused_mapping)
+    if excluded.match_class(module) or excluded.match(layer_name, shards):
+        return None
     direct = rules.match(layer_name, shards)
-    if direct is not None:
-        return direct
-
-    default = next(
-        (
-            target
-            for target in rules.targets
-            if is_equal_or_regex_match(
-                module.__class__.__name__, target, check_contains=True
-            )
-        ),
-        None,
-    )
     if not shards:
-        return default
+        return direct or rules.match_class(module)
 
-    matches = [rules.match(name) or default for name in shards]
+    # An ignored shard and an untargeted shard both stay unquantized.
+    default = rules.match_class(module)
+    matches = [
+        None if excluded.match(name) else direct or rules.match(name) or default
+        for name in shards
+    ]
     if scheme_key is not None and len(set(matches)) > 1:
         keys = [
             scheme_key(target) if target is not None else None for target in matches

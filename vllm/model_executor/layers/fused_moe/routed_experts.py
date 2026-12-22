@@ -1051,6 +1051,7 @@ class RoutedExperts(PluggableLayer):
     ) -> Iterable[str]:
         expert_mapping = self.get_expert_mapping(include_fused=True)
         mapping_by_expert = _index_expert_mapping(expert_mapping)
+        incompatible = getattr(self, "incompatible_projections", ())
         quant_method = getattr(self, "quant_method", None)
         source_method = getattr(quant_method, "requantization_source", None)
 
@@ -1088,6 +1089,10 @@ class RoutedExperts(PluggableLayer):
                         # Fused tensors use the first contiguous run of matches.
                         break
                     continue
+                if weight_name in incompatible:
+                    raise ValueError(
+                        f"Incompatible quantization scheme for {qual_name}"
+                    )
                 matched = True
                 is_per_expert_fused_w13 = (
                     not is_fused

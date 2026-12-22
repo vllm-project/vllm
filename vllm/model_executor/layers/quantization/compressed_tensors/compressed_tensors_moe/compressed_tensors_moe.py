@@ -32,17 +32,24 @@ logger = init_logger(__name__)
 
 def _moe_projection_targets(
     layer: torch.nn.Module, layer_name: str, targets: set[str], ignore: set[str]
-) -> dict[str | None, str]:
-    """Map each effective rule to one projection, retaining unmatched shards."""
+) -> tuple[dict[str | None, str], dict[str, str]]:
+    """Return representative projections for allocation and all possible file names."""
+    excluded = ProjectionMatcher(ignore)
+    if excluded.match_class(layer):
+        return {None: layer_name}, {}
+    selected = ProjectionMatcher(targets)
+    default = selected.match_class(layer)
     rules = targets | ignore
     if not any(rule.startswith(("re:", f"{layer_name}.")) for rule in rules):
-        return {None: layer_name}
+        # An exact path to the container cannot target its children.
+        return {default: layer_name}, {}
 
     # A logical shard can be stored separately, fused within one expert,
     # or stacked across experts. Replicas share the logical checkpoint ID.
     split: dict[tuple[str, str], str] = {}
     fused: dict[tuple[str, str], str] = {}
     stacked: dict[str, str] = {}
+    paths: dict[str, str] = {}
     projections = {
         layer.ckpt_gate_proj_name,
         layer.ckpt_up_proj_name,
@@ -51,6 +58,7 @@ def _moe_projection_targets(
     for _, path, _, shard in layer.get_expert_mapping(include_fused=True):
         suffix = path.removeprefix("experts.").removesuffix(".")
         name = f"{layer_name}.{suffix}"
+        paths[name] = path
         expert, _, projection = suffix.partition(".")
         if not expert.isdecimal():
             stacked[shard] = name
@@ -75,7 +83,7 @@ def _moe_projection_targets(
     def match_all(matcher: ProjectionMatcher) -> dict[str, str | None]:
         return {name: matcher.match(name, parts) for name, parts in children.items()}
 
-    matches = [match_all(ProjectionMatcher(rules)) for rules in (ignore, targets)]
+    matches = [match_all(excluded), match_all(selected)]
 
     # Exclusions win over targets. Within each group, exact names win over
     # regexes, and a split name wins a tie with a fused name.
@@ -88,12 +96,12 @@ def _moe_projection_targets(
                 rule = by_name[name]
                 if rule is not None:
                     return rule
-        return None
+        return default
 
     representatives: dict[str | None, str] = {}
     for names in aliases:
         representatives.setdefault(resolve(names), names[0])
-    return representatives or {None: layer_name}
+    return representatives or {default: layer_name}, paths
 
 
 class CompressedTensorsMoEMethod(FusedMoEMethodBase):
@@ -103,27 +111,22 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
         layer: torch.nn.Module,
         layer_name: str,
     ) -> FusedMoEMethodBase:
-        # RoutedExperts was made by combining multiple Linears so need to
-        # make sure quantization config for Linear can target it
-        quant_config._add_fused_moe_to_target_scheme_map()
         ignore = set(quant_config.ignore)
-        targets = _moe_projection_targets(
+        targets, paths = _moe_projection_targets(
             layer, layer_name, set(quant_config.target_scheme_map), ignore
         )
 
-        def scheme_for(rule: str | None, name: str):
-            if rule is None:
-                return quant_config.get_scheme_dict(layer, name)
-            if rule in ignore:
+        def scheme_for(rule: str | None):
+            if rule is None or rule in ignore:
                 return None
             return quant_config._scheme_for_target(rule)
 
         projections = iter(targets.items())
         target, first_name = next(projections)
-        scheme_dict = scheme_for(target, first_name)
+        scheme_dict = scheme_for(target)
         key = quant_config._fused_scheme_key(scheme_dict)
         for target, name in projections:
-            scheme = scheme_for(target, name)
+            scheme = scheme_for(target)
             if quant_config._fused_scheme_key(scheme) != key:
                 raise ValueError(
                     "All MoE projections must use the same quantization scheme, "
@@ -132,6 +135,11 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
 
         if scheme_dict is None:  # ignored layer
             return UnquantizedFusedMoEMethod(layer.moe_config)
+
+        # Keep the loader's exact keys. A stacked parameter can be stored
+        # directly as "experts.w13" or with a ".weight" suffix.
+        conflicts = quant_config._incompatible_projections(layer, paths, scheme_dict)
+        layer.incompatible_projections = {paths[name] for name in conflicts}
 
         # TODO: @dsikka: refactor this to use schemes as other kernels
         # are supported + check if the layer is being ignored.
