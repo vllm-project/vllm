@@ -956,7 +956,10 @@ def test_sparse_plan_in_tensors_past_the_int32_range(shape, box, indices, expect
     assert dst.flatten().nonzero().flatten().tolist() == expected
 
 
-def _set_moe_backend(model, backend):
+def _set_moe_backend(model, backend, lora=False):
+    from vllm.model_executor.layers.fused_moe.fused_moe_modular_method import (
+        FusedMoEModularMethod,
+    )
     from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
         UnquantizedMoeBackend,
     )
@@ -967,6 +970,11 @@ def _set_moe_backend(model, backend):
     method = object.__new__(UnquantizedFusedMoEMethod)
     torch.nn.Module.__init__(method)
     method.unquantized_backend = UnquantizedMoeBackend[backend]
+    if lora:  # as FusedMoEWithLoRA wraps it
+        wrapper = object.__new__(FusedMoEModularMethod)
+        torch.nn.Module.__init__(wrapper)
+        wrapper.old_quant_method = method
+        method = wrapper
     model.quant_method = method
 
 
@@ -995,6 +1003,7 @@ def test_check_sparse_patchable_needs_no_direct_reload():
         ("layout_changed", "changed the layout"),
         ("moe_oot", "repacks weights"),
         ("moe_tpu", None),
+        ("lora", None),
         ("quantized", "quant method"),
     ],
 )
@@ -1011,6 +1020,8 @@ def test_check_sparse_plannable(case, refusal):
         model.w.data = model.w.data.t()
     elif case.startswith("moe_"):
         _set_moe_backend(model, case[4:].upper())
+    elif case == "lora":
+        _set_moe_backend(model, "TRITON", lora=True)
     else:
         model.quant_method = _PwalMethod(lambda layer: None)
     if refusal is None:

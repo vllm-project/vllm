@@ -452,6 +452,7 @@ def check_sparse_patchable(model: torch.nn.Module) -> None:
 
     for name, module in model.named_modules():
         method = getattr(module, "quant_method", None)
+        method = getattr(method, "old_quant_method", method)  # LoRA wraps it
         if getattr(module, "allow_rocm_bf16x3_router_gemm", False):
             reason = "ROCm BF16x3 router GEMM keeps derived weights"
         elif not isinstance(method, QuantizeMethodBase) or isinstance(
