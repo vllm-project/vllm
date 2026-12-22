@@ -256,6 +256,7 @@ class LocalCPUEndpoint(CPUEndpoint):
             device_to_cpu=device_to_cpu,
             host_memory_is_pinned=self._host_memory_is_pinned,
             page_sizes=self._page_sizes,
+            canonical_layout=self._canonical_layout,
         )
 
     def start(self) -> None:
