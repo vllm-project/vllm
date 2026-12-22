@@ -241,16 +241,15 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA is required")
 @pytest.mark.parametrize("x_dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize(
-    ("activation", "norm_before_gate", "batch"),
-    # Exercise both the one-row and multi-row layer_norm_fwd reductions.
-    [("silu", True, 128), ("sigmoid", True, 5), ("silu", False, 5)],
+    ("activation", "norm_before_gate"),
+    [("silu", True), ("sigmoid", True), ("silu", False)],
 )
 @pytest.mark.parametrize(
     ("state_dtype", "variant"),
     [
         (torch.float32, ("tile", 64)),
         (torch.float32, ("fp32", 64, 8, 8, 3)),
-        (torch.float32, ("fp32", 128, 8, 8, 3)),
+        pytest.param(torch.float32, None, id="fp32-full"),
         *(
             (dtype, ("tile", block_v))
             for dtype in (torch.bfloat16, torch.float16)
@@ -259,7 +258,7 @@ def test_gdn_replayssm_spec_decode_matches_recurrence(
     ],
 )
 def test_gdn_replayssm_verify_fused_norm_matches_separate_norm(
-    monkeypatch, state_dtype, variant, activation, norm_before_gate, batch, x_dtype
+    monkeypatch, state_dtype, variant, activation, norm_before_gate, x_dtype
 ):
     """With the gate, a verify program that covers the whole value head applies
     the gated RMSNorm of `layer_norm_fwd` itself; narrower tiles leave `out`
@@ -269,12 +268,24 @@ def test_gdn_replayssm_verify_fused_norm_matches_separate_norm(
         layer_norm_fwd,
     )
 
-    monkeypatch.setattr(
-        gdn_replayssm, "gdn_replayssm_verify_variant", lambda *args: variant
-    )
+    T = 4
+    if variant is None:
+        # Full-head FMA requires batch * HV >= 1024, where layer_norm_fwd
+        # uses its multi-row reduction.
+        batch = 1024 // HV
+        variant = gdn_replayssm.gdn_replayssm_verify_variant(
+            batch, HV, K, V, T, state_fp32=True
+        )
+        assert variant[:2] == ("fp32", V)
+    else:
+        # Exercise both the one-row and multi-row reductions on tensor-core tiles.
+        batch = 128 if norm_before_gate and activation == "silu" else 5
+        monkeypatch.setattr(
+            gdn_replayssm, "gdn_replayssm_verify_variant", lambda *args: variant
+        )
     set_random_seed(0)
     device = current_platform.device_type
-    T, num_slots = 4, batch + 3
+    num_slots = batch + 3
     ring_len = WINDOW + T
     state = torch.randn(num_slots, HV, V, K, device=device).to(state_dtype)
     d_cache = torch.randn(num_slots, HV, ring_len, V, device=device).to(state_dtype)
