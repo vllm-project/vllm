@@ -1372,7 +1372,7 @@ presets:
     strategy: pd_cluster
     workload: "Agentic (InferenceX AgentX)"
     description: "Concurrency 32 to 448 on 3 to 6 B300 nodes: TP8 + DCP8 prefill workers with EP8 on MegaMoE and TP8 + DCP8 decode workers on the low-latency decode backend, one node each, served by Dynamo with the K3.1 DSpark draft and a shared Mooncake KV store in host DRAM; NIXL and Mooncake move KV over AWS EFA."
-    source: { label: "InferenceX #5923", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5923", key: "kimik3.1-fp4-b300-dynamo-vllm-agentic-dspark-mooncake-dcp8-disagg", revision: "67867eb18a384ec81b7a8a8eacfd707f6f18aec5" }
+    source: { label: "InferenceX #5923", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5923", key: "kimik3.1-fp4-b300-dynamo-vllm-agentic-dspark-mooncake-dcp8-disagg", revision: "730b6f674341116e9f1bbf3c06f28a0e7a3f9297" }
     image: &k31_b300_dynamo_image
       vllm: "vllm/vllm-openai:kimi-k31-mc-cu132-d72a8848@sha256:81b0cbd5269fc6f9ee3219b86678c0ba5f858a90f669d81c80712c3baa2a49df"
       dynamo: "a65403d1133e02a2bb9415fab0ff8a35dc94568b"
@@ -1561,12 +1561,14 @@ presets:
             env:
               VLLM_PD_ROLE: "decode"
       c448:
-        label: "448 (3P3D, prefill EPLB, 80 decode sequences)"
+        label: "448 (3P3D, prefill EPLB, 96 decode sequences)"
         concurrency: 448
-        description: "Three prefill and three decode workers (48 GPUs), 5 draft tokens; EPLB on prefill, and decode admits 80 requests at 0.98 of GPU memory with FlashInfer autotuning and only reads the Mooncake store."
+        description: "Three prefill and three decode workers (48 GPUs), 4 draft tokens; EPLB on prefill, and decode admits 96 requests at 0.98 of GPU memory with FlashInfer autotuning and only reads the Mooncake store."
         # The lane sets VLLM_USE_RUST_FRONTEND on prefill only at this point;
         # the Rust option would set it on both roles.
         select: { frontend: python }
+        json_args:
+          "--speculative-config": { num_speculative_tokens: 4 }
         roles:
           prefill:
             args:
@@ -1585,13 +1587,13 @@ presets:
               - "--gpu-memory-utilization"
               - "0.98"
               - "--max-num-seqs"
-              - "80"
+              - "96"
               - "--max-num-batched-tokens"
               - "1024"
               - "--max-cudagraph-capture-size"
               - "480"
               - "--compilation-config"
-              - '{"cudagraph_capture_sizes":[24,48,72,96,120,144,168,192,216,240,264,288,312,336,360,384,408,432,456,480]}'
+              - '{"cudagraph_capture_sizes":[20,40,60,80,100,120,140,160,180,200,220,240,260,280,300,320,340,360,380,400,420,440,460,480]}'
             env:
               VLLM_PD_ROLE: "decode"
               VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL: "1"
@@ -1609,7 +1611,7 @@ presets:
       | 48, 60 | 1 | 3 | 4 | 5 | 64 | 0.95 | 6 to 384 in steps of 6 |
       | 64 | 1 | 2 | 3 | 5 | 64 | 0.95 | 6 to 384 in steps of 6 |
       | 240 | 2 | 4 | 6 | 4 | 64 | 0.95 | 5 to 320 in steps of 5 |
-      | 448 | 3 | 3 | 6 | 5 | 80 | 0.98 | 24 to 480 in steps of 24 |
+      | 448 | 3 | 3 | 6 | 4 | 96 | 0.98 | 20 to 480 in steps of 20 |
 
       Each point renders one prefill worker and one decode worker; start the table's number of workers per role with the same commands, one node each.
 
@@ -1617,11 +1619,11 @@ presets:
       - **Prefill:** TP8 + DCP8 with `--enable-expert-parallel` and `--moe-backend deep_gemm_mega_moe`, `--max-num-seqs 32`, `--gpu-memory-utilization 0.97` and `--enforce-eager`. The sparse-attention indexer computes its logits in BF16 (`"indexer_logits_dtype":"bfloat16"` in `--attention-config`) and selects its top-k with `--kernel-config '{"sparse_indexer_topk_backend":"deep_select"}'`. `--max-async-kv-loads-per-step 4` starts up to four Mooncake store loads per engine step, and `--long-prefill-token-threshold 4096` chunks prompts with more than 4096 new tokens so that one long prompt does not hold back the others. `VLLM_ENABLE_GEMM_RS=1` turns on the fused GEMM + reduce-scatter. `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT` and `DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING_LIMIT` set Dynamo's admission limits for the prefill engine to 1024 requests each.
       - **Decode:** TP8 + DCP8 without expert parallelism, with `VLLM_ENABLE_GEMM_RS=0`, `--max-num-batched-tokens 2048` and `--max-async-kv-loads-per-step 2`. `--additional-config '{"decode_backend":"latency_specialized"}'` runs pure decode steps on the fused low-latency path; the Low-latency decode toggle is not offered under PD, so the preset sets the flag in the decode args. `VLLM_KIMI_K3_LOW_LATENCY_DECODE=1` turns on that path's measured entries. `--use-replayssm` makes KDA verification replay the accepted prefix instead of keeping one recurrent state per draft token. The decode `--compilation-config` sets only the capture sizes (multiples of 1 + draft tokens per request) and replaces the PD strategy's `FULL_DECODE_ONLY`, so the CUDA graph mode is vLLM's default, as in the lane.
       - **Both roles:** FP8 MLA KV cache with an MXFP4 indexer key cache (`indexer_kv_dtype`); FP32 KDA conv and recurrent state (`--mamba-cache-dtype float32 --mamba-ssm-cache-dtype float32`), as the K3.1 precision policy requires; the A2A DCP backend and the direct DCP all-to-all and gather paths (`VLLM_USE_DIRECT_DCP_*`); prefix caching with `--prefix-match-unit 1408`, the block size of the draft's sliding-window KV group with 4 or 5 draft tokens, which keeps partial prefix-cache hits on; `--no-enable-flashinfer-autotune` and `--stream-interval 10`. Both roles pin `--cp-kv-cache-interleave-size 1`: left unset, NIXL P/D raises the DCP KV interleave after the specialized decode has read it. `--numa-bind` pins each GPU worker to its GPU's NUMA node; in a container it needs `numactl` and may need `--cap-add SYS_NICE` (see [NUMA binding](https://docs.vllm.ai/en/latest/configuration/optimization/#numa-binding-for-multi-socket-gpu-nodes)). `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` lets glibc's malloc use transparent huge pages.
-      - **Spec decoding** (on in this preset) uses the K3.1 DSpark draft [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) at revision `e4e6e626` (5 GQA layers, 2,048-token sliding window), with probabilistic drafting and block rejection: 5 draft tokens, 4 at 240 clients.
+      - **Spec decoding** (on in this preset) uses the K3.1 DSpark draft [`Inferact/Kimi-K3.1-Pro-DSpark`](https://huggingface.co/Inferact/Kimi-K3.1-Pro-DSpark) at revision `e4e6e626` (5 GQA layers, 2,048-token sliding window), with probabilistic drafting and block rejection: 5 draft tokens, 4 from 240 clients.
       - **Collectives and kernels:** FlashInfer all-reduce stays on (`VLLM_ALLREDUCE_USE_FLASHINFER=1`); NCCL symmetric memory and the sharded sequence-parallel shared expert stay off (`VLLM_USE_NCCL_SYMM_MEM=0`, `VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT=0`), and so do TOKENSPEED_MLA's FP16 partials (`TOKENSPEED_MLA_FP16_PARTIALS=0`). NCCL runs only inside a node (`NCCL_MNNVL_ENABLE=0`, `NCCL_NVLS_ENABLE=1`, `NCCL_CUMEM_ENABLE=1`, `NCCL_P2P_LEVEL=NVL`, `NCCL_NET_PLUGIN=none`, `NCCL_TUNER_PLUGIN=ofi`). The rendered PD commands on B300 leave out four of these; set them on both roles yourself: `VLLM_USE_NCCL_SYMM_MEM=0 NCCL_CUMEM_ENABLE=1 NCCL_MNNVL_ENABLE=0 NCCL_NVLS_ENABLE=1`.
       - **KV transfer over EFA:** the NIXL connector uses `"backends": ["LIBFABRIC"]`, with `NIXL_DISABLE_CUDA_ADDR_WA=1`, `FI_EFA_ENABLE_SHM_TRANSFER=0`, `UCX_MEMTYPE_REG_WHOLE=n` and `UCX_TCP_AF_PRIO=inet`. The Mooncake transfer engine uses `MC_SLICE_SIZE=1048576`, `MC_MAX_MR_SIZE=68719476736`, `MC_ENABLE_DEST_DEVICE_AFFINITY=1`, `MC_EFA_NIC_SELECTION=local` and `MC_MS_FILTERS` set to the node's 16 EFA devices, and `WITH_NVIDIA_PEERMEM=0` for hosts without the nvidia-peermem module. A rank registers tens of GB of GPU KV cache with the store, so `MC_MAX_MR_SIZE` must be above that: at the 4 GiB of the GB300 presets, every registration fails over EFA. vLLM loads from the store with 4 receive threads (`VLLM_MOONCAKE_LOAD_RECV_THREADS=4`), and `VLLM_MOONCAKE_STORE_SELECTIVE_LEASE=1` makes a store lookup lease only the keys that a hit loads. The connector options add a 60 s store lookup timeout, `store_tp_size: 1` and `store_chunk_size: 4096`, and start store lookups before admission, up to 16 at a time and kept for 30 s (`lookup_prefetch_limit: 16`, `lookup_prefetch_ttl_s: 30`).
       - **From 240 clients:** prefill balances the routed experts across its eight ranks with `--enable-eplb` and `--eplb-config` (1000-step load window, a rearrangement every 1500 steps, no redundant experts, and the balancedness logged every 50 steps). `VLLM_PD_ROLE=prefill` and `VLLM_PD_ROLE=decode` name each engine's role, which the image cannot infer from `kv_both` connectors; with the role set, it fills in its serving defaults for that role (`vllm/k31_served_defaults.py`; a variable you set keeps its value). On prefill they are kernels bitwise equal to the paths they replace, FlashInfer's KDA prefill kernel with FP32 state (the same recurrence, not bitwise equal to FlashKDA), a 2048 MB sparse-indexer logits budget per call, and handing a step's spare token budget to chunked long prompts; on both roles they are expiry times for short-prompt tails and block-aligned KDA states in the store.
-      - **448 clients:** decode admits up to 80 requests at `--gpu-memory-utilization 0.98` with `--max-num-batched-tokens 1024`, captures up to 480 rows, and turns FlashInfer autotuning on (`--enable-flashinfer-autotune`), which lengthens startup. Decode matches prefixes in 704-token units, half of prefill's, so its store keys would differ from prefill's and its store connector is a consumer only (`kv_role: kv_consumer`). It keeps the tail pages a request loaded and drops the older tails it consumed (`VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL=1`, `VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS=1`). On a NIXL read that fails because the connection dropped, `kv_reread_on_disconnect: true` reads the same KV again instead of failing the request's transfer. The lane sets `VLLM_USE_RUST_FRONTEND=1` on prefill only at this point, and on both roles at the others.
+      - **448 clients:** decode admits up to 96 requests at `--gpu-memory-utilization 0.98` with `--max-num-batched-tokens 1024`, captures up to 480 rows, and turns FlashInfer autotuning on (`--enable-flashinfer-autotune`), which lengthens startup. Decode matches prefixes in 704-token units, half of prefill's, so its store keys would differ from prefill's and its store connector is a consumer only (`kv_role: kv_consumer`). It keeps the tail pages a request loaded and drops the older tails it consumed (`VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL=1`, `VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS=1`). On a NIXL read that fails because the connection dropped, `kv_reread_on_disconnect: true` reads the same KV again instead of failing the request's transfer. The lane sets `VLLM_USE_RUST_FRONTEND=1` on prefill only at this point, and on both roles at the others.
       - **Timeouts and housekeeping:** `VLLM_ENGINE_READY_TIMEOUT_S=3600` (from the recipe's Blackwell settings), `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800`, `DYN_TCP_REQUEST_TIMEOUT=120` and `ETCD_LEASE_TTL=600`. `TILELANG_CLEANUP_TEMP_FILES=1` removes TileLang's temporary build files.
 
       `VLLM_PD_ROLE` with its engine-role defaults, `VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL`, `VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS` and `kv_reread_on_disconnect` exist only in the image the preset pins, not in vLLM main.
@@ -1664,12 +1666,12 @@ presets:
 
       ### Throughput measurement only (synthetic acceptance)
 
-      To measure throughput the AgentX way, replace real verification with synthetic acceptance at InferenceX's K3.1 DSpark golden acceptance length for the draft length: 3.671 for 5 draft tokens and 3.363 for 4 (240 clients). Only `--speculative-config` changes, on both roles:
+      To measure throughput the AgentX way, replace real verification with synthetic acceptance at InferenceX's K3.1 DSpark golden acceptance length for the draft length: 3.671 for 5 draft tokens and 3.363 for 4 (from 240 clients). Only `--speculative-config` changes, on both roles:
 
       ```bash
-      # 32 to 64 clients, and 448
+      # 32 to 64 clients
       --speculative-config '{"model":"Inferact/Kimi-K3.1-Pro-DSpark","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f","num_speculative_tokens":5,"method":"dspark","draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":3.671}'
-      # 240 clients
+      # 240 and 448 clients
       --speculative-config '{"model":"Inferact/Kimi-K3.1-Pro-DSpark","revision":"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f","num_speculative_tokens":4,"method":"dspark","draft_sample_method":"probabilistic","rejection_sample_method":"synthetic","synthetic_acceptance_length":3.363}'
       ```
 
@@ -1681,7 +1683,7 @@ presets:
     strategy: single_node_tp
     workload: "Agentic (InferenceX AgentX)"
     description: "Concurrency 1 on one B300 node: one aggregated TP8 + DCP8 engine on the low-latency decode backend, with the K3.1 DSpark draft (7 tokens) and the Mooncake KV store in host DRAM."
-    source: { label: "InferenceX #5923", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5923", key: "kimik3.1-fp4-b300-dynamo-vllm-agentic-dspark-mooncake-agg", revision: "67867eb18a384ec81b7a8a8eacfd707f6f18aec5" }
+    source: { label: "InferenceX #5923", href: "https://github.com/SemiAnalysisAI/InferenceX/pull/5923", key: "kimik3.1-fp4-b300-dynamo-vllm-agentic-dspark-mooncake-agg", revision: "730b6f674341116e9f1bbf3c06f28a0e7a3f9297" }
     image: *k31_b300_dynamo_image
     select:
       frontend: rust
