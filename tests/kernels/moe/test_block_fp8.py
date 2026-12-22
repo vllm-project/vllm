@@ -687,3 +687,96 @@ def test_w8a8_block_fp8_fused_moe_refined_block_scales(tp_rank, workspace_init):
         )
 
     torch.testing.assert_close(out, ref_out, atol=0.035, rtol=0.035)
+
+
+def _run_silu_mul_quant_sorted(
+    inp: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, two_inter = inp.shape
+    inter = two_inter // 2
+    out = torch.empty((rows, inter), device=inp.device, dtype=torch.float8_e4m3fn)
+    scales = torch.empty((rows, inter // 128), device=inp.device, dtype=torch.float32)
+    num_tokens_post_padded = torch.tensor([rows], device=inp.device, dtype=torch.int32)
+    triton_moe._silu_mul_quant_sorted_kernel[(rows // 16, inter // 128)](
+        inp,
+        out,
+        scales,
+        num_tokens_post_padded,
+        inter,
+        BLOCK_M=16,
+        GROUP_K=128,
+    )
+    return out, scales
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only kernel")
+@pytest.mark.parametrize("up_val", [300.0, -300.0])
+def test_silu_mul_quant_sorted_fp16_overflow_no_sign_flip_or_nan(
+    up_val: float,
+) -> None:
+    inp = torch.ones((16, 256), device="cuda", dtype=torch.float16)
+    inp[0, 0] = 300.0
+    inp[0, 128] = up_val
+
+    out, scales = _run_silu_mul_quant_sorted(inp)
+
+    assert torch.isfinite(scales).all()
+    assert scales[0, 0].item() == 256.0
+    expected_sign = 1.0 if up_val > 0 else -1.0
+    assert out[0, 0].float().item() == expected_sign * 256.0
+    dequant = out[0].float() * scales[0, 0]
+    assert torch.isfinite(dequant).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only kernel")
+def test_silu_mul_quant_sorted_bf16_large_value_not_clipped_and_overflow_safe() -> None:
+    # 300 * 300 = 90000 exceeds FP16 max (65504) and must remain unclipped in BF16.
+    inp = torch.ones((16, 256), device="cuda", dtype=torch.bfloat16)
+    inp[0, 0] = 300.0
+    inp[0, 128] = 300.0
+
+    out, scales = _run_silu_mul_quant_sorted(inp)
+
+    assert scales[0, 0].item() == 256.0
+    assert out[0, 0].float().item() == 352.0
+    assert torch.isfinite(out[0].float() * scales[0, 0]).all()
+
+    # Finite BF16 inputs whose product exceeds BF16 max must clamp cleanly.
+    inp_ovf = torch.ones((16, 256), device="cuda", dtype=torch.bfloat16)
+    inp_ovf[0, 0] = 2.0e19
+    inp_ovf[0, 128] = 2.0e19
+
+    out_ovf, scales_ovf = _run_silu_mul_quant_sorted(inp_ovf)
+
+    assert torch.isfinite(scales_ovf).all()
+    assert scales_ovf[0, 0].item() == 2.0**120
+    assert out_ovf[0, 0].float().item() == 256.0
+    assert torch.isfinite(out_ovf[0].float()).all()
+    assert not torch.isnan(out_ovf[0].float() * scales_ovf[0, 0]).any()
+    assert torch.isfinite(out_ovf[0, 1:].float() * scales_ovf[0, 0]).all()
+
+    # Infinite inputs saturate to dtype max rather than producing NaN neighbors.
+    inp_inf = torch.ones((16, 256), device="cuda", dtype=torch.bfloat16)
+    inp_inf[0, 0] = 10.0
+    inp_inf[0, 128] = float("inf")
+
+    out_inf, scales_inf = _run_silu_mul_quant_sorted(inp_inf)
+
+    assert scales_inf[0, 0].item() == 2.0**120
+    assert out_inf[0, 0].float().item() == 256.0
+    assert torch.isfinite(out_inf[0].float()).all()
+    assert not torch.isnan(out_inf[0].float() * scales_inf[0, 0]).any()
+    assert torch.isfinite(out_inf[0, 1:].float() * scales_inf[0, 0]).all()
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA-only kernel")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_silu_mul_quant_sorted_propagates_input_nan(dtype: torch.dtype) -> None:
+    inp = torch.ones((16, 256), device="cuda", dtype=dtype)
+    inp[0, 0] = float("nan")
+
+    out, scales = _run_silu_mul_quant_sorted(inp)
+
+    assert torch.isnan(out[0, 0].float()).item()
+    assert torch.isfinite(scales[0, 0]).item()
+    assert torch.isfinite(out[0, 1:].float() * scales[0, 0]).all()
