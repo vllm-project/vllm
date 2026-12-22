@@ -25,7 +25,11 @@ from transformers import (
     PreTrainedConfig,
     core_model_loading,
 )
-from transformers.conversion_mapping import WeightConverter, WeightRenaming
+from transformers.conversion_mapping import (
+    WeightConverter,
+    WeightRenaming,
+    get_checkpoint_conversion_mapping,
+)
 
 from vllm.compilation.counter import compilation_counter
 from vllm.config import (
@@ -1519,18 +1523,15 @@ def test_convert_weights_splits_fused_gqa_qkv(dist_init, default_vllm_config):
     assert list(weights([skipped])) == [("vision_tower.q_proj.weight", fused)]
 
 
-@requires_transpose
 def test_converters_apply_to_renamed_weights():
     """Like in Transformers, converters see the renamed checkpoint names, so those
-    scoped to a sub-model apply too (Molmo2's `ff_proj`), a `Concatenate` joins
-    all of its sources (its `wte` embeddings) and a `Transpose` lays out a weight
-    stored `[in, out]` (Ergo's `gate_kernel`)."""
+    scoped to a sub-model apply too (Molmo2's `ff_proj`), and a `Concatenate` joins
+    all of its sources (its `wte` embeddings)."""
     model = nn.Module()
     model.language_model = text = nn.Module()
     text.embed_tokens = nn.Embedding(3, 2)
     text.up_proj = nn.Linear(2, 2, bias=False)
     text.gate_proj = nn.Linear(2, 2, bias=False)
-    text.router = nn.Linear(2, 3, bias=False)
     chunk = WeightConverter(
         source_patterns="ff_proj.weight",
         target_patterns=["up_proj.weight", "gate_proj.weight"],
@@ -1541,22 +1542,15 @@ def test_converters_apply_to_renamed_weights():
         target_patterns="embed_tokens.weight",
         operations=[core_model_loading.Concatenate(dim=0)],
     )
-    transpose = WeightConverter(
-        source_patterns="gate_kernel",
-        target_patterns="router.weight",
-        operations=[core_model_loading.Transpose(dim0=0, dim1=1)],
-    )
-    for converter in (chunk, concat, transpose):
+    for converter in (chunk, concat):
         converter.scope_prefix, converter.base_model_prefix = "language_model", "model"
     renaming = WeightRenaming(r"transformer\.", "language_model.")
-    stub = _stub_for(model, renaming, chunk, concat, transpose)
+    stub = _stub_for(model, renaming, chunk, concat)
     ff_proj, wte = torch.rand(4, 2), [torch.rand(2, 2), torch.rand(1, 2)]
-    gate_kernel = torch.rand(2, 3)
     checkpoint = {
         "model.transformer.ff_proj.weight": ff_proj,
         "model.transformer.wte.embedding": wte[0],
         "model.transformer.wte.new_embedding": wte[1],
-        "model.transformer.gate_kernel": gate_kernel,
     }
 
     Base.load_weights(stub, checkpoint.items())
@@ -1564,7 +1558,6 @@ def test_converters_apply_to_renamed_weights():
     up_gate = torch.cat([text.up_proj.weight, text.gate_proj.weight])
     torch.testing.assert_close(up_gate, ff_proj)
     torch.testing.assert_close(text.embed_tokens.weight, torch.cat(wte))
-    torch.testing.assert_close(text.router.weight, gate_kernel.T)
 
 
 @requires_split
@@ -1626,8 +1619,9 @@ def test_joining_into_a_quantized_module_is_rejected():
     assert [name for name, _ in convert(wte)] == ["model.embed_tokens.weight"]
 
 
-def _experts_stub(converter: WeightConverter, **kwargs) -> _LoadPathStub:
-    """A stub with 4 fused experts (hidden size 32, intermediate size 64)."""
+def _experts_stub(**kwargs) -> _LoadPathStub:
+    """A stub with 4 fused experts (hidden size 32, intermediate size 64), loading
+    with Qwen3-VL-MoE's converters."""
     model = nn.Module()
     model.mlp = nn.Module()
     model.mlp.experts = FusedMoEFactory(
@@ -1639,82 +1633,58 @@ def _experts_stub(converter: WeightConverter, **kwargs) -> _LoadPathStub:
         routed_experts_cls=TransformersRoutedExperts,
         **kwargs,
     )
-    return _stub_for(model, converter)
-
-
-_CHECK_DIMS_CASES = {
-    # (projection, checkpoint shape, is_fused_checkpoint_transposed, whether vLLM's
-    # weight is the transposed checkpoint tensor)
-    "released": ("gate_up_proj", (4, 32, 128), False, True),
-    "saved_by_transformers": ("gate_up_proj", (4, 128, 32), False, False),
-    "down_saved_by_transformers": ("down_proj", (4, 32, 64), False, False),
-    "into_transposed_experts": ("gate_up_proj", (4, 128, 32), True, False),
-}
+    return _stub_for(model, *get_checkpoint_conversion_mapping("qwen3_vl_moe"))
 
 
 @requires_transpose
-@pytest.mark.parametrize(
-    ("proj", "shape", "experts_transposed", "loads_transposed"),
-    list(_CHECK_DIMS_CASES.values()),
-    ids=list(_CHECK_DIMS_CASES),
-)
+@pytest.mark.parametrize("experts_transposed", [False, True])
+@pytest.mark.parametrize("stored_transposed", [False, True])
 def test_convert_weights_transposes_fused_experts(
-    proj, shape, experts_transposed, loads_transposed, dist_init, default_vllm_config
+    stored_transposed, experts_transposed, dist_init, default_vllm_config
 ):
-    """Qwen3-VL-MoE's `check_dims` skips experts already in Transformers' layout."""
-    name = f"mlp.experts.{proj}"
-    check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
-    stub = _experts_stub(
-        WeightConverter(name, name, operations=[check_dims]),
-        is_fused_checkpoint_transposed=experts_transposed,
-    )
-    tensor = torch.rand(shape)
+    """Experts load the same whether stored in Transformers' layout or transposed."""
+    stub = _experts_stub(is_fused_checkpoint_transposed=experts_transposed)
+    gate_up, down = torch.rand(4, 128, 32), torch.rand(4, 32, 64)
+    weights = {"gate_up_proj": gate_up, "down_proj": down}
+    if stored_transposed:
+        weights = {name: weight.mT for name, weight in weights.items()}
 
-    Base.load_weights(stub, [(f"model.{name}", tensor)])
+    Base.load_weights(stub, [(f"model.mlp.experts.{n}", w) for n, w in weights.items()])
 
     experts = stub.model.mlp.experts.routed_experts
-    param = experts.w2_weight if proj == "down_proj" else experts.w13_weight
-    torch.testing.assert_close(param, tensor.mT if loads_transposed else tensor)
+    assert torch.equal(experts.w13_weight, gate_up)
+    assert torch.equal(experts.w2_weight, down)
 
 
 @requires_transpose
+def test_transposing_quantized_experts_is_rejected(dist_init, default_vllm_config):
+    """Unless they are stored in Transformers' layout, which `check_dims` keeps."""
+    fp8 = Fp8Config(is_checkpoint_fp8_serialized=True)
+    convert = _experts_stub(quant_config=fp8)._apply_conversion_mapping
+    name = "model.mlp.experts.gate_up_proj"
+    weight = torch.rand(4, 128, 32).to(torch.float8_e4m3fn)
+
+    assert dict(convert([(name, weight)]))[name] is weight
+    with pytest.raises(ValueError, match="quantized module is not supported"):
+        list(convert([(name, weight.mT)]))
+
+
 @pytest.mark.parametrize(
-    ("shape", "kept"),
-    [((4, 32, 128), False), ((4, 128, 32), True)],
-    ids=["released", "saved_by_transformers"],
+    ("version", "name"), [("5.20.2", "gate_kernel"), ("5.21.0", "gate.weight")]
 )
-def test_convert_weights_into_quantized_experts(
-    shape, kept, dist_init, default_vllm_config
-):
-    """Converting into quantized experts fails, unless the tensor stays as it is."""
-    name = "mlp.experts.gate_up_proj"
-    check_dims = core_model_loading.Transpose(1, 2, check_dims=True)
-    convert = _experts_stub(
-        WeightConverter(name, name, operations=[check_dims]),
-        quant_config=Fp8Config(is_checkpoint_fp8_serialized=True),
-    )._apply_conversion_mapping
-    weight = (f"model.{name}", torch.rand(shape).to(torch.float8_e4m3fn))
-
-    if kept:
-        assert dict(convert([weight]))[weight[0]] is weight[1]
-    else:
-        with pytest.raises(ValueError, match="quantized module is not supported"):
-            list(convert([weight]))
-
-
-def test_convert_weights_skips_transpose_before_transformers_5_21(monkeypatch):
-    """Before 5.21, converter patterns match more names than `Transpose` can size."""
-    monkeypatch.setattr(transformers, "__version__", "5.20.2")
+def test_transpose_applies_from_transformers_5_21(version, name, monkeypatch):
+    """Ergo stores its router weight as `gate_kernel`, `[in, out]`."""
+    monkeypatch.setattr(transformers, "__version__", version)
     model = nn.Module()
     model.gate = nn.Linear(8, 4, bias=False)
     transpose = WeightConverter(
         "gate_kernel", "gate.weight", operations=[core_model_loading.Transpose()]
     )
-    weight = ("model.gate_kernel", torch.rand(8, 4))
+    convert = _stub_for(model, transpose)._apply_conversion_mapping
 
-    converted = list(_stub_for(model, transpose)._apply_conversion_mapping([weight]))
+    weights = convert([("model.gate_kernel", torch.rand(8, 4))])
 
-    assert [(name, t is weight[1]) for name, t in converted] == [(weight[0], True)]
+    assert [n for n, _ in weights] == [f"model.{name}"]
 
 
 def test_converted_weight_with_no_module_is_left_to_the_loader():
