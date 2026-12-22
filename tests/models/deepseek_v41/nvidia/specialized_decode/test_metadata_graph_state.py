@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Which deployments record the attention metadata builds of FULL decode steps
-on SM80 and SM90, and that every metadata builder of their layers is one the
-recording accepts."""
+(SM80 only; SM90 builds them eagerly as stock), and that every metadata builder
+of the SM80 and SM90 layers is one the recording accepts."""
 
 from types import SimpleNamespace
 
@@ -11,7 +11,7 @@ import pytest
 from vllm.config import CUDAGraphMode
 from vllm.models.deepseek_v41.compressor import CompressorBackend
 from vllm.models.deepseek_v41.nvidia import specialized_decode
-from vllm.models.deepseek_v41.nvidia.specialized_decode import ampere, hopper
+from vllm.models.deepseek_v41.nvidia.specialized_decode import ampere
 from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.attention import (
     DeepseekV41AmpereAttention,
 )
@@ -39,10 +39,9 @@ def _config(mode=CUDAGraphMode.FULL_AND_PIECEWISE, ubatching=False, dcp=1, pcp=1
 
 
 @pytest.mark.parametrize("arch", ["sm80", "sm90", "other"])
-def test_sm80_and_sm90_record(monkeypatch, arch):
+def test_sm80_records(monkeypatch, arch):
     monkeypatch.setattr(ampere, "is_ampere", lambda: arch == "sm80")
-    monkeypatch.setattr(hopper, "is_hopper", lambda: arch == "sm90")
-    assert specialized_decode.records_decode_metadata(_config()) == (arch != "other")
+    assert specialized_decode.records_decode_metadata(_config()) == (arch == "sm80")
 
 
 @pytest.mark.parametrize(
@@ -56,7 +55,7 @@ def test_sm80_and_sm90_record(monkeypatch, arch):
     ],
 )
 def test_other_deployments_build_eagerly(monkeypatch, config):
-    monkeypatch.setattr(hopper, "is_hopper", lambda: True)
+    monkeypatch.setattr(ampere, "is_ampere", lambda: True)
     assert not specialized_decode.records_decode_metadata(config)
 
 

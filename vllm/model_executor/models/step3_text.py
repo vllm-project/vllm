@@ -413,23 +413,19 @@ class Step3TextModel(nn.Module):
         ]
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
-        base_layer = (
-            "base_layer." if any(".base_layer." in name for name in params_dict) else ""
-        )
-
         expert_params_mapping: list[tuple[str, str, str]] = [
             (
-                f".moe.experts.routed_experts.{base_layer}w13_weight",
+                ".moe.experts.routed_experts.w13_weight",
                 ".moe.gate_proj.weight",
                 "w1",
             ),
             (
-                f".moe.experts.routed_experts.{base_layer}w13_weight",
+                ".moe.experts.routed_experts.w13_weight",
                 ".moe.up_proj.weight",
                 "w3",
             ),
             (
-                f".moe.experts.routed_experts.{base_layer}w2_weight",
+                ".moe.experts.routed_experts.w2_weight",
                 ".moe.down_proj.weight",
                 "w2",
             ),

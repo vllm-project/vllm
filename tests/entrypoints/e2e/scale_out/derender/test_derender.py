@@ -365,23 +365,22 @@ async def test_derender_chat_prompt_logprobs_passthrough(client):
 
 
 @pytest.mark.asyncio
-async def test_derender_chat_kv_transfer_params_passthrough(client):
-    """kv_transfer_params passes through to the ChatCompletionResponse."""
+async def test_derender_chat_transfer_params_passthrough(client):
     gen_req = await _render_chat(client)
     synthetic_ids = gen_req["token_ids"][:3]
     kv = {"key": "value"}
+    ec = {"image-hash": {"transfer_id": "encoder-0"}}
+    gen = _make_generate_response(synthetic_ids, kv_transfer_params=kv)
+    gen["ec_transfer_params"] = ec
 
     response = await client.post(
         "/v1/chat/completions/derender",
-        json={
-            "model": MODEL_NAME,
-            "generate_response": _make_generate_response(
-                synthetic_ids, kv_transfer_params=kv
-            ),
-        },
+        json={"model": MODEL_NAME, "generate_response": gen},
     )
     assert response.status_code == 200
-    assert response.json()["kv_transfer_params"] == kv
+    data = response.json()
+    assert data["kv_transfer_params"] == kv
+    assert data["ec_transfer_params"] == ec
 
 
 @pytest.mark.asyncio
@@ -983,25 +982,50 @@ async def test_derender_chat_prompt_logprobs_decoded_token(client):
 
 
 @pytest.mark.asyncio
-async def test_derender_completion_kv_transfer_params_passthrough(client):
-    """kv_transfer_params passes through to CompletionResponse."""
-    gr1 = await _render_completion(client, "Hello")
-    ids1 = gr1["token_ids"][:3]
+async def test_derender_completion_transfer_params_passthrough(client):
+    req = await _render_completion(client, "Hello")
     kv = {"node": "abc"}
+    ec = {"image-hash": {"transfer_id": "encoder-0"}}
+    gen = _make_completion_generate_response(
+        req["token_ids"][:3], req["request_id"], kv_transfer_params=kv
+    )
+    gen["ec_transfer_params"] = ec
 
     response = await client.post(
         "/v1/completions/derender",
-        json={
-            "model": MODEL_NAME,
-            "generate_responses": [
-                _make_completion_generate_response(
-                    ids1, gr1["request_id"], kv_transfer_params=kv
-                ),
-            ],
-        },
+        json={"model": MODEL_NAME, "generate_responses": [gen]},
     )
     assert response.status_code == 200
-    assert response.json()["kv_transfer_params"] == kv
+    data = response.json()
+    assert data["kv_transfer_params"] == kv
+    assert data["ec_transfer_params"] == ec
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"kv_transfer_params": {"node": "def"}},
+        {"ec_transfer_params": {"image-hash": {"transfer_id": "encoder-1"}}},
+        {"ec_transfer_params": None},
+    ],
+)
+async def test_derender_completion_batch_transfer_params(client, changes):
+    """Only drop the transfer params that differ across prompts."""
+    first = _make_completion_generate_response([1234], "gen-1")
+    first["kv_transfer_params"] = {"node": "abc"}
+    first["ec_transfer_params"] = {"image-hash": {"transfer_id": "encoder-0"}}
+    second = {**first, "request_id": "gen-2", **changes}
+
+    response = await client.post(
+        "/v1/completions/derender",
+        json={"model": MODEL_NAME, "generate_responses": [first, second]},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    for field in ("kv_transfer_params", "ec_transfer_params"):
+        assert data[field] == (None if field in changes else first[field])
 
 
 # ---------------------------------------------------------------------------
