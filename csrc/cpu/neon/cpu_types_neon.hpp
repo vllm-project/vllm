@@ -489,13 +489,13 @@ struct INT8Vec16 : public Vec<INT8Vec16> {
   explicit INT8Vec16(const FP32Vec16& vec) {
     // Convert each 128-bit float32 vector to int32
     int32x4_t part0 =
-        vcvtq_s32_f32(vec.reg.val[0]);  // Convert first 128-bit block
+        vcvtnq_s32_f32(vec.reg.val[0]);  // Convert first 128-bit block
     int32x4_t part1 =
-        vcvtq_s32_f32(vec.reg.val[1]);  // Convert second 128-bit block
+        vcvtnq_s32_f32(vec.reg.val[1]);  // Convert second 128-bit block
     int32x4_t part2 =
-        vcvtq_s32_f32(vec.reg.val[2]);  // Convert third 128-bit block
+        vcvtnq_s32_f32(vec.reg.val[2]);  // Convert third 128-bit block
     int32x4_t part3 =
-        vcvtq_s32_f32(vec.reg.val[3]);  // Convert fourth 128-bit block
+        vcvtnq_s32_f32(vec.reg.val[3]);  // Convert fourth 128-bit block
 
     // Narrow each 32-bit vector to 8 bits and combine
     int8x8_t lower =
