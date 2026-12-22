@@ -1,0 +1,370 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm.model_executor.models.qwen4_dspine2 import Qwen4DSpine2DraftModel
+from vllm.v1.worker.gpu.spec_decode.dspine2.config import (
+    DSpine2SpeculatorConfig,
+    parse_dspine2_config,
+)
+from vllm.v1.worker.gpu.spec_decode.dspine2.speculator import (
+    DSpine2Speculator,
+    _full_vocab_weight,
+)
+
+
+def _draft_config() -> dict:
+    return {
+        "architectures": ["Qwen4DSpine2DraftModel"],
+        "model_type": "qwen3",
+        "hidden_size": 2048,
+        "vocab_size": 248320,
+        "num_hidden_layers": 5,
+        "has_embed_tokens": False,
+        "num_proposals": 7,
+        "block_size": 8,
+        "dflash_config": {
+            "target_layer_ids": [19, 23, 27, 31, 35],
+            "mask_token_id": 248077,
+        },
+        "dspine2_config": {
+            "version": 2,
+            "block_size": 8,
+            "num_proposals": 7,
+            "target_layer_ids": [19, 23, 27, 31, 35],
+            "qsa_target_layers": [23, 27, 31, 35, 39],
+            "qsa_head_dim": 256,
+            "qsa_rotary_dim": 64,
+            "qsa_num_heads": 16,
+            "qsa_num_kv_heads": 2,
+            "qsa_use_qo_adapter": True,
+            "use_sublayer_conv": True,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "aux_fusion_rank": 512,
+            "ctx_slot_rank": 512,
+            "enable_clsm_gdn": True,
+            "gdn_layer_map": [None, None, 34, 34, 38],
+            "gdn_modes": [
+                "none",
+                "none",
+                "readonly",
+                "inblock_wy",
+                "inblock_wy",
+            ],
+            "enable_qsp_bridge": True,
+            "qsp_core_k": 8192,
+            "qsp_num_clusters": 1024,
+            "qsp_cluster_cap": 256,
+            "qsp_top_clusters": 2,
+            "qsp_translator_rank": 384,
+            "qsp_spine_dim": 512,
+            "qsp_num_heads": 8,
+            "tail_mode": "causal_dual",
+            "tail_intermediate_size": 2048,
+            "tail_num_heads": 16,
+            "k_sel": 2048,
+            "w_loc": 512,
+            "pass1_topk_cand": 1024,
+        },
+    }
+
+
+def _target_text_config():
+    layer_types = [
+        "full_attention" if i % 4 == 3 else "linear_attention" for i in range(40)
+    ]
+    return SimpleNamespace(layer_types=layer_types)
+
+
+def test_parse_dspine2_config_and_aux_layers():
+    parsed = parse_dspine2_config(SimpleNamespace(**_draft_config()))
+    assert parsed["aux_layers"] == (20, 24, 28, 32, 34, 36, 38)
+    assert parsed["qsa_target_layers"] == (23, 27, 31, 35, 39)
+    assert parsed["gdn_layer_map"] == (None, None, 34, 34, 38)
+
+
+def test_parse_dspine2_config_rejects_wrong_version_and_layers():
+    bad = _draft_config()
+    bad["dspine2_config"]["version"] = 1
+    with pytest.raises(ValueError, match="version 2"):
+        parse_dspine2_config(SimpleNamespace(**bad))
+
+    bad = _draft_config()
+    bad["dspine2_config"]["qsa_target_layers"] = [23, 27, 31, 35, 38]
+    with pytest.raises(ValueError, match="qsa_target_layers"):
+        parse_dspine2_config(SimpleNamespace(**bad))
+
+    bad = _draft_config()
+    bad["dflash_config"]["block_size"] = 16
+    with pytest.raises(ValueError, match="block_size conflicts"):
+        parse_dspine2_config(SimpleNamespace(**bad))
+
+
+def test_adapt_draft_config_injects_hc_mix_and_aux_layers():
+    hf = SimpleNamespace(**_draft_config())
+    draft = SimpleNamespace(
+        hf_config=hf,
+        architectures=["Qwen4DSpine2DraftModel"],
+        dtype=torch.bfloat16,
+        get_vocab_size=lambda: 248320,
+    )
+    spec = SimpleNamespace(
+        draft_model_config=draft,
+        target_model_config=SimpleNamespace(hf_text_config=_target_text_config()),
+        target_parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    DSpine2SpeculatorConfig.adapt_draft_model_config(spec)
+    assert hf.aux_hidden_state == "hc_mix"
+    assert hf.eagle_aux_hidden_state_layer_ids == [20, 24, 28, 32, 34, 36, 38]
+
+
+def test_adapt_draft_config_rejects_conflicting_aux_source():
+    cfg = _draft_config()
+    cfg["aux_hidden_state"] = "block_input"
+    hf = SimpleNamespace(**cfg)
+    draft = SimpleNamespace(
+        hf_config=hf,
+        architectures=["Qwen4DSpine2DraftModel"],
+        dtype=torch.bfloat16,
+        get_vocab_size=lambda: 248320,
+    )
+    spec = SimpleNamespace(
+        draft_model_config=draft,
+        target_model_config=SimpleNamespace(hf_text_config=_target_text_config()),
+        target_parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    with pytest.raises(ValueError, match="conflicting override"):
+        DSpine2SpeculatorConfig.adapt_draft_model_config(spec)
+
+
+def test_normalize_qsa_positions_short_history():
+    spec = object.__new__(DSpine2Speculator)
+    raw = torch.arange(512, dtype=torch.int32).unsqueeze(0)
+    pos, count = spec._normalize_qsa_positions(raw, torch.tensor([5], dtype=torch.long))
+    assert pos.tolist()[0][:5] == [0, 1, 2, 3, 4]
+    assert (pos[0, 5:] == -1).all()
+    assert count.item() == 5
+
+
+def test_normalize_qsa_positions_long_history_appends_tail_window():
+    spec = object.__new__(DSpine2Speculator)
+    raw = torch.arange(512, dtype=torch.int32).unsqueeze(0)
+    pos, count = spec._normalize_qsa_positions(
+        raw, torch.tensor([2049], dtype=torch.long)
+    )
+    assert count.item() == 2048
+    # 1536 sparse positions (0..1536 excluding the tail) plus 512 tail positions.
+    assert pos[0, 1536].item() == 1537
+    assert pos[0, -1].item() == 2048
+    assert (pos >= 0).all()
+
+
+def test_fast_vocab_topk_tile_shortlist_is_deterministic():
+    model = object.__new__(Qwen4DSpine2DraftModel)
+    logits = torch.zeros((1, 2048), dtype=torch.bfloat16)
+    logits[0, [10, 1024 + 7, 2047]] = torch.tensor(
+        [10.0, 9.0, 8.0], dtype=torch.bfloat16
+    )
+    ids = model._fast_vocab_topk(logits, 3)
+    assert ids.shape == (1, 3)
+    assert ids[0, 0].item() in {10, 1024 + 7, 2047}
+
+
+def test_full_vocab_weight_reconstructs_tp2_shards():
+    class FakeModule:
+        num_embeddings_padded = 12
+        org_vocab_size_padded = 12
+        num_embeddings = 10
+        org_vocab_size = 10
+
+        @classmethod
+        def _get_indices(cls, *_args):
+            rank = _args[-2]
+            start, end = (0, 6) if rank == 0 else (6, 10)
+            return SimpleNamespace(
+                org_vocab_start_index=start,
+                org_vocab_end_index=end,
+                added_vocab_start_index=0,
+                added_vocab_end_index=0,
+            )
+
+    local = torch.arange(6 * 2, dtype=torch.bfloat16).view(6, 2)
+    other = torch.arange(6 * 2, dtype=torch.bfloat16).view(6, 2) + 100
+
+    class FakeGroup:
+        world_size = 2
+
+        @staticmethod
+        def all_gather(tensor, dim=0):
+            assert dim == 0
+            return torch.cat((tensor, other), dim=0)
+
+    full = _full_vocab_weight(
+        FakeModule(),
+        local,
+        vocab_size=10,
+        device=torch.device("cpu"),
+        tp_size=2,
+        tp_group=FakeGroup(),
+    )
+    torch.testing.assert_close(full[:6], local)
+    torch.testing.assert_close(full[6:], other[:4])
+
+
+def test_cuda_bf16_qsa_reader_reads_physical_rows():
+    spec = object.__new__(DSpine2Speculator)
+    spec.device = torch.device("cpu")
+    table = torch.tensor([[1, 2]], dtype=torch.int32)
+    spec.block_tables = SimpleNamespace(input_block_tables=[table], block_sizes=[2])
+    spec._kv_group_by_qsa_lid = {23: 0}
+    cache = (
+        torch.arange(2 * 2 * 2 * 512, dtype=torch.float32)
+        .view(2, 2, 2, 512)
+        .to(torch.bfloat16)
+    )
+    attn = SimpleNamespace(
+        kv_cache=cache.transpose(1, 2), num_kv_heads=2, head_dim=256, layer_name="x"
+    )
+    spec._qsa_layers = {23: attn}
+    reader = spec._make_qsa_kv_reader(1)
+    pos = torch.tensor([[0, 1, -1]], dtype=torch.int32)
+    k, v = reader(23, pos, torch.tensor([2], dtype=torch.int32))
+    expected_row0 = cache[1, 0]
+    torch.testing.assert_close(k[0, 0], expected_row0[:, :256])
+    torch.testing.assert_close(v[0, 0], expected_row0[:, 256:])
+    assert torch.equal(k[0, 2], torch.zeros_like(k[0, 2]))
+
+
+def test_gdn_mixed_batch_uses_backend_mask_and_committed_column():
+    spec = object.__new__(DSpine2Speculator)
+    spec.device = torch.device("cpu")
+    md = SimpleNamespace(
+        spec_sequence_masks=torch.tensor([False, True, False, True]),
+        spec_state_indices_tensor=torch.arange(1, 17).reshape(2, 8),
+        non_spec_state_indices_tensor=torch.tensor([20, 21]),
+    )
+    slots = spec._gdn_state_slots(
+        md,
+        torch.tensor([50, 8, 0, 1]),
+        torch.tensor([True, True, False, True]),
+        4,
+    )
+    assert slots.tolist() == [20, 8, 0, 9]
+
+
+def test_dspine2_registry_resolves_model():
+    from vllm.model_executor.models.registry import ModelRegistry
+
+    assert (
+        ModelRegistry.models["Qwen4DSpine2DraftModel"].load_model_cls()
+        is Qwen4DSpine2DraftModel
+    )
+
+
+@pytest.mark.parametrize("offset", range(4))
+def test_b8_commits_only_verified_rows(offset):
+    spec = object.__new__(DSpine2Speculator)
+    spec.device = torch.device("cpu")
+    spec.max_num_reqs = 8
+    spec.cfg = {"hidden_size": 1}
+    spec._h_prev = torch.zeros(9, 1)
+    spec._aux_prev = torch.zeros(9, 5, 1)
+    spec._bnd = {lid: torch.zeros(9, 3, 1) for lid in (34, 38)}
+    spec._bnd_valid = torch.zeros(9, 3, dtype=torch.bool)
+    spec._gdn_layers = {
+        lid: SimpleNamespace(prefix=str(lid), kv_cache=(None, None)) for lid in (34, 38)
+    }
+    spec._qsa_layer_ids = (23,)
+    spec._qsa_snapshots = {23: torch.zeros(64, 512, dtype=torch.int32)}
+    states = torch.arange(1, 65).reshape(8, 8)
+    md = SimpleNamespace(spec_state_indices_tensor=states)
+    idx = torch.arange(7, -1, -1)
+    batch = SimpleNamespace(
+        num_reqs=8,
+        idx_mapping=idx,
+        query_start_loc=torch.arange(0, 65, 8),
+        seq_lens=torch.full((8,), 8 + offset),
+    )
+    rows = torch.arange(64).float()[:, None]
+    seen = {}
+
+    def capture(**kwargs):
+        seen.update(kwargs)
+        return torch.zeros(8, 7, dtype=torch.long)
+
+    spec._run_draft = capture
+    spec.propose(
+        batch,
+        {"34": md, "38": md},
+        {},
+        rows,
+        [rows + i for i in range(7)],
+        torch.arange(1, 9),
+        idx,
+        torch.arange(8)[:, None],
+        None,
+        None,
+        None,
+    )
+    last = torch.arange(8) * 9
+    assert seen["anc_tok"].tolist() == idx.tolist()
+    assert seen["anc_pos"].tolist() == list(range(offset + 1, offset + 9))
+    assert seen["qsa_counts"][23].tolist() == seen["anc_pos"].tolist()
+    assert seen["h_prev"][:, 0].tolist() == last.tolist()
+    assert seen["gdn_state_slots"][34].tolist() == (last + 1).tolist()
+    assert seen["gdn_bnd_valid"][0].tolist() == [False, False, True]
+    assert seen["gdn_bnd_x"][38][:, -1, 0].tolist() == (last + 6).tolist()
+    spec.add_request(7, None)
+    assert not spec._bnd_valid[7].any()
+
+
+def test_qsa_two_heads_with_packed_norm_and_no_history():
+    model = object.__new__(Qwen4DSpine2DraftModel)
+    model.local_q_heads = model.local_kv_heads = 2
+    model.group_size = 1
+    model.eps = 1e-6
+    model.rope_inv_freq = torch.ones(32)
+    # At position zero both Q and K are unit RMS. The in-block logit is
+    # 256/sqrt(256) = 16, so a sink of 16 consumes half the mass.
+    qkv = torch.ones(2048, 2, dtype=torch.bfloat16)
+    qkv[256:512] = 0
+    qkv[768:1024] = 0
+    qkv[1536:1792] = 4
+    qkv[1792:] = 8
+    output = torch.zeros(2, 512, dtype=torch.bfloat16)
+    output[0, 0] = output[1, 256] = 1
+    lp = {
+        "qsa_w_qkv": qkv,
+        "qsa_q_norm_1p": torch.ones(256),
+        "qsa_k_norm_1p": torch.ones(256),
+        "qsa_q_scale_1p": torch.ones(2, 256),
+        "qsa_lid": 23,
+        "qsa_sink": torch.full((2,), 16.0),
+        "qsa_o_proj": output,
+    }
+    cache = torch.zeros(1, 1, 2, 256)
+    ao, stats = model._qsa_attention(
+        lp,
+        torch.tensor([[[1.0, 0.0]]], dtype=torch.bfloat16),
+        None,
+        torch.tensor([0]),
+        {23: torch.tensor([[-1]])},
+        {23: torch.tensor([0])},
+        lambda *_: (cache, cache),
+    )
+    torch.testing.assert_close(stats[0, :2], torch.full((2,), 0.5))
+    assert ao.tolist() == [[[1.0, 2.0]]]
+
+
+def test_qsa_cannot_substitute_indexer_group_for_missing_main_cache():
+    spec = object.__new__(DSpine2Speculator)
+    spec._qsa_layers = {23: SimpleNamespace(layer_name="layers.23.self_attn.attn")}
+    config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=["layers.23.self_attn.indexer"])]
+    )
+    with pytest.raises(ValueError, match="QSA layer 23"):
+        spec.set_attn(None, config, None, None, None, [])
