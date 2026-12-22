@@ -269,8 +269,10 @@ def _visual_token_mask(
         (hidden_states.shape[0], 1), dtype=torch.uint8, device=hidden_states.device
     )
     if token_indices is not None:
-        mask[token_indices.vision[: token_indices.num_patches]] = 1
-        mask[token_indices.boundary] = token_indices.boundary_is_vision.to(mask.dtype)
+        mask.index_fill_(0, token_indices.vision[: token_indices.num_patches], 1)
+        mask.index_copy_(
+            0, token_indices.boundary, token_indices.boundary_is_vision.to(mask.dtype)
+        )
     return mask
 
 
