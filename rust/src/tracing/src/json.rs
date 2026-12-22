@@ -185,8 +185,7 @@ struct JsonVisitor<'a>(FieldMap<'a>);
 impl JsonVisitor<'_> {
     fn insert(&mut self, field: &Field, value: impl Into<Value>) {
         // `r#type = ...` names its field `r#type`.
-        let name = field.name();
-        let name = name.strip_prefix("r#").unwrap_or(name);
+        let name = field.name().trim_prefix("r#");
         self.0.insert(name, value.into());
     }
 }

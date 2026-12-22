@@ -89,7 +89,7 @@ pub fn sse_data(message: &str) -> Option<Cow<'_, str>> {
     let mut data_lines = message
         .lines()
         .filter_map(|line| line.strip_prefix("data:"))
-        .map(|data| data.strip_prefix(' ').unwrap_or(data));
+        .map(|data| data.trim_prefix(' '));
     let first = data_lines.next()?;
     Some(match data_lines.next() {
         None => Cow::Borrowed(first),

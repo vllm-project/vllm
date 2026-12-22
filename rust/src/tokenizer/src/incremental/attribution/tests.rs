@@ -68,7 +68,7 @@ impl Tokenizer for Utf8SpecialBackend {
             .filter(|&&id| !(skip_special_tokens && self.is_special_id(id)))
             .flat_map(|&id| self.token_bytes(id).unwrap())
             .collect();
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(String::from_utf8_lossy_owned(bytes))
     }
 
     fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {

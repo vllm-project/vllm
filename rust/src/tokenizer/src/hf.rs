@@ -71,8 +71,7 @@ fn decode_fastokens_byte_level(
             None => bytes.extend(decode_byte_level(t.id_to_token(id))),
         }
     }
-    Ok(String::from_utf8(bytes)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    Ok(String::from_utf8_lossy_owned(bytes))
 }
 
 /// Run `tokenizer`'s encode pipeline with `added_vocabulary` in place of its

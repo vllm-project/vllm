@@ -119,7 +119,7 @@ mod tests {
     use super::*;
 
     fn decode_byte_level<'a>(tokens: impl IntoIterator<Item = &'a str>) -> String {
-        String::from_utf8_lossy(&super::decode_byte_level(tokens)).into_owned()
+        String::from_utf8_lossy_owned(super::decode_byte_level(tokens))
     }
 
     fn build_byte_to_char_ref() -> [char; 256] {
