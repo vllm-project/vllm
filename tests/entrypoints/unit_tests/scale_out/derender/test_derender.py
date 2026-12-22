@@ -134,9 +134,9 @@ def _derender_hermes_chat(
         enable_auto_tools=True,
         tool_parser="hermes",
     )
-    derenderer = OnlineDerenderer(online_renderer)
     if parser_cls is not None:
-        derenderer.parser = parser_cls
+        online_renderer.parser = parser_cls
+    derenderer = OnlineDerenderer(online_renderer)
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "Weather in Paris?"}],
