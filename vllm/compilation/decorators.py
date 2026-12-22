@@ -427,15 +427,17 @@ def _support_torch_compile(
         # they belong to. Mirror VllmBackend's precedence rule
         # (`compile_prefix or model_tag`) so log tags line up with the
         # cache-dir tag: encoders use the class name, everything else
-        # falls through to `model_tag`.
+        # uses the constructor `prefix` (if provided) or falls through to
+        # `model_tag`.
         from vllm.compilation.backends import model_tag as _current_model_tag
 
-        self._compile_tag = (cls.__name__ if is_encoder else "") or _current_model_tag
+        compile_prefix = cls.__name__ if is_encoder else (prefix or "")
+        self._compile_tag = compile_prefix or _current_model_tag
 
         # Handled by monkeypatching `TorchCompileWithNoGuardsWrapper` into base class
         TorchCompileWithNoGuardsWrapper.__init__(
             self,
-            compile_prefix=cls.__name__ if is_encoder else "",
+            compile_prefix=compile_prefix,
             is_encoder=is_encoder,
         )
 
