@@ -152,10 +152,10 @@ class ModelShareEngine:
         for cache in self._warmup_caches:
             cache.pull_before_warmup(self.transport, model)
 
-    def push_warmup_caches(self, model: torch.nn.Module) -> None:
+    def push_warmup_caches(self) -> None:
         """Push post-warmup caches to configured shared stores."""
         for cache in self._warmup_caches:
-            cache.push(model=model)
+            cache.push()
 
     @instrument(span_name="Load model")
     def load_model(self, prefix: str = "") -> torch.nn.Module:

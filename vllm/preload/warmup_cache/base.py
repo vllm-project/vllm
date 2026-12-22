@@ -24,5 +24,5 @@ class WarmupCache(Seedable):
     ) -> None:
         """Pull artifacts keyed on the loaded model before kernel warmup."""
 
-    def push(self, *, model: "torch.nn.Module | None" = None) -> None:
+    def push(self) -> None:
         """Push warmed-up artifacts to shared stores."""

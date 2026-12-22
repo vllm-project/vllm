@@ -183,7 +183,7 @@ class CompileArtifactWarmupCache(WarmupCache):
             return True
         return False
 
-    def push(self, *, model: torch.nn.Module | None = None) -> None:
+    def push(self) -> None:
         if self._key is not None and self._payload is None:
             self.prepare(self._key)
 

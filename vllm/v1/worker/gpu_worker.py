@@ -704,17 +704,10 @@ class Worker(WorkerBase):
 
         # Fingerprint before loading: model init and process_weights_after_loading
         # may mutate cache_config or hf_config.quantization_config.
-        if (
-            not load_dummy_weights
-            and (model_share_config := self.vllm_config.model_share_config) is not None
-            and (
-                model_share_config.export
-                or model_share_config.peers
-                or model_share_config.warmup_cache_stores
-            )
-        ):
+        if not load_dummy_weights and self.vllm_config.model_share_config is not None:
             self.model_share_engine = ModelShareEngine.from_config(
-                self.vllm_config, export=model_share_config.export
+                self.vllm_config,
+                export=self.vllm_config.model_share_config.export,
             )
             self.model_share_engine.pull_before_load()
 
@@ -1225,8 +1218,8 @@ class Worker(WorkerBase):
             )
         self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
 
-        if model_share_engine := getattr(self, "model_share_engine", None):
-            model_share_engine.pull_before_warmup(self.model_runner.get_model())
+        if self.model_share_engine is not None:
+            self.model_share_engine.pull_before_warmup(self.model_runner.get_model())
 
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
@@ -1389,10 +1382,9 @@ class Worker(WorkerBase):
         wait_for_async_model_load(self.model_runner.model)
         startup_timing.dump()
 
-        if model_share_engine := getattr(self, "model_share_engine", None):
-            model = self.model_runner.get_model()
-            model_share_engine.push_warmup_caches(model)
-            model_share_engine.share(model)
+        if self.model_share_engine is not None:
+            self.model_share_engine.push_warmup_caches()
+            self.model_share_engine.share(self.model_runner.get_model())
 
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.

@@ -275,7 +275,7 @@ class WeightCacheDaemon:
                     )
                 if run_aiter:
                     rocm_aiter_gemm_warmup(runner, skip_attn=True)
-        self.model_share.push_warmup_caches(self.model)
+        self.model_share.push_warmup_caches()
 
     def load_model(self) -> None:
         torch.accelerator.set_device_index(self.device_index)

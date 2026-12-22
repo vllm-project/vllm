@@ -51,6 +51,7 @@ class FlashInferWarmupCache(WarmupCache):
         self._is_draft = is_draft
         self._store_names = tuple(store_names)
         self._store_sources: list[ArtifactStore] | None = None
+        self._key: str | None = None
 
     @property
     def store_sources(self) -> list[ArtifactStore]:
@@ -78,18 +79,20 @@ class FlashInferWarmupCache(WarmupCache):
     ) -> None:
         if not self._is_enabled():
             return
+        key, filename = self._table_key(model)
+        self._key = key
         # Shared stores come before peer D2D: they are built for read fan-out.
         if (
-            not self._adopt_from_stores(model)
+            not self._adopt_from_stores(model, key, filename)
             and transport is not None
             and transport.source is not None
         ):
             transport.adopt(self, model)
 
-    def push(self, *, model: "torch.nn.Module | None" = None) -> None:
-        if model is None or not self._store_names or not self._is_enabled():
+    def push(self) -> None:
+        if self._key is None or not self._store_names:
             return
-        self._publish_autotune_table(model)
+        self._publish_autotune_table(self._key)
 
     def request_params(self, model: "torch.nn.Module") -> dict[str, Any]:
         assert self._vllm_config is not None
@@ -121,9 +124,10 @@ class FlashInferWarmupCache(WarmupCache):
                 return {filename: json.loads(data)}
         return None
 
-    def _adopt_from_stores(self, model: "torch.nn.Module") -> bool:
+    def _adopt_from_stores(
+        self, model: "torch.nn.Module", key: str, filename: str
+    ) -> bool:
         """Pull this rank's table from local disk or shared stores; True skips D2D."""
-        key, filename = self._table_key(model)
         if self.store_sources[0].get(key) is not None:
             return True
         for store in self.store_sources[1:]:
@@ -142,11 +146,10 @@ class FlashInferWarmupCache(WarmupCache):
         )
         return True
 
-    def _publish_autotune_table(self, model: "torch.nn.Module") -> None:
+    def _publish_autotune_table(self, key: str) -> None:
         """Publish this rank's tuned table from the disk store to every store."""
         if len(self.store_sources) == 1:
             return
-        key, _ = self._table_key(model)
         if (data := self.store_sources[0].get(key)) is None:
             return
         wrote = [store.put(key, data) for store in self.store_sources[1:]]

@@ -3153,9 +3153,9 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         # This process publishes; a second process reads it from the store.
         table = {"records": {"op": {"shape": 1}}}
         table_bytes = json.dumps(table).encode()
-        kind.install(None, {filename: table})
-        kind._publish_autotune_table(None)
         key = artifact_key("flashinfer_autotune", params["config_hash"], filename)
+        kind.install(None, {filename: table})
+        kind._publish_autotune_table(key)
         cluster.run_peer(key, table_bytes, "get")
 
         # A second process publishes; resolve falls through disk to the store.
