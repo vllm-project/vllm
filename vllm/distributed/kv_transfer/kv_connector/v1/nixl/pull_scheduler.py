@@ -73,7 +73,7 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             # Only one transfer per request: update_state_after_alloc
             # skips registration once this is set, so counting here
             # would strand the request in WAITING_FOR_REMOTE_KVS after
-            # preemption + cache eviction (reproduced by reviewer).
+            # preemption + cache eviction.
             and not params.get("_remote_blocks_processed")
             and params.get("remote_block_ids")
             and all(

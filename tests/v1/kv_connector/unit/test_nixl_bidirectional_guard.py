@@ -6,10 +6,9 @@ KV transfer is disabled: the receive registration in update_state_after_alloc
 requires the flag, so counting without it strands the request in
 WAITING_FOR_REMOTE_KVS with no read to complete it.
 """
+
 from types import SimpleNamespace
 from unittest.mock import MagicMock
-
-import pytest
 
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import (
     NixlPullConnectorScheduler,
