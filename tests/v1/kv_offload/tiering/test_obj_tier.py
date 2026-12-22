@@ -49,6 +49,7 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    JobKind,
     TieringOffloadingManager,
     TieringTransferJob,
 )
@@ -160,7 +161,7 @@ def make_job(
         job_id=job_id,
         keys=keys,
         chunk_ids=np.array(chunk_ids, dtype=np.int32),
-        is_promotion=False,
+        kind=JobKind.STORE,
         req_context=req_context,
         positions=positions,
     )
@@ -536,7 +537,7 @@ class TestMockObjTierBasic:
             job_id=1,
             keys=[],
             req_context=_CTX,
-            is_promotion=True,
+            kind=JobKind.PROMOTION,
             alloc_fn=lambda keys, _positions, ctx: ([], np.empty(0, dtype=np.int32)),
         )
         register_memory = MagicMock(wraps=self.agent.register_memory)
@@ -883,7 +884,7 @@ class TestMockObjTierFailures:
         primary_tier.complete_store(
             keys, [16], _CTX, trigger=StoreTrigger.ON_COMPUTE, success=True
         )
-        job = manager._claim(keys, {}, _CTX, 0).job
+        job = manager._claim(keys, {}, _CTX, 0, kind=JobKind.STORE).job
         assert job is not None
         obj_tier.submit_store(job)
 
