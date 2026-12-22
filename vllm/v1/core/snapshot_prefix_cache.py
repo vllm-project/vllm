@@ -394,8 +394,24 @@ class SnapshotCache:
                 num_blocks -= freed
                 if num_blocks <= 0 or not independent:
                     break
-        if not batch and shared is not None:
-            batch.append(shared)
+        if batch or shared is None:
+            return batch
+        if not self.layout.composable or self.sub_block or not shared.children:
+            return [shared]
+
+        # No idle block can be freed directly. Each aligned window holds a
+        # block at most once. With k holds, at most k - 1 drops are safe
+        # before we must reconsider a newly unique block in policy order.
+        limit = len(self.nodes)
+        for node, blocks in self._eviction_candidates():
+            holds = min((b.cache_ref_cnt for b in blocks if not b.ref_cnt), default=0)
+            if not holds:
+                continue
+            batch.append(node)
+            limit = min(limit, holds - 1)
+            # Removing a leaf can also expose its parent.
+            if not node.children or len(batch) >= limit:
+                break
         return batch
 
     def iter_eviction_candidates(self, limit: int) -> Iterator[KVCacheBlock]:

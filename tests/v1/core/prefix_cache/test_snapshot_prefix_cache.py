@@ -419,6 +419,57 @@ def test_batch_eviction_skips_active_blocks_and_stops_at_budget():
     check_cache(cache, quiescent=True)
 
 
+def test_shared_window_eviction_avoids_repeated_scans():
+    class CountingLRU(SnapshotLRU):
+        visits = 0
+
+        def __iter__(self) -> Iterator[Snapshot]:
+            for node in super().__iter__():
+                self.visits += 1
+                yield node
+
+    n, width = 64, 8
+    scheduler = _scheduler([_fa_group(), _swa_group(width * BS)], num_blocks=2 * n + 1)
+    cache = _cache(scheduler)
+    policy = CountingLRU()
+    cache.eviction = policy
+    pool = cache.pool
+    req = _request(list(range(n * BS)))
+    fa, swa = pool.get_new_blocks(n), pool.get_new_blocks(n)
+    for gid, blocks in enumerate((fa, swa)):
+        pool.cache_full_blocks(req, blocks, 0, n, BS, gid, materialized=True)
+    for i, key in enumerate(req.block_hashes, 1):
+        cache.commit(
+            req.request_id,
+            prefix_hash=key,
+            position=i * BS,
+            block_tables=(fa, swa),
+            state_blocks=swa[max(0, i - width) : i],
+        )
+    pool.release_cache_held(cache.finish_request(req.request_id))
+    pool.free_blocks([*fa, *swa])
+
+    # Pin the replay checkpoint. The unpinned extension leaf can release
+    # two blocks, but then only overlapping internal windows remain.
+    hit = cache.match(req.block_hashes, n * BS - 1)
+    assert hit.num_tokens == (n - 1) * BS
+    reader = [b for group in hit.blocks for b in group if not b.is_null]
+    pool.touch(reader)
+    cache.acquire("reader", hit, hit.num_tokens)
+    held = pool.get_new_blocks(1) + pool.get_new_blocks(1)
+    assert swa[0].cache_ref_cnt == width
+
+    policy.visits = 0
+    (victim,) = pool.get_new_blocks(1)
+    assert victim is swa[0]
+    assert policy.visits <= 2 * n
+    assert swa[1].cache_ref_cnt == 1
+    assert cache.match(req.block_hashes, n * BS - 1).num_tokens == hit.num_tokens
+    pool.release_cache_held(cache.finish_request("reader"))
+    pool.free_blocks([*reader, *held, victim])
+    check_cache(cache, quiescent=True)
+
+
 def test_lazy_offload_sees_superseded_state_before_older_idle_blocks():
     scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
     _cache(scheduler).eviction = SupersededLRU()
