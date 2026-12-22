@@ -7675,7 +7675,10 @@ async fn render_fetches_loopback_media_host_only_when_listed() {
 async fn render_reads_file_urls_only_under_allowed_local_media_path() {
     use base64::Engine as _;
 
-    let dir = tempfile::tempdir().unwrap();
+    // A leading dot in a path segment, as in `tempdir()`'s `.tmp` prefix,
+    // keeps `sanitize_message` from matching the path outside its listed
+    // roots (with `TMPDIR=/build`, say).
+    let dir = tempfile::Builder::new().prefix("media").tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();
     let root = base.join("media");
     fs::create_dir(&root).unwrap();
@@ -18086,6 +18089,13 @@ async fn error_log_lines(log_error_stack: bool) -> Vec<String> {
             .header("content-type", "application/json")
             .body(Body::from("{not json"))
             .expect("build request"),
+        // A message with a path, which only the unsanitized copy keeps.
+        Request::post("/v1/messages")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"/mnt/models/missing","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .expect("build request"),
     ];
     for request in requests {
         let response = app.clone().oneshot(request).await.expect("call app");
@@ -18105,6 +18115,7 @@ async fn log_error_stack_logs_error_responses() {
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=404 error_type=\"NotFoundError\" error=\"The model `missing` does not exist. Valid aliases: test-model.\"",
             "ERROR message=Error response method=POST path=\"/v1/chat/completions\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
             "ERROR message=Error response method=POST path=\"/v1/messages\" status=400 error_type=\"Bad Request\" error=\"Failed to parse the request body as JSON: key must be a string at line 1 column 2\"",
+            "ERROR message=Error response method=POST path=\"/v1/messages\" status=404 error_type=\"NotFoundError\" error=\"The model `/mnt/models/missing` does not exist. Valid aliases: test-model.\"",
         ]
     "#]].assert_debug_eq(&error_log_lines(true).await);
 }
