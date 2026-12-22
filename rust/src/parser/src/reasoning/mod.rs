@@ -95,7 +95,7 @@ impl ReasoningDelta {
     /// A piece with empty text but non-empty attributions (zero-width tokens
     /// only) is still kept: the tokens are attributed to the current state.
     pub(crate) fn push_reasoning(&mut self, piece: DecodedText) {
-        if piece.is_empty() {
+        if piece.is_fully_empty() {
             return;
         }
         match &mut self.reasoning {
@@ -109,7 +109,7 @@ impl ReasoningDelta {
     /// A piece with empty text but non-empty attributions (zero-width tokens
     /// only) is still kept: the tokens are attributed to the current state.
     pub(crate) fn push_content(&mut self, piece: DecodedText) {
-        if piece.is_empty() {
+        if piece.is_fully_empty() {
             return;
         }
         match &mut self.content {

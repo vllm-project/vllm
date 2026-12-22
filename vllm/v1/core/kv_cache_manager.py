@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import itertools
-from collections.abc import Callable, Sequence
+from array import array
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal, overload
 
@@ -15,7 +16,12 @@ from vllm.v1.core.kv_cache_coordinator import (
     replay_boundaries,
 )
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    trim_null_head,
+)
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
@@ -70,6 +76,7 @@ class KVCacheBlocks:
         allow_none: Literal[False] = False,
         *,
         group_ids: Sequence[int] | None = None,
+        packed: Literal[False] = False,
     ) -> tuple[list[int], ...]: ...
 
     @overload
@@ -78,22 +85,34 @@ class KVCacheBlocks:
         allow_none: Literal[True] = True,
         *,
         group_ids: Sequence[int] | None = None,
+        packed: Literal[False] = False,
     ) -> tuple[list[int], ...] | None: ...
+
+    @overload
+    def get_block_ids(
+        self,
+        allow_none: Literal[False] = False,
+        *,
+        group_ids: Sequence[int] | None = None,
+        packed: Literal[True],
+    ) -> "tuple[array[int], ...]": ...
 
     def get_block_ids(
         self,
         allow_none: bool = False,
         *,
         group_ids: Sequence[int] | None = None,
-    ) -> tuple[list[int], ...] | None:
+        packed: bool = False,
+    ) -> "tuple[list[int], ...] | tuple[array[int], ...] | None":
         """Converts the KVCacheBlocks instance to block_ids.
 
         Args:
             allow_none: Return None when every selected group is empty.
             group_ids: KV cache groups to include. Includes all groups by default.
+            packed: Return int32 arrays instead of lists.
 
         Returns:
-            tuple[list[int], ...]: A tuple of lists where:
+            A tuple of lists (or arrays) where:
                 - the outer tuple corresponds to KV cache groups
                 - each inner list contains the block_ids of the blocks in that
                   group
@@ -106,7 +125,8 @@ class KVCacheBlocks:
         )
         if allow_none and all(len(group) == 0 for group in groups):
             return None
-        return tuple([blk.block_id for blk in group] for group in groups)
+        block_ids = tuple([blk.block_id for blk in group] for group in groups)
+        return tuple(array("i", ids) for ids in block_ids) if packed else block_ids
 
     def get_unhashed_block_ids(self) -> list[int]:
         """Get block_ids of unhashed blocks from KVCacheBlocks instance."""
@@ -124,6 +144,17 @@ class KVCacheBlocks:
             ]
             for group in self.blocks
         ]
+
+    def get_num_hashed_blocks_per_group(self) -> tuple[int, ...]:
+        """Return the number of non-null hashed blocks in each KV cache group."""
+        return tuple(
+            sum(
+                1
+                for block in group
+                if block.block_hash is not None and not block.is_null
+            )
+            for group in self.blocks
+        )
 
     def new_empty(self) -> "KVCacheBlocks":
         """Creates a new KVCacheBlocks instance with no blocks."""
@@ -247,6 +278,47 @@ class KVCacheManager:
         """
         return self.block_pool.get_usage()
 
+    def get_num_free_blocks(self) -> int:
+        """Return the number of free blocks in the pool."""
+        return self.block_pool.get_num_free_blocks()
+
+    @property
+    def hash_block_size(self) -> int:
+        """Token granularity at which block hashes are computed."""
+        return self.block_pool.hash_block_size
+
+    @property
+    def enable_partial_hash_hits(self) -> bool:
+        """Whether fine-grained sub-block partial hash hits are enabled."""
+        return self.coordinator.enable_partial_hash_hits
+
+    @property
+    def group_block_sizes(self) -> tuple[int, ...]:
+        """Effective block size of each KV cache group."""
+        return self.coordinator.group_block_sizes
+
+    def get_request_remaining_blocks(
+        self, request: Request, num_extra_tokens: int = 0
+    ) -> int:
+        """Return blocks `request` still needs to hold its full sequence."""
+        full_num_tokens = min(request.num_tokens, self.max_model_len)
+        return self.coordinator.get_num_blocks_to_allocate(
+            request_id=request.request_id,
+            num_tokens=full_num_tokens + num_extra_tokens,
+            new_computed_blocks=self.empty_kv_cache_blocks.blocks,
+            num_encoder_tokens=0,
+            total_computed_tokens=request.num_computed_tokens,
+            num_local_computed_tokens=request.num_computed_tokens,
+            num_tokens_main_model=full_num_tokens,
+            apply_admission_cap=True,
+            prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+            num_prompt_tokens=request.num_prompt_tokens,
+        )
+
+    def has_cached_block(self, block_hash: BlockHash, group_id: int) -> bool:
+        """Return whether `block_hash` is currently prefix-cached in `group_id`."""
+        return self.block_pool.get_cached_block(block_hash, [group_id]) is not None
+
     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
         """Get (and reset) the prefix cache stats.
 
@@ -285,6 +357,22 @@ class KVCacheManager:
             request.block_hashes, request.num_tokens - 1
         )
         return num_computed_tokens
+
+    def get_num_cached_tokens_per_group(self, request: Request) -> tuple[int, ...]:
+        """Return the prefix-cached token count for each KV cache group without
+        taking block references."""
+        if not self.prefix_cache_lookup_enabled(request):
+            return (0,) * self.num_kv_cache_groups
+        coordinator = self.coordinator
+        if isinstance(coordinator, HybridKVCacheCoordinator):
+            _, per_group_hits = coordinator.find_longest_cache_hit_per_group(
+                request.block_hashes, request.num_tokens - 1
+            )
+            return per_group_hits
+        _, num_computed_tokens, _ = coordinator.find_longest_cache_hit(
+            request.block_hashes, request.num_tokens - 1
+        )
+        return (num_computed_tokens,) * self.num_kv_cache_groups
 
     def extend_cached_prefix(self, request: Request, num_tokens: int) -> int:
         """Extends `num_tokens`, a cached prefix length of the request, by the
@@ -718,10 +806,13 @@ class KVCacheManager:
 
         return self.create_kv_cache_blocks(new_blocks)
 
+    def cache_retained_blocks(self, request: Request) -> None:
+        """Publish retained checkpoint keys before a connector stores them."""
+        if self.enable_caching:
+            self.coordinator.cache_retained_blocks(request)
+
     def free(self, request: Request) -> None:
-        """Free the blocks allocated for the request.
-        We free the blocks in reverse order so that the tail blocks are evicted
-        first when caching is enabled.
+        """Free the request's blocks in tail-first eviction order.
 
         Args:
             request: The request to free the blocks.
@@ -750,18 +841,25 @@ class KVCacheManager:
         )
 
     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
-        """Pop the request's bookkeeping and return its blocks without
-        returning them to the block pool. The caller must eventually free
-        them in reverse order (so that tail blocks are evicted first).
+        """Detach the request's blocks without releasing their references.
 
-        Args:
-            request: The request to pop the blocks for.
-
-        Returns:
-            The request's blocks in allocation order.
-
+        Pass the result to `block_pool.free_blocks` in the returned order.
         """
         return self.coordinator.pop_blocks_for_free(request)
+
+    def free_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
+        """Return previously popped or retained blocks to the block pool."""
+        self.block_pool.free_blocks(blocks)
+
+    def touch_block_ids(self, block_ids: Iterable[int]) -> None:
+        """Increment refcounts on GPU blocks by block ID."""
+        pool = self.block_pool
+        pool.touch([pool.blocks[bid] for bid in block_ids])
+
+    def free_block_ids(self, block_ids: Iterable[int]) -> None:
+        """Release refcounts on GPU blocks by block ID."""
+        pool = self.block_pool
+        pool.free_blocks(pool.blocks[bid] for bid in block_ids)
 
     def evict_blocks(self, block_ids: set[int]) -> None:
         """Evict blocks from the prefix cache by their block IDs.
@@ -771,6 +869,12 @@ class KVCacheManager:
 
         """
         self.block_pool.evict_blocks(block_ids)
+
+    def evict_uncomputed_blocks(
+        self, request_id: str, num_computed_tokens: int
+    ) -> None:
+        """Evict cached blocks for `request_id` past `num_computed_tokens`."""
+        self.coordinator.evict_uncomputed_blocks(request_id, num_computed_tokens)
 
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
@@ -848,6 +952,56 @@ class KVCacheManager:
             num_valid_blocks = cdiv(num_computed_tokens, manager.block_size)
             clipped_block_ids.append(ids[:num_valid_blocks])
         return tuple(clipped_block_ids)
+
+    def get_block_ids_from_token(
+        self, request_id: str, start_token: int
+    ) -> tuple[list[int], ...]:
+        """Get the non-null block ids holding the request's KV from
+        `start_token` on, in every KV cache group. Recurrent-state blocks
+        before `start_token` are prefix-cache checkpoints, not later state."""
+        block_ids: list[list[int]] = []
+        for manager, blocks in zip(
+            self.coordinator.single_type_managers,
+            self.get_blocks(request_id).blocks,
+        ):
+            if not isinstance(manager, CrossAttentionManager):
+                # The manager's block size includes DCP sharding.
+                blocks = blocks[start_token // manager.block_size :]
+            block_ids.append([b.block_id for b in blocks if not b.is_null])
+        return tuple(block_ids)
+
+    def get_block_ids_from_first_of(
+        self, request_id: str, block_ids: Sequence[Collection[int]]
+    ) -> tuple[list[int], ...] | None:
+        """Get the request's non-null block ids, in every KV cache group, from
+        the first token it holds in `block_ids` (one collection per group)
+        on. Returns None if the request holds none of them."""
+        first_token: int | None = None
+        for manager, blocks, group_block_ids in zip(
+            self.coordinator.single_type_managers,
+            self.get_blocks(request_id).blocks,
+            block_ids,
+        ):
+            for idx, block in enumerate(blocks):
+                if block.is_null or block.block_id not in group_block_ids:
+                    continue
+                token = (
+                    0
+                    if isinstance(manager, CrossAttentionManager)
+                    else idx * manager.block_size
+                )
+                if first_token is None or token < first_token:
+                    first_token = token
+                break
+        if first_token is None:
+            return None
+        return self.get_block_ids_from_token(request_id, first_token)
+
+    def evict_blocks_by_group(self, block_ids: Sequence[set[int]]) -> None:
+        """Evict blocks from the prefix cache, given one set of block IDs per
+        KV cache group. Each group is evicted from its own block pool."""
+        for manager, ids in zip(self.coordinator.single_type_managers, block_ids):
+            manager.block_pool.evict_blocks(ids)
 
     def estimate_cached_tokens(self, request: Request) -> int:
         """Estimate the number of tokens cached by the request."""
