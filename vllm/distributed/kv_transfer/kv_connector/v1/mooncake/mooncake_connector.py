@@ -14,7 +14,7 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from queue import Empty, SimpleQueue
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final, cast
 
 import msgspec
 import numpy as np
@@ -25,7 +25,7 @@ from huggingface_hub.utils import httpx
 from numpy.typing import NDArray
 
 from vllm import envs
-from vllm.config import KVTransferConfig, VllmConfig
+from vllm.config import KVTransferConfig, ParallelConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_transfer.kv_connector.utils import (
     EngineId,
@@ -46,6 +46,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetric,
     PromMetricT,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.config import (
+    MooncakeConnectorConfig,
+    PeermemEnvObservation,
+    only_restores_canonical_kv,
+    resolve_connector_config,
+    resolve_worker_config,
+    supports_sleep_mode,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     LeaseHeartbeat,
     MooncakeConnectorMetadata,
@@ -55,9 +63,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
     SendBlockMeta,
     TransferId,
     WorkerKey,
-    _get_kv_lease_duration,
-    _get_layerwise_transfer_interval,
-    _use_layerwise,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import (
     MooncakeBootstrapServer,
@@ -81,10 +86,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.backend impo
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory import (
     create_transfer_backend,
-    resolve_transfer_engine,
+    resolve_transfer_engine_with_sources,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.te import (
     TransferEngineBackend,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
+    DEFAULT_TRANSFER_TIMEOUT_S,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_registry import (  # noqa: E501
     clear_shared_transfer_engine,
@@ -1040,7 +1048,6 @@ def _validate_layerwise_config(
         )
     if kv_cache_config.hisparse_host_num_blocks is not None:
         raise ValueError("Layerwise does not support HiSparse")
-    _get_layerwise_transfer_interval(transfer)
     parallel = vllm_config.parallel_config
     if parallel.decode_context_parallel_size != 1:
         raise ValueError("Layerwise does not support DCP now.")
@@ -1431,13 +1438,12 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         # cache writer filled. That is canonical only if the producer runs the
         # same build, KV cache dtype and attention config, so the operator
         # opts in.
-        extra_config = kv_transfer_config.kv_connector_extra_config
-        return extra_config.get("canonical_kv") is True
+        return only_restores_canonical_kv(kv_transfer_config)
 
     @property
     def supports_transfer_polling(self) -> bool:
         # Keep layerwise completion accounting on its existing step path.
-        return not self._layerwise
+        return not self.connector_config.layerwise
 
     @property
     def supports_divergent_local_hybrid_hits(self) -> bool:
@@ -1453,8 +1459,9 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
         role: KVConnectorRole,
         kv_cache_config: "KVCacheConfig",
     ):
-        self._layerwise = _use_layerwise(vllm_config.kv_transfer_config)
-        if self._layerwise:
+        assert vllm_config.kv_transfer_config is not None
+        self.connector_config = resolve_connector_config(vllm_config.kv_transfer_config)
+        if self.connector_config.layerwise:
             _validate_layerwise_config(vllm_config, role, kv_cache_config)
         parallel = vllm_config.parallel_config
         if parallel.prefill_context_parallel_size > 1:
@@ -1468,7 +1475,6 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
                 )
         super().__init__(vllm_config, role, kv_cache_config)
 
-        assert vllm_config.kv_transfer_config is not None
         assert vllm_config.kv_transfer_config.engine_id is not None
         self.engine_id: EngineId = vllm_config.kv_transfer_config.engine_id
         self._pulls_mamba_state = (
@@ -1486,7 +1492,10 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
                 "kv_cache_config is required for SCHEDULER role"
             )
             self.connector_scheduler = MooncakeConnectorScheduler(
-                vllm_config, self.engine_id, kv_cache_config
+                vllm_config,
+                self.engine_id,
+                kv_cache_config,
+                connector_config=self.connector_config,
             )
 
     @classmethod
@@ -1572,21 +1581,7 @@ class MooncakeBaseConnector(KVConnectorBase_V1, SupportsHMA):
     ############################################################
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: KVTransferConfig) -> bool:
-        if _use_layerwise(kv_transfer_config):
-            return False
-        # Sleep mode is only validated over RDMA, not NVLink or TENT.
-        if any(
-            v in os.environ
-            for v in (
-                "MC_FORCE_MNNVL",
-                "MC_INTRANODE_NVLINK",
-                "MC_USE_TENT",
-                "MC_USE_TEV1",
-            )
-        ):
-            return False
-        extra_config = kv_transfer_config.kv_connector_extra_config
-        return extra_config.get("mooncake_protocol", "rdma") == "rdma"
+        return supports_sleep_mode(kv_transfer_config, os.environ)
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
         assert self.connector_worker is not None
@@ -1691,22 +1686,33 @@ class MooncakeConnector(MooncakeBaseConnector):
         super().__init__(vllm_config, role, kv_cache_config)
         if role == KVConnectorRole.WORKER:
             self.connector_worker = MooncakeConnectorWorker(
-                vllm_config, self.engine_id, kv_cache_config
+                vllm_config,
+                self.engine_id,
+                kv_cache_config,
+                connector_config=self.connector_config,
             )
 
 
 class MooncakeConnectorScheduler:
     """Implementation of Scheduler side methods."""
 
-    _layerwise = False
+    @property
+    def _layerwise(self) -> bool:
+        return self.connector_config.layerwise
+
+    @property
+    def _kv_lease_duration(self) -> float | None:
+        return self.connector_config.kv_lease_duration
 
     def __init__(
         self,
         vllm_config: VllmConfig,
         engine_id: str,
         kv_cache_config: "KVCacheConfig",
+        *,
+        connector_config: MooncakeConnectorConfig,
     ):
-        self._layerwise = _use_layerwise(vllm_config.kv_transfer_config)
+        self.connector_config = connector_config
         self.vllm_config = vllm_config
         self.block_size = vllm_config.cache_config.block_size
         self.kv_cache_config = kv_cache_config
@@ -1735,15 +1741,6 @@ class MooncakeConnectorScheduler:
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
         )
-        # Opt-in: widen the backoff down to the last Mamba prefix-cache
-        # checkpoint, see `_num_prefill_backoff_tokens`. Off by default because
-        # the decoder then prefills the tail inside its decode steps. P and D
-        # must agree on it.
-        self._mamba_checkpoint_backoff = bool(
-            vllm_config.kv_transfer_config.get_from_extra_config(
-                "mamba_checkpoint_backoff", False
-            )
-        )
 
         # Requests that need to start recv/send.
         # New requests are added by update_state_after_alloc in
@@ -1757,7 +1754,6 @@ class MooncakeConnectorScheduler:
         # D side: requests whose KV P still holds under a lease, from arrival
         # until the pull settles. A request can wait in the queue for longer
         # than the lease, so renewal cannot wait until it is scheduled.
-        self._kv_lease_duration = _get_kv_lease_duration(vllm_config.kv_transfer_config)
         self._lease_reqs: dict[ReqId, tuple[EngineId, str, TransferId]] = {}
         self._last_heartbeat_time = 0.0
 
@@ -1808,7 +1804,8 @@ class MooncakeConnectorScheduler:
         backoff = self._prefill_backoff()
         if backoff and num_prompt_tokens <= backoff:
             return 0
-        if not self._mamba_checkpoint_backoff:
+        # Both peers opt in to prefill the tail from the last Mamba checkpoint.
+        if not self.connector_config.mamba_checkpoint_backoff:
             return backoff
         if self._kv_cache_manager is not None:
             checkpoint = self._kv_cache_manager.get_state_checkpoint_tokens(
@@ -2218,15 +2215,25 @@ class MooncakeConnectorScheduler:
 class MooncakeConnectorWorker:
     """Implementation of Worker side methods."""
 
-    _layerwise = False
+    _uses_reader_pool_on_decode: ClassVar[bool] = False
+
+    @property
+    def _layerwise(self) -> bool:
+        return self.connector_config.layerwise
+
+    @property
+    def _kv_lease_duration(self) -> float | None:
+        return self.connector_config.kv_lease_duration
 
     def __init__(
         self,
         vllm_config: VllmConfig,
         engine_id: str,
         kv_cache_config: "KVCacheConfig",
+        *,
+        connector_config: MooncakeConnectorConfig,
     ):
-        self._layerwise = _use_layerwise(vllm_config.kv_transfer_config)
+        self.connector_config = connector_config
         logger.info("Initializing Mooncake Transfer Engine worker %s", engine_id)
 
         self.vllm_config = vllm_config
@@ -2244,16 +2251,37 @@ class MooncakeConnectorWorker:
         assert (kv_transfer_config := vllm_config.kv_transfer_config)
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
         self.is_kv_consumer: bool = kv_transfer_config.kv_role == "kv_consumer"
-        self.num_sender_workers = kv_transfer_config.kv_connector_extra_config.get(
-            "num_workers", 10
+        extra = kv_transfer_config.kv_connector_extra_config
+        needs_registration = not self.is_kv_consumer and self.pcp_rank == 0
+        selection = resolve_transfer_engine_with_sources(extra)
+        cfg, tent_overrides = resolve_worker_config(
+            extra,
+            uses_worker_pool=not self.is_kv_consumer
+            or self._uses_reader_pool_on_decode,
+            connector=connector_config,
+            engine_sources=selection.sources,
+            needs_bootstrap_registration=needs_registration,
+            get_typed=lambda name: getattr(envs, name),
+            is_set=envs.is_set,
+            get_raw=os.environ.get,
+            tent_default_timeout_s=DEFAULT_TRANSFER_TIMEOUT_S,
         )
-        protocol = kv_transfer_config.kv_connector_extra_config.get(  # type: ignore[union-attr]
-            "mooncake_protocol", "rdma"
-        )
+        self.worker_config = cfg
+
+        self._peermem_env_observation: PeermemEnvObservation | None = None
         if vllm_config.cache_config.enable_extensible_kv_cache:
             # Default to DMA-BUF before initializing the transfer engine.
-            use_peermem = os.environ.setdefault("WITH_NVIDIA_PEERMEM", "0") != "0"
-            if protocol == "rdma" and use_peermem:
+            name = "WITH_NVIDIA_PEERMEM"
+            preexisting = name in os.environ
+            value = os.environ.setdefault(name, "0")
+            self._peermem_env_observation = PeermemEnvObservation(
+                source="preexisting" if preexisting else "adapter_default",
+                enabled=value != "0",
+            )
+            if (
+                cfg.mooncake_protocol == "rdma"
+                and self._peermem_env_observation.enabled
+            ):
                 driver = get_vmm_driver()
                 if not (
                     isinstance(driver, CudaVmmDriver)
@@ -2266,30 +2294,24 @@ class MooncakeConnectorWorker:
                         "Unset WITH_NVIDIA_PEERMEM to use DMA-BUF, or disable "
                         "the extensible KV cache."
                     )
-        device_name = kv_transfer_config.kv_connector_extra_config.get(  # type: ignore[union-attr]
-            "device_name", ""
-        )
-        self._transfer_engine = resolve_transfer_engine(
-            kv_transfer_config.kv_connector_extra_config
-        )
-        engine_cls = _load_transfer_engine() if self._transfer_engine == "te" else None
-        if self._transfer_engine == "te" and engine_cls is None:
+
+        engine_cls = _load_transfer_engine() if cfg.transfer_engine == "te" else None
+        if cfg.transfer_engine == "te" and engine_cls is None:
             logger.error("Mooncake is not available")
             raise RuntimeError("Mooncake is not available")
         logger.info(
-            "The Mooncake Transfer Engine is using %s as its protocol.", protocol
+            "The Mooncake Transfer Engine is using %s as its protocol.",
+            cfg.mooncake_protocol,
         )
-        logger.info("The Mooncake connector is using %s.", self._transfer_engine)
+        logger.info("The Mooncake connector is using %s.", cfg.transfer_engine)
         self.transfer_backend: TransferBackend = create_transfer_backend(
-            self._transfer_engine,
+            cfg.transfer_engine,
             engine_cls=engine_cls,
             hostname=self.hostname,
-            protocol=protocol,
-            device_name=device_name,
-            transfer_timeout_s=kv_transfer_config.kv_connector_extra_config.get(
-                "transfer_timeout_s"
-            ),
-            overrides=kv_transfer_config.kv_connector_extra_config.get("tent_config"),
+            protocol=cfg.mooncake_protocol,
+            device_name=cfg.device_name,
+            transfer_timeout_s=cfg.transfer_timeout_s,
+            overrides=tent_overrides,
         )
         self.rpc_port = self.transfer_backend.rpc_port
 
@@ -2308,7 +2330,7 @@ class MooncakeConnectorWorker:
                 engine=self._shared_engine,
                 hostname=self.hostname,
                 rpc_port=self.rpc_port,
-                protocol=str(protocol),
+                protocol=str(cfg.mooncake_protocol),
             )
 
         self._remote_agents: dict[EngineId, dict[int, dict[int, str]]] = {}
@@ -2355,11 +2377,6 @@ class MooncakeConnectorWorker:
         self.kv_caches_base_addr: list[int] = []
         self.device_kv_caches: dict[str, torch.Tensor] = {}
         self.reqs_need_send: dict[TransferId, SendBlockMeta] = {}
-        # P holds a finished request's blocks for kv_lease_duration seconds,
-        # and each renewal from D moves the deadline to at least 2/3 of that
-        # from now (as NixlConnector does). Unset keeps the fixed
-        # VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT.
-        self._kv_lease_duration = _get_kv_lease_duration(kv_transfer_config)
         # Expired transfers in expiry order, so a late pull fails at once
         # instead of waiting for a prefill that already happened.
         self._expired_transfer_ids: OrderedDict[TransferId, float] = OrderedDict()
@@ -2370,15 +2387,17 @@ class MooncakeConnectorWorker:
             # Each pool thread must be bound to the correct CUDA device
             # because CUDA device selection is thread-local.
             self._sender_executor = ThreadPoolExecutor(
-                max_workers=self.num_sender_workers,
+                max_workers=cfg.num_workers,
                 thread_name_prefix="vllm-mooncake-sender",
                 initializer=self._bind_sender_thread_device,
             )
             # Bound transfer admission to match the executor pool.
-            self._sender_transfer_semaphore = asyncio.Semaphore(self.num_sender_workers)
+            self._sender_transfer_semaphore = asyncio.Semaphore(
+                cast(int, cfg.num_workers)
+            )
             logger.debug(
                 "Mooncake Prefiller: use %d workers to send kvcaches",
-                self.num_sender_workers,
+                cfg.num_workers,
             )
             self.sender_loop = asyncio.new_event_loop()
             # Background thread for processing new sending requests.
@@ -2388,8 +2407,14 @@ class MooncakeConnectorWorker:
             self._sender_listener_t.start()
 
             # Start bootstrap server on global rank 0.
-            if should_launch_bootstrap_server(vllm_config):
-                _, port = get_mooncake_bootstrap_addr(vllm_config)
+            if cfg.needs_bootstrap_registration and should_launch_bootstrap_server(
+                parallel_config, external_address=cfg.bootstrap_server_address
+            ):
+                _, port = get_mooncake_bootstrap_addr(
+                    parallel_config,
+                    external_address=cfg.bootstrap_server_address,
+                    embedded_port=cfg.bootstrap_port,
+                )
                 self.bootstrap_server = MooncakeBootstrapServer("0.0.0.0", port)
                 self.bootstrap_server.start()
 
@@ -2478,10 +2503,9 @@ class MooncakeConnectorWorker:
                 self._stop_loop(self.sender_loop, self._sender_listener_t)
                 and loops_stopped
             )
-            if hasattr(self, "bootstrap_server") and should_launch_bootstrap_server(
-                self.vllm_config
-            ):
-                self.bootstrap_server.shutdown()
+            bootstrap = getattr(self, "bootstrap_server", None)
+            if bootstrap is not None:
+                bootstrap.shutdown()
         if not self.is_kv_producer:
             loops_stopped = (
                 self._stop_loop(self.receiver_loop, self._mooncake_receiver_t)
@@ -2577,7 +2601,12 @@ class MooncakeConnectorWorker:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def register_worker_with_bootstrap(self):
-        host, port = get_mooncake_bootstrap_addr(self.vllm_config)
+        cfg = self.worker_config
+        host, port = get_mooncake_bootstrap_addr(
+            self.vllm_config.parallel_config,
+            external_address=cfg.bootstrap_server_address,
+            embedded_port=cfg.bootstrap_port,
+        )
         url = make_zmq_path("http", host, port) + "/register"
         worker_addr = make_zmq_path("tcp", self.hostname, self.side_channel_port)
         payload = RegisterWorkerPayload(
@@ -2587,7 +2616,7 @@ class MooncakeConnectorWorker:
             pp_rank=self.pp_rank,
             addr=worker_addr,
         )
-        timeout = envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
+        timeout = self.worker_config.connector_timeout
         max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
         backoff = 1.0
         for attempt in range(1, max_attempts + 1):
@@ -2903,7 +2932,7 @@ class MooncakeConnectorWorker:
             while wait_tasks:
                 done, pending = await asyncio.wait(
                     wait_tasks,
-                    timeout=envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+                    timeout=self.worker_config.abort_request_timeout,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
@@ -3592,12 +3621,12 @@ class MooncakeConnectorWorker:
         )
 
         # Only the producer's canonical PCP replica needs a sender listener.
-        if self.is_kv_consumer or self.pcp_rank != 0:
+        if not self.worker_config.needs_bootstrap_registration:
             return
 
         # httpx applies the timeout to each phase (connect, read, write, pool)
         # rather than to the whole request, so budget for all four.
-        register_timeout = envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
+        register_timeout = self.worker_config.connector_timeout
         max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
         backoff_total = sum(min(2.0**i, 10.0) for i in range(max_attempts - 1))
         ready_timeout = max_attempts * 4 * register_timeout + backoff_total + 30.0
@@ -3678,7 +3707,7 @@ class MooncakeConnectorWorker:
                     "Request %s timed out after %d seconds without "
                     "being sent. Freeing its blocks on the producer side.",
                     send_meta.p_req_id,
-                    envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT,
+                    self.worker_config.abort_request_timeout,
                 )
             else:
                 logger.warning(
@@ -3696,7 +3725,7 @@ class MooncakeConnectorWorker:
             self._drop_transfer(transfer_id, abort=True)
             self._expired_transfer_ids[transfer_id] = now
         # A pull later than this falls back to the ready-wait timeout.
-        horizon = now - envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+        horizon = now - self.worker_config.abort_request_timeout
         while self._expired_transfer_ids:
             transfer_id, expired_at = next(iter(self._expired_transfer_ids.items()))
             if expired_at >= horizon:
@@ -3811,7 +3840,7 @@ class MooncakeConnectorWorker:
                 ):
                     sock.setsockopt(
                         zmq.RCVTIMEO,
-                        (envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT + 60) * 1000,
+                        (self.worker_config.abort_request_timeout + 60) * 1000,
                     )
                     await sock.send(encoded_data)
                     while True:
@@ -3962,7 +3991,7 @@ class MooncakeConnectorWorker:
         max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
         try:
             async with httpx.AsyncClient(
-                timeout=envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
+                timeout=self.worker_config.connector_timeout
             ) as client:
                 retry_delay = 0.1
                 for attempt in range(1, max_attempts + 1):
@@ -4176,7 +4205,7 @@ class MooncakeConnectorWorker:
                 send_meta.local_block_ids = block_ids
                 send_meta.kv_checksums = metadata.kv_checksums.get(p_req_id)
                 send_meta.expire_time = time.perf_counter() + (
-                    self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+                    self.worker_config.kv_retention_timeout
                 )
                 send_meta.ready.set()
             else:
@@ -4605,10 +4634,6 @@ class MooncakeConnectorWorker:
         )
 
     def _init_layerwise_state(self) -> None:
-        assert self.vllm_config.kv_transfer_config is not None
-        self._layerwise_transfer_interval = _get_layerwise_transfer_interval(
-            self.vllm_config.kv_transfer_config
-        )
         self._saved_layer_indices: set[int] = set()
         self.requests_to_send: dict[str, RequestState] = {}
         # Transfer IDs of requests prefilling in the current scheduler step.
@@ -4737,7 +4762,7 @@ class MooncakeConnectorWorker:
             state.block_ids = tuple(tuple(group) for group in blocks)
             state.inference_finished = True
             state.deadline = time.monotonic() + (
-                self._kv_lease_duration or envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+                self.worker_config.kv_retention_timeout
             )
         # Finished requests without a normal handoff are treated as aborted.
         aborted_req_ids = {
@@ -4932,7 +4957,7 @@ class MooncakeConnectorWorker:
                 self.requests_to_send[transfer_id] = state
             if state.req_id is None and not state.destinations:
                 state.deadline = (
-                    time.monotonic() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+                    time.monotonic() + self.worker_config.abort_request_timeout
                 )
             if meta.worker_key in state.destinations:
                 self._layerwise_request_handler.schedule_completion_ack(
@@ -5301,7 +5326,7 @@ class MooncakeConnectorWorker:
         self.requests_to_send.pop(transfer_id, None)
         if self.pcp_rank == 0:
             self.retired_transfer_expiry_times[transfer_id] = (
-                time.monotonic() + envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT
+                time.monotonic() + self.worker_config.abort_request_timeout
             )
             self.sender_loop.call_soon_threadsafe(
                 self._layerwise_request_handler.retire,
@@ -5329,11 +5354,13 @@ class MooncakeConnectorWorker:
         for transfer_id in self.prefilling_transfer_ids:
             state = self.requests_to_send[transfer_id]
             state.available_tokens[layer_index] = state.scheduled_end_tokens
-        if self._layerwise_transfer_interval > 1:
+        interval = self.connector_config.layerwise_transfer_interval
+        assert interval is not None
+        if interval > 1:
             if layer_index in self._saved_layer_indices:
                 return
             self._saved_layer_indices.add(layer_index)
-            if len(self._saved_layer_indices) % self._layerwise_transfer_interval:
+            if len(self._saved_layer_indices) % interval:
                 return
         # All KV writes use one stream; this event fences the entire batch.
         self._ready_event = self._record_event()
@@ -5453,12 +5480,11 @@ async def _cancel_loop_tasks() -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def should_launch_bootstrap_server(vllm_config: VllmConfig) -> bool:
-    if (kv_config := vllm_config.kv_transfer_config) is not None and (
-        kv_config.get_from_extra_config("bootstrap_server_address", None) is not None
-    ):
+def should_launch_bootstrap_server(
+    parallel_config: ParallelConfig, *, external_address: str | None
+) -> bool:
+    if external_address is not None:
         return False
-    assert (parallel_config := vllm_config.parallel_config)
     # Only the TP=0, PP=0, PCP=0 worker of the designated engine should launch it.
     if get_tensor_model_parallel_rank() != 0:
         return False
@@ -5480,23 +5506,21 @@ def should_launch_bootstrap_server(vllm_config: VllmConfig) -> bool:
     return parallel_config.data_parallel_index == 0
 
 
-def get_mooncake_bootstrap_addr(vllm_config: VllmConfig) -> tuple[str, int]:
-    """Returns the address of the Mooncake bootstrap server.
-    This is only used by prefillers to register workers.
-    Decoders should get addr from kv_transfer_params.
-    """
-    if (kv_config := vllm_config.kv_transfer_config) is not None:
-        address = kv_config.get_from_extra_config("bootstrap_server_address", None)
-        if address is not None:
-            from vllm.utils.network_utils import split_host_port
+def get_mooncake_bootstrap_addr(
+    parallel_config: ParallelConfig,
+    *,
+    external_address: str | None,
+    embedded_port: int | None,
+) -> tuple[str, int]:
+    """Resolve the registration endpoint. Decoders get it from each request."""
+    if external_address is not None:
+        from vllm.utils.network_utils import split_host_port
 
-            host, port = split_host_port(address)
-            if not host or not 1 <= port <= 65535:
-                raise ValueError(
-                    "bootstrap_server_address must specify a host and port"
-                )
-            return host, port
-    assert (parallel_config := vllm_config.parallel_config)
+        host, port = split_host_port(external_address)
+        if not host or not 1 <= port <= 65535:
+            raise ValueError("bootstrap_server_address must specify a host and port")
+        return host, port
+    assert embedded_port is not None
     if parallel_config.local_engines_only:
         # In hybrid or external LB mode, connect to local server.
         host = "127.0.0.1"
@@ -5506,5 +5530,4 @@ def get_mooncake_bootstrap_addr(vllm_config: VllmConfig) -> tuple[str, int]:
         host = parallel_config.master_addr
     else:
         host = parallel_config.data_parallel_master_ip
-    port = envs.VLLM_MOONCAKE_BOOTSTRAP_PORT
-    return (host, port)
+    return host, embedded_port

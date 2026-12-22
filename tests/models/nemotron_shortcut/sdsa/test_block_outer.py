@@ -66,20 +66,26 @@ GDP_DTYPES = gdp_state_dtype(torch.bfloat16, "auto")
 
 def vllm_config(
     *,
+    cache_dtype: str = "fp8",
     draft_cache_dtype: str | None = None,
+    indexer_cache_dtype: str = "bf16",
+    mtp_indexer_cache_dtype: str | None = None,
     pp: int = 1,
 ) -> SimpleNamespace:
     """A stand-in vLLM config, with an MTP head, holding the fields the model
     and the planner read."""
+    sdsa_fields = dict(sdsa_indexer_dtype=indexer_cache_dtype)
+    if mtp_indexer_cache_dtype is not None:
+        sdsa_fields["sdsa_mtp_indexer_dtype"] = mtp_indexer_cache_dtype
     text_config = make_config(
         layer_types=MODEL_LAYERS,
         index_topk=2048,
         head_dim=256,
-        sdsa_indexer_dtype="bf16",
+        **sdsa_fields,
         **MODEL_GDP,
     )
     cache_config = CacheConfig(
-        block_size=64, cache_dtype="fp8", enable_prefix_caching=True
+        block_size=64, cache_dtype=cache_dtype, enable_prefix_caching=True
     )
     cache_config.kv_cache_layout = "BLHNC"
     draft = SimpleNamespace(
@@ -210,3 +216,27 @@ def test_block_outer_row():
     num_groups = NUM_GDP // STATES_PER_ROW
     sizes = [len(group.layer_names) for group in gdp_groups]
     assert sizes == [STATES_PER_ROW] * num_groups
+
+
+def test_mtp_indexer_cache_follows_its_own_kv_cache():
+    """The MTP head's indexer cache follows the head's KV cache dtype, not the
+    target's, and sdsa_mtp_indexer_dtype sets it."""
+    hook = NemotronShortcutForCausalLM.get_packed_hybrid_block_size
+    fields = dict(cache_dtype="nvfp4", draft_cache_dtype="fp8")
+    config = vllm_config(**fields, indexer_cache_dtype="auto")
+    auto = hook(config, CORE_BYTES, 1 << 20, 64)
+    block = {
+        dtype: hook(
+            vllm_config(
+                **fields, indexer_cache_dtype="auto", mtp_indexer_cache_dtype=dtype
+            ),
+            CORE_BYTES,
+            1 << 20,
+            64,
+        )
+        for dtype in ("bf16", "fp8", "nvfp4")
+    }
+    # The head uses 256, 128 or 72 bytes per key, respectively.
+    assert auto is not None and auto == block["fp8"]
+    assert block["bf16"] is not None and block["nvfp4"] is not None
+    assert block["bf16"] < auto < block["nvfp4"]
