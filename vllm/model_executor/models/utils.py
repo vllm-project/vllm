@@ -21,7 +21,10 @@ from vllm.distributed import (
 from vllm.logger import init_logger
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.interfaces import supports_any_eagle
+from vllm.model_executor.models.interfaces import (
+    MultiModalEmbeddings,
+    supports_any_eagle,
+)
 from vllm.multimodal import NestedTensors
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -843,6 +846,50 @@ def _merge_multimodal_embeddings(
         raise ValueError("Error during index put operation") from e
 
     return inputs_embeds
+
+
+class DeepStackEmbeddingMixin:
+    """Split packed vision features and align residuals with text placeholders."""
+
+    visual_dim: int
+    multiscale_dim: int
+    deepstack_num_level: int
+
+    def _compute_deepstack_embeds(
+        self,
+        inputs_embeds: torch.Tensor,
+        multimodal_embeddings: MultiModalEmbeddings,
+        is_multimodal: torch.Tensor,
+    ) -> tuple[torch.Tensor, MultiModalEmbeddings]:
+        main_embeds = []
+        multiscale_embeds = []
+        for embed in multimodal_embeddings:
+            if getattr(embed, "modality", None) == "prompt_embeds":
+                # Text occupies placeholder positions but has no visual residuals.
+                main = embed
+                multiscale = embed.new_zeros((len(embed), self.multiscale_dim))
+            else:
+                main, multiscale = embed.split(
+                    [self.visual_dim, self.multiscale_dim], dim=-1
+                )
+            main_embeds.append(main)
+            multiscale_embeds.append(multiscale)
+
+        deepstack_input_embeds = inputs_embeds.new_zeros(
+            inputs_embeds.size(0), self.deepstack_num_level * inputs_embeds.size(1)
+        )
+
+        deepstack_input_embeds = _merge_multimodal_embeddings(
+            inputs_embeds=deepstack_input_embeds,
+            multimodal_embeddings=multiscale_embeds,
+            is_multimodal=is_multimodal,
+        )
+        deepstack_input_embeds = deepstack_input_embeds.view(
+            inputs_embeds.shape[0], self.deepstack_num_level, self.visual_dim
+        )
+        deepstack_input_embeds = deepstack_input_embeds.permute(1, 0, 2)
+
+        return deepstack_input_embeds, main_embeds
 
 
 class StageMissingLayer(nn.Module):
