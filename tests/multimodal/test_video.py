@@ -363,7 +363,7 @@ def test_pynvvideocodec_backend_accounts_raw_decoded_frames(
     )
 
     loader = VIDEO_LOADER_REGISTRY.load(PYNVVIDEOCODEC_VIDEO_BACKEND)
-    frames, metadata = loader.load_bytes(b"fake video", num_frames=4)
+    frames, metadata = loader.load_bytes(b"fake video", num_frames=4, hw_decoders=2)
 
     assert frames.shape == (4, 20, 10, 3)
     assert pool.acquired == [3 * 4 * 20 * 10 * 3]
@@ -442,6 +442,7 @@ def test_pynvvideocodec_codec_uses_dynamic_sampling_strategy(
         fps=2,
         max_duration=1,
         backend=PYNVVIDEOCODEC_VIDEO_BACKEND,
+        hw_decoders=2,
     )
 
     assert frames.shape == (2, 20, 10, 3)
