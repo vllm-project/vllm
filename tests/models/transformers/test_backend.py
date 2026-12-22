@@ -606,6 +606,22 @@ def test_dsa_keys_split_packed_blocks():
     assert group.backend.get_builder_cls() is KimiK3IndexerMetadataBuilder
 
 
+def test_dsa_caches_bf16_keys(monkeypatch):
+    """Dots3 Note's indexer passes float32, which the kernel writing them misreads."""
+    monkeypatch.setattr(
+        dsa, "per_token_group_quant_fp8", lambda x, *_, **__: (x, torch.ones(len(x)))
+    )
+    selector = MagicMock(weights_proj=nn.Linear(4, 2), scaling=1.0, window=0)
+    dsa.TopkSelector.forward(
+        selector,
+        torch.ones(1, 3, 2, 128),
+        torch.ones(1, 3, 128),
+        torch.ones(1, 3, 4),
+        None,
+    )
+    assert selector.sparse_attn_indexer.call_args.args[2].dtype == torch.bfloat16
+
+
 def test_dsa_appends_window(monkeypatch):
     """The sparse MLA layers read the top-k followed by the window. The slots for keys
     before the start of the request stay unused."""

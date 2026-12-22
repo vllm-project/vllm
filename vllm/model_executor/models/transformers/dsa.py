@@ -213,10 +213,11 @@ class TopkSelector(nn.Module):
         )
         # Fold the per-head query scale into the head weights
         weights = weights.float() * query_scale.view(weights.shape) * self.scaling
-        # Keys are quantized as they are written to the indexer cache. The first
-        # argument only provides the number of tokens and the device.
+        # Keys are quantized as they are written to the indexer cache, by a kernel
+        # that misreads any other dtype than bf16. The first argument only provides
+        # the number of tokens and the device.
         topk_indices = self.sparse_attn_indexer(
-            key, query_fp8.view(query.shape), key, weights
+            key, query_fp8.view(query.shape), key.bfloat16(), weights
         )
         if self.window:
             torch.ops.vllm.transformers_append_window(
