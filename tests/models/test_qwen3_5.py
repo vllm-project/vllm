@@ -4,7 +4,7 @@
 import importlib
 
 import pytest
-from transformers import Qwen3_5Config
+from transformers import Qwen3_5Config, Qwen3_5MoeConfig
 
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms import current_platform
@@ -101,3 +101,22 @@ def test_qwen3_5_text_only_mapper_accepts_vl_checkpoint(module: str):
         "model.embed_tokens.weight",
         "score.weight",
     ]
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "InternS2MobiusForConditionalGeneration",
+        "InternS2PreviewForConditionalGeneration",
+    ],
+)
+def test_interns2_uses_checkpoint_ssm_dtype(tmp_path, architecture):
+    Qwen3_5MoeConfig(
+        architectures=[architecture],
+        text_config={"mamba_ssm_dtype": "float32"},
+    ).save_pretrained(tmp_path)
+
+    config = EngineArgs(
+        model=str(tmp_path), skip_tokenizer_init=True
+    ).create_engine_config()
+    assert config.cache_config.mamba_ssm_cache_dtype == "float32"
