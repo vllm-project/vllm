@@ -9,6 +9,7 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from datetime import timedelta
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -38,6 +39,9 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import PIN_MEMORY
 
+if TYPE_CHECKING:
+    from .rebalance_execute import PackedTransfer
+
 logger = init_logger(__name__)
 
 
@@ -48,6 +52,14 @@ def has_nixl() -> bool:
 
 class EplbCommunicator(ABC):
     """Abstract EPLB communicator for expert weight transfers."""
+
+    def execute_packed(
+        self,
+        plan: "PackedTransfer",
+        expert_weights: Sequence[Sequence[torch.Tensor]],
+        buffer: Sequence[torch.Tensor],
+    ) -> None:
+        raise NotImplementedError
 
     @abstractmethod
     def add_send(
@@ -220,10 +232,25 @@ class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
         for tensor in tensors:
             self._ops.append(("recv", tensor, src_rank))
 
+    def execute_packed(self, plan: "PackedTransfer", expert_weights, buffer) -> None:
+        rank = self._cpu_group.rank()
+        with device_stream(self._stream):
+            for layer, src, peer, row in plan.sends:
+                tensors = [w[src] for w in expert_weights[layer]]
+                if peer == rank:
+                    for dst, value in zip(buffer, tensors):
+                        dst[row].copy_(value, non_blocking=True)
+                else:
+                    self.add_send(tensors, peer, row)
+            for peer, row in plan.receives:
+                self.add_recv([b[row] for b in buffer], peer, row)
+        self.execute()
+
     def execute(self) -> None:
         if not self._ops:
             return
 
+        device = self._ops[0][1].device
         p2p_ops: list[P2POp] = []
         recv_staging: list[tuple[torch.Tensor, torch.Tensor]] = []
 
@@ -264,7 +291,7 @@ class TorchDistGlooStagedEplbCommunicator(EplbCommunicator):
         with gpu_sync_allowed():
             if self._stream is not None:
                 self._stream.synchronize()
-            else:
+            elif device.type != "cpu":
                 torch.accelerator.current_stream().synchronize()
 
         reqs = batch_isend_irecv(p2p_ops)
@@ -907,6 +934,14 @@ class SymmMemEplbCommunicator(EplbCommunicator):
                     peer[row].copy_(src, non_blocking=True)
             self._barrier()  # Every push has landed in its receiver's buffer.
         self._sends.clear()
+
+    def execute_packed(self, plan: "PackedTransfer", expert_weights, buffer) -> None:
+        with device_stream(self._stream):
+            self._barrier()  # Every peer's buffer rows are free to overwrite.
+            for layer, src, peer, row in plan.sends:
+                for w, dst in zip(expert_weights[layer], self._peer_buffers[peer]):
+                    dst[row].copy_(w[src], non_blocking=True)
+            self._barrier()  # Every push has landed in its receiver's buffer.
 
     def _barrier(self) -> None:
         with gpu_sync_allowed():

@@ -354,6 +354,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     eplb_tile_m_hint = 16  # Small batches. The exact tile needs a buffer.
     eplb_route_copies = 1
+    eplb_protect_tail = False
     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
 
@@ -400,6 +401,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self.capture_fn: Callable[[torch.Tensor], None] | None = None
         self.num_experts = num_experts
         self.num_local_experts = num_local_experts
+        self.initial_local_experts: list[int] | None = None
         self.experts_start_idx = experts_start_idx
         self.experts_end_idx = experts_start_idx + num_local_experts
         self.num_logical_experts = (
@@ -693,6 +695,12 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
         """Local slots that logical expert `expert_id` occupies on this rank."""
+        if self.initial_local_experts is not None:
+            return [
+                slot
+                for slot, logical in enumerate(self.initial_local_experts)
+                if logical == expert_id
+            ]
         physical_ids: list[int] = []
         for p in range(self.experts_start_idx, self.experts_end_idx):
             if p % self.num_logical_experts == expert_id:
@@ -1094,7 +1102,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 deep_gemm.destroy_localizer()
         return symm_buffer
 
-    def get_block_m(self, num_tokens: int) -> int:
+    def get_block_m(self, num_tokens: int, *, for_planning: bool = False) -> int:
         """BLOCK_M the MegaMoE kernel picks for `num_tokens`: this rank's tokens,
         or the `num_tokens_for_block_m` passed to it."""
         from vllm.utils.deep_gemm import _import_deep_gemm
@@ -1103,7 +1111,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
         args = (
             get_ep_group().world_size,
             self.num_experts,
-            self.get_symm_buffer().num_max_tokens_per_rank,
+            round_up(
+                self.max_num_tokens, deep_gemm._C.get_token_alignment_for_mega_moe()
+            )
+            if for_planning
+            else self.get_symm_buffer().num_max_tokens_per_rank,
             num_tokens,
             self.top_k,
         )

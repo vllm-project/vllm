@@ -396,6 +396,8 @@ class DefaultModelLoader(BaseModelLoader):
                 ),
                 layout,
             )
+            if layout.num_resident_slots:
+                plan.add_resident_slots(layout.num_resident_slots)
             layout.owner.ep_weight_plan = plan
             if self.ep_filter_enabled:
                 self.local_expert_ids = plan.local_expert_ids(

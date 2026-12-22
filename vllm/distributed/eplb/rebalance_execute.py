@@ -5,7 +5,7 @@
 This involves the exchange of expert weights between GPUs.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -45,6 +45,68 @@ class TransferMetadata:
 
 
 @dataclass(slots=True)
+class PackedTransfer:
+    """Whole resident layers sharing one layer's receive buffer."""
+
+    end: int
+    rows: dict[int, tuple[list[int], list[int]]]
+    sends: list[tuple[int, int, int, int]]
+    """(layer, local source row, destination rank, buffer row)."""
+    receives: list[tuple[int, int]]
+    """(source rank, buffer row) in matching send order."""
+    publish: Callable[[], None] | None = None
+
+
+def plan_packed_transfer(
+    old_map: torch.Tensor,
+    new_map: torch.Tensor,
+    start: int,
+    rank: int,
+    num_local: int,
+) -> PackedTransfer:
+    """Pack the longest layer prefix that fits on every destination."""
+    old, new = old_map.numpy(), new_map.numpy()
+    size = old.shape[1]
+    positions = np.arange(size)
+    hosts = positions // num_local
+    slots = [0] * (size // num_local)
+    plan = PackedTransfer(start, {}, [], [])
+    for layer in range(start, len(old)):
+        dst = np.flatnonzero(old[layer] != new[layer])
+        counts = np.bincount(hosts[dst], minlength=len(slots))
+        if (counts + slots > num_local).any():
+            break
+        plan.end = layer + 1
+        if not dst.size:
+            continue
+
+        # Dormant copies remain valid sources. Prefer the first local copy,
+        # then the first global one, even if more than two copies exist.
+        local = np.full((len(slots), size), size)
+        np.minimum.at(local, (hosts, old[layer]), positions)
+        wanted = new[layer, dst]
+        src = local[hosts[dst], wanted]
+        missing = src == size
+        src[missing] = local.min(axis=0)[wanted[missing]]
+
+        # Stage local cycles in the same destination order as remote sends.
+        rows = []
+        first = slots[rank]
+        for i, j in zip(src.tolist(), dst.tolist()):
+            peer, row = divmod(j, num_local)
+            if i // num_local == rank:
+                plan.sends.append((layer, i % num_local, peer, slots[peer]))
+            if peer == rank:
+                rows.append(row)
+                if i // num_local != rank:
+                    plan.receives.append((i // num_local, slots[peer]))
+            slots[peer] += 1
+        if rows:
+            plan.rows[layer] = rows, list(range(first, slots[rank]))
+    return plan
+
+
+@dataclass(slots=True)
 class AsyncEplbLayerResult:
     """The result of one completed async EPLB layer transfer."""
 
@@ -55,7 +117,7 @@ class AsyncEplbLayerResult:
     New physical→logical mapping for layers_idx, on CPU.
     Shape: (num_physical_experts)
     """
-    transfer_metadata: TransferMetadata
+    transfer_metadata: TransferMetadata | PackedTransfer
     """Metadata describing what was received during transfer_layer."""
     consumed_event: CpuGpuEvent
     """

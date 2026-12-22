@@ -34,6 +34,9 @@ from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+    DeepGemmMegaMoEExperts,
+)
 from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
     TrtLlmMxfp4ExpertsModular,
     TrtLlmMxfp4Mxfp8ExpertsModular,
@@ -1668,7 +1671,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         )
 
         if self.ep_weight_plan is not None:
-            weights = self.ep_weight_plan.permute_moe_weights(weights)
+            if self.ep_weight_plan.resident:
+                # Gates keep checkpoint IDs. Load each weight and scale by logical ID.
+                for lid, order in self.ep_weight_plan.resident.items():
+                    ffn = typing.cast(DeepseekV4DecoderLayer, self.layers[lid]).ffn
+                    assert isinstance(ffn.experts, DeepGemmMegaMoEExperts)
+                    ffn.experts.initial_local_experts = order[
+                        ffn.physical_expert_start : ffn.physical_expert_end
+                    ].tolist()
+                    ffn.experts.eplb_protect_tail = lid >= self.decoder_replay_start
+            else:
+                weights = self.ep_weight_plan.permute_moe_weights(weights)
         for name, loaded_weight in weights:
             if name.startswith(("vision.", "aligner.", "image_")):
                 # Vision weights are loaded by the outer multimodal wrapper.
@@ -2048,7 +2061,17 @@ class DeepseekV41LLMForCausalLM(
         forward(); valid after each target step."""
         return getattr(self.model, "_mtp_hidden_buffer", None)
 
+    def initial_physical_to_logical_map(self) -> torch.Tensor | None:
+        plan = self.model.ep_weight_plan
+        if plan is None or not plan.resident:
+            return None
+        return torch.stack(list(plan.resident.values()))
+
     def get_expert_layout(self, ep_size: int) -> placement.ExpertLayout:
+        if self.num_redundant_experts and not all(
+            ffn.use_native_mega_moe for ffn in self.moe_mlp_layers
+        ):
+            raise ValueError("Resident DeepSeek placement requires native MegaMoE")
         return placement.ExpertLayout(
             owner=self.model,
             layer_ids=list(range(self.config.num_hidden_layers)),
@@ -2057,6 +2080,7 @@ class DeepseekV41LLMForCausalLM(
             ),
             raw_prefixes=("layers.{}.ffn",),
             num_expert_groups=self.num_expert_groups,
+            num_resident_slots=self.num_redundant_experts,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

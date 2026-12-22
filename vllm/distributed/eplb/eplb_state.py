@@ -28,7 +28,7 @@ physical experts.
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -60,10 +60,12 @@ from .policy.covariance import AdaptivePD, CovarianceEplbPolicy, resolve_adaptiv
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
+    PackedTransfer,
     copy_rows,
     move_from_buffer,
     rearrange_expert_weights_inplace,
 )
+from .resident_state import ResidentState
 
 logger = init_logger(__name__)
 
@@ -227,7 +229,8 @@ class EplbModelState:
     """
     A sliding window of expert load.
 
-    Shape: (window_size, num_moe_layers, num_physical_experts)
+    Shape: (window_size, num_moe_layers, num_physical_experts), or logical
+    experts on the last axis for resident placement.
 
     NOTE: The expert_load_view now records load for all physical experts
     rather than just local experts. This ensures consistent load statistics
@@ -267,6 +270,7 @@ class EplbModelState:
     """
     The communicator for expert weight transfers; None without rebalancing.
     """
+    resident: ResidentState | None = None
     tile_m: int | None = None
     route_copies: tuple[int, ...] = ()
     adaptive_pd: AdaptivePD | None = None
@@ -408,24 +412,57 @@ class EplbModelState:
             src = src.pin_memory()
         dst.copy_(src, non_blocking=True)
 
+    def prepare_resident(
+        self, mapping: torch.Tensor, active: torch.Tensor, start: int, end: int
+    ) -> Callable[[], None]:
+        """Prepare immutable host tensors before publishing a whole layer batch."""
+        resident = self.resident
+        assert resident is not None
+        rows = slice(start, end)
+        physical, mask = mapping[rows], active[rows]
+        inverse, counts = compute_logical_maps(
+            physical.masked_fill(~mask, -1), resident.num_logical, max_replicas=2
+        )
+        if PIN_MEMORY:
+            physical, inverse, counts = (
+                t.pin_memory() for t in (physical, inverse, counts)
+            )
+
+        def publish() -> None:
+            resident.host_map[rows].copy_(physical)
+            resident.active_slot_mask[rows].copy_(mask)
+            self.physical_to_logical_map[rows].copy_(physical, non_blocking=True)
+            self.logical_to_physical_map[rows].copy_(inverse, non_blocking=True)
+            self.logical_replica_count[rows].copy_(counts, non_blocking=True)
+
+        return publish
+
     def _move_to_workspace(
         self,
         ep_rank: int,
     ) -> None:
         result = self.pending_result
         assert result is not None
-        move_from_buffer(
-            expert_weights=self.model.expert_weights[result.layer_idx],
-            expert_weights_buffers=self.expert_buffer,
-            transfer_metadata=result.transfer_metadata,
-            new_indices=result.new_physical_to_logical_map.numpy(),
-            ep_rank=ep_rank,
-        )
+        metadata = result.transfer_metadata
+        if isinstance(metadata, PackedTransfer):
+            assert metadata.publish is not None
+            for layer, (dst, src) in metadata.rows.items():
+                copy_rows(
+                    self.model.expert_weights[layer], dst, self.expert_buffer, src
+                )
+            metadata.publish()
+        else:
+            move_from_buffer(
+                expert_weights=self.model.expert_weights[result.layer_idx],
+                expert_weights_buffers=self.expert_buffer,
+                transfer_metadata=metadata,
+                new_indices=result.new_physical_to_logical_map.numpy(),
+                ep_rank=ep_rank,
+            )
 
-        self._commit_eplb_maps_for_layer(
-            result.new_physical_to_logical_map,
-            result.layer_idx,
-        )
+            self._commit_eplb_maps_for_layer(
+                result.new_physical_to_logical_map, result.layer_idx
+            )
         self.num_committed_layers = result.layer_idx + 1
 
         if result.layer_idx == self.model.num_moe_layers - 1:
@@ -668,12 +705,21 @@ class EplbState:
             dtype=torch.long,
         )
 
-        for i in range(model.num_physical_experts):
-            logical_idx = physical_to_logical_map[i]
-            logical_to_physical_map[logical_idx, logical_replica_count[logical_idx]] = i
-            logical_replica_count[logical_idx] += 1
-
-        if initial_map is not None:
+        resident = None
+        if eplb_config.use_resident_placement:
+            assert initial_map is not None
+            resident = ResidentState(
+                initial_map, model.num_logical_experts, get_ep_group().world_size
+            )
+            inverse, counts = compute_logical_maps(
+                initial_map.masked_fill(~resident.active_slot_mask, -1),
+                resident.num_logical,
+                max_replicas=2,
+            )
+            logical_to_physical_map = inverse.to(self.device)
+            logical_replica_count = counts.to(self.device)
+            physical_to_logical_map = initial_map.to(self.device)
+        elif initial_map is not None:
             # The model loaded its weights in its own per-layer placement.
             logical_to_physical_map, logical_replica_count = compute_logical_maps(
                 initial_map, model.num_logical_experts
@@ -686,6 +732,13 @@ class EplbState:
             logical_replica_count = logical_replica_count.to(self.device)
             physical_to_logical_map = initial_map.to(self.device)
         else:
+            for i in range(model.num_physical_experts):
+                logical_idx = physical_to_logical_map[i]
+                logical_to_physical_map[
+                    logical_idx, logical_replica_count[logical_idx]
+                ] = i
+                logical_replica_count[logical_idx] += 1
+
             # Duplicate initial mapping for all layers
             physical_to_logical_map = (
                 physical_to_logical_map.unsqueeze(0)
@@ -717,7 +770,7 @@ class EplbState:
             (
                 self.expert_load_window_size,
                 model.num_moe_layers,
-                model.num_physical_experts,
+                model.num_logical_experts if resident else model.num_physical_experts,
             ),
             dtype=torch.int32,
             device=self.device,
@@ -746,6 +799,10 @@ class EplbState:
             logical_replica_count,
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
+        if resident is not None:
+            resident.initialize(
+                model.moe_layers, model_config.hf_text_config.sliding_window
+            )
 
         communicator: EplbCommunicator | None = None
         expert_buffer: list[torch.Tensor] | None = []
@@ -792,6 +849,7 @@ class EplbState:
             eplb_stats=None,
             device_index=self.device_index,
             communicator=communicator,
+            resident=resident,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
         )
         layers = model.moe_layers
@@ -951,16 +1009,19 @@ class EplbState:
         uses_window = self.policy.window_planner is not None
         if uses_window or not is_dummy:
             should_record = self._should_record_current_step(log_stats=log_stats)
-            for eplb_model_state in self.model_states.values():
+            for ms in self.model_states.values():
                 if should_record:
-                    eplb_model_state.expert_load_window[
-                        self.expert_load_window_step
-                    ].copy_(eplb_model_state.expert_load_pass)
-                    eplb_model_state.expert_load_pass.zero_()
+                    sample = ms.expert_load_window[self.expert_load_window_step]
+                    if ms.resident is None:
+                        sample.copy_(ms.expert_load_pass)
+                    else:
+                        sample.zero_().scatter_add_(
+                            1, ms.physical_to_logical_map, ms.expert_load_pass
+                        )
+                    ms.expert_load_pass.zero_()
                     if uses_window:
-                        steps = eplb_model_state.window_steps + 1
-                        eplb_model_state.window_steps = min(
-                            steps, self.expert_load_window_size
+                        ms.window_steps = min(
+                            ms.window_steps + 1, self.expert_load_window_size
                         )
 
             if should_record:
@@ -1152,6 +1213,8 @@ class EplbState:
         if not isinstance(stats, WindowContext):
             keep = not sliding or self.policy.window_planner is None
             return () if keep or torch.equal(old, new) else None
+        if stats.active_slot_mask is not None:
+            return ()
         if not sliding or stats.elastic or stats.fault_tolerant:
             return None
         expected = torch.arange(stats.num_logical, device="cpu").expand(len(old), -1)
@@ -1176,6 +1239,8 @@ class EplbState:
             use_last_expert_load: Use the last reshuffle's logical-expert totals.
 
         """
+        if is_profile and self.parallel_config.eplb_config.use_resident_placement:
+            return None  # Both resident transports already reserved their buffers.
         ep_group = get_ep_group().device_group
         ep_rank = ep_group.rank()
 
@@ -1206,6 +1271,7 @@ class EplbState:
             if planner is not None and nodes is not None:
                 ms = eplb_model_state
                 assert ms.communicator is not None
+                resident = ms.resident
                 ctx = WindowContext(
                     num_replicas=ms.model.num_physical_experts,
                     num_groups=ms.model.num_expert_groups,
@@ -1222,6 +1288,11 @@ class EplbState:
                     adaptive_pd=ms.adaptive_pd,
                     window_step=self.expert_load_window_step,
                     window_steps=ms.window_steps,
+                    active_slot_mask=resident.active_slot_mask.clone()
+                    if resident
+                    else None,
+                    plan_m=resident.plan_m if resident else (),
+                    protect=resident.protect if resident else (),
                 )
                 if planner.supports(ctx):
                     contexts[key] = ctx
@@ -1760,6 +1831,7 @@ def _node_count_with_rank_mapping(
 def compute_logical_maps(
     physical_to_logical_map: torch.Tensor,
     num_logical_experts: int,
+    max_replicas: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Derive logical_to_physical_map and logical_replica_count from
     physical_to_logical_map.
@@ -1768,6 +1840,7 @@ def compute_logical_maps(
         physical_to_logical_map: [num_layers, num_physical_experts], logical
             expert index for each physical expert slot
         num_logical_experts: total number of logical experts
+        max_replicas: fixed inverse width for resident placement
 
     Returns:
         logical_to_physical_map: [num_layers, num_logical_experts, max_replicas],
@@ -1802,7 +1875,8 @@ def compute_logical_maps(
         valid_mask.to(dtype),
     )
 
-    max_replicas = int(logical_replica_count.max().item())
+    if max_replicas is None:
+        max_replicas = int(logical_replica_count.max().item())
     logical_to_physical_map_out = torch.full(
         (num_layers, num_logical_experts, max_replicas),
         -1,

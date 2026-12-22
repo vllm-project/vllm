@@ -249,8 +249,8 @@ The loader renumbers gate rows, biases and experts together. Drafts stay separat
 
 Leave `--enable-eplb` off for static EP. On EPLB-capable models, enable it for
 moves or set `"rebalance":false` to freeze it. EPLB needs even shards. Use linear EP,
-one expert group and zero redundant experts. Elastic EP,
-LoRA and `--enable-return-routed-experts` are incompatible.
+one expert group and zero redundancy unless using [resident replicas](#resident-replicas).
+Elastic EP, LoRA and `--enable-return-routed-experts` are incompatible.
 Kimi K3.1 Pro and DeepSeek-V4.1-Flash can skip remote weights with
 `--enable-ep-weight-filter --safetensors-load-strategy lazy`. Scales remain
 available. Inkling reads fused weights before slicing them.
@@ -367,6 +367,22 @@ Set the same role across EP ranks. Decode probes supported grouped DeepGEMM
 and MegaMoE kernels at startup. The fallback cost is half the layer tile height.
 Leave the role unset for mixed traffic and the original covariance estimator.
 `VLLM_EPLB_ADAPTIVE_PD_MODE=off` overrides a role. `align` requires a role.
+
+#### Resident replicas
+
+Run DeepSeek-V4.1 prefill with resident experts on one node using native MegaMoE.
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash --data-parallel-size 8 \
+  --enable-expert-parallel --enable-eplb --moe-backend deep_gemm_mega_moe \
+  --eplb-config '{"initial_placement":"covariance","policy":"covariance","num_redundant_experts":16,"communicator":"symm_mem","step_interval":64,"window_size":256}'
+```
+
+Use both covariance options, async EPLB, `symm_mem` or `torch_gloo`, and up to eight DP ranks.
+Leave TP, PP and PCP at one and disable drafts, microbatching, fault tolerance and migration batching.
+Divide primary and spare slots evenly across ranks, with at most one spare per primary.
+Each rank loads inactive copies from the next rank. The planner can activate a second host
+outside replay layers. Extra weights and scales reduce space for the KV cache.
 
 ### Decode and prefill aware incremental policy
 

@@ -226,7 +226,7 @@ class EPLBConfig:
     balances the expert load of decode steps and of prefill-carrying steps as
     two objectives and, once a layer is close to balanced, moves only a few
     replicas per rearrangement. "covariance" uses per-step load correlations
-    to swap experts between ranks without redundant replicas.
+    to swap experts between ranks, optionally activating resident replicas.
     """
 
     communicator: EPLBCommunicatorBackend | str | None = None
@@ -245,8 +245,10 @@ class EPLBConfig:
 
     initial_placement: str | None = None
     """Use "covariance" to place experts from checkpoint routers at load time.
-    This requires EP and zero redundancy. A `.npz` file plan specifies the
-    logical expert of every physical slot per layer (`phys2log`, `layer_ids`,
+    This requires EP. With positive redundancy, select covariance EPLB and
+    the "symm_mem" or "torch_gloo" communicator for resident placement.
+    A `.npz` plan specifies the logical expert of every physical slot per
+    layer with three arrays (`phys2log`, `layer_ids`,
     `world_size`). Its slot count sets `num_redundant_experts` (an explicit
     value must match). A bare file name that is not an existing file finds the
     plans vLLM ships. Only models that load their weights in a given placement
@@ -271,6 +273,10 @@ class EPLBConfig:
     @property
     def use_covariance_placement(self) -> bool:
         return self.initial_placement == "covariance"
+
+    @property
+    def use_resident_placement(self) -> bool:
+        return self.use_covariance_placement and bool(self.num_redundant_experts)
 
     @property
     def initial_placement_path(self) -> str | None:
@@ -822,10 +828,25 @@ class ParallelConfig:
                     f"{self.expert_placement_strategy!r}."
                 )
 
-        if not self.enable_eplb or eplb.use_covariance_placement:
+        if eplb.use_resident_placement:
+            if (
+                not self.enable_eplb
+                or eplb.policy != "covariance"
+                or eplb.communicator not in ("symm_mem", "torch_gloo")
+                or not (eplb.use_async and eplb.rebalance)
+                or eplb.enable_migration_batching
+                or self.enable_fault_tolerance
+                or self.use_ubatching
+                or self.nnodes != 1
+                or tp * pcp * self.pipeline_parallel_size != 1
+                or ep_size > 8
+            ):
+                raise ValueError(
+                    "Resident placement requires single-node async covariance EPLB "
+                    "with DP-only EP and symm_mem or torch_gloo."
+                )
+        elif not self.enable_eplb or eplb.use_covariance_placement:
             if eplb.num_redundant_experts not in (None, 0):
-                if eplb.use_covariance_placement:
-                    raise ValueError("Covariance requires num_redundant_experts=0.")
                 raise ValueError(
                     "num_redundant_experts is set to "
                     f"{self.eplb_config.num_redundant_experts} but EPLB is not "

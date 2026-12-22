@@ -166,6 +166,7 @@ class ExpertLayout:
     rank_capacities: tuple[int, ...]
     raw_prefixes: tuple[str, ...]
     num_expert_groups: int = 1
+    num_resident_slots: int = 0
 
     @property
     def num_routed_experts(self) -> int:
@@ -199,7 +200,7 @@ class ExpertLayout:
 
 
 class EpWeightPlan:
-    """A CPU permutation per layer, in sorted layer order."""
+    """A primary permutation and optional resident loading order per layer."""
 
     def __init__(self, table: torch.Tensor, layout: ExpertLayout, world_size: int):
         import torch
@@ -220,6 +221,21 @@ class EpWeightPlan:
         self.raw_prefixes = layout.raw_prefixes
         self.new_to_old = dict(zip(ids, rows))
         self.old_to_new = dict(zip(ids, inverse))
+        self.resident: dict[int, torch.Tensor] = {}
+
+    def add_resident_slots(self, num_slots: int) -> None:
+        """Append dormant copies of the next rank's first primaries."""
+        import torch
+
+        caps = self.rank_capacities
+        extra, rem = divmod(num_slots, len(caps))
+        if rem or len(set(caps)) != 1 or not 0 < extra <= caps[0]:
+            raise ValueError("Resident placement requires equal, valid rank capacities")
+        self.rank_capacities = tuple(c + extra for c in caps)
+        for lid, row in self.new_to_old.items():
+            primary = row.view(len(caps), -1)
+            spare = primary[:, :extra].roll(-1, 0)
+            self.resident[lid] = torch.cat((primary, spare), dim=1).flatten()
 
     def by_prefix(self, *, inverse: bool = False) -> dict[str, torch.Tensor]:
         orders = self.old_to_new if inverse else self.new_to_old
@@ -231,7 +247,7 @@ class EpWeightPlan:
         stop = start + caps[ep_rank]
         return {
             prefix.format(layer): set(order[start:stop].tolist())
-            for layer, order in self.new_to_old.items()
+            for layer, order in (self.resident or self.new_to_old).items()
             for prefix in self.raw_prefixes
         }
 
@@ -276,6 +292,14 @@ def get_expert_layout(model: nn.Module, vllm_config: VllmConfig) -> ExpertLayout
     if get_layout is None:
         raise ValueError(f"No covariance layout for {type(model).__name__}")
     layout = get_layout(ep_size)
+    if pc.eplb_config.use_resident_placement and (
+        layout is None
+        or not layout.num_resident_slots
+        or vllm_config.speculative_config is not None
+    ):
+        raise ValueError(
+            "Resident placement requires a supported target without a draft"
+        )
     if layout is None or not layout.layer_ids:
         return None
     if vllm_config.lora_config is not None:

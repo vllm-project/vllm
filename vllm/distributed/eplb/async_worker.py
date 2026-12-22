@@ -17,7 +17,11 @@ from .migration_scheduler import schedule_migration_batches_for_layers
 from .policy import PhasedEplbStats
 from .policy.abstract import WindowContext, WindowPlan
 from .policy_process import EplbPolicyProcess, EplbPolicyProcessError
-from .rebalance_execute import AsyncEplbLayerResult, transfer_layer
+from .rebalance_execute import (
+    AsyncEplbLayerResult,
+    plan_packed_transfer,
+    transfer_layer,
+)
 
 if TYPE_CHECKING:
     from .eplb_state import EplbModelState, EplbState
@@ -55,6 +59,10 @@ def start_async_worker(
 
     thread = threading.Thread(target=thread_target, daemon=True)
     try:
+        if policy_process is not None:
+            for ms in state.model_states.values():
+                if ms.resident is not None:
+                    ms.resident.warmup(policy_process.rebalance_experts)
         thread.start()
     except BaseException:
         if policy_process is not None:
@@ -114,7 +122,11 @@ def transfer_run_periodically(
     rank = get_eplb_group().device_group.rank()
     while True:
         if not state.rearrange_event.wait_for_record(timeout=0.1):
-            if state.async_worker_stop.is_set():
+            # A signal published between timeout and stop still needs its vote.
+            if (
+                state.async_worker_stop.is_set()
+                and not state.rearrange_event.wait_for_record(timeout=0)
+            ):
                 return
             continue
         # Preserve the signal's epoch even if waiting on the device fails.
@@ -171,6 +183,7 @@ def _transfer_cycle(
         physical_to_logical_map_cpu = None
         policy_error = None
         new_physical_to_logical_map = None
+        active_slot_mask = None
         logical_load = None
         ready = (
             not state.async_worker_stop.is_set() and state.ft_reset_epoch == reset_epoch
@@ -189,7 +202,11 @@ def _transfer_cycle(
             # Snapshot the physical_to_logical_map (synchronized with
             # rearrange_event) and copy it to CPU
             with device_stream(stream):
-                physical_to_logical_map_cpu = model_state.physical_to_logical_map.cpu()
+                physical_to_logical_map_cpu = (
+                    model_state.resident.host_map.clone()
+                    if model_state.resident is not None
+                    else model_state.physical_to_logical_map.cpu()
+                )
             try:
                 old = physical_to_logical_map_cpu
                 result = run_rebalance_experts(
@@ -197,6 +214,7 @@ def _transfer_cycle(
                 )
                 if isinstance(result, WindowPlan):
                     new_physical_to_logical_map = result.new_map
+                    active_slot_mask = result.active_slot_mask
                     with device_stream(stream):
                         logical_load = result.logical_load.to(
                             model_state.last_expert_load.device, non_blocking=True
@@ -227,7 +245,7 @@ def _transfer_cycle(
                     new_physical_to_logical_map.numpy(),
                 )
 
-        # Execute one EPLB layer transfer per model forward pass. Each iteration
+        # Execute one EPLB transfer per model forward pass. Each iteration
         # of this loop will copy the new set of expert weights into
         # model_state.expert_buffer, which will be consumed by the main thread in
         # move_to_workspace.
@@ -281,7 +299,22 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
-            transfer_metadata = transfer_layer(
+            packed = None
+            if active_slot_mask is not None:
+                packed = plan_packed_transfer(
+                    physical_to_logical_map_cpu,
+                    new_physical_to_logical_map,
+                    layer_idx,
+                    ep_rank,
+                    model_state.expert_buffer[0].shape[0],
+                )
+                packed.publish = model_state.prepare_resident(
+                    new_physical_to_logical_map, active_slot_mask, layer_idx, packed.end
+                )
+                communicator.execute_packed(
+                    packed, model_state.model.expert_weights, model_state.expert_buffer
+                )
+            transfer_metadata = packed or transfer_layer(
                 old_layer_indices=physical_to_logical_map_cpu[layer_idx],
                 new_layer_indices=new_physical_to_logical_map[layer_idx],
                 expert_weights=model_state.model.expert_weights[layer_idx],
@@ -322,6 +355,8 @@ def _transfer_cycle(
                             physical_to_logical_map_cpu,
                             new_physical_to_logical_map,
                         )
+                if packed is not None:
+                    layer_idx = packed.end - 1
                 # This event guarantees that expert_buffer will not be overwritten by
                 # subsequent iterations of this loop until the main thread has consumed
                 # it. Record is called by the main thread after move_from_buffer().
@@ -338,7 +373,10 @@ def _transfer_cycle(
                 else:
                     # Wait for the main thread to consume or discard the buffer.
                     while not consumed_event.wait(stream=stream, timeout=0.1):
-                        if state.async_worker_stop.is_set():
+                        if (
+                            state.async_worker_stop.is_set()
+                            and not consumed_event.wait_for_record(timeout=0)
+                        ):
                             return
                     # Host-issued writes (e.g. RDMA reads) are not stream-ordered.
                     if stream is not None:

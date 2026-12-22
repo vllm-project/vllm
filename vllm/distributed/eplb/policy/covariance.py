@@ -100,6 +100,15 @@ class CovarianceEplbStats(EplbStats):
     threshold: torch.Tensor
 
 
+@dataclass(slots=True)
+class ResidentStats(EplbStats):
+    """Logical step history and the current active hosts of the owned layers."""
+
+    active: torch.Tensor
+    plan_m: tuple[int, ...]
+    protect: tuple[bool, ...]
+
+
 def _sum_layer_shards(window: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
     """Send each layer to its owner without materializing a full reduced window."""
     ranks = group.size()
@@ -171,6 +180,9 @@ class CovarianceWindowPlanner:
     """Reduce physical counts and send only CPU statistics to the solver."""
 
     def supports(self, ctx: WindowContext) -> bool:
+        if ctx.active_slot_mask is not None:
+            # Resident topology is validated before loading and has no fallback.
+            return True
         return (
             ctx.num_replicas == ctx.num_logical
             and ctx.num_replicas % ctx.num_gpus == 0
@@ -188,7 +200,8 @@ class CovarianceWindowPlanner:
         group: dist.ProcessGroup,
         solve: Callable[[EplbStats, torch.Tensor], torch.Tensor],
     ) -> WindowPlan | None:
-        shard = (
+        active = ctx.active_slot_mask
+        shard = active is not None or (
             ctx.is_async
             and ctx.policy_type is CovarianceEplbPolicy
             and ctx.single_nvlink_domain
@@ -199,6 +212,26 @@ class CovarianceWindowPlanner:
         )
         owned = slice(group.rank(), None, group.size()) if shard else slice(None)
         old = old_map_cpu[owned].contiguous()
+        if active is not None:
+            # The resident ring is already logical. Preserve chronological order.
+            valid = slice_valid_window(window_cpu, ctx.window_step, ctx.window_steps)
+            history = _sum_layer_shards(valid, group)
+            if len(history) == len(window_cpu):
+                history = history.roll(-ctx.window_step, 0)
+            resident = ResidentStats(
+                history.contiguous(),
+                ctx.num_replicas,
+                ctx.num_groups,
+                ctx.num_nodes,
+                ctx.num_gpus,
+                active[owned].contiguous(),
+                ctx.plan_m[owned],
+                ctx.protect[owned],
+            )
+            load = history.sum(0, dtype=torch.int64)
+            return self._gather_plan(
+                resident, old, load, solve, group, len(old_map_cpu)
+            )
         if (pd := ctx.adaptive_pd) is not None:
             window_cpu = slice_valid_window(
                 window_cpu, ctx.window_step, ctx.window_steps
@@ -228,22 +261,41 @@ class CovarianceWindowPlanner:
         )
         if not shard:
             return WindowPlan(solve(stats, old), load)
+        return self._gather_plan(stats, old, load, solve, group, len(old_map_cpu))
 
+    @staticmethod
+    def _gather_plan(
+        stats: EplbStats,
+        old: torch.Tensor,
+        load: torch.Tensor,
+        solve: Callable[[EplbStats, torch.Tensor], torch.Tensor],
+        group: dist.ProcessGroup,
+        num_layers: int,
+    ) -> WindowPlan | None:
         # policy_process imports the policy registry.
         from ..policy_process import EplbPolicyProcessError
 
         error = None
+        resident = isinstance(stats, ResidentStats)
+        width = old.size(1) * (2 if resident else 1)
         try:
-            local = solve(stats, old) if len(old) else old
+            local = solve(stats, old) if len(old) else old.new_empty((0, width))
         except EplbPolicyProcessError as exc:
             # Even a closing child must let peers finish the gather.
             error = exc
-            local = torch.full_like(old, -1)
-        full = gather_layer_shards(torch.cat((local, load), 1), len(old_map_cpu), group)
+            local = old.new_full((len(old), width), -1)
+        full = gather_layer_shards(torch.cat((local, load), 1), num_layers, group)
         if error is not None:
             raise error
         if (full[: group.size(), 0] < 0).any():
             return None
+        if resident:
+            new_map, active, logical_load = full.split(
+                [old.size(1), old.size(1), load.size(1)], dim=1
+            )
+            return WindowPlan(
+                new_map.contiguous(), logical_load.contiguous(), active.bool()
+            )
         new_map, logical_load = full.chunk(2, dim=1)
         return WindowPlan(new_map.contiguous(), logical_load.contiguous())
 
@@ -289,6 +341,20 @@ class CovarianceEplbPolicy(AbstractEplbPolicy):
         old_global_expert_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
         indices = old_global_expert_indices
+        if isinstance(stats, ResidentStats):
+            from .resident import solve_resident
+
+            assert indices is not None
+            result, active = solve_resident(
+                stats.global_expert_load_window.numpy(),
+                indices.numpy(),
+                stats.active.numpy(),
+                stats.plan_m,
+                stats.protect,
+                stats.num_gpus,
+            )
+            # The policy subprocess returns one CPU tensor.
+            return torch.cat((torch.from_numpy(result), torch.from_numpy(active)), 1)
         if (
             not isinstance(stats, CovarianceEplbStats)
             or indices is None

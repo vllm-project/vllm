@@ -69,6 +69,9 @@ class WindowContext:
     adaptive_pd: "AdaptivePD | None" = None
     window_step: int = 0
     window_steps: int | None = None
+    active_slot_mask: torch.Tensor | None = None
+    plan_m: tuple[int, ...] = ()
+    protect: tuple[bool, ...] = ()
 
 
 @dataclass(slots=True)
@@ -77,6 +80,7 @@ class WindowPlan:
 
     new_map: torch.Tensor
     logical_load: torch.Tensor
+    active_slot_mask: torch.Tensor | None = None
 
 
 class WindowPlanner(Protocol):

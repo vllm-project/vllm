@@ -320,3 +320,57 @@ def test_single_rank_skips_dispersion():
     assert pc.eplb_config.num_redundant_experts == 0
     cfg = VllmConfig(parallel_config=pc)
     assert get_expert_layout(torch.nn.Module(), cfg) is None
+
+
+def test_resident_megamoe_loads_dormant_weights_and_scales(
+    default_vllm_config, monkeypatch
+):
+    from vllm.model_executor.layers.fused_moe import deep_gemm_mega_moe as mega
+    from vllm.platforms.cpu import CpuPlatform
+    from vllm.platforms.interface import DeviceCapability
+
+    monkeypatch.setattr(mega, "current_platform", CpuPlatform)
+    monkeypatch.setattr(
+        CpuPlatform, "get_device_capability", lambda device_id: DeviceCapability(10, 0)
+    )
+    layout = ExpertLayout(torch.nn.Module(), [0], (2, 2), ("layers.{}.ffn",))
+    config = EPLBConfig(
+        initial_placement="covariance", policy="covariance", num_redundant_experts=2
+    )
+    assert config.use_resident_placement
+    plan = EpWeightPlan(torch.tensor([[2, 0, 3, 1]]), layout, 2)
+    plan.add_resident_slots(config.num_redundant_experts)
+    assert plan.rank_capacities == (3, 3)
+    assert_array_equal(plan.resident[0], [2, 0, 3, 3, 1, 2])
+    for rank in range(2):
+        experts = mega.DeepGemmMegaMoEExperts(
+            default_vllm_config,
+            num_experts=6,
+            num_local_experts=3,
+            experts_start_idx=3 * rank,
+            num_logical_experts=4,
+            top_k=1,
+            hidden_size=128,
+            intermediate_size=128,
+            activation=mega.MegaMoEActivation(),
+            weight_format=mega.MEGA_MOE_MXFP4,
+            prefix=f"rank{rank}",
+        )
+        local = plan.resident[0].view(2, 3)[rank]
+        experts.initial_local_experts = local.tolist()
+        ids = plan.local_expert_ids(rank)["layers.0.ffn"]
+        assert ids == set(local.tolist())
+        shards = {
+            f"{i}.{proj}.{name}": torch.full((128, k), i + offset, dtype=torch.uint8)
+            for name, k, offset in (("weight", 64, 1), ("weight_scale", 4, 10))
+            for proj in ("w1", "w2", "w3")
+            for i in ids
+        }
+        loaded = set(experts.load_weights(shards.items()))
+        for proj in ("w13", "w2"):
+            assert {f"{proj}_weight", f"{proj}_weight_scale"} <= loaded
+            weight = experts.get_parameter(f"{proj}_weight")
+            scale = experts.get_parameter(f"{proj}_weight_scale")
+            for slot, i in enumerate(local):
+                assert weight[slot].eq(i + 1).all()
+                assert scale[slot].T.view(torch.uint8).eq(i + 10).all()
