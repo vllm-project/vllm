@@ -83,8 +83,14 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import 
 )
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.v1.attention.backends.rocm_aiter_fa import AiterFlashAttentionBackend
-from vllm.v1.core.kv_cache_planning import get_kv_cache_config_from_groups
-from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.core.kv_cache_planning import (
+    get_kv_cache_config_from_groups,
+    get_kv_cache_groups,
+)
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -3204,9 +3210,9 @@ def test_tp_split_kv_planes(p_tp, d_tp, layout):
 @pytest.mark.cpu_test
 @pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1), (1, 1)])
 @pytest.mark.parametrize(
-    "heads,hybrid",
-    [(2, False), (4, False), (8, True)],
-    ids=["qwen2.5", "multi-head", "gpt-oss"],
+    "heads,head_size,window",
+    [(2, 128, None), (8, 128, None), (8, 64, 128)],
+    ids=["qwen2.5-1.5b", "qwen3-8b", "gpt-oss-20b"],
 )
 @pytest.mark.parametrize(
     "p_layout,d_layout",
@@ -3217,23 +3223,30 @@ def test_tp_split_kv_planes(p_tp, d_tp, layout):
     ],
 )
 def test_tp_transfers_heads_across_layers(
-    p_tp, d_tp, heads, hybrid, p_layout, d_layout
+    p_tp, d_tp, heads, head_size, window, p_layout, d_layout
 ):
     """Every group reads the right heads from its own block IDs."""
+    cfg = create_vllm_config(
+        kv_connector="MooncakeConnector", disable_hybrid_kv_cache_manager=False
+    )
 
     def register(tp, layout):
         spec = AttentionSpec(
-            block_size=16, num_kv_heads=heads // tp, head_size=64, dtype=torch.float16
+            block_size=16,
+            num_kv_heads=heads // tp,
+            head_size=head_size,
+            dtype=torch.bfloat16,
         )
-        groups = [make_kv_cache_group(["layers.0", "layers.2"], spec)]
-        if hybrid:
-            groups.append(
-                make_kv_cache_group(
-                    ["layers.1", "layers.3"],
-                    spec,
-                    manager_config=SlidingWindowManager.config(sliding_window=128),
-                )
+        layers = {
+            f"model.layers.{i}.self_attn": (
+                SlidingWindowManager.layer_config(spec, sliding_window=window)
+                if window and i % 2 == 0
+                else FullAttentionManager.layer_config(spec)
             )
+            for i in range(4)
+        }
+        groups = get_kv_cache_groups(cfg, layers)
+        assert len(groups) == (2 if window else 1)
         return _tp_worker(groups, layout, tp, tp - 1, total_heads=heads)
 
     def shard(caches, address, size):
@@ -3247,13 +3260,13 @@ def test_tp_transfers_heads_across_layers(
     groups = producer.kv_cache_config.transfer_group_index_by_layer
     for i, name in enumerate(source):
         block_id = groups[name] + 1
-        target[name][block_id].zero_()
         for head, data in enumerate(source[name][block_id]):
             data.fill_(10 * i + head + 1)
     specs = producer.kv_cache_config.transfer_groups
-    ids = [[i + 1] for i in range(len(specs))]
+    src_ids = [[i + 1] for i in range(len(specs))]
+    dst_ids = [[i + 4] for i in range(len(specs))]
     x, y, sizes, errors, msg = mooncake_connector.plan_transfer_descriptors(
-        [mooncake_connector.TransferRequest("req", ids, ids)],
+        [mooncake_connector.TransferRequest("req", src_ids, dst_ids)],
         plan=plan,
     )
     assert not errors and msg is None
@@ -3262,11 +3275,12 @@ def test_tp_transfers_heads_across_layers(
         assert len(sizes) == (1 if p_tp == d_tp else len(specs))
     for left, right, size in zip(x, y, sizes, strict=True):
         shard(target, right, size).copy_(shard(source, left, size))
+    # Groups can overlay the same storage, including untouched pages.
+    expected = allocate_kv_cache(decoder.kv_cache_config, torch.device("cpu"), d_layout)
     n = heads // max(p_tp, d_tp)
     for name, group in groups.items():
-        block_id = group + 1
-        assert torch.equal(target[name][block_id, -n:], source[name][block_id, -n:])
-        assert not target[name][block_id, :-n].count_nonzero()
+        expected[name][dst_ids[group][0], -n:] = source[name][src_ids[group][0], -n:]
+    assert torch.equal(target.memory.base_tensors[0], expected.memory.base_tensors[0])
 
 
 @pytest.mark.cpu_test

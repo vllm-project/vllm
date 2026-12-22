@@ -3,7 +3,7 @@
 """Attention layer with AiterFlashAttention."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, replace
 from typing import ClassVar
 
 import torch
@@ -1085,16 +1085,6 @@ class AiterFlashAttentionMetadataBuilder(
         return attn_metadata
 
 
-@dataclass(frozen=True, kw_only=True)
-class AiterShuffleAttentionSpec(AttentionSpec):
-    def slice_for_tp_transfer(self, cache: torch.Tensor) -> dict[str, torch.Tensor]:
-        """The shuffle kernel stores a contiguous tile per head in each plane."""
-        return {
-            name: plane.view(cache.size(0), self.num_kv_heads, cache.size(2), -1)
-            for name, plane in zip(("k", "v"), cache.unbind(1), strict=True)
-        }
-
-
 class AiterFlashAttentionBackend(AttentionBackend):
     supported_dtypes: ClassVar[list[torch.dtype]] = [torch.float16, torch.bfloat16]
 
@@ -1172,12 +1162,14 @@ class AiterFlashAttentionBackend(AttentionBackend):
         assert spec.head_size == spec.head_size_v, (
             "Separate K/V head slots require symmetric K/V head sizes."
         )
-        kwargs = {f.name: getattr(spec, f.name) for f in fields(spec) if f.init}
-        kwargs["num_head_slots"] = 2
-        kwargs["state_content_bytes"] = (
-            spec.num_kv_heads * spec.head_size * get_dtype_size(spec.dtype)
+        return replace(
+            spec,
+            num_head_slots=2,
+            kv_heads_per_slot=spec.num_kv_heads,
+            state_content_bytes=spec.num_kv_heads
+            * spec.head_size
+            * get_dtype_size(spec.dtype),
         )
-        return AiterShuffleAttentionSpec(**kwargs)
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:

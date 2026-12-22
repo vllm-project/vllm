@@ -607,6 +607,8 @@ class AttentionSpec(KVCacheSpec):
     """
     state_content_bytes: int | None = None
     """C in bytes when packed; None means dense K/V content."""
+    kv_heads_per_slot: int | None = None
+    """Number of contiguous `[N, C]` head tiles per slot, if independently shardable."""
     kv_head_major_slots: bool = False
     """Whether `num_head_slots` slots are grouped by KV head (`H2ND`: head
     `h`'s K and V slots are adjacent), so every KV head is one contiguous run
@@ -636,10 +638,14 @@ class AttentionSpec(KVCacheSpec):
 
         `cache` is this rank's `[B, H, N, C]` (or head-slot) layer view. Head
         slots (custom `num_head_slots`) are viewed `[B, H, N, slots, C]`: cut
-        by KV head if grouped by it (`kv_head_major_slots`), else not cut,
-        with an `H` of one.
+        by KV head when slots are grouped by head or each slot holds a
+        contiguous tile per head. Opaque slots stay together with `H` of one.
         """
-        if cache.shape[_LAYER_DIM_H] != self.num_kv_heads:
+        if self.kv_heads_per_slot is not None:
+            blocks, slots, states, _ = cache.shape
+            cache = cache.view(blocks, slots, self.kv_heads_per_slot, states, -1)
+            cache = cache.movedim(_LAYER_DIM_H, _LAYER_DIM_C)
+        elif cache.shape[_LAYER_DIM_H] != self.num_kv_heads:
             heads = self.num_kv_heads if self.kv_head_major_slots else 1
             cache = cache.unflatten(_LAYER_DIM_H, (heads, -1))
             cache = cache.movedim(_LAYER_DIM_N, _LAYER_DIM_C)

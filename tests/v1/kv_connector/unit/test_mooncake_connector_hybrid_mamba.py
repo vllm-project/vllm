@@ -632,13 +632,13 @@ def test_mooncake_mamba_checkpoint_cut_d_follows_prefiller(
 @pytest.mark.parametrize("p_tp,d_tp", [(1, 2), (2, 1)])
 @pytest.mark.parametrize("conv_dim", [0, 1], ids=["DS", "SD"])
 def test_gdn_tp_slicing(p_tp, d_tp, conv_dim):
-    """Each decoder gets its own Q, K, V and temporal shards in both directions."""
+    """Reassemble Qwen3.5-4B Q, K, V and temporal states on each decode rank."""
     name = "model.layers.0.linear_attn"
     parts = [
         torch.arange(size * 3, dtype=torch.int16).view(size, 3) + 100 * i
-        for i, size in enumerate((8, 8, 16))
+        for i, size in enumerate((2048, 2048, 4096))
     ]
-    temporal = torch.arange(64, dtype=torch.float32).view(8, 2, 4)
+    temporal = torch.arange(32 * 128 * 128, dtype=torch.float32).view(32, 128, 128)
 
     def register(tp, rank):
         conv = torch.cat([part.chunk(tp)[rank] for part in parts]).movedim(0, conv_dim)
