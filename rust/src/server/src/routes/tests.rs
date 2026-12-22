@@ -2173,7 +2173,9 @@ async fn test_app_with_api_keys(api_keys: Vec<String>) -> (axum::Router, MockEng
     )
     .await;
     let app = build_router(Arc::new(
-        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat).with_api_keys(api_keys),
+        AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+            .with_api_keys(api_keys)
+            .expect("hash configured API keys"),
     ));
     (app, engine_task)
 }
@@ -2191,7 +2193,8 @@ async fn test_app_with_cors_and_keys(
     let app = build_router(Arc::new(
         AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
             .with_cors(cors)
-            .with_api_keys(api_keys),
+            .with_api_keys(api_keys)
+            .expect("hash configured API keys"),
     ));
     (app, engine_task)
 }
@@ -4867,7 +4870,7 @@ async fn version_returns_engine_vllm_version() {
         json,
         json!({
             "version": "test-vllm-version",
-            "rust_frontend_version": vllm_build_info::VERSION,
+            "rust_frontend_version": vllm_build_info::version(),
         })
     );
 }
@@ -14486,11 +14489,10 @@ async fn reset_mm_cache_route_clears_shm_processor_cache() {
     )]
     .into_iter()
     .collect();
-    let replacement = Arc::new(PromptReplacement::repeated(
+    let replacement = Arc::new(PromptReplacement::sequence(
         Modality::Image,
         "<image>",
-        1,
-        2,
+        vec![1; 2],
     ));
     let cached_replacement = Arc::downgrade(&replacement);
     let stored = cache
@@ -17937,6 +17939,7 @@ async fn access_log_lines(
     let app = build_router(Arc::new(
         AppState::new(vec!["test-model".to_string()], chat)
             .with_api_keys(vec!["secret".to_string()])
+            .expect("hash configured API keys")
             .with_access_log(access_log),
     ));
     let capture = AccessLogCapture::default();
