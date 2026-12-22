@@ -827,19 +827,18 @@ class CrossEncoderIOProcessor(ScoringIOProcessor):
                 ),
             )
 
-        chat_params = self.renderer.resolve_chat_params(
-            RawChatParams(
-                chat_template_content_format=chat_template_content_format or "auto",
-                chat_template_kwargs=chat_template_kwargs,
-                default_add_generation_prompt=False,
-            ),
-            template_config=template_config,
-        )
-        chat_template_kwargs = chat_params.chat_template_kwargs
-
-        given_format = chat_params.chat_template_content_format
         content_format: ChatTemplateContentFormat = "string"
         if chat_template is not None:
+            chat_params = self.renderer.resolve_chat_params(
+                RawChatParams(
+                    chat_template_content_format=chat_template_content_format or "auto",
+                    chat_template_kwargs=chat_template_kwargs,
+                    default_add_generation_prompt=False,
+                ),
+                template_config=template_config,
+            )
+            chat_template_kwargs = chat_params.chat_template_kwargs
+            given_format = chat_params.chat_template_content_format
             content_format = (
                 resolve_chat_template_content_format(
                     chat_template,
