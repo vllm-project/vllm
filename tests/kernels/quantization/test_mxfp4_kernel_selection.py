@@ -13,6 +13,7 @@ import torch
 
 import vllm.envs as envs
 from vllm.model_executor.kernels.linear import (
+    AiterGfx942Mxfp4LinearKernel,
     AiterMxfp4LinearKernel,
     EmulationMxfp4LinearKernel,
     FlashInferMxFp4LinearKernel,
@@ -187,6 +188,40 @@ def test_quark_w4a8_cdna_keeps_aiter(monkeypatch):
     with layer_target_spec_scope(QuantSpec(activation=kFp8DynamicTokenSym)):
         scheme = quark.QuarkW4A8_MXFP4_FP8(kFp8StaticTensorSym)
         assert scheme.kernel is None and scheme.use_aiter_kernel
+
+
+@pytest.mark.parametrize(
+    "linear_backend, expected",
+    [
+        ("auto", EmulationMxfp4LinearKernel),
+        ("aiter", AiterGfx942Mxfp4LinearKernel),
+    ],
+)
+def test_gfx942_native_kernel_is_opt_in(monkeypatch, linear_backend, expected):
+    from vllm.model_executor.kernels import linear
+    from vllm.model_executor.kernels.linear.mxfp4 import aiter_gfx942, emulation
+
+    monkeypatch.setattr(current_platform, "_enum", PlatformEnum.ROCM)
+    monkeypatch.setattr(current_platform, "supports_mx", lambda: False)
+    monkeypatch.setattr(linear, "_get_linear_backend", lambda **kw: linear_backend)
+    monkeypatch.setattr(aiter_gfx942, "has_quark", lambda: True)
+    monkeypatch.setattr(emulation, "has_quark", lambda: True)
+    monkeypatch.setitem(
+        sys.modules, "vllm.platforms.rocm", MagicMock(on_rdna4=lambda: False)
+    )
+    monkeypatch.setattr(
+        AiterGfx942Mxfp4LinearKernel, "is_supported", lambda *a: (True, None)
+    )
+    assert type(init_mxfp4_linear_kernel(kMxfp4Dynamic)) is expected
+
+
+def test_gfx942_native_kernel_takes_dynamic_mxfp4_only(monkeypatch):
+    from vllm.model_executor.kernels.linear.mxfp4 import aiter_gfx942
+
+    monkeypatch.setattr(aiter_gfx942, "has_quark", lambda: True)
+    for key, supported in ((kMxfp4Dynamic, True), (None, False)):
+        config = MxFp4LinearLayerConfig(activation_quant_key=key)
+        assert AiterGfx942Mxfp4LinearKernel.can_implement(config)[0] is supported
 
 
 def test_flydsl_converts_implicit_mxfp4_activations_only():
@@ -400,6 +435,45 @@ def test_emulation_kernel_opt_out_dequantizes_per_invocation(monkeypatch):
     assert kernel.quant_dequant_func.call_count == 2
     assert layer.weight.dtype == torch.uint8
     assert layer.weight_scale is not None
+
+
+@pytest.mark.parametrize("dequant_at_load", [False, True])
+def test_gfx942_native_kernel_leaves_other_shapes_to_emulation(
+    monkeypatch, dequant_at_load
+):
+    """VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD still applies to them."""
+    from vllm.model_executor.kernels.linear.mxfp4 import aiter_gfx942, emulation
+
+    monkeypatch.setattr(aiter_gfx942, "has_quark", lambda: True)
+    monkeypatch.setattr(emulation, "has_quark", lambda: True)
+    monkeypatch.setattr(
+        AiterGfx942Mxfp4LinearKernel, "is_supported", lambda *a: (True, None)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.ops.asm.gemm_a16w4_mxfp4",
+        MagicMock(gemm_a16w4_mxfp4_supports=lambda n, k: False),
+    )
+    config = MxFp4LinearLayerConfig(activation_quant_key=kMxfp4Dynamic)
+    native = AiterGfx942Mxfp4LinearKernel(config)
+    native.fallback.quant_dequant_func = lambda x: x * 0.5
+    layer = _make_emulation_layer()
+    dequantized = torch.tensor([[1.0, 2.0], [3.0, 4.0]], dtype=torch.bfloat16)
+    x = torch.tensor([[2.0, 4.0]], dtype=torch.bfloat16)
+
+    with (
+        patch.object(envs, "VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD", dequant_at_load),
+        patch.object(emulation, "dequant_mxfp4", return_value=dequantized) as dequant,
+    ):
+        native.process_weights_after_loading(layer)
+        assert dequant.call_count == int(dequant_at_load)
+        outputs = [native.apply_weights(layer, x) for _ in range(2)]
+
+    assert dequant.call_count == (1 if dequant_at_load else 2)
+    assert layer.weight.dtype == (torch.bfloat16 if dequant_at_load else torch.uint8)
+    expected = torch.nn.functional.linear(x * 0.5, dequantized)
+    for output in outputs:
+        assert torch.equal(output, expected)
 
 
 def test_aiter_kernel_is_supported_requires_native_mx_support():
