@@ -141,7 +141,6 @@ class KimiK3ForConditionalGeneration(
         self.make_empty_intermediate_tensors = (  # type: ignore[method-assign]
             self.language_model.make_empty_intermediate_tensors
         )
-        self.media_placeholder: int = self.config.media_placeholder_token_id
 
     def _maybe_ignore_quant_config(
         self, quant_config: QuantizationConfig | None
@@ -230,11 +229,6 @@ class KimiK3ForConditionalGeneration(
 
     def get_model_state_cls(self) -> type:
         return self.language_model.get_model_state_cls()
-
-    def get_seqlen_agnostic_capture_inputs(self, batch_size: int):
-        return self.language_model.mamba_cache.get_seqlen_agnostic_capture_inputs(
-            batch_size
-        )
 
     @classmethod
     def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):

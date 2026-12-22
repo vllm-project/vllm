@@ -105,6 +105,8 @@ denial of service:
 
 The request-wide media download and decode limits cover the entire batch in
 online pooling, scoring, reranking, embedding, and batched chat requests.
+When a synchronous HTTP media fetch follows a redirect, it closes the
+intermediate response without reading its body.
 
 Per-modality compressed file size limits can also be configured via
 `--media-io-kwargs` (e.g. `{"image": {"max_filesize_mb": 256}}` — default `256`
@@ -127,6 +129,10 @@ lookup.
   and log-Mel feature extraction. After decoding, it also counts waveform
   copies using each clip's sample count. The configured multimodal item limit
   applies to waveforms and `audio_embeds`.
+- Qwen2-Audio and Qwen3-ASR estimate feature extraction memory for the entire
+  prompt, including cached audio. The estimate accounts for padding and
+  truncation settings. By default, Qwen2-Audio pads the batch to the configured
+  maximum length, while Qwen3-ASR pads each clip independently.
 - Nano Nemotron VL estimates host-side image preprocessing. The CPU resize
   path accounts for resized tiles, resize temporaries, and concatenation. It
   includes the largest full-resolution float32 source buffer when CPU
@@ -244,6 +250,13 @@ The following endpoints **do not require authentication** even when `--api-key` 
 - `/classify` - Classification API
 - `/score` - Scoring API (non-`/v1` variant)
 - `/rerank` - Reranking API (non-`/v1` variant)
+
+**LoRA adapter endpoints (only when `--enable-lora` is set and `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`):**
+
+These SageMaker-compatible routes call the same handlers as the protected `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints, but `--api-key` does not cover them:
+
+- `POST /adapters` - Load a LoRA adapter (can alter model behavior)
+- `DELETE /adapters/{adapter_name}` - Unload a LoRA adapter
 
 **Operational control endpoints (only when `"generate"` task is supported):**
 
@@ -447,7 +460,7 @@ To disable the Python code interpreter specifically, omit `code_interpreter` fro
 
 vLLM supports dynamically loading and unloading LoRA adapters at runtime via the `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` API endpoints. This functionality is **not enabled by default** — it requires both `--enable-lora` and the environment variable `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True` to be set.
 
-**Warning:** Dynamic LoRA loading is not a secure operation and should not be enabled in deployments exposed to untrusted clients. If you must enable dynamic LoRA loading, restrict access to the `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints to trusted administrators only, using a reverse proxy or network-level access controls. Do not expose these endpoints to end users. For details on configuring LoRA adapters, see the [LoRA Adapters documentation](../features/lora.md).
+**Warning:** Dynamic LoRA loading is not a secure operation and should not be enabled in deployments exposed to untrusted clients. If you must enable dynamic LoRA loading, restrict access to the `/v1/load_lora_adapter` and `/v1/unload_lora_adapter` endpoints, and to their SageMaker-compatible `/adapters` routes, to trusted administrators only, using a reverse proxy or network-level access controls. Do not expose these endpoints to end users. For details on configuring LoRA adapters, see the [LoRA Adapters documentation](../features/lora.md).
 
 ## Endpoint Plugins
 
@@ -461,10 +474,11 @@ vLLM supports loading out-of-tree HTTP routes via the `vllm.endpoint_plugins` en
 2. **Audit routes before deploying.** A plugin's `attach_router` can add routes under any path, including ones that duplicate existing `/v1/*` paths. There is currently no route conflict enforcement (tracked as a follow-up to RFC [#46565](https://github.com/vllm-project/vllm/issues/46565)), so a malicious or buggy plugin can **shadow a core route** and silently replace its behavior. Prefer plugins that namespace their routes under a distinct prefix (e.g. `/plugins/<plugin-name>/...`) instead of reusing `/v1/...` and review `app.routes` after startup if you need certainty about what is actually being served.
 3. **Treat plugin routes like any other unauthenticated by default surface.** `--api-key` only protects the `/v1`, `/v2`, `/inference`, and `/cohere` path prefixes (see [API Key Authentication Limitations](#api-key-authentication-limitations)). A plugin route outside those prefixes is unauthenticated unless the plugin implements its own authentication. Deploy behind a reverse proxy that allowlists only the plugin routes you intend to expose externally.
 4. **Remember the `vllm.general_plugins` pairing.** A plugin that also needs new engine side behavior ships that half separately via `vllm.general_plugins` which loads in every worker process under the default (load all unless restricted) posture. Allowlisting the endpoint plugin does not by itself restrict its paired engine side plugin. Need to review both.
+5. **Authenticate plugin routes that request shutdown.** `--api-key` does not cover plugin routes such as `/plugins/<plugin-name>/...`. `state.request_shutdown()` requests process-local shutdown, so a plugin that calls it from a route handler must authenticate that route; otherwise any client that reaches the port can stop the server.
 
 ## gRPC Interface
 
-vLLM provides optional gRPC `Inference`, `Control`, `KvEvents`, and `Render` services on a separate TCP port, enabled via the `--grpc-port` flag. When not specified, no gRPC server is started. The gRPC listener binds to the same host address as the HTTP server.
+vLLM provides optional gRPC `Inference`, `Control`, and `KvEvents` services on a separate TCP port, enabled via the `--grpc-port` flag. When not specified, no gRPC server is started. The gRPC listener binds to the same host address as the HTTP server.
 
 **Warning:** The gRPC interface is **insecure by default** — it does not implement authentication, authorization, or encryption. It should be considered a private, internal interface intended for use only between co-located services within a trusted network. Do not expose the gRPC port to the public internet or untrusted clients. If you enable the gRPC interface, protect it via network-level access controls such as firewall rules, network segmentation, or deployment on an isolated private network.
 
@@ -473,7 +487,7 @@ vLLM provides optional gRPC `Inference`, `Control`, `KvEvents`, and `Render` ser
 An attacker who can reach the gRPC port can:
 
 1. **Run arbitrary inference** via the `Generate` and `GenerateStream` RPCs without any credentials
-2. **Mutate engine state** by pausing generation, sleeping the engine, or initiating configured RL weight updates through the `Control` service
+2. **Mutate engine state** by pausing generation, sleeping the engine, resetting the prefix cache, starting the profiler when one is configured, or initiating configured RL weight updates through the `Control` service. Unlike the HTTP `/reset_prefix_cache` route, `ResetPrefixCache` does not require `VLLM_SERVER_DEV_MODE`
 3. **Consume GPU and compute resources** by submitting unbounded generation requests
 4. **Stop a managed engine** through `Control.Shutdown`, or cause denial of service by exploiting bugs in the gRPC interface.
 5. **Read other users' prompt and output tokens** through `KvEvents.SubscribeKvEvents` when KV cache events are enabled, because the events carry the token IDs of every cached block
