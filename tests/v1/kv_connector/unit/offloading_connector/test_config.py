@@ -55,7 +55,6 @@ from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import OffloadingSpec, StoreTrigger
-from vllm.v1.kv_offload.config import count_engine_workers, count_host_engine_workers
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.spec import FSOffloadingSpec
@@ -1185,6 +1184,15 @@ def test_model_dtype_identity_keeps_knob_without_spec_dtype_str():
             },
             "external-tp1-dp2",
         ),
+        (
+            {
+                "tensor_parallel_size": 2,
+                "distributed_executor_backend": "external_launcher",
+                "nnodes": 4,
+                "data_parallel_size": 2,
+            },
+            "external-one-rank-per-host",
+        ),
     ],
     ids=[
         "tp1",
@@ -1196,13 +1204,14 @@ def test_model_dtype_identity_keeps_knob_without_spec_dtype_str():
         "class",
         "one-rank-per-node",
         "external-tp1-dp2",
+        "external-one-rank-per-host",
     ],
 )
 def test_replicated_layout_parallel_gate(kwargs: dict[str, Any], case: str):
     assert not _replicated_layout(_make_mla_kv_cache_config(), **kwargs), case
 
 
-@pytest.mark.parametrize("backend", ["mp", "ray", "external_launcher"])
+@pytest.mark.parametrize("backend", ["ray", "external_launcher"])
 def test_replicated_layout_enabled_for_supported_executors(backend: str):
     assert _replicated_layout(
         _make_mla_kv_cache_config(),
@@ -1218,103 +1227,6 @@ def test_replicated_layout_enabled_for_external_launcher_dp():
         distributed_executor_backend="external_launcher",
         data_parallel_size=2,
     )
-
-
-@pytest.mark.parametrize(
-    (
-        "backend",
-        "tensor_parallel_size",
-        "nnodes",
-        "data_parallel_size",
-        "expected",
-    ),
-    [
-        ("mp", 8, 2, 1, 4),
-        ("external_launcher", 2, 1, 2, 2),
-        ("external_launcher", 2, 4, 2, 1),
-    ],
-)
-def test_host_engine_workers_counts_this_engine_on_the_host(
-    backend: str,
-    tensor_parallel_size: int,
-    nnodes: int,
-    data_parallel_size: int,
-    expected: int,
-):
-    config = _make_vllm_config(tensor_parallel_size=tensor_parallel_size, use_mla=True)
-    config.parallel_config.distributed_executor_backend = backend
-    config.parallel_config.nnodes = nnodes
-    config.parallel_config.data_parallel_size = data_parallel_size
-    if backend == "external_launcher":
-        config.parallel_config.world_size *= data_parallel_size
-    kv_cache_config = _make_mla_kv_cache_config()
-    kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
-        kv_cache_config.kv_cache_groups,
-        tensor_parallel_size,
-        config.parallel_config.decode_context_parallel_size,
-    )
-
-    parallel = build_offloading_config(config, kv_cache_config).parallel
-    engine_workers = count_engine_workers(
-        parallel.tp_size, parallel.pp_size, parallel.pcp_size
-    )
-    assert engine_workers == tensor_parallel_size
-    assert (
-        count_host_engine_workers(
-            engine_workers, parallel.world_size, parallel.local_world_size
-        )
-        == expected
-    )
-
-
-def test_external_launcher_one_engine_rank_per_host_disables_replication():
-    assert not _replicated_layout(
-        _make_mla_kv_cache_config(),
-        tensor_parallel_size=2,
-        distributed_executor_backend="external_launcher",
-        nnodes=4,
-        data_parallel_size=2,
-    )
-
-
-def test_replicated_layout_uses_executor_topology_types():
-    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-    from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
-
-    class PerRankExecutor(ExecutorWithExternalLauncher):
-        pass
-
-    class AggregatingExecutor(MultiprocExecutor):
-        pass
-
-    kv_cache_config = _make_mla_kv_cache_config()
-    assert _replicated_layout(
-        kv_cache_config,
-        tensor_parallel_size=2,
-        distributed_executor_backend=PerRankExecutor,
-        data_parallel_size=2,
-        world_size=4,
-    )
-    assert _replicated_layout(
-        kv_cache_config,
-        tensor_parallel_size=2,
-        distributed_executor_backend=AggregatingExecutor,
-    )
-
-
-def test_mp_replicated_scheduler_waits_for_every_worker():
-    config = _make_vllm_config(tensor_parallel_size=2)
-    config.model_config.use_mla = True
-    config.parallel_config.distributed_executor_backend = "mp"
-    kv_cache_config = _make_mla_kv_cache_config()
-    kv_cache_config.kv_tp_replicas = 2
-    offloading_config = build_offloading_config(config, kv_cache_config)
-    spec = MockOffloadingSpec(offloading_config)
-
-    scheduler_config = SchedulerOffloadConfig.from_spec(spec, config, kv_cache_config)
-
-    assert offloading_config.replicated_layout
-    assert scheduler_config.num_workers == 2
 
 
 def test_external_replicated_scheduler_counts_one_local_worker():

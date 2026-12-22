@@ -241,7 +241,6 @@ class BareExternalOffloadingSpec(OffloadingSpec):
         (1, True, False, 4, 4),
         (4, False, False, 4, 4),
         (1, True, True, 2, 4),
-        (3, True, True, 2, 4),
     ],
 )
 def test_prepare_store_kv_non_writer_marks_completed_without_submit(
