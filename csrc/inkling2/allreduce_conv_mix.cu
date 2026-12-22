@@ -556,7 +556,7 @@ __global__ void __launch_bounds__(TokenThreads / C, 1)
       unpackBf16(cachedRaw[k], taps[k]);
     }
   }
-  if (valid) {
+  if (slot >= p.blockSize) {
     storeBf16(p.cache + (slot / p.blockSize) * p.cacheBlockStride +
                   (slot % p.blockSize) * p.cacheSlotStride + cacheCol,
               cur);

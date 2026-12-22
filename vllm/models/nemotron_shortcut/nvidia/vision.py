@@ -13,7 +13,7 @@ import itertools
 import math
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from fractions import Fraction
-from functools import cache, cached_property, partial
+from functools import cache, cached_property, lru_cache, partial
 from typing import Any, cast
 
 import cv2
@@ -33,6 +33,8 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MultiModalEmbeddings,
+    SupportsEagle3,
+    SupportsLoRA,
     SupportsMultiModal,
     SupportsMultiModalPruning,
     SupportsPP,
@@ -58,7 +60,6 @@ from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import (
     ImageSize,
     MultiModalDataItems,
-    MultiModalDataParser,
     VideoProcessorItems,
 )
 from vllm.multimodal.processing import (
@@ -565,6 +566,39 @@ def video_prompt_token_ids(
     return token_ids
 
 
+@lru_cache(maxsize=8)
+def _markers_are_added_tokens(processor: ProcessorMixin) -> bool:
+    """Whether the image markers are added tokens with the processor's IDs.
+
+    The tokenizer splits added tokens out before its model runs, so a marker
+    always encodes as its own ID, whatever its neighbors."""
+    added = processor.tokenizer.get_added_vocab()
+    return all(
+        added.get(token) == token_id
+        for token, token_id in (
+            (processor.image_token, processor.image_token_id),
+            (processor.image_break_token, processor.image_break_token_id),
+            (processor.image_end_token, processor.image_end_token_id),
+        )
+    )
+
+
+def image_grid_token_ids(
+    processor: ProcessorMixin, height: int, width: int
+) -> list[int]:
+    """Token IDs of `processor.replace_image_token` for one image, without
+    building and tokenizing its text: one image token per merged patch, an
+    image break after each row, and an image end in place of the last break."""
+    if not _markers_are_added_tokens(processor):
+        text = processor.replace_image_token({"image_sizes": [(height, width)]}, 0)
+        return processor.tokenizer.encode(text, add_special_tokens=False)
+    multiple = processor.patch_size * processor.spatial_merge_size
+    row = [processor.image_token_id] * (width // multiple)
+    tokens = (row + [processor.image_break_token_id]) * (height // multiple)
+    tokens[-1] = processor.image_end_token_id
+    return tokens
+
+
 def profile_video_num_frames(
     seq_len: int,
     video_tokens: Callable[[int], int],
@@ -589,40 +623,7 @@ def profile_video_num_frames(
     return max(1, tubelets) * temporal_patch_size
 
 
-class _TimedVideoProcessorItems(VideoProcessorItems):
-    """Video items whose processor-cache key includes the loader metadata.
-
-    For every T the prompt carries each frame's time, which comes from the
-    metadata (`fps`, `frames_indices`). The base class adds the metadata
-    to the key only for `MediaWithBytes` items, so two raw-frame inputs with
-    the same frames and a different fps would share cached timestamps.
-    """
-
-    def get_item_for_hash(self, index: int) -> object:
-        item = super().get_item_for_hash(index)
-        if isinstance(item, tuple) or not isinstance(self.metadata, list):
-            return item
-        metadata = self.metadata[index]
-        return item if metadata is None else (item, metadata)
-
-
-class _NemotronShortcutTimedVideoDataParser(MultiModalDataParser):
-    """Data parser whose video items use `_TimedVideoProcessorItems`."""
-
-    def _parse_video_data(self, data):
-        items = super()._parse_video_data(data)
-        if type(items) is VideoProcessorItems:
-            items = _TimedVideoProcessorItems(items.data, metadata=items.metadata)
-        return items
-
-
 class NemotronShortcutProcessingInfo(BaseProcessingInfo):
-    def get_data_parser(self) -> MultiModalDataParser:
-        return _NemotronShortcutTimedVideoDataParser(
-            expected_hidden_size=self._get_expected_hidden_size(),
-            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
-        )
-
     def get_hf_config(self) -> PreTrainedConfig:
         return self.ctx.get_hf_config()
 
@@ -847,14 +848,6 @@ class NemotronShortcutDummyInputsBuilder(Mistral3DummyInputsBuilder):
 
 
 class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
-    def _apply_prompt_updates_via_text(
-        self, token_ids, mm_prompt_updates, *, encode_segments_separately=False
-    ):
-        # Keep BPE merges across chat text from changing the video header.
-        return super()._apply_prompt_updates_via_text(
-            token_ids, mm_prompt_updates, encode_segments_separately=True
-        )
-
     def _get_cache_missing_items(self, cache, mm_data_items, mm_hashes):
         """Keep the loader metadata of the videos that miss the processor cache.
 
@@ -1012,11 +1005,7 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
             pixels = out_mm_kwargs["image"][item_idx]["pixel_values"].data
             assert isinstance(pixels, torch.Tensor)
             height, width = pixels.shape[-2:]
-            image_tokens = processor.replace_image_token(
-                {"image_sizes": [(height, width)]},
-                0,
-            )
-            tokens = processor.tokenizer.encode(image_tokens, add_special_tokens=False)
+            tokens = image_grid_token_ids(processor, height, width)
             return PromptUpdateDetails.select_token_id(tokens, processor.image_token_id)
 
         temporal_patch_size = cast(
@@ -1046,10 +1035,7 @@ class NemotronShortcutMultiModalProcessor(Mistral3MultiModalProcessor):
                 assert isinstance(pixels, torch.Tensor)
                 height, width = pixels.shape[-2:]
                 # A tubelet embeds as one frame's patch grid.
-                image_tokens = processor.replace_image_token(
-                    {"image_sizes": [(height, width)]}, 0
-                )
-                tubelet_tokens.append(encode(image_tokens))
+                tubelet_tokens.append(image_grid_token_ids(processor, height, width))
             tokens = video_prompt_token_ids(
                 encode, timestamps.tolist(), temporal_patch_size, tubelet_tokens
             )
@@ -1183,8 +1169,13 @@ class NemotronShortcutForConditionalGeneration(
     SupportsMultiModal,
     SupportsMultiModalPruning,
     SupportsPP,
+    SupportsLoRA,
     IsHybrid,
+    SupportsEagle3,
 ):
+    is_non_gated_moe = True
+    # Adapters apply to the language model only.
+    lora_skip_prefixes = ["mtp.", "vision_tower.", "multi_modal_projector."]
     packed_modules_mapping = {
         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -1355,7 +1346,7 @@ class NemotronShortcutForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.language_model(
             input_ids,
             positions,
