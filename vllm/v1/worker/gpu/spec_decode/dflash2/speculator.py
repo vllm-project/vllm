@@ -294,7 +294,8 @@ class DFlash2Speculator(DFlashSpeculator):
             candidate_ids, unary_logits, hidden_states, anchor_token_ids
         )
         tp_group = get_tp_group()
-        # Rank-local rounding can break a near tie differently on each rank.
+        # Average to resolve rank-local near ties without scaling draft logits.
         if tp_group.world_size > 1:
             scores = tp_group.all_reduce(scores)
+            scores.div_(tp_group.world_size)
         return scores

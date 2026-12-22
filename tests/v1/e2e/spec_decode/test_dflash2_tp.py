@@ -60,10 +60,10 @@ class DFlash2TPWorker(Worker):
 
 @pytest.mark.parametrize("method", ["greedy", "probabilistic"])
 @multi_gpu_test(num_gpus=2)
-def test_dflash2_tp_samples_from_reduced_scores(
+def test_dflash2_tp_samples_from_mean_scores(
     tmp_path, vllm_runner, method, monkeypatch
 ):
-    """DFlash2 must walk and verify the same reduced scores on every TP rank."""
+    """DFlash2 must sample and verify the same mean scores on every TP rank."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
     target, draft = tmp_path / "target", tmp_path / "draft"
     config = Qwen3Config(
@@ -132,4 +132,4 @@ def test_dflash2_tp_samples_from_reduced_scores(
         assert draft == [11, 11]
         if method == "probabilistic":
             # Following 11 doubles both corrections in the second row.
-            assert logits == [[40, 48], [48, 64]]
+            assert logits == [[20, 24], [24, 32]]
