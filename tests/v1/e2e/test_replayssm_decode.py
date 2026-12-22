@@ -804,3 +804,40 @@ def test_flashinfer_replayssm_mtp_preemption_and_boundary_reuse(vllm_runner):
         name_0="baseline_fresh_accepted_history",
         name_1="replayssm_cached_accepted_history",
     )
+
+
+@large_gpu_mark(min_gb=40)
+def test_replayssm_prefix_cache_prefill_overlaps_spec_decode(vllm_runner):
+    """A decode leaves less than one Mamba block for the next prompt."""
+    block_size = 2048
+    with vllm_runner(
+        "Qwen/Qwen3.5-9B",
+        language_model_only=True,
+        max_model_len=4096,
+        max_num_seqs=2,
+        block_size=block_size,
+        max_num_batched_tokens=block_size,
+        enable_chunked_prefill=True,
+        enable_prefix_caching=True,
+        use_replayssm=True,
+        mamba_backend="triton",
+        gdn_prefill_backend="triton",
+        speculative_config={"method": "ngram", "num_speculative_tokens": 3},
+        enforce_eager=True,
+        disable_log_stats=False,
+    ) as runner:
+        llm = runner.get_llm()
+        prompts = [{"prompt_token_ids": [i] * (block_size + 32)} for i in (1000, 2000)]
+        first, second = llm.generate(
+            prompts,
+            SamplingParams(temperature=0, max_tokens=32, ignore_eos=True),
+        )
+        assert _metric_counts(llm)["vllm:spec_decode_num_accepted_tokens"] > 0
+        assert first.metrics is not None and second.metrics is not None
+        assert 0 < second.metrics.first_token_ts < first.metrics.last_token_ts
+
+        # The split prefill must still publish a reusable boundary state.
+        (replay,) = llm.generate(
+            prompts[1], SamplingParams(temperature=0, max_tokens=1)
+        )
+        assert replay.num_cached_tokens == block_size
