@@ -38,6 +38,8 @@ MNK_FACTORS = [
     (512, 8192, 4096),
     (512, 16384, 128),
     (512, 24576, 128),
+    (1024, 4096, 1024),
+    (2001, 24576, 512),
 ]
 
 # Shapes with N or K not divisible by 16.  These exercise the padding path

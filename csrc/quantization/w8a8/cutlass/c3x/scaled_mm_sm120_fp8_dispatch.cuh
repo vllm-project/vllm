@@ -2,6 +2,7 @@
 
 #include <torch/headeronly/util/shim_utils.h>
 
+#include "core/utils.hpp"
 #include "scaled_mm.cuh"
 #include "cutlass_gemm_caller.cuh"
 
@@ -91,6 +92,20 @@ struct sm120_fp8_config_default {
 
 template <typename InType, typename OutType,
           template <typename, typename, typename> typename Epilogue>
+struct sm120_fp8_config_large {
+  static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
+  // A 256x128 tile loads A/B half as often per output element as 128x128.
+  using KernelSchedule = cutlass::gemm::KernelTmaWarpSpecializedCooperative;
+  using EpilogueSchedule = cutlass::epilogue::collective::EpilogueScheduleAuto;
+  using TileShape = Shape<_256, _128, _64>;
+  using ClusterShape = Shape<_1, _1, _1>;
+  using Cutlass3xGemm =
+      cutlass_3x_gemm_sm120<InType, OutType, Epilogue, TileShape, ClusterShape,
+                            KernelSchedule, EpilogueSchedule>;
+};
+
+template <typename InType, typename OutType,
+          template <typename, typename, typename> typename Epilogue>
 struct sm120_fp8_config_M64 {
   static_assert(std::is_same<InType, cutlass::float_e4m3_t>());
   // SM120 Cooperative kernel requires Tile M >= 128.
@@ -151,6 +166,7 @@ inline void cutlass_gemm_sm120_fp8_dispatch(torch::stable::Tensor& out,
                   torch::headeronly::ScalarType::Float8_e4m3fn);
 
   int M = a.size(0);
+  int N = b.size(1);
 
   if (M <= 16) {
     using Cutlass3xGemmM16 =
@@ -169,6 +185,21 @@ inline void cutlass_gemm_sm120_fp8_dispatch(torch::stable::Tensor& out,
     using Cutlass3xGemmM64 =
         typename sm120_fp8_config_M64<InType, OutType, Epilogue>::Cutlass3xGemm;
     return cutlass_gemm_caller<Cutlass3xGemmM64>(
+        out, a, b, std::forward<EpilogueArgs>(args)...);
+  }
+
+  // A 256-row tile halves the tile count but doubles the work per tile, so it
+  // only pays off when it also nearly halves the number of waves over the SMs.
+  int sms;
+  cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, a.get_device());
+  int n_tiles = div_ceil(N, 128);
+  int waves_128 = div_ceil(div_ceil(M, 128) * n_tiles, sms);
+  int waves_256 = div_ceil(div_ceil(M, 256) * n_tiles, sms);
+  if (11 * waves_256 < 6 * waves_128) {
+    using Cutlass3xGemmLarge =
+        typename sm120_fp8_config_large<InType, OutType,
+                                        Epilogue>::Cutlass3xGemm;
+    return cutlass_gemm_caller<Cutlass3xGemmLarge>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }
 
