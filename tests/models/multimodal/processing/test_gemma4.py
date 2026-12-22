@@ -17,8 +17,10 @@ from vllm.model_executor.layers.fusion.mm_input_norm import (
     build_mm_input_norm,
 )
 from vllm.model_executor.model_loader import get_model_cls
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.gemma3n_mm import (
     Gemma3nForConditionalGeneration,
+    Gemma3nMultimodalEmbedder,
     batch_audio_features,
 )
 from vllm.model_executor.models.gemma4_mm import (
@@ -781,32 +783,42 @@ def test_encoder_cudagraph_config_respects_max_soft_tokens(mm_processor_kwargs):
     assert config.capture_axes == ((70, 140, 280, 560),)
 
 
-def test_gemma3n_embeds_hard_tokens_with_their_embedder():
+def test_gemma3n_embeds_hard_tokens_with_their_embedder(dist_init):
     """Tokens in the vision and audio vocabularies, such as <end_of_image>, are
     embedded by embed_vision / embed_audio as in Transformers; other tokens
-    keep their text embedding."""
+    keep their text embedding. The embeddings follow a weight update."""
+    device = current_platform.device_type
+    text_config = SimpleNamespace(hidden_size=6)
 
-    class FakeEmbedder(torch.nn.Module):
-        def __init__(self, vocab_offset: int, value: float):
-            super().__init__()
-            self.vocab_offset, self.vocab_size, self.value = vocab_offset, 4, value
-
-        def forward(self, input_ids):
-            local = (input_ids - self.vocab_offset).float().unsqueeze(-1)
-            return (local + self.value).expand(*input_ids.shape, 2)
+    def build_embedder(vocab_offset: int) -> Gemma3nMultimodalEmbedder:
+        config = SimpleNamespace(
+            hidden_size=8, rms_norm_eps=1e-6, vocab_offset=vocab_offset, vocab_size=4
+        )
+        return Gemma3nMultimodalEmbedder(config, text_config)
 
     model = object.__new__(Gemma3nForConditionalGeneration)
     torch.nn.Module.__init__(model)
-    model.embed_vision = FakeEmbedder(vocab_offset=100, value=10.0)
-    model.embed_audio = FakeEmbedder(vocab_offset=104, value=20.0)
+    with torch.device(device):
+        model.embed_vision = build_embedder(vocab_offset=100)
+        model.embed_audio = build_embedder(vocab_offset=104)
 
-    input_ids = torch.tensor([1, 100, 103, 104, 107, 108])
-    output = model._embed_text_input_ids(
-        input_ids, lambda ids: torch.zeros(len(ids), 2), is_multimodal=None
-    )
+    # The first round is the initial load, the second a weight update; both end
+    # in finalize_model_weights.
+    for _ in range(2):
+        for param in model.parameters():
+            torch.nn.init.normal_(param)
+        finalize_model_weights(model)
 
-    expected = torch.tensor([0.0, 10.0, 13.0, 20.0, 23.0, 0.0])
-    torch.testing.assert_close(output, expected.unsqueeze(-1).expand(-1, 2))
+        output = model._embed_text_input_ids(
+            torch.tensor([1, 100, 103, 104, 107, 108], device=device),
+            lambda ids: torch.zeros(len(ids), 6, device=device),
+            is_multimodal=None,
+        )
+        with torch.no_grad():
+            vision = model.embed_vision(torch.tensor([100, 103], device=device))
+            audio = model.embed_audio(torch.tensor([104, 107], device=device))
+        text = torch.zeros(1, 6, device=device)
+        torch.testing.assert_close(output, torch.cat([text, vision, audio, text]))
 
 
 @pytest.mark.parametrize(

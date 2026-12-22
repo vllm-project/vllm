@@ -31,6 +31,7 @@ from vllm.model_executor.models.gemma3n_audio_utils import (
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.whisper import ISO639_1_SUPPORTED_LANGS
+from vllm.model_executor.utils import refill_derived
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -527,6 +528,19 @@ class Gemma3nMultimodalEmbedder(nn.Module):
             eps=self.eps,
             has_weight=False,
         )
+        self.hard_embeds: torch.Tensor
+
+    @torch.no_grad()
+    def process_weights_after_loading(self) -> None:
+        # The embedding of every token id in this modality's vocabulary. It
+        # depends only on the weights, so it is built when they are loaded or
+        # updated rather than on every step.
+        hard_ids = torch.arange(
+            self.vocab_offset,
+            self.vocab_offset + self.vocab_size,
+            device=self.embedding.weight.device,
+        )
+        refill_derived(self, "hard_embeds", self(input_ids=hard_ids))
 
     def forward(
         self,
@@ -812,10 +826,10 @@ class Gemma3nForConditionalGeneration(
             if isinstance(embedder, StageMissingLayer):
                 continue
             offset, size = embedder.vocab_offset, embedder.vocab_size
-            hard_ids = torch.arange(offset, offset + size, device=input_ids.device)
-            table = embedder(input_ids=hard_ids).to(inputs_embeds.dtype)
             is_hard = (input_ids >= offset) & (input_ids < offset + size)
-            hard_embeds = table[(input_ids - offset).clamp(0, size - 1)]
+            hard_embeds = embedder.hard_embeds[
+                (input_ids - offset).clamp(0, size - 1)
+            ].to(inputs_embeds.dtype)
             inputs_embeds = torch.where(
                 is_hard.unsqueeze(-1), hard_embeds, inputs_embeds
             )
