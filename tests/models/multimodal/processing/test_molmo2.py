@@ -3,6 +3,7 @@
 
 from copy import deepcopy
 from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
 import numpy as np
@@ -16,6 +17,7 @@ from vllm.config.multimodal import MultiModalDummyOptions, VideoDummyOptions
 from vllm.exceptions import VLLMValidationError
 from vllm.model_executor.models.molmo2 import (
     Molmo2DummyInputsBuilder,
+    Molmo2ForConditionalGeneration,
     Molmo2VisionBackbone,
     build_flat_image_bool_length,
 )
@@ -384,3 +386,106 @@ def test_video_placeholders_follow_processor_sampling(
             num_video_tokens.sum()
         )
         assert processed["prompt_token_ids"] == expected_ids
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_embed_multimodal_adds_patch_features_to_token_embeddings(
+    modality: str,
+) -> None:
+    """Molmo2 adds vision patch features onto the learned patch token embedding."""
+
+    class _StubLanguageModel(torch.nn.Module):
+        def __init__(self, embed: torch.nn.Embedding) -> None:
+            super().__init__()
+            self.embed = embed
+
+        def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+            return self.embed(input_ids)
+
+        def forward(self, *args: object, **kwargs: object) -> torch.Tensor:
+            raise NotImplementedError
+
+    class _StubVisionBackbone(torch.nn.Module):
+        def __init__(self, features: torch.Tensor) -> None:
+            super().__init__()
+            self.features = features
+
+        def forward(
+            self, images: torch.Tensor, token_pooling: torch.Tensor
+        ) -> torch.Tensor:
+            return self.features
+
+    img_patch_id = 1
+    embed = torch.nn.Embedding(4, 3)
+    with torch.no_grad():
+        embed.weight.copy_(
+            torch.tensor(
+                [
+                    [1.0, 2.0, 3.0],
+                    [0.5, -1.5, 2.5],
+                    [4.0, 5.0, 6.0],
+                    [7.0, 8.0, 9.0],
+                ]
+            )
+        )
+    orig_weight = embed.weight.detach().clone()
+
+    patch_features = torch.tensor(
+        [
+            [10.0, 20.0, 30.0],
+            [-1.0, -2.0, -3.0],
+            [0.25, 0.5, 0.75],
+        ]
+    )
+
+    model: Molmo2ForConditionalGeneration = object.__new__(
+        cast(Any, Molmo2ForConditionalGeneration)
+    )
+    torch.nn.Module.__init__(model)
+    model.img_patch_id = img_patch_id
+    model.model = _StubLanguageModel(embed)
+    model.vision_backbone = _StubVisionBackbone(patch_features)
+
+    tokens_list = [
+        torch.tensor([0, img_patch_id, 2, img_patch_id], dtype=torch.long),
+        torch.tensor([0, img_patch_id, 3], dtype=torch.long),
+    ]
+    all_tokens = torch.cat(tokens_list, dim=0)
+    num_tokens = torch.tensor([len(t) for t in tokens_list], dtype=torch.long)
+    num_pooled_patches = torch.tensor([2, 1], dtype=torch.long)
+    num_patches = torch.tensor([2, 1], dtype=torch.long)
+    token_pooling = torch.zeros((3, 1), dtype=torch.int32)
+    pixels = torch.zeros((2, 1, 1))
+
+    if modality == "image":
+        kwargs: dict[str, object] = {
+            "pixel_values": pixels,
+            "image_token_pooling": token_pooling,
+            "image_num_pooled_patches": num_pooled_patches,
+            "image_num_patches": num_patches,
+            "image_tokens": all_tokens,
+            "num_image_tokens": num_tokens,
+        }
+    else:
+        kwargs = {
+            "pixel_values_videos": pixels,
+            "video_token_pooling": token_pooling,
+            "video_num_pooled_patches": num_pooled_patches,
+            "video_num_patches": num_patches,
+            "video_tokens": all_tokens,
+            "num_video_tokens": num_tokens,
+        }
+
+    result = model.embed_multimodal(**kwargs)
+    assert result is not None
+    assert len(result) == 2
+
+    expected_patches = patch_features.split(num_pooled_patches.tolist(), dim=0)
+    for out_i, tokens_i, patch_feats_i in zip(result, tokens_list, expected_patches):
+        is_patch = tokens_i == img_patch_id
+        torch.testing.assert_close(
+            out_i[is_patch], embed(tokens_i[is_patch]) + patch_feats_i
+        )
+        torch.testing.assert_close(out_i[~is_patch], embed(tokens_i[~is_patch]))
+
+    torch.testing.assert_close(embed.weight, orig_weight)

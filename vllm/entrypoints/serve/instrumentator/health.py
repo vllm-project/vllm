@@ -8,11 +8,8 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse, Response
 
 from vllm.engine.protocol import EngineClient
-from vllm.logger import init_logger
+from vllm.entrypoints.launchers.launcher import terminate_if_errored
 from vllm.v1.engine.exceptions import EngineDeadError, EngineUnhealthyError
-
-logger = init_logger(__name__)
-
 
 router = APIRouter()
 
@@ -31,7 +28,14 @@ async def health(raw_request: Request) -> Response:
     try:
         await client.check_health()
         return Response(status_code=200)
-    except EngineDeadError:
+    except EngineDeadError as error:
+        # Health can observe engine death before the output handler stops.
+        terminate_if_errored(
+            raw_request.app.state.server,
+            client,
+            keep_alive_on_engine_death=raw_request.app.state.keep_alive_on_engine_death,
+            error=error,
+        )
         return Response(status_code=503)
 
 

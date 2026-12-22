@@ -173,7 +173,8 @@ Behavior:
 - For NVFP4 experts, the checkpoint's activation input scales (the layer maximum over the EP group) set the activation and FC1-output quantization. A non-finite scale, or a layer whose scales are all zero, fails at load. MXFP4 experts have no such scales.
 - For DeepSeek-V4 routing (DeepSeek-V4 and V4.1 checkpoints), vLLM sets `FLASHINFER_SM107_MEGA_CHECK_ROUTES=0` unless it is already set, because that router can return non-finite scores on valid routes and a failed check stops the worker. This disables all of FlashInfer's SM107 route checks in the process (non-finite scores, expert ids out of range, duplicate ids), so a router bug is not caught on the device. Export `FLASHINFER_SM107_MEGA_CHECK_ROUTES=1` to enable them. Other models keep FlashInfer's default.
 - Draft and MTP expert layers use the target's `--moe-backend` unless `--speculative-config` sets `moe_backend` and the speculative method applies it; DSpark does not, so its drafts always use the target's. For example, with DeepSeek-V4.1-Flash-NVFP4 and `--speculative-config '{"method": "dspark", ...}'`, both the target's NVFP4 experts and the draft's MXFP4 experts run on this backend.
-- Not supported on SM107 with this backend: EPLB, and reloading weights (`reload_weights`). The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
+- Use `--enable-eplb` with this backend to rebalance experts across ranks. vLLM moves the packed expert weights and passes physical expert IDs to the megakernel.
+- Reloading weights (`reload_weights`) remains unsupported on SM107 with this backend. The `flashinfer_moe_ep_mega_deep_gemm` backend does not support SM107.
 
 ## Multi-Node Deployment
 
@@ -277,6 +278,9 @@ is enabled and `draft_tensor_parallel_size` is `1`, prefill context parallelism
 or data parallelism must also be greater than `1`.
 Draft EPLB for DSpark is not supported with Elastic EP; set
 `speculative_config.draft_enable_eplb=false` to disable EPLB for the draft.
+On ROCm, DeepSeek-V4.1 DSpark draft EPLB runs on the AITER MegaMoE experts
+(`--moe-backend aiter_mega_moe`); a draft moved to another MoE backend with
+`speculative_config.moe_backend` needs `draft_enable_eplb=false`.
 
 ### EPLB Parameters
 
@@ -290,8 +294,10 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `num_redundant_experts` | Additional experts needed to make the total divisible by EP size; computed when unset | `auto` |
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
-| `policy` | The policy type for expert parallel load balancing | `"default"` |
+| `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
+| `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
 
@@ -323,6 +329,63 @@ vllm serve <target-moe-model> \
   --eplb-config '{"num_redundant_experts":2,"draft_num_redundant_experts":2}' \
   --speculative-config '{"method":"draft_model","model":"<draft-moe-model>","num_speculative_tokens":5}'
 ```
+
+### Decode and prefill aware incremental policy
+
+`"policy": "lpt_2d"` balances, per MoE layer, the expert load of decode steps and that of steps that schedule prefill tokens as two objectives: the two kinds of steps route tokens to different experts, and each step waits for its busiest rank. A layer far from balance (as at startup) is placed from scratch; afterwards each rearrangement moves at most a few replicas per layer, and a new placement is kept only if the imbalance of the decode and the prefill load, counted apart, drops by at least 1%. Use it with redundant experts and a short `step_interval`, since every rearrangement moves little:
+
+```bash
+vllm serve <moe-model> \
+  --enable-eplb \
+  --eplb-config '{"policy":"lpt_2d","num_redundant_experts":8,"window_size":1000,"step_interval":1000}'
+```
+
+### Static expert placement
+
+Instead of rebalancing at runtime, the experts can be placed once, from the
+expert load of a representative workload: `initial_placement` names a plan that
+gives every EP rank `S` slots per MoE layer, replicates the busiest experts into
+the extra slots and places the replicas so that each rank gets about the same
+load; `rebalance: false` keeps it for the whole run. The routers keep choosing
+logical experts; EPLB's mapping sends each route to one of the expert's
+replicas. The plan's extra slots, `EP size * S - number of experts`, set
+`num_redundant_experts` (an explicit value must match).
+
+DeepSeek-V4.1-Flash on 8 GPUs (DEP8, AITER MegaMoE experts) ships
+`expert_plan_S49.npz` (S = 49, so 8 redundant experts), fitted on the
+expert load of an agentic coding workload.
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash \
+    --data-parallel-size 8 --enable-expert-parallel --moe-backend aiter_mega_moe \
+    --enable-eplb \
+    --eplb-config '{"initial_placement":"expert_plan_S49.npz","rebalance":false}'
+```
+
+A plan fitted on your own traffic usually balances better. To make one:
+
+1. Serve with `VLLM_DSV41_EXPERT_COUNTS=<dir>` and run representative traffic.
+   Each DP rank counts the routed (token, expert) pairs per layer, separately for
+   decode-only steps and steps that carry prefill, and writes
+   `<dir>/expert_counts_dp<rank>.npz` every 60 s and at exit. Traffic before CUDA
+   graph capture (profiling, warm-up) is not counted.
+2. Run the planner (CPU only), which prints the rank load max/mean of the default
+   placement and of the plan:
+
+    ```bash
+    python -m vllm.models.deepseek_v41.amd.expert_placement_plan \
+        --counts <dir> --slots 49 --out my_plan.npz --sim-steps 100
+    ```
+
+3. Serve with `"initial_placement": "/abs/path/my_plan.npz"`.
+
+A plan file is an `.npz` (no pickled objects) with `phys2log [L, EP size * S]`,
+the logical expert of every physical slot (slot `p` on EP rank `p // S`),
+`layer_ids [L]`, and `world_size`. Other arrays are ignored; the planner also
+writes `draft_` arrays for the DSpark draft's layers, but a speculative draft
+model keeps its default placement (16 experts per rank for the DeepSeek-V4.1
+DSpark draft on EP8). With `rebalance: true` the plan is the starting placement
+of dynamic EPLB.
 
 ### Expert Distribution Formula
 
@@ -504,6 +567,42 @@ To discard queued requests for a particular retry, include `"abort": true` in
 the retry request's `params`. This parameter must be a JSON boolean and defaults
 to `false`; resumption still requires `request_failure_policy="recompute"`.
 
+Two timeouts bound how quickly engines detect a dead rank and recover:
+
+**CPU group collectives** (`--cpu-distributed-timeout-seconds`): An engine
+blocked in a CPU collective with a dead rank reports the fault when this
+timeout expires. Set it explicitly, as it defaults to PyTorch's Gloo timeout
+(1,800 s).
+
+**`nixl_ep` all2all kernels** (`--all2all-timeout-seconds`): An engine waiting
+on a dead rank in the all2all kernel reports the fault—and completes `retry` or
+`scale_down` recovery—only after this timeout expires, since recovery must
+wait for the GPU first. Defaults to 30 s; configure it alongside other
+fault tolerance settings:
+
+```text
+--all2all-timeout-seconds 5
+```
+
+The flag also sets the GPU timeout of `deepep_v2` and
+`flashinfer_nvlink_one_sided`, which crash the process when it expires instead
+of masking the rank. Other backends, including `deepep_low_latency`, reject it.
+A value that is too short can treat a peer that is only slow, for example one
+compiling kernels on its first step, as failed.
+
+With fault tolerance enabled, vLLM warns at startup when a timeout that reports
+a peer fault (the all2all kernel timeout, `--cpu-distributed-timeout-seconds`,
+`VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`) is not shorter than
+`engine_recovery_timeout_sec`, or when a kernel or CPU timeout is not shorter
+than `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS`. The all2all timeout is
+`--all2all-timeout-seconds` when set, otherwise the backend default.
+With a non-elastic group, the `torch_nccl` EPLB communicator uses a torch NCCL
+process group; the NCCL watchdog aborts the process on a failed collective, so
+it cannot be used with fault tolerance. Use `nixl` or, with a non-elastic group,
+`torch_gloo` instead. `pynccl` uses a raw NCCL communicator and is not subject
+to that watchdog. Elastic EP rejects `torch_gloo` and promotes `torch_nccl` to
+`pynccl`.
+
 ### Coordinating recovery
 
 Send recovery instructions to `POST /v1/fault_tolerance/apply`, then poll
@@ -518,6 +617,21 @@ report `unhealthy`. Include the original rank IDs in `removed_dp_ranks`. If the
 removed rank hosted the DP store, also provide a reachable surviving
 `dp_master_ip` and a free `dp_store_port`.
 
+If the orchestrator detects a failure before idle engines do, send `pause` to
+every surviving engine first, then wait for all of them to report `unhealthy`
+before sending `retry` or `scale_down`. Pause stops request admission and enters
+recovery after the current step and outstanding device work finish. It does not
+interrupt an in-flight collective; a failed peer may still require the backend's
+fault timeout. Pause is accepted only while the engine is healthy; other states
+are rejected without changing the last recovery result.
+By default, pause aborts running requests. With `request_failure_policy="recompute"`,
+they resume after successful recovery.
+
 Scale-down restores service with fewer ranks; it does not restart the removed
 engines or restore their capacity. The previous `/fault_tolerance/apply`
 endpoint is no longer registered.
+
+With EPLB enabled, an async EPLB worker error is also a fault. `retry` resumes
+rebalancing unless an earlier `scale_down` disabled it. A failed EPLB policy
+process is not restarted: the fault returns at each rearrangement until the
+deployment restarts.
