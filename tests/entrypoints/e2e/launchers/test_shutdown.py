@@ -84,6 +84,7 @@ def _wait_for_server_exit(proc: subprocess.Popen, timeout: float) -> None:
 class ShutdownState:
     got_503: bool = False
     got_500: bool = False
+    # Requests completed (not aborted) after SIGTERM.
     requests_after_sigterm: int = 0
     aborted_requests: int = 0
     connection_errors: int = 0
@@ -109,11 +110,10 @@ async def _concurrent_request_loop(
                     prompt="Write a story: ",
                     max_tokens=200,
                 )
-                if sigterm_sent is not None and sigterm_sent.is_set():
-                    state.requests_after_sigterm += 1
-                # Check if any choice has finish_reason='abort'
                 if any(choice.finish_reason == "abort" for choice in response.choices):
                     state.aborted_requests += 1
+                elif sigterm_sent is not None and sigterm_sent.is_set():
+                    state.requests_after_sigterm += 1
             except openai.APIStatusError as e:
                 if e.status_code == 503:
                     state.got_503 = True
@@ -777,13 +777,17 @@ async def test_multi_api_server_shutdown():
             _concurrent_request_loop(client, state, sigterm_sent, concurrency=8)
         )
 
-        await asyncio.sleep(0.5)
-
-        # Send SIGTERM to parent - should propagate to all children
-        proc.send_signal(signal.SIGTERM)
-        sigterm_sent.set()
-
         try:
+            # Drain can only complete requests the engine already admitted, so
+            # wait for the server to report one instead of guessing with a sleep.
+            admission_delay = await _wait_for_running_request(
+                remote_server.url_for("metrics")
+            )
+
+            # Send SIGTERM to parent - should propagate to all children
+            proc.send_signal(signal.SIGTERM)
+            sigterm_sent.set()
+
             await asyncio.wait_for(request_task, timeout=_SHUTDOWN_DETECTION_TIMEOUT)
         except TimeoutError:
             pass
@@ -792,6 +796,20 @@ async def test_multi_api_server_shutdown():
             if not request_task.done():
                 request_task.cancel()
             await asyncio.gather(request_task, return_exceptions=True)
+
+        # The wait timeout must complete in-flight requests through the API
+        # servers, exactly as in the single API server case above.
+        assert state.requests_after_sigterm > 0, (
+            f"Wait timeout should complete in-flight requests. "
+            f"admission_delay: {admission_delay:.3f}s, "
+            f"503: {state.got_503}, 500: {state.got_500}, "
+            f"conn_errors: {state.connection_errors}, errors: {state.errors}"
+        )
+        # server must stop accepting new requests (503, 500, or connection close)
+        assert state.got_503 or state.got_500 or state.connection_errors > 0, (
+            f"Server should stop accepting requests. "
+            f"completed: {state.requests_after_sigterm}, errors: {state.errors}"
+        )
 
         for _ in range(300):  # up to 30 seconds
             if proc.poll() is not None:
