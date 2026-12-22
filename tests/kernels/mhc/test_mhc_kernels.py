@@ -1824,13 +1824,11 @@ def test_mhc_pre_mix_warmup_covers_runtime(default_vllm_config):
     them this GPU reaches, without a post and with one where the op folds it in.
     """
     from vllm._aiter_ops import rocm_aiter_ops
-    from vllm.model_executor.kernels.mhc.triton import (
-        MHC_PRE_MIX_KERNEL,
-        _mhc_pre_mix_kernel,
-    )
+    from vllm.model_executor.kernels.mhc.triton import _mhc_pre_mix_kernel
     from vllm.model_executor.warmup.jit_warmup_triton_helper import (
         triton_scalar_specialization_rep,
     )
+    from vllm.model_executor.warmup.rocm_mhc_pre_mix_warmup import MHC_PRE_MIX_KERNEL
 
     hc_mult, hidden_size, max_num_tokens = 4, 5120, 8192
     kernel_cache = _mhc_pre_mix_kernel.device_caches[
