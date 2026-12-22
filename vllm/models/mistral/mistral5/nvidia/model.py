@@ -17,7 +17,7 @@ linear-attention, MoE, and quantization stacks:
 """
 
 from collections.abc import Callable, Iterable, Sequence
-from typing import ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 
 import regex as re
 import torch
@@ -93,6 +93,9 @@ from vllm.models.mistral.mistral5.nvidia.sp_residual import (
 from vllm.models.mistral.mistral5.nvidia.sparse_mqa import (
     MistralSparseMQAAttention,
 )
+from vllm.models.mistral.mistral5.nvidia.specialized_decode import (
+    specialized_decode_config,
+)
 from vllm.models.mistral.mistral5.nvidia.wide_residual import (
     WideRead,
     WideReadResult,
@@ -103,6 +106,12 @@ from vllm.models.mistral.mistral5.nvidia.wide_residual import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
+
+    from .mtp import Mistral5MTP
+    from .specialized_decode.runtime.decode import SpecializedDecode
 
 _SUBLAYER_WEIGHT = re.compile(r"^layers\.(\d+)\.(.+)$")
 _CONNECTION_LOGIT = re.compile(
@@ -384,6 +393,20 @@ class Mistral5DecoderLayer(nn.Module):
             return (mixer_read, shortcut_read)
         return (mixer_read,)
 
+    def ffn_read(self) -> WideRead:
+        """The read of this block's FFN, after the mixer's write."""
+        assert self.ffn_wide_residual is not None
+        assert self.post_attention_layernorm is not None
+        assert self.mlp is not None
+        return WideRead(
+            self.ffn_wide_residual,
+            self.post_attention_layernorm,
+            self.mlp.shared_experts.w1
+            if isinstance(self.mlp, MistralLatentMoE)
+            else self.mlp.w1,
+            store_normed=False,
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -452,17 +475,7 @@ class Mistral5DecoderLayer(nn.Module):
                     self.ffn_wide_residual, self.post_attention_layernorm
                 )
             else:
-                ffn_w1 = (
-                    self.mlp.shared_experts.w1
-                    if isinstance(self.mlp, MistralLatentMoE)
-                    else self.mlp.w1
-                )
-                ffn_read = WideRead(
-                    self.ffn_wide_residual,
-                    self.post_attention_layernorm,
-                    ffn_w1,
-                    store_normed=False,
-                )
+                ffn_read = self.ffn_read()
             residual_streams, (ffn_result,) = connection.write_and_read(
                 residual_streams,
                 update,
@@ -750,6 +763,12 @@ def prepare_mistral5_weights(
     )
 
 
+def _specialized_model_state_cls() -> type["ModelState"]:
+    from .specialized_decode.runtime.model_state import SpecializedDecodeModelState
+
+    return SpecializedDecodeModelState
+
+
 class Mistral5ForCausalLM(
     nn.Module,
     Mistral5HybridState,
@@ -794,6 +813,12 @@ class Mistral5ForCausalLM(
             self.model.make_empty_intermediate_tensors
         )
         self._init_moe_metadata()
+
+        self.specialized_decode_config = specialized_decode_config(vllm_config)
+        # Built by the model state once the weights are loaded.
+        self.specialized_decode: SpecializedDecode | None = None
+        if self.specialized_decode_config is not None:
+            self.get_model_state_cls = _specialized_model_state_cls
 
     def _init_moe_metadata(self) -> None:
         self.expert_weights = []
@@ -876,10 +901,18 @@ class Mistral5ForCausalLM(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors:
+        if self.specialized_decode is not None:
+            step = self.specialized_decode.plan(positions, intermediate_tensors)
+            if step is not None:
+                return self.specialized_decode.run(step, input_ids, inputs_embeds)
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
+
+    def configure_mtp_draft(self, draft: "Mistral5MTP") -> None:
+        # Not a submodule: the model state hands it to the specialized decode.
+        object.__setattr__(self, "mtp_draft", draft)
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
@@ -971,6 +1004,20 @@ class Mistral5ForConditionalGeneration(
                 vllm_config.model_config.hf_text_config.rms_norm_eps
             )
         self._sync_moe_metadata_from_language_model()
+        if self.language_model.specialized_decode_config is not None:
+            self.get_model_state_cls = self.language_model.get_model_state_cls
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor | IntermediateTensors:
+        return self.language_model(
+            input_ids, positions, intermediate_tensors, inputs_embeds
+        )
 
     def _sync_moe_metadata_from_language_model(self) -> None:
         lm = self.language_model
