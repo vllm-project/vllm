@@ -419,6 +419,8 @@ class TritonW4A16LinearKernel(MPLinearKernel):
     to the kernel's [K, N//pack] layout.
     """
 
+    backend = "triton"
+
     SUPPORTED_QUANT_TYPES = TRITON_W4A16_SUPPORTED_QUANT_TYPES
 
     @classmethod
