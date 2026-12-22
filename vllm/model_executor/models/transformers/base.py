@@ -320,13 +320,15 @@ class Base(
         `_create_attention_instances` are used
         - Sets the dtype to the default torch dtype set by vLLM because Transformers
         uses the config dtype when creating the model
-        - Copies `tie_word_embeddings` to the text config if the top-level config has
-        it, as `VllmConfig.with_hf_config` does for native multimodal models
+        - Sets `tie_word_embeddings` on both configs, the top-level value wins
         """
         self.text_config._attn_implementation = VLLM_ATTN_IMPL
         self.config.dtype = torch.get_default_dtype()
-        if hasattr(self.config, "tie_word_embeddings"):
-            self.text_config.tie_word_embeddings = self.config.tie_word_embeddings
+        if not hasattr(self.config, "tie_word_embeddings"):
+            self.config.tie_word_embeddings = getattr(
+                self.text_config, "tie_word_embeddings", False
+            )
+        self.text_config.tie_word_embeddings = self.config.tie_word_embeddings
 
     @contextmanager
     def _mark_model_components(self, vllm_config: "VllmConfig"):
@@ -502,10 +504,6 @@ class Base(
         """The tensor parallel plan of `self.model`, relative to `self.model`."""
         return self.model.tp_plan or {}
 
-    def _get_tie_word_embeddings(self):
-        """Check if the model has tied word embeddings."""
-        return getattr(self.text_config, "tie_word_embeddings", False)
-
     def pipeline_parallel(self):
         """Apply the model's pipeline parallelization plan."""
         if self.pp_group.world_size <= 1:
@@ -535,7 +533,7 @@ class Base(
 
         # Layers before module list
         keep_input_embeddings = (
-            self._get_tie_word_embeddings() and self.pp_group.is_last_rank
+            self.config.tie_word_embeddings and self.pp_group.is_last_rank
         ) or spec_decode_needs_target_embed(self.vllm_config)
         for name in names[:module_list_idx]:
             if self.pp_group.is_first_rank:
