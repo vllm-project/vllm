@@ -368,8 +368,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # block_id -> pending store job_ids. Used to track jobs that needs
         # flushing in case a block is re-allocated by the KV cache manager.
         # Populated only for finished requests (running-request blocks are
-        # protected by their ref_cnt) and for sliding window blocks (which can
-        # be freed before a request finishes).
+        # protected by their ref_cnt) and for blocks of groups that free
+        # running blocks (which can be freed before a request finishes).
         self._block_id_to_pending_jobs: dict[int, set[int]] = {}
 
         self._events_tracker = OffloadingEventsTracker(
@@ -1724,9 +1724,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._current_batch_write_candidate_block_ids.add(block_id)
 
         # Zero out stale block_ids in pending-store positions.
-        # A running request keeps its blocks, so only sliding-window and R-SWA
-        # groups can have stale entries (blocks freed by remove_skipped_blocks
-        # then reallocated).
+        # A running request keeps its other blocks, so only groups that free
+        # running blocks can have stale entries (blocks freed by
+        # remove_skipped_blocks then reallocated).
         # A draining request's blocks are free, so every group
         # can hold stale entries. A request that finished this step is already
         # draining in effect: its blocks were freed after the previous step,
@@ -2158,10 +2158,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 if self._chunks_being_loaded:
                     self._chunks_being_loaded.difference_update(job_status.keys)
             if self._block_id_to_pending_jobs:
-                # Sliding window blocks are tracked from store creation
-                # and must be cleaned up unconditionally.
+                # Blocks of groups that free running blocks are tracked from
+                # store creation and must be cleaned up unconditionally.
                 self._remove_pending_job(job_id, job_status.fenced_block_ids)
-                # Non-sliding-window blocks are only tracked after
+                # Blocks of the other groups are only tracked after
                 # request_finished, so only clean up for finished requests.
                 if req_status.req.is_finished():
                     self._remove_pending_job(
@@ -2338,8 +2338,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
             status.transfer_jobs.clear()
             status.partial_tail_boundary = None
             # The ON_COMPUTE store handler restarts from chunk 0 below.
-            # Sliding-window and R-SWA blocks before its progress may have been
-            # freed and reused without being zeroed, so take the scheduler's ids.
+            # In groups that free running blocks, blocks before its progress may
+            # have been freed and reused without being zeroed, so take the
+            # scheduler's ids.
             if self._running_freed_groups:
                 # reset_cache checked the binding before anything was reset.
                 assert core_block_ids is not None

@@ -336,8 +336,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         start_chunk_idxs: Sequence[int],
         candidates: StoreCandidates,
     ) -> frozenset[tuple[int, int]]:
-        """The chunks past the stored progress that hold a 0 in non-freeing groups.
+        """The chunks past the stored progress that hold a 0.
 
+        Only groups that do not free running blocks are checked.
         Such a group's storable chunks are fully allocated, so a 0 there can
         only come from the drain zeroing a chunk whose source block was
         reused.
