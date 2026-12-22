@@ -1774,11 +1774,7 @@ class MooncakeStoreWorker:
         )
         self.store = MooncakeDistributedStore()
         self._setup_store(store_config)
-        self.store_service = MooncakeStoreService(
-            self.store,
-            io_subbatch_size=io_subbatch_size,
-            io_workers=io_workers,
-        )
+        self.store_service = MooncakeStoreService(self.store)
 
         preferred_segment = rdma_utils.get_configured_preferred_segment(extra_config)
         self.preferred_segment = preferred_segment
@@ -1922,6 +1918,9 @@ class MooncakeStoreWorker:
                 extra_config.get("store_pp_size"),
             )
         self._init_lookup_key_prefixes()
+        self.store_service.configure_io(
+            io_subbatch_size=io_subbatch_size, io_workers=io_workers
+        )
         if envs.VLLM_MOONCAKE_STORE_SELECTIVE_LEASE:
             self._selective_lease = SelectiveLookupLease(
                 self.store,

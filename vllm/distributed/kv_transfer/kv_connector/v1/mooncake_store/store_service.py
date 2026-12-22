@@ -68,20 +68,23 @@ class MooncakeStoreService:
         io_subbatch_size: int = 0,
         io_workers: int = 1,
     ) -> None:
-        validate_io_config(io_subbatch_size, io_workers)
         self.store = store
+        self._io_executor: ThreadPoolExecutor | None = None
+        self.configure_io(io_subbatch_size=io_subbatch_size, io_workers=io_workers)
+        self.save_queue: queue.Queue[ReqMeta | None] = queue.Queue()
+        self.load_queue: queue.Queue[ReqMeta] = queue.Queue()
+
+    def configure_io(self, *, io_subbatch_size: int = 0, io_workers: int = 1) -> None:
+        """Configure sub-batch I/O, replacing any existing executor."""
+        io_subbatch_size, io_workers = validate_io_config(io_subbatch_size, io_workers)
+        self.close()
         self.io_subbatch_size = io_subbatch_size
         self.io_workers = io_workers
-        self._io_executor: ThreadPoolExecutor | None = (
-            ThreadPoolExecutor(
+        if io_workers > 1:
+            self._io_executor = ThreadPoolExecutor(
                 max_workers=io_workers,
                 thread_name_prefix="mooncake-store-io",
             )
-            if io_workers > 1
-            else None
-        )
-        self.save_queue: queue.Queue[ReqMeta | None] = queue.Queue()
-        self.load_queue: queue.Queue[ReqMeta] = queue.Queue()
 
     def close(self) -> None:
         """Shut down the sub-batch I/O executor idempotently."""
