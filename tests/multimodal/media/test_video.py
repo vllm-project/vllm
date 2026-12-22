@@ -548,6 +548,29 @@ def test_load_base64_jpeg_enforces_num_frames_limit():
     assert metadata["frames_indices"] == list(range(num_frames_limit))
 
 
+def test_load_base64_jpeg_truncates_frames_indices_with_frames():
+    """frames_indices must be truncated along with frames past num_frames."""
+    num_frames_limit = 4
+    sent_frames = 5
+    frames_indices = [i * 3 for i in range(sent_frames)]
+
+    b64_frames = _make_jpeg_b64_frames(sent_frames)
+    data = ",".join(b64_frames)
+
+    imageio = ImageMediaIO()
+    videoio = VideoMediaIO(
+        imageio,
+        num_frames=num_frames_limit,
+        frames_indices=frames_indices,
+        total_num_frames=100,
+    )
+    frames, metadata = videoio.load_base64("video/jpeg", data)
+
+    assert frames.shape[0] == num_frames_limit
+    assert metadata["frames_indices"] == frames_indices[:num_frames_limit]
+    assert metadata["total_num_frames"] == 100
+
+
 def test_load_base64_jpeg_no_limit_when_num_frames_negative():
     """When num_frames is -1, all frames should be loaded without truncation."""
     sent_frames = 10

@@ -218,11 +218,13 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
                     and all(isinstance(i, int) for i in frames_indices)
                 ):
                     raise ValueError("frames_indices must be a list of integers")
-                if len(frames_indices) != total:
+                sent_frames = data.count(",") + 1
+                if len(frames_indices) not in (total, sent_frames):
                     raise ValueError(
                         f"frames_indices length ({len(frames_indices)}) must "
-                        f"match number of frames sent ({total})"
+                        f"match number of frames sent ({sent_frames})"
                     )
+                frames_indices = frames_indices[:total]
             else:
                 frames_indices = list(range(total))
 
