@@ -1203,15 +1203,13 @@ def test_zaya_serving_defaults_for_diffusion_checkpoints_only(
 @pytest.fixture(scope="module")
 def lara_mini_tiny_random(tmp_path_factory) -> str:
     """A random tiny Lara Mini with every token mixer and a 16-token window."""
+    HF_EXAMPLE_MODELS.get_hf_info("LaraMiniForCausalLM").check_transformers_version(
+        on_fail="skip"
+    )
     import torch
-    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+    from transformers import AutoTokenizer, LaraMiniConfig, LaraMiniForCausalLM
 
-    model_info = HF_EXAMPLE_MODELS.get_hf_info("LaraMiniForCausalLM")
-    model_info.check_available_online(on_fail="skip")
-    model_info.check_transformers_version(on_fail="skip")
-    config = AutoConfig.from_pretrained(
-        model_info.default,
-        trust_remote_code=True,
+    config = LaraMiniConfig(
         num_hidden_layers=5,
         layer_types=[
             "linear_attention",
@@ -1232,14 +1230,11 @@ def lara_mini_tiny_random(tmp_path_factory) -> str:
         initializer_range=0.2,
     )
     torch.manual_seed(0)
-    model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
-    model = model.to(torch.bfloat16)
+    model = LaraMiniForCausalLM(config).to(torch.bfloat16)
     path = tmp_path_factory.mktemp("lara_mini_tiny_random")
     model.save_pretrained(path)
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_info.default, trust_remote_code=True
-    )
-    tokenizer.save_pretrained(path)
+    # Lara Mini shares the Qwen3 vocabulary; its own repo is gated
+    AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B").save_pretrained(path)
     return str(path)
 
 

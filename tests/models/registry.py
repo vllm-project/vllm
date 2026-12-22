@@ -416,7 +416,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
     ),
     "LagunaForCausalLM": _HfExamplesInfo("poolside/Laguna-XS.2"),
     "LaraMiniForCausalLM": _HfExamplesInfo(
-        "translated/Lara-4-Mini-Base", trust_remote_code=True
+        "translated/Lara-4-Mini-Base", min_transformers_version="5.24.0"
     ),
     "Lfm2ForCausalLM": _HfExamplesInfo("LiquidAI/LFM2-1.2B"),
     "Lfm2MoeForCausalLM": _HfExamplesInfo(
