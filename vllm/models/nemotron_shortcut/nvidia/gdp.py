@@ -74,6 +74,7 @@ from vllm.models.nemotron_shortcut.nvidia.mixed_fast import (
 )
 from vllm.platforms import current_platform
 from vllm.third_party.flash_linear_attention.ops.l2norm import l2norm_fwd
+from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
     direct_register_custom_op,
@@ -203,6 +204,84 @@ def _prefill_slots(metadata: GDNAttentionMetadata) -> tuple[torch.Tensor, torch.
     if not capturing:
         metadata.gdp_prefill_slots = (read, write)
     return read, write
+
+
+@triton.jit
+def _copy_prefill_state_kernel(
+    cache,
+    state,
+    slots,
+    has_initial_state,
+    cache_stride,
+    state_stride,
+    slot_stride,
+    initial_stride,
+    num_slots,
+    NULL_SLOT: tl.constexpr,
+    ROW: tl.constexpr,
+    BLOCK: tl.constexpr,
+    GATHER: tl.constexpr,
+    PDL: tl.constexpr,
+):
+    if PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+
+    row = tl.program_id(1).to(tl.int64)
+    col = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    slot = tl.load(slots + row * slot_stride).to(tl.int64)
+    valid = (slot > NULL_SLOT) & (slot < num_slots)
+    cache_ptr = cache + slot * cache_stride + col
+    state_ptr = state + row * state_stride + col
+    if GATHER:
+        has_state = tl.load(has_initial_state + row * initial_stride)
+        values = tl.load(cache_ptr, mask=(col < ROW) & valid & has_state, other=0)
+        tl.store(state_ptr, values, mask=col < ROW)
+    else:
+        mask = (col < ROW) & valid
+        values = tl.load(state_ptr, mask=mask)
+        tl.store(cache_ptr, values, mask=mask)
+
+
+def _copy_mixed_prefill_state(
+    cache: torch.Tensor,
+    state: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    has_initial_state: torch.Tensor | None = None,
+    pdl: bool,
+) -> None:
+    """Gather and cast input rows, or cast and scatter the final states."""
+    gather = has_initial_state is not None
+    row_size = state.shape[1:].numel()
+    block_size = min(1024, triton.next_power_of_2(row_size))
+    _copy_prefill_state_kernel[(triton.cdiv(row_size, block_size), slots.numel())](
+        cache,
+        state,
+        slots,
+        has_initial_state,
+        cache.stride(0),
+        state.stride(0),
+        slots.stride(0),
+        has_initial_state.stride(0) if has_initial_state is not None else 0,
+        cache.size(0),
+        NULL_SLOT=NULL_BLOCK_ID,
+        ROW=row_size,
+        BLOCK=block_size,
+        GATHER=gather,
+        PDL=pdl,
+        num_warps=4,
+        launch_pdl=pdl,
+    )
+
+
+def _store_prefill_state(
+    cache: torch.Tensor, slots: torch.Tensor, state: torch.Tensor, pdl: bool
+) -> None:
+    if state.dtype != cache.dtype:
+        _copy_mixed_prefill_state(cache, state, slots, pdl=pdl)
+    elif not (pdl and gdp_pdl.scatter_rows(cache, slots, state)):
+        cache.index_put_((slots,), state)
 
 
 def gdp_prefill(
@@ -432,11 +511,9 @@ class GdpCheckpointSplit:
     """A prefill's GDP recurrence cut at its rows' internal prefill checkpoints.
 
     Phase 1 runs every non-spec row, a checkpointed row only up to its
-    checkpoint; phase 2 runs the checkpointed rows' tails from the state at the
-    checkpoint. These are the GDP kernel calls of the two forward passes the
-    scheduler runs without internal checkpoints (pass A ends at the
-    checkpoint, pass B resumes there), so the recurrence matches them bit for
-    bit while everything outside the GDP kernels runs once.
+    checkpoint; phase 2 runs the checkpointed rows' tails from the working
+    state at the checkpoint. Both calls use the same working dtype while
+    everything outside the GDP kernels runs once.
     """
 
     # Cumulative token counts of the phase-1 rows (one per non-spec row) and
@@ -1440,12 +1517,24 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     philox_rounds=self.philox_rounds,
                 )
                 return core_out
-            # The gather and the zero fill in one PDL launch.
-            initial_state = (
-                gdp_pdl.gather_rows(ssm_state, state_indices, has_initial_state)
-                if pdl
-                else None
-            )
+            initial_state = None
+            if prefill_dtype != ssm_state.dtype:
+                initial_state = torch.empty(
+                    (state_indices.numel(), *ssm_state.shape[1:]),
+                    dtype=prefill_dtype,
+                    device=ssm_state.device,
+                )
+                _copy_mixed_prefill_state(
+                    ssm_state,
+                    initial_state,
+                    state_indices,
+                    has_initial_state=has_initial_state,
+                    pdl=pdl,
+                )
+            elif pdl:
+                initial_state = gdp_pdl.gather_rows(
+                    ssm_state, state_indices, has_initial_state
+                )
             if initial_state is None:
                 initial_state = ssm_state[state_indices].contiguous()
                 # `x[bool_mask] = 0` is x.masked_fill_(mask with trailing unit
@@ -1459,9 +1548,6 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                     ),
                 )
                 initial_state.masked_fill_(fill_mask, 0)
-            # The persistent pool is already in decode/transfer format. Cast
-            # just this chunk's rows for the prefill kernel.
-            initial_state = initial_state.to(prefill_dtype)
             checkpoint = attn_metadata.checkpoint if self._exports_checkpoints else None
             split = (
                 _gdp_checkpoint_split(checkpoint, query.device)
@@ -1506,9 +1592,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 cu_seqlens_cpu=attn_metadata.non_spec_query_start_loc_cpu,
                 philox_rounds=self.philox_rounds,
             )
-            # The final-state scatter in one PDL launch, else index_put_.
-            if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_state)):
-                ssm_state.index_put_((state_indices,), last_state.to(ssm_state.dtype))
+            _store_prefill_state(ssm_state, state_indices, last_state, pdl)
             return core_out
 
         # Decode applies the gating itself, so it takes the raw logits in the
@@ -1633,8 +1717,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             ssm_state=ssm_state,
             rows=split.series_rows if pdl else None,
         )
-        if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, res[1])):
-            ssm_state[state_indices] = res[1].to(ssm_state.dtype)
+        _store_prefill_state(ssm_state, state_indices, res[1], pdl)
         return out
 
     def _split_prefill(
@@ -1662,8 +1745,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         Everything before the recurrence (conv, l2norm, gates) is per token and
         runs once over the whole query: a token's conv reads the same three
         inputs whether they come from the conv state or the query. Phase 1 is
-        pass A's call, its returned states are the checkpoints; phase 2 is pass
-        B's, started from them as stored in the cache. `pdl`: gdp_pdl.py.
+        pass A's call, its returned states are the checkpoints; phase 2
+        continues from those states in the working dtype. `pdl`: gdp_pdl.py.
         """
         num_tokens = query.size(0)
         if out is None:
@@ -1745,10 +1828,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
             out.index_copy_(0, split.tokens_1, core_1)
         last_1 = last_1.contiguous()
-        # Final states of the rows without a checkpoint; the checkpointed rows'
-        # running slots are overwritten by phase 2.
-        if not (pdl and gdp_pdl.scatter_rows(ssm_state, state_indices, last_1)):
-            ssm_state[state_indices] = last_1.to(ssm_state.dtype)
+        all_rows_continue = split.rows_2.numel() == last_1.size(0)
+        if not all_rows_continue:
+            # Phase 2 overwrites the running slots of the checkpointed rows.
+            _store_prefill_state(ssm_state, state_indices, last_1, pdl)
         # Publish each checkpoint: phase 1's state there and the conv window
         # before it. Skips rows without one and null slots.
         self._export_checkpoints(
@@ -1759,15 +1842,14 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             last_1=last_1,
             ssm_state=ssm_state,
         )
-        # Pass B would read the checkpoint back from the cache, i.e. in the
-        # cache dtype.
-        init_2 = (
-            gdp_pdl.gather_rows(last_1, split.rows_2)
-            if pdl and last_1.dtype == ssm_state.dtype
-            else None
-        )
+        # Keep tails in the working dtype, as in the series path. The tail
+        # rows are in batch order, so a full set can reuse last_1 directly.
+        if all_rows_continue:
+            init_2 = last_1
+        else:
+            init_2 = gdp_pdl.gather_rows(last_1, split.rows_2) if pdl else None
         if init_2 is None:
-            init_2 = last_1.index_select(0, split.rows_2).to(ssm_state.dtype)
+            init_2 = last_1.index_select(0, split.rows_2)
         if fused is not None:
             assert split.tokens is not None
             out_2 = out_p[n1p:]
@@ -1805,7 +1887,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 None,
             )
             out.index_copy_(0, split.tokens_2, core_2)
-        if attn_metadata is not None:
+        if all_rows_continue:
+            rows_2_slots = state_indices
+        elif attn_metadata is not None:
             # The checkpointed rows' slots: a step constant of the layer group.
             rows_2_slots = metadata_cached(
                 attn_metadata,
@@ -1815,8 +1899,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             )
         else:
             rows_2_slots = state_indices.index_select(0, split.rows_2)
-        if not (pdl and gdp_pdl.scatter_rows(ssm_state, rows_2_slots, last_2)):
-            ssm_state[rows_2_slots] = last_2.to(ssm_state.dtype)
+        _store_prefill_state(ssm_state, rows_2_slots, last_2, pdl)
         return out
 
 

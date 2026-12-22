@@ -415,6 +415,31 @@ def test_mixed_prefill_state_handoff(prefill_dtype, cache_dtype):
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("cache_dtype", [torch.float16, torch.float32])
+def test_mixed_prefill_state_copy_skips_padding(cache_dtype):
+    from vllm.models.nemotron_shortcut.nvidia.gdp import _copy_mixed_prefill_state
+
+    device = torch.device("cuda")
+    backing = torch.randn(5, 4, 8, 16, dtype=cache_dtype, device=device)
+    cache = backing[:, :3]
+    dtype = torch.float32 if cache_dtype == torch.float16 else torch.float16
+    state = torch.empty(4, 3, 8, 16, dtype=dtype, device=device)
+    slots = torch.tensor([[-1, 0], [1, 0], [0, 0], [3, 0]], device=device)[:, 0]
+    has_state = torch.tensor([True, False, True, True], device=device)
+    pdl = current_platform.is_arch_support_pdl()
+    _copy_mixed_prefill_state(cache, state, slots, has_initial_state=has_state, pdl=pdl)
+    expected = torch.zeros_like(state)
+    expected[3].copy_(cache[3])
+    assert torch.equal(state, expected)
+
+    state.normal_()
+    expected = backing.clone()
+    expected[1, :3].copy_(state[1])
+    expected[3, :3].copy_(state[3])
+    _copy_mixed_prefill_state(cache, state, slots, pdl=pdl)
+    assert torch.equal(backing, expected)
+
+
 @pytest.mark.parametrize("heads", [4, 24])
 @pytest.mark.parametrize(
     "lengths,fp16,philox_rounds",
@@ -804,20 +829,21 @@ def test_cuda_recurrence_matches_recurrence(width, batch, heads):
     assert torch.equal(graph_out, out) and torch.equal(graph_pool, pool)
 
 
-# The first three cases have a checkpoint off the after-block series' 64-token
-# cadence, so the split runs as the two kernel calls the scheduler's passes
-# make. The last is on the cadence with rows of at least 2,048 tokens (cuDNN's
-# chain threshold), so the split runs as one whole-row call with the series.
+# Off-cadence checkpoints exercise two kernel calls. The final two cases
+# hit cuDNN's chain threshold and use one call with the after-block series.
 @pytest.mark.parametrize(
-    "lengths,offsets",
+    "lengths,offsets,cache_dtype",
     [
-        ((300,), (100,)),
-        ((200, 300, 150), (100, 0, 70)),
-        ((90, 260), (0, 130)),
-        ((2100, 2304, 2048), (1024, 0, 1984)),
+        ((300,), (100,), torch.float32),
+        ((300,), (100,), torch.float16),
+        ((200, 300, 150), (100, 0, 70), torch.float32),
+        ((200, 300, 150), (100, 0, 70), torch.float16),
+        ((90, 260), (0, 130), torch.float32),
+        ((2100, 2304, 2048), (1024, 0, 1984), torch.float32),
+        ((2100, 2304, 2048), (1024, 0, 1984), torch.float16),
     ],
 )
-def test_split_prefill_matches_two_passes(lengths, offsets):
+def test_split_prefill_matches_two_passes(lengths, offsets, cache_dtype):
     """A prefill with internal checkpoints in one forward: the recurrence cut
     at each checkpoint gives the outputs, final states and published
     checkpoints (conv window and state) of the two passes the scheduler runs
@@ -835,7 +861,9 @@ def test_split_prefill_matches_two_passes(lengths, offsets):
     g = torch.rand(tokens, heads, device=device) * 0.5 + 0.5
     beta = torch.rand(tokens, n, heads, device=device)
     raw = torch.randn(tokens, mixer.conv_dim, device=device, dtype=torch.bfloat16)
-    ssm = torch.randn(2 * rows + 1, heads, VALUE, KEY, device=device) * 0.1
+    ssm = (torch.randn(2 * rows + 1, heads, VALUE, KEY, device=device) * 0.1).to(
+        cache_dtype
+    )
     conv = torch.zeros(2 * rows + 1, mixer.conv_dim, 3, device=device)
     conv = conv.to(torch.bfloat16)
     slots = torch.arange(1, rows + 1, device=device, dtype=torch.int32)
@@ -852,10 +880,9 @@ def test_split_prefill_matches_two_passes(lengths, offsets):
     )
     starts = [0, *torch.tensor(lengths).cumsum(0).tolist()]
     cu_seqlens = torch.tensor(starts, device=device, dtype=torch.int32)
-    initial = ssm[slots.long()].clone()
+    initial = ssm[slots.long()].float()
 
-    # The scheduler's passes: A ends each checkpointed row at its checkpoint;
-    # B resumes the tails from the checkpoint states read back from the cache.
+    # Keep the reference tail in FP32 and round the published states below.
     def run(token_ranges, init):
         index = torch.cat(
             [torch.arange(lo, hi, device=device) for lo, hi in token_ranges]
@@ -874,7 +901,7 @@ def test_split_prefill_matches_two_passes(lengths, offsets):
         )
         return index, out, last
 
-    expected_ssm, expected_conv = ssm.clone(), conv.clone()
+    expected_ssm, expected_conv = ssm.float().clone(), conv.clone()
     expected_out = torch.empty(tokens, heads, VALUE, device=device, dtype=q.dtype)
     ranges_a = [
         (lo, lo + (o or hi - lo))
@@ -898,6 +925,7 @@ def test_split_prefill_matches_two_passes(lengths, offsets):
     )
     expected_out[index] = out
     expected_ssm[slots[tails].long()] = last_b
+    expected_ssm = expected_ssm.to(cache_dtype)
 
     split = plan_gdp_checkpoint_split(list(offsets), list(lengths), device)
     series = all(o % gdp_series.CADENCE_TOKENS == 0 for o in offsets)
