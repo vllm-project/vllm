@@ -191,7 +191,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 tier_type,
             )
 
-        self._pool = DualQueueThreadPool(
+        self._pool: DualQueueThreadPool[JobId] = DualQueueThreadPool(
             n_read_threads,
             n_write_threads,
             thread_name_prefix="vllm_kv_py_fs",
@@ -351,9 +351,7 @@ class FileSystemTierManager(SecondaryTierManager):
                             removed=False,
                             locality=self.locality,
                             req_id=req_ctx.req_id,
-                            positions=[
-                                req_ctx.get_offload_key_position(k) for k in store_keys
-                            ],
+                            positions=[record.job.positions.get(k) for k in store_keys],
                         )
                     )
 
