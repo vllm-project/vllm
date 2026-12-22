@@ -1066,8 +1066,13 @@ def run_front(
     if const_expr(after_wqkv is not None):
         after_wqkv()
     if const_expr(split is not None):
+        # a slice CTA issues the chunks past the first back to back, behind
+        # one wait: its seam's tail (`after_wqkv`) often ends past XRDY, where
+        # a wait a chunk holds up its XRDY poll and its X8 rows
+        relay = has_wqkv & (bid >= split["slices"])
+        waits = [has_wqkv] + [relay] * (WQKV_CHUNKS - 2)
         for j in range_constexpr(1, WQKV_CHUNKS):
-            if has_wqkv:
+            if waits[j - 1]:
                 rocdl.s_waitcnt(vmcnt=0)
             kops = kops + wqkv_chunk(c, task, part, j, has_wqkv)
     if const_expr(xq_stage):  # noqa: SIM102 (a build-time and a run-time test)

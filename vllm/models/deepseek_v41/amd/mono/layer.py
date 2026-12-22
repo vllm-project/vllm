@@ -698,7 +698,8 @@ def _k1_split(key: MonoBuild):
     norm0 = n_wqkv + 2 * s
     if not split_fits(s, key.fast and key.tuned_front):
         return None
-    return {"parts": seam.NORM_PARTS, "norm0": norm0, "kv0": norm0}
+    # ("slices": the CTAs with a slice task, `front.run_front`)
+    return {"parts": seam.NORM_PARTS, "norm0": norm0, "kv0": norm0, "slices": SLICES}
 
 
 def _k1_tasks(key: MonoBuild):
