@@ -76,6 +76,7 @@ GPU-side fusion is controlled by `multimodal_config.mm_device_do_normalize`:
 
 - When `True`, normalisation and rescaling are done on the GPU using the `FusedMMInputNorm` layer; when `False`, we fall back to the old CPU‑side path.
 - The flag is **enabled by default** for all models that support it.
+- For models using the [Transformers modeling backend](../models/supported_models.md#transformers), it is disabled at startup unless normalizing the processor's raw pixels gives the same values as the processor does, or if `--mm-processor-kwargs` sets any normalization options (e.g. `image_mean`).
 - Currently, it’s on by default for these architectures:
 
 | name                       | Architecture                                  | Example HF Models                                     |
