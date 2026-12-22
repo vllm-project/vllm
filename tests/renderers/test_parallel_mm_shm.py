@@ -8,6 +8,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import torch
 
 from vllm.config.multimodal import MultiModalConfig
@@ -417,8 +418,55 @@ def test_set_default_torch_num_threads_concurrent_and_nested():
         t1.join(timeout=5)
         t2.join(timeout=5)
 
+        assert not t1.is_alive()
+        assert not t2.is_alive()
         assert errors == []
         assert torch.get_num_threads() == baseline
+
+        # A concurrent wider cap (e.g. OMP_NUM_THREADS > 1) must not raise
+        # num_threads above an active narrower cap (e.g. audio resampler = 1).
+        narrow_entered = threading.Event()
+        wide_entered = threading.Event()
+        narrow_checked = threading.Event()
+        cap_errors: list[BaseException] = []
+
+        def worker_narrow() -> None:
+            try:
+                with set_default_torch_num_threads(1):
+                    narrow_entered.set()
+                    assert wide_entered.wait(timeout=5)
+                    assert torch.get_num_threads() == 1
+                    narrow_checked.set()
+            except BaseException as exc:
+                cap_errors.append(exc)
+            finally:
+                narrow_entered.set()
+                narrow_checked.set()
+
+        def worker_wide() -> None:
+            try:
+                assert narrow_entered.wait(timeout=5)
+                with set_default_torch_num_threads(target_outer):
+                    assert torch.get_num_threads() == 1
+                    wide_entered.set()
+                    assert narrow_checked.wait(timeout=5)
+            except BaseException as exc:
+                cap_errors.append(exc)
+            finally:
+                wide_entered.set()
+
+        t_narrow = threading.Thread(target=worker_narrow)
+        t_wide = threading.Thread(target=worker_wide)
+        t_narrow.start()
+        t_wide.start()
+        t_narrow.join(timeout=5)
+        t_wide.join(timeout=5)
+
+        assert not t_narrow.is_alive()
+        assert not t_wide.is_alive()
+        assert cap_errors == []
+        assert torch.get_num_threads() == baseline
+
         # Verify the process-wide default (observed by newly spawned threads),
         # not just the main thread's OpenMP ICV, was restored to baseline.
         observed: list[int] = []
@@ -477,4 +525,49 @@ def test_numba_workqueue_threading_layer_serializes_concurrent_threads():
     assert errors == []
     assert max_active == 1
     assert os.environ.get("NUMBA_THREADING_LAYER") == prev_env
-    assert numba.config.THREADING_LAYER == prev_cfg
+    assert prev_cfg == numba.config.THREADING_LAYER
+
+
+def test_audio_resampler_torchaudio_concurrent_preserves_mkldnn():
+    from vllm.multimodal import audio as mm_audio
+
+    original = torch.backends.mkldnn.enabled
+    resampler = mm_audio.AudioResampler(target_sr=16000, method="torchaudio")
+    waveform = np.sin(np.linspace(0, 10, 4410, dtype=np.float32))
+
+    barrier = threading.Barrier(2, timeout=5)
+    errors: list[BaseException] = []
+    outputs: list[np.ndarray] = []
+    real_resampler = mm_audio._get_torchaudio_resampler(44100, 16000)
+
+    def check_mkldnn(_module, _inputs) -> None:
+        assert torch.backends.mkldnn.enabled is True
+        barrier.wait()
+        assert torch.backends.mkldnn.enabled is True
+
+    def worker() -> None:
+        try:
+            outputs.append(resampler.resample(waveform, orig_sr=44100))
+            assert torch.backends.mkldnn.enabled is True
+        except BaseException as exc:
+            errors.append(exc)
+
+    handle = real_resampler.register_forward_pre_hook(check_mkldnn)
+    try:
+        torch.backends.mkldnn.enabled = True
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+
+        assert not t1.is_alive()
+        assert not t2.is_alive()
+        assert errors == []
+        assert len(outputs) == 2
+        np.testing.assert_array_equal(outputs[0], outputs[1])
+        assert torch.backends.mkldnn.enabled is True
+    finally:
+        handle.remove()
+        torch.backends.mkldnn.enabled = original
