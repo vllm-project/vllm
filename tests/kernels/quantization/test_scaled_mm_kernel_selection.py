@@ -22,12 +22,16 @@ from vllm.model_executor.kernels.linear import (
     ChannelWiseTorchFp8LinearKernel,
     CPUInt8LinearKernel,
     CutlassFp8BlockLinearKernel,
+    EmulationMxfp4LinearKernel,
+    EmulationMxfp6LinearKernel,
+    EmulationMxfp8LinearKernel,
     Fp8BlockLinearKernel,
     Fp8LinearKernel,
     Fp8LinearLayerConfig,
     HummingFp8LinearKernel,
     Int8LinearKernel,
     Int8LinearLayerConfig,
+    LinearLayerSpec,
     PerTensorTorchFp8LinearKernel,
     RowWiseTorchFp8LinearKernel,
     TritonInt8LinearKernel,
@@ -39,6 +43,7 @@ from vllm.model_executor.kernels.linear import (
     _resolve_backend_kernels,
     init_fp8_linear_kernel,
     init_int8_linear_kernel,
+    init_linear_kernel,
     register_linear_kernel,
 )
 from vllm.model_executor.layers.quantization.utils.humming import prioritize_humming
@@ -48,6 +53,10 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8Static128BlockSym,
     kFp8StaticChannelSym,
     kFp8StaticTensorSym,
+    kMxfp4Static,
+    kMxfp6E2M3Static,
+    kMxfp6E3M2Static,
+    kMxfp8Static,
 )
 from vllm.platforms import PlatformEnum, current_platform
 from vllm.utils.deep_gemm import is_deep_gemm_fp8_linear_requested
@@ -124,6 +133,33 @@ def test_fp8_linear_backend_override(platform_mock, _, monkeypatch, strict):
                 init_kernel()
         else:
             assert type(init_kernel()) is HummingFp8LinearKernel
+
+
+@pytest.mark.parametrize(
+    "weight_key, kernel_cls",
+    [
+        (kMxfp4Static, EmulationMxfp4LinearKernel),
+        (kMxfp6E2M3Static, EmulationMxfp6LinearKernel),
+        (kMxfp6E3M2Static, EmulationMxfp6LinearKernel),
+        (kMxfp8Static, EmulationMxfp8LinearKernel),
+    ],
+)
+@patch("vllm.model_executor.kernels.linear.current_platform")
+def test_init_linear_kernel_selects_family_by_weight_key(
+    platform_mock, weight_key, kernel_cls
+):
+    platform_mock._enum = PlatformEnum.CUDA
+    config = VllmConfig(kernel_config=KernelConfig(linear_backend="emulation"))
+    with (
+        set_current_vllm_config(config),
+        # MXFP4 emulation needs amd-quark.
+        patch.object(kernel_cls, "can_implement", return_value=(True, None)),
+    ):
+        kernel = init_linear_kernel(
+            weight_key, None, LinearLayerSpec(weight_shape=(64, 128))
+        )
+    assert type(kernel) is kernel_cls
+    assert kernel.config.activation_quant_key is None
 
 
 def test_is_supported_is_abstract():
