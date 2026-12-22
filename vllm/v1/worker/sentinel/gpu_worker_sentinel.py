@@ -203,7 +203,7 @@ class WorkerSentinel:
                 tp_group.world_size,
                 timeout=self.worker.parallel_config.cpu_distributed_timeout,
             )
-        # Last, so that no rank waits for this one to rebuild a group.
+        # Check this last, so that no rank waits for this one to rebuild a group.
         raise_if_eplb_apply_failed(self.worker.model_runner.eplb_state)
 
     def scale_down(self, ft_request: FaultToleranceRequest):
@@ -367,7 +367,7 @@ class WorkerSentinel:
     def _clean_worker_state(self):
         model_runner = self.worker.model_runner
         model_runner.execute_model_state = None
-        # A fault in a dummy run skips the connector re-enable at its end.
+        # A fault in a dummy run skips the re-enable at its end, so do it here.
         model_runner.kv_connector.set_disabled(False)
         for req_id in list(model_runner.req_states.req_id_to_index):
             model_runner._remove_request(req_id)

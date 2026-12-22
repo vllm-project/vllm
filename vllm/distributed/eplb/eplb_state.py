@@ -750,8 +750,8 @@ class EplbState:
 
         """
         if self.async_runner is not None:
-            # Raise before any collective: the step after a failed forward runs
-            # on some ranks only.
+            # Only some ranks get here after a failed forward. Raise now, before
+            # they wait for the others in an all-reduce below.
             self.async_runner.raise_if_failed()
         if is_dummy:
             # Do not record load metrics for dummy steps
@@ -888,10 +888,7 @@ class EplbState:
         return self.async_runner is not None and self.async_runner.layers_pending
 
     def _warn_async_rearrangement_in_progress(self) -> None:
-        """Warn with the EP ranks whose async worker is still transferring.
-
-        Must run on every EP rank, since it all-reduces over the EP CPU group.
-        """
+        """Warn with the EP ranks whose async worker is still transferring."""
         assert self.async_runner is not None
         model_state, layer_idx, busy_ranks = self.async_runner.busy_ranks()
         ep_group = get_ep_group()
@@ -1247,8 +1244,8 @@ class EplbState:
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
         if self.async_runner is not None:
-            # Stop first, so that a job planning in the closed policy process
-            # stops instead of failing.
+            # Reset first, so that a job that is planning stops instead of
+            # failing.
             self.async_runner.reset()
         if self.policy_process is not None:
             self.policy_process.close()
@@ -1258,8 +1255,9 @@ class EplbState:
         self.policy_process = None
 
     def drain_async(self) -> None:
-        """Drop the async EPLB cycle once every EP rank finished its submitted
-        job, applying nothing; a full rearrange is expected to follow."""
+        """Drain async EPLB: block until every rank's submitted job is done, then drop
+        the cycle without applying it.
+        """
         if self.async_runner is not None:
             self.async_runner.drain()
 

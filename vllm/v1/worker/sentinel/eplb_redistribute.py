@@ -281,8 +281,9 @@ def reset_eplb_async_state(eplb_state: EplbState | None) -> None:
 
 
 def raise_if_eplb_apply_failed(eplb_state: EplbState | None) -> None:
-    """Fail the recovery if this rank's expert placement may differ from the
-    other ranks', because nothing restores it."""
+    """Raise if a layer failed to apply on this rank, for example because of a GPU
+    fault. This is not recoverable.
+    """
     runner = eplb_state.async_runner if eplb_state is not None else None
     if runner is not None and runner.apply_error is not None:
         raise RuntimeError(
