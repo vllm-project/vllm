@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 from vllm.preload.protocol import WeightCacheKey, WeightCacheState
 from vllm.preload.transport import Seedable, SeedTransport
 from vllm.preload.weight_seed.core import (
+    FABRIC_IPC_BACKEND,
     MOONCAKE_BACKEND,
     PEER_IPC_BACKEND,
     SeedBackend,
@@ -21,10 +22,11 @@ from vllm.preload.weight_seed.core import (
     get_mover,
     parse_seed_backend,
 )
+from vllm.preload.weight_seed.fabric_ipc import local_fabric_key, parse_fabric_key
 from vllm.preload.weight_seed.utils import WeightsSeedPayload, validate_weights_payload
 
 if TYPE_CHECKING:
-    from vllm.preload.ipc_backends.base import IPCBackendBase
+    from vllm.preload.ipc_backends.base import IPCBackendBase, StorageRecord
 
 logger = init_logger(__name__)
 
@@ -140,20 +142,54 @@ class WeightShardSeed(Seedable):
                 f"Seed backend {backend!r} requires node-local weight sharing; "
                 "mirror it over this daemon's Unix socket"
             )
+        fallback = request.get("fallback_backend")
+        if fallback is not None and parse_seed_backend(fallback) == PEER_IPC_BACKEND:
+            raise ValueError(
+                f"Fallback seed backend {fallback!r} requires node-local weight sharing"
+            )
+
+    def _prepare_seed(
+        self,
+        requested: SeedBackend,
+        fallback: SeedBackend | None,
+        peer_key: tuple[str, int] | None,
+        storages: list["StorageRecord"],
+    ) -> dict[str, Any]:
+        if requested == FABRIC_IPC_BACKEND:
+            try:
+                if peer_key is not None:
+                    source_key = local_fabric_key(self.device_index)
+                    if source_key is None or peer_key != source_key:
+                        raise ValueError(
+                            f"NVLink Fabric clique mismatch "
+                            f"(source={source_key}, peer={peer_key})"
+                        )
+                return self._mover(FABRIC_IPC_BACKEND).prepare_seed(storages)
+            except ValueError as e:
+                if fallback is None:
+                    raise
+                logger.info("Falling back from %s to %s (%s)", requested, fallback, e)
+                requested = fallback
+        return self._mover(requested).prepare_seed(storages)
 
     def resolve(self, request: dict[str, Any]) -> WeightsSeedPayload | dict[str, bool]:
         """Describe this rank's shard so a peer can mirror it."""
         if request.get("acknowledge"):
             return self._acknowledge()
-        backend = parse_seed_backend(request.get("seed_backend", PEER_IPC_BACKEND))
+        requested = parse_seed_backend(request.get("seed_backend", PEER_IPC_BACKEND))
+        raw_fallback = request.get("fallback_backend")
+        fallback = None if raw_fallback is None else parse_seed_backend(raw_fallback)
+        raw_peer_key = request.get("fabric_key")
+        peer_key = None if raw_peer_key is None else parse_fabric_key(raw_peer_key)
+        if raw_peer_key is not None and peer_key is None:
+            raise ValueError(f"Malformed fabric_key {raw_peer_key!r}")
         with self._lease_cond:
             if self._release_pending:
                 raise ValueError("Weights are being released")
-            mover = self._mover(backend)
             state = self.state
             if state is None:
                 raise ValueError("Weights are not ready")
-            seed = mover.prepare_seed(state.storages)
+            seed = self._prepare_seed(requested, fallback, peer_key, state.storages)
             self._active_copies += 1
             return {
                 "cache_config": asdict(self.cache_key),
@@ -168,9 +204,19 @@ class WeightShardSeed(Seedable):
 
     def request_params(self, ctx: Any = None) -> dict[str, Any]:
         """Ask the source for the shard, over the fitting mover."""
+        if ctx is not None:
+            return {"seed_backend": parse_seed_backend(ctx)}
         source = self.transport.source if self.transport is not None else None
-        backend = PEER_IPC_BACKEND if isinstance(source, str) else MOONCAKE_BACKEND
-        return {"seed_backend": backend}
+        if isinstance(source, str):
+            return {"seed_backend": PEER_IPC_BACKEND}
+        fabric_key = local_fabric_key(self.device_index)
+        if fabric_key is not None:
+            return {
+                "seed_backend": FABRIC_IPC_BACKEND,
+                "fabric_key": [fabric_key[0], fabric_key[1]],
+                "fallback_backend": MOONCAKE_BACKEND,
+            }
+        return {"seed_backend": MOONCAKE_BACKEND}
 
     def validate_payload(self, payload: Any) -> WeightsSeedPayload:
         """Structural checks plus the shard fingerprint against this rank."""

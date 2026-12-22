@@ -58,7 +58,7 @@ exports GPU weights:
 | Backend | Storage and sharing | Platforms |
 | --- | --- | --- |
 | `torch_ipc` (default) | PyTorch CUDA IPC handles over the local Unix socket | CUDA and ROCm |
-| `vmm_ipc` | CUDA/HIP VMM allocations exported as POSIX file descriptors | CUDA and ROCm on Linux |
+| `vmm_ipc` | CUDA/HIP VMM allocations exported as CUDA FABRIC handles (where supported) or POSIX file descriptors | CUDA and ROCm on Linux |
 
 For example:
 
@@ -356,8 +356,10 @@ rank-matched source. Each mirror node selects the address at its own
 rank`. The draft daemon group's listeners sit past the target group's port
 block on every source node, so the selected address seeds the draft group
 too. An IPv6 source is written `[address]:base_port`. Do not mix remote
-addresses with Unix socket paths in one list. The remote form pulls over
-Mooncake RDMA and requires `--seed-token`.
+addresses with Unix socket paths in one list. The remote form automatically negotiates `fabric_ipc` (CUDA VMM FABRIC handles
+over NVLink / MNNVL) when both peers share an NVLink Fabric clique and the
+source storages are Fabric VMM-backed, falling back to Mooncake RDMA otherwise,
+and requires `--seed-token`.
 
 !!! warning
     The remote control plane accepts JSON seed requests after authenticating
@@ -368,7 +370,8 @@ Mooncake RDMA and requires `--seed-token`.
 ## Copying weights from a running engine (`model_share`)
 
 `--load-format model_share` copies a running `vllm serve` engine's weights
-over Mooncake RDMA without a daemon. Setting `--model-share-config.peers`
+over NVLink/MNNVL Fabric (`fabric_ipc`, when both peers share a Fabric clique
+and source weights are Fabric VMM-backed) or Mooncake RDMA without a daemon. Setting `--model-share-config.peers`
 auto-selects `model_share` when `--load-format` is `auto`; engines export
 after loading (`export=true`) on `port + device_index` by default (or
 `port + (rank % ranks_per_node)` when `ranks_per_node` is set).

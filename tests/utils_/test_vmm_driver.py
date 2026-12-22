@@ -1,17 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import ctypes
+import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from vllm.utils.vmm_driver import (
+    FABRIC_HANDLE_SIZE,
     MEM_HANDLE_TYPE_FABRIC,
     MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
     CudaVmmDriver,
+    VmmDriver,
     _find_loaded_library,
+    get_vmm_driver,
     imex_channel_available,
 )
 
@@ -230,3 +236,169 @@ def test_imex_channel_available_needs_a_channel_that_opens(monkeypatch, tmp_path
 
     (tmp_path / "channel1").touch()
     assert imex_channel_available()
+
+
+def test_fabric_driver_methods_and_validation(monkeypatch):
+    base = VmmDriver.__new__(VmmDriver)
+    assert not base.supports_fabric(0)
+    with pytest.raises(RuntimeError, match="not supported"):
+        base.export_fabric(1)
+    with pytest.raises(RuntimeError, match="not supported"):
+        base.import_fabric(b"\x00" * FABRIC_HANDLE_SIZE)
+    with pytest.raises(RuntimeError, match="not supported"):
+        base.address_range(0x1000)
+    with pytest.raises(RuntimeError, match="not supported"):
+        base.retain_allocation_handle(0x1000)
+
+    driver = CudaVmmDriver.__new__(CudaVmmDriver)
+    driver._rdma_capable = {}
+    driver._fabric_capable = {}
+    monkeypatch.setattr(driver, "error_string", str)
+    raw = bytes(range(FABRIC_HANDLE_SIZE))
+    calls: list[tuple[str, int]] = []
+
+    def fake_export(buf, handle, htype, flags):
+        assert handle == 42 and htype == MEM_HANDLE_TYPE_FABRIC and flags == 0
+        ctypes.memmove(buf, raw, FABRIC_HANDLE_SIZE)
+        calls.append(("export", handle))
+        return 0
+
+    def fake_import(out_handle, buf, htype):
+        assert htype == MEM_HANDLE_TYPE_FABRIC
+        assert ctypes.string_at(buf, FABRIC_HANDLE_SIZE) == raw
+        out_handle._obj.value = 99
+        calls.append(("import", 99))
+        return 0
+
+    def fake_addr_range(out_base, out_size, ptr):
+        assert ptr == 0x200500
+        out_base._obj.value = 0x200000
+        out_size._obj.value = 2 << 20
+        return 0
+
+    def fake_retain(out_handle, ptr):
+        assert ptr.value == 0x200000
+        out_handle._obj.value = 42
+        return 0
+
+    driver._fns = {"export": fake_export, "import": fake_import}
+    driver._lib = SimpleNamespace(
+        cuMemGetAddressRange_v2=fake_addr_range,
+        cuMemRetainAllocationHandle=fake_retain,
+    )
+
+    assert driver.export_fabric(42) == raw
+    assert driver.import_fabric(raw) == 99
+    assert calls == [("export", 42), ("import", 99)]
+    assert driver.address_range(0x200500) == (0x200000, 2 << 20)
+    assert driver.retain_allocation_handle(0x200000) == 42
+    with pytest.raises(ValueError, match="64-byte"):
+        driver.import_fabric(b"short")
+
+
+def test_vmm_allocation_fabric_fallback_and_alignment(monkeypatch):
+    from vllm.preload.ipc_backends import vmm_ipc
+
+    r_fd, w_fd = os.pipe()
+    fabric = [True]
+    created: list[int] = []
+    released: list[int] = []
+    noop = lambda *args, **kwargs: None  # noqa: E731
+
+    def fake_create(size, dev, htype=0):
+        created.append(htype)
+        if htype == MEM_HANDLE_TYPE_FABRIC:
+            fabric[0] = False
+            return 101
+        return 202
+
+    drv = SimpleNamespace(
+        ensure_context=noop,
+        supports_fabric=lambda dev: fabric[0],
+        granularity=lambda dev, htype=0: 4096,
+        create=fake_create,
+        release=released.append,
+        reserve=lambda size: 0x10000,
+        free_reserved=noop,
+        map=noop,
+        unmap=noop,
+        set_access=noop,
+        export_fd=lambda h: os.dup(r_fd),
+        import_fabric=lambda h: 303,
+    )
+    monkeypatch.setattr(vmm_ipc, "get_vmm_driver", lambda: drv)
+    monkeypatch.setattr(torch.accelerator, "synchronize", noop)
+    try:
+        alloc = vmm_ipc.VmmAllocation(1024, 0)
+        assert created == [
+            MEM_HANDLE_TYPE_FABRIC,
+            MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+        ]
+        assert (
+            released == [101] and alloc.fabric_handle is None and alloc.fd is not None
+        )
+        alloc.close()
+        assert 202 in released
+
+        with pytest.raises(ValueError, match="multiple of granularity"):
+            vmm_ipc.VmmAllocation(100, 0, fabric_handle=b"\x01" * FABRIC_HANDLE_SIZE)
+        with pytest.raises(ValueError, match="exactly one"):
+            vmm_ipc.VmmStorage(None, 4096)
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="CUDA VMM FABRIC handle support with IMEX channel required",
+)
+def test_live_fabric_export_import_roundtrip():
+    from contextlib import ExitStack
+
+    from vllm.preload.ipc_backends import vmm_ipc
+
+    driver = get_vmm_driver()
+    if not driver.supports_fabric(0):
+        pytest.skip("CUDA VMM FABRIC handle support with IMEX channel required")
+    payload = torch.arange(1024, dtype=torch.int32, device="cuda:0").view(torch.uint8)
+    with ExitStack() as stack:
+        alloc = vmm_ipc.VmmAllocation(payload.numel(), 0)
+        stack.callback(alloc.close)
+        assert alloc.fabric_handle is not None and alloc.fd is None
+        assert len(alloc.fabric_handle) == FABRIC_HANDLE_SIZE
+        buf = alloc.tensor()
+        buf[: payload.numel()].copy_(payload)
+        torch.accelerator.synchronize(0)
+
+        base, size = driver.address_range(alloc.ptr + 128)
+        assert base == alloc.ptr and size == alloc.size
+        retained = driver.retain_allocation_handle(base)
+        try:
+            assert len(driver.export_fabric(retained)) == FABRIC_HANDLE_SIZE
+        finally:
+            driver.release(retained)
+
+        cache: dict = {}
+        entry = vmm_ipc.VmmStorage(
+            None, alloc.size, 0, fabric_handle=alloc.fabric_handle
+        )
+        rebuilt = entry.rebuild(0, cache)
+        assert rebuilt.owner is entry.rebuild(0, cache).owner
+        assert isinstance(rebuilt.owner, vmm_ipc.VmmAllocation)
+        stack.callback(rebuilt.owner.close)
+        view = torch.empty(0, dtype=torch.uint8, device="cuda:0").set_(
+            rebuilt.storage, 0, (payload.numel(),), (1,)
+        )
+        assert torch.equal(view, payload)
+
+        if torch.accelerator.device_count() >= 2:
+            with torch.accelerator.device_index(1):
+                imported = vmm_ipc.VmmAllocation(
+                    alloc.size, 1, fabric_handle=alloc.fabric_handle
+                )
+                stack.callback(imported.close)
+                dst = torch.empty(payload.numel(), dtype=torch.uint8, device="cuda:1")
+                dst.copy_(imported.tensor()[: payload.numel()], non_blocking=True)
+                torch.accelerator.synchronize(1)
+                assert torch.equal(dst.cpu(), payload.cpu())

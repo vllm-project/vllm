@@ -3,6 +3,7 @@
 """Daemon-to-daemon weight shard seeding."""
 
 from vllm.preload.weight_seed.core import (
+    FABRIC_IPC_BACKEND,
     MOONCAKE_BACKEND,
     PEER_IPC_BACKEND,
     WeightMover,
@@ -17,6 +18,7 @@ from vllm.preload.weight_seed.utils import (
 )
 
 __all__ = [
+    "FABRIC_IPC_BACKEND",
     "PEER_IPC_BACKEND",
     "MOONCAKE_BACKEND",
     "WeightMover",
