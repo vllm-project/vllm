@@ -202,9 +202,11 @@ def _chunk_cumsum_fwd_kernel(
     key=["hdim", "dstate", "chunk_size", "USE_TD"],
 )
 # The strides of the final-state write vary with the cache layout and the
-# slot table; specializing on their values would compile at serving time.
+# slot table, and so does the alignment of the slot indices; specializing on
+# them would compile at serving time.
 @triton.jit(
-    do_not_specialize=["stride_final_states_slot", "stride_final_state_indices"]
+    do_not_specialize=["stride_final_states_slot", "stride_final_state_indices"],
+    do_not_specialize_on_alignment=["final_state_indices_ptr"],
 )
 def _chunk_state_fwd_kernel(
     # Pointers to matrices
@@ -245,8 +247,9 @@ def _chunk_state_fwd_kernel(
     # compiled out.
     USE_TD: tl.constexpr = False,
     # Final-state write (see _chunk_state_fwd): (seq_idx, initial_states or
-    # None, final_states, final_state_indices).
+    # None, final_states), and the slot of each sequence.
     final_states=None,
+    final_state_indices_ptr=None,
     stride_final_states_slot: tl.int64 = 0,
     stride_final_state_indices: tl.int64 = 0,
 ):
@@ -338,9 +341,7 @@ def _chunk_state_fwd_kernel(
         # A chunk that is a whole sequence holds that sequence's final state:
         # write exp(dA_cs_last) * initial state + chunk state, the update
         # _state_passing_fwd_kernel would apply, straight into its cache slot.
-        seq_idx_ptr, initstates_ptr, final_states_ptr, final_state_indices_ptr = (
-            final_states
-        )
+        seq_idx_ptr, initstates_ptr, final_states_ptr = final_states
         seq = tl.load(seq_idx_ptr + pid_c)
         seq_prev = tl.load(seq_idx_ptr + pid_c - 1, mask=pid_c > 0, other=-1)
         seq_next = tl.load(
@@ -490,7 +491,8 @@ def _chunk_state_fwd(
         assert initial_states is None or initial_states.is_contiguous()
         assert final_state_indices is not None
         variant = dict(
-            final_states=(seq_idx, initial_states, final_states, final_state_indices),
+            final_states=(seq_idx, initial_states, final_states),
+            final_state_indices_ptr=final_state_indices,
             stride_final_states_slot=final_states.stride(0),
             stride_final_state_indices=final_state_indices.stride(0),
         )

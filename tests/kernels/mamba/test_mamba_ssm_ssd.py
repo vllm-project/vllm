@@ -1153,6 +1153,46 @@ def test_mamba_chunk_scan_final_states_out(
             assert calls["_chunk_scan_fwd_kernel"] == [short_seq_path]
 
 
+@pytest.mark.parametrize("has_initial_states", [False, True])
+def test_short_seq_path_no_recompile_on_slot_alignment(has_initial_states):
+    """The prefill slots follow the decode rows in the slot table, so their
+    pointer's alignment changes from step to step and must not compile a new
+    binary."""
+    n, chunk_size, nheads, headdim, dstate = 8, 256, 4, 32, 64
+    seqlen = n * 4
+    x = torch.randn(seqlen, nheads, headdim, dtype=torch.bfloat16, device=DEVICE)
+    B = torch.randn(seqlen, 1, dstate, dtype=torch.bfloat16, device=DEVICE)
+    dt = torch.rand(nheads, n, chunk_size, device=DEVICE)
+    cu_chunk_seqlens = torch.arange(n + 1, dtype=torch.int32, device=DEVICE) * 4
+    seq_idx = torch.arange(n, dtype=torch.int32, device=DEVICE)
+    cache = torch.empty(n, nheads, headdim, dstate, device=DEVICE)
+    initial_states = torch.zeros_like(cache) if has_initial_states else None
+    table = torch.arange(-1, n, dtype=torch.int32, device=DEVICE)
+
+    def run(slots):
+        ssd_chunk_state._chunk_state_fwd(
+            B,
+            x,
+            dt,
+            dt.cumsum(-1),
+            cu_chunk_seqlens,
+            seq_idx=seq_idx,
+            initial_states=initial_states,
+            final_states=cache,
+            final_state_indices=slots,
+        )
+
+    def num_binaries():
+        jit_fn = ssd_chunk_state._chunk_state_fwd_kernel.fn
+        return sum(len(caches[0]) for caches in jit_fn.device_caches.values())
+
+    run(table[1:].clone())
+    before = num_binaries()
+    assert before > 0
+    run(table[1:])
+    assert num_binaries() == before
+
+
 SHORT = _SHORT_SEQ_PATH_MIN_SEQS
 
 
