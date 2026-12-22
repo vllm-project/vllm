@@ -121,13 +121,17 @@ def dflash_has_any_non_causal(config: Qwen3Config) -> bool:
 
 
 def dflash_has_any_sliding(config: Qwen3Config) -> bool:
-    """Whether any draft layer uses sliding-window attention, resolved from config
-    (config mirror of `_resolve_layer_attention`, usable pre-build)."""
-    dflash_config = getattr(config, "dflash_config", None) or {}
-    layer_types = getattr(config, "layer_types", None) or ()
-    return bool(dflash_config.get("use_swa", False)) or (
-        _SLIDING_ATTENTION in layer_types
-    )
+    """Whether any draft layer attends over a bounded context window, resolved
+    from config (config mirror of `_resolve_layer_attention`, usable pre-build)."""
+    for layer_idx in range(config.num_hidden_layers):
+        try:
+            window, _ = _resolve_layer_attention(config, layer_idx)
+        except ValueError:
+            # Windowed without a window size; it fails when the layer is built.
+            return True
+        if window is not None:
+            return True
+    return False
 
 
 def _reads_raw_weights(projs: list[nn.Module]) -> bool:
@@ -238,6 +242,15 @@ def _resolve_layer_attention(
                 "DFlash sliding attention requires a window size configured in "
                 "dflash_config.swa_window_size or the top-level sliding_window."
             )
+    else:
+        # Some exports state the window per layer and leave `layer_types` at
+        # full attention (Qwen3.8-27B-DMTP). A window shorter than the trained
+        # context is what the layer was trained with, so honor it.
+        windows = dflash_config.get("draft_layer_context_windows")
+        window = windows[layer_idx] if windows else None
+        max_positions = getattr(config, "max_position_embeddings", None)
+        if window is not None and (max_positions is None or window < max_positions):
+            sliding_window = window
 
     return sliding_window, _dflash_layer_causal(config, layer_idx)
 
@@ -465,7 +478,9 @@ class DFlashQwen3Attention(nn.Module):
                 self.q_norm.variance_epsilon,
                 _encode_layer_name(self.attn.layer_name),
             )
-            output, _ = self.o_proj(self.attn(q, None, None))
+            output, _ = self.o_proj(
+                self.apply_attention_output(self.attn(q, None, None), hidden_states)
+            )
             return output
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
@@ -483,11 +498,18 @@ class DFlashQwen3Attention(nn.Module):
         if self.v_scale is not None:
             v = v * self.v_scale
         attn_output = self.attn(q, k, v)
-        output, _ = self.o_proj(attn_output)
+        output, _ = self.o_proj(self.apply_attention_output(attn_output, hidden_states))
+        return output
+
+    def apply_attention_output(
+        self, output: torch.Tensor, hidden_states: torch.Tensor
+    ) -> torch.Tensor:
         return output
 
 
 class DFlashQwen3DecoderLayer(nn.Module):
+    attention_cls = DFlashQwen3Attention
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -522,7 +544,7 @@ class DFlashQwen3DecoderLayer(nn.Module):
         # distilled the other way has to say so here.
         is_neox_style = getattr(config, "is_neox_style", True)
 
-        self.self_attn = DFlashQwen3Attention(
+        self.self_attn = self.attention_cls(
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
             max_position=config.max_position_embeddings,

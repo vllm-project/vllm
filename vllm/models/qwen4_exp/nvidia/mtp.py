@@ -135,6 +135,11 @@ def _make_draft_vllm_config(
     if speculative_config is None or speculative_config.draft_model_config is None:
         raise ValueError("speculative_config.draft_model_config must be set")
 
+    if speculative_config.custom_method == "dmtp":
+        # DMTP's external draft config describes DFlash2, while native MTP
+        # layers are built from the target's Qwen4 configuration.
+        return vllm_config
+
     draft_quant_config = get_draft_quant_config(vllm_config)
 
     # inject packed and ignored modules to the quantization config of draft model
