@@ -213,6 +213,8 @@ When the head block (least recently used block) of the free queue is cached, we 
 
 In this example, we assume the block size is 4 (each block can cache 4 tokens), and we have 10 blocks in the KV-cache manager in total.
 
+In the figures, the `Ref cnt` column next to Cache Blocks shows the `ref_cnt` of each cached block. It is a field of the block, not of the dict. A block with a count of 0 is in the free queue. A cached block in use is not in the free queue, but it is still in the cache and can be hit by other requests. Blocks without a hash are not in Cache Blocks, so their count is not shown.
+
 **Time 1: The cache is empty and a new request comes in.** We allocate 4 blocks. 3 of them are already full and cached. The fourth block is partially full with 3 of 4 tokens.
 
 ![Example Time 1](../assets/design/prefix_caching/example-time-1.png)
