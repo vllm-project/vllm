@@ -368,7 +368,10 @@ def test_mla_layers_select_backends_by_their_own_dims(dist_init, default_vllm_co
     ],
 )
 def test_backend_rejects_unsupported_mla_dims(backend_name, supported, unsupported):
-    backend_cls = AttentionBackendEnum[backend_name].get_class()
+    try:
+        backend_cls = AttentionBackendEnum[backend_name].get_class()
+    except ImportError as error:
+        pytest.skip(f"Optional backend dependency unavailable: {error}")
     assert backend_cls.supports_mla_dims(supported) is None
     assert backend_cls.supports_mla_dims(unsupported) is not None
 
