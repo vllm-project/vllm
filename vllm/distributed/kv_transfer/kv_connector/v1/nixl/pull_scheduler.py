@@ -70,6 +70,11 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
             params is not None
             and params.get("do_remote_decode")
             and self.is_bidirectional_kv_xfer_enabled
+            # Only one transfer per request: update_state_after_alloc
+            # skips registration once this is set, so counting here
+            # would strand the request in WAITING_FOR_REMOTE_KVS after
+            # preemption + cache eviction (reproduced by reviewer).
+            and not params.get("_remote_blocks_processed")
             and params.get("remote_block_ids")
             and all(
                 p in params

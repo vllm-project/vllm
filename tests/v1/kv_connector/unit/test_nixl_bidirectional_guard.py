@@ -69,3 +69,21 @@ def test_decode_pull_with_bidirectional_still_counts():
     blocks.get_num_hashed_blocks_per_group.return_value = (0,)
     scheduler.update_state_after_alloc(request, blocks, tokens)
     assert request.request_id in scheduler._reqs_need_recv
+
+
+def test_decode_pull_after_blocks_processed_is_not_counted():
+    """After the first admission set _remote_blocks_processed (one
+    transfer per request), a preemption + cache eviction re-admission
+    must not count a decode pull: update_state_after_alloc will not
+    register a read for it, so counting would strand the request in
+    WAITING_FOR_REMOTE_KVS with an empty reqs_to_recv (reviewer
+    reproduction: (96, True) counted, nothing registered)."""
+    scheduler = _make_scheduler(bidirectional=True)
+    request = _make_request()
+    request.kv_transfer_params["_remote_blocks_processed"] = True
+    tokens, wait_for_remote = scheduler.get_num_new_matched_tokens(request, 0)
+    assert tokens == 0
+    assert wait_for_remote is False
+    blocks = MagicMock()
+    scheduler.update_state_after_alloc(request, blocks, 0)
+    assert request.request_id not in scheduler._reqs_need_recv
