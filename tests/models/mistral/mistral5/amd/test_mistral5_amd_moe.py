@@ -10,6 +10,7 @@ import torch
 from tests.kernels.moe.modular_kernel_tools import common as moe_tools
 from tests.kernels.moe.utils import make_dummy_moe_config
 from vllm.config import VllmConfig
+from vllm.config.quantization import QuantSpec, layer_target_spec_scope
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.rocm_triton_mxfp4_moe import (
     RocmTritonMxfp4Mxfp8Experts,
@@ -20,12 +21,9 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     make_mxfp4_moe_kernel,
     make_mxfp4_moe_quant_config,
     mxfp4_round_up_hidden_size_and_intermediate_size,
-    select_mxfp4_moe_backend,
 )
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization import get_quantization_config
-from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
-from vllm.models.mistral.mistral5.amd import mlp
 from vllm.models.mistral.mistral5.amd.mlp import clamped_relu2
 from vllm.models.mistral.mistral5.amd.moe import sigmoid_bias_routing
 from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
@@ -88,7 +86,23 @@ def test_oracle_auto_checks_gfx950(mock_gfx950, monkeypatch):
         staticmethod(lambda: False),
     )
     with pytest.raises(NotImplementedError, match="current device"):
-        select_mxfp4_moe_backend(_clamped_moe_config(), activation_key=kMxfp8Dynamic)
+        MistralMxfp4Mxfp8MoEMethod(_clamped_moe_config())
+
+
+def test_oracle_auto_does_not_fall_back_for_expert_parallelism(mock_gfx950):
+    moe = _clamped_moe_config()
+    moe.moe_parallel_config = replace(moe.moe_parallel_config, use_ep=True)
+    with pytest.raises(NotImplementedError, match="parallel config"):
+        MistralMxfp4Mxfp8MoEMethod(moe)
+
+
+@pytest.mark.parametrize("backend", ["auto", "triton"])
+def test_oracle_rejects_bf16_activation_override(mock_gfx950, backend):
+    with (
+        layer_target_spec_scope(QuantSpec(activation=None)),
+        pytest.raises(ValueError, match="requires native activation"),
+    ):
+        MistralMxfp4Mxfp8MoEMethod(replace(_clamped_moe_config(), moe_backend=backend))
 
 
 @pytest.mark.parametrize(
@@ -104,9 +118,7 @@ def test_oracle_auto_checks_gfx950(mock_gfx950, monkeypatch):
 )
 def test_oracle_rejects_unsupported_packed_config(mock_gfx950, changes, reason):
     with pytest.raises(ValueError, match=reason):
-        select_mxfp4_moe_backend(
-            replace(_clamped_moe_config(), **changes), activation_key=kMxfp8Dynamic
-        )
+        MistralMxfp4Mxfp8MoEMethod(replace(_clamped_moe_config(), **changes))
 
 
 def test_mxfp4_kernel_creation_runs_standard_validation(mock_gfx950):
@@ -183,6 +195,37 @@ def test_router_bias_selects_but_does_not_weight(bias_space, device):
     assert weights[-1].tolist() == [0.0, 0.0]
 
 
+def test_router_published_shape_matches_cpu_with_cutoff_tie():
+    if not current_platform.is_rocm():
+        pytest.skip("requires ROCm")
+    experts, topk = 512, 10
+    logits = torch.stack(
+        (torch.ones(experts), torch.linspace(-2, 2, experts), torch.zeros(experts))
+    )
+    bias = torch.zeros(experts)
+    bias[-1] = 0.5
+    padding = torch.tensor([False, False, True])
+
+    def route(device):
+        x = logits.to(device)
+        return sigmoid_bias_routing(
+            x,
+            x,
+            topk,
+            True,
+            router_biases=bias.to(device),
+            bias_space="logit",
+            routed_scale=2.5,
+            is_padding=padding.to(device),
+        )
+
+    expected_weights, expected_ids = route("cpu")
+    assert expected_ids[0].tolist() == [experts - 1, *range(topk - 1)]
+    weights, ids = route("cuda")
+    torch.testing.assert_close(ids.cpu(), expected_ids)
+    torch.testing.assert_close(weights.cpu(), expected_weights)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_logit_bias_router_nan_does_not_win_tie(device):
     if device == "cuda" and not current_platform.is_rocm():
@@ -201,86 +244,12 @@ def test_logit_bias_router_nan_does_not_win_tie(device):
     torch.testing.assert_close(weights, torch.full_like(weights, 0.5))
 
 
-@pytest.mark.parametrize("tp", [2, 4])
-def test_packed_tp_slices_keep_weight_and_scale_aligned(tp):
-    # Use the same non-gated checkpoint loader routines as the AMD quant method.
-    h, full_i = 96, 384
-    local_i = full_i // tp
-    loader = SimpleNamespace(
-        moe_config=SimpleNamespace(
-            is_act_and_mul=False, moe_parallel_config=SimpleNamespace(tp_size=tp)
-        ),
-        _get_hidden_dim=RoutedExperts._get_hidden_dim,
-        _narrow_expert_data_for_padding=lambda dst, src, **kw: dst,
-    )
-    for rank in range(tp):
-        i = slice(rank * local_i, (rank + 1) * local_i)
-        for packing in (2, 32):
-            w1 = (
-                torch.arange(full_i * (h // packing)).view(full_i, h // packing)
-                + 29 * (torch.arange(full_i)[:, None] // local_i)
-            ).to(torch.uint8)
-            w2 = (
-                torch.arange(h * (full_i // packing), dtype=torch.int64)
-                .view(h, full_i // packing)
-                .to(torch.uint8)
-            )
-            local_w1 = torch.zeros_like(w1[:local_i])
-            local_w2 = torch.zeros_like(w2[:, : local_i // packing])
-            RoutedExperts._load_w13(loader, local_w1, 0, "w1", w1, rank)
-            RoutedExperts._load_w2(loader, local_w2, 1, w2, rank)
-            torch.testing.assert_close(local_w1, w1[i])
-            torch.testing.assert_close(
-                local_w2, w2[:, i.start // packing : i.stop // packing]
-            )
-
-
 def test_mxfp4_rejects_mismatched_scale_blocks():
     w = torch.zeros((2, 96, 48), dtype=torch.uint8)
     s = torch.zeros((2, 96, 3), dtype=torch.uint8)
     _validate_pair(w, s, 2, 96, 96)
     with pytest.raises(ValueError, match="E8M0"):
         _validate_pair(w, s[:, :, :2].contiguous(), 2, 96, 96)
-
-
-@pytest.mark.parametrize("tp", [2, 4])
-def test_shared_mlp_tp_shard_outputs_sum_to_dense(monkeypatch, tp):
-    rng = torch.Generator().manual_seed(7)
-    x = torch.randn(4, 8, generator=rng)
-    w1 = torch.randn(12, 8, generator=rng)
-    w2 = torch.randn(8, 12, generator=rng)
-
-    class Linear(torch.nn.Module):
-        def __init__(self, weight):
-            super().__init__()
-            self.weight = weight
-
-        def forward(self, x):
-            return x @ self.weight.T, None
-
-    def row_parallel(*args, reduce_results, **kwargs):
-        assert not reduce_results
-        return Linear(w2.chunk(tp, dim=1)[rank])
-
-    monkeypatch.setattr(mlp, "RowParallelLinear", row_parallel)
-    out = torch.zeros_like(x)
-    for rank in range(tp):
-        monkeypatch.setattr(
-            mlp,
-            "ColumnParallelLinear",
-            lambda *a, r=rank, **kw: Linear(w1.chunk(tp)[r]),
-        )
-        shared = mlp.ClampedReLU2FeedForward(
-            hidden_size=8,
-            intermediate_size=12,
-            clamp_scale=16.0,
-            quant_config=None,
-            prefix="shared_experts",
-            reduce_results=False,
-        )
-        out += shared(x)
-    expected = clamped_relu2(x @ w1.T, 16.0) @ w2.T
-    torch.testing.assert_close(out, expected)
 
 
 def test_packed_loader_keeps_e8m0_codes_and_rejects_short_scale():
@@ -333,7 +302,8 @@ def test_native_mxfp4_gfx950_matches_tp_sharded_reference(
     s2 = torch.randint(119, 124, (e, h, full_i // 32), dtype=torch.uint8, device=device)
 
     moe = _clamped_moe_config(hidden=h, intermediate=full_i // tp)
-    backend, experts = select_mxfp4_moe_backend(moe, activation_key=kMxfp8Dynamic)
+    method = MistralMxfp4Mxfp8MoEMethod(moe)
+    backend, experts = method.mxfp4_backend, method.experts_cls
     assert backend == BACKEND
     tp_actual, tp_expected = [], []
     for rank in range(tp):

@@ -18,14 +18,18 @@ does that with all scores held in registers: each score is packed with its
 expert index into a unique, order-preserving int64 key, so every round is a
 single `tl.max` plus an equality invalidate (no argmax pair reduction, no
 LDS round trips, ties broken towards the lower expert id).
+
+The shape limits below are dispatch heuristics for the grouped AITER router,
+not kernel limits. Mistral 5 calls this kernel directly with 512 experts and
+top-10 routing for both decode and prefill.
 """
 
 import torch
 
 from vllm.triton_utils import tl, triton
 
-# Shape bounds, not model bounds: no checkpoint is assumed. _MAX_TOKENS limits
-# this to single-token batches, i.e. one request decoding without speculation.
+# _MAX_TOKENS limits the grouped-router fast path to single-token batches,
+# i.e. one request decoding without speculation.
 # That is where it shows end to end (+0.4% to +4.2% output throughput across
 # five models on MI355X); at larger batches the router is a smaller share of
 # the step and the gain is within noise, so those keep AITER.

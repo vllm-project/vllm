@@ -70,7 +70,9 @@ class MistralMxfp4Mxfp8MoEMethod(Mxfp4MoEMethod):
         super().__init__(moe, activation_key=kMxfp8Dynamic)
 
     def _select_backend(self):
-        return select_mxfp4_moe_backend(self.moe, activation_key=kMxfp8Dynamic)
+        return select_mxfp4_moe_backend(
+            self.moe, activation_key=kMxfp8Dynamic, require_native_activation=True
+        )
 
     @property
     def supports_eplb(self) -> bool:

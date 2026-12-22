@@ -6,7 +6,11 @@ import torch
 
 import vllm.envs as envs
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.activation import (
+    ApplyMoEActivationConfig,
+    MoEActivation,
+    apply_moe_activation,
+)
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -128,7 +132,9 @@ def fused_mxfp4_experts(
     s2: torch.Tensor,
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
-    clamp_scale: float,
+    workspace13: torch.Tensor,
+    workspace2: torch.Tensor,
+    activation_config: ApplyMoEActivationConfig,
 ) -> None:
     """Run one TP shard. Only the caller reduces across TP ranks."""
     tokens, hidden = x.shape
@@ -147,9 +153,9 @@ def fused_mxfp4_experts(
         topk_ids.clamp_min(0), block_m, num_experts, pad_sorted_ids=True
     )
 
-    def gemm(a, w, scale, n, k, a_div, apply_weights, out_dtype):
+    def gemm(a, w, scale, out, a_div, apply_weights):
         q, a_scale = mxfp8_e4m3_quantize(a.contiguous())
-        out = torch.empty((routes, n), dtype=out_dtype, device=a.device)
+        n, k = out.size(1), a.size(1)
         block_n, block_k = 64, 128
         _expert_gemm[(expert_ids.numel(), triton.cdiv(n, block_n))](
             q.view(torch.uint8),
@@ -173,13 +179,21 @@ def fused_mxfp4_experts(
             block_k,
             num_warps=4,
         )
-        return out
 
-    gate = gemm(x, w1, s1, intermediate, hidden, topk, False, x.dtype)
-    # Match the checkpoint's BF16 rounding point before squaring.
-    clamped = (clamp_scale * torch.tanh(gate.float() / clamp_scale)).to(gate.dtype)
-    act = clamped.relu().square()
-    down = gemm(act, w2, s2, hidden, intermediate, 1, True, torch.float32)
+    gate = workspace13.view(routes, intermediate)
+    act = workspace2.view(-1)[: routes * intermediate].view_as(gate)
+    gemm(x, w1, s1, gate, topk, False)
+    apply_moe_activation(
+        MoEActivation.CLAMPED_RELU2_NO_MUL,
+        act,
+        gate,
+        activation_config=activation_config,
+    )
+    # GEMM2 quantizes act before overwriting its storage. Use workspace2
+    # because the final output can alias workspace13.
+    down = workspace2.view(torch.float32).view(-1)[: routes * hidden]
+    down = down.view(routes, hidden)
+    gemm(act, w2, s2, down, 1, True)
     output.copy_(down.view(tokens, topk, hidden).sum(dim=1))
 
 
@@ -284,7 +298,8 @@ class RocmTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         expert_tokens_meta,
         activation,
     ):
-        return (0,), (0,), (M, K)
+        # Both workspaces are BF16; GEMM2 needs two BF16 slots per FP32 value.
+        return (M * topk, N), (M * topk, max(N, 2 * K)), (M, K)
 
     def finalize_weight_and_reduce_impl(self) -> TopKWeightAndReduceNoOP:
         return TopKWeightAndReduceNoOP()
@@ -308,10 +323,18 @@ class RocmTritonMxfp4Mxfp8Experts(mk.FusedMoEExpertsModular):
         apply_router_weight_on_input,
     ):
         assert expert_map is None and not apply_router_weight_on_input
-        clamp = self.moe_config.activation_clamped_relu2_limit
-        assert clamp is not None
         s1, s2 = self.w1_scale, self.w2_scale
         assert s1 is not None and s2 is not None
         fused_mxfp4_experts(
-            output, hidden_states, w1, s1, w2, s2, topk_ids, topk_weights, clamp
+            output,
+            hidden_states,
+            w1,
+            s1,
+            w2,
+            s2,
+            topk_ids,
+            topk_weights,
+            workspace13,
+            workspace2,
+            self.activation_config,
         )
