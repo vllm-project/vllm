@@ -44,6 +44,10 @@ class SnapshotCache:
     """Track reusable prefixes independently of request block tables. Pins
     affect eviction order only, not block reference counts."""
 
+    # Pinned windows are outside the LRU. Use last_use to remember a
+    # concurrent hit until the last unpin, regardless of release order.
+    _SHARED_HIT = -1
+
     def __init__(
         self, layout: SnapshotLayout, *, eviction: type[SnapshotLRU] = SnapshotLRU
     ) -> None:
@@ -185,6 +189,8 @@ class SnapshotCache:
             while node is not None and node.position > num_local_tokens:
                 node = node.parent
         if node is not None and node.alive:
+            if node.pins and self.layout.window_span is not None:
+                node.last_use = self._SHARED_HIT
             self._move_pin(rs, node)
 
     def uses_remote_state(self, request_id: str) -> bool:
@@ -209,6 +215,9 @@ class SnapshotCache:
             self._remove(old)
         elif old.state is not None or not old.children:
             self.eviction.add(old)
+        elif old.last_use == self._SHARED_HIT:
+            # An invalidated window with live children stays out of the LRU.
+            old.last_use = 0
 
     def committed_length(self, request_id: str, *, resumable_only: bool = False) -> int:
         """A lost checkpoint still marks progress, but cannot count as a hit."""
@@ -350,13 +359,17 @@ class SnapshotCache:
         tip = rs.current_snapshot
         if not self.hybrid and tip is not None and tip.alive:
             self.eviction.refresh_chain(tip)
-        fresh = tip is not None and not tip.last_use and not rs.num_hit
+        last_use = tip.last_use if tip is not None else 0
         self._move_pin(rs, None)
         # An exact replay reads the parent, then republishes the tip.
         if (
             tip is not None
             and tip.position == sparse_prompt_end
-            and (fresh or rs.num_hit == tip.position - self.alignment)
+            and last_use != self._SHARED_HIT
+            and (
+                (not last_use and not rs.num_hit)
+                or rs.num_hit == tip.position - self.alignment
+            )
         ):
             self.eviction.prefer_replay(tip, self.alignment)
         if completed_turn_hashes is not None:

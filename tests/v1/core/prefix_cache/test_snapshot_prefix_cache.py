@@ -1204,6 +1204,43 @@ def test_sparse_replay_eviction(reuse: str):
     check_cache(_cache(scheduler), quiescent=True)
 
 
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("first", ["writer", "extension", "shorter"])
+def test_sparse_extension_hit_while_pinned(replay: bool, first: str):
+    scheduler = _scheduler([_fa_group(), _swa_group(2 * BS)], num_blocks=32)
+    manager = scheduler.kv_cache_manager
+    prompt = list(range(8 * BS))
+    if replay:
+        _run(scheduler, _request(prompt))
+        manager.new_step_starts()
+
+    writer, reader = _request(prompt), _request(prompt + [0])
+    hit, length, _ = manager.get_computed_blocks(writer)
+    assert length == (len(prompt) - BS if replay else 0)
+    _allocate(scheduler, writer, len(prompt) - length, hit, local=length)
+    manager.new_step_starts()
+    shorter = _request(prompt[:-1]) if first == "shorter" else None
+    if shorter is not None:
+        # Releasing a separate reader of the parent changes its LRU age.
+        hit, length, _ = manager.get_computed_blocks(shorter)
+        assert length == len(prompt) - BS
+        _allocate(scheduler, shorter, BS - 1, hit, local=length)
+    hit, length, _ = manager.get_computed_blocks(reader)
+    assert length == len(prompt)
+    _allocate(scheduler, reader, 1, hit, local=length)
+
+    if shorter is not None:
+        manager.free(shorter)
+    order = (writer, reader) if first == "writer" else (reader, writer)
+    for request in order:
+        manager.free(request)
+    held = _pop_uncached(scheduler)
+    held += manager.block_pool.get_new_blocks(1)
+    assert _hit(scheduler, prompt + [0]) == len(prompt)
+    manager.block_pool.free_blocks(held)
+    check_cache(_cache(scheduler), quiescent=True)
+
+
 def test_sparse_prefill_can_borrow_an_earlier_sibling_window():
     scheduler = _scheduler(LAYOUTS["swa"](), num_blocks=128)
     tokens = list(range(512))
