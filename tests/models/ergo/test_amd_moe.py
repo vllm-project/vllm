@@ -147,7 +147,7 @@ _calls = {"attention": 0, "moe": 0, "pull": 0}
 
 def _count_calls(model) -> None:
     """Counts this worker's `sp_reduce_scatter_fp32` calls in Ergo's attention and
-    in its MoE, and its Ulysses peer-pull exchanges to heads, from here on."""
+    in its MoE, and its Ulysses peer-pull exchanges to tokens, from here on."""
     from vllm.models.ergo.amd import attention, moe
 
     for name, module in (("attention", attention), ("moe", moe)):
@@ -162,13 +162,13 @@ def _count_calls(model) -> None:
     _calls["pull"] = 0
     exchange = model.model.layers[0].attention.ulysses_exchange
     if exchange is not None:
-        to_heads = exchange.to_heads
+        pull_tokens = exchange.pull_tokens
 
-        def pulled(x: torch.Tensor) -> torch.Tensor:
+        def pulled(num_tokens: int, rows: int) -> torch.Tensor:
             _calls["pull"] += 1
-            return to_heads(x)
+            return pull_tokens(num_tokens, rows)
 
-        exchange.to_heads = pulled
+        exchange.pull_tokens = pulled
 
 
 def _num_calls(model) -> dict[str, int]:
@@ -408,9 +408,11 @@ def _ulysses_peer_pull_rank(monkeypatch, tp_size, pp_size, rank, port) -> None:
         # tokens in the buffer; most sizes pad the last rank.
         sizes = (max_tokens, max_tokens - 3, 5, 16 * tp_size + 1, 1, 37)
         sizes += (16 * tp_size, max_tokens - tp_size)
-        # Ergo's widths a rank.
-        qkv_cols, o_cols = 10240 // tp_size, 8192 // tp_size
-        exchange = UlyssesExchange.build(max_tokens, qkv_cols, o_cols, torch.bfloat16)
+        # Ergo's heads a rank.
+        ones = torch.ones(128, device=device)
+        exchange = UlyssesExchange.build(
+            max_tokens, 64 // tp_size, 8 // tp_size, ones, None, torch.bfloat16
+        )
         assert exchange is not None
         barrier = _SkewedBarrier(exchange.handle)
         m.setattr(exchange, "handle", barrier)
@@ -423,20 +425,21 @@ def _ulysses_peer_pull_rank(monkeypatch, tp_size, pp_size, rank, port) -> None:
             # Another rank reads late, after its barriers.
             barrier.late = (layer + 1) % tp_size == rank
             x = torch.randn(
-                rows, tp_size * qkv_cols, generator=g, device=device
+                rows, tp_size * exchange.qkv_cols, generator=g, device=device
             ).bfloat16()
-            heads = exchange.to_heads(x)
+            exchange.q_buffer[:rows].copy_(x)
+            heads = exchange.pull_heads(rows)
             attn_out = torch.randn(
-                num_tokens, o_cols, generator=g, device=device
+                num_tokens, exchange.o_cols, generator=g, device=device
             ).bfloat16()
-            exchanged.append((x, heads, attn_out, exchange.to_tokens(attn_out, rows)))
+            exchange.o_buffer[:num_tokens].copy_(attn_out)
+            tokens = exchange.pull_tokens(num_tokens, rows)
+            exchanged.append((x, heads, attn_out, tokens))
         for x, heads, attn_out, tokens in exchanged:
             rows = x.shape[0]
+            torch.testing.assert_close(heads, attention._to_heads(x), atol=0, rtol=0)
             torch.testing.assert_close(
-                heads, attention._to_heads(x, None), atol=0, rtol=0
-            )
-            torch.testing.assert_close(
-                tokens, attention._to_tokens(attn_out, rows, None), atol=0, rtol=0
+                tokens, attention._to_tokens(attn_out, rows), atol=0, rtol=0
             )
 
 
@@ -451,6 +454,114 @@ def test_ulysses_peer_pull_matches_rccl(monkeypatch, tp_size: int):
     both before the inputs are staged and between a barrier and the pull it
     releases."""
     multi_process_parallel(monkeypatch, tp_size, 1, _ulysses_peer_pull_rank)
+
+
+def _qk_norm_rope(qkv, heads, kv_heads, q_weight, k_weight, eps, positions, cos_sin):
+    """Ergo's QK norm and RoPE of `[n, q | k | v]` in float64, without V."""
+    n, dim = qkv.shape[0], q_weight.shape[0]
+    qk = qkv[:, : (heads + kv_heads) * dim].double().view(n, heads + kv_heads, dim)
+    weight = torch.stack([q_weight] * heads + [k_weight] * kv_heads).double()
+    qk = qk / (qk.square().mean(-1, keepdim=True) + eps).sqrt() * weight
+    if cos_sin is not None:
+        cos, sin = cos_sin[positions].double()[:, None].chunk(2, -1)
+        even, odd = qk[..., 0::2], qk[..., 1::2]
+        qk = torch.stack([even * cos - odd * sin, even * sin + odd * cos], -1)
+    return qk.reshape(n, -1)
+
+
+@ray.remote(num_gpus=1, max_calls=1)
+def _ulysses_normed_pull_rank(monkeypatch, tp_size, pp_size, rank, port) -> None:
+    from tests.utils import init_test_distributed_environment
+    from vllm.distributed import ensure_model_parallel_initialized
+    from vllm.models.ergo.amd.ops.ulysses_exchange import UlyssesExchange
+    from vllm.utils.math_utils import cdiv
+
+    # Ergo's heads a rank.
+    heads, kv_heads, dim = 64 // tp_size, 8 // tp_size, 128
+    cols = (heads + 2 * kv_heads) * dim
+    with monkeypatch.context() as m:
+        m.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+        m.delenv("HIP_VISIBLE_DEVICES", raising=False)
+        device = torch.device("cuda", rank)
+        torch.accelerator.set_device_index(device)
+        init_test_distributed_environment(tp_size, pp_size, rank, port)
+        ensure_model_parallel_initialized(tp_size, pp_size)
+        max_tokens = 256 * tp_size
+        # The same draws on every rank.
+        g = torch.Generator(device).manual_seed(0)
+        randn = partial(torch.randn, generator=g, device=device)
+        angles = torch.arange(5000, device=device)[:, None] / 1e4 ** (
+            torch.arange(0, dim, 2, device=device) / dim
+        )
+        rope = torch.cat([angles.cos(), angles.sin()], 1)
+        exchange = UlyssesExchange.build(
+            max_tokens, heads, kv_heads, rope.new_ones(dim), rope, torch.bfloat16
+        )
+        assert exchange is not None
+        barrier = _SkewedBarrier(exchange.handle)
+        m.setattr(exchange, "handle", barrier)
+        steps = []
+        cases = [
+            (num_tokens, local)
+            for num_tokens in (max_tokens, max_tokens - 3, 5 * tp_size + 1)
+            for local in (True, False)
+        ]
+        for layer, (num_tokens, local) in enumerate(cases):
+            rows = cdiv(num_tokens, tp_size)
+            x = (randn(rows * tp_size, tp_size * cols) * 3).bfloat16()
+            positions = torch.randint(
+                0, 5000, (num_tokens,), generator=g, device=device
+            )
+            weights = (randn(dim).abs() + 0.5, randn(dim).abs() + 0.5)
+            args = (*weights, 1e-12, positions, rope if local else None)
+            # `[blocks, 1 head, 32 rows, K | V]`, and a slot or none (-1) a row.
+            stored = local and kv_heads == 1
+            cache = torch.full((max_tokens // 16, 1, 32, 2 * dim), 7.0, device=device)
+            cache = cache.bfloat16()
+            k_cache, v_cache = cache.transpose(1, 2).split(dim, -1)
+            slots = torch.randperm(2 * max_tokens, generator=g, device=device)
+            slots = slots[:num_tokens]
+            slots[::7] = -1
+            views = (k_cache, v_cache, slots, 32, *k_cache.stride()[:2])
+            if layer % tp_size == rank:
+                # This layer's inputs arrive late on one rank.
+                torch.cuda._sleep(1_000_000)
+            # Another rank reads late, after its barriers.
+            barrier.late = (layer + 1) % tp_size == rank
+            exchange.q_buffer[:rows].copy_(x[rank * rows : (rank + 1) * rows])
+            q, k, v = exchange.pull_heads_normed(rows, *args, views if stored else None)
+            # The regions' barriers pair up, as in a layer.
+            exchange.pull_tokens(num_tokens, rows)
+            mine = x[:num_tokens, rank * cols : (rank + 1) * cols]
+            steps.append((args, mine, q, k, v, cache, slots, stored))
+        for args, mine, q, k, v, cache, slots, stored in steps:
+            # One BF16 rounding of an FP32 result.
+            torch.testing.assert_close(
+                torch.cat([q, k], 1).double(),
+                _qk_norm_rope(mine, heads, kv_heads, *args),
+                rtol=2**-8,
+                atol=1e-5,
+            )
+            torch.testing.assert_close(v, mine[:, -kv_heads * dim :], rtol=0, atol=0)
+            expected = torch.full_like(cache, 7.0).view(-1, 2 * dim)
+            if stored:
+                held = slots >= 0
+                expected[slots[held]] = torch.cat([k, v], 1)[held]
+            torch.testing.assert_close(
+                cache.reshape(-1, 2 * dim), expected, rtol=0, atol=0
+            )
+
+
+@pytest.mark.parametrize(
+    "tp_size", [pytest.param(n, marks=multi_gpu_marks(num_gpus=n)) for n in (2, 4, 8)]
+)
+@pytest.mark.timeout(600)
+def test_ulysses_normed_pull_matches_float64(monkeypatch, tp_size: int):
+    """The QKV pull with QK norm and RoPE in its launch matches the exchange,
+    norm and rotation in float64 up to one BF16 rounding, and stores the K and V
+    it returns in the KV cache rows of their slots alone; with and without RoPE
+    and the store, with padding rows and with rank skew."""
+    multi_process_parallel(monkeypatch, tp_size, 1, _ulysses_normed_pull_rank)
 
 
 @gfx950_only

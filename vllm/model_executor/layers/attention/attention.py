@@ -559,9 +559,12 @@ class Attention(nn.Module, AttentionLayerBase):
         # definition specify the output tensor shape.
         output_shape: torch.Size | None = None,
         output_dtype: torch.dtype | None = None,
+        output: torch.Tensor | None = None,
+        kv_stored: bool = False,
     ) -> torch.Tensor:
         """The KV cache is stored inside this class and is accessed via
-        `self.kv_cache`.
+        `self.kv_cache`. The result goes into `output` when given; with
+        `kv_stored`, the caller already stored key and value in the cache.
 
         Attention metadata (`attn_metadata`) is set using a context manager in
         the model runner's `execute_model` method. It is accessed via forward
@@ -595,7 +598,8 @@ class Attention(nn.Module, AttentionLayerBase):
             # 3D [num_tokens, heads, head_dim] query
             num_tokens = query.shape[0]
             output_shape = torch.Size((num_tokens, self.num_heads * self.head_size_v))
-        output = torch.empty(output_shape, dtype=output_dtype, device=query.device)
+        if output is None:
+            output = torch.empty(output_shape, dtype=output_dtype, device=query.device)
         hidden_size = output_shape[-1]
         # Reshape the query, key, and value tensors.
         # NOTE(woosuk): We do this outside the custom op to minimize the
@@ -614,6 +618,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 and self.kv_sharing_target_layer_name is None
                 and key is not None
                 and value is not None
+                and not kv_stored
             ):
                 kv_cache_dummy_dep = unified_kv_cache_update(
                     key, value, self.layer_name
@@ -635,6 +640,7 @@ class Attention(nn.Module, AttentionLayerBase):
                 and self.kv_sharing_target_layer_name is None
                 and key is not None
                 and value is not None
+                and not kv_stored
             ):
                 kv_cache_dummy_dep = torch.ops.vllm.unified_kv_cache_update(
                     key, value, encoded

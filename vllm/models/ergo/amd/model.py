@@ -383,8 +383,11 @@ class ErgoModel(nn.Module, EagleModelMixin, WeightReloadValidator):
                 attn = self.layers[0].attention
                 exchange = UlyssesExchange.build(
                     self.max_num_tokens,
-                    attn.q_size + 2 * attn.kv_size,
-                    attn.q_size,
+                    attn.wqkv.num_heads,
+                    attn.wqkv.num_kv_heads,
+                    attn.q_norm.weight,
+                    # Layer 0 rotates where any layer does.
+                    attn.rotary_emb and attn.rotary_emb.cos_sin_cache,
                     attn.ulysses_weights[0].dtype,
                 )
                 for layer in self.layers:
