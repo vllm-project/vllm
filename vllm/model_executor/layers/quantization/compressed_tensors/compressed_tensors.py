@@ -1166,20 +1166,16 @@ class CompressedTensorsConfig(QuantizationConfig):
             ):
                 args.group_size = -1
 
-            if name != "weights":
-                return args
-
-            # The packed INT loader casts ordinary floating-point scales
-            # to the destination dtype. Encoded scales affect kernel selection.
+            # Integer loaders cast ordinary floating-point scales to
+            # the destination dtype. Encoded scales affect kernel selection.
             if (
-                fmt == CompressionFormat.pack_quantized
-                and args.type == QuantizationType.INT
+                args.type == QuantizationType.INT
                 and args.scale_dtype is not None
                 and args.scale_dtype.is_floating_point
                 and args.scale_dtype.itemsize >= 2
             ):
                 args.scale_dtype = None
-            elif args.scale_dtype is None:
+            elif name == "weights" and args.scale_dtype is None:
                 if self._is_nvfp4_format(args):
                     args.scale_dtype = torch.float8_e4m3fn
                 elif self._is_mxfp4(args) or self._is_mxfp6(args):
@@ -1192,6 +1188,14 @@ class CompressedTensorsConfig(QuantizationConfig):
             runtime_args("input_activations"),
             runtime_args("output_activations"),
         )
+
+    def _scheme_for_target(
+        self, target: str
+    ) -> dict[str, QuantizationArgs | str | None]:
+        scheme = self.target_scheme_map[target]
+        if scheme.get("format") is None:
+            return {**scheme, "format": self.quant_format}
+        return scheme
 
     def get_scheme_dict(
         self, layer: torch.nn.Module, layer_name: str | None = None
@@ -1224,10 +1228,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 ),
             )
             if matched_target is not None:
-                scheme_dict = self.target_scheme_map[matched_target]
-                if scheme_dict.get("format") is None:
-                    return {**scheme_dict, "format": self.quant_format}
-                return scheme_dict
+                return self._scheme_for_target(matched_target)
 
         return None
 

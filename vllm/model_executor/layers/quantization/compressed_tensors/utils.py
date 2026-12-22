@@ -51,6 +51,13 @@ def is_activation_quantization_format(format: str) -> bool:
     return format in _ACTIVATION_QUANTIZATION_FORMATS
 
 
+def matches_projection(name: str, target: str, components: Iterable[str] = ()) -> bool:
+    """A pattern matching a component applies to that component alone."""
+    return is_equal_or_regex_match(name, target) and not any(
+        is_equal_or_regex_match(part, target) for part in components
+    )
+
+
 def should_ignore_layer(
     layer_name: str | None,
     ignore: Iterable[str] = tuple(),
@@ -59,16 +66,28 @@ def should_ignore_layer(
 ) -> bool:
     if layer_name is None:
         return False
-    per_shard_matches = find_matching_patterns(
-        layer_name, ignore, fused_mapping, use_fnmatch=use_fnmatch
-    )
-    shards_ignored = [len(matches) > 0 for matches in per_shard_matches]
+    if use_fnmatch:
+        matches = find_matching_patterns(
+            layer_name, ignore, fused_mapping, use_fnmatch=True
+        )
+        shards_ignored = [bool(match) for match in matches]
+    else:
+        rules = tuple(ignore)
+        if not rules:
+            return False
+        shards = get_fused_shard_names(layer_name, fused_mapping)
+        if any(matches_projection(layer_name, rule, shards) for rule in rules):
+            return True
+        shards_ignored = [
+            any(is_equal_or_regex_match(name, rule) for rule in rules)
+            for name in shards
+        ]
     if any(shards_ignored) and not all(shards_ignored):
         raise ValueError(
             f"Found different quantization schemes for the shards of "
             f"{layer_name}. vLLM requires all to use the same scheme."
         )
-    return all(shards_ignored)
+    return bool(shards_ignored) and all(shards_ignored)
 
 
 def find_matched_target(
@@ -98,9 +117,7 @@ def find_matched_target(
     # A broad regex can also match vLLM's synthetic fused name. Resolve it
     # per shard so that explicit checkpoint targets still take precedence.
     for pattern in patterns:
-        if is_equal_or_regex_match(layer_name, pattern) and not any(
-            is_equal_or_regex_match(name, pattern) for name in shards
-        ):
+        if matches_projection(layer_name, pattern, shards):
             return pattern
 
     default = next(

@@ -975,6 +975,41 @@ def test_fused_layer_checks_last_qkv_shard(change):
         config.get_scheme_dict(layer, "attn.qkv_proj")
 
 
+def _int8_group(target):
+    return {
+        "targets": [target],
+        "weights": {"num_bits": 8, "type": "int", "strategy": "channel"},
+        "input_activations": {
+            "num_bits": 8,
+            "type": "int",
+            "strategy": "token",
+            "dynamic": True,
+        },
+    }
+
+
+@pytest.mark.parametrize("explicit", ["gate_proj", "up_proj"])
+@pytest.mark.parametrize("field", ["weights", "input_activations"])
+def test_fused_layer_int8_scale_dtype_default(explicit, field):
+    parts = ["gate_proj", "up_proj"]
+    groups = {name: _int8_group(f"mlp.{name}") for name in parts}
+    groups[explicit][field]["scale_dtype"] = "float32"
+    config = CompressedTensorsConfig.from_config(
+        {"format": "int-quantized", "config_groups": groups}
+    )
+    config.packed_modules_mapping = {"gate_up_proj": parts}
+    scheme = config.get_scheme(torch.nn.Linear(128, 2), "mlp.gate_up_proj")
+    assert isinstance(scheme, CompressedTensorsW8A8Int8)
+
+
+def test_fused_layer_partial_exclusion_matching_the_fused_name():
+    config = _make_ct_config()
+    config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    config.ignore = [r"re:.*up_proj$"]
+    with pytest.raises(ValueError, match="different quantization schemes"):
+        config.get_scheme_dict(torch.nn.Linear(128, 2), "mlp.gate_up_proj")
+
+
 @pytest.mark.parametrize("bits", [4, 6, 8])
 def test_fused_layer_mx_scale_defaults(bits):
     weights = {"type": "float", "num_bits": bits, "group_size": 32}
@@ -1547,29 +1582,30 @@ def _mxfp4_moe_layer(monkeypatch, input_activations):
     return _make_routed_experts(quant_config)
 
 
-def _make_routed_experts(quant_config):
-    from types import SimpleNamespace
-
+def _make_routed_experts(quant_config, names=("w1", "w2", "w3")):
     from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.expert_map_manager import ExpertMapManager
     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 
+    moe = make_dummy_moe_config(num_experts=2, hidden_dim=64, intermediate_size=32)
     return RoutedExperts(
         "model.layers.0.ffn.experts",
         torch.bfloat16,
-        make_dummy_moe_config(num_experts=2, hidden_dim=64, intermediate_size=32),
+        moe,
         quant_config,
-        expert_map_manager=SimpleNamespace(
-            local_num_experts=2,
-            num_fused_shared_experts=0,
+        expert_map_manager=ExpertMapManager(
+            max_num_batched_tokens=32,
+            top_k=moe.experts_per_token,
+            global_num_experts=moe.num_experts,
+            num_redundant_experts=0,
+            num_expert_group=None,
+            moe_parallel_config=moe.moe_parallel_config,
             placement_strategy="linear",
-            expert_map=None,
-            expert_mask=None,
-            routing_tables=None,
-            map_global_to_local=lambda index: index,
+            enable_eplb=False,
         ),
-        ckpt_gate_proj_name="w1",
-        ckpt_down_proj_name="w2",
-        ckpt_up_proj_name="w3",
+        ckpt_gate_proj_name=names[0],
+        ckpt_down_proj_name=names[1],
+        ckpt_up_proj_name=names[2],
     )
 
 
@@ -1597,6 +1633,75 @@ def test_fused_layer_moe_override_with_class_default(projection):
     )
     with pytest.raises(ValueError, match="All MoE projections"):
         _make_routed_experts(config)
+
+
+@pytest.mark.parametrize(
+    "target,ignore",
+    [
+        (r"re:.*\.w\d+$", [r"re:.*\.w3$"]),
+        (r"re:.*\.w[123]$", [r"re:.*\.w3$"]),
+        (r"re:.*\.experts\.0\.w[123]$", []),
+        (r"re:.*\.experts\.1\.w[123]$", []),
+    ],
+)
+def test_fused_layer_moe_rejects_partial_quantization(target, ignore):
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"int8": _int8_group(target)},
+            "ignore": ignore,
+        }
+    )
+    with pytest.raises(ValueError, match="quantization scheme"):
+        _make_routed_experts(config)
+
+
+def test_fused_layer_moe_alias_cannot_hide_a_projection_override():
+    override = _int8_group(r"re:.*\.w3$")
+    override["weights"]["num_bits"] = 4
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"up": override, "all": _int8_group(r"re:.*\.w\d+$")},
+        }
+    )
+    with pytest.raises(ValueError, match="quantization scheme"):
+        _make_routed_experts(config)
+
+
+def test_fused_layer_moe_exclusion_only_applies_to_matching_shards():
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"int8": _int8_group("Linear")},
+            "ignore": [r"re:.*up_proj$", r"re:.*down_proj$"],
+        }
+    )
+    with pytest.raises(ValueError, match="quantization scheme"):
+        _make_routed_experts(config, ("gate_proj", "down_proj", "up_proj"))
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+def test_fused_layer_moe_loads_consistent_experts(ignored, default_vllm_config):
+    from vllm.model_executor.layers.quantization.online.requantization import (
+        skip_checkpoint_backend_selection,
+    )
+
+    target = r"re:.*\.w\d+$"
+    config = CompressedTensorsConfig.from_config(
+        {
+            "format": "int-quantized",
+            "config_groups": {"int8": _int8_group(target)},
+            "ignore": [target] if ignored else [],
+        }
+    )
+    with skip_checkpoint_backend_selection():
+        layer = _make_routed_experts(config)
+
+    dtype = torch.bfloat16 if ignored else torch.int8
+    up = torch.full((32, 64), 0.5 if ignored else 7, dtype=dtype)
+    assert list(layer.load_weights([("1.w3.weight", up)])) == ["w13_weight"]
+    torch.testing.assert_close(layer.w13_weight[1, 32:], up, atol=0, rtol=0)
 
 
 def test_mxfp4_moe_with_fp8_inputs_shares_native_mxfp4_method(monkeypatch):

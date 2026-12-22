@@ -18,8 +18,8 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16 import (  # noqa
     WNA16_SUPPORTED_BITS,
 )
-from vllm.model_executor.layers.quantization.utils.config_utils import (
-    is_equal_or_regex_match,
+from vllm.model_executor.layers.quantization.compressed_tensors.utils import (
+    matches_projection,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Dynamic,
@@ -30,61 +30,62 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 
-def _moe_projection_names(
-    layer: torch.nn.Module, layer_name: str, rules: set[str]
-) -> list[str]:
-    """Choose the checkpoint layout before applying module-class defaults."""
+def _moe_projection_targets(
+    layer: torch.nn.Module, layer_name: str, targets: set[str], ignore: set[str]
+) -> dict[str | None, str]:
+    """Map each effective rule to one projection, retaining unmatched shards."""
+    rules = targets | ignore
     if not any(rule.startswith(("re:", f"{layer_name}.")) for rule in rules):
-        return [layer_name]
+        return {None: layer_name}
 
-    # The loader lists multiple checkpoint names for a single expert shard.
-    # Resolve exact overrides first, then patterns, then the class default.
-    patterns = [rule for rule in rules if rule.startswith("re:")]
-    matches: dict[str, tuple[str, ...]] = {}
-
-    def priority(name: str) -> tuple[bool, bool]:
-        return name in rules, bool(matches[name])
-
-    indexed: dict[tuple[str, str], str] = {}
-    stacked: dict[tuple[str, str], str] = {}
+    # The loader maps a split projection, a fused projection and a stacked
+    # tensor to the same shard. Replicas share the logical checkpoint path.
+    indexed: dict[tuple[str, str], list[str]] = {}
+    stacked: dict[str, str] = {}
     for _, path, _, shard in layer.get_expert_mapping(include_fused=True):
         suffix = path.removeprefix("experts.").removesuffix(".")
         name = f"{layer_name}.{suffix}"
-        expert, _, _ = suffix.rpartition(".")
-        layout = indexed if expert else stacked
-        matches[name] = tuple(p for p in patterns if is_equal_or_regex_match(name, p))
-        key = (expert, shard)
-        # The mapping lists a fused alias before its split projections.
-        # Use the split name for a shard covered only by a class default.
-        current = layout.get(key)
-        if (
-            current is None
-            or not any(priority(current))
-            or priority(name) > priority(current)
-        ):
-            layout[key] = name
+        expert, _, _ = suffix.partition(".")
+        if expert.isdecimal():
+            names = indexed.setdefault((expert, shard), [])
+            if name not in names:
+                names.append(name)
+        else:
+            stacked[shard] = name
 
-    # Prefer indexed names on ties. Stacked weights cover every expert.
-    layout = max(
-        (indexed, stacked),
-        key=lambda group: max(map(priority, group.values()), default=()),
-    )
-    named_experts = {
-        expert for (expert, _), name in layout.items() if name in rules or matches[name]
+    # The loader lists fused aliases first. A regex matching a constituent
+    # (e.g. up_proj$) must not spread to its siblings through gate_up_proj.
+    children: dict[str, set[str]] = {}
+    for (_, shard), names in indexed.items():
+        names.reverse()
+        if shard in stacked:
+            names.append(stacked[shard])
+        for i, name in enumerate(names):
+            children.setdefault(name, set()).update(names[:i])
+
+    patterns = sorted(rule for rule in rules if rule.startswith("re:"))
+    matches = {
+        name: [p for p in patterns if matches_projection(name, p, parts)]
+        for name, parts in children.items()
     }
-    # Validate one representative per set of targets and exclusions.
-    representatives: dict[str | tuple[str, ...], str] = {}
-    for (expert, _), name in layout.items():
-        if (
-            named_experts
-            and expert not in named_experts
-            and "RoutedExperts" not in rules
-        ):
-            continue
-        representatives.setdefault(name if name in rules else matches[name], name)
-    if not representatives:
-        return [layer_name]
-    return list(representatives.values())
+
+    def resolve(names: list[str]) -> str | None:
+        # Ignore rules apply before target selection. Prefer the split name
+        # when a regex matches both it and a fused alias.
+        for rule_set in (ignore, targets):
+            for name in names:
+                if name in rule_set:
+                    return name
+            for name in names:
+                for pattern in matches[name]:
+                    if pattern in rule_set:
+                        return pattern
+        return None
+
+    representatives: dict[str | None, str] = {}
+    for names in indexed.values():
+        representatives.setdefault(resolve(names), names[0])
+    return representatives or {None: layer_name}
 
 
 class CompressedTensorsMoEMethod(FusedMoEMethodBase):
@@ -97,21 +98,28 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
         # RoutedExperts was made by combining multiple Linears so need to
         # make sure quantization config for Linear can target it
         quant_config._add_fused_moe_to_target_scheme_map()
-        names = _moe_projection_names(
-            layer,
-            layer_name,
-            quant_config.target_scheme_map.keys() | set(quant_config.ignore),
+        ignore = set(quant_config.ignore)
+        targets = _moe_projection_targets(
+            layer, layer_name, set(quant_config.target_scheme_map), ignore
         )
 
-        # Include ignored/unmatched projections (None) in the uniformity check.
-        scheme_dict = quant_config.get_scheme_dict(layer, names[0])
+        def scheme_for(rule: str | None, name: str):
+            if rule is None:
+                return quant_config.get_scheme_dict(layer, name)
+            if rule in ignore:
+                return None
+            return quant_config._scheme_for_target(rule)
+
+        projections = iter(targets.items())
+        target, first_name = next(projections)
+        scheme_dict = scheme_for(target, first_name)
         key = quant_config._fused_scheme_key(scheme_dict)
-        for name in names[1:]:
-            scheme = quant_config.get_scheme_dict(layer, name)
+        for target, name in projections:
+            scheme = scheme_for(target, name)
             if quant_config._fused_scheme_key(scheme) != key:
                 raise ValueError(
                     "All MoE projections must use the same quantization scheme, "
-                    f"but {names[0]} and {name} differ."
+                    f"but {first_name} and {name} differ."
                 )
 
         if scheme_dict is None:  # ignored layer
