@@ -902,7 +902,8 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     `PaliGemmaForConditionalGeneration` attends bidirectionally over the whole
     prompt (image and prefix text), as in Transformers. Each prompt is
     prefilled in one step, so chunked prefill and prefix caching are disabled
-    for these models. PaliGemma 2 prompts longer than the sliding window (896 px
+    for these models, and KV transfer connectors and `--kv-offloading-size` are
+    rejected. PaliGemma 2 prompts longer than the sliding window (896 px
     checkpoints) are bidirectional only over the image.
 
 !!! note
