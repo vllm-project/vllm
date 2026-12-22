@@ -5,7 +5,6 @@ from typing import TypeAlias, assert_never, cast
 
 from fastapi.responses import Response, StreamingResponse
 
-from vllm import envs
 from vllm.entrypoints.serve.utils.api_utils import create_json_response
 from vllm.outputs import PoolingRequestOutput
 from vllm.utils.serial_utils import EmbedDType, Endianness
@@ -50,7 +49,7 @@ class ServingEmbedding(PoolingServing):
     ):
         await super()._preprocessing(io_processor, ctx)
         if (
-            envs.VLLM_POOLING_PREPROCESSING_TIMEOUT_S > 0
+            self.pooling_preprocessing_timeout > 0
             and self.io_processor.enable_chunked_processing
         ):
             await asyncio.get_running_loop().run_in_executor(

@@ -132,6 +132,7 @@ async def _blocking_scoring_serving(tmp_path, *, flash: bool):
             OpenAIServingModels(engine, [BaseModelPath("model", model_path)]),
             supported_tasks=("token_embed",),
             enable_flash_late_interaction=flash,
+            pooling_preprocessing_timeout=2,
             request_logger=None,
             chat_template_config=ChatTemplateConfig(),
         )
@@ -147,10 +148,7 @@ async def _blocking_scoring_serving(tmp_path, *, flash: bool):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("flash", [False, True], ids=["standard", "flash"])
-async def test_scoring_deadline_expires_during_preprocessing(
-    flash: bool, tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setenv("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "2")
+async def test_scoring_deadline_expires_during_preprocessing(flash: bool, tmp_path):
     async with _blocking_scoring_serving(tmp_path, flash=flash) as (
         serving,
         engine,
@@ -182,10 +180,7 @@ async def test_scoring_deadline_expires_during_preprocessing(
 
 
 @pytest.mark.asyncio
-async def test_scoring_postprocessing_completes_while_preprocessing_is_busy(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setenv("VLLM_POOLING_PREPROCESSING_TIMEOUT_S", "2")
+async def test_scoring_postprocessing_completes_while_preprocessing_is_busy(tmp_path):
     async with _blocking_scoring_serving(tmp_path, flash=False) as (
         serving,
         engine,
@@ -229,6 +224,7 @@ async def test_flash_late_interaction_cleans_up_queries_on_failure(
 ):
     serving = object.__new__(ServingScores)
     serving.io_processor = Mock()
+    serving.pooling_preprocessing_timeout = 0.0
     serving.engine_client = Mock(abort=AsyncMock(), collective_rpc=AsyncMock())
 
     context = _make_context()
@@ -386,6 +382,7 @@ async def test_repeated_cancellation_releases_requests_and_queries(
 
     serving = object.__new__(ServingScores)
     serving.io_processor = Mock()
+    serving.pooling_preprocessing_timeout = 0.0
     serving.engine_client = Mock(abort=cleanup, collective_rpc=cleanup)
     monkeypatch.setattr(serving, "_init_ctx", AsyncMock(return_value=ctx))
     monkeypatch.setattr(serving, "_preprocessing", AsyncMock())

@@ -168,6 +168,7 @@ def init_pooling_state(
                 state.openai_serving_models,
                 supported_tasks=supported_tasks,
                 request_logger=request_logger,
+                pooling_preprocessing_timeout=args.pooling_preprocessing_timeout,
             )
         )
         if any(t in supported_tasks for t in POOLING_TASKS)
@@ -178,6 +179,7 @@ def init_pooling_state(
             engine_client,
             state.openai_serving_models,
             request_logger=request_logger,
+            pooling_preprocessing_timeout=args.pooling_preprocessing_timeout,
         )
         if pooling_task == "embed"
         else None
@@ -187,6 +189,7 @@ def init_pooling_state(
             engine_client,
             state.openai_serving_models,
             request_logger=request_logger,
+            pooling_preprocessing_timeout=args.pooling_preprocessing_timeout,
         )
         if pooling_task == "token_embed"
         else None
@@ -196,6 +199,7 @@ def init_pooling_state(
             engine_client,
             state.openai_serving_models,
             request_logger=request_logger,
+            pooling_preprocessing_timeout=args.pooling_preprocessing_timeout,
         )
         if pooling_task == "classify"
         else None
@@ -209,6 +213,7 @@ def init_pooling_state(
             enable_flash_late_interaction=getattr(
                 args, "enable_flash_late_interaction", True
             ),
+            pooling_preprocessing_timeout=args.pooling_preprocessing_timeout,
         )
         if enable_scoring_api(supported_tasks, model_config)
         else None

@@ -476,6 +476,12 @@ pub struct ServerUnsupportedArgs {
     )]
     pub enable_flash_late_interaction: Option<Noop>,
 
+    /// Maximum wall-clock seconds for pooling API preprocessing.
+    ///
+    /// Accepted as a no-op: the Rust frontend does not serve pooling models.
+    #[arg(long, allow_negative_numbers = true)]
+    pub pooling_preprocessing_timeout: Option<Noop>,
+
     /// Enable the `/tokenizer_info` endpoint. May expose chat
     /// templates and other tokenizer configuration.
     #[arg(
