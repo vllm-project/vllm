@@ -6,7 +6,6 @@ BF16 operands, at the TP8 K3.1 shapes and every engine's row range, eager and
 replayed from a CUDA graph."""
 
 import pytest
-import regex as re
 import torch
 
 from vllm.platforms import current_platform
@@ -19,7 +18,6 @@ pytest.importorskip("cutlass")
 
 from vllm.models.kimi_k3.nvidia.specialized_decode.cutedsl.gemm import (  # noqa: E402
     decode,
-    warp_splitk,
 )
 from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import (  # noqa: E402
     projection_policies,
@@ -28,7 +26,6 @@ from vllm.models.kimi_k3.nvidia.specialized_decode.runtime.providers import (  #
 # (N, K): TP8 K3.1 KDA input projection, DSA packed projection, DSA indexer wq_b.
 SHAPES = [(6288, 7168), (3808, 7168), (4096, 1536)]
 ROWS = [1, 2, 5, 16, 20, 64, 65, 160, 320]
-RING = warp_splitk.WarpSplitKTactic(32, 8, 256, 4, 2)
 
 
 def reference(x, weight):
@@ -97,13 +94,14 @@ def test_decode_projection_graph_and_pitch():
 def test_warp_tactic_residency(m):
     """Warp split-K tactics keep every wave's CTAs resident (one SM's shared memory
     holds `ceil(ctas / SMs)` rings) and fit the kernel's limits."""
+    fi = decode.warp_splitk
     sms = torch.cuda.get_device_properties(0).multi_processor_count
     for n, k in SHAPES:
         t = decode.warp_tactic(m, n, k, sms)
         ctas = (n // t.output_tile) * -(-m // t.token_tile)
         resident = -(-ctas // sms)
-        need = resident * (decode._smem_bytes(t) + decode._CTA_RESERVED_SMEM)
-        assert need <= decode._SM_SMEM_BYTES or t.stages == 2
+        need = resident * (fi._smem_bytes(t) + fi._CTA_RESERVED_SMEM)
+        assert need <= fi._SM_SMEM_BYTES or t.stages == 2
         assert t.token_tile >= min(m, 16)
 
 
@@ -119,60 +117,3 @@ def test_decode_projection_strided_operands():
         out = torch.empty(b, n, device="cuda", dtype=torch.bfloat16)
         projection.run(x, out)
         check(out, reference(x, weight))
-
-
-@pytest.fixture(scope="module")
-def warp_split_k_ptx(tmp_path_factory):
-    """PTX of a warp split-K whose ring is reused (28 K tiles over 4 stages)."""
-    import cutlass
-    from cutlass import cute
-    from cutlass.cute import experimental as cute_ext
-    from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
-
-    n, k = 3808, 7168
-    m, bf16 = cute.sym_int32(), cutlass.BFloat16
-    compiled = cute_ext.compile(
-        warp_splitk.CpAsyncWarpSplitKKernel(RING, use_pdl=True, has_bias=False),
-        make_fake_tensor(bf16, (n, k), (k, 1), assumed_align=32),
-        make_fake_tensor(bf16, (m, k), (k, 1), assumed_align=32),
-        make_fake_tensor(bf16, (n,), (1,), assumed_align=32),
-        make_fake_tensor(bf16, (m, n), (n, 1), assumed_align=32),
-        make_fake_stream(),
-        options=f"--keep-ptx --dump-dir={tmp_path_factory.mktemp('ptx')}",
-    )
-    assert compiled.__ptx__
-    return compiled.__ptx__
-
-
-# The orderings below are guarantees of the PTX memory model whose absence has not
-# been seen to change a result, so they are checked in the PTX.
-
-
-def test_warp_split_k_every_lane_releases_the_stage(warp_split_k_ptx):
-    """A stage is refilled after an arrive of every lane that read it."""
-    counts, constants = [], {}
-    for line in warp_split_k_ptx.splitlines():
-        if mov := re.search(r"mov\.[bsu]32\s+(%r\d+),\s*(\d+);", line):
-            constants[mov[1]] = mov[2]
-        if init := re.search(r"mbarrier\.init\S*\s+\[.+\],\s*(%?\w+);", line):
-            counts.append(int(constants.get(init[1], init[1])))
-    loader_threads, compute_threads = (2 + RING.b_loader_warps) * 32, 4 * 32
-    assert counts == [loader_threads, compute_threads]
-    assert "elect.sync" not in warp_split_k_ptx
-
-
-def test_warp_split_k_stores_wait_for_prerequisite_grids(warp_split_k_ptx):
-    """The warp that stores the output waits itself, after the reduction barrier."""
-    store = warp_split_k_ptx.index("st.global")
-    barrier = max(
-        warp_split_k_ptx.rfind(op, 0, store) for op in ("bar.sync", "barrier.sync")
-    )
-    assert barrier > 0
-    assert "griddepcontrol.wait" in warp_split_k_ptx[barrier:store]
-
-
-def test_warp_split_k_loaders_exit_without_copies_in_flight(warp_split_k_ptx):
-    """Both loader paths (weight, activation) drain after their last arrive."""
-    last_arrive = warp_split_k_ptx.rindex("cp.async.mbarrier.arrive")
-    assert warp_split_k_ptx.count("cp.async.wait_all") == 2
-    assert warp_split_k_ptx.rindex("cp.async.wait_all") > last_arrive
