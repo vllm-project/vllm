@@ -12,10 +12,12 @@ from openai.types.responses.response_output_text import Logprob as ResponseLogpr
 from openai_harmony import Message, Role
 from transformers import AutoTokenizer
 
+from tests.entrypoints.unit_tests.openai.responses.test_serving_responses import (
+    _make_serving_instance,
+)
 from vllm.entrypoints.openai.parser.harmony_utils import get_encoding
 from vllm.entrypoints.openai.responses.context import HarmonyContext
 from vllm.entrypoints.openai.responses.harmony import harmony_to_response_output
-from vllm.entrypoints.openai.responses.serving import OpenAIServingResponses
 from vllm.entrypoints.openai.responses.streaming_events import (
     StreamingState,
     emit_content_delta_events,
@@ -212,9 +214,7 @@ def test_final_output_carries_logprobs(channel):
 
 
 def test_token_bytes_rejoin_split_character():
-    serving = object.__new__(OpenAIServingResponses)
-    serving.use_harmony = True
-    serving.return_tokens_as_token_ids = False
+    serving = _make_serving_instance(model_type="gpt_oss")
     token_ids = encode("🪿")
     assert len(token_ids) > 1
     # Each token alone decodes to U+FFFD, but its raw bytes join back.
