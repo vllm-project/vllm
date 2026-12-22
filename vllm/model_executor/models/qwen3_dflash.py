@@ -580,6 +580,8 @@ class DFlashQwen3Model(nn.Module):
     decoder_layer_cls = DFlashQwen3DecoderLayer
     # Set after loading (`_build_fused_kv_buffers`).
     _fused_context_kv_writer: ContextKVWriter | None = None
+    # Read from the draft's config by `__init__`, which some subclasses skip.
+    input_embedding_scale: float = 1.0
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_regex={
@@ -663,6 +665,15 @@ class DFlashQwen3Model(nn.Module):
         )
         self.has_separate_mask_embedding = False
 
+        # The embedding table is usually the target's. Drafts trained on scaled
+        # rows of it (e.g. some for Gemma targets) set this factor.
+        self.input_embedding_scale = float(
+            drafter_config.get(
+                "input_embedding_scale",
+                getattr(self.config, "input_embedding_scale", 1.0),
+            )
+        )
+
         self.layers = nn.ModuleList(
             [
                 self.decoder_layer_cls(
@@ -704,6 +715,8 @@ class DFlashQwen3Model(nn.Module):
             # Replace masked slots with the dedicated mask embedding.
             is_mask = (input_ids == self.mask_token_id).unsqueeze(-1)
             embeds = torch.where(is_mask, self.mask_embedding.to(embeds.dtype), embeds)
+        if self.input_embedding_scale != 1.0:
+            embeds = embeds * self.input_embedding_scale
         return embeds
 
     def _build_context_kv_buffers(
