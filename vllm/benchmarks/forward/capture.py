@@ -21,6 +21,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.parallel_state import get_world_group, graph_capture
 from vllm.forward_context import get_forward_context, override_forward_context
 from vllm.platforms import current_platform
+from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
 if TYPE_CHECKING:
@@ -261,7 +262,10 @@ class ForwardBench:
         restore()
         reference = _first_tensor(self._run_model()).clone()
         draft_reference = self.drafter.tokens.clone() if self.drafter else None
-        with graph_capture(self.device) as capture_context:
+        with (
+            freeze_gc_for_cudagraph_capture(),
+            graph_capture(self.device) as capture_context,
+        ):
             stream = capture_context.stream
             restore()
             # Some kernels set up per-stream state on first use, outside capture.
