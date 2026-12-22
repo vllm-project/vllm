@@ -333,7 +333,10 @@ fn write_tool_declare(
             );
         }
         function.insert("name".to_string(), Value::String(tool.name.clone()));
-        function.insert("parameters".to_string(), sort_json(&tool.parameters));
+        // A tool sent without `parameters` reaches here as `null`.
+        if !tool.parameters.is_null() {
+            function.insert("parameters".to_string(), sort_json(&tool.parameters));
+        }
         if let Some(strict) = tool.strict {
             function.insert("strict".to_string(), Value::Bool(strict));
         }
