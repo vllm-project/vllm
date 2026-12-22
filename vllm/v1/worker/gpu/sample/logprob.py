@@ -134,6 +134,10 @@ def compute_topk_scores(
 ) -> LogprobsTensors:
     assert num_logprobs >= 0
     batch_size, vocab_size = logits.shape
+    if logits.stride(1) != 1:
+        logits = logits.contiguous()
+    if not sampled_token_ids.is_contiguous():
+        sampled_token_ids = sampled_token_ids.contiguous()
 
     if max_per_req_token_ids == 0:
         # Fast path: no request asked for custom logprob_token_ids.
@@ -152,6 +156,8 @@ def compute_topk_scores(
         # tokens where applicable.
         assert logprob_token_ids_state is not None
         assert expanded_idx_mapping is not None
+        if not expanded_idx_mapping.is_contiguous():
+            expanded_idx_mapping = expanded_idx_mapping.contiguous()
 
         if num_logprobs > 0:
             topk_token_ids = torch.topk(logits, num_logprobs, dim=-1).indices

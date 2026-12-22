@@ -2031,12 +2031,98 @@ def test_compute_token_logprobs_non_contiguous_views(case: str):
     elif case == "transposed_token_ids":
         token_ids = torch.randint(0, V, (K, B), device="cuda", dtype=torch.int64).t()
     elif case == "column_strided_token_ids":
-        token_ids = torch.randint(
-            0, V, (B, K * 2), device="cuda", dtype=torch.int64
-        )[:, ::2]
+        token_ids = torch.randint(0, V, (B, K * 2), device="cuda", dtype=torch.int64)[
+            :, ::2
+        ]
     else:
         token_ids = token_ids[:, :1].expand(B, K)
 
     expected = F.log_softmax(logits.float(), dim=-1).gather(1, token_ids)
     actual = compute_token_logprobs(logits, token_ids)
     torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "column_strided_logits",
+        "strided_sampled_ids",
+        "broadcast_sampled_ids",
+        "strided_custom_token_ids_mapping",
+    ],
+)
+@pytest.mark.parametrize("logits_mode", [False, True])
+def test_compute_topk_scores_non_contiguous_views(case: str, logits_mode: bool):
+    if not current_platform.is_cuda_alike():
+        pytest.skip("the logprob kernels are Triton")
+    from types import SimpleNamespace
+
+    from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+
+    B, V, num_logprobs = 4, 2056, 2
+    vals = torch.arange(V, device="cuda", dtype=torch.float32) / 128.0
+    logits = vals.unsqueeze(0).expand(B, V).contiguous()
+    sampled_ids = torch.tensor(
+        [V - 1, V - 2, V - 3, V - 4], device="cuda", dtype=torch.int64
+    )
+    state = None
+    expanded_idx_mapping = None
+    max_per_req_token_ids = 0
+
+    if case == "column_strided_logits":
+        backing = torch.zeros((B, V * 2), device="cuda", dtype=torch.float32)
+        backing[:, ::2] = vals
+        logits = backing[:, ::2]
+    elif case == "strided_sampled_ids":
+        sampled_backing = torch.zeros(B * 2, device="cuda", dtype=torch.int64)
+        sampled_backing[::2] = sampled_ids
+        sampled_ids = sampled_backing[::2]
+    elif case == "broadcast_sampled_ids":
+        sampled_ids = sampled_ids[:1].expand(B)
+    else:
+        sampled_backing = torch.zeros(B * 2, device="cuda", dtype=torch.int64)
+        sampled_backing[::2] = sampled_ids
+        sampled_ids = sampled_backing[::2]
+        mapping_backing = torch.zeros(B * 2, device="cuda", dtype=torch.int32)
+        mapping_backing[::2] = torch.arange(B, device="cuda", dtype=torch.int32)
+        expanded_idx_mapping = mapping_backing[::2]
+        num_token_ids = torch.tensor([2, 0, 1, 2], device="cuda", dtype=torch.int32)
+        per_req_tokens = torch.tensor(
+            [[10, 20], [0, 0], [30, 0], [40, 50]], device="cuda", dtype=torch.int32
+        )
+        state = SimpleNamespace(
+            num_token_ids=SimpleNamespace(gpu=num_token_ids),
+            token_ids=SimpleNamespace(gpu=per_req_tokens),
+        )
+        max_per_req_token_ids = 2
+
+    expected = compute_topk_scores(
+        logits.contiguous(),
+        num_logprobs,
+        sampled_ids.contiguous(),
+        logprob_token_ids_state=state,
+        expanded_idx_mapping=(
+            expanded_idx_mapping.contiguous()
+            if expanded_idx_mapping is not None
+            else None
+        ),
+        max_per_req_token_ids=max_per_req_token_ids,
+        logits_mode=logits_mode,
+    )
+    actual = compute_topk_scores(
+        logits,
+        num_logprobs,
+        sampled_ids,
+        logprob_token_ids_state=state,
+        expanded_idx_mapping=expanded_idx_mapping,
+        max_per_req_token_ids=max_per_req_token_ids,
+        logits_mode=logits_mode,
+    )
+
+    torch.testing.assert_close(
+        actual.logprobs, expected.logprobs, atol=1e-4, rtol=1e-4, equal_nan=False
+    )
+    assert torch.equal(actual.logprob_token_ids, expected.logprob_token_ids)
+    assert torch.equal(actual.selected_token_ranks, expected.selected_token_ranks)
+    expected_ranks = V - sampled_ids.contiguous()
+    assert torch.equal(actual.selected_token_ranks, expected_ranks)
