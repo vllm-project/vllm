@@ -72,7 +72,9 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.hisparse.types import HiSparsePageTransfer, HiSparseTransferCommand
 from vllm.v1.kv_cache_interface import (
+    DS_MLA_STATE_CONTENT_BYTES,
     AttentionSpec,
+    HiSparseHotPageSpec,
     HiSparsePageSpec,
     KVCacheConfig,
     KVCacheGroupRole,
@@ -226,6 +228,7 @@ def make_hisparse_kv_cache_config(
     *,
     transfer_device_cache: bool = False,
     num_device_groups: int = 1,
+    mla_spec: MLAAttentionSpec | None = None,
 ) -> KVCacheConfig:
     source_spec = AttentionSpec(
         block_size=HISPARSE_BLOCK_SIZE,
@@ -236,7 +239,7 @@ def make_hisparse_kv_cache_config(
     groups = [
         new_kv_cache_group(
             ["source"],
-            source_spec,
+            mla_spec or source_spec,
             HiSparseHostManager.config(),
             host_resident=True,
         ),
@@ -247,13 +250,21 @@ def make_hisparse_kv_cache_config(
             role=KVCacheGroupRole.HISPARSE_INDEXER,
         ),
     ]
+    page_size = mla_spec.page_size_bytes if mla_spec else HISPARSE_BLOCK_SIZE * 4
+    device_spec = HiSparsePageSpec(block_size=HISPARSE_BLOCK_SIZE, page_size=page_size)
+    hot_spec = (
+        HiSparseHotPageSpec(
+            block_size=HISPARSE_BLOCK_SIZE,
+            page_size=page_size,
+            block_stride_alignment=mla_spec.block_stride_alignment,
+        )
+        if mla_spec
+        else device_spec
+    )
     groups.append(
         new_kv_cache_group(
             ["device"],
-            HiSparsePageSpec(
-                block_size=HISPARSE_BLOCK_SIZE,
-                page_size=HISPARSE_BLOCK_SIZE * 4,
-            ),
+            device_spec,
             HiSparseDeviceManager.config(),
             enable_kv_transfer=transfer_device_cache,
         )
@@ -261,10 +272,7 @@ def make_hisparse_kv_cache_config(
     groups.append(
         new_kv_cache_group(
             ["hot"],
-            HiSparsePageSpec(
-                block_size=HISPARSE_BLOCK_SIZE,
-                page_size=HISPARSE_BLOCK_SIZE * 4,
-            ),
+            hot_spec,
             HiSparseHotManager.config(blocks_per_request=2),
             enable_kv_transfer=False,
         )
@@ -2360,9 +2368,34 @@ def test_hisparse_deferred_free_drops_gpu_copy_index():
     assert _device_block_ids(manager, "resumed")[:3] == [0, 0, 0]
 
 
-def test_hisparse_deferred_free_preserves_shared_gpu_copies():
+@pytest.mark.parametrize(
+    "cache_dtype,row_bytes",
+    [
+        ("bf16", 1152),
+        ("fp8_ds_mla", 656),
+        # Exercise SM100 layout metadata only, without running a CUDA kernel.
+        ("nvfp4_ds_mla", 352),
+    ],
+)
+def test_hisparse_deferred_free_preserves_shared_gpu_copies(cache_dtype, row_bytes):
     """Dropping the lookup must not evict a live request's resident pages."""
-    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True)
+    spec = MLAAttentionSpec(
+        block_size=HISPARSE_BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=576,
+        dtype=torch.bfloat16 if cache_dtype == "bf16" else torch.uint8,
+        cache_dtype_str="auto" if cache_dtype == "bf16" else cache_dtype,
+        state_content_bytes=DS_MLA_STATE_CONTENT_BYTES.get(cache_dtype),
+        block_stride_alignment=row_bytes,
+    )
+    manager = make_hisparse_kv_cache_manager(32, 16, enable_caching=True, mla_spec=spec)
+    groups = manager.kv_cache_config.kv_cache_groups
+    assert groups[2].page_size_bytes == HISPARSE_BLOCK_SIZE * row_bytes
+    assert groups[3].kv_cache_specs["hot"].get_block_stride_alignment() == row_bytes
+    host_pool = get_hisparse_coordinator(manager).get_host_block_pool()
+    assert host_pool is not None
+    initial_host_free = host_pool.get_num_free_blocks()
+    initial_gpu_free = manager.block_pool.get_num_free_blocks()
     # Keep the shared page in the active tail so both requests pin it.
     tokens = list(range(2 * HISPARSE_BLOCK_SIZE))
     original = make_request("original", tokens, HISPARSE_BLOCK_SIZE, sha256)
@@ -2391,6 +2424,12 @@ def test_hisparse_deferred_free_preserves_shared_gpu_copies():
     manager.free_blocks(deferred)
     assert _device_block_ids(manager, "shared")[0] == block.block_id
     assert block.ref_cnt == 1
+
+    _publish_hisparse_pages(manager)
+    manager.free(shared)
+    assert block.ref_cnt == 0
+    assert manager.block_pool.get_num_free_blocks() == initial_gpu_free
+    assert host_pool.get_num_free_blocks() == initial_host_free
 
 
 def test_hisparse_external_import_uses_hard_gpu_footprint():
