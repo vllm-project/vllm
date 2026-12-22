@@ -102,6 +102,17 @@ def _check_window(rank, parallel):
     finally:
         state.stop_async_loop()
 
+    ms.resident.split_route_cfg = torch.empty((2, 8), dtype=torch.int32)
+    load[0, 5] = 7
+    with controller.suppress():
+        load.add_(10)
+    state.step(is_dummy=True, eplb_idle_receiver=True)
+    assert ms.expert_load_window[3, 0, 1] == 7
+    state.expert_rearrangement_step_interval = 20
+    load.fill_(9)
+    state.step(is_dummy=True, eplb_idle_receiver=True)
+    assert ms.window_steps == 4 and not load.any()
+
 
 def _run_gloo(rank, path):
     config = VllmConfig()
@@ -129,3 +140,27 @@ def test_packed_resident_gloo(monkeypatch, tmp_path):
     monkeypatch.setenv("VLLM_TARGET_DEVICE", "cpu")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     torch.multiprocessing.spawn(_run_gloo, args=(tmp_path / "store",), nprocs=2)
+
+
+def test_split_config_publication():
+    from vllm.distributed.eplb.resident_state import ResidentState
+    from vllm.utils.deep_gemm import _import_deep_gemm
+
+    pack = getattr(_import_deep_gemm(), "pack_split_route_cfg", None)
+    if pack is None:
+        pytest.skip()  # Requires DeepGEMM split dispatch.
+    primary = torch.arange(384).view(8, 48)
+    host = torch.cat((primary, primary[:, :2].roll(-1, 0)), 1).flatten().repeat(2, 1)
+    resident = ResidentState(host, 384, 8)
+    resident.pack = pack
+    resident.ep_rank = 1
+    resident.split_layers = (True, False)
+    cfg = resident.split_route_cfg = torch.zeros((2, 402), dtype=torch.int32)
+    inverse = torch.full((2, 384, 2), -1)
+    inverse[:, :, 0] = torch.arange(400).view(8, 50)[:, :48].flatten()
+    inverse[0, 48, 1] = 48
+    publish = resident.prepare_lag0(0, inverse)
+    assert not cfg.any()
+    publish()
+    assert torch.equal(cfg[0], pack(inverse[0], 8, 1, 16))
+    assert not cfg[1].any()

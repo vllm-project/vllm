@@ -375,6 +375,7 @@ Run DeepSeek-V4.1 prefill with resident experts on one node using native MegaMoE
 ```bash
 vllm serve deepseek-ai/DeepSeek-V4.1-Flash --data-parallel-size 8 \
   --enable-expert-parallel --enable-eplb --moe-backend deep_gemm_mega_moe \
+  --max-num-batched-tokens 8192 \
   --eplb-config '{"initial_placement":"covariance","policy":"covariance","num_redundant_experts":16,"communicator":"symm_mem","step_interval":64,"window_size":256}'
 ```
 
@@ -383,6 +384,10 @@ Leave TP, PP and PCP at one and disable drafts, microbatching, fault tolerance a
 Divide primary and spare slots evenly across ranks, with at most one spare per primary.
 Each rank loads inactive copies from the next rank. The planner can activate a second host
 outside replay layers. Extra weights and scales reduce space for the KV cache.
+
+With DeepGEMM `pack_split_route_cfg`, eight 148-SM B200s can split work using current
+batch counts (Lag-0) on masked 8192-token Flash prefill with 240-row tiles and
+`VLLM_MOE_SKIP_PADDING=1`. Other launches and replay layers use the active replica map.
 
 ### Decode and prefill aware incremental policy
 

@@ -53,8 +53,11 @@ def step_eplb_after(*, is_dummy: bool = False) -> Callable:
                     return fn(self, *args, **kwargs)
 
             result = fn(self, *args, **kwargs)
-            is_profile = kwargs.get("is_profile", False) if is_dummy else False
-            self.eplb.step(is_dummy=is_dummy, is_profile=is_profile)
+            self.eplb.step(
+                is_dummy=is_dummy,
+                is_profile=is_dummy and kwargs.get("is_profile", False),
+                eplb_idle_receiver=is_dummy and kwargs.get("eplb_idle_receiver", False),
+            )
             return result
 
         return wrapper
@@ -78,12 +81,22 @@ class EPLBController:
         )
         was_suppressed = self.suppressed
         was_recording = should_record.clone() if should_record is not None else None
+        # Native receive counters bypass the router's recording flag.
+        saved = []
+        if not was_suppressed and self.state is not None:
+            saved = [
+                (ms.expert_load_pass, ms.expert_load_pass.clone())
+                for ms in self.state.model_states.values()
+                if ms.uses_split_dispatch
+            ]
         self.suppressed = True
         if should_record is not None:
             should_record.fill_(False)
         try:
             yield
         finally:
+            for load, snapshot in saved:
+                load.copy_(snapshot)
             if should_record is not None and was_recording is not None:
                 should_record.copy_(was_recording)
             self.suppressed = was_suppressed
@@ -163,7 +176,13 @@ class EPLBController:
         if eplb_models_added and self.state is not None and self.state.is_async:
             self.state.start_async_loop()
 
-    def step(self, is_dummy: bool = False, is_profile: bool = False) -> None:
+    def step(
+        self,
+        is_dummy: bool = False,
+        is_profile: bool = False,
+        *,
+        eplb_idle_receiver: bool = False,
+    ) -> None:
         if (
             not self.parallel_config.enable_eplb
             or self.suppressed
@@ -173,7 +192,10 @@ class EPLBController:
             return
 
         log_stats = self.parallel_config.eplb_config.log_balancedness
-        self.state.step(is_dummy, is_profile, log_stats=log_stats)
+        if eplb_idle_receiver:
+            self.state.step(is_dummy, is_profile, log_stats, eplb_idle_receiver=True)
+        else:
+            self.state.step(is_dummy, is_profile, log_stats=log_stats)
 
     def prepare_forward(
         self,

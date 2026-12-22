@@ -1756,12 +1756,14 @@ class Worker(WorkerBase):
 
     @time_dummy_batch  # returns the iteration records that have completed
     def execute_dummy_batch(self) -> None:
+        resident = self.parallel_config.eplb_config.use_resident_placement
         self.model_runner._dummy_run(
             self.model_runner.decode_query_len,
             uniform_decode=True,
             randomize_inputs=self.randomize_dummy_inputs,
             num_active_loras=0,
             allow_skip_drafts=True,
+            **({"eplb_idle_receiver": True} if resident else {}),
         )
 
     def probe_forward(self) -> str | None:

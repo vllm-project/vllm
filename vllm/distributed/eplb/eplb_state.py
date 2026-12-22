@@ -308,6 +308,10 @@ class EplbModelState:
     indexes this list with `dbo_current_ubatch_id()`.
     """
 
+    @property
+    def uses_split_dispatch(self) -> bool:
+        return self.resident is not None and self.resident.split_route_cfg is not None
+
     @torch.inference_mode(False)
     def reset_window_snapshot(self) -> None:
         """Keep the async window and its host staging buffer at the active EP size."""
@@ -423,6 +427,7 @@ class EplbModelState:
         inverse, counts = compute_logical_maps(
             physical.masked_fill(~mask, -1), resident.num_logical, max_replicas=2
         )
+        publish_lag0 = resident.prepare_lag0(start, inverse)
         if PIN_MEMORY:
             physical, inverse, counts = (
                 t.pin_memory() for t in (physical, inverse, counts)
@@ -434,6 +439,7 @@ class EplbModelState:
             self.physical_to_logical_map[rows].copy_(physical, non_blocking=True)
             self.logical_to_physical_map[rows].copy_(inverse, non_blocking=True)
             self.logical_replica_count[rows].copy_(counts, non_blocking=True)
+            publish_lag0()
 
         return publish
 
@@ -800,9 +806,23 @@ class EplbState:
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
         if resident is not None:
+            rank = get_eplb_group().cpu_group.rank()
             resident.initialize(
-                model.moe_layers, model_config.hf_text_config.sliding_window
+                model.moe_layers,
+                model_config.hf_text_config.sliding_window,
+                inverse,
+                rank,
+                expert_load_pass.device,
             )
+            if resident.split_route_cfg is not None:
+                width = model.num_local_physical_experts
+                local = expert_load_pass.narrow(1, rank * width, width)
+                for i, enabled in enumerate(resident.split_layers):
+                    if enabled:
+                        state = model.moe_layers[i].eplb_state
+                        assert state is not None
+                        state.split_route_cfg = resident.split_route_cfg[i]
+                        state.split_recv_stats = local[i]
 
         communicator: EplbCommunicator | None = None
         expert_buffer: list[torch.Tensor] | None = []
@@ -909,13 +929,14 @@ class EplbState:
         is_dummy: bool = False,
         is_profile: bool = False,
         log_stats: bool = False,
+        *,
+        eplb_idle_receiver: bool = False,
     ) -> None:
         """Step the EPLB state.
 
         Args:
-            is_dummy (bool): If `True`, this is a dummy step and the load
-                metrics recorded in this forward pass will not count.
-                Defaults to `False`.
+            is_dummy (bool): Discard synthetic load metrics.
+            eplb_idle_receiver (bool): A live idle DP rank can receive real routes.
             is_profile (bool): If `True`, perform a dummy rearrangement
                 with maximum communication cost. This is used in
                 `profile_run` to reserve enough memory
@@ -930,10 +951,12 @@ class EplbState:
 
         """
         ep_group = get_ep_group().device_group
-        if is_dummy:
-            # Do not record load metrics for dummy steps
-            for eplb_model_state in self.model_states.values():
-                eplb_model_state.expert_load_pass.zero_()
+        if is_dummy or is_profile:
+            for ms in self.model_states.values():
+                if (is_profile and ms.uses_split_dispatch) or (
+                    is_dummy and not (eplb_idle_receiver and ms.uses_split_dispatch)
+                ):
+                    ms.expert_load_pass.zero_()
 
         rebalance = self.parallel_config.eplb_config.rebalance
         if is_profile:
@@ -1023,6 +1046,9 @@ class EplbState:
                         ms.window_steps = min(
                             ms.window_steps + 1, self.expert_load_window_size
                         )
+                elif ms.uses_split_dispatch:
+                    # Native receive counters ignore the router's recording flag.
+                    ms.expert_load_pass.zero_()
 
             if should_record:
                 self.expert_load_window_has_prefill[self.expert_load_window_step] = (
@@ -1778,6 +1804,9 @@ class EplbLayerState:
     Reference to the parent `EplbModelState`'s tensor list so the
     router can read the correct per-[u]batch unpadded token count.
     """
+
+    split_route_cfg: torch.Tensor | None = None
+    split_recv_stats: torch.Tensor | None = None
 
     def set_layer_state(
         self,

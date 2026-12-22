@@ -45,6 +45,26 @@ from vllm.utils.math_utils import cdiv, round_up
 logger = init_logger(__name__)
 
 
+def _use_split_route(state, tokens, block_m, buffer, is_padding) -> bool:
+    return (
+        state.split_route_cfg is not None
+        and is_padding is not None
+        and (tokens, block_m, buffer.num_max_tokens_per_rank) == (8192, 240, 9600)
+    )
+
+
+def get_split_route_packer():
+    from vllm.utils.deep_gemm import _import_deep_gemm
+
+    dg = _import_deep_gemm()
+    pack = getattr(dg, "pack_split_route_cfg", None)
+    if pack is None or not envs.VLLM_MOE_SKIP_PADDING:
+        return None
+    if current_platform.is_device_capability(100) and dg.get_num_sms() == 148:
+        return pack
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class MegaMoEActivation:
     """Activation fused into the MegaMoE L1 epilogue.
@@ -545,6 +565,18 @@ class DeepGemmMegaMoEExperts(nn.Module):
         # Scaled shared inputs are laid out by the runtime BLOCK_M.
         return required <= api and (
             spec.scale_group_k is None or hasattr(deep_gemm, block_m_api)
+        )
+
+    def supports_split_route(self) -> bool:
+        return (
+            self.weight_format == MEGA_MOE_MXFP4
+            and self.activation.name == "swiglu"
+            and self.shared_spec == _MXFP8_WEIGHT
+            and self.num_shared_experts == 1
+            and self.post_expert_norm_eps is None
+            and self._block_m_from_mean_tokens
+            and (self.num_experts, self.top_k, self.max_num_tokens) == (400, 6, 8192)
+            and (self.hidden_size, self.intermediate_size) == (5120, 2304)
         )
 
     def _kernel_takes_block_m_hint(self) -> bool:
@@ -1326,6 +1358,17 @@ class DeepGemmMegaMoEExperts(nn.Module):
             )
         elif not prestaged:
             quantized = fmt.hidden_quant is not None
+            state = self.eplb_state
+            # The receiver counts native dispatch. Mapped staging counts at source.
+            split = _use_split_route(
+                state, block_m_num_tokens, shared_block_m, symm_buffer, is_padding
+            )
+            if split:
+                kwargs.update(
+                    split_route_cfg=state.split_route_cfg,
+                    max_splits=self.num_experts - self.num_logical_experts,
+                    cumulative_local_expert_recv_stats=state.split_recv_stats,
+                )
             prepare_megamoe_inputs(
                 hidden_states,
                 topk_weights,
@@ -1338,7 +1381,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 shared_x_sf=shared_x_sf,
                 shared_block_m=shared_block_m,
                 hidden_quant=fmt.hidden_quant,
-                eplb_state=self.eplb_state,
+                eplb_state=None if split else state,
             )
 
         if self.has_fused_shared_experts:
