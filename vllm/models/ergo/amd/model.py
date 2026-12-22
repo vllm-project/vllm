@@ -53,6 +53,7 @@ from .akr_spec import install_lm_head_method, model_state_cls, register_drafter
 from .attention import ErgoAttention
 from .moe import ErgoMLP, ErgoMoE, non_expert_linear_quant_config
 from .norm import ErgoResidual
+from .ops.moe import relu2_row_skip_refusals
 from .ops.norm import AllReduceBoundary, residual_norm
 from .ring_policy import ring_refusals
 
@@ -608,6 +609,8 @@ class ErgoForCausalLM(nn.Module, SupportsEagle3, MixtureOfExperts):
         config: ErgoConfig = vllm_config.model_config.hf_config
         self.config = config
         self.use_mono = vllm_config.kernel_config.monokernel
+        if reasons := relu2_row_skip_refusals(vllm_config):
+            raise ValueError("Ergo: " + "; ".join(reasons))
         if self.use_mono:
             from .mono.runtime import config_refusals
 

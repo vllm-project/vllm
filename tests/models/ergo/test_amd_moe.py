@@ -534,11 +534,15 @@ _FUSED_EP_PROMPT_LENS = (515, 8201)
 
 
 @gfx950_only
+@pytest.mark.parametrize("row_skip", [False, True], ids=["aiter_w2", "row_skip"])
 @_spawned_multi_gpu_test(num_gpus=8)
-def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatch):
+def test_fused_ep_prefill_matches_staged(
+    vllm_runner, tmp_path: Path, monkeypatch, row_skip
+):
     """TP8 + EP on Ergo's MoE shape: sharded prefill with `amd_kernels` fused
     EP (BF16 replicated shared expert) scores prompts as the staged path
-    (all-gather, experts, reduce-scatter) does."""
+    (all-gather, experts, reduce-scatter) does, also on the routed w2 that
+    `ergo_relu2_row_skip` re-lays."""
     import json
 
     from tests.models.ergo.amd import mono_reference as M
@@ -570,7 +574,12 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
             worker_extension_cls=f"{__name__}.FusedEpProbe",
             skip_tokenizer_init=True,
             moe_backend="aiter",
-            kernel_config={"amd_kernels": {"ergo_fused_ep_prefill": fused}},
+            kernel_config={
+                "amd_kernels": {
+                    "ergo_fused_ep_prefill": fused,
+                    "ergo_relu2_row_skip": row_skip,
+                }
+            },
             max_model_len=8320,
             max_num_batched_tokens=8320,
             enable_prefix_caching=False,
