@@ -867,9 +867,17 @@ def new_unpooled_stream(
         device = torch.device(device)
     if not current_platform.is_cuda() or device.type != "cuda":
         return torch.Stream(device=device)
-    with torch.accelerator.device_index(device.index):
+    # Pass an explicit index: on CUDA 12+ torch can defer a device switch, and
+    # device_index(None) does not apply it, so the CUDA runtime could create the
+    # stream on another device.
+    index = (
+        torch.accelerator.current_device_index()
+        if device.index is None
+        else device.index
+    )
+    with torch.accelerator.device_index(index):
         handle = _cuda_rt_library().cudaStreamCreateWithFlags(_CUDA_STREAM_NON_BLOCKING)
-    return torch.cuda.ExternalStream(handle, device=device)
+    return torch.cuda.ExternalStream(handle, device=torch.device("cuda", index))
 
 
 # Global auxiliary stream for running operations in background streams.
