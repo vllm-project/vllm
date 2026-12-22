@@ -11,6 +11,8 @@ from vllm.platforms import current_platform
 
 from ...utils import compute_acceptance_len, compute_acceptance_rate
 
+pytestmark = pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
+
 REGRESSION_TOLERANCE = 0.95
 
 

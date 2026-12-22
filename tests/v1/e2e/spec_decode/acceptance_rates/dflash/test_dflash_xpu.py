@@ -7,9 +7,12 @@ import pytest
 
 from tests.evals.gsm8k.gsm8k_eval import evaluate_gsm8k_offline
 from vllm.config import CompilationConfig
+from vllm.platforms import current_platform
 
 from ...utils import compute_acceptance_len
 from ..utils import run_acceptance_length_eval
+
+pytestmark = pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +53,7 @@ QWEN3_8_DSPINE = DFlashCorrectnessConfig(
 
 QWEN3_5_4B_DFLASH2 = DFlashCorrectnessConfig(
     model="Qwen/Qwen3.5-4B",
-    draft_model="vllm-project/Qwen3.5-4B-DFlash2",
+    draft_model="vllm/Qwen3.5-4B-DFlash2",
     expected_accuracy=0.8,
     expected_acceptance_len=4.55 * 0.9,
     num_speculative_tokens=15,

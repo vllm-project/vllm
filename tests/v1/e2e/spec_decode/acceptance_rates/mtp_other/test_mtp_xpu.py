@@ -3,7 +3,11 @@
 
 import pytest
 
+from vllm.platforms import current_platform
+
 from ..utils import run_acceptance_length_eval
+
+pytestmark = pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
 
 GEMMA4_EXPECTED_ACCEPTANCE_LENGTHS = {
     "mt-bench": 2.28,
