@@ -77,13 +77,19 @@ These options belong in the producer's `ec_connector_extra_config`:
 | `store_max_pending_items` | unset (`None`) | Optional positive limit on pending publications per Encoder. Omitted or `null` means no item-count limit; the byte budget still applies. |
 | `store_read_buffer_bytes` | `134217728` (128 MiB) | Registered CPU read capacity per Encoder. Must be positive. |
 
-Reads start on demand when the Scheduler considers a request. Before submitting
-each background GET, the Worker synchronously checks object existence. A missing
-object skips GET and read-buffer allocation; its negative result is reported in
-the current Worker feedback, allowing the Scheduler to roll back the reservation.
-The query blocks the Worker submission thread until it returns and adds a
-metadata query to hits. Eviction after a positive query still falls back through
-the normal GET-miss path. Request arrival does not initiate speculative reads.
+Reads start on demand when the Scheduler considers a request. The Scheduler
+synchronously queries the selected images in a batch before reserving Encoder
+cache capacity. Lookup misses go directly to normal local-encoding planning in
+that scheduling pass, subject to capacity and compute budget. Only hits reserve
+restoration capacity and are sent to the Worker for background GET. The Worker
+does not repeat the query. Request arrival does not initiate speculative reads.
+
+The query blocks the Scheduler thread until it returns. Its metadata-only Store
+client is initialized lazily over TCP, with no registered payload buffer or GPU
+selection, using the same Store configuration and tenant. Negative decisions are
+request-scoped and cleared on completion or reset, not cached across requests.
+The Store's read lease protects hits against normal eviction while valid;
+expired leases or unavailable data still use the existing GET error/miss handling.
 Publication still checks whether an immutable object already exists to avoid
 redundant PUTs.
 

@@ -101,6 +101,7 @@ class EncoderCacheAllocator:
         input_ids: list[int],
         num_computed_tokens: int,
         input_end: int | None = None,
+        skip_identifiers: set[str] | None = None,
     ) -> dict[str, Callable[[bool], None]] | None:
         """Use normal cache accounting, retaining I/O references until completion."""
         manager = self._manager
@@ -110,6 +111,7 @@ class EncoderCacheAllocator:
             i
             for i, feature in enumerate(request.mm_features)
             if (input_end is None or i <= input_end)
+            and feature.identifier not in (skip_identifiers or ())
             and feature.mm_position.offset + feature.mm_position.length
             > num_computed_tokens
         ]
@@ -285,6 +287,12 @@ class StoreLoadScheduler:
                     self._entries[identifier].releases[request_id] = release
         return not any(identifier in self._entries for identifier in expected)
 
+    def lookup_candidates(self, request_id, expected):
+        tried = self._tried.get(request_id, ())
+        return [
+            key for key in expected if key not in tried and key not in self._entries
+        ]
+
     def pending(self, identifier: str) -> bool:
         return identifier in self._entries
 
@@ -398,14 +406,8 @@ class StoreLoadWorker:
             ):
                 raise ValueError("Overlapping Store receive ranges")
         try:
-            hit = self._client.exists(
-                make_embedding_key(self._namespace, spec.identifier)
-            )
-            if hit:
-                self._client.prepare_read_buffer(torch.device(device))
+            self._client.prepare_read_buffer(torch.device(device))
         except (EmbeddingStoreOperationError, OSError):
-            hit = False
-        if not hit:
             rejected: Future[bool] = Future()
             rejected.set_result(False)
             self._reads[load_id] = spec, rejected
