@@ -1226,6 +1226,43 @@ def test_cpu_offload_restores_snapshot(lazy):
     assert _hit(scheduler, tokens) == 64
 
 
+@pytest.mark.parametrize("abort", [False, True])
+def test_unfinished_load_does_not_publish_windows(abort: bool):
+    """A slot an async load never wrote must not become a prefix cache key."""
+    scheduler = _load_scheduler(True, "snapshot", "fail", groups=LAYOUTS["swa"]())
+    scheduler.connector.config = pd_utils.MockKVConfig(matched_tokens=64, is_async=True)
+    request = _request(list(range(97)))
+    scheduler.add_request(request)
+    _step(scheduler)
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    ids = {request.request_id}
+    if abort:
+        scheduler.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
+    _step(scheduler, finished_recving=ids, failed_recving=set() if abort else ids)
+    pool = scheduler.kv_cache_manager.block_pool
+    assert request.is_finished()
+    assert all(block.block_hash is None for block in pool.blocks)
+
+
+def test_loaded_state_shares_attention_without_a_snapshot_at_the_fork():
+    """A remote state after a fork must stay reusable when another snapshot
+    already holds the shared attention blocks."""
+    scheduler = _scheduler(LAYOUTS["mamba"](), num_blocks=64)
+    manager = scheduler.kv_cache_manager
+    first = list(range(97))
+    second = first[:64] + list(range(200, 217))
+    _run(scheduler, _request(first))
+    request = _request(second)
+    request.kv_transfer_params = {"do_remote_prefill": True}
+    hit, local, _, diverged = manager.get_computed_blocks_for_connector(request)
+    assert diverged and local == 64
+    _allocate(scheduler, request, 0, hit, local=local, external=16, delay=True)
+    manager.cache_blocks(request, 80)
+    manager.free(request)
+    assert _hit(scheduler, first) == 96 and _hit(scheduler, second) == 80
+    check_cache(_cache(scheduler), quiescent=True)
+
+
 def test_remote_state_cannot_replace_missing_window():
     scheduler = _scheduler(LAYOUTS["swa+mamba"](), num_blocks=64)
     manager = scheduler.kv_cache_manager
