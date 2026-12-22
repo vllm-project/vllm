@@ -4763,6 +4763,21 @@ def run_moe(c, key, bid, tls, tl0):
         cy = dict(c)
         cy["second_live"] = has_second
         run_down_y(cy, [down_task, has_second.select(BLOCKS + rank, down_task)], unit0)
+    elif const_expr(c["rs"].fast and multi):
+        # gfx942's fast build past one token tile: the tiles by arrival alone,
+        # two to each of the first `pairs` CTAs. A CTA whose ug ends a round
+        # late (a shared unit's, whose ug task follows it, or one that took a
+        # task from the queue) would run its whole down after the others': with
+        # as many more pairs, those `late` CTAs take none
+        extra = DOWN_TASKS - ctas
+        late = fx.max(ug_total - (ctas - c["rs"].shared_units), 0)
+        late = fx.min(late, ctas - extra)
+        pairs = fx.min(late + extra, ctas - late)
+        rank = take_down_rank(c)
+        if rank < pairs:
+            stage_down(c, [2 * rank, 2 * rank + 1])
+        elif rank + pairs < DOWN_TASKS:
+            stage_down(c, [rank + pairs])
     else:
         rank = take_down_rank(c)
         dsh = rank if key.tuned else None
