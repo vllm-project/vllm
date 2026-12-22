@@ -4,6 +4,7 @@
 
 import torch
 
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kFp8DynamicTokenSym,
     kInt8DynamicTokenSym,
@@ -21,6 +22,8 @@ _ACT_QUANT_KEYS = {
 
 
 class HummingLinearKernel(MPLinearKernel):
+    backend = "humming"
+
     @classmethod
     def get_min_capability(cls) -> int:
         return 75
@@ -77,7 +80,7 @@ class HummingLinearKernel(MPLinearKernel):
     def apply_weights(
         self,
         layer: torch.nn.Module,
-        x: torch.Tensor,
+        x: torch.Tensor | QuantizedActivation,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.humming(x, skip_bias_add=bias is None)

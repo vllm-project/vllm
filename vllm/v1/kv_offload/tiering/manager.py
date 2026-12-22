@@ -34,6 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
+    CommittedHits,
     ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
@@ -1050,7 +1051,7 @@ class TieringOffloadingManager(OffloadingManager):
         keys: Sequence[OffloadKey],
         positions: Sequence[int],
         req_context: ReqContext,
-    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+    ) -> CommittedHits | None:
         """Record the set a request will read and return its provenance.
 
         Promotes every key held only by a secondary tier, all or nothing: if
@@ -1071,8 +1072,8 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context.
 
         Returns:
-            A mapping from each key to the tier it came from, or None if part
-            of the set cannot be served from offloaded cache.
+            The committed set, readable once every key is pinned, or None if
+            part of it cannot be served from offloaded cache.
 
         """
         self._maybe_process_finished_jobs()
@@ -1118,7 +1119,10 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
         if not to_promote:
             self._pin_readable(state, wanted)
-        return {key: state.plan_sources[key] for key in wanted}
+        return CommittedHits(
+            {key: state.plan_sources[key] for key in wanted},
+            readable=len(state.commit_pins) == len(wanted),
+        )
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Pin the plan's `keys` that are readable and not pinned yet."""
