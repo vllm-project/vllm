@@ -103,7 +103,7 @@ SDSA_KV_CACHE_LAYOUTS = (KVCacheLayout.BLHNC,)
 
 
 class SdsaIndexerBackend(AttentionBackend):
-    """The indexer's key cache: packed NVFP4 keys and their scales."""
+    """The indexer's key cache: BF16, FP8, or packed NVFP4 keys and scales."""
 
     @staticmethod
     def get_name() -> str:

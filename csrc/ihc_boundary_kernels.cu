@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
-// HY V4 iHC boundary: optional post step, then pre (gate projection, gates and
+// iHC boundary: optional post step, then pre (gate projection, gates and
 // gated channel reduction) and the following RMSNorm.
 //
 //   residual_out[t, j, :] = bf16(post[t, j] * x[t, :] + residual[t, j, :])
@@ -65,7 +65,7 @@
 #include <optional>
 #include <tuple>
 
-namespace vllm::hy_v4_ihc {
+namespace vllm::ihc {
 
 // Dynamic PDL inputs must neither use non-coherent read-only loads nor move
 // above griddepcontrol.wait. Explicit volatile loads preserve that ordering.
@@ -354,15 +354,18 @@ __device__ __forceinline__ void quantize8(uint4 raw, int lane, int64_t tok,
 // the gate computation.
 template <bool kFuseNorm, bool kRoundBeforeNorm, bool kFp8Out, int kPrefetch>
 __launch_bounds__(kBlock, kPrefetch > 0 ? 4 : 1) __global__
-    void ihc_finish_kernel(
-        __nv_bfloat16 const* __restrict__ residual,
-        float const* __restrict__ partials, float const* __restrict__ hc_scale,
-        float const* __restrict__ hc_base,
-        __nv_bfloat16 const* __restrict__ norm_weight,
-        float* __restrict__ post_out, __nv_bfloat16* __restrict__ hidden_out,
-        uint8_t* __restrict__ fp8_out, uint8_t* __restrict__ scale_out,
-        int scale_stride, int num_tokens, int hidden, int num_splits,
-        float magnitude, float hc_eps, float rms_eps, float var_eps) {
+    void ihc_finish_kernel(__nv_bfloat16 const* __restrict__ residual,
+                           float const* __restrict__ partials,
+                           float const* __restrict__ hc_scale,
+                           float const* __restrict__ hc_base,
+                           __nv_bfloat16 const* __restrict__ norm_weight,
+                           float* __restrict__ post_out,
+                           __nv_bfloat16* __restrict__ hidden_out,
+                           uint8_t* __restrict__ fp8_out,
+                           uint8_t* __restrict__ scale_out, int scale_stride,
+                           int num_tokens, int hidden, int num_splits,
+                           float magnitude, float hc_eps, float post_eps,
+                           float rms_eps, float var_eps) {
   cudaGridDependencySynchronize();
   int64_t const tok = blockIdx.x;
   int const tid = threadIdx.x;
@@ -418,7 +421,7 @@ __launch_bounds__(kBlock, kPrefetch > 0 ? 4 : 1) __global__
     float const post =
         s_stat[kHc + tid] * rstd * hc_scale[1] + hc_base[kHc + tid];
     post_out[tok * kHc + tid] =
-        magnitude * (1.f / (1.f + expf(-post))) + hc_eps;
+        magnitude * (1.f / (1.f + expf(-post))) + post_eps;
   }
   __syncthreads();
 
@@ -581,10 +584,10 @@ __launch_bounds__(kBlock) __global__
     (__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030) && \
     (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) ||          \
      defined(__CUDA_ARCH_SPECIFIC__))
-  #define HY_V4_IHC_TCGEN05 1
+  #define IHC_TCGEN05 1
 #endif
 
-#ifdef HY_V4_IHC_TCGEN05
+#ifdef IHC_TCGEN05
 __device__ __forceinline__ uint32_t smem_u32(void const* p) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
@@ -668,7 +671,7 @@ __device__ __forceinline__ uint32_t tmem_ld(uint32_t taddr) {
                : "r"(taddr));
   return v;
 }
-#endif  // HY_V4_IHC_TCGEN05
+#endif  // IHC_TCGEN05
 
 __launch_bounds__(kBlock, 1) __global__
     void ihc_stats_tma_kernel(const __grid_constant__ CUtensorMap tm_res,
@@ -678,7 +681,7 @@ __launch_bounds__(kBlock, 1) __global__
                               float const* __restrict__ post,
                               float* __restrict__ partials, int num_tokens,
                               int hidden, int ksplits) {
-#ifdef HY_V4_IHC_TCGEN05
+#ifdef IHC_TCGEN05
   using namespace tma;
   constexpr int kTileM = tma::kTileM;  // not the two-kernel path's tile
   extern __shared__ uint8_t smem_raw[];
@@ -895,7 +898,7 @@ __launch_bounds__(kBlock, 1) __global__
         "r"(tma::kTmemCols));
   }
   cudaTriggerProgrammaticLaunchCompletion();
-#endif  // HY_V4_IHC_TCGEN05
+#endif  // IHC_TCGEN05
 }
 
 // Reduce-scatter over groups of kLanes lanes: afterwards lane l holds the
@@ -979,7 +982,8 @@ __launch_bounds__(kSmallBlock, 1) __global__ void ihc_small_kernel(
     __nv_bfloat16* __restrict__ residual_out, float* __restrict__ post_out,
     __nv_bfloat16* __restrict__ hidden_out, uint8_t* __restrict__ fp8_out,
     uint8_t* __restrict__ scale_out, int scale_stride, int num_tokens,
-    int hidden, float magnitude, float hc_eps, float rms_eps, float var_eps) {
+    int hidden, float magnitude, float hc_eps, float post_eps, float rms_eps,
+    float var_eps) {
   constexpr int kMixStats = kTokens * kNumMixes;
   constexpr int kMixPad = (kMixStats + 31) / 32 * 32;
   constexpr int kStats = kTokens * kSmallStats;
@@ -1204,7 +1208,7 @@ __launch_bounds__(kSmallBlock, 1) __global__ void ihc_small_kernel(
           (g[0] + g[4] + g[7] + g[9]) / static_cast<float>(k_total) + rms_eps);
       float const pst = st[kHc + tid % kHc] * rstd * post_scale + post_base;
       post_out[tok * kHc + tid % kHc] =
-          magnitude * (1.f / (1.f + expf(-pst))) + hc_eps;
+          magnitude * (1.f / (1.f + expf(-pst))) + post_eps;
     }
   }
   int64_t const tok2 = tok_base + t2;
@@ -1349,7 +1353,7 @@ __device__ __forceinline__ void split_weights(float2 lo_k, float2 hi_k,
   a[3] = *reinterpret_cast<uint32_t const*>(&r1);
 }
 
-// Cooperative kernel for 49 to 256 tokens (HY V4 hidden only).
+// Cooperative kernel for 49 to 256 tokens (hidden 6144 only).
 // CTA (tile, s) owns tokens [kTile * tile, + kTile) and hidden columns
 // [256 s, 256 (s + 1)) of all hc channels; the 24 CTAs of a tile cover the
 // hidden size. The whole grid must be resident (the host checks occupancy).
@@ -1400,8 +1404,8 @@ __launch_bounds__(CoopLayout::kThreads, 2) __global__ void ihc_coop_kernel(
     __nv_bfloat16* __restrict__ hidden_out, uint8_t* __restrict__ fp8_out,
     uint8_t* __restrict__ scale_out, int scale_stride,
     float* __restrict__ partials, unsigned long long* __restrict__ tickets,
-    int num_tokens, int hidden, float magnitude, float hc_eps, float rms_eps,
-    float var_eps) {
+    int num_tokens, int hidden, float magnitude, float hc_eps, float post_eps,
+    float rms_eps, float var_eps) {
   using L = CoopLayout;
   constexpr int kSliceH = L::kSliceH;
   constexpr int kSlices = L::kSlices;
@@ -1676,7 +1680,7 @@ __launch_bounds__(CoopLayout::kThreads, 2) __global__ void ihc_coop_kernel(
     if (n < kHc) {
       s_gate[t][n] = sig + hc_eps;
     } else if (sl == 0 && tok_base + t < tok_end) {
-      post_out[(tok_base + t) * kHc + n - kHc] = magnitude * sig + hc_eps;
+      post_out[(tok_base + t) * kHc + n - kHc] = magnitude * sig + post_eps;
     }
   }
   __syncthreads();
@@ -1787,7 +1791,7 @@ inline StatsKernel pick_stats_kernel(int splits, bool has_post) {
 using FinishKernel = void (*)(__nv_bfloat16 const*, float const*, float const*,
                               float const*, __nv_bfloat16 const*, float*,
                               __nv_bfloat16*, uint8_t*, uint8_t*, int, int, int,
-                              int, float, float, float, float);
+                              int, float, float, float, float, float);
 
 template <bool kFp8Out, int kPrefetch = 0>
 inline FinishKernel pick_finish_kernel(bool fuse_norm, bool round_before_norm) {
@@ -1852,15 +1856,15 @@ void launch_pdl(Kernel kernel, int grid, int block, int cluster, int smem,
   config.attrs = attrs;
   config.numAttrs = cluster > 1 ? 2 : 1;
   cudaError_t const err = cudaLaunchKernelEx(&config, kernel, args...);
-  STD_TORCH_CHECK(err == cudaSuccess, "hy_v4_ihc_boundary: launch failed: ",
-                  cudaGetErrorString(err));
+  STD_TORCH_CHECK(err == cudaSuccess,
+                  "ihc_boundary: launch failed: ", cudaGetErrorString(err));
 }
 
 using SmallKernel = void (*)(__nv_bfloat16 const*, __nv_bfloat16 const*,
                              float const*, float const*, float const*,
                              float const*, __nv_bfloat16 const*, __nv_bfloat16*,
                              float*, __nv_bfloat16*, uint8_t*, uint8_t*, int,
-                             int, int, float, float, float, float);
+                             int, int, float, float, float, float, float);
 
 template <int kCluster, int kTokens>
 SmallKernel small_kernel(bool has_post, bool fp8_out) {
@@ -1903,8 +1907,8 @@ inline int small_threads(int64_t hidden, SmallConfig cfg) {
                   cfg.tokens * ((vecs + 31) / 32) * 32);
 }
 
-// The configurations are tuned for HY V4's hidden size; smaller ones (HY V4
-// Flash) split into narrower slices with fewer threads. Slices stay whole FP8
+// The configurations are tuned for hidden 6144; smaller hidden sizes split
+// into narrower slices with fewer threads. Slices stay whole FP8
 // scale groups, and fp8_out must not change the configuration (it would change
 // the BF16 result's summation order).
 inline bool small_fits(int64_t hidden, SmallConfig cfg) {
@@ -1925,7 +1929,7 @@ inline int max_active_clusters(SmallConfig cfg, bool has_post, bool fp8_out,
       ((cfg.cluster == 16) * kMaxClusterTokens + cfg.tokens - 1) * 4 +
       has_post * 2 + fp8_out;
   STD_TORCH_CHECK(device >= 0 && device < kMaxDevices,
-                  "hy_v4_ihc_boundary: device index out of range");
+                  "ihc_boundary: device index out of range");
   std::atomic<int>& slot = cache[device][variant][threads / 32];
   int clusters = slot.load(std::memory_order_relaxed);
   if (clusters > 0) {
@@ -1935,7 +1939,7 @@ inline int max_active_clusters(SmallConfig cfg, bool has_post, bool fp8_out,
   cudaError_t err = cudaFuncSetAttribute(
       kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
   STD_TORCH_CHECK(err == cudaSuccess,
-                  "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                  "ihc_boundary: ", cudaGetErrorString(err));
   cudaLaunchConfig_t config = {};
   config.gridDim = dim3(cfg.cluster);
   config.blockDim = dim3(threads);
@@ -1948,7 +1952,7 @@ inline int max_active_clusters(SmallConfig cfg, bool has_post, bool fp8_out,
   config.numAttrs = 1;
   err = cudaOccupancyMaxActiveClusters(&clusters, kernel, &config);
   STD_TORCH_CHECK(err == cudaSuccess,
-                  "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                  "ihc_boundary: ", cudaGetErrorString(err));
   slot.store(clusters, std::memory_order_relaxed);
   return clusters;
 }
@@ -2030,7 +2034,7 @@ inline CoopWorkspace const* coop_workspace(int device, cudaStream_t stream) {
   static std::atomic<CoopWorkspace*> cache[kMaxDevices] = {};
   static std::mutex mutex;
   STD_TORCH_CHECK(device >= 0 && device < kMaxDevices,
-                  "hy_v4_ihc_boundary: device index out of range");
+                  "ihc_boundary: device index out of range");
   CoopWorkspace* ws = cache[device].load(std::memory_order_acquire);
   if (ws != nullptr) {
     return ws;
@@ -2038,7 +2042,7 @@ inline CoopWorkspace const* coop_workspace(int device, cudaStream_t stream) {
   cudaStreamCaptureStatus status;
   cudaError_t err = cudaStreamIsCapturing(stream, &status);
   STD_TORCH_CHECK(err == cudaSuccess,
-                  "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                  "ihc_boundary: ", cudaGetErrorString(err));
   if (status != cudaStreamCaptureStatusNone) {
     return nullptr;
   }
@@ -2054,11 +2058,11 @@ inline CoopWorkspace const* coop_workspace(int device, cudaStream_t stream) {
   void* mem = nullptr;
   err = cudaMalloc(&mem, ticket_bytes + partial_bytes);
   STD_TORCH_CHECK(err == cudaSuccess,
-                  "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                  "ihc_boundary: ", cudaGetErrorString(err));
   // Zero tags never match an epoch, which starts at 1.
   err = cudaMemset(mem, 0, ticket_bytes + partial_bytes);
   STD_TORCH_CHECK(err == cudaSuccess,
-                  "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                  "ihc_boundary: ", cudaGetErrorString(err));
   ws = new CoopWorkspace{
       static_cast<unsigned long long*>(mem),
       reinterpret_cast<float*>(static_cast<char*>(mem) + ticket_bytes)};
@@ -2081,16 +2085,16 @@ inline bool coop_fits(int ctas, int tile, bool has_post, bool fp8_out,
     cudaError_t err = cudaFuncSetAttribute(
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     STD_TORCH_CHECK(err == cudaSuccess,
-                    "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                    "ihc_boundary: ", cudaGetErrorString(err));
     int per_sm = 0;
     err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &per_sm, kernel, CoopLayout::kThreads, smem);
     STD_TORCH_CHECK(err == cudaSuccess,
-                    "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                    "ihc_boundary: ", cudaGetErrorString(err));
     int sms = 0;
     err = cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
     STD_TORCH_CHECK(err == cudaSuccess,
-                    "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                    "ihc_boundary: ", cudaGetErrorString(err));
     // -1 records "none fit" so the query is not repeated.
     resident = per_sm * sms > 0 ? per_sm * sms : -1;
     slot.store(resident, std::memory_order_relaxed);
@@ -2107,7 +2111,7 @@ inline bool tma_supported(int64_t hidden, int device) {
     return false;
   }
   STD_TORCH_CHECK(device >= 0 && device < kMaxDevices,
-                  "hy_v4_ihc_boundary: device index out of range");
+                  "ihc_boundary: device index out of range");
   int state = cache[device].load(std::memory_order_relaxed);
   if (state == 0) {
     int major = 0;
@@ -2119,14 +2123,14 @@ inline bool tma_supported(int64_t hidden, int device) {
                                    device);
     }
     STD_TORCH_CHECK(err == cudaSuccess,
-                    "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                    "ihc_boundary: ", cudaGetErrorString(err));
     state = major == 10 && (minor == 0 || minor == 3) ? 1 : -1;
     if (state == 1) {
       err = cudaFuncSetAttribute(ihc_stats_tma_kernel,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  tma::kSmemBytes);
       STD_TORCH_CHECK(err == cudaSuccess,
-                      "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                      "ihc_boundary: ", cudaGetErrorString(err));
     }
     cache[device].store(state, std::memory_order_relaxed);
   }
@@ -2141,7 +2145,7 @@ inline int sm_count(int device) {
     cudaError_t const err =
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
     STD_TORCH_CHECK(err == cudaSuccess,
-                    "hy_v4_ihc_boundary: ", cudaGetErrorString(err));
+                    "ihc_boundary: ", cudaGetErrorString(err));
     cache[device].store(sms, std::memory_order_relaxed);
   }
   return sms;
@@ -2176,7 +2180,7 @@ inline PFN_cuTensorMapEncodeTiled_v12000 tensor_map_encoder() {
     cudaError_t const err = cudaGetDriverEntryPointByVersion(
         "cuTensorMapEncodeTiled", &ptr, 12000, cudaEnableDefault, &status);
     STD_TORCH_CHECK(err == cudaSuccess && ptr != nullptr,
-                    "hy_v4_ihc_boundary: cuTensorMapEncodeTiled unavailable");
+                    "ihc_boundary: cuTensorMapEncodeTiled unavailable");
     return reinterpret_cast<PFN_cuTensorMapEncodeTiled_v12000>(ptr);
   }();
   return fn;
@@ -2196,13 +2200,13 @@ inline CUtensorMap bf16_tensor_map(void const* ptr, int64_t rows, int64_t cols,
       strides, box, elem_strides, CU_TENSOR_MAP_INTERLEAVE_NONE,
       CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  STD_TORCH_CHECK(res == CUDA_SUCCESS,
-                  "hy_v4_ihc_boundary: cuTensorMapEncodeTiled failed: ",
-                  static_cast<int>(res));
+  STD_TORCH_CHECK(
+      res == CUDA_SUCCESS,
+      "ihc_boundary: cuTensorMapEncodeTiled failed: ", static_cast<int>(res));
   return map;
 }
 
-}  // namespace vllm::hy_v4_ihc
+}  // namespace vllm::ihc
 
 // residual: [M, 4, H] BF16. x: [M, H] BF16 and post: [M, 4] FP32 (both or
 // neither). weight: [8, 4 * H] FP32. Returns hidden [M,
@@ -2212,61 +2216,61 @@ inline CUtensorMap bf16_tensor_map(void const* ptr, int64_t rows, int64_t cols,
 // round_before_norm: see the rounding note at the top of the file.
 std::tuple<torch::stable::Tensor, torch::stable::Tensor, torch::stable::Tensor,
            torch::stable::Tensor, torch::stable::Tensor>
-hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
-                   std::optional<torch::stable::Tensor> const& x,
-                   std::optional<torch::stable::Tensor> const& post,
-                   torch::stable::Tensor const& weight,
-                   torch::stable::Tensor const& hc_scale,
-                   torch::stable::Tensor const& hc_base,
-                   std::optional<torch::stable::Tensor> const& norm_weight,
-                   double magnitude, double hc_eps, double rms_eps,
-                   double variance_eps, bool round_before_norm, bool fp8_out) {
-  using namespace vllm::hy_v4_ihc;
+ihc_boundary(torch::stable::Tensor const& residual,
+             std::optional<torch::stable::Tensor> const& x,
+             std::optional<torch::stable::Tensor> const& post,
+             torch::stable::Tensor const& weight,
+             torch::stable::Tensor const& hc_scale,
+             torch::stable::Tensor const& hc_base,
+             std::optional<torch::stable::Tensor> const& norm_weight,
+             double magnitude, double hc_eps, double post_eps, double rms_eps,
+             double variance_eps, bool round_before_norm, bool fp8_out) {
+  using namespace vllm::ihc;
   using torch::headeronly::ScalarType;
   bool const has_post = x.has_value();
   bool const fuse_norm = norm_weight.has_value();
   STD_TORCH_CHECK(post.has_value() == has_post,
-                  "hy_v4_ihc_boundary: x and post go together");
+                  "ihc_boundary: x and post go together");
   STD_TORCH_CHECK(residual.dim() == 3 && residual.size(1) == kHc,
-                  "hy_v4_ihc_boundary: residual must be [tokens, 4, hidden]");
+                  "ihc_boundary: residual must be [tokens, 4, hidden]");
   int64_t const num_tokens = residual.size(0);
   int64_t const hidden = residual.size(2);
   STD_TORCH_CHECK(hidden % 64 == 0 && hidden <= kMaxHidden,
-                  "hy_v4_ihc_boundary: hidden must be a multiple of 64 and at "
+                  "ihc_boundary: hidden must be a multiple of 64 and at "
                   "most 8192");
   STD_TORCH_CHECK(!fp8_out || hidden % 512 == 0,
-                  "hy_v4_ihc_boundary: fp8_out needs hidden % 512 == 0");
+                  "ihc_boundary: fp8_out needs hidden % 512 == 0");
   STD_TORCH_CHECK(residual.scalar_type() == ScalarType::BFloat16 &&
                       residual.is_contiguous(),
-                  "hy_v4_ihc_boundary: residual must be contiguous BF16");
+                  "ihc_boundary: residual must be contiguous BF16");
   STD_TORCH_CHECK(weight.scalar_type() == ScalarType::Float &&
                       weight.is_contiguous() && weight.dim() == 2 &&
                       weight.size(0) == kNumMixes &&
                       weight.size(1) == kHc * hidden,
-                  "hy_v4_ihc_boundary: weight must be contiguous FP32 [8, 4 * "
+                  "ihc_boundary: weight must be contiguous FP32 [8, 4 * "
                   "hidden]");
   STD_TORCH_CHECK(hc_scale.scalar_type() == ScalarType::Float &&
                       hc_scale.numel() == 2 &&
                       hc_base.scalar_type() == ScalarType::Float &&
                       hc_base.numel() == kNumMixes,
-                  "hy_v4_ihc_boundary: hc_scale [2] and hc_base [8] must be "
+                  "ihc_boundary: hc_scale [2] and hc_base [8] must be "
                   "FP32");
   if (has_post) {
     STD_TORCH_CHECK(x->scalar_type() == ScalarType::BFloat16 &&
                         x->is_contiguous() && x->numel() == num_tokens * hidden,
-                    "hy_v4_ihc_boundary: x must be contiguous BF16 [tokens, "
+                    "ihc_boundary: x must be contiguous BF16 [tokens, "
                     "hidden]");
     STD_TORCH_CHECK(post->scalar_type() == ScalarType::Float &&
                         post->is_contiguous() &&
                         post->numel() == num_tokens * kHc,
-                    "hy_v4_ihc_boundary: post must be contiguous FP32 "
+                    "ihc_boundary: post must be contiguous FP32 "
                     "[tokens, 4]");
   }
   if (fuse_norm) {
     STD_TORCH_CHECK(norm_weight->scalar_type() == ScalarType::BFloat16 &&
                         norm_weight->is_contiguous() &&
                         norm_weight->numel() == hidden,
-                    "hy_v4_ihc_boundary: norm_weight must be contiguous BF16 "
+                    "ihc_boundary: norm_weight must be contiguous BF16 "
                     "[hidden]");
   }
   const torch::stable::accelerator::DeviceGuard device_guard(
@@ -2293,7 +2297,7 @@ hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
                       aligned16(weight.data_ptr()) &&
                       (!has_post || aligned16(x->data_ptr())) &&
                       (!fuse_norm || aligned16(norm_weight->data_ptr())),
-                  "hy_v4_ihc_boundary: tensors must be 16-byte aligned");
+                  "ihc_boundary: tensors must be 16-byte aligned");
   int const device = residual.get_device_index();
   cudaStream_t const stream = get_current_cuda_stream(device);
   auto const* res_in =
@@ -2327,8 +2331,8 @@ hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
         reinterpret_cast<uint8_t*>(fp8_hidden.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(fp8_scale.mutable_data_ptr()),
         static_cast<int>(scale_m), m, h, static_cast<float>(magnitude),
-        static_cast<float>(hc_eps), static_cast<float>(rms_eps),
-        static_cast<float>(variance_eps));
+        static_cast<float>(hc_eps), static_cast<float>(post_eps),
+        static_cast<float>(rms_eps), static_cast<float>(variance_eps));
     return {hidden_out, post_out, residual_out, fp8_hidden, fp8_scale};
   }
 
@@ -2357,7 +2361,8 @@ hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
           reinterpret_cast<uint8_t*>(fp8_scale.mutable_data_ptr()),
           static_cast<int>(scale_m), ws->partials, ws->tickets, m, h,
           static_cast<float>(magnitude), static_cast<float>(hc_eps),
-          static_cast<float>(rms_eps), static_cast<float>(variance_eps));
+          static_cast<float>(post_eps), static_cast<float>(rms_eps),
+          static_cast<float>(variance_eps));
       return {hidden_out, post_out, residual_out, fp8_hidden, fp8_scale};
     }
   }
@@ -2390,7 +2395,7 @@ hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
                bf16_tensor_map(res_out, num_tokens, k_total, tma::kTileM),
                reinterpret_cast<float const*>(post->data_ptr()), partials_ptr,
                m, h, ksplits);
-    // HY V4's hidden size issues its residual loads before the gates.
+    // Hidden 6144 issues its residual loads before the gates.
     constexpr int kPrefetch = kSmallHidden / (kBlock * kVec);
     bool const prefetch = hidden == kSmallHidden;
     launch_pdl(
@@ -2415,12 +2420,13 @@ hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
         reinterpret_cast<uint8_t*>(fp8_scale.mutable_data_ptr()),
         static_cast<int>(scale_m), m, h, num_splits,
         static_cast<float>(magnitude), static_cast<float>(hc_eps),
-        static_cast<float>(rms_eps), static_cast<float>(variance_eps));
+        static_cast<float>(post_eps), static_cast<float>(rms_eps),
+        static_cast<float>(variance_eps));
     return {hidden_out, post_out, residual_out, fp8_hidden, fp8_scale};
   }
 
   int const num_splits = choose_splits(num_tokens, hidden);
-  STD_TORCH_CHECK(num_splits > 0, "hy_v4_ihc_boundary: unsupported hidden");
+  STD_TORCH_CHECK(num_splits > 0, "ihc_boundary: unsupported hidden");
   auto partials = torch::stable::new_empty(
       residual, {num_splits, num_tokens, kNumStats}, ScalarType::Float);
   auto* partials_ptr = reinterpret_cast<float*>(partials.mutable_data_ptr());
@@ -2450,10 +2456,11 @@ hy_v4_ihc_boundary(torch::stable::Tensor const& residual,
              reinterpret_cast<uint8_t*>(fp8_scale.mutable_data_ptr()),
              static_cast<int>(scale_m), m, h, num_splits,
              static_cast<float>(magnitude), static_cast<float>(hc_eps),
-             static_cast<float>(rms_eps), static_cast<float>(variance_eps));
+             static_cast<float>(post_eps), static_cast<float>(rms_eps),
+             static_cast<float>(variance_eps));
   return {hidden_out, post_out, residual_out, fp8_hidden, fp8_scale};
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C, CUDA, m) {
-  m.impl("hy_v4_ihc_boundary", TORCH_BOX(&hy_v4_ihc_boundary));
+  m.impl("ihc_boundary", TORCH_BOX(&ihc_boundary));
 }
