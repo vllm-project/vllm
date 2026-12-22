@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The Ergo mono decode through the whole engine: the four-layer Ergo of
 `mono_reference` (the dense layer 0, MoE layers 1-3) on random real-shape
-weights at TP8 on CDNA4, served by `vllm_runner` with `--monokernel` on and
-off, FULL decode CUDA graphs, the recipe's KV cache (fp8, the sliding-window
-layers bf16). Greedy decodes of the same prompts must agree.
+weights at TP8 on CDNA4, served by `vllm_runner` without `--monokernel`, with
+it, and with it on the ring placement (`ring_expert_copies`), FULL decode CUDA
+graphs, the recipe's KV cache (fp8, the sliding-window layers bf16). Greedy
+decodes of the same prompts must agree.
 
 `test_mono_layers.py` checks one step of `ErgoModel.forward` against the stock
 layers; this runs what the engine runs around it: the model state, the
@@ -55,11 +56,26 @@ class MonoProbe:
             return None
         return {"widths": list(mono.widths), "epoch": int(mono.epoch[0])}
 
+    def ring_copied_runs(self):
+        """How often this rank ran one of its copies (the previous rank's
+        experts), over the layers; None without the ring placement."""
+        from vllm.distributed import get_tensor_model_parallel_rank
+        from vllm.models.ergo.amd import ring_policy as RP
 
-def _decode(vllm_runner, model_dir, mono: bool, batches):
-    """Greedy decodes of each batch of prompts on one engine -> (each batch's
-    outputs, each rank's launch epoch moved by each batch: None without the
-    launch)."""
+        ring = self.model_runner.model.model.ring  # ty: ignore[missing-attribute]
+        if ring is None:
+            return None
+        block = RP.EXPERTS // TP
+        prev = (get_tensor_model_parallel_rank() - 1) % TP
+        runs = ring.tables[RP.T_COUNT : RP.T_WORDS].view(RP.LAYERS, RP.EXPERTS)
+        return int(runs[:, prev * block : (prev + 1) * block].sum())
+
+
+def _decode(vllm_runner, model_dir, mono: bool, batches, ring: int = 0):
+    """Greedy decodes of each batch of prompts on one engine, with `ring`
+    copies a block (`ring_expert_copies`) -> (each batch's outputs, each
+    rank's launch epoch moved by each batch: None without the launch, each
+    rank's runs of its copies: None without the ring)."""
     from vllm import SamplingParams
     from vllm.inputs import TokensPrompt
 
@@ -72,6 +88,7 @@ def _decode(vllm_runner, model_dir, mono: bool, batches):
         worker_extension_cls=f"{__name__}.MonoProbe",
         moe_backend="aiter",
         monokernel=mono,
+        kernel_config={"ring_expert_copies": ring},
         kv_cache_dtype="fp8",
         kv_cache_dtype_skip_layers=["sliding_window"],
         block_size=M.KV_BLOCK,
@@ -107,11 +124,12 @@ def _decode(vllm_runner, model_dir, mono: bool, batches):
                     for a, b in zip(after, before)
                 ]
             )
+        copied = runner.llm.collective_rpc("ring_copied_runs")
         if mono:
             # the launch keeps weights it derived at load: a reload is refused
             with pytest.raises(Exception, match="reloading or updating"):
                 runner.llm.collective_rpc("reload_weights")
-    return outs, moved
+    return outs, moved, copied
 
 
 @pytest.mark.skipif(not M.on_gfx950(), reason="the launch targets gfx950")
@@ -133,13 +151,18 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path):
             for n in torch.randint(100, 600, (8,), generator=g).tolist()
         ],
     ]
-    on, moved_on = _decode(vllm_runner, tmp_path, True, batches)
-    off, moved_off = _decode(vllm_runner, tmp_path, False, batches)
+    on, moved_on, _ = _decode(vllm_runner, tmp_path, True, batches)
+    off, moved_off, _ = _decode(vllm_runner, tmp_path, False, batches)
+    # the ring placement (one pool for the launch and the moe_experts route,
+    # its step counter and table half set in the captured graphs)
+    ring, moved_ring, copied = _decode(vllm_runner, tmp_path, True, batches, ring=8)
+    # the ring moved work: some rank ran picks on its copies
+    assert any(c for c in copied), copied
 
     # every rank built the launch for the captured decode widths and ran it at
     # each decode step of each batch (the epoch moves once a step, in the graph)
     assert all(m is None for ranks in moved_off for m in ranks), moved_off
-    for ranks in moved_on:
+    for ranks in moved_on + moved_ring:
         for widths, delta in ranks:
             assert widths == [1, 2, 8], widths
             assert delta >= STEPS - 1, delta
@@ -147,7 +170,10 @@ def test_mono_decode_matches_the_model(vllm_runner, monkeypatch, tmp_path):
     # vLLM is not batch invariant, and the launch runs the routed experts on
     # MXFP8 activations where vLLM's run them on bf16 ones: greedy tokens may
     # part at a near-tie, where each must be in the other decode's top tokens.
-    for a, b in zip(off, on, strict=True):
+    for a, b, c in zip(off, on, ring, strict=True):
         check_logprobs_close(
             outputs_0_lst=a, outputs_1_lst=b, name_0="stock", name_1="mono"
+        )
+        check_logprobs_close(
+            outputs_0_lst=a, outputs_1_lst=c, name_0="stock", name_1="ring"
         )
