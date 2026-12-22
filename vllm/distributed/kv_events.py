@@ -324,8 +324,9 @@ class ZmqEventPublisher(EventPublisher):
     Spawns a separate thread to handle publishing from a queue.
 
     Args:
-        endpoint: PUB address. Use `tcp://*:5557` to bind or `tcp://host:5557` to
-            connect.
+        endpoint: PUB address. By default, `tcp://*:5557` binds and
+            `tcp://host:5557` connects. Set `config.force_bind` to listen on
+            a specific interface.
         replay_endpoint: Optional ROUTER address for replay requests. When given,
             subscribers can request missed batches by sending the starting sequence
             number as an 8-byte big-endian integer.
@@ -471,7 +472,8 @@ class ZmqEventPublisher(EventPublisher):
             self._pub = self._ctx.socket(zmq.PUB)
             self._pub.set_hwm(self._hwm)
             assert self._endpoint is not None
-            if self._is_bind_endpoint(self._endpoint):
+            config = self._publisher_config
+            if (config and config.force_bind) or self._is_bind_endpoint(self._endpoint):
                 self._endpoint = self._bind(self._pub, self._endpoint)
             else:
                 self._pub.connect(self._endpoint)
@@ -655,6 +657,7 @@ class EventPublisherFactory:
         # fields added by their own config subclass.
         kwargs = asdict(config)
         kwargs.pop("publisher")
+        kwargs.pop("force_bind")
         if isinstance(config, KVEventsConfig):
             kwargs.pop("enable_kv_cache_events")
             kwargs.pop("_frontend_endpoint", None)

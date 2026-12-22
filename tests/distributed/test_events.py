@@ -456,7 +456,12 @@ def test_default_endpoints_do_not_collide_across_dp_ranks():
     assert kv_ports.isdisjoint(ec_ports)
 
 
-def test_kv_and_ec_event_streams_run_together_across_dp_ranks(random_port):
+@pytest.mark.parametrize(
+    ("host", "options"), [("*", {}), ("127.0.0.1", {"force_bind": True})]
+)
+def test_kv_and_ec_event_streams_run_together_across_dp_ranks(
+    random_port, host, options
+):
     """Every DP rank of both streams binds its own port and decodes its own
     batch type, with no cross-talk between the two streams."""
     from vllm.config.ec_events import ECEventsConfig
@@ -469,15 +474,17 @@ def test_kv_and_ec_event_streams_run_together_across_dp_ranks(random_port):
     # Mirror the defaults: EC sits one 1000-port block above KV.
     kv_config = KVEventsConfig(
         enable_kv_cache_events=True,
-        endpoint=f"tcp://*:{random_port}",
+        endpoint=f"tcp://{host}:{random_port}",
         replay_endpoint=None,
         topic="kv",
+        **options,
     )
     ec_config = ECEventsConfig(
         enable_ec_cache_events=True,
-        endpoint=f"tcp://*:{random_port + 1000}",
+        endpoint=f"tcp://{host}:{random_port + 1000}",
         replay_endpoint=None,
         topic="ec",
+        **options,
     )
     kv_pubs = [EventPublisherFactory.create(kv_config, rank) for rank in ranks]
     ec_pubs = [EventPublisherFactory.create(ec_config, rank) for rank in ranks]

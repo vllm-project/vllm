@@ -26,6 +26,25 @@ The following options control internode communications in vLLM:
 - `data_parallel_master_ip`: IP of the data parallel master (default: 127.0.0.1)
 - `data_parallel_master_port`: Port of the data parallel master (default: 29500)
 
+### Cache event publishers
+
+KV and encoder cache (EC) events are disabled by default. When enabled, the
+ZeroMQ publishers listen on all interfaces at `tcp://*:5557` (KV) and
+`tcp://*:6558` (EC). Each data-parallel rank adds its rank to each nonzero
+TCP port. For example, rank 1 uses ports 5558 and 6559.
+
+For local subscribers, bind the publisher to a fixed loopback address:
+
+```bash
+--kv-events-config '{"enable_kv_cache_events":true,"endpoint":"tcp://127.0.0.1:5557","force_bind":true}'
+--ec-events-config '{"enable_ec_cache_events":true,"endpoint":"tcp://127.0.0.1:6558","force_bind":true}'
+```
+
+Without `force_bind`, the publisher connects to these loopback endpoints and
+the subscriber must bind. The optional `replay_endpoint` always binds separately.
+Use a distinct port range for replay and restrict access to both listeners to
+trusted subscribers.
+
 ### Notes on PyTorch Distributed
 
 vLLM uses PyTorch's distributed features for some internode communication. For
