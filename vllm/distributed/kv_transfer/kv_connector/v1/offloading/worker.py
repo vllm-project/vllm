@@ -79,9 +79,8 @@ class OffloadingConnectorWorker:
         # External-launcher ranks are numbered across DP engines, so the host
         # writer is the first rank of this engine on the host.
         parallel = self.spec.config.parallel
-        engine_world_size = parallel.tp_size * parallel.pp_size * parallel.pcp_size
-        engine_rank = parallel.rank % engine_world_size
-        host_workers = min(parallel.local_world_size, engine_world_size)
+        engine_rank = parallel.rank % parallel.workers_per_engine
+        host_workers = parallel.local_workers_per_engine
         writes_shared_copy = parallel.rank == 0 or (
             self.spec.config.replicated_layout
             and (

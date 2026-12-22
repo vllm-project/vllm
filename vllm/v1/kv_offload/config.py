@@ -116,6 +116,16 @@ class OffloadingParallelConfig:
     # than one engine driving the workers over RPC.
     per_rank_engine: bool = False
 
+    @property
+    def workers_per_engine(self) -> int:
+        """Workers in one engine. External-launcher `world_size` also counts DP."""
+        return self.tp_size * self.pp_size * self.pcp_size
+
+    @property
+    def local_workers_per_engine(self) -> int:
+        """Workers of this engine on this host."""
+        return min(self.local_world_size, self.workers_per_engine)
+
 
 @dataclass(frozen=True, slots=True)
 class OffloadingConfig:

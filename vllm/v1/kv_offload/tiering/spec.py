@@ -635,7 +635,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             _reject_workers_across_nodes()
         runtime = get_device_runtime()
         worker_index = self.config.parallel.rank
-        engine_rank = worker_index % self._workers_per_engine
+        engine_rank = worker_index % self.config.parallel.workers_per_engine
         rank = (
             0
             if self.replicated_layout

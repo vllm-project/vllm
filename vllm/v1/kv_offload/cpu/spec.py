@@ -336,11 +336,6 @@ class CPUOffloadingSpec(OffloadingSpec):
         _all_workers_barrier()
 
     @property
-    def _workers_per_engine(self) -> int:
-        parallel = self.config.parallel
-        return parallel.tp_size * parallel.pp_size * parallel.pcp_size
-
-    @property
     def worker_rank(self) -> int:
         """Return this worker's rank within its local engine topology."""
         from vllm.distributed.parallel_state import get_world_group
@@ -349,15 +344,13 @@ class CPUOffloadingSpec(OffloadingSpec):
             local_rank = get_world_group().local_rank
         except AssertionError:
             local_rank = self.config.parallel.rank
-        return local_rank % self._workers_per_engine
+        return local_rank % self.config.parallel.workers_per_engine
 
     @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
         if not self.replicated_layout:
             return None
-        local_size = min(
-            self.config.parallel.local_world_size, self._workers_per_engine
-        )
+        local_size = self.config.parallel.local_workers_per_engine
         return self.worker_rank % local_size, local_size
 
     def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:

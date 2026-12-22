@@ -32,7 +32,8 @@ from vllm.v1.kv_offload.config import (
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import ParallelConfig, VllmConfig
+    from vllm.v1.executor.abstract import Executor
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheGroup
 
 
@@ -88,7 +89,7 @@ def get_sliding_window_size_in_chunks(
     return None
 
 
-def _engine_world_size(parallel_config) -> int:
+def _workers_per_engine(parallel_config: "ParallelConfig") -> int:
     return (
         parallel_config.tensor_parallel_size
         * parallel_config.pipeline_parallel_size
@@ -96,36 +97,48 @@ def _engine_world_size(parallel_config) -> int:
     )
 
 
-def _executor_coordination(vllm_config: "VllmConfig") -> tuple[bool, bool]:
-    """Return whether each rank owns a scheduler, and whether one scheduler
-    aggregates every worker in the engine."""
+def _executor_class(vllm_config: "VllmConfig") -> type["Executor"] | None:
     from vllm.v1.executor.abstract import Executor
-    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-    from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
 
     try:
-        executor_class = Executor.get_class(vllm_config)
+        return Executor.get_class(vllm_config)
     except (TypeError, ValueError):
-        return False, False
-    return (
-        issubclass(executor_class, ExecutorWithExternalLauncher),
-        issubclass(executor_class, MultiprocExecutor),
+        return None
+
+
+def _is_external_launcher(vllm_config: "VllmConfig") -> bool:
+    from vllm.v1.executor.uniproc_executor import ExecutorWithExternalLauncher
+
+    executor_class = _executor_class(vllm_config)
+    return executor_class is not None and issubclass(
+        executor_class, ExecutorWithExternalLauncher
     )
 
 
+def _is_mp_or_ray(vllm_config: "VllmConfig") -> bool:
+    # RayExecutorV2 subclasses MultiprocExecutor.
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+    executor_class = _executor_class(vllm_config)
+    return executor_class is not None and issubclass(executor_class, MultiprocExecutor)
+
+
 def _shared_region_layout_supported(vllm_config: "VllmConfig") -> bool:
-    """Whether this executor can host one shared mmap copy per engine."""
+    """Whether ranks of one engine can share one host mmap copy."""
     parallel_config = vllm_config.parallel_config
-    per_rank_engine, aggregates_workers = _executor_coordination(vllm_config)
-    engine_world_size = _engine_world_size(parallel_config)
-    if not (
-        per_rank_engine
-        or (aggregates_workers and parallel_config.world_size == engine_world_size)
-    ):
+    workers_per_engine = _workers_per_engine(parallel_config)
+    # External launcher counts other DP engines in local_world_size. Only
+    # ranks of this engine can share its mmap, and one rank has nothing to share.
+    local_workers_per_engine = min(parallel_config.local_world_size, workers_per_engine)
+    if local_workers_per_engine <= 1:
         return False
-    # One rank on a host has nothing to share. External-launcher world_size
-    # includes other DP engines, so compare against the engine-local size.
-    return min(parallel_config.local_world_size, engine_world_size) > 1
+    if _is_external_launcher(vllm_config):
+        return True
+    # mp and Ray keep one scheduler for the engine, so world_size must be
+    # that engine's workers rather than a larger DP world.
+    return (
+        _is_mp_or_ray(vllm_config) and parallel_config.world_size == workers_per_engine
+    )
 
 
 def use_replicated_offload_layout(
@@ -157,7 +170,7 @@ def build_offloading_config(
     engine_id = kv_transfer_config.engine_id
 
     parallel_config = vllm_config.parallel_config
-    per_rank_engine, _ = _executor_coordination(vllm_config)
+    per_rank_engine = _is_external_launcher(vllm_config)
     if per_rank_engine and parallel_config.data_parallel_size > 1:
         # Each external-launcher process owns one DP engine.  TP ranks within
         # that engine must share a region, while different DP engines need
@@ -307,7 +320,7 @@ def build_offloading_config(
             and parallel_config.prefill_context_parallel_size == 1
             and (
                 parallel_config.world_size == tp_size
-                or (per_rank_engine and _engine_world_size(parallel_config) == tp_size)
+                or (per_rank_engine and _workers_per_engine(parallel_config) == tp_size)
             )
         )
 
