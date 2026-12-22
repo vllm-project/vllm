@@ -2508,6 +2508,13 @@ class ModelConfig:
     def is_chunked_prefill_supported(self) -> bool:
         attn_type = self.attn_type
 
+        if self.mm_prefix_whole_prompt:
+            logger.debug(
+                "Models whose whole prompt is one bidirectional block do not "
+                "support chunked prefill."
+            )
+            return False
+
         if pooler_config := self.pooler_config:
             # for pooling models
             if attn_type == "encoder_only":
@@ -2546,12 +2553,6 @@ class ModelConfig:
             if attn_type == "encoder_decoder":
                 logger.debug("Encoder decoder models do not support chunked prefill.")
                 return False
-            if self.mm_prefix_whole_prompt:
-                logger.debug(
-                    "Models whose whole prompt is one bidirectional block do not "
-                    "support chunked prefill."
-                )
-                return False
 
             logger.debug("Generative models support chunked prefill.")
             return True
@@ -2559,6 +2560,14 @@ class ModelConfig:
     @property
     def is_prefix_caching_supported(self) -> bool:
         attn_type = self.attn_type
+
+        if self.mm_prefix_whole_prompt:
+            # The KV of every prompt token depends on the tokens after it.
+            logger.debug(
+                "Models whose whole prompt is one bidirectional block do not "
+                "support prefix caching."
+            )
+            return False
 
         if pooler_config := self.pooler_config:
             # for pooling models
@@ -2606,13 +2615,6 @@ class ModelConfig:
                 return False
             elif attn_type == "encoder_decoder":
                 logger.debug("Encoder decoder models do not support prefix caching.")
-                return False
-            elif self.mm_prefix_whole_prompt:
-                # The KV of every prompt token depends on the tokens after it.
-                logger.debug(
-                    "Models whose whole prompt is one bidirectional block do not "
-                    "support prefix caching."
-                )
                 return False
             else:  # attn_type == "decoder"
                 logger.debug("Generative models support prefix caching.")

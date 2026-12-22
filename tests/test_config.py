@@ -3288,8 +3288,9 @@ def test_draft_model_enables_async_scheduling_by_default():
     assert cfg.scheduler_config.async_scheduling is True
 
 
+@pytest.mark.parametrize("runner", ["generate", "pooling"])
 def test_whole_prompt_prefix_lm_disables_chunked_prefill_and_prefix_caching(
-    tmp_path: Path,
+    tmp_path: Path, runner: str
 ):
     """PaliGemma's prompt is one bidirectional block, so it cannot be split
     across steps and its KV cannot be reused by a request with another text,
@@ -3302,7 +3303,10 @@ def test_whole_prompt_prefix_lm_disables_chunked_prefill_and_prefix_caching(
     )
     cfg = VllmConfig(
         model_config=ModelConfig(
-            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=4096
+            model=str(tmp_path),
+            runner=runner,
+            skip_tokenizer_init=True,
+            max_model_len=4096,
         ),
         scheduler_config=SchedulerConfig(
             max_model_len=4096,
@@ -3313,6 +3317,8 @@ def test_whole_prompt_prefix_lm_disables_chunked_prefill_and_prefix_caching(
         cache_config=CacheConfig(enable_prefix_caching=True),
     )
 
+    assert not cfg.model_config.is_chunked_prefill_supported
+    assert not cfg.model_config.is_prefix_caching_supported
     assert not cfg.scheduler_config.enable_chunked_prefill
     assert not cfg.cache_config.enable_prefix_caching
     assert cfg.scheduler_config.max_num_batched_tokens == 4096
