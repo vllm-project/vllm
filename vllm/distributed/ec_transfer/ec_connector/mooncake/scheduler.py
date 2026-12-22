@@ -52,7 +52,7 @@ from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.data imp
     make_embedding_key,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.loading import (
-    EncoderCacheAllocator,
+    StoreLoadReservation,
     StoreLoadScheduler,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding.store_client import (  # noqa: E501
@@ -95,7 +95,7 @@ class ECMooncakeScheduler:
         self._store_loading: StoreLoadScheduler | None = None
         self._store_lookup_client = None
         self._store_misses: dict[str, set[str]] = {}
-        self._encoder_cache_allocator: EncoderCacheAllocator | None = None
+        self._store_load_reservation: StoreLoadReservation | None = None
         self._encoder_cache_query: Callable[[Any, int], int | None] = (
             lambda request, index: None
         )
@@ -436,9 +436,9 @@ class ECMooncakeScheduler:
             def reserve(
                 identifiers: set[str],
             ) -> dict[str, Callable[[bool], None]] | None:
-                if self._encoder_cache_allocator is None:
+                if self._store_load_reservation is None:
                     return None
-                return self._encoder_cache_allocator(
+                return self._store_load_reservation(
                     request,
                     [
                         i
@@ -506,8 +506,8 @@ class ECMooncakeScheduler:
     def bind_encoder_cache_query(self, query: Callable[[Any, int], int | None]) -> None:
         self._encoder_cache_query = query
 
-    def bind_encoder_cache_allocator(self, manager: Any) -> None:
-        self._encoder_cache_allocator = EncoderCacheAllocator(manager)
+    def bind_store_load_reservation(self, manager: Any) -> None:
+        self._store_load_reservation = StoreLoadReservation(manager)
 
     def _prepare_push_spec(self, request: Any, index: int) -> None:
         params = getattr(request, "ec_transfer_params", None) or {}
@@ -631,8 +631,8 @@ class ECMooncakeScheduler:
 
     def request_finished(self, request: Any) -> tuple[bool, dict[str, Any] | None]:
         self._store_misses.pop(request.request_id, None)
-        if self._encoder_cache_allocator is not None:
-            self._encoder_cache_allocator.request_finished(request.request_id)
+        if self._store_load_reservation is not None:
+            self._store_load_reservation.request_finished(request.request_id)
         if self._store_loading is not None:
             self._store_loading.request_finished(request.request_id)
         if self._is_consumer and getattr(request, "ec_transfer_params", None):

@@ -308,7 +308,7 @@ def store_admission_scheduler(monkeypatch, request):
     instance = scheduler.ECMooncakeScheduler(config)
     manager = EncoderCacheManager(16, enable_events=True)
     instance.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
-    instance.bind_encoder_cache_allocator(manager)
+    instance.bind_store_load_reservation(manager)
     try:
         yield instance, manager
     finally:
@@ -580,7 +580,7 @@ def test_scheduler_lookup_selects_get_or_local_encode(monkeypatch, outcome):
     scheduler = sched.ECMooncakeScheduler(config)
     manager = EncoderCacheManager(16)
     scheduler.bind_encoder_cache_query(manager.get_cached_num_encoder_embeds)
-    scheduler.bind_encoder_cache_allocator(manager)
+    scheduler.bind_store_load_reservation(manager)
     namespace = build_embedding_namespace(config)
     client = store_client.MooncakeEmbeddingStoreClient(native, read_buffer_bytes=80)
     loader = loading.StoreLoadWorker(client, namespace)
