@@ -202,6 +202,7 @@ class ModelShareEngine:
         logger.info("Loaded %d tensors from peer (%s)", len(tensors), seed["backend"])
         return model
 
+    # TODO(Isotr0py, liusy58): Refactor WeightCacheState and split share().
     def share(self, target: torch.nn.Module | WeightCacheState) -> None:
         """Register post-processed weights and start serving peers."""
         if isinstance(target, WeightCacheState):

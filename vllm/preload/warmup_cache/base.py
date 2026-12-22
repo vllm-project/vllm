@@ -12,8 +12,7 @@ if TYPE_CHECKING:
     from vllm.preload.transport import SeedTransport
 
 
-# TODO: Split CompileArtifactWarmupCache out of WarmupCache once Triton/CuteDSL
-# compiled-artifact caching is wired in, collapsing WarmupCache to one pre-warmup pull.
+# TODO(Isotr0py, liusy58): Split CompileArtifactWarmupCache out of WarmupCache.
 class WarmupCache(Seedable):
     """One warmup cache shared across peers (daemons or engines)."""
 
