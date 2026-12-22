@@ -37,16 +37,22 @@
 // (0, 2, 4, 6, 1, 3, 5, 7), so the low and high nibbles of four weight bytes
 // line up with two consecutive int32 words of activations.
 
-#include <torch/all.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAGuard.h>
+#include <torch/csrc/stable/accelerator.h>
+#include <torch/csrc/stable/macros.h>
+#include <torch/csrc/stable/tensor.h>
+#include <torch/headeronly/core/ScalarType.h>
+#include <torch/headeronly/util/BFloat16.h>
+#include <torch/headeronly/util/Exception.h>
+#include <torch/headeronly/util/Half.h>
 
 #include <cuda_runtime.h>
 
+#include <initializer_list>
 #include <optional>
 #include <type_traits>
 
 #include "core/cuda_compat.h"
+#include "torch_utils.h"
 
 #if defined(__GFX11__)
   #define __HIP__MOE_W4A8_GFX11__
@@ -355,8 +361,8 @@ __global__ void __launch_bounds__(kWave* kWavesPerBlock)
 #endif
 }
 
-bool aligned16(const at::Tensor& t) {
-  return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+bool aligned16(const torch::stable::Tensor& t) {
+  return reinterpret_cast<uintptr_t>(t.const_data_ptr()) % 16 == 0;
 }
 
 constexpr int64_t align16(int64_t bytes) { return (bytes + 15) / 16 * 16; }
@@ -372,18 +378,21 @@ int64_t workspace_bytes(int64_t M, int64_t K, int64_t N, int64_t top_k) {
 }
 
 template <typename T>
-void launch(at::Tensor& out, const at::Tensor& x, const Routing& routing,
-            at::Tensor& workspace, const at::Tensor& w13,
-            const at::Tensor& w13_scale,
-            const std::optional<at::Tensor>& w13_zp, const at::Tensor& w2,
-            const at::Tensor& w2_scale, const std::optional<at::Tensor>& w2_zp,
-            int M, int K, int N, int top_k, int group1, int group2) {
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+void launch(torch::stable::Tensor& out, const torch::stable::Tensor& x,
+            const Routing& routing, torch::stable::Tensor& workspace,
+            const torch::stable::Tensor& w13,
+            const torch::stable::Tensor& w13_scale,
+            const std::optional<torch::stable::Tensor>& w13_zp,
+            const torch::stable::Tensor& w2,
+            const torch::stable::Tensor& w2_scale,
+            const std::optional<torch::stable::Tensor>& w2_zp, int M, int K,
+            int N, int top_k, int group1, int group2) {
+  const cudaStream_t stream = get_current_cuda_stream(x.get_device_index());
   const int k_groups = K / kGroup;
   const int n_groups = N / kGroup;
   const int MS = M * top_k;
 
-  uint8_t* scratch = workspace.data_ptr<uint8_t>();
+  uint8_t* scratch = workspace.mutable_data_ptr<uint8_t>();
   auto take = [&](int64_t bytes) {
     uint8_t* p = scratch;
     scratch += align16(bytes);
@@ -398,17 +407,18 @@ void launch(at::Tensor& out, const at::Tensor& x, const Routing& routing,
 
   const dim3 q_block(64);
   const dim3 q_grid(M, (k_groups + 63) / 64);
-  moe_w4a8_quant_act_kernel<T>
-      <<<q_grid, q_block, 0, stream>>>(x.data_ptr<T>(), xq, xs, xsum, M, K);
+  moe_w4a8_quant_act_kernel<T><<<q_grid, q_block, 0, stream>>>(
+      x.const_data_ptr<T>(), xq, xs, xsum, M, K);
 
   const dim3 block(kWave, kWavesPerBlock);
   const dim3 gu_grid(MS, N / kTileCols);
   auto gate_up = [&](auto has_zp) {
     constexpr bool kHasZp = decltype(has_zp)::value;
     moe_w4a8_gate_up_kernel<T, kHasZp><<<gu_grid, block, 0, stream>>>(
-        xq, xs, xsum, routing, w13.data_ptr<uint8_t>(), w13_scale.data_ptr<T>(),
-        kHasZp ? w13_zp->data_ptr<uint8_t>() : nullptr, hq, hs, hsum, top_k, K,
-        N, group1);
+        xq, xs, xsum, routing, w13.const_data_ptr<uint8_t>(),
+        w13_scale.const_data_ptr<T>(),
+        kHasZp ? w13_zp->const_data_ptr<uint8_t>() : nullptr, hq, hs, hsum,
+        top_k, K, N, group1);
   };
   if (w13_zp.has_value())
     gate_up(std::true_type{});
@@ -419,9 +429,10 @@ void launch(at::Tensor& out, const at::Tensor& x, const Routing& routing,
   auto down = [&](auto has_zp) {
     constexpr bool kHasZp = decltype(has_zp)::value;
     moe_w4a8_down_kernel<T, kHasZp><<<down_grid, block, 0, stream>>>(
-        hq, hs, hsum, routing, w2.data_ptr<uint8_t>(), w2_scale.data_ptr<T>(),
-        kHasZp ? w2_zp->data_ptr<uint8_t>() : nullptr, out.data_ptr<T>(), top_k,
-        K, N, group2);
+        hq, hs, hsum, routing, w2.const_data_ptr<uint8_t>(),
+        w2_scale.const_data_ptr<T>(),
+        kHasZp ? w2_zp->const_data_ptr<uint8_t>() : nullptr,
+        out.mutable_data_ptr<T>(), top_k, K, N, group2);
   };
   if (w2_zp.has_value())
     down(std::true_type{});
@@ -429,121 +440,136 @@ void launch(at::Tensor& out, const at::Tensor& x, const Routing& routing,
     down(std::false_type{});
 }
 
-void check_zp(const std::optional<at::Tensor>& zp, int64_t E, int64_t rows,
-              int64_t groups, const char* name) {
+void check_zp(const std::optional<torch::stable::Tensor>& zp, int64_t E,
+              int64_t rows, int64_t groups, const char* name) {
   if (!zp.has_value()) return;
-  TORCH_CHECK(
-      zp->is_cuda() && zp->scalar_type() == at::kByte && zp->is_contiguous(),
+  STD_TORCH_CHECK(
+      zp->is_cuda() &&
+          zp->scalar_type() == torch::headeronly::ScalarType::Byte &&
+          zp->is_contiguous(),
       "moe_w4a8_decode_rdna3: ", name,
       " must be a contiguous uint8 GPU tensor");
-  TORCH_CHECK(zp->dim() == 3 && zp->size(0) == E && zp->size(1) == rows / 2 &&
-                  zp->size(2) == groups,
-              "moe_w4a8_decode_rdna3: ", name, " must be [E, rows/2, groups]");
+  STD_TORCH_CHECK(zp->dim() == 3 && zp->size(0) == E &&
+                      zp->size(1) == rows / 2 && zp->size(2) == groups,
+                  "moe_w4a8_decode_rdna3: ", name,
+                  " must be [E, rows/2, groups]");
 }
 
 }  // namespace
 
 void moe_w4a8_decode_rdna3(
-    at::Tensor& out, const at::Tensor& x, const at::Tensor& topk_ids,
-    const at::Tensor& topk_weights, const std::optional<at::Tensor>& expert_map,
-    at::Tensor& workspace, const at::Tensor& w13, const at::Tensor& w13_scale,
-    const std::optional<at::Tensor>& w13_zp, const at::Tensor& w2,
-    const at::Tensor& w2_scale, const std::optional<at::Tensor>& w2_zp) {
-  for (const at::Tensor* t : std::initializer_list<const at::Tensor*>{
+    torch::stable::Tensor& out, const torch::stable::Tensor& x,
+    const torch::stable::Tensor& topk_ids,
+    const torch::stable::Tensor& topk_weights,
+    const std::optional<torch::stable::Tensor>& expert_map,
+    torch::stable::Tensor& workspace, const torch::stable::Tensor& w13,
+    const torch::stable::Tensor& w13_scale,
+    const std::optional<torch::stable::Tensor>& w13_zp,
+    const torch::stable::Tensor& w2, const torch::stable::Tensor& w2_scale,
+    const std::optional<torch::stable::Tensor>& w2_zp) {
+  using torch::headeronly::ScalarType;
+  for (const torch::stable::Tensor* t :
+       std::initializer_list<const torch::stable::Tensor*>{
            &out, &x, &topk_ids, &topk_weights, &workspace, &w13, &w13_scale,
            &w2, &w2_scale}) {
-    TORCH_CHECK(t->is_cuda() && t->is_contiguous(),
-                "moe_w4a8_decode_rdna3: all tensors must be contiguous and on "
-                "the GPU");
+    STD_TORCH_CHECK(t->is_cuda() && t->is_contiguous(),
+                    "moe_w4a8_decode_rdna3: all tensors must be contiguous and "
+                    "on the GPU");
   }
-  TORCH_CHECK(x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16,
-              "moe_w4a8_decode_rdna3: x must be float16 or bfloat16");
-  TORCH_CHECK(out.scalar_type() == x.scalar_type() &&
-                  w13_scale.scalar_type() == x.scalar_type() &&
-                  w2_scale.scalar_type() == x.scalar_type(),
-              "moe_w4a8_decode_rdna3: out and scales must have the dtype of x");
-  TORCH_CHECK(
-      w13.scalar_type() == at::kByte && w2.scalar_type() == at::kByte,
+  STD_TORCH_CHECK(x.scalar_type() == ScalarType::Half ||
+                      x.scalar_type() == ScalarType::BFloat16,
+                  "moe_w4a8_decode_rdna3: x must be float16 or bfloat16");
+  STD_TORCH_CHECK(
+      out.scalar_type() == x.scalar_type() &&
+          w13_scale.scalar_type() == x.scalar_type() &&
+          w2_scale.scalar_type() == x.scalar_type(),
+      "moe_w4a8_decode_rdna3: out and scales must have the dtype of x");
+  STD_TORCH_CHECK(
+      w13.scalar_type() == ScalarType::Byte &&
+          w2.scalar_type() == ScalarType::Byte,
       "moe_w4a8_decode_rdna3: w13 and w2 must be uint8 (two codes per byte)");
-  TORCH_CHECK(
-      topk_ids.scalar_type() == at::kInt || topk_ids.scalar_type() == at::kLong,
-      "moe_w4a8_decode_rdna3: topk_ids must be int32 or int64");
+  STD_TORCH_CHECK(topk_ids.scalar_type() == ScalarType::Int ||
+                      topk_ids.scalar_type() == ScalarType::Long,
+                  "moe_w4a8_decode_rdna3: topk_ids must be int32 or int64");
   const auto w_dtype = topk_weights.scalar_type();
-  TORCH_CHECK(
-      w_dtype == at::kFloat || w_dtype == at::kHalf || w_dtype == at::kBFloat16,
-      "moe_w4a8_decode_rdna3: topk_weights must be float32, float16 "
-      "or bfloat16");
-  TORCH_CHECK(x.dim() == 2 && out.dim() == 2 && topk_ids.dim() == 2 &&
-                  w13.dim() == 3 && w13_scale.dim() == 3 && w2.dim() == 3 &&
-                  w2_scale.dim() == 3,
-              "moe_w4a8_decode_rdna3: unexpected tensor rank");
+  STD_TORCH_CHECK(w_dtype == ScalarType::Float || w_dtype == ScalarType::Half ||
+                      w_dtype == ScalarType::BFloat16,
+                  "moe_w4a8_decode_rdna3: topk_weights must be float32, "
+                  "float16 or bfloat16");
+  STD_TORCH_CHECK(x.dim() == 2 && out.dim() == 2 && topk_ids.dim() == 2 &&
+                      w13.dim() == 3 && w13_scale.dim() == 3 && w2.dim() == 3 &&
+                      w2_scale.dim() == 3,
+                  "moe_w4a8_decode_rdna3: unexpected tensor rank");
 
   const int64_t M = x.size(0);
   const int64_t K = x.size(1);
   const int64_t E = w13.size(0);
   const int64_t N = w13.size(1) / 2;
   const int64_t top_k = topk_ids.size(1);
-  TORCH_CHECK(M >= 1, "moe_w4a8_decode_rdna3: empty input");
-  TORCH_CHECK(K % kTileCols == 0 && N % kTileCols == 0,
-              "moe_w4a8_decode_rdna3: hidden and intermediate sizes must be "
-              "multiples of 32, got K=",
-              K, ", N=", N);
-  TORCH_CHECK(out.size(0) == M && out.size(1) == K,
-              "moe_w4a8_decode_rdna3: out must be [M, K]");
-  TORCH_CHECK(topk_ids.size(0) == M && topk_weights.sizes() == topk_ids.sizes(),
-              "moe_w4a8_decode_rdna3: topk_ids and topk_weights must be "
-              "[M, top_k]");
-  TORCH_CHECK(w13.size(1) == 2 * N && w13.size(2) * 2 == K,
-              "moe_w4a8_decode_rdna3: w13 must be [E, 2N, K/2]");
-  TORCH_CHECK(w2.size(0) == E && w2.size(1) == K && w2.size(2) * 2 == N,
-              "moe_w4a8_decode_rdna3: w2 must be [E, K, N/2]");
-  TORCH_CHECK(w13_scale.size(0) == E && w13_scale.size(1) == 2 * N &&
-                  K % w13_scale.size(2) == 0,
-              "moe_w4a8_decode_rdna3: w13_scale must be [E, 2N, K/group]");
-  TORCH_CHECK(w2_scale.size(0) == E && w2_scale.size(1) == K &&
-                  N % w2_scale.size(2) == 0,
-              "moe_w4a8_decode_rdna3: w2_scale must be [E, K, N/group]");
+  STD_TORCH_CHECK(M >= 1, "moe_w4a8_decode_rdna3: empty input");
+  STD_TORCH_CHECK(K % kTileCols == 0 && N % kTileCols == 0,
+                  "moe_w4a8_decode_rdna3: hidden and intermediate sizes must "
+                  "be multiples of 32, got K=",
+                  K, ", N=", N);
+  STD_TORCH_CHECK(out.size(0) == M && out.size(1) == K,
+                  "moe_w4a8_decode_rdna3: out must be [M, K]");
+  STD_TORCH_CHECK(
+      topk_ids.size(0) == M && topk_weights.sizes().equals(topk_ids.sizes()),
+      "moe_w4a8_decode_rdna3: topk_ids and topk_weights must be "
+      "[M, top_k]");
+  STD_TORCH_CHECK(w13.size(1) == 2 * N && w13.size(2) * 2 == K,
+                  "moe_w4a8_decode_rdna3: w13 must be [E, 2N, K/2]");
+  STD_TORCH_CHECK(w2.size(0) == E && w2.size(1) == K && w2.size(2) * 2 == N,
+                  "moe_w4a8_decode_rdna3: w2 must be [E, K, N/2]");
+  STD_TORCH_CHECK(w13_scale.size(0) == E && w13_scale.size(1) == 2 * N &&
+                      K % w13_scale.size(2) == 0,
+                  "moe_w4a8_decode_rdna3: w13_scale must be [E, 2N, K/group]");
+  STD_TORCH_CHECK(w2_scale.size(0) == E && w2_scale.size(1) == K &&
+                      N % w2_scale.size(2) == 0,
+                  "moe_w4a8_decode_rdna3: w2_scale must be [E, K, N/group]");
   const int64_t group1 = K / w13_scale.size(2);
   const int64_t group2 = N / w2_scale.size(2);
-  TORCH_CHECK(group1 % kGroup == 0 && group2 % kGroup == 0,
-              "moe_w4a8_decode_rdna3: group sizes must be multiples of 32, "
-              "got ",
-              group1, " and ", group2);
+  STD_TORCH_CHECK(group1 % kGroup == 0 && group2 % kGroup == 0,
+                  "moe_w4a8_decode_rdna3: group sizes must be multiples of "
+                  "32, got ",
+                  group1, " and ", group2);
   check_zp(w13_zp, E, 2 * N, w13_scale.size(2), "w13_zp");
   check_zp(w2_zp, E, K, w2_scale.size(2), "w2_zp");
-  TORCH_CHECK(aligned16(w13) && aligned16(w2) && aligned16(workspace),
-              "moe_w4a8_decode_rdna3: w13, w2 and workspace must be 16-byte "
-              "aligned");
-  TORCH_CHECK(workspace.scalar_type() == at::kByte &&
-                  workspace.numel() >= workspace_bytes(M, K, N, top_k),
-              "moe_w4a8_decode_rdna3: workspace must be uint8 with at least ",
-              workspace_bytes(M, K, N, top_k), " bytes");
+  STD_TORCH_CHECK(aligned16(w13) && aligned16(w2) && aligned16(workspace),
+                  "moe_w4a8_decode_rdna3: w13, w2 and workspace must be "
+                  "16-byte aligned");
+  STD_TORCH_CHECK(
+      workspace.scalar_type() == ScalarType::Byte &&
+          workspace.numel() >= workspace_bytes(M, K, N, top_k),
+      "moe_w4a8_decode_rdna3: workspace must be uint8 with at least ",
+      workspace_bytes(M, K, N, top_k), " bytes");
   if (expert_map.has_value()) {
-    TORCH_CHECK(expert_map->is_cuda() && expert_map->is_contiguous() &&
-                    expert_map->scalar_type() == at::kInt &&
-                    expert_map->dim() == 1,
-                "moe_w4a8_decode_rdna3: expert_map must be a contiguous 1-D "
-                "int32 GPU tensor");
+    STD_TORCH_CHECK(expert_map->is_cuda() && expert_map->is_contiguous() &&
+                        expert_map->scalar_type() == ScalarType::Int &&
+                        expert_map->dim() == 1,
+                    "moe_w4a8_decode_rdna3: expert_map must be a contiguous "
+                    "1-D int32 GPU tensor");
   }
 
   const Routing routing{
-      topk_ids.data_ptr(),
-      expert_map.has_value() ? expert_map->data_ptr<int>() : nullptr,
-      topk_weights.data_ptr(),
+      topk_ids.const_data_ptr(),
+      expert_map.has_value() ? expert_map->const_data_ptr<int>() : nullptr,
+      topk_weights.const_data_ptr(),
       static_cast<int>(expert_map.has_value() ? expert_map->numel() : E),
       static_cast<int>(E),
-      topk_ids.scalar_type() == at::kLong,
-      w_dtype == at::kFloat  ? kWeightF32
-      : w_dtype == at::kHalf ? kWeightF16
-                             : kWeightBF16};
+      topk_ids.scalar_type() == ScalarType::Long,
+      w_dtype == ScalarType::Float  ? kWeightF32
+      : w_dtype == ScalarType::Half ? kWeightF16
+                                    : kWeightBF16};
 
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(x));
-  if (x.scalar_type() == at::kHalf) {
+  const torch::stable::accelerator::DeviceGuard device_guard(
+      x.get_device_index());
+  if (x.scalar_type() == ScalarType::Half) {
     launch<c10::Half>(out, x, routing, workspace, w13, w13_scale, w13_zp, w2,
                       w2_scale, w2_zp, M, K, N, top_k, group1, group2);
   } else {
     launch<c10::BFloat16>(out, x, routing, workspace, w13, w13_scale, w13_zp,
                           w2, w2_scale, w2_zp, M, K, N, top_k, group1, group2);
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  STD_CUDA_KERNEL_LAUNCH_CHECK();
 }
