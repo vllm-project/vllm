@@ -106,6 +106,10 @@ def _make_worker(
     rank: int = 0,
     canonical_layout: bool = False,
     config_replicated_layout: bool = True,
+    per_rank_engine: bool = False,
+    tp_size: int = 4,
+    world_size: int = 4,
+    local_world_size: int = 4,
 ):
     """Create an OffloadingConnectorWorker with mocked dependencies."""
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
@@ -119,7 +123,12 @@ def _make_worker(
     spec.config.replicated_layout = replicated_layout and config_replicated_layout
     spec.config.canonical_layout = canonical_layout
     spec.config.parallel.rank = rank
-    spec.config.parallel.local_world_size = 4
+    spec.config.parallel.world_size = world_size
+    spec.config.parallel.local_world_size = local_world_size
+    spec.config.parallel.tp_size = tp_size
+    spec.config.parallel.pp_size = 1
+    spec.config.parallel.pcp_size = 1
+    spec.config.parallel.per_rank_engine = per_rank_engine
     spec.get_worker.return_value = MagicMock()
 
     worker = OffloadingConnectorWorker(
@@ -219,15 +228,27 @@ class BareExternalOffloadingSpec(OffloadingSpec):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("rank", "config_replicated"), [(1, True), (4, False)])
+@pytest.mark.parametrize(
+    ("rank", "config_replicated", "per_rank_engine", "tp_size", "local_world_size"),
+    [
+        (1, True, False, 4, 4),
+        (4, False, False, 4, 4),
+        (1, True, True, 2, 4),
+        (3, True, True, 2, 4),
+    ],
+)
 def test_prepare_store_kv_non_writer_marks_completed_without_submit(
-    rank, config_replicated
+    rank, config_replicated, per_rank_engine, tp_size, local_world_size
 ):
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
         replicated_layout=True,
         config_replicated_layout=config_replicated,
         rank=rank,
+        per_rank_engine=per_rank_engine,
+        tp_size=tp_size,
+        world_size=4,
+        local_world_size=local_world_size,
     )
 
     worker.prepare_store_kv(_store_metadata(7))
@@ -242,14 +263,32 @@ def test_prepare_store_kv_non_writer_marks_completed_without_submit(
 
 
 @pytest.mark.parametrize(
-    "rank,canonical_layout", [(0, False), (4, False), (0, True), (1, True)]
+    "rank,canonical_layout,per_rank_engine,world_size,tp_size,local_world_size",
+    [
+        (0, False, False, 4, 4, 4),
+        (4, False, False, 8, 8, 4),
+        (0, True, False, 4, 4, 4),
+        (1, True, False, 4, 4, 4),
+        (2, False, True, 4, 2, 4),
+    ],
 )
-def test_prepare_store_kv_writer_submits_store(rank, canonical_layout):
+def test_prepare_store_kv_writer_submits_store(
+    rank,
+    canonical_layout,
+    per_rank_engine,
+    world_size,
+    tp_size,
+    local_world_size,
+):
     worker, _ = _make_worker(
         KVCacheConfig(num_blocks=0, kv_cache_tensors=[], kv_cache_groups=[]),
         replicated_layout=True,
         rank=rank,
         canonical_layout=canonical_layout,
+        per_rank_engine=per_rank_engine,
+        tp_size=tp_size,
+        world_size=world_size,
+        local_world_size=local_world_size,
     )
 
     worker.prepare_store_kv(_store_metadata(8))

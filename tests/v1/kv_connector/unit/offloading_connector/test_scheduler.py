@@ -318,6 +318,7 @@ def test_swa_offload_window_covers_unaligned_hit(
     manager = CPUOffloadingManager(num_chunks=100)
     spec = SimpleNamespace(
         config=SimpleNamespace(
+            parallel=SimpleNamespace(per_rank_engine=False),
             groups=tuple(
                 SimpleNamespace(
                     group_id=i,

@@ -74,17 +74,25 @@ class OffloadingConnectorWorker:
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.worker: OffloadingWorker | None = None
-        # In the direct replicated layout the first mp rank on each host writes
+        # In the direct replicated layout the first rank on each host writes
         # its shared copy. Other ranks still ack since pending_count is world_size.
+        # External-launcher ranks are numbered across DP engines, so the host
+        # writer is the first rank of this engine on the host.
         parallel = self.spec.config.parallel
+        engine_world_size = parallel.tp_size * parallel.pp_size * parallel.pcp_size
+        engine_rank = parallel.rank % engine_world_size
+        host_workers = min(parallel.local_world_size, engine_world_size)
+        writes_shared_copy = parallel.rank == 0 or (
+            self.spec.config.replicated_layout
+            and (
+                parallel.rank % parallel.local_world_size == 0
+                or (parallel.per_rank_engine and engine_rank % host_workers == 0)
+            )
+        )
         self._is_store_writer = (
             not self.spec.replicated_layout
             or self.spec.config.canonical_layout
-            or parallel.rank == 0
-            or (
-                self.spec.config.replicated_layout
-                and parallel.rank % parallel.local_world_size == 0
-            )
+            or writes_shared_copy
         )
 
         # job_id -> the load's request and destination spec.

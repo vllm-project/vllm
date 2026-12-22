@@ -63,7 +63,6 @@ def _all_workers_barrier() -> None:
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
-    _shared_region_barrier = staticmethod(_all_workers_barrier)
     STORE_TRIGGERS_ALLOWED = (
         StoreTrigger.ON_COMPUTE,
         StoreTrigger.ON_PREEMPTION,
@@ -324,6 +323,17 @@ class CPUOffloadingSpec(OffloadingSpec):
         """Whether the worker CPU buffer is the shared mmap region (vs a private
         per-rank tensor); replicated-layout dedup is gated on this being True."""
         return self._runtime.capabilities.shared_region
+
+    def _shared_region_barrier(self) -> None:
+        """Wait for the workers sharing an offload region during startup."""
+        if self.config.parallel.per_rank_engine:
+            # Each rank owns a scheduler, and the world group can include
+            # other DP engines that do not share this mmap.
+            from vllm.distributed.parallel_state import get_tp_group
+
+            get_tp_group().barrier()
+            return
+        _all_workers_barrier()
 
     @property
     def _workers_per_engine(self) -> int:
