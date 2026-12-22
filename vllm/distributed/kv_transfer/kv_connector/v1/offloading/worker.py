@@ -100,11 +100,6 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
-        # In pure ON_PREEMPTION mode, every store job's source KV is already
-        # computed before the current step's forward pass.
-        self._store_on_preemption = self.spec.store_triggers == (
-            StoreTrigger.ON_PREEMPTION,
-        )
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -230,6 +225,14 @@ class OffloadingConnectorWorker:
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             flushed.append(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
 
+        if kv_connector_metadata.store_jobs and self.spec.store_triggers == (
+            StoreTrigger.ON_PREEMPTION,
+        ):
+            # Remaining preemption stores already have computed KV; queue them
+            # so the drain below submits them after any compute waits.
+            self.prepare_store_kv(kv_connector_metadata)
+            kv_connector_metadata.store_jobs.clear()
+
         deferred, self._unsubmitted_store_jobs = self._unsubmitted_store_jobs, []
         if jobs_to_flush:
             unflushed_deferred: list[_StoreJob] = []
@@ -253,27 +256,6 @@ class OffloadingConnectorWorker:
         else:
             for job in deferred:
                 self._submit_store(job)
-
-    def bind_connector_metadata(self, metadata: OffloadingConnectorMetadata) -> None:
-        # In pure ON_PREEMPTION mode, remaining stores have already-computed KV;
-        # submit them after input prep and before forward (or after sync loads
-        # wait in start_kv_transfers()) so D2H overlaps model execution.
-        if (
-            not self._store_on_preemption
-            or not metadata.store_jobs
-            or any(entry.sync for entry in metadata.load_jobs.values())
-        ):
-            return
-        self._submit_remaining_stores(metadata)
-
-    def _submit_remaining_stores(self, metadata: OffloadingConnectorMetadata) -> None:
-        for job_id, entry in metadata.store_jobs.items():
-            if not self._is_store_writer:
-                self._connector_worker_meta.mark_completed(job_id)
-                continue
-            assert isinstance(entry.src_spec, GPULoadStoreSpec)
-            self._submit_store(_StoreJob(job_id, entry.src_spec, entry.dst_spec))
-        metadata.store_jobs.clear()
 
     def _submit_store(self, job: _StoreJob) -> None:
         assert self.worker is not None
@@ -309,8 +291,6 @@ class OffloadingConnectorWorker:
             self._rejected_loads.add(self._finish_failed_load(job_id, load))
         if sync_job_ids:
             self.worker.wait(sync_job_ids)
-        if self._store_on_preemption and metadata.store_jobs:
-            self._submit_remaining_stores(metadata)
 
     def prepare_store_kv(self, metadata: OffloadingConnectorMetadata):
         for job_id, entry in metadata.store_jobs.items():
@@ -318,9 +298,10 @@ class OffloadingConnectorWorker:
                 # Gate before queueing: no _unsubmitted_store_jobs entry.
                 self._connector_worker_meta.mark_completed(job_id)
                 continue
-            # NOTE(orozery): defer the store to the beginning of the next
-            # engine step, so that offloading starts AFTER transfers related
-            # to token sampling, thereby avoiding delays to token generation.
+            # NOTE(orozery): ON_COMPUTE stores are deferred to the beginning of
+            # the next engine step so offloading starts AFTER transfers related
+            # to token sampling; ON_PREEMPTION stores queued from
+            # handle_preemptions() drain in the same step after compute waits.
             assert isinstance(entry.src_spec, GPULoadStoreSpec)
             self._unsubmitted_store_jobs.append(
                 _StoreJob(job_id, entry.src_spec, entry.dst_spec)

@@ -90,6 +90,8 @@ class CPUOffloadingManager(OffloadingManager):
     to the CachePolicy implementation.
     """
 
+    supports_independent_store_completion = True
+
     def __init__(
         self,
         num_chunks: int,

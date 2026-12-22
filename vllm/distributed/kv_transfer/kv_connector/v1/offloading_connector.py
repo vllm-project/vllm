@@ -90,10 +90,6 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         # Loads wait for the compute stream before writing to the device.
         return False
 
-    def on_unordered_loads_present(self) -> None:
-        if self.connector_scheduler is not None:
-            self.connector_scheduler.on_unordered_loads_present()
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -132,12 +128,6 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_worker is not None
         assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
         self.connector_worker.handle_preemptions(kv_connector_metadata)
-
-    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
-        super().bind_connector_metadata(connector_metadata)
-        if self.connector_worker is not None:
-            assert isinstance(connector_metadata, OffloadingConnectorMetadata)
-            self.connector_worker.bind_connector_metadata(connector_metadata)
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs) -> None:
         assert self.connector_worker is not None

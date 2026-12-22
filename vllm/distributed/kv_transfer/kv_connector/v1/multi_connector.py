@@ -243,9 +243,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
-        if role == KVConnectorRole.SCHEDULER and self.has_unordered_loads:
-            self.on_unordered_loads_present()
-
         self._range_load = load_policy == "range_aware"
         self._scheduler_block_size = None
         if self._range_load:
@@ -330,10 +327,6 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     @property
     def has_unordered_loads(self) -> bool:
         return any(c.has_unordered_loads for c in self._connectors)
-
-    def on_unordered_loads_present(self) -> None:
-        for connector in self._connectors:
-            connector.on_unordered_loads_present()
 
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
