@@ -106,4 +106,5 @@ and the `amdgcn-av` metadata) as implemented by the LLVM bundled with FlyDSL
 `24.0.0git e2a39f504fee...`). FlyDSL comes in through AITER (`v0.1.25` in
 `docker/Dockerfile.rocm_base`). Like DS V4.1, startup does not check the
 FlyDSL version; `test_ops.py` checks the lowering of the linked kernel for
-the GPU it runs on instead (gfx950; gfx942 with FlyDSL 0.5.5).
+the GPU it runs on instead (gfx950 or gfx942; the gfx942 port was validated
+with FlyDSL 0.5.5, from AITER v0.1.32).

@@ -31,20 +31,27 @@ GFX942_DEVICE = "AMD_Instinct_MI300X"
 
 def launch_arch() -> str | None:
     """The architecture the FFN launch runs on here: gfx950 (CDNA4), gfx942
-    when every visible GPU is an MI300X (CDNA3), else None."""
+    when every GPU the process is given is an MI300X (CDNA3), else None."""
     if not current_platform.is_rocm():
         return None
+    from vllm.platforms.interface import get_assigned_physical_gpu_ids
     from vllm.platforms.rocm import get_cdna_version
 
     cdna = get_cdna_version()
     if cdna == 4:
         return "gfx950"
-    if cdna == 3 and all(
-        current_platform.get_device_name(i) == GFX942_DEVICE
-        for i in range(torch.accelerator.device_count())
-    ):
-        return "gfx942"
-    return None
+    if cdna != 3:
+        return None
+    # the platform's logical ids: the GPUs of this deployment, which can be
+    # fewer than the visible ones (TP4 on an 8-GPU node); the ranks of a TP
+    # group are given the same GPUs, so they agree
+    assigned = get_assigned_physical_gpu_ids()
+    count = current_platform.device_count() if assigned is None else len(assigned)
+    try:
+        names = {current_platform.get_device_name(i) for i in range(count)}
+    except Exception:
+        return None
+    return "gfx942" if names == {GFX942_DEVICE} else None
 
 
 class EffectiveActivationMode(Enum):
@@ -221,11 +228,17 @@ def _capture_gfx942_copy(moe) -> None:
 
         def process_weights_after_loading(layer):
             if layer is module:
-                raw[name] = grab(layer)
-                if not build():
-                    # the copy waits for the other modules; vLLM converts
-                    # these tensors in place meanwhile
-                    raw[name] = tuple(t.clone() for t in raw[name])
+                try:
+                    raw[name] = grab(layer)
+                    if not build():
+                        # the copy waits for the other modules; vLLM converts
+                        # these tensors in place meanwhile
+                        raw[name] = tuple(t.clone() for t in raw[name])
+                except Exception as err:
+                    # not the checkpoint the launch reads (other tensors or
+                    # shapes): a refusal, reported with every other reason
+                    raw.clear()
+                    moe.mono_gfx942 = f"cannot copy the experts for gfx942 ({err!r})"
             return original(layer)
 
         method.process_weights_after_loading = process_weights_after_loading

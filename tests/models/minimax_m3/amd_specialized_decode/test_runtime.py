@@ -55,14 +55,27 @@ def gfx950(monkeypatch):
     monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: 4)
 
 
-def _gpu(monkeypatch, cdna, names=(MI300X,) * 4, cus=304, target=None):
+def _gpu(monkeypatch, cdna, names=(MI300X,) * 4, cus=304, target=None, assigned=None):
     """Another GPU than the file's default: its CDNA version, the visible
-    devices' names, the CU count and FlyDSL's compile target."""
+    devices' names, the physical ids of the deployment's GPUs among them
+    (`assigned`; None: all of them), the CU count and FlyDSL's compile
+    target."""
 
     def name(index=0):
-        return names[index]
+        # by the platform's logical id, as `RocmPlatform.get_device_name`
+        if assigned is None:
+            return names[index]
+        if index >= len(assigned):
+            raise IndexError(f"device_id {index} is out of range")
+        return names[assigned[index]]
 
     monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: cdna)
+    monkeypatch.setattr(
+        "vllm.platforms.interface.get_assigned_physical_gpu_ids", lambda: assigned
+    )
+    monkeypatch.setattr(
+        current_platform, "device_count", lambda: len(names), raising=False
+    )
     monkeypatch.setattr(torch.accelerator, "device_count", lambda: len(names))
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
@@ -95,6 +108,36 @@ def test_launch_runs_on_gfx950_and_on_mi300x_only(monkeypatch, cdna, names, arch
     a set of MI300X is gfx942."""
     _gpu(monkeypatch, cdna, names)
     assert guards.launch_arch() == arch
+
+
+@pytest.mark.parametrize(
+    "assigned, arch",
+    [
+        ([0, 1, 2, 3], "gfx942"),
+        ([4, 5, 6, 7], None),
+        ([2, 3, 4, 5], None),
+        ([0], "gfx942"),
+        ([], None),
+    ],
+)
+def test_gfx942_judges_the_gpus_the_deployment_is_given(monkeypatch, assigned, arch):
+    """A deployment's GPUs can be fewer than the visible ones (TP4 on an
+    8-GPU node): the names are read by the platform's logical ids, which end
+    at the assigned GPUs, and only those are judged."""
+    names = (MI300X,) * 4 + ("AMD_Instinct_MI325X",) * 4
+    _gpu(monkeypatch, 3, names, assigned=assigned)
+    assert guards.launch_arch() == arch
+
+
+def test_gfx942_is_not_assumed_when_the_gpus_cannot_be_named(monkeypatch):
+    def fails(index=0):
+        raise RuntimeError("amdsmi")
+
+    _gpu(monkeypatch, 3)
+    monkeypatch.setattr(current_platform, "get_device_name", fails)
+    assert guards.launch_arch() is None
+    reasons = guards.model_refusals(SimpleNamespace(layers=[]), DECODE_CONFIG)
+    assert any("requires AMD_Instinct_MI300X GPUs" in reason for reason in reasons)
 
 
 def _metadata(rows, *, decode_tokens=None, prefills=0, query_len=1, padded=0):
@@ -628,6 +671,30 @@ def test_gfx942_copy_refusal_waits_for_the_startup_checks(monkeypatch):
     assert all(m.quant_method.processed == [m] for m in _modules(layer))
 
 
+@pytest.mark.parametrize("missing", ["w13_weight_scale", "weight_scale", "shape"])
+def test_gfx942_copy_of_another_checkpoint_format_is_a_refusal(monkeypatch, missing):
+    """Experts or shared linears that are not the checkpoint's MXFP4 tensors
+    (no scales, other shapes) still load; what the copy failed on is kept as
+    a refusal instead of raising inside the weight loading."""
+    _gpu(monkeypatch, 3)
+    monkeypatch.setattr(mono_weights, "gfx942_expert_copy", _fake_copy)
+    layer = _loaded_layer(0)
+    moe = layer.block_sparse_moe
+    gate_up, _, experts = _modules(layer)
+    if missing == "shape":
+        gate_up.weight = torch.nn.Parameter(
+            torch.zeros(5, 8, dtype=torch.uint8), requires_grad=False
+        )
+    else:
+        delattr(experts if missing.startswith("w13") else gate_up, missing)
+    mono_weights.capture_gfx942_copies([layer], 3, 3)
+    for module in _modules(layer):
+        module.quant_method.process_weights_after_loading(module)
+    assert isinstance(moe.mono_gfx942, str)
+    assert "cannot copy the experts for gfx942" in moe.mono_gfx942
+    assert all(m.quant_method.processed == [m] for m in _modules(layer))
+
+
 def test_load_hook_is_installed_on_gfx942_fused_layers_only(monkeypatch):
     def hooked(layer):
         return [
@@ -641,8 +708,11 @@ def test_load_hook_is_installed_on_gfx942_fused_layers_only(monkeypatch):
     _gpu(monkeypatch, 3)
     dense, fused_shared = _loaded_layer(0, layer_id=2), _loaded_layer(0)
     fused_shared.block_sparse_moe.shared_experts = None
+    routed = fused_shared.block_sparse_moe.experts.routed_experts
     mono_weights.capture_gfx942_copies([dense, layer, fused_shared], 3, 3)
     assert hooked(dense) == [False] * 3 and hooked(layer) == [True] * 3
+    # a fused shared expert is refused at startup; nothing is copied for it
+    assert "process_weights_after_loading" not in vars(routed.quant_method)
 
 
 def test_gfx942_copy_checks_scale_codes_and_drops_negative_zero():

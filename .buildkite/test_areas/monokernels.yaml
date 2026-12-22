@@ -368,6 +368,8 @@ steps:
   - image-build-amd
   source_file_dependencies:
   - vllm/models/minimax_m3/amd/
+  # the gfx942 FP4 conversion and scale helpers of mono/a16w4.py
+  - vllm/models/deepseek_v41/amd/mono/common/
   - tests/models/minimax_m3/amd_specialized_decode/
   commands:
   # The FFN launch (specialized_decode) on four MI300X. The MI355 step's other
