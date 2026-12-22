@@ -34,6 +34,7 @@ from vllm.model_executor.layers.fused_moe.prepare_finalize.flashinfer_nvlink_two
 )
 from vllm.model_executor.layers.fused_moe.prepare_finalize.passthrough import (
     PassThroughPrepareAndFinalize,
+    PassThroughPrepareAndFinalizeMonolithic,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
@@ -212,6 +213,8 @@ def maybe_make_prepare_finalize(
 ) -> FusedMoEPrepareAndFinalize | None:
     if moe.moe_parallel_config.use_passthrough_all2all:
         # The experts dispatch and combine themselves, in every EP topology.
+        if use_monolithic:
+            return PassThroughPrepareAndFinalizeMonolithic()
         return PassThroughPrepareAndFinalize()
 
     if not moe.moe_parallel_config.use_all2all_kernels:

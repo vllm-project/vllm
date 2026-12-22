@@ -2677,6 +2677,8 @@ class EngineCoreProc(EngineCore):
                 f"{type(kv_connector).__name__} does not support process "
                 "checkpoints with this configuration"
             )
+        if reason := self.vllm_config.kernel_config.checkpoint_unsupported_reason():
+            return reason
         if release_weights and any(self.collective_rpc("has_incomplete_weight_update")):
             return "Preparing for a checkpoint requires completed weight updates"
         self._checkpoint_state = CheckpointState.PREPARING
