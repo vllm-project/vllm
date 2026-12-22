@@ -718,6 +718,60 @@ def test_gfx942_copy_of_another_checkpoint_format_is_a_refusal(monkeypatch, miss
     assert all(m.quant_method.processed == [m] for m in _modules(layer))
 
 
+def test_gfx942_copy_is_not_made_from_processed_weights(monkeypatch):
+    """Weights that arrive already in vLLM's kernel format (a weight cache,
+    a kernel-format reload) are not the checkpoint tensors the copy is made
+    from: a refusal at the first load."""
+    from vllm.model_executor.utils import weights_already_processed
+
+    _gpu(monkeypatch, 3)
+    monkeypatch.setattr(mono_weights, "gfx942_expert_copy", _fake_copy)
+    layer = _loaded_layer(0)
+    mono_weights.capture_gfx942_copies([layer], 3, 3)
+    with weights_already_processed():
+        for module in _modules(layer):
+            module.quant_method.process_weights_after_loading(module)
+    reason = layer.block_sparse_moe.mono_gfx942
+    assert reason.startswith("--monokernel on gfx942 copies the experts from")
+    assert "already processed" in reason
+    assert all(m.quant_method.processed == [m] for m in _modules(layer))
+
+
+@pytest.mark.parametrize("failure", ["scale codes", "other tensors", "processed"])
+def test_gfx942_copy_failure_on_a_reload_raises(monkeypatch, failure):
+    """Once the launches read a layer's copy, a reload whose copy cannot be
+    made fails the load (at the first load it is a refusal for the startup
+    checks, which nothing reads later) and leaves the copy as it was."""
+    from vllm.model_executor.utils import weights_already_processed
+
+    def refuse(*_):
+        raise ValueError("--monokernel on gfx942 requires E8M0 expert scale codes.")
+
+    _gpu(monkeypatch, 3)
+    monkeypatch.setattr(mono_weights, "gfx942_expert_copy", _fake_copy)
+    layer = _loaded_layer(0)
+    moe = layer.block_sparse_moe
+    modules = _modules(layer)
+    mono_weights.capture_gfx942_copies([layer], 3, 3)
+    for module in modules:
+        module.quant_method.process_weights_after_loading(module)
+    copy = moe.mono_gfx942
+    first = [getattr(copy, name).clone() for name in ("w13", "s13", "w2", "s2")]
+    if failure == "scale codes":
+        monkeypatch.setattr(mono_weights, "gfx942_expert_copy", refuse)
+    elif failure == "other tensors":
+        delattr(modules[2], "w13_weight_scale")
+    with pytest.raises(RuntimeError, match="reloaded experts cannot be copied"):
+        if failure == "processed":
+            with weights_already_processed():
+                modules[0].quant_method.process_weights_after_loading(modules[0])
+        for module in modules:
+            module.quant_method.process_weights_after_loading(module)
+    assert moe.mono_gfx942 is copy
+    for name, kept in zip(("w13", "s13", "w2", "s2"), first):
+        assert torch.equal(getattr(copy, name), kept), name
+
+
 def test_load_hook_is_installed_on_gfx942_fused_layers_only(monkeypatch):
     def hooked(layer):
         return [

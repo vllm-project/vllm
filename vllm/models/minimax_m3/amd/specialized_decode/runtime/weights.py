@@ -15,6 +15,7 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.utils import is_weights_pre_processed
 from vllm.platforms import current_platform
 
 logger = init_logger(__name__)
@@ -209,10 +210,22 @@ def capture_gfx942_copies(layers, first_layer: int, last_layer: int) -> None:
             _capture_gfx942_copy(moe)
 
 
+def _refusal(err: Exception) -> str:
+    """A copy that could not be made, as a refusal: this file's reasons as
+    they are, anything else (not the checkpoint the launch reads: other
+    tensors or shapes) with its error."""
+    if isinstance(err, ValueError) and str(err).startswith("--monokernel "):
+        return str(err)
+    return f"cannot copy the experts for gfx942 ({err!r})"
+
+
 def _capture_gfx942_copy(moe) -> None:
     experts = getattr(moe.experts, "routed_experts", moe.experts)
     gate_up, down = _shared_linears(moe)
     raw: dict[str, tuple[torch.Tensor, ...]] = {}
+
+    def loaded() -> bool:
+        return isinstance(getattr(moe, "mono_gfx942", None), Gfx942ExpertCopy)
 
     def build() -> bool:
         if len(raw) < 3:
@@ -220,18 +233,12 @@ def _capture_gfx942_copy(moe) -> None:
         w13, s13, w2, s2 = raw["experts"]
         shared = (*raw["gate_up"], *raw["down"])
         raw.clear()
-        try:
-            copy = gfx942_expert_copy(w13, s13, w2, s2, shared)
-        except ValueError as err:
-            # reported with every other reason by `model_refusals`
-            moe.mono_gfx942 = str(err)
-            return True
-        kept = getattr(moe, "mono_gfx942", None)
-        if isinstance(kept, Gfx942ExpertCopy):
+        copy = gfx942_expert_copy(w13, s13, w2, s2, shared)
+        if loaded():
             # a reload: the launch and captured graphs read the first copy by
             # its addresses, so the new one is written into it
             for name in ("w13", "s13", "w2", "s2"):
-                old, new = getattr(kept, name), getattr(copy, name)
+                old, new = getattr(moe.mono_gfx942, name), getattr(copy, name)
                 old.view(torch.uint8).copy_(new.view(torch.uint8))
         else:
             moe.mono_gfx942 = copy
@@ -244,16 +251,30 @@ def _capture_gfx942_copy(moe) -> None:
         def process_weights_after_loading(layer):
             if layer is module:
                 try:
+                    _require(
+                        not is_weights_pre_processed(),
+                        "on gfx942 copies the experts from the checkpoint's "
+                        "tensors, and these were loaded already processed",
+                    )
                     raw[name] = grab(layer)
                     if not build():
                         # the copy waits for the other modules; vLLM converts
                         # these tensors in place meanwhile
                         raw[name] = tuple(t.clone() for t in raw[name])
                 except Exception as err:
-                    # not the checkpoint the launch reads (other tensors or
-                    # shapes): a refusal, reported with every other reason
                     raw.clear()
-                    moe.mono_gfx942 = f"cannot copy the experts for gfx942 ({err!r})"
+                    if loaded():
+                        # a reload after start-up: only start-up reads a
+                        # refusal, and the launches would keep the experts
+                        # of the first load while the stock layers change
+                        raise RuntimeError(
+                            "MiniMax-M3 --monokernel: the reloaded experts "
+                            "cannot be copied for gfx942, and the FFN launch "
+                            "still reads the previous ones"
+                        ) from err
+                    # the first load: a refusal, reported with every other
+                    # reason by `model_refusals`
+                    moe.mono_gfx942 = _refusal(err)
             return original(layer)
 
         method.process_weights_after_loading = process_weights_after_loading
