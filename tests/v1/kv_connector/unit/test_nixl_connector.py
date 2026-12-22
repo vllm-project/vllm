@@ -3566,6 +3566,7 @@ class TestPeerReplacement:
             discover_numa_topology=lambda: [],
             get_nixl_memory_type=lambda: "DRAM",
             is_rocm=lambda: False,
+            reserve_nixl_kv_transfer_cores=lambda: True,
         )
         with (
             patch.object(bw, "NixlWrapper", FakeNixlWrapper),

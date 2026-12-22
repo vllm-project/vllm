@@ -824,7 +824,7 @@ class NixlBaseConnectorWorker:
             self.use_host_buffer = self.kv_buffer_device == "cpu"
 
         # reserve different cores for start_load_kv() from model_forward()
-        if self.device_type == "cpu":
+        if current_platform.reserve_nixl_kv_transfer_cores():
             numa_core_list = current_platform.discover_numa_topology()
             # setup one last core in each numa for kv transfer.
             rsv_cores_for_kv = [
