@@ -8,6 +8,7 @@ from typing import Any, ClassVar, cast
 
 import torch
 
+from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed import (
@@ -19,6 +20,7 @@ from vllm.distributed.kv_transfer.kv_connector.utils import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
+from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
@@ -31,6 +33,7 @@ from vllm.models.deepseek_v4.amd.rocm import (
     _plain_fp8_sparse_mla,
     _register_plain_fp8_kv_scales,
 )
+from vllm.models.deepseek_v41.amd import akr_attn, akr_indexer, akr_mla
 from vllm.models.deepseek_v41.amd.ops.sparse_indexer import Gfx942SparseAttnIndexer
 from vllm.models.deepseek_v41.attention import (
     DeepseekV4Attention,
@@ -54,6 +57,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
+    AttentionMetadata,
     CommonAttentionMetadata,
     MultipleOf,
 )
@@ -76,6 +80,7 @@ from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
 )
 from vllm.v1.attention.ops.rocm_paged_mxfp4_indexer import (
     rocm_mxfp4_indexer_k_store,
+    rocm_mxfp4_indexer_q_projects_weights,
     rocm_mxfp4_indexer_q_quant,
 )
 from vllm.v1.kv_cache_interface import KVCacheSpec
@@ -146,7 +151,7 @@ def apply_pre_quantized_block_scaled_mm(
     the wq_b-style column/replicated linears: their output is the local
     TP shard, so no all-reduce is needed.
     """
-    from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
+    from vllm.model_executor.kernels.linear.fp8.block_base import (
         FP8BlockParams,
     )
 
@@ -521,6 +526,8 @@ class DeepseekV41ROCMAiterSparseSWAMetadataBuilder(DeepseekV41SparseSWAMetadataB
         self._use_aiter_sparse_mla = _aiter_sparse_mla_enabled(
             kv_connector_may_load_foreign_kv(self.vllm_config)
         )
+        # Set while this step's causal decode SWA metadata is already written.
+        self.decode_meta_prelaunched = False
 
     def build(
         self,
@@ -612,6 +619,9 @@ class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
 
     mqa_cls = RocmSparseMQAIndexer
     attn_cls = RocmSparseAttnIndexer
+    # DeepSeek-V4.1 amd_kernels route `dense_gemm` on wq_b (akr_attn): the
+    # `gemm.prepare_mxfp8_linear` handle, set at load
+    akr_dense_gemm: Any = None
 
     def _produce_k(
         self,
@@ -638,15 +648,31 @@ class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
             num_heads=self.n_head,
         )
 
+    def projects_weights(self, hidden_states: torch.Tensor) -> bool:
+        return not isinstance(
+            self.weights_proj, BaseLayerWithLoRA
+        ) and rocm_mxfp4_indexer_q_projects_weights(
+            hidden_states, cast(torch.Tensor, self.weights_proj.weight)
+        )
+
     def forward_q(
         self,
         qr: torch.Tensor | QuantizedActivation,
         qr_scale: torch.Tensor | None,
-        indexer_weights: torch.Tensor,
+        indexer_weights: torch.Tensor | None,
         positions: torch.Tensor,
         rotary_emb: torch.nn.Module,
+        hidden_states: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-        q = self._wq_b_proj(qr, qr_scale).view(-1, self.n_head, self.head_dim)
+        if indexer_weights is None:
+            assert hidden_states is not None
+            if not self.projects_weights(hidden_states):
+                indexer_weights, _ = self.weights_proj(hidden_states)
+        # amd_kernels route `dense_gemm` (gemm.mxfp8_linear)
+        q = akr_attn.indexer_wq_b(self, qr)
+        if q is None:
+            q = self._wq_b_proj(qr, qr_scale)
+        q = q.view(-1, self.n_head, self.head_dim)
         (q, q_scale), weights = rocm_mxfp4_indexer_q_quant(
             positions,
             q,
@@ -656,6 +682,8 @@ class DeepseekV41RocmMxfp4Indexer(DeepseekV4Indexer):
             self.n_head**-0.5,
             use_fp4=self.use_fp4_kv,
             weights_out_dtype=self.indexer_weights_dtype,
+            hidden_states=hidden_states,
+            weights_proj=cast(torch.Tensor, self.weights_proj.weight),
         )
         return q, q_scale, weights
 
@@ -717,6 +745,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
     backend_cls = DeepseekV41ROCMAiterMLASparseBackend
     swa_backend_cls = DeepseekV41ROCMAiterSparseSWABackend
+    # amd_kernels routes of this layer (akr_attn), set in __init__
+    akr: Any = None
 
     @classmethod
     def _wo_a_quant_config(
@@ -803,6 +833,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         if self.compressor is None and self.indexer is None:
             # Dense layers have nothing to overlap; keep the base serial path.
             self.aux_stream_list = None
+        # bound at load; None while all of them are off
+        self.akr = akr_attn.create(self)
 
     @classmethod
     def get_padded_num_q_heads(cls, num_heads: int) -> int:
@@ -871,6 +903,11 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         return out
 
     def _fused_wqa_wkv_gemm(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.akr is not None:
+            # amd_kernels route `dense_gemm` (gemm.mxfp8_linear)
+            out = akr_attn.dense_gemm(self, hidden_states)
+            if out is not None:
+                return out
         if self._wqa_wkv_scale is not None and hidden_states.dim() == 2:
             return self._bpre_attn_gemm(
                 self.fused_wqa_wkv.weight, self._wqa_wkv_scale, hidden_states, False
@@ -885,6 +922,12 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
     def _run_parallel_input_projections(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        if self.akr is not None and akr_attn.kv_score_serves(self, hidden_states):
+            # amd_kernels route `kv_score` (gemm.bf16_gemm_f32_bf16): kv_score
+            # and weights_proj in one launch; serial, because the kernel keeps
+            # one split-K scratch per device.
+            qr_kv = self._fused_wqa_wkv_gemm(hidden_states)
+            return (qr_kv, *akr_attn.kv_score_weights(self, hidden_states))
         if self.indexer is not None and self.compressor is None:
             # Serial: qr must sit on the default stream before the q-side
             # fork below can consume it (ROCm).
@@ -902,11 +945,21 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        attn_metadata = get_forward_context().attn_metadata
+        pcp_partitioned = (
+            cast(
+                DeepseekSparseSWAMetadata,
+                attn_metadata[self.swa_cache_layer.prefix],
+            ).pcp_partitioned
+            if isinstance(attn_metadata, dict)
+            and self.swa_cache_layer.prefix in attn_metadata
+            else self.use_pcp
+        )
         if (
-            self.use_pcp
+            pcp_partitioned
             or self.indexer is None
             or not current_platform.enable_multi_stream_overlap(
-                self.aux_stream_list, get_forward_context().attn_metadata
+                self.aux_stream_list, attn_metadata
             )
         ):
             # Sequential fallback: no forks outside the capture region, where
@@ -990,19 +1043,43 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             weights, _ = indexer.weights_proj(hidden_states)
             return weights
 
-        (q, qr, qr_scale, kv), (latent, indexer_weights) = execute_in_parallel(
-            default_chain,
-            [compressor_chain, indexer_weights_chain],
-            self.ln_events[0],
-            self.ln_events[1:3],
-            aux_streams[:2],
-            enable=True,
-            default_first=True,
-        )
+        def akr_compressor_chain():
+            # amd_kernels route `kv_score` (gemm.bf16_gemm_f32_bf16): kv_score
+            # and weights_proj in one launch
+            kv_score, weights = akr_attn.kv_score_weights(self, hidden_states)
+            latent = compressor(kv_score, positions, self.rotary_emb)
+            return latent, weights
+
+        if self.akr is not None and akr_attn.kv_score_serves(self, hidden_states):
+            (q, qr, qr_scale, kv), ((latent, indexer_weights), _) = execute_in_parallel(
+                default_chain,
+                [akr_compressor_chain, None],
+                self.ln_events[0],
+                self.ln_events[1:3],
+                aux_streams[:2],
+                enable=True,
+                default_first=True,
+            )
+        else:
+            projects = indexer.projects_weights(hidden_states)
+            (q, qr, qr_scale, kv), (latent, indexer_weights) = execute_in_parallel(
+                default_chain,
+                [compressor_chain, None if projects else indexer_weights_chain],
+                self.ln_events[0],
+                self.ln_events[1:3],
+                aux_streams[:2],
+                enable=True,
+                default_first=True,
+            )
 
         indexer._produce_k(latent, positions, self.indexer_rotary_emb)
         index_q, index_q_scale, index_weights_out = indexer.forward_q(
-            qr, qr_scale, indexer_weights, positions, self.indexer_rotary_emb
+            qr,
+            qr_scale,
+            indexer_weights,
+            positions,
+            self.indexer_rotary_emb,
+            hidden_states,
         )
         return q, kv, index_q, index_q_scale, index_weights_out
 
@@ -1023,10 +1100,15 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         indexer = self.indexer
         assert indexer is not None
         attn_metadata = get_forward_context().attn_metadata
-        # Serial on these layers via the _run_parallel_input_projections
-        # override: qr must sit on the default stream before the fork.
-        qr_kv, _, indexer_weights = self._run_parallel_input_projections(hidden_states)
-        assert indexer_weights is not None
+        if indexer.projects_weights(hidden_states):
+            qr_kv, indexer_weights = self._fused_wqa_wkv_gemm(hidden_states), None
+        else:
+            # Serial on these layers via the _run_parallel_input_projections
+            # override: qr must sit on the default stream before the fork.
+            qr_kv, _, indexer_weights = self._run_parallel_input_projections(
+                hidden_states
+            )
+            assert indexer_weights is not None
         qr, qr_scale, kv = self._split_qkv_and_norm(qr_kv)
 
         def swa_q_chain():
@@ -1037,7 +1119,12 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
         def indexer_q_chain():
             return indexer.forward_q(
-                qr, qr_scale, indexer_weights, positions, self.indexer_rotary_emb
+                qr,
+                qr_scale,
+                indexer_weights,
+                positions,
+                self.indexer_rotary_emb,
+                hidden_states,
             )
 
         aux_streams = self.aux_stream_list
@@ -1067,8 +1154,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         shared path.
         """
         from vllm._aiter_ops import rocm_aiter_ops
-        from vllm.model_executor.kernels.linear.scaled_mm import (
-            Fp8BlockScaledMMLinearKernel,
+        from vllm.model_executor.kernels.linear.fp8 import (
+            Fp8BlockLinearKernel,
         )
 
         if not rocm_aiter_ops.is_linear_fp8_enabled():
@@ -1079,9 +1166,62 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             linears.append(self.indexer.wq_b)
         for linear in linears:
             kernel = getattr(getattr(linear, "quant_method", None), "fp8_linear", None)
-            if not isinstance(kernel, Fp8BlockScaledMMLinearKernel):
+            if not isinstance(kernel, Fp8BlockLinearKernel):
                 return False
         return True
+
+    def _fused_qnorm_rope_kv_insert(
+        self,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: (
+            dict[str, AttentionMetadata] | list[dict[str, AttentionMetadata]] | None
+        ),
+    ) -> torch.Tensor:
+        if self.akr is not None and isinstance(attn_metadata, dict):
+            # amd_kernels route `rope_insert` (attention.rope_fp8_kv_insert)
+            q_fp8 = akr_attn.rope_insert(self, q, kv, positions, attn_metadata)
+            if q_fp8 is not None:
+                return q_fp8
+        return super()._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
+
+    @eager_break_during_capture
+    def _sparse_indexer_and_attn(
+        self,
+        hidden_states: torch.Tensor,
+        index_q: torch.Tensor | None,
+        index_q_scale: torch.Tensor | None,
+        index_weights: torch.Tensor | None,
+        q: torch.Tensor,
+        kv: torch.Tensor,
+        positions: torch.Tensor,
+        out: torch.Tensor,
+    ) -> None:
+        try:
+            if (
+                self.akr is not None
+                and index_q is not None
+                and not akr_indexer.dispatch(
+                    self, index_q, index_q_scale, index_weights
+                )
+            ):
+                # amd_kernels route `indexer` (indexer.mxfp4_indexer_topk) did
+                # every row of this step's indexer
+                index_q = None
+            super()._sparse_indexer_and_attn(
+                hidden_states,
+                index_q,
+                index_q_scale,
+                index_weights,
+                q,
+                kv,
+                positions,
+                out,
+            )
+        finally:
+            if self.akr is not None and self.indexer is not None:
+                self.indexer.indexer_op.skip_decode = False
 
     def _split_qkv_and_norm(
         self, qr_kv: torch.Tensor
@@ -1097,6 +1237,12 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         kernel RoPE/quantizes it itself. Falls back to the shared path
         when the aiter linear path is not active.
         """
+        if self.akr is not None:
+            # amd_kernels route `norm_dual` (norm.rmsnorm_dual_mxfp8): MXFP8 qr
+            # for both wq_b linears, bf16 kv
+            normed = akr_attn.norm_dual(self, qr_kv)
+            if normed is not None:
+                return normed[0], None, normed[1]
         qr, kv = qr_kv.split([self.q_lora_rank, self.head_dim], dim=-1)
         if not (
             qr.dim() == 2
@@ -1141,9 +1287,43 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             quant_key=kMxfp8Dynamic,
         )
 
+    def forward_codes(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        llama_4_scaling: torch.Tensor | None = None,
+    ) -> QuantizedActivation | None:
+        """`forward` up to and including wo_a, for a caller that runs wo_b in
+        its own epilogue: wo_a's MXFP8 output, or None without any work done
+        where the amd_kernels wo_a route does not serve this row count."""
+        if self.akr is None or not akr_mla.wo_a_rows_ok(self, hidden_states.shape[0]):
+            return None
+        self.akr.want_codes = True
+        try:
+            self.forward(positions, hidden_states, llama_4_scaling)
+        finally:
+            self.akr.want_codes = False
+        codes, self.akr.codes = self.akr.codes, None
+        assert codes is not None
+        return codes
+
     def _o_proj(
         self, attn_out: torch.Tensor | QuantizedActivation, positions: torch.Tensor
     ) -> torch.Tensor:
+        if isinstance(attn_out, QuantizedActivation) and self.akr is not None:
+            # amd_kernels route `wo_b` (gemm.mxfp8_linear) on route `wo_a`'s
+            # bf16 output
+            out = akr_mla.wo_a_wo_b(self, attn_out)
+            if out is not None:
+                return out
+            # amd_kernels route `wo_a` (gemm.mxfp8_grouped_gemm_mxfp8)
+            z_quant = akr_mla.wo_a(self, attn_out)
+            if z_quant is not None:
+                if self.akr.want_codes:
+                    self.akr.codes = z_quant
+                    return z_quant.data
+                return self._wo_b_proj(z_quant)
+            assert not self.akr.want_codes
         if isinstance(attn_out, QuantizedActivation):
             z = rocm_mxfp8_wo_a_bmm(
                 attn_out.data,
@@ -1166,6 +1346,18 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             inverse_rope=False,
         )
         return self._wo_b_after_wo_a(z.flatten(1))
+
+    def _wq_b_proj(
+        self,
+        qr: torch.Tensor | QuantizedActivation,
+        qr_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.akr is not None:
+            # amd_kernels route `wq_b` (gemm.mxfp8_linear)
+            q = akr_attn.wq_b(self, qr)
+            if q is not None:
+                return q
+        return super()._wq_b_proj(qr, qr_scale)
 
     def _wo_b_after_wo_a(self, zf: torch.Tensor) -> torch.Tensor:
         if self._wo_b_scale is not None and zf.dim() == 2:
@@ -1237,7 +1429,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         )
         assert swa_metadata is not None
 
-        if self.use_pcp:
+        if swa_metadata.pcp_partitioned:
             num_tokens = (
                 swa_metadata.num_decode_tokens + swa_metadata.num_prefill_tokens
             )
@@ -1358,8 +1550,12 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
 
         source = self._static_forward_context[self._index_source_prefix]
         if source is self:
-            # Fresh indices as of this layer; drop what the last step cached.
-            source._topk_ragged_cache = {}
+            if self.akr is not None and self.akr.ragged_fresh:
+                # amd_kernels' indexer published this step's lists
+                self.akr.ragged_fresh = False
+            else:
+                # Fresh indices as of this layer; drop what the last step cached.
+                source._topk_ragged_cache = {}
         cached = source._topk_ragged_cache.get(self.compress_ratio)
         if cached is not None:
             return cached
@@ -1410,6 +1606,25 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         if self._use_aiter_sparse_mla:
             assert swa_metadata.decode_swa_ragged_indices is not None
             assert swa_metadata.decode_swa_ragged_indptr is not None
+            extra_cache = None if swa_only else kv_cache
+            # amd_kernels route `sparse_mla` (attention.sparse_mla_decode)
+            if (
+                self.akr is not None
+                and output_mxfp8 is not None
+                and akr_mla.sparse_mla_decode(
+                    self,
+                    q,
+                    positions,
+                    self.swa_cache_layer.kv_cache,
+                    swa_metadata.decode_swa_ragged_indptr,
+                    swa_metadata.decode_swa_ragged_indices,
+                    extra_cache,
+                    topk_ragged_indptr if extra_cache is not None else None,
+                    topk_ragged_indices if extra_cache is not None else None,
+                    output_mxfp8,
+                )
+            ):
+                return q.shape[0]
             # The kernel's store rotates (and for MXFP8, quantizes) every row.
             self._aiter_sparse_mla(
                 q,
