@@ -11,6 +11,7 @@ in token-level parity. Image blocks emit the bare `<|content_image|>` marker;
 import pytest
 from PIL import Image
 
+from tests.config_utils import create_test_vllm_config
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.renderers.inkling import (
     InklingRenderer,
@@ -24,7 +25,7 @@ from vllm.renderers.inkling_encoding import (
     render_inkling2_messages,
     render_inkling_messages,
 )
-from vllm.renderers.params import ChatParams
+from vllm.renderers.params import ChatParams, RawChatParams
 from vllm.renderers.types import ChatTemplateConfig
 
 
@@ -681,6 +682,31 @@ def render_inkling2_text(messages, **kwargs):
 
 
 class TestInkling2Rendering:
+    @pytest.mark.parametrize(
+        "message, expected",
+        [
+            ({"role": "assistant", "content": ""}, True),
+            ({"role": "assistant", "content": "prefix"}, True),
+            ({"role": "assistant", "content": "text", "reasoning": "plan"}, False),
+            ({"role": "user", "content": "question"}, False),
+        ],
+    )
+    def test_continuation_matches_prefix(self, message, expected):
+        config = create_test_vllm_config()
+        config.model_config.hf_config.model_type = "inkling2"
+        renderer = InklingRenderer(config, FakeInkling2HfTokenizer())
+        try:
+            params = renderer.resolve_chat_params(
+                RawChatParams(continue_final_message=True)
+            )
+            assert renderer.continues_chat_message([message], params) is expected
+            params = renderer.resolve_chat_params(
+                RawChatParams(add_generation_prompt=False)
+            )
+            assert not renderer.continues_chat_message([message], params)
+        finally:
+            renderer.shutdown()
+
     def test_system_and_user_without_generation_prefix(self):
         assert render_inkling2_text(
             [

@@ -8,11 +8,16 @@ import numpy as np
 import pytest
 from transformers import GPT2Config
 
+from tests.config_utils import create_test_vllm_config
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.exceptions import VLLMValidationError
 from vllm.renderers.base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from vllm.renderers.deepseek_v4 import DeepseekV4Renderer, DeepseekV41Renderer
 from vllm.renderers.hf import HfRenderer
+from vllm.renderers.mistral import MistralRenderer
+from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.params import ChatParams, RawChatParams
 from vllm.renderers.types import ChatTemplateConfig, MultiModalRequestPolicy
 
@@ -480,6 +485,34 @@ class TestResolveChatParamsContentFormat:
             renderer, _make_chat_params(chat_template_content_format="auto")
         )
         assert resolved.chat_template_content_format == "auto"
+
+
+@pytest.mark.parametrize(
+    "renderer_cls, continue_final, role",
+    [
+        (HfRenderer, False, "assistant"),
+        (DeepseekV4Renderer, True, "bot"),
+        (DeepseekV41Renderer, False, "assistant"),
+        (MistralRenderer, False, "bot"),
+        (MistralRenderer, True, "assistant"),
+    ],
+)
+def test_response_role_follows_renderer(renderer_cls, continue_final, role):
+    renderer = renderer_cls(create_test_vllm_config(), tokenizer=None)
+    try:
+        renderer.set_chat_template_config(
+            ChatTemplateConfig(
+                default_chat_template_kwargs={"add_generation_prompt": False}
+            )
+        )
+        online = OnlineRenderer(renderer.model_config, renderer, request_logger=None)
+        request = ChatCompletionRequest(
+            messages=[{"role": "assistant", "content": "prefix"}],
+            continue_final_message=continue_final,
+        )
+        assert online.get_chat_response_role(request, "bot") == role
+    finally:
+        renderer.shutdown()
 
 
 class TestResolveChatParamsTemplateKwargs:

@@ -123,7 +123,7 @@ class BaseFrontendArgs:
     not listed pass through unchanged. Example: '{"medium": "low", "xhigh": "max"}'
     for a template that only knows low, high and max."""
     response_role: str = "assistant"
-    """The role name to return if `request.add_generation_prompt=true`."""
+    """The role to return unless the renderer continues the last message."""
     return_tokens_as_token_ids: bool = False
     """When `--max-logprobs` is specified, represents single tokens as
     strings of the form 'token_id:{token_id}' so that tokens that are not

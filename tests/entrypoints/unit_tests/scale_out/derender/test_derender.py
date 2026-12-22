@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests.config_utils import create_test_vllm_config
 from vllm.entrypoints.generate.base.protocol import FunctionCall
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
@@ -16,11 +17,10 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     ParseContext,
 )
 from vllm.outputs import CompletionOutput
-from vllm.renderers import BaseRenderer
+from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_derenderer import OnlineDerenderer
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.tokenizers import get_tokenizer
-from vllm.utils.mistral import is_mistral_tokenizer
 
 MODEL_NAME = "vllm/tiny-random-LlamaForCausalLM"
 
@@ -119,24 +119,11 @@ def _derender_hermes_chat(
     parser_cls: type | None = None,
 ):
     tokenizer = get_tokenizer(MODEL_NAME)
-    renderer = MagicMock(
-        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
-    )
-    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
-    renderer.get_tokenizer.return_value = tokenizer
-    model_config = MagicMock()
-    model_config.model = MODEL_NAME
-    model_config.hf_config.model_type = "llama"
-    online_renderer = OnlineRenderer(
-        model_config,
-        renderer,
-        request_logger=None,
-        enable_auto_tools=True,
-        tool_parser="hermes",
+    derenderer = _make_derenderer(
+        tokenizer, enable_auto_tools=True, tool_parser="hermes"
     )
     if parser_cls is not None:
-        online_renderer.parser = parser_cls
-    derenderer = OnlineDerenderer(online_renderer)
+        derenderer.online_renderer.parser = parser_cls
     request = ChatCompletionRequest(
         model=MODEL_NAME,
         messages=[{"role": "user", "content": "Weather in Paris?"}],
@@ -238,13 +225,7 @@ def _make_derenderer(
     response_role: str = "assistant",
     **kwargs,
 ):
-    renderer = MagicMock(
-        chat_template_config=None, is_mistral_tokenizer=is_mistral_tokenizer(tokenizer)
-    )
-    renderer.resolve_chat_params = BaseRenderer.resolve_chat_params.__get__(renderer)
-    renderer.get_tokenizer.return_value = tokenizer
-    renderer.get_eos_token_id.return_value = tokenizer.eos_token_id
-    renderer._executor = None
+    renderer = HfRenderer(create_test_vllm_config(), tokenizer)
     model_config = MagicMock()
     model_config.model = MODEL_NAME
     model_config.hf_config.model_type = "llama"
@@ -330,6 +311,7 @@ def test_derender_batch_trims_stop_like_engine(
 @pytest.mark.parametrize(
     ("add_generation_prompt", "echo", "role", "echoed"),
     [
+        (None, True, "bot", ""),
         (True, True, "bot", ""),
         (False, False, "assistant", ""),
         (False, True, "assistant", "1, 2,"),
@@ -354,7 +336,7 @@ def test_derender_chat_role_and_echo_match_chat_completion(
             {"role": "assistant", "content": "1, 2,"},
         ],
         add_generation_prompt=add_generation_prompt,
-        continue_final_message=not add_generation_prompt,
+        continue_final_message=add_generation_prompt is False,
         echo=echo,
     )
     response = GenerateTokensResponse.model_validate(
