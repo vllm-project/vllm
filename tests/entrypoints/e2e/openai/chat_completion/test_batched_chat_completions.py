@@ -10,7 +10,7 @@ from tests.utils import RemoteOpenAIServer
 
 # any model with a chat template defined in tokenizer_config should work here
 MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"
-MAX_BATCH_CONVERSATIONS = 64
+MAX_BATCH_CONVERSATIONS = 2
 
 
 @pytest.fixture(scope="module")
@@ -32,7 +32,10 @@ def default_server_args():
 
 @pytest.fixture(scope="module")
 def server(default_server_args):
-    env = {"VLLM_MAX_COMPLETION_PROMPTS": str(MAX_BATCH_CONVERSATIONS)}
+    env = {
+        "VLLM_MAX_COMPLETION_PROMPTS": str(MAX_BATCH_CONVERSATIONS),
+        "VLLM_MAX_BATCH_CHAT_SHARED_ITEMS": "128",
+    }
     with RemoteOpenAIServer(
         MODEL_NAME, default_server_args, env_dict=env
     ) as remote_server:
@@ -151,14 +154,13 @@ async def test_batched_chat_completions_rejects_too_many_conversations(
 @pytest.mark.asyncio
 async def test_batch_rejects_excess_shared_items(server: RemoteOpenAIServer) -> None:
     conversation = [{"role": "user", "content": "Hello"}]
-    options = [0] * (1_048_576 // MAX_BATCH_CONVERSATIONS)
     async with httpx.AsyncClient() as http_client:
         response = await http_client.post(
             server.url_for("v1/chat/completions/batch"),
             json={
                 "model": MODEL_NAME,
-                "messages": [conversation] * MAX_BATCH_CONVERSATIONS,
-                "chat_template_kwargs": {"options": options},
+                "messages": [conversation] * 2,
+                "chat_template_kwargs": {"options": list(range(64))},
             },
             timeout=60,
         )

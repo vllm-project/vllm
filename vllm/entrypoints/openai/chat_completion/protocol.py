@@ -1262,7 +1262,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
             return data
 
         # Each conversation gets a copy of every shared field, including extras.
-        max_shared_items = 1_048_576
+        max_shared_items = envs.VLLM_MAX_BATCH_CHAT_SHARED_ITEMS
         remaining = max_shared_items // len(messages)
         pending: list[Any] = [{k: v for k, v in data.items() if k != "messages"}]
         while pending:
