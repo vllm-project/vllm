@@ -222,7 +222,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             # (vLLM's or AITER's), so it is initialized for either backend.
             # Based on quickreduce (https://github.com/mk1-project/quickreduce).
             # On ROCm, 'use_custom_allreduce==True' means it must currently be
-            # an MI300 series.
+            # an MI3xx or MI4xx series; QuickAllReduce disables itself on MI4xx.
             self.qr_comm = QuickAllReduce(group=self.cpu_group, device=self.device)
 
         if self.world_size > 1:
