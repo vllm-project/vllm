@@ -8,13 +8,16 @@ Run `pytest tests/kernels/quantization/test_scaled_mm_kernel_selection.py`.
 import inspect
 import sys
 from abc import ABC
+from typing import get_args
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
 
+import vllm.model_executor.kernels.linear as linear_kernels
 from vllm._aiter_ops import is_aiter_found_and_supported
 from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+from vllm.config.kernel import LinearBackend
 from vllm.model_executor.kernels.linear import (
     _POSSIBLE_KERNELS,
     _POSSIBLE_NVFP4_KERNELS,
@@ -862,3 +865,44 @@ def test_xpu_fp8_torch_backend_selection(
 )
 def test_deep_gemm_fp8_linear_requested(kernel_config, requested):
     assert is_deep_gemm_fp8_linear_requested(kernel_config) is requested
+
+
+def test_registered_provider_kernels_declare_linear_backend():
+    by_prefix: dict[str, list[str]] = {}
+    for backend in get_args(LinearBackend):
+        if backend == "auto":
+            continue
+        key = (
+            "flashinfer"
+            if backend.startswith("flashinfer_")
+            else backend.removesuffix("_woq")
+        )
+        by_prefix.setdefault(key.replace("_", ""), []).append(backend)
+    ordered_prefixes = sorted(by_prefix, key=len, reverse=True)
+    missing = []
+    for name, registry in vars(linear_kernels).items():
+        if not (name.startswith("_POSSIBLE_") and isinstance(registry, dict)):
+            continue
+        for kernel_cls in {cls for ks in registry.values() for cls in ks}:
+            low = kernel_cls.__name__.lower()
+            prefix = next((p for p in ordered_prefixes if low.startswith(p)), None)
+            backends = by_prefix[prefix] if prefix else None
+            if backends is None and "torch" in low and not low.startswith("zentorch"):
+                backends = ["torch"]
+            if backends and kernel_cls.backend not in backends:
+                missing.append(
+                    f"{kernel_cls.__name__} (backend={kernel_cls.backend!r}) "
+                    f"-> {backends}"
+                )
+    assert not missing, f"Missing/invalid LinearKernel.backend: {sorted(missing)}"
+
+
+def test_aiter_linear_backend_keeps_hipbmm_fp8_kernel():
+    rocm_fp8 = linear_kernels._POSSIBLE_FP8_KERNELS[PlatformEnum.ROCM]
+    with set_current_vllm_config(
+        VllmConfig(kernel_config=KernelConfig(linear_backend="aiter"))
+    ):
+        resolved = _resolve_backend_kernels(
+            rocm_fp8, "scaled-mm", quantization="fp8_w8a8"
+        )
+    assert resolved[0] is linear_kernels.AiterHipbMMPerTokenFp8LinearKernel

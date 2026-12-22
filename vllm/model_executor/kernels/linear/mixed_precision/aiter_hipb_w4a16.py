@@ -104,6 +104,8 @@ class AiterHipbW4A16LinearKernel(MPLinearKernel):
     `can_implement` asks AITER directly.
     """
 
+    backend = "aiter"
+
     SUPPORTED_QUANT_TYPES = [
         scalar_types.uint4b8,  # symmetric GPTQ (bias=8)
         scalar_types.uint4,  # asymmetric (zero_points)

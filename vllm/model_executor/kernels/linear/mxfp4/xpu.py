@@ -18,6 +18,8 @@ from .base import MxFp4LinearKernel, MxFp4LinearLayerConfig
 class XPUMxFp4LinearKernel(MxFp4LinearKernel):
     """MXFP4 W4A4 GEMM on XPU."""
 
+    backend = "xpu"
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
