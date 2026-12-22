@@ -80,6 +80,11 @@ class ErgoAttentionKernels:
         cfg = get_current_vllm_config_or_none()
         akr = None if cfg is None else cfg.kernel_config.amd_kernels
         self.dual = akr is not None and akr.ergo_attn_proj_dual_weights
+        self.prefill_max_query_len = (
+            PREFILL_MAX_QUERY_LEN
+            if akr is None
+            else akr.ergo_prefill_fp8kv_max_query_len
+        )
         self.is_local = is_local
         self.qkv = ROUTES.on("attn_qkv_fused")
         self.wo = ROUTES.on("attn_wo_skinny")
@@ -355,7 +360,7 @@ class ErgoAttentionKernels:
     ) -> bool:
         """Causal attention of new tokens over the paged FP8 cache (prefix)
         and their own BF16 K/V; False: not served."""
-        if max_seqlen_q > PREFILL_MAX_QUERY_LEN or key is None:
+        if max_seqlen_q > self.prefill_max_query_len or key is None:
             return False
         from amd_kernels.attention import fp8kv_prefill, fp8kv_prefill_blocker
 
