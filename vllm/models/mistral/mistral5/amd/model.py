@@ -59,6 +59,9 @@ from vllm.models.mistral.mistral5.amd.indexer import (
 )
 from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
 from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
+from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
+    check_packed_expert_load,
+)
 from vllm.models.mistral.mistral5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -686,10 +689,11 @@ class Mistral5ForCausalLM(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        return loader.load_weights(
-            self._prepare_weights(weights),
-            mapper=self._packed_weights_mapper(),
-        )
+        with check_packed_expert_load(self):
+            return loader.load_weights(
+                self._prepare_weights(weights),
+                mapper=self._packed_weights_mapper(),
+            )
 
 
 @MULTIMODAL_REGISTRY.register_processor(

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Load Mistral 5's packed experts through the shared MXFP4 lifecycle."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 from weakref import WeakMethod
 
@@ -13,6 +15,36 @@ from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import select_mxfp4_moe_b
 from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
+
+_PACKED_PARAMS = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+
+
+@contextmanager
+def check_packed_expert_load(model: torch.nn.Module) -> Iterator[None]:
+    """Reject missing expert slices before zero-filled weights reach the kernel."""
+    tracked = []
+    try:
+        for name, module in model.named_modules():
+            if not isinstance(
+                getattr(module, "quant_method", None), MistralMxfp4Mxfp8MoEMethod
+            ):
+                continue
+            for param_name in _PACKED_PARAMS:
+                param = getattr(module, param_name)
+                seen: set[int] = set()
+                param._mistral_loaded_experts = seen
+                tracked.append((f"{name}.{param_name}", param, seen))
+        yield
+        for name, param, seen in tracked:
+            missing = set(range(param.shape[0])) - seen
+            if missing:
+                raise ValueError(
+                    f"Incomplete Mistral 5 experts: {name} is missing "
+                    f"{len(missing)} expert slices (first missing: {min(missing)})"
+                )
+    finally:
+        for _, param, _ in tracked:
+            del param._mistral_loaded_experts
 
 
 def _checked_weight_loader(weight_loader, tp_size: int):
@@ -39,14 +71,21 @@ def _checked_weight_loader(weight_loader, tp_size: int):
             )
         loader = resolve_loader()
         assert loader is not None
-        return loader(
+        seen = getattr(param, "_mistral_loaded_experts", None)
+        success = loader(
             param,
             loaded_weight,
             weight_name,
             shard_id,
             expert_id,
-            return_success=return_success,
+            return_success=return_success or seen is not None,
         )
+        if seen is not None and success:
+            if loaded_weight.ndim == 3:
+                seen.update(range(loaded_weight.shape[0]))
+            else:
+                seen.add(expert_id)
+        return success if return_success else None
 
     return checked_loader
 
@@ -99,10 +138,5 @@ class MistralMxfp4Mxfp8MoEMethod(Mxfp4MoEMethod):
         layer.weight_block_size = [1, OCP_MX_BLOCK_SIZE]
         # Check the on-disk scale dtype before the shared scale loader could
         # normalize it. The checker already preserves the original E8M0 bytes.
-        for param in (
-            layer.w13_weight,
-            layer.w2_weight,
-            layer.w13_weight_scale,
-            layer.w2_weight_scale,
-        ):
-            param.weight_loader = checked_loader
+        for name in _PACKED_PARAMS:
+            getattr(layer, name).weight_loader = checked_loader

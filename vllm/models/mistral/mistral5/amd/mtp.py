@@ -39,6 +39,9 @@ from vllm.models.mistral.mistral5.amd.model import (
     prepare_mistral5_weights,
 )
 from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
+from vllm.models.mistral.mistral5.amd.mxfp4_routed_experts import (
+    check_packed_expert_load,
+)
 from vllm.models.mistral.mistral5.amd.sparse_mqa import (
     MistralSparseMQAAttention,
 )
@@ -439,6 +442,7 @@ class Mistral5MTP(nn.Module, SupportsMultiModalEmbeddings):
             ),
         )
         loader = AutoWeightsLoader(self)
-        loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())
+        with check_packed_expert_load(self):
+            loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())
         # embed_tokens and lm_head are shared from the target by `load_eagle_model`.
         return loaded | {"model.embed_tokens.weight", "lm_head.weight"}
