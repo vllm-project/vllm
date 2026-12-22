@@ -37,6 +37,7 @@ from vllm.v1.attention.backend import (
     AttentionMetadataBuilder,
     CommonAttentionMetadata,
     MultipleOf,
+    max_decode_query_len,
 )
 from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
@@ -644,6 +645,7 @@ class QSAIndexerMetadata(AttentionMetadata):
     # Key rows per physical cache block.
     storage_block_size: int
     compress_ratio: int
+    is_uniform_decode: bool = True
 
 
 class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
@@ -651,6 +653,23 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
 
     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
     supports_draft_decode_metadata_update = HAS_TRITON
+    max_decode_query_len: int = 1
+    enable_adaptive_verification: bool = False
+
+    @classmethod
+    def get_varlen_cudagraph_max_query_len(
+        cls,
+        vllm_config: VllmConfig,
+        kv_cache_spec: KVCacheSpec,
+    ) -> int | None:
+        if not QSAIndexerBackend.supports_varlen_decode():
+            return None
+        if (
+            cls.get_cudagraph_support(vllm_config, kv_cache_spec)
+            != AttentionCGSupport.UNIFORM_BATCH
+        ):
+            return None
+        return max_decode_query_len(vllm_config)
 
     @property
     def _build_k_work(self) -> bool:
@@ -669,6 +688,11 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
+        self.max_decode_query_len = max_decode_query_len(vllm_config)
+        self.enable_adaptive_verification = bool(
+            vllm_config.speculative_config is not None
+            and vllm_config.speculative_config.enable_adaptive_verification
+        )
         assert self.reorder_batch_threshold is not None
         # The raw-key ring is the only QSA cache with an uncompressed spec.
         self.is_circular_buffer = not isinstance(kv_cache_spec, MLAAttentionSpec)
@@ -718,24 +742,50 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
         num_tokens = common_attn_metadata.num_actual_tokens
         decode_threshold = self.reorder_batch_threshold
         assert decode_threshold is not None
+        supports_varlen = QSAIndexerBackend.supports_varlen_decode()
         num_decodes, num_prefills, num_decode_tokens, num_prefill_tokens = (
             split_decodes_and_prefills(
                 common_attn_metadata,
                 decode_threshold=decode_threshold,
-                require_uniform=True,
+                require_uniform=not supports_varlen,
             )
         )
         assert num_decodes + num_prefills == common_attn_metadata.num_reqs
         assert num_decode_tokens + num_prefill_tokens == num_tokens
         decode_query_len = 0
+        is_uniform_decode = True
         if num_decodes > 0:
             query_lens_cpu = torch.diff(
                 common_attn_metadata.query_start_loc_cpu[: num_decodes + 1]
             )
             nonzero_query_lens = query_lens_cpu[query_lens_cpu > 0]
-            if nonzero_query_lens.numel() > 0:
-                decode_query_len = int(nonzero_query_lens[0].item())
-                assert torch.all(nonzero_query_lens == decode_query_len)
+            if not supports_varlen:
+                if nonzero_query_lens.numel() > 0:
+                    decode_query_len = int(nonzero_query_lens[0].item())
+                    assert torch.all(nonzero_query_lens == decode_query_len)
+            else:
+                max_dec_qlen = max(self.max_decode_query_len, decode_threshold)
+                uniform_qlen = (
+                    int(nonzero_query_lens[0].item())
+                    if nonzero_query_lens.numel() > 0
+                    else 0
+                )
+                if (
+                    not self.enable_adaptive_verification
+                    and uniform_qlen > 0
+                    and num_decodes * uniform_qlen == num_decode_tokens
+                    and bool(torch.all(nonzero_query_lens == uniform_qlen).item())
+                ):
+                    decode_query_len = uniform_qlen
+                    is_uniform_decode = True
+                else:
+                    max_qlen = (
+                        int(nonzero_query_lens.max().item())
+                        if nonzero_query_lens.numel() > 0
+                        else 0
+                    )
+                    decode_query_len = max(max_qlen, max_dec_qlen)
+                    is_uniform_decode = False
         build_k_work = self._build_k_work
         k_work_metadata = self.k_work_metadata_buffer
         request_capacity = None
@@ -782,6 +832,7 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
             max_seq_len=common_attn_metadata.max_seq_len,
             storage_block_size=self.storage_block_size,
             compress_ratio=self.compress_ratio,
+            is_uniform_decode=is_uniform_decode,
         )
 
     def update_draft_decode_metadata(self, metadata: QSAIndexerMetadata) -> None:
@@ -850,6 +901,14 @@ class QSAIndexerBackend(AttentionBackend):
             *(cache.get_block_size_alignment(config) for cache in caches.values())
         )
         return [MultipleOf(alignment)]
+
+    @classmethod
+    def supports_varlen_decode(cls) -> bool:
+        return current_platform.is_cuda() and HAS_TRITON
+
+    @classmethod
+    def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        return cls.supports_varlen_decode()
 
     @classmethod
     def supported_kv_cache_layouts(cls) -> tuple[KVCacheLayout, ...]:
