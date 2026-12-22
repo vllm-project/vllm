@@ -709,7 +709,7 @@ class TestFixArgTypes:
         tool = _make_tool("f", {"val": {"type": "string"}})
         engine = _make_engine(tools=[tool])
         result = engine._fix_arg_types('{"val": null}', "f")
-        assert '"val": "null"' in result
+        assert '"val": null' in result
 
     def test_int_param_not_changed(self):
         tool = _make_tool("f", {"count": {"type": "integer"}})
@@ -748,7 +748,7 @@ class TestFixArgTypes:
             ({"flag": {"type": "boolean"}}, '{"flag": "true"}', '"flag": true'),
             ({"flag": {"type": "boolean"}}, '{"flag": "false"}', '"flag": false'),
             ({"val": {"type": "null"}}, '{"val": "null"}', '"val": null'),
-            ({"val": {"type": ["string", "null"]}}, '{"val": "null"}', '"val": null'),
+            ({"val": {"type": ["string", "null"]}}, '{"val": "null"}', '"val": "null"'),
             ({"score": {"type": "number"}}, '{"score": "108."}', '"score": 108'),
         ],
         ids=[

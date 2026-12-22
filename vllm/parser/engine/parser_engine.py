@@ -346,11 +346,25 @@ class ParserEngine(Parser):
     # ── Schema-aware type correction ─────────────────────────────────
 
     @staticmethod
-    def _coerce_value(value: object, schema: dict) -> tuple[object, bool]:
+    def _coerce_value(
+        value: object, schema: dict, *, preserve_json_null: bool = False
+    ) -> tuple[object, bool]:
         """Coerce a single value according to its schema.
 
-        Returns `(coerced_value, changed)`.
+        Returns `(coerced_value, changed)`. With `preserve_json_null`,
+        decoded JSON keeps its own type: a decoded null is not the text
+        "null", and a decoded "null" string is not a null value.
         """
+        if preserve_json_null:
+            if value is None:
+                return value, False
+            if (
+                isinstance(value, str)
+                and value.lower() == "null"
+                and "string" in extract_types_from_schema(schema)
+            ):
+                return value, False
+
         if isinstance(value, str):
             types = extract_types_from_schema(schema)
             coerced = coerce_to_schema_type(value, types)
@@ -361,7 +375,9 @@ class ParserEngine(Parser):
         if isinstance(value, dict):
             nested_props = schema.get("properties")
             if isinstance(nested_props, dict):
-                _, changed = ParserEngine._coerce_dict(value, nested_props)
+                _, changed = ParserEngine._coerce_dict(
+                    value, nested_props, preserve_json_null=preserve_json_null
+                )
                 return value, changed
             return value, False
 
@@ -371,7 +387,7 @@ class ParserEngine(Parser):
                 changed = False
                 for i, item in enumerate(value):
                     coerced, item_changed = ParserEngine._coerce_value(
-                        item, items_schema
+                        item, items_schema, preserve_json_null=preserve_json_null
                     )
                     if item_changed:
                         value[i] = coerced
@@ -387,14 +403,18 @@ class ParserEngine(Parser):
         return value, False
 
     @staticmethod
-    def _coerce_dict(args: dict, properties: dict) -> tuple[dict, bool]:
+    def _coerce_dict(
+        args: dict, properties: dict, *, preserve_json_null: bool = False
+    ) -> tuple[dict, bool]:
         """Coerce all values in *args* using *properties* schemas."""
         changed = False
         for key, value in args.items():
             prop = properties.get(key)
             if not isinstance(prop, dict):
                 continue
-            coerced, val_changed = ParserEngine._coerce_value(value, prop)
+            coerced, val_changed = ParserEngine._coerce_value(
+                value, prop, preserve_json_null=preserve_json_null
+            )
             if val_changed:
                 args[key] = coerced
                 changed = True
@@ -525,7 +545,11 @@ class ParserEngine(Parser):
         if not properties:
             return args_json
 
-        _, changed = self._coerce_dict(args, properties)
+        _, changed = self._coerce_dict(
+            args,
+            properties,
+            preserve_json_null=self.parser_engine_config.tool_args_json,
+        )
 
         if changed:
             fixed = json.dumps(args, ensure_ascii=False)

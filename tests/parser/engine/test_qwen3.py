@@ -1534,3 +1534,50 @@ def test_mimo_preserves_verbatim_parameter_values(
     )
     assert collect_function_name(results) == "run"
     assert json.loads(collect_tool_arguments(results)) == {"text": value}
+
+
+class TestDecodedJsonNullPreservation:
+    @pytest.mark.parametrize(
+        ("schema", "value", "expected"),
+        [
+            ({"type": "string"}, None, None),
+            ({"type": "string"}, "null", "null"),
+            ({"anyOf": [{"type": "string"}, {"type": "null"}]}, None, None),
+            ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "null", "null"),
+        ],
+        ids=[
+            "strict_string_json_null",
+            "strict_string_null_text",
+            "nullable_json_null",
+            "nullable_null_text",
+        ],
+    )
+    def test_decoded_null_and_null_text_are_preserved(self, schema, value, expected):
+        coerced, changed = ParserEngine._coerce_value(
+            value, schema, preserve_json_null=True
+        )
+        assert coerced == expected
+        assert type(coerced) is type(expected)
+        assert changed is False
+
+    def test_null_text_coerces_only_when_string_is_not_allowed(self):
+        coerced, changed = ParserEngine._coerce_value(
+            "null", {"type": "null"}, preserve_json_null=True
+        )
+        assert coerced is None
+        assert changed is True
+
+    def test_other_string_coercions_still_apply(self):
+        assert ParserEngine._coerce_value("true", {"type": "boolean"}) == (True, True)
+        assert ParserEngine._coerce_value("5", {"type": "integer"}) == (5, True)
+
+    def test_dsl_null_semantics_unchanged(self):
+        coerced, changed = ParserEngine._coerce_value(None, {"type": "string"})
+        assert coerced == "null"
+        assert changed is True
+
+        coerced, changed = ParserEngine._coerce_value(
+            "null", {"anyOf": [{"type": "string"}, {"type": "null"}]}
+        )
+        assert coerced is None
+        assert changed is True
