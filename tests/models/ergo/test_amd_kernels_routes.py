@@ -271,15 +271,18 @@ def test_boundary_routes_hold_to_pcie_max_rows(shared):
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="amdsmi topology")
 @pytest.mark.parametrize(
-    "gfx950, link, capped",
+    "gfx950, one_host, link, capped",
     [
-        (True, {"hops": 2, "type": 1}, True),  # PCIe (MI350P)
-        (True, {"hops": 1, "type": 2}, False),  # xGMI (MI355X)
-        (False, {"hops": 2, "type": 1}, False),  # other archs
+        (True, True, {"hops": 2, "type": 1}, True),  # PCIe (MI350P)
+        (True, True, {"hops": 1, "type": 2}, False),  # xGMI (MI355X)
+        (True, False, {"hops": 2, "type": 1}, False),  # ranks on two hosts
+        (False, True, {"hops": 2, "type": 1}, False),  # other archs
     ],
 )
-def test_boundary_cap_follows_the_links(monkeypatch, gfx950, link, capped):
-    """Only gfx950 GPUs without xGMI between them cap the boundary routes."""
+def test_boundary_cap_follows_the_links(monkeypatch, gfx950, one_host, link, capped):
+    """Only gfx950 GPUs of one host without xGMI between them cap the boundary
+    routes."""
+    from vllm.distributed import parallel_state
     from vllm.models.ergo.amd import akr_glue
     from vllm.platforms import rocm
 
@@ -295,6 +298,9 @@ def test_boundary_cap_follows_the_links(monkeypatch, gfx950, link, capped):
     }.items():
         monkeypatch.setattr(rocm, name, value)
     monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    monkeypatch.setattr(
+        parallel_state, "in_the_same_node_as", lambda pg: [True, one_host]
+    )
     tp = SingleRankGroup()
     tp.world_size = 2
 

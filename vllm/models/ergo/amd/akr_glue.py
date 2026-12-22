@@ -100,15 +100,20 @@ def replicated_vocab_table_enabled() -> bool:
 
 
 def pcie_only_gfx950(tp: Any) -> bool:
-    """Whether the GPUs of TP group `tp` are gfx950 without xGMI links between
-    them (MI350P: PCIe only). Collective over `tp.cpu_group` on gfx950."""
+    """Whether TP group `tp` runs on one host whose GPUs are gfx950 without xGMI
+    links between them (MI350P: PCIe only). Collective over `tp.cpu_group` on
+    gfx950."""
     import torch
     import torch.distributed as dist
 
+    from vllm.distributed.parallel_state import in_the_same_node_as
     from vllm.platforms import current_platform
     from vllm.platforms.rocm import on_gfx950
 
     if not on_gfx950():
+        return False
+    # Physical ids identify GPUs only within a host.
+    if not all(in_the_same_node_as(tp.cpu_group)):
         return False
     physical_id = current_platform.visible_device_id_to_physical_device_id(
         torch.accelerator.current_device_index()
