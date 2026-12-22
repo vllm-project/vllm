@@ -340,28 +340,35 @@ class AnthropicServingMessages(OpenAIServingChat):
     def _detect_merge_inline_system(chat_template: str | None) -> bool:
         """Auto-detect whether the chat template requires system-first ordering.
 
-        Renders a [system, user, system, user] conversation against the
-        template; if it raises (e.g. Qwen's `loop.first` guard), the
-        model needs inline system messages merged into the leading block.
+        Renders a [system, user, assistant, system, user] conversation with
+        distinct markers against the template; if rendering raises (e.g. Qwen's
+        `loop.first` guard) or any marker is dropped or reordered (e.g. silent
+        drop or hoisting of inline system messages), the model needs inline
+        system messages merged into the leading block.
         """
         if not chat_template:
             return True
+        markers = ("SYSA", "USRA", "ASTA", "SYSB", "USRB")
         try:
             env = jinja2.sandbox.ImmutableSandboxedEnvironment(
                 trim_blocks=True,
                 lstrip_blocks=True,
                 extensions=[AssistantTracker, jinja2.ext.loopcontrols],
             )
-            env.from_string(chat_template).render(
+            rendered = env.from_string(chat_template).render(
                 messages=[
-                    {"role": "system", "content": "t"},
-                    {"role": "user", "content": "t"},
-                    {"role": "system", "content": "t"},
-                    {"role": "user", "content": "t"},
+                    {"role": "system", "content": markers[0]},
+                    {"role": "user", "content": markers[1]},
+                    {"role": "assistant", "content": markers[2]},
+                    {"role": "system", "content": markers[3]},
+                    {"role": "user", "content": markers[4]},
                 ],
                 add_generation_prompt=False,
             )
-            return False
+            positions = [rendered.find(marker) for marker in markers]
+            return -1 in positions or any(
+                prev >= curr for prev, curr in zip(positions, positions[1:])
+            )
         except Exception:
             # Non-TemplateError failures (e.g. TypeError from filters on
             # undefined variables) must not abort server startup.
