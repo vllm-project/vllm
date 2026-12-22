@@ -209,9 +209,9 @@ def test_incremental_detokenization(
                     request_output_kind == RequestOutputKind.DELTA
                     and not request_output.finished
                 ):
-                    assert (
-                        len(new_tokens) >= stream_interval
-                    ), f"{len(new_tokens)=}, {stream_interval=}"
+                    assert len(new_tokens) >= stream_interval, (
+                        f"{len(new_tokens)=}, {stream_interval=}"
+                    )
 
     # Confirmed tracked values matches what we expected.
     for idx, (ref_gen_str, ref_gen_toks) in enumerate(
@@ -605,9 +605,9 @@ def _validate_logprobs(
                 # For each position in the prompt sequence,
                 # ensure the actual prompt token is among the
                 # logprobs
-                assert (
-                    prompt_token in pos_logprob_dict
-                ), f"Prompt token {prompt_token} not present in logprob at index {idx}"
+                assert prompt_token in pos_logprob_dict, (
+                    f"Prompt token {prompt_token} not present in logprob at index {idx}"
+                )
                 # Validate number of prompt logprobs
                 num_plp_toks = len(pos_logprob_dict)
                 assert (
@@ -1012,9 +1012,9 @@ def test_stop_token(
         # Validate number of sample logprobs
         num_tokens = len(gen_tokens)
         num_logprobs = len(gen_logprobs)
-        assert (
-            num_tokens == num_logprobs
-        ), f"Token count ({num_tokens}) != logprobs count ({num_logprobs})"
+        assert num_tokens == num_logprobs, (
+            f"Token count ({num_tokens}) != logprobs count ({num_logprobs})"
+        )
 
     # Check requests are finished
     assert output_processor.get_num_unfinished_requests() == 0
