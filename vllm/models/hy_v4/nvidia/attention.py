@@ -13,8 +13,6 @@ The per-head learnable sink is applied by the sparse MLA backend; `.flashmla_spa
 adds HY V4's SM100 decode path to `FLASHMLA_SPARSE`.
 """
 
-from typing import cast
-
 import regex as re
 import torch
 from torch import nn
@@ -22,11 +20,9 @@ from transformers import DeepseekV2Config, DeepseekV3Config, PreTrainedConfig
 
 import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
-from vllm.config.cache import CacheDType
+from vllm.config import CacheConfig, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.kernels.triton.fused_sigmoid_gate_mul import fused_sigmoid_gate_mul
-from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.model_executor.layers.hpc import hpc_gated_mla_gemm, hpc_gated_mla_supported
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
@@ -60,10 +56,8 @@ from vllm.models.hy_v4.nvidia.indexer_fusion import (
     fused_indexer_q_rope_quant,
 )
 from vllm.platforms import current_platform
-from vllm.v1.attention.backend import AttentionBackend, AttentionType
+from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.selector import get_attn_backend
-
-logger = init_logger(__name__)
 
 _SPARSE_LAYER_TYPES = ("sparse_attention", "sparse", "indexed_attention")
 _WEIGHT_LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(\d+)(?:\.|$)")
@@ -267,9 +261,7 @@ class HYV4MLAAttention(nn.Module):
     (https://arxiv.org/abs/2405.04434). HY V4 additionally supports an output
     gate (`gated_mla`) and a per-head learnable attention sink.
 
-    The sink is applied by the backend that `_resolve_sink_backend` binds; if
-    none can consume sinks, the weight is still loaded but the bias is disabled
-    with a warning.
+    The sink is applied by the backend that `_resolve_sink_backend` selects.
     """
 
     def __init__(
@@ -332,9 +324,13 @@ class HYV4MLAAttention(nn.Module):
         )
         self.is_sparse = requested_sparse
 
+        kv_cache_dtype = cache_config.cache_dtype if cache_config else "auto"
+        if kv_cache_dtype == "fp8_e4m3":
+            # FLASHMLA_SPARSE stores both as fp8_ds_mla but only lists `fp8`.
+            kv_cache_dtype = "fp8"
+
         # Do not silently degrade sparse layers into dense attention. Probe the
         # sparse MLA backend directly and fail fast with the real error.
-        kv_cache_dtype = cache_config.cache_dtype if cache_config else "auto"
         if self.is_sparse:
             try:
                 get_attn_backend(
@@ -482,21 +478,16 @@ class HYV4MLAAttention(nn.Module):
         # it can be forwarded as the ``sinks`` impl kwarg. The parameter always
         # holds the local TP shard.
         self.learnable_sink = bool(getattr(config, "learnable_sink", False))
-        sinks = None
+        extra_impl_args = {}
         sink_backend: type[AttentionBackend] | None = None
         if self.learnable_sink:
             sink_backend = self._resolve_sink_backend(kv_cache_dtype)
-            enable_sink = sink_backend is not None
-            # The kernels require fp32 sinks; the disabled path keeps the
-            # checkpoint dtype since the value is never consumed.
+            # The kernels require fp32 sinks.
             self.learnable_sink_param = make_attention_sink(
-                self.num_local_heads,
-                torch.float32 if enable_sink else torch.bfloat16,
+                self.num_local_heads, torch.float32
             )
-            if enable_sink:
-                sinks = self.learnable_sink_param
+            extra_impl_args["sinks"] = self.learnable_sink_param
 
-        extra_impl_args = {} if sinks is None else {"sinks": sinks}
         self.mla_attn = MLAAttention(
             num_heads=self.num_local_heads,
             scale=self.scaling,
@@ -544,104 +535,21 @@ class HYV4MLAAttention(nn.Module):
     def _resolve_sink_backend(
         self, kv_cache_dtype: str
     ) -> type[AttentionBackend] | None:
-        """Return an MLA backend that can apply this layer's learnable sink.
-
-        The sink is part of the architecture, so a backend that cannot apply it
-        changes the model's output. Resolution order:
-
-        1. If the backend the selector would pick already advertises
-           `supports_sink`, keep it — this also honours an explicit
-           `--attention-backend` choice. `FLASHMLA_SPARSE` becomes its HY V4
-           subclass in `.flashmla_sparse`.
-        2. Otherwise fall back to that subclass, whose kernels accept
-           `attn_sink`, provided it validates against the current runtime
-           configuration.
-        3. Otherwise give up on the bias rather than failing the load.
-
-        Args:
-            kv_cache_dtype: The layer's KV cache dtype string.
-
-        Returns:
-            The backend class to bind, or None when no sink-capable backend is
-            available; the caller then loads the sink weight but disables the
-            bias.
-
-        """
-        head_size = self.kv_lora_rank + self.qk_rope_head_dim
-        dtype = torch.get_default_dtype()
-        try:
-            selected_cls = get_attn_backend(
-                head_size=head_size,
-                dtype=dtype,
-                kv_cache_dtype=kv_cache_dtype,
-                use_mla=True,
-                use_sparse=self.is_sparse,
-                num_heads=self.num_local_heads,
-            )
-        except Exception as exc:
-            # Stringify before logging: warning_once dedupes on the arguments,
-            # and a fresh exception object per layer would defeat it.
-            logger.warning_once(
-                "HYV4 failed to select an MLA backend for the learnable sink "
-                "(%s); the sink parameter is loaded but the sink bias is "
-                "disabled.",
-                str(exc),
-            )
-            return None
-
+        """The selected backend, with `FLASHMLA_SPARSE` as its HY V4 subclass."""
         from .flashmla_sparse import HYV4FlashMLASparseBackend
 
-        if selected_cls.get_name() == "FLASHMLA_SPARSE":
-            return HYV4FlashMLASparseBackend
-        if selected_cls.supports_sink():
-            return selected_cls
-
-        # Mirror how the selector derives the configuration-dependent inputs so
-        # this check accepts exactly what the backend would accept at runtime.
-        capability = current_platform.get_device_capability()
-        if capability is None:
-            logger.warning_once(
-                "HYV4 learnable sink is unavailable: the device compute "
-                "capability is unknown. The sink parameter is loaded but the "
-                "sink bias is disabled."
-            )
-            return None
-        cache_config = get_current_vllm_config().cache_config
-        block_size = (
-            cache_config.block_size
-            if cache_config is not None and cache_config.user_specified_block_size
-            else None
-        )
-        invalid_reasons = HYV4FlashMLASparseBackend.validate_configuration(
-            head_size=head_size,
-            dtype=dtype,
-            kv_cache_dtype=cast(CacheDType, kv_cache_dtype),
-            block_size=block_size,
+        selected_cls = get_attn_backend(
+            head_size=self.kv_lora_rank + self.qk_rope_head_dim,
+            dtype=torch.get_default_dtype(),
+            kv_cache_dtype=kv_cache_dtype,
             use_mla=True,
             has_sink=True,
             use_sparse=self.is_sparse,
-            use_mm_prefix=False,
-            use_per_head_quant_scales=False,
-            device_capability=capability,
-            attn_type=AttentionType.DECODER,
+            num_heads=self.num_local_heads,
         )
-        if invalid_reasons:
-            logger.warning_once(
-                "HYV4 learnable sink is unavailable: the selected backend %s "
-                "cannot apply sinks and the sink-capable FLASHMLA_SPARSE path "
-                "is invalid here (%s). The sink parameter is loaded but the "
-                "sink bias is disabled.",
-                selected_cls.get_name(),
-                ", ".join(invalid_reasons),
-            )
-            return None
-
-        logger.info_once(
-            "HYV4 learnable sink enabled: using the sink-capable "
-            "FLASHMLA_SPARSE impl instead of %s, which cannot apply sinks.",
-            selected_cls.get_name(),
-        )
-        return HYV4FlashMLASparseBackend
+        if selected_cls.get_name() == "FLASHMLA_SPARSE":
+            return HYV4FlashMLASparseBackend
+        return selected_cls
 
     def forward(
         self,
