@@ -1393,6 +1393,7 @@ class VllmConfig:
             {
                 "kv_connector": "HiSparseConnector",
                 "kv_role": "kv_both",
+                "enable_kv_checksum": False,
                 "kv_connector_extra_config": {
                     "host_pool_gib": hisparse_config.auto_total_host_mem_gib
                 },
@@ -1400,7 +1401,11 @@ class VllmConfig:
         ]
         if self.cache_config.enable_prefix_caching:
             connectors.append(
-                {"kv_connector": "OffloadingConnector", "kv_role": "kv_both"}
+                {
+                    "kv_connector": "OffloadingConnector",
+                    "kv_role": "kv_both",
+                    "enable_kv_checksum": False,
+                }
             )
         if kv_transfer_config is None:
             self.kv_transfer_config = KVTransferConfig(
@@ -2436,7 +2441,6 @@ class VllmConfig:
         self._validate_profiler_config()
         self._validate_batch_sharded_sampling()
         self._validate_adaptive_verification()
-        self._validate_kv_checksum()
 
         # Re-compute compile ranges after platform-specific config updates
         # (e.g., XPU may lower max_num_batched_tokens when MLA is enabled)
@@ -2574,6 +2578,7 @@ class VllmConfig:
         # Resolve kv_offloading-derived connector name into kv_transfer_config
         # before the HMA check below, which inspects the connector class.
         self._post_init_kv_transfer_config()
+        self._validate_kv_checksum()
         if (
             self.attention_config.hisparse_config is not None
             and hisparse_host_pool_gib(self.kv_transfer_config) is None
@@ -3798,16 +3803,35 @@ class VllmConfig:
             )
 
     def _validate_kv_checksum(self) -> None:
-        """Validate `kv_transfer_config.enable_kv_checksum` against the platform."""
-        if (
-            self.kv_transfer_config is None
-            or not self.kv_transfer_config.enable_kv_checksum
-        ):
+        """Check each enabled connector and the platform before loading weights."""
+        if self.kv_transfer_config is None:
             return
         from vllm.distributed.kv_transfer.kv_checksum.checksum import (
+            kv_checksum_configs,
             kv_checksum_platform_supported,
         )
 
+        configs = kv_checksum_configs(self)
+        if not configs:
+            return
+
+        from inspect import isabstract
+
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+            SupportsKVHandoffChecksum,
+            SupportsKVStoreChecksum,
+        )
+
+        for transfer in configs:
+            connector_cls = KVConnectorFactory.get_connector_class(transfer)
+            if not issubclass(
+                connector_cls, (SupportsKVHandoffChecksum, SupportsKVStoreChecksum)
+            ) or isabstract(connector_cls):
+                raise NotImplementedError(
+                    f"{connector_cls.__name__} does not support enable_kv_checksum"
+                )
+            connector_cls.validate_checksum_config(transfer)
         if not kv_checksum_platform_supported():
             raise ValueError(
                 "KV checksums (enable_kv_checksum) need Triton on CUDA, ROCm or XPU."

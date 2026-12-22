@@ -149,9 +149,17 @@ vllm serve <MODEL> \
   --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer","enable_kv_checksum":true,"kv_load_failure_policy":"fail"}'
 ```
 
+With `MultiConnector`, each child inherits `enable_kv_checksum` from the parent
+(default `false`). Set it to `true` or `false` on a child to override the default.
+If the parent enables checksums, set `"enable_kv_checksum": false` on each
+unsupported child. Otherwise, vLLM rejects the configuration before loading model weights.
+For example, to verify NIXL transfers and leave CPU offload unchecked, enable
+checksums only on `NixlConnector` on both the prefiller and the decoder.
+If a load uses multiple children and any of them enables checksums, vLLM rejects the load.
+
 Notes and current limits:
 
-- **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector` and `MooncakeConnector` carry checksums on their transfer side channels.
+- **Connector support** includes NIXL pull and push modes and `MooncakeConnector` in request mode. NIXL pull sends checksums through `kv_transfer_params`. NIXL push and Mooncake send checksums with the KV transfer.
 - **Topology support** includes different tensor-parallel (TP), pipeline-parallel (PP), prefill context-parallel (PCP) and decode context-parallel (DCP) sizes, block sizes and KV cache layouts. The connector's topology limits still apply. For DCP-sharded groups, workers must split tokens across ranks that hold the same KV heads.
 - **Prefix cache hits** must leave the first loaded block aligned with a producer block. With 16 tokens per local block and DCP 2 on the producer, each checksum covers 32 tokens in a sharded group. A consumer with DCP 1 can verify a load starting at token 32. A load starting at token 16 is unverified and follows `kv_load_failure_policy`.
 - **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.
@@ -194,6 +202,35 @@ Here is a figure illustrating how the above 2 connectors are organized:
 The figure below shows how the worker connector works with the attention module to achieve layer-by-layer KV cache store and load:
 
 ![Disaggregated prefilling workflow](../assets/features/disagg_prefill/workflow.png)
+
+### Adding checksum support to a KV connector
+
+Before loading weights, vLLM checks that each enabled connector implements a
+checksum interface from `kv_connector/v1/base.py`. To reject unsupported options,
+override the class method `validate_checksum_config(cls, kv_transfer_config)`.
+
+For P/D handoff, inherit `SupportsKVHandoffChecksum`. Report handoff loads as
+`CacheHitSource.P2P` and forward the producer's checksums through
+`kv_transfer_params` or the connector's transfer protocol.
+
+For a store, implement `SupportsKVStoreChecksum`. Use the same rank layout on
+save and load. Each full KV block must cover one request hash block.
+
+1. Accept the shared worker in `set_kv_checksum_worker` before cache registration.
+   Call `init_block_checksums()` to get one eight-byte entry per physical block.
+2. When the KV is ready, call `save_block_checksums()` for the blocks this worker
+   will save. Pass the group, first block position, block IDs and prefix hashes.
+   The worker tags each checksum with the prefix hash and layer fingerprint.
+   Order store reads and block release after the checksum writes on the stream.
+3. Store each entry with its KV. Restore both before reporting success.
+   Report a failed load if the stored checksum is missing.
+4. Import `KVStoreChecksumLoad` from `kv_checksum/checksum.py`. In
+   `get_kv_checksum_load(request, num_tokens, num_external_tokens)`, return
+   `KVStoreChecksumLoad(groups, on_mismatch)` before `update_state_after_alloc`.
+   Map each group ID to its first block position and physical IDs in position
+   order. Return `None` only if the request has no store load. The optional
+   callback receives the request and confirmed mismatched positions per group.
+   Missing reports fail verification without eviction.
 
 ## Third-party contributions
 

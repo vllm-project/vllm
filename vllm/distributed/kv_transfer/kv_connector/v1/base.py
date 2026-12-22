@@ -59,6 +59,8 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.config.kv_transfer import KVTransferConfig
     from vllm.distributed.kv_events import KVCacheEvent, KVConnectorKVEvents
+    from vllm.distributed.kv_transfer.kv_checksum.checksum import KVStoreChecksumLoad
+    from vllm.distributed.kv_transfer.kv_checksum.worker import KVChecksumWorker
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
         KVConnectorPromMetrics,
         KVConnectorStats,
@@ -128,6 +130,36 @@ class KVConnectorTransferResults:
     # request from scratch, without loading it again, or fails it, per
     # kv_load_failure_policy.
     failed_sync_recving: set[str] = field(default_factory=set)
+
+
+class SupportsKVHandoffChecksum:
+    """Forward a producer's request checksums to its P/D consumer."""
+
+    @classmethod
+    def validate_checksum_config(cls, kv_transfer_config: "KVTransferConfig") -> None:
+        """Override to reject unsupported handoff options before loading weights."""
+        return
+
+
+class SupportsKVStoreChecksum(ABC):
+    """Save and restore tagged checksums with rank-local KV blocks."""
+
+    @classmethod
+    def validate_checksum_config(cls, kv_transfer_config: "KVTransferConfig") -> None:
+        """Override to reject unsupported store options before loading weights."""
+        return
+
+    @abstractmethod
+    def set_kv_checksum_worker(self, kv_checksum_worker: "KVChecksumWorker") -> None:
+        """Accept the shared worker before cache registration."""
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_kv_checksum_load(
+        self, request: "Request", num_tokens: int, num_external_tokens: int
+    ) -> "KVStoreChecksumLoad | None":
+        """Select the blocks to verify before `update_state_after_alloc`."""
+        raise NotImplementedError
 
 
 class SupportsHMA(ABC):
@@ -710,6 +742,21 @@ class KVConnectorBase_V1(ABC):
         if num_external_tokens == 0:
             return {}
         return {self._cache_hit_source: num_external_tokens}
+
+    @property
+    def sends_kv_checksums(self) -> bool:
+        """Whether this connector sends checksums to a P/D consumer."""
+        return (
+            isinstance(self, SupportsKVHandoffChecksum)
+            and self._kv_transfer_config.enable_kv_checksum
+            and self._kv_transfer_config.is_kv_producer
+        )
+
+    def get_kv_checksum_source(
+        self, request: "Request", num_tokens: int
+    ) -> "KVConnectorBase_V1 | None":
+        """Return the enabled connector that loads the adopted prefix."""
+        return self if self._kv_transfer_config.enable_kv_checksum else None
 
     @abstractmethod
     def update_state_after_alloc(

@@ -16,7 +16,12 @@ import zmq.asyncio
 from huggingface_hub.utils import httpx
 
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
-from vllm.config import ParallelConfig, set_current_vllm_config
+from vllm.config import (
+    KVTransferConfig,
+    ParallelConfig,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
@@ -721,6 +726,17 @@ def test_layerwise_rejects_unsupported_execution_mode(role, graph, error):
         MooncakeConnector(
             config, KVConnectorRole.SCHEDULER, _make_test_kv_cache_config()
         )
+
+
+def test_layerwise_rejects_kv_checksum():
+    config = KVTransferConfig(
+        kv_connector="MooncakeConnector",
+        kv_role="kv_consumer",
+        enable_kv_checksum=True,
+        kv_connector_extra_config={"transfer_mode": "layerwise"},
+    )
+    with pytest.raises(ValueError, match="layerwise mode.*enable_kv_checksum"):
+        VllmConfig(kv_transfer_config=config)
 
 
 @pytest.mark.asyncio
