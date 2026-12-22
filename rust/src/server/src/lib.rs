@@ -20,8 +20,6 @@ mod serve_tests;
 mod server_info;
 mod state;
 mod tls;
-#[cfg(test)]
-mod tls_tests;
 mod utils;
 
 use std::future::Future;
@@ -45,7 +43,6 @@ use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
-use openssl::ssl::SslContext;
 pub use render::{RenderConfig, serve_render};
 pub use routes::openai::utils::types::ReasoningEffort;
 use thiserror_ext::AsReport as _;
@@ -67,6 +64,7 @@ pub use vllm_llm::AdmissionLimits;
 use vllm_llm::{EngineCoreLlm, Llm};
 pub use vllm_metrics::CustomHistogramBuckets;
 use vllm_metrics::METRICS;
+use vllm_mm_cache::MmHandouts;
 use vllm_text::TextLlm;
 
 use crate::listener::{Listener, ListenerAddr, MaybeTlsListener};
@@ -74,6 +72,7 @@ use crate::routes::build_router;
 use crate::routes::decisions::NextTokenReads;
 use crate::server_info::ServerInfoSnapshot;
 use crate::state::AppState;
+use crate::tls::ServerTls;
 
 /// How often the server PINGs an idle gRPC connection to reap a dead peer;
 /// tonic enables no keepalive by default. 2h matches the gRPC-core default.
@@ -81,6 +80,10 @@ const GRPC_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(7200);
 /// How long the server waits for a keepalive PING reply before dropping the gRPC
 /// connection. 20s matches the gRPC-core default.
 const GRPC_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Minimum time to drain requests when the LLM is unhealthy at shutdown, even
+/// under `--shutdown-timeout 0`: they have already failed, and only their error
+/// responses are left to send.
+const UNHEALTHY_MIN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 async fn monitor_llm_health(
     mut health: watch::Receiver<bool>,
@@ -118,7 +121,7 @@ fn effective_served_model_names(model: &str, served_model_name: &[String]) -> Ve
 
 /// What a server prepares before it builds its [`Llm`].
 struct Prepared {
-    tls_config: Option<SslContext>,
+    tls: Option<ServerTls>,
     backends: LoadedModelBackends,
 }
 
@@ -136,11 +139,12 @@ async fn prepare(
     }
 
     // Build the TLS server config once, up front, so a bad cert/key fails fast
-    // before the (potentially long) engine handshake.
-    let tls_config = config
+    // before the (potentially long) engine handshake. gRPC uses the same TLS
+    // material but its own context (ALPN h2).
+    let tls = config
         .tls
         .as_ref()
-        .map(tls::build_server_config)
+        .map(|tls| ServerTls::build(tls, config.grpc_listener_mode.is_some()))
         .transpose()
         .context("invalid TLS configuration")?;
 
@@ -175,10 +179,7 @@ async fn prepare(
     )
     .await
     .context("failed to create chat/text backends")?;
-    Ok(Prepared {
-        tls_config,
-        backends,
-    })
+    Ok(Prepared { tls, backends })
 }
 
 /// Build the shared application state for one configured model, its loaded
@@ -205,7 +206,7 @@ async fn build_state(
             let (llm, server_info) = connect_engine_core(
                 config,
                 &engine_core,
-                mm_processor_cache.as_deref(),
+                mm_processor_cache.as_ref(),
                 text_backend.is_moe(),
                 metrics_model_name.clone(),
             )
@@ -239,7 +240,8 @@ async fn build_state(
                 .collect(),
         )
         .with_exclude_tools_when_tool_choice_none(config.exclude_tools_when_tool_choice_none)
-        .with_mm_processor_cache(mm_processor_cache);
+        .with_mm_processor_cache(mm_processor_cache)
+        .with_media_concurrency(config.media_concurrency);
 
     let decisions = match config.decisions_read_strategy {
         Some(DecisionsReadStrategy::NextToken) => (NextTokenReads::probe(&chat))
@@ -252,6 +254,7 @@ async fn build_state(
         .with_model_path(config.model.clone())
         .with_api_server_options(config.api_server_options)
         .with_api_keys(config.api_keys.clone())
+        .context("failed to hash configured API keys")?
         .with_cors(config.cors.clone())
         .with_access_log(config.access_log.clone())
         .with_system_fingerprint(system_fingerprint)
@@ -285,7 +288,7 @@ async fn build_state(
 async fn connect_engine_core(
     config: &ServerConfig,
     engine_core: &EngineCoreConfig,
-    mm_processor_cache: Option<&MmProcessorCache>,
+    mm_processor_cache: Option<&Arc<MmProcessorCache>>,
     model_is_moe: bool,
     metrics_model_name: String,
 ) -> Result<(EngineCoreLlm, ServerInfoSnapshot)> {
@@ -314,6 +317,7 @@ async fn connect_engine_core(
     // The handshake is complete, so the engine world size (TP * PP) is known:
     // teach the shm cache its reader count before serving traffic. Until this
     // runs, all cache operations safely fall back to sending items inline.
+    let mut mm_handouts = None;
     if let Some(cache) = mm_processor_cache {
         // A dense headless rank reports DP=1. Coordinated ranks keep the
         // deployment DP size and their workers have no shared cache receiver.
@@ -322,6 +326,10 @@ async fn connect_engine_core(
             let n_readers = engine.world_size as u32;
             info!(shm_name = %cache.shm_name(), n_readers, "shm mm processor cache reader count set");
             cache.set_n_readers(n_readers);
+            // Only one engine is connected when there is a cache to share.
+            let index = client.engine_indices()[0];
+            cache.set_metrics(METRICS.mm_cache.resolve(client.model_name(), index));
+            mm_handouts = Some(Arc::clone(cache) as Arc<dyn MmHandouts>);
         } else {
             warn!("Sending multimodal inputs inline for coordinated data parallel ranks.");
         }
@@ -333,7 +341,8 @@ async fn connect_engine_core(
         .with_log_stats(engine_core.log_stats_interval.filter(|_| !engine_core.disable_log_stats))
         .with_request_id_randomization(!engine_core.disable_request_id_randomization)
         .with_stream_interval(engine_core.stream_interval)
-        .with_admission_limits(engine_core.admission_limits);
+        .with_admission_limits(engine_core.admission_limits)
+        .with_mm_handouts(mm_handouts);
     Ok((llm, server_info))
 }
 
@@ -442,11 +451,11 @@ async fn serve(
 
     // Also check shutdown during the (potentially long) model loading, startup
     // handshake and static LoRA loading.
-    let (tls_config, state) = tokio::select! {
+    let (server_tls, state) = tokio::select! {
         result = async {
-            let Prepared { tls_config, backends } = prepare(&config, &registry, &llm).await?;
+            let Prepared { tls, backends } = prepare(&config, &registry, &llm).await?;
             let state = build_state(&config, llm, backends, mm_processor_cache).await?;
-            anyhow::Ok((tls_config, state))
+            anyhow::Ok((tls, state))
         } => result?,
         _ = shutdown.cancelled() => return Ok(()),
     };
@@ -458,9 +467,7 @@ async fn serve(
 
     info!(model, "starting vLLM server");
 
-    let listener = Listener::bind(&config.listener_mode)
-        .await
-        .context("failed to bind listener for OpenAI server")?;
+    let listener = Listener::bind("OpenAI server", &config.listener_mode).await?;
     let bind_address = listener.local_addr_display()?;
 
     // Run HTTP and gRPC concurrently under a child token of the caller's shutdown
@@ -473,17 +480,9 @@ async fn serve(
     // synchronously here so bind errors (port in use, permission denied, ...)
     // surface before serving rather than being deferred until shutdown.
     let grpc_setup = if let Some(grpc_listener_mode) = &config.grpc_listener_mode {
-        let grpc_listener = Listener::bind(grpc_listener_mode)
-            .await
-            .with_context(|| format!("failed to bind gRPC listener for {grpc_listener_mode:?}"))?;
+        let grpc_listener = Listener::bind("gRPC", grpc_listener_mode).await?;
         let addr = grpc_listener.local_addr_display()?;
-        // gRPC reuses the HTTP TLS config (same SslContext) plus ALPN h2.
-        let grpc_tls = config
-            .tls
-            .as_ref()
-            .map(tls::build_grpc_server_config)
-            .transpose()
-            .context("invalid gRPC TLS configuration")?;
+        let grpc_tls = server_tls.as_ref().and_then(|tls| tls.grpc.clone());
         let message_limit = state.api_server_options.request_body_limit_bytes.unwrap_or(usize::MAX);
         let (health_reporter, health_service) = health_reporter();
         // Control and KvEvents drive the engine-core client directly, so they
@@ -521,11 +520,8 @@ async fn serve(
         None
     };
 
-    let scheme = if tls_config.is_some() {
-        "https"
-    } else {
-        "http"
-    };
+    let http_tls = server_tls.as_ref().map(|tls| tls.http.clone());
+    let scheme = if http_tls.is_some() { "https" } else { "http" };
     let model = model.as_str();
 
     let force_shutdown = CancellationToken::new();
@@ -541,10 +537,14 @@ async fn serve(
         let shutdown = server_shutdown.clone();
         let force_shutdown = force_shutdown.clone();
         let shutdown_deadline = shutdown_deadline.clone();
-        let shutdown_timeout = config.shutdown_timeout;
+        let mut shutdown_timeout = config.shutdown_timeout;
+        let health = state.llm().subscribe_health();
 
         async move {
             shutdown.cancelled().await;
+            if !*health.borrow() {
+                shutdown_timeout = shutdown_timeout.max(UNHEALTHY_MIN_DRAIN_TIMEOUT);
+            }
             let deadline = Instant::now() + shutdown_timeout;
             let _ = shutdown_deadline.set(deadline);
 
@@ -574,7 +574,7 @@ async fn serve(
         let server_shutdown = server_shutdown.clone();
         let force_shutdown = force_shutdown.clone();
         async move {
-            let listener = match tls_config {
+            let listener = match http_tls {
                 Some(context) => MaybeTlsListener::tls(listener, context),
                 None => MaybeTlsListener::plain(listener),
             };
