@@ -899,6 +899,22 @@ def test_vit_cudagraph(model_id, vllm_runner, image_assets, video_assets):
             _check_video(vllm_model, config, video_assets)
 
 
+def _check_replay_matches_padded_forward(manager, num_tokens):
+    """The last replay equals a forward of the same padded inputs exactly."""
+    import torch
+
+    budget = manager._find_smallest_fitting_budget_given_tokens(num_tokens)
+    graph = manager.budget_graphs["default"][budget]
+    inputs = dict(graph.input_buffers)
+    # Attention reads this CPU scalar during capture, so the graph keeps the
+    # capture-time value: one sequence that fills the budget.
+    inputs["max_seqlen"] = torch.tensor(len(inputs["pixel_values"]), dtype=torch.int32)
+    expected = manager.model.encoder_cudagraph_forward(inputs, path="default")
+    torch.testing.assert_close(
+        graph.output_buffer[:num_tokens], expected[:num_tokens], rtol=0, atol=0
+    )
+
+
 def _check_eonly_encoder_outputs(worker, batches):
     """Compare real E-only replay with eager, retaining outputs across replay."""
     import torch
@@ -909,19 +925,33 @@ def _check_eonly_encoder_outputs(worker, batches):
     assert isinstance(runner, MMEncoderModelRunner)
     manager = runner.model_state.encoder_runner.cudagraph_manager
     assert manager is not None and manager.is_captured()
+    is_rocm = current_platform.is_rocm()
     retained: list[tuple[torch.Tensor, torch.Tensor]] = []
     max_error = 0.0
     stats = []
     with torch.inference_mode():
         for batch in batches:
             kwargs = {key: value.to(runner.device) for key, value in batch.items()}
+            hits = manager.get_cumulative_stats()["graph_hits"]
             actual = manager.execute(kwargs)
+            if is_rocm and manager.get_cumulative_stats()["graph_hits"] > hits:
+                _check_replay_matches_padded_forward(manager, sum(map(len, actual)))
             expected = runner.model.embed_multimodal(**kwargs)
             assert len(actual) == len(expected)
             for output, reference in zip(actual, expected):
                 assert torch.isfinite(output).all()
-                # Two BF16 ulps at unit scale, fixed before model validation.
-                torch.testing.assert_close(output, reference, rtol=0.016, atol=0.016)
+                if is_rocm:
+                    # BF16 rounding on ROCm depends on the batch layout: eager
+                    # outputs move by up to 4% when images are only reordered
+                    # or split. Bound the error norm so that wrong padding or
+                    # stale inputs still fail.
+                    error = (output.float() - reference.float()).norm()
+                    assert error < 0.1 * reference.float().norm()
+                else:
+                    # Two BF16 ulps at unit scale, fixed before model validation.
+                    torch.testing.assert_close(
+                        output, reference, rtol=0.016, atol=0.016
+                    )
                 max_error = max(max_error, (output - reference).abs().max().item())
             for output, snapshot in retained:
                 torch.testing.assert_close(output, snapshot, rtol=0, atol=0)
@@ -976,8 +1006,8 @@ def _check_deepseek_ocr2_encoder_outputs(worker, batches):
 
 @pytest.mark.core_model
 @pytest.mark.skipif(
-    not (current_platform.is_cuda() or current_platform.is_xpu()),
-    reason="Requires CUDA or XPU graphs",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires CUDA, ROCm or XPU graphs",
 )
 def test_deepseek_ocr2_encoder_cudagraph_paths(vllm_runner, monkeypatch):
     """Match eager embeddings for untiled, tiled, and local-fallback images."""
@@ -1073,7 +1103,9 @@ def _check_interns1_encoder_outputs(worker, batches):
 
 
 @pytest.mark.core_model
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm graphs"
+)
 def test_interns1_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
     """Replay equals eager on whole-tile budgets; oversized input runs eager."""
     monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
@@ -1114,8 +1146,8 @@ def test_interns1_encoder_cudagraph_matches_eager(vllm_runner, monkeypatch):
     ),
 )
 @pytest.mark.skipif(
-    not (current_platform.is_cuda() or current_platform.is_xpu()),
-    reason="Requires CUDA or XPU graphs",
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Requires CUDA, ROCm or XPU graphs",
 )
 def test_eonly_vit_cudagraph_outputs(
     model_id, vllm_runner, image_assets, video_assets, monkeypatch
@@ -1235,7 +1267,9 @@ def _check_nemotron_vl_encoder_outputs(worker, batches):
 
 
 @pytest.mark.core_model
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm graphs"
+)
 def test_nemotron_vl_eonly_cudagraph_outputs(vllm_runner, image_assets, monkeypatch):
     """Replay matches eager for one tile, mixed tilings and an over-budget batch."""
     from vllm.transformers_utils.processors.nemotron_vl import (
@@ -1425,7 +1459,9 @@ def _check_dots_ocr_replay_and_threshold(worker, grids, hits, misses):
 
 
 @pytest.mark.core_model
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm graphs"
+)
 def test_dots_ocr_vit_cudagraph_replay_and_threshold(
     vllm_runner, monkeypatch, subtests
 ):

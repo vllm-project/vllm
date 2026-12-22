@@ -17,7 +17,9 @@ PROMPT = (
 
 
 @pytest.mark.core_model
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="Requires CUDA or ROCm graphs"
+)
 @pytest.mark.parametrize("mm_encoder_attn_backend", ["FLASH_ATTN", "TRITON_ATTN"])
 def test_qwen3_asr_audio_encoder_cudagraph(vllm_runner, mm_encoder_attn_backend):
     audios = [
