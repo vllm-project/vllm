@@ -8,7 +8,6 @@ validated by this test module.
 """
 
 import asyncio
-from collections import OrderedDict
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,11 +29,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeConnector,
     MooncakeConnectorMetadata,
     MooncakeConnectorScheduler,
-    MooncakeConnectorWorker,
     MooncakeXferMetadata,
     SendBlockMeta,
     TransferRegion,
-    _grouped_block_pairs,
+    TransferRequest,
+    plan_transfer_descriptors,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_scheduler import (
     NixlPushConnectorScheduler,
@@ -57,8 +56,8 @@ from vllm.v1.request import Request
 
 from .test_mooncake_connector import (
     _allocate_kv_caches,
-    _attach_test_worker_config,
     _stub_worker_shutdown,
+    _test_plan,
     mooncake_register_worker,
     patch_worker_dependencies,
 )
@@ -405,7 +404,7 @@ def test_register_kv_caches_emits_fa_and_gdn_regions(monkeypatch):
             "model.layers.0.self_attn",
             "model.layers.1.linear_attn",
         ]
-        assert [r.kv_block_len for r in worker.registered_regions] == [
+        assert [r.page_size for r in worker.registered_regions] == [
             fa_spec.page_size_bytes,
             gdn_spec.page_size_bytes,
         ]
@@ -448,125 +447,40 @@ def test_register_kv_caches_scales_attention_len_to_kernel_block(monkeypatch):
         assert worker._physical_blocks_per_logical_kv_block == [factor, 1]
 
         # The attention layer's region is in kernel blocks; the GDN state's not.
-        assert worker.registered_regions[0].block_len == physical_page_bytes
-        assert worker.registered_regions[0].kv_block_len == physical_page_bytes
+        assert worker.registered_regions[0].block_stride == physical_page_bytes
+        assert worker.registered_regions[0].page_size == physical_page_bytes
 
         worker.shutdown()
         _stub_worker_shutdown(worker, noop_shutdown)
         connector.connector_worker = None
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "block_offsets",
     [(0,), (1, 0), (2, 1, 0, 3, 4)],
     ids=["single", "descending", "descending-prefix-ascending-tail"],
 )
-async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_offsets):
+def test_non_overlapping_physical_pages(block_offsets):
     ratio = 4
     block_size = maybe_update_block_size(16)
     kv_cache_config, kv_caches = allocate_hybrid_gdn_kv_caches(
         [block_size // ratio, block_size]
     )
-    worker = object.__new__(MooncakeConnectorWorker)
-    _attach_test_worker_config(worker, register=False)
-    _stub_worker_shutdown(worker, noop_shutdown)
-    # __new__ skips __init__, where these caches are created.
-    worker._prepared_transfer_regions = {}
-    worker._layout_by_peer = OrderedDict()
-    worker._acked_layout_peers = set()
-    worker.use_mla = False
-    worker.transfer_backend = SimpleNamespace(
-        register_regions=lambda *_: None,
-        unregister_regions=lambda *_: None,
+    with mooncake_register_worker(kv_cache_config) as (worker, _):
+        worker.register_kv_caches(kv_caches)
+    meta = worker._build_xfer_metadata({}, include_regions=True)
+    plan = worker._prepare_transfer_plan(meta)
+    addr = kv_caches["model.layers.0.self_attn"].data_ptr()
+    size = uniform_spec(kv_cache_config.kv_cache_groups[0]).page_size_bytes // ratio
+    request = TransferRequest(
+        "d", [[2 + i for i in block_offsets], []], [[5 + i for i in block_offsets], []]
     )
-    worker.is_kv_consumer = True
-    worker.tp_rank = 0
-    worker.tp_size = 1
-    worker.transfer_topo = SimpleNamespace(local_replicates_kv_cache=False)
-    worker.kv_cache_config = kv_cache_config
-    worker._layer_specs = {
-        layer_name: spec
-        for group in kv_cache_config.kv_cache_groups
-        for layer_name, spec in group.kv_cache_specs.items()
-    }
-
-    fa_spec = uniform_spec(kv_cache_config.kv_cache_groups[0])
-    physical_page_bytes = fa_spec.page_size_bytes // ratio
-    worker.register_kv_caches(kv_caches)
-    memory = kv_caches.memory
-    fa_addr = memory.address(memory.layer_spans["model.layers.0.self_attn"][0])
-
-    local_regions = [
-        region
-        for region in worker.registered_regions
-        if region.layer_name == "model.layers.0.self_attn"
-    ]
-    remote_base_addr = 0x100000
-    remote_regions = [
-        TransferRegion(
-            layer_name="model.layers.0.self_attn",
-            layer_index=0,
-            base_addr=remote_base_addr,
-            block_len=physical_page_bytes,
-            kv_block_len=physical_page_bytes,
-            group_index=0,
-        )
-    ]
-
-    local_logical_block = 2
-    remote_logical_block = 5
-    num_kernel_blocks = len(block_offsets) * ratio
-    transfer_id = "xfer-physical-attention-pages"
-    send_meta = SendBlockMeta(
-        p_req_id="p-physical-attention-pages",
-        transfer_id=transfer_id,
-        local_block_ids=[
-            [local_logical_block + offset for offset in block_offsets],
-            [],
-        ],
-        ready=asyncio.Event(),
-    )
-    xfer_meta = MooncakeXferMetadata(
-        remote_hostname="consumer-host",
-        remote_port=54321,
-        remote_tp_size=1,
-        remote_tp_rank=0,
-        req_blocks={
-            "d-physical-attention-pages": (
-                transfer_id,
-                [[remote_logical_block + offset for offset in block_offsets], []],
-            )
-        },
-        kv_caches_base_addr=[],
-        block_lens=[],
-        kv_block_lens=[],
-    )
-
-    (
-        src_ptrs,
-        dst_ptrs,
-        lengths,
-        err_reqs,
-        err_msg,
-    ) = await worker._build_transfer_params(
-        [("d-physical-attention-pages", send_meta)],
-        xfer_meta,
-        local_regions,
-        remote_regions,
-    )
-
-    assert err_reqs == []
-    assert err_msg is None
-    np.testing.assert_array_equal(
-        src_ptrs,
-        [fa_addr + local_logical_block * ratio * physical_page_bytes],
-    )
-    np.testing.assert_array_equal(
-        dst_ptrs,
-        [remote_base_addr + remote_logical_block * ratio * physical_page_bytes],
-    )
-    np.testing.assert_array_equal(lengths, [num_kernel_blocks * physical_page_bytes])
+    src, dst, sizes, errors, msg = plan_transfer_descriptors([request], plan)
+    count = len(block_offsets) * ratio
+    assert not errors and msg is None
+    assert src.tolist() == [addr + 2 * ratio * size]
+    assert dst.tolist() == [addr + 5 * ratio * size]
+    assert sizes.tolist() == [count * size]
 
     def split_contiguous_blocks(src_ids, dst_ids):
         return np.arange(len(src_ids)), np.ones(len(src_ids), dtype=np.int64)
@@ -576,40 +490,11 @@ async def test_build_transfer_params_uses_non_overlapping_physical_pages(block_o
         "mooncake_connector._contiguous_runs",
         side_effect=split_contiguous_blocks,
     ):
-        (
-            src_ptrs,
-            dst_ptrs,
-            lengths,
-            err_reqs,
-            err_msg,
-        ) = await worker._build_transfer_params(
-            [("d-physical-attention-pages", send_meta)],
-            xfer_meta,
-            local_regions,
-            remote_regions,
-        )
-
-    expected_src_ptrs = [
-        fa_addr + (local_logical_block * ratio + offset) * physical_page_bytes
-        for offset in range(num_kernel_blocks)
-    ]
-    expected_dst_ptrs = [
-        remote_base_addr + (remote_logical_block * ratio + offset) * physical_page_bytes
-        for offset in range(num_kernel_blocks)
-    ]
-    assert err_reqs == []
-    assert err_msg is None
-    np.testing.assert_array_equal(src_ptrs, expected_src_ptrs)
-    np.testing.assert_array_equal(dst_ptrs, expected_dst_ptrs)
-    np.testing.assert_array_equal(lengths, [physical_page_bytes] * num_kernel_blocks)
-    assert all(
-        next_ptr - ptr == physical_page_bytes
-        for ptr, next_ptr in zip(src_ptrs, src_ptrs[1:])
-    )
-    assert all(
-        next_ptr - ptr == physical_page_bytes
-        for ptr, next_ptr in zip(dst_ptrs, dst_ptrs[1:])
-    )
+        src, dst, sizes, errors, msg = plan_transfer_descriptors([request], plan)
+    assert not errors and msg is None
+    assert src.tolist() == [addr + (2 * ratio + i) * size for i in range(count)]
+    assert dst.tolist() == [addr + (5 * ratio + i) * size for i in range(count)]
+    assert sizes.tolist() == [size] * count
 
 
 def test_register_kv_caches_deduplicates_shared_backing_memory(monkeypatch):
@@ -651,191 +536,37 @@ def test_register_kv_caches_deduplicates_shared_backing_memory(monkeypatch):
         connector.connector_worker = None
 
 
-def test_hybrid_gdn_transfer_params_preserve_group_identity(monkeypatch):
-    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_producer",
-        block_size=maybe_update_block_size(16),
+def test_hybrid_gdn_transfer_params_preserve_group_identity():
+    layers = [
+        TransferRegion("state", 0x5000, 256, 256, 1),
+        TransferRegion("attention", 0x1000, 256, 256),
+    ]
+    request = TransferRequest(
+        "d", [[10, 11], [NULL_BLOCK_ID, 4]], [[30, 31], [NULL_BLOCK_ID, 7]]
     )
-    kv_cache_config = make_hybrid_gdn_kv_cache_config(
-        vllm_config.cache_config.block_size
+    src, dst, sizes, errors, msg = plan_transfer_descriptors(
+        [request], _test_plan(layers, layers, (1, 1), (1,))
     )
-
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        connector = MooncakeConnector(
-            vllm_config,
-            KVConnectorRole.WORKER,
-            kv_cache_config,
-        )
-        worker = connector.connector_worker
-        assert worker is not None
-
-        block_len = 0x100
-        transfer_id = "xfer-hybrid-gdn"
-
-        async def build_transfer_params():
-            send_meta = SendBlockMeta(
-                p_req_id="p-hybrid-gdn",
-                transfer_id=transfer_id,
-                local_block_ids=[
-                    [10, 11],
-                    [NULL_BLOCK_ID, 4],
-                ],
-                ready=asyncio.Event(),
-            )
-            return await worker._build_transfer_params(
-                [("d-hybrid-gdn", send_meta)],
-                xfer_meta,
-                local_regions,
-                remote_regions,
-            )
-
-        xfer_meta = MooncakeXferMetadata(
-            remote_hostname="consumer-host",
-            remote_port=54321,
-            remote_tp_size=1,
-            remote_tp_rank=0,
-            req_blocks={
-                "d-hybrid-gdn": (
-                    transfer_id,
-                    [
-                        [30, 31],
-                        [NULL_BLOCK_ID, 7],
-                    ],
-                )
-            },
-            kv_caches_base_addr=[],
-            block_lens=[],
-            kv_block_lens=[],
-        )
-
-        local_regions = [
-            TransferRegion(
-                layer_name="model.layers.1.linear_attn",
-                layer_index=1,
-                base_addr=0x5000,
-                block_len=block_len,
-                kv_block_len=block_len,
-                group_index=1,
-            ),
-            TransferRegion(
-                layer_name="model.layers.0.self_attn",
-                layer_index=0,
-                base_addr=0x1000,
-                block_len=block_len,
-                kv_block_len=block_len,
-                group_index=0,
-            ),
-        ]
-        remote_regions = [
-            TransferRegion(
-                layer_name="model.layers.1.linear_attn",
-                layer_index=1,
-                base_addr=0x6000,
-                block_len=block_len,
-                kv_block_len=block_len,
-                group_index=1,
-            ),
-            TransferRegion(
-                layer_name="model.layers.0.self_attn",
-                layer_index=0,
-                base_addr=0x2000,
-                block_len=block_len,
-                kv_block_len=block_len,
-                group_index=0,
-            ),
-        ]
-
-        src_ptrs, dst_ptrs, lengths, err_reqs, err_msg = asyncio.run(
-            build_transfer_params()
-        )
-
-        assert err_reqs == []
-        assert err_msg is None
-        np.testing.assert_array_equal(
-            src_ptrs,
-            [
-                0x5000 + 4 * block_len,
-                0x1000 + 10 * block_len,
-            ],
-        )
-        np.testing.assert_array_equal(
-            dst_ptrs,
-            [
-                0x6000 + 7 * block_len,
-                0x2000 + 30 * block_len,
-            ],
-        )
-        np.testing.assert_array_equal(lengths, [block_len, 2 * block_len])
-
-        worker.shutdown()
-        _stub_worker_shutdown(worker, noop_shutdown)
-        connector.connector_worker = None
+    assert not errors and msg is None
+    assert src.tolist() == [0x5000 + 4 * 256, 0x1000 + 10 * 256]
+    assert dst.tolist() == [0x5000 + 7 * 256, 0x1000 + 30 * 256]
+    assert sizes.tolist() == [256, 512]
 
 
 def test_logical_to_kernel_block_ids_expands_fa_not_gdn():
-    config = make_hybrid_gdn_kv_cache_config(block_size=544)
-    src, dst, error = _grouped_block_pairs(
-        [[2], [2]], [[3], [3]], config.transfer_groups, [17, 1]
+    """Each logical attention page expands independently of the recurrent state."""
+    layers = [
+        TransferRegion("attention", 0, 256, 64),
+        TransferRegion("state", 0x10000, 256, 256, 1),
+    ]
+    src, dst, sizes, errors, msg = plan_transfer_descriptors(
+        [TransferRequest("d", [[2], [2]], [[3], [3]])],
+        plan=_test_plan(layers, layers, (17, 1), (1,)),
     )
-    assert error is None
-    assert src == [list(range(34, 51)), [2]]
-    assert dst == [list(range(51, 68)), [3]]
-
-
-def test_hybrid_gdn_keeps_packed_fa_and_gdn_regions_whole(
-    monkeypatch,
-):
-    monkeypatch.setenv("VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", "5")
-    vllm_config = create_vllm_config(
-        kv_connector="MooncakeConnector",
-        kv_role="kv_producer",
-        block_size=maybe_update_block_size(16),
-    )
-    kv_cache_config = make_hybrid_gdn_kv_cache_config(
-        vllm_config.cache_config.block_size
-    )
-
-    with set_current_vllm_config(vllm_config), patch_worker_dependencies():
-        connector = MooncakeConnector(
-            vllm_config,
-            KVConnectorRole.WORKER,
-            kv_cache_config,
-        )
-        worker = connector.connector_worker
-        assert worker is not None
-
-        regions = worker._remote_regions(
-            MooncakeXferMetadata(
-                remote_hostname="peer",
-                remote_port=1,
-                remote_tp_size=1,
-                remote_tp_rank=0,
-                req_blocks={},
-                kv_caches_base_addr=[0x1000, 0x2000],
-                block_lens=[0x100, 0x100],
-                kv_block_lens=[0x40, 0x100],
-                registered_layer_names=[
-                    "model.layers.0.self_attn",
-                    "model.layers.1.linear_attn",
-                ],
-                registered_layer_indices=[0, 1],
-                registered_group_indices=[0, 1],
-            )
-        )
-
-        assert [
-            (region.group_index, region.base_addr, region.kv_block_len)
-            for region in regions
-        ] == [
-            (0, 0x1000, 0x40),
-            (1, 0x2000, 0x100),
-        ]
-
-        worker.shutdown()
-        _stub_worker_shutdown(worker, noop_shutdown)
-        connector.connector_worker = None
+    assert not errors and msg is None
+    assert src.tolist() == [i * 256 for i in range(34, 51)] + [0x10200]
+    assert dst.tolist() == [i * 256 for i in range(51, 68)] + [0x10300]
+    assert sizes.tolist() == [64] * 17 + [256]
 
 
 def _bind_mooncake_mamba_checkpoints(scheduler: MooncakeConnectorScheduler) -> None:
@@ -938,17 +669,12 @@ def test_gdn_tp_slicing(p_tp, d_tp, conv_dim):
         for p_rank in range(p_tp):
             producer, src, data = register(p_tp, p_rank)
             src.copy_(data)
-            local, remote, error = producer._prepare_transfer_regions(meta)
-            assert error is None
+            plan = producer._prepare_transfer_plan(meta)
             layout = producer._build_xfer_metadata({}, include_regions=True)
-            reads, writes, error = decoder._prepare_transfer_regions(
-                layout, is_pull=True
-            )
-            assert error is None
-            assert (reads, writes) == (remote, local)
+            assert decoder._prepare_transfer_plan(layout, is_pull=True) == plan
             send = SendBlockMeta("p", "x", [[1]], asyncio.Event())
-            sources, targets, lengths, errors, message = asyncio.run(
-                producer._build_transfer_params([("d", send)], meta, local, remote)
+            sources, targets, lengths, errors, message = producer._plan_writes(
+                [("d", send)], meta, plan
             )
             assert not errors and message is None
             for source, target, length in zip(sources, targets, lengths):

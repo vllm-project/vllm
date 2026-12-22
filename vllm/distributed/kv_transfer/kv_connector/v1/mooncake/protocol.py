@@ -12,6 +12,19 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.metadata import (
 )
 
 
+class TransferRegion(msgspec.Struct, frozen=True, array_like=True):
+    """Registered bytes of one layer in one kernel block."""
+
+    layer_name: str
+    base_addr: int
+    block_stride: int
+    page_size: int
+    group_index: int = 0
+    row_offset: int = 0
+    span_offsets: tuple[int, ...] = ()
+    views: SerializedLayerMetaTensors = msgspec.field(default_factory=dict)
+
+
 class MooncakeXferMetadata(
     msgspec.Struct,
     omit_defaults=True,  # type: ignore[call-arg]
@@ -21,25 +34,8 @@ class MooncakeXferMetadata(
     remote_tp_size: int
     remote_tp_rank: int
     req_blocks: dict[ReqId, tuple[TransferId, list[list[int]]]]
-    kv_caches_base_addr: list[int]
-    block_lens: list[int]
-    kv_block_lens: list[int]
-    registered_layer_names: list[str] = msgspec.field(default_factory=list)
-    registered_layer_indices: list[int] = msgspec.field(default_factory=list)
-    registered_group_indices: list[int] = msgspec.field(default_factory=list)
-    # Byte offset of each registered view from its block row. -1 means the
-    # peer did not send the field, so the run must not be promoted.
-    registered_row_offsets: list[int] = msgspec.field(default_factory=list)
-    # Byte views of one kernel block per layer, sent with the full layout.
-    layer_meta_tensors: dict[str, SerializedLayerMetaTensors] = msgspec.field(
-        default_factory=dict
-    )
-    # Byte offsets from the first span of a non-contiguous layer page.
-    layer_span_offsets: dict[str, tuple[int, ...]] = msgspec.field(default_factory=dict)
+    regions: list[TransferRegion]
     remote_pp_size: int = 1
-    # Whether the sending worker's KV cache is replicated across its TP ranks.
-    # Only a reader that plans the copy itself needs this.
-    producer_cache_replicated: bool = False
     # Random per register_kv_caches, so ids never repeat across restarts.
     # 0 means the peer sends the layout on every pull.
     layout_id: int = 0
@@ -95,8 +91,7 @@ class MooncakeXferResponse(
     # A pull answer: the prefiller's regions when the reader asked for them,
     # and the blocks it resolved for this wave.
     metadata: MooncakeXferMetadata | None = None
-    # The pull's layout_id once P holds that layout. D omits the layout only
-    # after seeing it, so a P that predates this field always gets it.
+    # D may omit the layout once P acknowledges its layout_id.
     layout_id: int = 0
     covered_layers: list[str] = msgspec.field(default_factory=list)
     # Producer KV checksums of ok_reqs, keyed by decode req id.

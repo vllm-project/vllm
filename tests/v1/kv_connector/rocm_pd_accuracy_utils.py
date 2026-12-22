@@ -118,9 +118,7 @@ def _proxy(connector: str, prefill, decode, bootstrap_port: int):
                 process.wait(timeout=10)
 
 
-def run_rocm_pd_accuracy(
-    connector, model, prefill_tp, decode_tp, monkeypatch, *, layout="HND"
-):
+def run_rocm_pd_accuracy(connector, model, prefill_tp, decode_tp, monkeypatch):
     """Transferred KV must feed decoding while full upstream accuracy holds."""
     # Preserve the caller's allocation instead of querying host-wide SMI indices.
     selectors = ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")
@@ -170,15 +168,14 @@ def run_rocm_pd_accuracy(
         "--moe-backend",
         "triton",
         "--attention-backend",
-        # AITER unified attention requires LBHNC with a KV connector.
-        "TRITON_ATTN" if layout == "BHLNC" else "ROCM_AITER_UNIFIED_ATTN",
+        "ROCM_AITER_UNIFIED_ATTN",
     ]
     common_env = {
         "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
         "VLLM_HOST_IP": "127.0.0.1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "VLLM_ROCM_USE_AITER": "1",
-        "VLLM_KV_CACHE_LAYOUT": layout,
+        "VLLM_KV_CACHE_LAYOUT": "HND",
     }
     with contextlib.ExitStack() as stack:
         bootstrap_port = 0

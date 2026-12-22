@@ -352,23 +352,6 @@ def pull_meta(
     )
 
 
-def region(
-    layer_name: str,
-    group_index: int,
-    base_addr: int,
-    block_len: int,
-    layer_index: int = 0,
-) -> TransferRegion:
-    return TransferRegion(
-        layer_name=layer_name,
-        layer_index=layer_index,
-        base_addr=base_addr,
-        block_len=block_len,
-        kv_block_len=block_len,
-        group_index=group_index,
-    )
-
-
 @contextlib.contextmanager
 def decoder_worker(
     kv_cache_config: KVCacheConfig | None = None,
@@ -378,7 +361,7 @@ def decoder_worker(
     )
     with patch_pull_worker_dependencies():
         worker = make_worker(vllm_config, kv_cache_config or make_kv_cache_config())
-        worker.registered_regions = [TransferRegion(LAYER, 0, 0x2000, 4096, 4096)]
+        worker.registered_regions = [TransferRegion(LAYER, 0x2000, 4096, 4096)]
         try:
             yield worker
         finally:
@@ -554,15 +537,14 @@ def test_plan_reads_addresses_producer_and_local_blocks(
 ):
     block_len = 4096
     pull_metas = {"d-req": pull_meta("d-req", "xfer", [[10, 11]], "p-engine", 1)}
-    consumer = [region(LAYER, 0, 0x2000, block_len)]
-    producer = [region(LAYER, 0, 0x1000, block_len)]
-
     with decoder_worker() as worker:
+        meta = worker._build_xfer_metadata({}, include_regions=True)
+        meta.regions = [TransferRegion(LAYER, 0x1000, block_len, block_len)]
+        plan = worker._prepare_transfer_plan(meta, is_pull=True)
         local_ptrs, remote_ptrs, lengths, err_reqs, err_msg = worker._plan_reads(
             pull_metas,
             {"d-req": ("xfer", resolved_ids)},
-            consumer,
-            producer,
+            plan,
         )
 
     assert (err_reqs, err_msg) == ([], None)

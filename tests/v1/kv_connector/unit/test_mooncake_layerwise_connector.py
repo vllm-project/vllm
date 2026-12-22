@@ -160,7 +160,10 @@ def _copy_destination_metadata(worker, destinations, requests):
     return msgspec.structs.replace(
         metadata,
         remote_engine_id="decode-engine",
-        kv_caches_base_addr=[tensor.data_ptr() for tensor in destinations],
+        regions=[
+            msgspec.structs.replace(region, base_addr=tensor.data_ptr())
+            for region, tensor in zip(metadata.regions, destinations, strict=True)
+        ],
     )
 
 
@@ -1162,13 +1165,11 @@ def test_layerwise_validates_kernel_split_on_remapped_remote_group():
         # Peer places the layer in group 1 while local places it in group 0.
         remapped_ok = msgspec.structs.replace(
             remote,
-            registered_group_indices=[1],
+            regions=[msgspec.structs.replace(remote.regions[0], group_index=1)],
             physical_blocks_per_group=[2, 1],
         )
-        local_regions, remote_regions = worker._prepare_layerwise_regions(remapped_ok)
-        assert len(local_regions) == len(remote_regions) == 1
-        assert local_regions[0].group_index == 0
-        assert remote_regions[0].group_index == 1
+        layers = worker._prepare_layerwise_regions(remapped_ok)
+        assert layers[name].remote_group == 1
 
         remapped_mismatch = msgspec.structs.replace(
             remapped_ok, physical_blocks_per_group=[1, 2]
