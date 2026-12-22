@@ -564,7 +564,6 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         marks=[pytest.mark.core_model],
         compilation_config_overrides={
             "encoder_cudagraph_token_budgets": [272],
-            "mode": 0,
             "cudagraph_mode": 2,
         },
         vllm_runner_kwargs={
@@ -584,7 +583,6 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
         max_model_len=2048,
         compilation_config_overrides={
             "encoder_cudagraph_token_budgets": [288],
-            "mode": 0,
             "cudagraph_mode": 0,
         },
         vllm_runner_kwargs={
@@ -783,6 +781,9 @@ MODEL_CONFIGS: dict[str, VitCudagraphTestConfig] = {
 
 def get_compilation_config(config: VitCudagraphTestConfig):
     return {
+        # These tests cover the encoder graphs, which torch.compile does not
+        # touch, so skip compiling the language model.
+        "mode": 0,
         "cudagraph_mm_encoder": True,
         "encoder_cudagraph_max_vision_items_per_batch": 1,
         "encoder_cudagraph_max_frames_per_batch": 16,
@@ -795,91 +796,58 @@ def get_compilation_config(config: VitCudagraphTestConfig):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("model_id", params_with_marks(MODEL_CONFIGS))
-@pytest.mark.skipif(
-    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-    reason="Skip if not cuda, rocm or xpu",
-)
-def test_vit_cudagraph_image(model_id, vllm_runner, image_assets):
-    config = MODEL_CONFIGS[model_id]
+def _check_outputs(outputs, num_prompts: int):
+    # Basic validation that we got a response
+    assert len(outputs) == num_prompts
+    output_ids, output_text = outputs[0]
 
-    if config.skip:
-        pytest.skip(f"{model_id} is marked to be skipped.")
+    # Ensure we got some output
+    assert len(output_ids) > 0
+    assert len(output_text) > 0
 
-    if "image" not in config.modalities:
-        pytest.skip(f"{model_id} does not support the image modality.")
+    # Ensure the output is a string
+    assert isinstance(output_text, str)
 
+
+def _check_image(vllm_model, config: VitCudagraphTestConfig, image_assets):
     images = [[asset.pil_image] for asset in image_assets]
-
-    with vllm_runner(
-        config.model,
-        dtype=config.dtype,
-        max_model_len=config.max_model_len,
-        max_num_seqs=config.max_num_seqs,
-        limit_mm_per_prompt={"image": 1},
-        compilation_config=get_compilation_config(config),
-        **config.vllm_runner_kwargs,
-    ) as vllm_model:
-        if config.mistral_chat_prompt:
-            assert config.image_prompt is not None
-            tokenizer = vllm_model.llm.get_tokenizer()
-            assert isinstance(tokenizer, MistralTokenizer)
-            image_prompts = [
-                tokenizer.mistral.encode_chat_completion(
-                    ChatCompletionRequest(
-                        messages=[
-                            UserMessage(
-                                content=[
-                                    ImageChunk(image=asset.pil_image),
-                                    TextChunk(text=config.image_prompt),
-                                ]
-                            ),
-                            # Dummy weights tend to repeat the last prompt token;
-                            # end on text rather than the [/INST] control token
-                            # so the output does not detokenize to "".
-                            AssistantMessage(content="The image shows", prefix=True),
-                        ]
-                    )
-                ).tokens
-                for asset in image_assets
-            ]
-        else:
-            image_prompts = IMAGE_ASSETS.prompts(
-                {
-                    "stop_sign": config.image_prompt,  # type: ignore[typeddict-item]
-                    "cherry_blossom": config.image_prompt,  # type: ignore[typeddict-item]
-                }
-            )
-        outputs = vllm_model.generate_greedy(
-            image_prompts, config.max_tokens, images=images
+    if config.mistral_chat_prompt:
+        assert config.image_prompt is not None
+        tokenizer = vllm_model.llm.get_tokenizer()
+        assert isinstance(tokenizer, MistralTokenizer)
+        image_prompts = [
+            tokenizer.mistral.encode_chat_completion(
+                ChatCompletionRequest(
+                    messages=[
+                        UserMessage(
+                            content=[
+                                ImageChunk(image=asset.pil_image),
+                                TextChunk(text=config.image_prompt),
+                            ]
+                        ),
+                        # Dummy weights tend to repeat the last prompt token;
+                        # end on text rather than the [/INST] control token
+                        # so the output does not detokenize to "".
+                        AssistantMessage(content="The image shows", prefix=True),
+                    ]
+                )
+            ).tokens
+            for asset in image_assets
+        ]
+    else:
+        image_prompts = IMAGE_ASSETS.prompts(
+            {
+                "stop_sign": config.image_prompt,  # type: ignore[typeddict-item]
+                "cherry_blossom": config.image_prompt,  # type: ignore[typeddict-item]
+            }
         )
-
-        # Basic validation that we got a response
-        assert len(outputs) == 2
-        output_ids, output_text = outputs[0]
-
-        # Ensure we got some output
-        assert len(output_ids) > 0
-        assert len(output_text) > 0
-
-        # Ensure the output is a string
-        assert isinstance(output_text, str)
+    outputs = vllm_model.generate_greedy(
+        image_prompts, config.max_tokens, images=images
+    )
+    _check_outputs(outputs, num_prompts=2)
 
 
-@pytest.mark.parametrize("model_id", params_with_marks(MODEL_CONFIGS))
-@pytest.mark.skipif(
-    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
-    reason="Skip if not cuda, rocm or xpu",
-)
-def test_vit_cudagraph_video(model_id, vllm_runner, video_assets):
-    config = MODEL_CONFIGS[model_id]
-
-    if config.skip:
-        pytest.skip(f"{model_id} is marked to be skipped.")
-
-    if "video" not in config.modalities:
-        pytest.skip(f"{model_id} does not support the video modality")
-
+def _check_video(vllm_model, config: VitCudagraphTestConfig, video_assets):
     video_prompts = VIDEO_ASSETS.prompts(
         {
             "baby_reading": config.video_prompt,  # type: ignore[typeddict-item]
@@ -898,31 +866,37 @@ def test_vit_cudagraph_video(model_id, vllm_runner, video_assets):
             sample_frames_from_video(asset.np_ndarrays, config.num_video_frames)
             for asset in video_assets
         ]
-    videos = [sampled_vids[0]]
+    outputs = vllm_model.generate_greedy(
+        video_prompts, config.max_tokens, videos=[sampled_vids[0]]
+    )
+    _check_outputs(outputs, num_prompts=1)
+
+
+@pytest.mark.parametrize("model_id", params_with_marks(MODEL_CONFIGS))
+@pytest.mark.skipif(
+    not (current_platform.is_cuda_alike() or current_platform.is_xpu()),
+    reason="Skip if not cuda, rocm or xpu",
+)
+def test_vit_cudagraph(model_id, vllm_runner, image_assets, video_assets):
+    """Run every modality the model supports through one engine."""
+    config = MODEL_CONFIGS[model_id]
+
+    if config.skip:
+        pytest.skip(f"{model_id} is marked to be skipped.")
 
     with vllm_runner(
         config.model,
         dtype=config.dtype,
         max_model_len=config.max_model_len,
         max_num_seqs=config.max_num_seqs,
-        limit_mm_per_prompt={"video": 1},
+        limit_mm_per_prompt=dict.fromkeys(config.modalities, 1),
         compilation_config=get_compilation_config(config),
         **config.vllm_runner_kwargs,
     ) as vllm_model:
-        outputs = vllm_model.generate_greedy(
-            video_prompts, config.max_tokens, videos=videos
-        )
-
-        # Basic validation that we got a response
-        assert len(outputs) == 1
-        output_ids, output_text = outputs[0]
-
-        # Ensure we got some output
-        assert len(output_ids) > 0
-        assert len(output_text) > 0
-
-        # Ensure the output is a string
-        assert isinstance(output_text, str)
+        if "image" in config.modalities:
+            _check_image(vllm_model, config, image_assets)
+        if "video" in config.modalities:
+            _check_video(vllm_model, config, video_assets)
 
 
 def _check_eonly_encoder_outputs(worker, batches):
