@@ -27,7 +27,7 @@ class ChatMessageFields(NamedTuple):
     tool_calls: list[ToolCall]
 
 
-def token_ids_for_parser(
+def maybe_strip_stop_token_id(
     request: ChatCompletionRequest,
     token_ids: list[int],
     stop_reason: int | str | None,

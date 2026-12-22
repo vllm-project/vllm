@@ -29,7 +29,7 @@ from vllm.entrypoints.generate.base.serving import (
 from vllm.entrypoints.openai.chat_completion.message_assembly import (
     assemble_chat_message_fields,
     get_echo_content,
-    token_ids_for_parser,
+    maybe_strip_stop_token_id,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionLogProb,
@@ -996,7 +996,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     output.text,
                     request,
                     enable_auto_tools=self.online_renderer.enable_auto_tools,
-                    model_output_token_ids=token_ids_for_parser(
+                    model_output_token_ids=maybe_strip_stop_token_id(
                         request, as_list(token_ids), output.stop_reason
                     ),
                 )

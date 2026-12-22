@@ -5,7 +5,7 @@ from typing import NamedTuple
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.message_assembly import (
     keeps_tool_calls,
-    token_ids_for_parser,
+    maybe_strip_stop_token_id,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.serve.utils.tool_calls_utils import (
@@ -80,7 +80,7 @@ class ChatStreamProcessor:
         elif self.parser is not None:
             delta = self.parser.parse_delta(
                 delta_text=delta_text,
-                delta_token_ids=token_ids_for_parser(
+                delta_token_ids=maybe_strip_stop_token_id(
                     self.request, delta_token_ids, stop_reason
                 ),
                 request=self.request,
