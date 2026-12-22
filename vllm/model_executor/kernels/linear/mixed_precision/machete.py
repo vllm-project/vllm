@@ -20,6 +20,8 @@ from .MPLinearKernel import MPLinearKernel, MPLinearLayerConfig
 
 
 class MacheteLinearKernel(MPLinearKernel):
+    backend = "machete"
+
     @classmethod
     def get_min_capability(cls) -> int:
         return 90

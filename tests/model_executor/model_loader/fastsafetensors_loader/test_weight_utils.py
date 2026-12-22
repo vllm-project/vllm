@@ -8,6 +8,7 @@ from datetime import timedelta
 import huggingface_hub.constants
 import pytest
 import torch
+from safetensors.torch import save_file
 
 from vllm.model_executor.model_loader import weight_utils
 from vllm.model_executor.model_loader.weight_utils import (
@@ -19,7 +20,7 @@ from vllm.platforms import current_platform
 
 
 @pytest.mark.parametrize("early_close", [False, True])
-def test_fastsafetensors_releases_distributed_group(monkeypatch, early_close):
+def test_fastsafetensors_releases_distributed_group(monkeypatch, tmp_path, early_close):
     events = []
     loaders = []
     loader_group = object()
@@ -63,7 +64,9 @@ def test_fastsafetensors_releases_distributed_group(monkeypatch, early_close):
         torch.distributed, "destroy_process_group", destroy_process_group
     )
 
-    weights = fastsafetensors_weights_iterator(["model.safetensors"], False)
+    path = str(tmp_path / "model.safetensors")
+    save_file({"weight": torch.tensor(0)}, path)
+    weights = fastsafetensors_weights_iterator([path], False)
     if early_close:
         next(weights)
         weights.close()
@@ -105,3 +108,27 @@ def test_fastsafetensors_model_loader(monkeypatch, queue_size):
             assert fastsafetensors_tensor.dtype == hf_safetensors_tensors[name].dtype
             assert fastsafetensors_tensor.shape == hf_safetensors_tensors[name].shape
             assert torch.all(fastsafetensors_tensor.eq(hf_safetensors_tensors[name]))
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(),
+    reason="fastsafetensors requires NVIDIA/AMD GPUs",
+)
+def test_fastsafetensors_large_shard_is_not_staged_whole(monkeypatch, tmp_path):
+    """A shard over the chunk size loads in pieces, even if one tensor exceeds it."""
+    monkeypatch.setattr(weight_utils, "_FASTSAFETENSORS_CHUNK_BYTES", 1 << 20)
+    expected = {f"small.{i}": torch.full((1 << 20,), i) for i in range(16)}
+    expected["large"] = torch.arange(2 << 20)
+    path = tmp_path / "model.safetensors"
+    save_file(expected, path)
+
+    torch.accelerator.reset_peak_memory_stats()
+    before = torch.accelerator.memory_allocated()
+    loaded = {
+        name: tensor.cpu()
+        for name, tensor in fastsafetensors_weights_iterator([str(path)], False)
+    }
+
+    assert torch.accelerator.max_memory_allocated() - before < path.stat().st_size
+    assert loaded.keys() == expected.keys()
+    assert all(torch.equal(loaded[name], expected[name]) for name in expected)
