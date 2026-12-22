@@ -57,7 +57,7 @@ from vllm.model_executor.models.transformers.causal import (
 )
 from vllm.model_executor.models.transformers.fusers import AttentionFuser
 from vllm.model_executor.models.transformers.fusers.attention import VLLM_ATTN_IMPL
-from vllm.model_executor.models.transformers.moe import experts_width
+from vllm.model_executor.models.transformers.moe import MoEMixin
 from vllm.model_executor.models.transformers.multimodal import MultiModalMixin
 from vllm.model_executor.models.transformers.utils import infer_dynamic_arg_dims
 from vllm.model_executor.models.utils import (
@@ -80,7 +80,6 @@ from ...conftest import HfRunner, VllmRunner
 from ...utils import create_new_process_for_each_test, multi_gpu_test, prep_prompts
 from ..registry import HF_EXAMPLE_MODELS
 from ..utils import check_embeddings_close, check_logprobs_close
-from .fusers.test_linear import GLUMLP
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -1011,28 +1010,25 @@ def test_attention_scale_rejects_unresolvable_expression():
         fuser.scale(Attention())
 
 
-@pytest.mark.parametrize(
-    ("model_type", "overrides", "width"),
-    [
-        (
-            "nemotron_h",
-            {"layers_block_type": ["full_attention", "moe"], "moe_latent_size": 32},
-            32,
-        ),
-        # Stores its weights transposed
-        ("aria_text", {}, 64),
-    ],
-    ids=["latent", "transposed"],
-)
-def test_experts_width(model_type, overrides, width):
+@pytest.mark.parametrize(("latent", "width"), [(32, 32), (None, 64)])
+def test_moe_experts_width(latent, width, monkeypatch, dist_init, default_vllm_config):
     """A latent MoE's experts are narrower than the model."""
-    model = build_model(model_type, **overrides)
-    experts = next(m for name, m in model.named_modules() if name.endswith(".experts"))
-    assert experts_width(experts, hidden_size=64) == width
+    model = build_model(
+        "nemotron_h",
+        layers_block_type=["full_attention", "moe"],
+        moe_latent_size=latent,
+        architectures=["NemotronHForCausalLM"],
+    )
+    stub = MoEMixin.__new__(MoEMixin)
+    nn.Module.__init__(stub)
+    stub.model, stub.config, stub.text_config = model, model.config, model.config
+    stub.parallel_config, stub.quant_config = ParallelConfig(), None
+    stub.hf_to_vllm_mapper = WeightsMapper()
+    stub._decoder_layers = None
+    monkeypatch.setattr(Base, "replace_modules", lambda self: None)
+    stub.replace_modules()
 
-
-def test_experts_width_of_naive_experts():
-    assert experts_width(nn.ModuleList([GLUMLP(hidden=16)]), hidden_size=64) == 16
+    assert stub.moe_layers[0].routed_experts.moe_config.hidden_dim_unpadded == width
 
 
 class _ImageOnlyMRoPEModel:

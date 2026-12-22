@@ -198,17 +198,6 @@ def _fusable_shared_expert(
     return gate.weight.shape[0] == intermediate_size * num_shared_experts
 
 
-def experts_width(experts: nn.Module, hidden_size: int) -> int:
-    """Width the `experts` run in, narrower than `hidden_size` in a latent MoE."""
-    if isinstance(experts, nn.ModuleList):
-        down_proj = getattr_iter(experts[0], ("down_proj", "w2"), None)
-        return getattr(down_proj, "out_features", hidden_size)
-    if (down_proj := getattr(experts, "down_proj", None)) is None:
-        return hidden_size
-    # In the layout the loader uses
-    return down_proj.shape[2 if getattr(experts, "is_transposed", False) else 1]
-
-
 class TransformersRoutedExperts(RoutedExperts):
     _is_mixtral_format: bool | None = None
     """Does the checkpoint use Mixtral style naming. `None` until weights are loaded."""
@@ -333,7 +322,9 @@ class MoEMixin(MixtureOfExperts, Base):
         top_k_names = CONFIG_FIELD_ALIASES["num_experts_per_token"]
         top_k = getattr_iter(text_config, top_k_names, None)
         assert top_k is not None
-        hidden_size = text_config.hidden_size
+        # None or 0 if the experts are as wide as the model
+        latent_size = getattr(text_config, "moe_latent_size", None)
+        hidden_size = latent_size or text_config.hidden_size
         intermediate_size_names = CONFIG_FIELD_ALIASES["moe_intermediate_size"]
         intermediate_size = getattr_iter(text_config, intermediate_size_names, None)
         assert intermediate_size is not None
@@ -453,7 +444,7 @@ class MoEMixin(MixtureOfExperts, Base):
                     kwargs: dict[str, Any] = dict(
                         num_experts=num_experts,
                         top_k=layer_top_k,
-                        hidden_size=experts_width(experts, hidden_size),
+                        hidden_size=hidden_size,
                         intermediate_size=maybe_per_layer(intermediate_size, layer_idx),
                         renormalize=layer_renormalize,
                         quant_config=self.quant_config,
