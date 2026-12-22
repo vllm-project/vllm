@@ -157,8 +157,9 @@ def qsa_page_indices(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return safe gather indices and a broadcast mask for invalid KV rows."""
     page = physical // page_size
-    invalid = ~valid | (page < 0) | (page >= num_pages)
-    return page.clamp(0, num_pages - 1), physical % page_size, invalid[..., None, None]
+    invalid = ~valid
+    invalid.logical_or_(page < 0).logical_or_(page >= num_pages)
+    return page.clamp_(0, num_pages - 1), physical % page_size, invalid[..., None, None]
 
 
 class DSpine2Speculator(DraftModelSpeculator):
@@ -385,9 +386,8 @@ class DSpine2Speculator(DraftModelSpeculator):
                 table, reqs, positions, block_size
             )
             # Page zero is reserved. The shared mapper also returns -1 for padding.
-            valid = (physical >= block_size) & (
-                columns[: positions.shape[1]] < counts[:, None]
-            )
+            valid = physical >= block_size
+            valid.logical_and_(columns[: positions.shape[1]] < counts[:, None])
             return self._read_qsa_rows(self._qsa_layers[lid], physical, valid)
 
         return _reader

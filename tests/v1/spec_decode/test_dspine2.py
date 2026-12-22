@@ -439,6 +439,19 @@ def test_full_vocab_weight_reconstructs_tp2_shards():
     )
 
 
+def test_qsa_page_indices_preserve_slot_and_mask_inputs():
+    from vllm.v1.worker.gpu.spec_decode.dspine.speculator import qsa_page_indices
+
+    slots = torch.tensor([[-1, 128, 255, 256, 384]])
+    valid = torch.tensor([[True, True, False, True, True]])
+    page, token, mask = qsa_page_indices(slots, valid, 3, 128)
+    assert page.tolist() == [[0, 1, 1, 2, 2]]
+    assert token.tolist() == [[127, 0, 127, 0, 0]]
+    assert mask[..., 0, 0].tolist() == [[True, False, True, False, True]]
+    assert slots.tolist() == [[-1, 128, 255, 256, 384]]
+    assert valid.tolist() == [[True, True, False, True, True]]
+
+
 def test_cuda_bf16_qsa_reader_reads_physical_rows():
     spec = object.__new__(DSpine2Speculator)
     spec.device = torch.device("cpu")
