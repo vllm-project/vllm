@@ -10,7 +10,6 @@ used for classification and routing.
 
 | Architecture              | ReadStrategy               | Task             | Head              | Example HF Models                          |
 |---------------------------|----------------------------|------------------|-------------------|--------------------------------------------|
-| `ClefFlashForJointSchema` | `ClefFlashStrategy`        | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                    |
 | `Gemma4ForCausalLM`       | `NextTokenStrategy`        | `generate`       | N/A               | `google/gemma-4-E2B-it`                    |
 | `Gemma4ForSlotDecision`   | `SlotLMStrategy`           | `generate`       | LM head (fp32)    | `baselabs/bison-1`, `baselabs/groundhog-1` |
 | `NemotronForDecision`     | `NemotronDecisionStrategy` | `generate`       | LM head           |                                            |
@@ -24,6 +23,8 @@ used for classification and routing.
 
 | Architecture                            | Inputs                                | ReadStrategy                   | Task             | Head              | Example HF Models                        |
 |-----------------------------------------|---------------------------------------|--------------------------------|------------------|-------------------|------------------------------------------|
+| `Clef2ForJointSchema`                   | T + I + V                             | `ClefFlashStrategy`            | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-2`                      |
+| `ClefFlashForJointSchema`               | T + I + V                             | `ClefFlashStrategy`            | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-flash`                  |
 | `ClefOmniForJointSchema`                | T + I + V                             | `JointSchemaStrategy`          | `token_classify` | `JointSchemaHead` | `Cloudflare/clef-omni`                   |
 | `D3ForSequenceClassification`           | T + I + V                             | `D3Strategy`                   | `classify`       | Linear (`score`)  | `vllm-sr/d3`, `vllm-sr/d3-mini`, etc.    |
 | `Gemma4ForConditionalGeneration`        | T + I<sup>+</sup> + V + A<sup>*</sup> | `NextTokenStrategy`            | `generate`       | N/A               | `google/gemma-4-E2B-it`, etc.            |
@@ -165,8 +166,17 @@ the request lists them, a `noul` labels its options `yes` and `no`, and a
 | limit | value |
 | --- | --- |
 | questions per request | 64 |
-| options per `choice` | 26 |
-| levels per `score` | 10 |
+| options per `choice` | 26 by default (model limits below) |
+| levels per `score` | 10 by default |
+
+| model | maximum choices on `/v1/systemone` |
+| --- | --- |
+| [Liquid d1-3B](#liquid-d1) | 100 |
+| [Decision 3.0](#decision-30), [Mammoth-1 and Elephant-1](#mammoth-1-and-elephant-1), [Bison-1 and Groundhog-1](#bison-1-and-groundhog-1) | 255 |
+| [NemotronForDecision](#nemotronfordecision) | 256 |
+| [Kanana-2-v-decide](#kanana-2-v-decide) | 1024 by default, configurable via `decision_max_options` |
+
+`/v1/decisions` also enforces its schema limit of 255 choices.
 
 #### Joint reads
 
@@ -203,7 +213,7 @@ The response adds a `joint` object, `null` when each question was read on its ow
 | `cache_salt` | optional [prefix-cache salt](../usage/security.md#cache-salting) applied to every question |
 | `joint` | optional boolean, default `false`; see [Joint reads](#joint-reads). DiffusionGemma only, other models return 400 |
 | `read_kwargs` | optional options of the model's read strategy, also on `/v1/decisions`. [NemotronForDecision](#attention-layout) only, other models return 400 |
-| `images`, `audio`, `videos` | optional media URLs or data URLs, for models that take them ([Clef-Flash](#clef-flash), images/video; [Clef-Omni](#clef-omni); [Decision 3.0](#decision-30), images/video; DiffusionGemma, images only, with or without `joint`; [Kanana-2-v-decide](#kanana-2-v-decide), images only; [Liquid d1](#liquid-d1), images only; multimodal `NextTokenStrategy` models such as Qwen3.5, images only) |
+| `images`, `audio`, `videos` | optional media URLs or data URLs, for models that take them ([Clef-2](#clef-2), images/video; [Clef-Flash](#clef-flash), images/video; [Clef-Omni](#clef-omni); [Decision 3.0](#decision-30), images/video; DiffusionGemma, images only, with or without `joint`; [Kanana-2-v-decide](#kanana-2-v-decide), images only; [Liquid d1](#liquid-d1), images only; multimodal `NextTokenStrategy` models such as Qwen3.5, images only) |
 
 By default, `/v1/systemone` rejects `chat_template_kwargs.chat_template` with
 HTTP 400. Start the server with `--trust-request-chat-template` to allow
@@ -319,6 +329,21 @@ examples above. `choice`, `noul` and `score` questions are supported.
   400, and video soundtracks are ignored.
 - Each request performs one pooling read. `usage.input_tokens` counts the
   prompt once, `output_tokens` is 0, and `label_mass` is 1.
+
+### Clef-2
+
+[Clef-2](https://huggingface.co/Cloudflare/clef-2) puts the same joint schema
+head on a Qwen4-35B-A3B backbone. vLLM detects the head and serves the
+checkpoint as a pooling model; requests are read as for
+[Clef-Flash](#clef-flash), including `images` and `videos`.
+
+```bash
+vllm serve Cloudflare/clef-2 --trust-remote-code --max-model-len 16384 \
+    --engram-config '{"disk_offload": true}'
+```
+
+`disk_offload` keeps the n-gram table in the checkpoint files instead of
+memory; see [Engram](../features/engram.md#disk-offload-qwen4exp).
 
 ### Clef-Omni
 
@@ -452,8 +477,10 @@ vllm serve LiquidAI/d1-3B
   or the question alone, as the prompt.
 - `images` are placed before the state and shrunk to at most 1024 x 1024
   pixels, as the reference does.
-- A `choice` whose option names are all single letters is labeled with those
-  letters.
+- On d1-3B, a `choice` takes up to 100 options. On `/v1/systemone`, if all
+  option names are single letters, those letters are their own codes.
+  Otherwise, d1-3B uses `A`–`Z` for up to 26 options and `00`–`99` for
+  27–100 options.
 - When each request carries one question over a state that changes from
   request to request, `--disable-prefix-caching` lowers latency.
 
