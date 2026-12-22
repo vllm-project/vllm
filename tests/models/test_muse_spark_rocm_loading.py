@@ -3,6 +3,7 @@
 """Checkpoint name mapping and weight loading for the ROCm Muse Spark model."""
 
 import importlib
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -207,6 +208,42 @@ def test_unquantized_loader_routes_per_expert_names_to_expert_mapping(
     assert per_expert_calls == [[name for name, _ in individual]]
 
 
+@pytest.mark.parametrize("num_physical", [4, 6])
+def test_consolidated_loader_fills_every_initial_redundant_replica(
+    num_physical: int,
+) -> None:
+    """Slots filled match EplbState.build_initial_global_physical_to_logical_map;
+    without redundant experts that is one call per expert, as before EPLB."""
+    from vllm.distributed.eplb.eplb_state import EplbState
+
+    num_logical = 4
+    calls: list[tuple[str, int, float]] = []
+
+    def weight_loader(*, param, loaded_weight, weight_name, shard_id, expert_id):
+        calls.append((shard_id, expert_id, loaded_weight.item()))
+
+    experts = MuseSparkConsolidatedRoutedExperts.__new__(
+        MuseSparkConsolidatedRoutedExperts
+    )
+    object.__setattr__(
+        experts,
+        "moe_config",
+        SimpleNamespace(num_experts=num_physical, num_logical_experts=num_logical),
+    )
+    object.__setattr__(
+        experts, "w2_weight", SimpleNamespace(weight_loader=weight_loader)
+    )
+
+    w2 = torch.arange(num_logical, dtype=torch.float32).view(num_logical, 1)
+    assert list(experts.load_weights([("w2_weight", w2)])) == ["w2_weight"]
+    placement = EplbState.build_initial_global_physical_to_logical_map(
+        num_logical, num_physical - num_logical
+    )
+    assert sorted(calls) == sorted(
+        ("w2", physical, float(logical)) for physical, logical in enumerate(placement)
+    )
+
+
 def test_router_weight_reload_refolds_and_preserves_planes(monkeypatch) -> None:
     from vllm.model_executor.layers.linear import ReplicatedLinear
     from vllm.models.muse_spark.amd.model import MuseSparkMoE
@@ -214,7 +251,12 @@ def test_router_weight_reload_refolds_and_preserves_planes(monkeypatch) -> None:
     moe = MuseSparkMoE.__new__(MuseSparkMoE)
     torch.nn.Module.__init__(moe)
     moe.router = torch.nn.Linear(4, 2, bias=False)
-    moe.router.weight_loader = ReplicatedLinear.weight_loader.__get__(moe.router)
+    monkeypatch.setattr(
+        moe.router,
+        "weight_loader",
+        ReplicatedLinear.weight_loader.__get__(moe.router),
+        raising=False,
+    )
     moe.router.weight.weight_loader = moe._load_router_weight
     moe.router_output_multiplier = 0.25
     moe._router_multiplier_folded = False
@@ -259,9 +301,14 @@ def test_aiter_kv_workspace_only_for_cache_readers(
     layer = Attention.__new__(Attention)
     torch.nn.Module.__init__(layer)
     layer.impl = AiterFlashAttentionImpl.__new__(AiterFlashAttentionImpl)
-    layer.impl.sliding_window = None
-    layer.impl.num_kv_heads = 1
+    layer.impl.sliding_window = (-1, -1)  # type: ignore[attr-defined]
+    layer.impl.num_heads = 1
+    layer.impl.num_kv_heads = 1  # type: ignore[attr-defined]
     layer.impl.head_size = 64
+    layer.impl.use_fp8_extend_query = False  # type: ignore[attr-defined]
+    layer.impl.alibi_slopes = None  # type: ignore[attr-defined]
+    layer.impl.sinks = None  # type: ignore[attr-defined]
+    layer.impl._fast_verify = False  # type: ignore[attr-defined]
     layer.kv_sharing_target_layer_name = "source" if sharing else None
     layer.kv_cache_update_bypass = bypass
     monkeypatch.setattr(
@@ -346,3 +393,29 @@ def test_online_quantization_of_bf16_checkpoints_only_targets_experts(
             amd_model._reject_online_quantized_linears(model)
     else:
         amd_model._reject_online_quantized_linears(model)
+
+
+@pytest.mark.parametrize(
+    "cdna, default_gemm",
+    [(2, False), (3, True), (4, True), (5, False)],
+    ids=["cdna2", "cdna3", "cdna4", "cdna5"],
+)
+def test_pooler_gemm_dispatch_follows_the_cdna_version(
+    monkeypatch, dist_init, cdna, default_gemm
+) -> None:
+    """Fails if the pooler or unpooler leaves the default unquantized GEMM
+    dispatch on CDNA3 and CDNA4, or leaves PyTorch linear on any other CDNA."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.platforms.rocm",
+        SimpleNamespace(get_cdna_version=lambda: cdna, on_gfx1250=lambda: False),
+    )
+    layer = amd_model._pooling_projection(16, 8, "pooler")
+    expected = (
+        UnquantizedLinearMethod
+        if default_gemm
+        else amd_model.MuseSparkTorchLinearMethod
+    )
+    assert type(layer.quant_method) is expected
