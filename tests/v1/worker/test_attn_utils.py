@@ -35,7 +35,13 @@ from vllm.config.attention import HiSparseConfig
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
 from vllm.models.kimi_k3.common.dsa_cache import SelfAddressedMLASpec
 from vllm.utils import host_memory
-from vllm.v1.attention.backend import AttentionBackend, AttentionCGSupport, MultipleOf
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionCGSupport,
+    AttentionMetadataBuilder,
+    MultipleOf,
+    subclass_attention_backend,
+)
 from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
 from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.single_type_kv_cache_manager import (
@@ -64,6 +70,7 @@ from vllm.v1.kv_cache_interface import (
     SparseCacheRole,
     compute_layout_strides,
 )
+from vllm.v1.worker.cpu import attn_utils as cpu_attn_utils
 from vllm.v1.worker.gpu import attn_utils
 from vllm.v1.worker.gpu.attn_utils import (
     FastPrefillHelper,
@@ -705,6 +712,70 @@ def test_get_kv_sharing_fast_prefill_eligible_layers(monkeypatch: pytest.MonkeyP
         cache_config=SimpleNamespace(kv_sharing_fast_prefill=False)
     )
     assert attn_utils.get_kv_sharing_fast_prefill_eligible_layers(vllm_config) == set()
+
+
+class _Builder(AttentionMetadataBuilder):
+    def __init__(self, *args):
+        super().__init__(*args)
+
+    def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
+        return common_attn_metadata
+
+
+class _FastPrefillBuilder(_Builder):
+    pass
+
+
+class _FastPrefillOverrideBackend(AttentionBackend):
+    @staticmethod
+    def get_name():
+        return "CUSTOM"
+
+    @staticmethod
+    def get_impl_cls():
+        raise NotImplementedError
+
+    @staticmethod
+    def get_builder_cls():
+        return _Builder
+
+    @classmethod
+    def get_fast_prefill_backend_cls(cls):
+        return subclass_attention_backend("Custom", cls, _FastPrefillBuilder)
+
+
+@pytest.mark.parametrize("runner_attn_utils", [attn_utils, cpu_attn_utils])
+def test_backend_overrides_fast_prefill_builder(monkeypatch, runner_attn_utils):
+    """Only the fast prefill layers get the builder their backend provides."""
+    targets = {"t0": None, "t1": None, "t2": "t1"}
+    layers = {
+        name: SimpleNamespace(
+            get_attn_backend=lambda: _FastPrefillOverrideBackend,
+            kv_sharing_target_layer_name=target,
+        )
+        for name, target in targets.items()
+    }
+    monkeypatch.setattr(
+        runner_attn_utils,
+        "get_layers_from_vllm_config",
+        lambda _config, _type, names=None: {n: layers[n] for n in names or layers},
+    )
+    vllm_config = VllmConfig()
+    vllm_config.cache_config.kv_sharing_fast_prefill = True
+    kv_cache_config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[],
+        kv_cache_groups=[new_kv_cache_group(["t0", "t1"], new_kv_cache_spec())],
+    )
+
+    (groups,), *_ = runner_attn_utils.init_attn_backend(
+        kv_cache_config, vllm_config, torch.device("cpu")
+    )
+
+    assert [(g.layer_names, type(g.metadata_builders[0])) for g in groups] == [
+        (["t0", "t1"], _Builder),
+        (["t2"], _FastPrefillBuilder),
+    ]
 
 
 def test_fast_prefill_skips_lora_batches():
