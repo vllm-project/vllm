@@ -162,15 +162,12 @@ def test_attaches_request_tools_to_existing_system_message():
     assert prompt.count("## Tools") == 1
 
 
-def test_synthetic_system_only_when_no_system_message():
-    """Without a system message, request tools still get a synthetic leading
-    system entry."""
-    messages = [{"role": "user", "content": "What is the weather in Tokyo?"}]
-
+@pytest.mark.parametrize("messages", [[], [{"role": "user", "content": "Hi"}]])
+def test_request_tools_without_a_system_message(messages):
     prompt = render(messages, tools=_request_tools(), thinking=False)
 
     expected = _encode_reference(
-        [{"role": "system", "tools": _request_tools()}, messages[0]]
+        [{"role": "system", "tools": _request_tools()}, *messages]
     )
     assert prompt == expected
     assert prompt.startswith("<｜begin▁of▁sentence｜>\n\n## Tools")
@@ -206,11 +203,24 @@ def test_request_tools_override_system_message_tools():
     assert "message_level_tool" not in prompt
 
 
-def test_attaches_request_tools_to_first_system_message_only():
-    """Only the first system message, at any index, gets the request tools."""
+@pytest.mark.parametrize("thinking", [False, True])
+def test_later_system_message_preserves_request_tools_prefix(thinking):
+    user = {"role": "user", "content": "Hi"}
+    note = {"role": "system", "content": "NOTE"}
+    tools = _request_tools()
+
+    prefix = render([user], tools=tools, thinking=thinking)
+    prompt = render([user, note], tools=tools, thinking=thinking)
+
+    assert prompt.startswith(prefix)
+    assert prompt.count("## Tools") == 1
+    assert "NOTE" in prompt
+
+
+def test_attaches_request_tools_to_leading_system_message_only():
     messages = [
-        {"role": "user", "content": "Hi"},
         {"role": "system", "content": "First system."},
+        {"role": "user", "content": "Hi"},
         {"role": "system", "content": "Second system."},
         {"role": "user", "content": "What is the weather in Tokyo?"},
     ]
@@ -218,12 +228,7 @@ def test_attaches_request_tools_to_first_system_message_only():
     prompt = render(messages, tools=_request_tools(), thinking=False)
 
     expected = _encode_reference(
-        [
-            messages[0],
-            {**messages[1], "tools": _request_tools()},
-            messages[2],
-            messages[3],
-        ]
+        [{**messages[0], "tools": _request_tools()}, *messages[1:]]
     )
     assert prompt == expected
     assert "First system.\n\n## Tools" in prompt
