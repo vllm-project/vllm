@@ -11,6 +11,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.qwen4_dspine2 import (
     Qwen4DSpine2DraftModel,
+    _DraftWeights,
     _gdn_conv,
     _sublayer_conv,
 )
@@ -47,6 +48,20 @@ def test_sublayer_conv_respects_proposal_boundaries(side):
     expected[:, 1:] += (previous[:, 1:] + base[side, 1]) * x[:, :-1]
     actual = _sublayer_conv(x, projection, base.float(), side)
     torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
+
+
+def test_shared_draft_weights_and_checkpoint_errors():
+    model = object.__new__(Qwen4DSpine2DraftModel)
+    weight = torch.ones(1)
+    with pytest.raises(ValueError, match="Duplicate.*norm.weight"):
+        model.load_weights([("norm.weight", weight), ("model.norm.weight", weight)])
+    weights = _DraftWeights({"norm.weight": weight}, torch.device("cpu"))
+    with pytest.raises(ValueError, match="Unexpected.*norm.weight"):
+        weights.check_complete()
+    with pytest.raises(ValueError, match="Missing.*bridge.pfx_q"):
+        weights["bridge.pfx_q.weight"]
+    assert weights["norm.weight"] is weights["norm.weight"]
+    weights.check_complete()
 
 
 def test_gdn_conv_masks_uncommitted_history():

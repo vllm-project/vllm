@@ -13,6 +13,7 @@ from torch import nn
 
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.model_executor.layers.rotary_embedding.common import ApplyRotaryEmb
 from vllm.model_executor.models.qwen3_dflash2 import _grouped_conv
 from vllm.v1.worker.gpu.spec_decode.dspine.config import (
     DSpine2SpeculatorConfig,
@@ -28,28 +29,6 @@ def _rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
 def _swiglu(gu: torch.Tensor, d_ff: int) -> torch.Tensor:
     gate, up = gu.float().split(d_ff, dim=-1)
     return (F.silu(gate) * up).to(gu.dtype)
-
-
-def _apply_rope(
-    x: torch.Tensor, positions: torch.Tensor, inv_freq: torch.Tensor
-) -> torch.Tensor:
-    """Apply the checkpoint's 64-dim NeoX-style rotation to the first 64 dims."""
-    xf = x.float()
-    out = xf.clone()
-    rope_dim = int(inv_freq.numel() * 2)
-    if rope_dim == 0:
-        return out
-    angles = positions.float().unsqueeze(-1) * inv_freq.float()
-    cos = torch.cos(angles)
-    sin = torch.sin(angles)
-    while cos.ndim < xf.ndim:
-        cos = cos.unsqueeze(-2)
-        sin = sin.unsqueeze(-2)
-    x1 = xf[..., : rope_dim // 2]
-    x2 = xf[..., rope_dim // 2 : rope_dim]
-    out[..., : rope_dim // 2] = x1 * cos - x2 * sin
-    out[..., rope_dim // 2 : rope_dim] = x2 * cos + x1 * sin
-    return out.to(x.dtype)
 
 
 def _sublayer_conv(
@@ -83,135 +62,25 @@ def _normalize_head(x: torch.Tensor) -> torch.Tensor:
     return x * torch.rsqrt(x.square().sum(dim=-1, keepdim=True) + 1e-6)
 
 
-def _expected_weight_keys() -> set[str]:
-    keys: set[str] = {
-        "aux_fusion.down.weight",
-        "aux_fusion.up.weight",
-        "context_norm.weight",
-        "context_proj.weight",
-        "layer_fusion_weights",
-        "mtp_slot0.eh_proj.weight",
-        "mtp_slot0.enorm.weight",
-        "mtp_slot0.gate",
-        "mtp_slot0.hnorm.weight",
-        "norm.weight",
-        "slot_init.down.weight",
-        "slot_init.enorm.weight",
-        "slot_init.hnorm.weight",
-        "slot_init.slot_embed",
-        "slot_init.up",
-        "bridge.adj_v.weight",
-        "bridge.centroids_raw",
-        "bridge.centroids_unit",
-        "bridge.cluster_is_novel",
-        "bridge.cluster_token_ids",
-        "bridge.cluster_valid_mask",
-        "bridge.core_ids",
-        "bridge.gate_biases",
-        "bridge.gate_e.weight",
-        "bridge.gate_q.weight",
-        "bridge.innov_down.weight",
-        "bridge.innov_norm.weight",
-        "bridge.innov_up.weight",
-        "bridge.pfx_k.weight",
-        "bridge.pfx_q.weight",
-        "bridge.pfx_v.weight",
-        "bridge.raw_inv_temp",
-        "bridge.read_res_scales",
-        "bridge.rec_gate_biases",
-        "bridge.spine_norm.weight",
-        "bridge.steer_scales",
-        "bridge.write_scales",
-    }
-    for i in range(5):
-        keys.add(f"aux_fusion.norms.{i}.weight")
-    for i in range(4):
-        for prefix in (
-            "bridge.cluster_routers",
-            "bridge.ctx_mods",
-            "bridge.emb_norms",
-            "bridge.read_down",
-            "bridge.read_gate",
-            "bridge.read_norms",
-            "bridge.read_up",
-            "bridge.state_norms",
-            "bridge.steer_e_projs",
-            "bridge.steer_out_projs",
-            "bridge.write_projs",
-        ):
-            keys.add(f"{prefix}.{i}.weight")
-    for i in range(5):
-        p = f"layers.{i}"
-        keys.update(
-            {
-                f"{p}.attn_conv.base_kernel",
-                f"{p}.attn_conv.kernel_projection.weight",
-                f"{p}.ctx_inject_gate",
-                f"{p}.ctx_inject_proj.weight",
-                f"{p}.input_layernorm.weight",
-                f"{p}.mlp.down_proj.weight",
-                f"{p}.mlp.gate_proj.weight",
-                f"{p}.mlp.up_proj.weight",
-                f"{p}.mlp_conv.base_kernel",
-                f"{p}.mlp_conv.kernel_projection.weight",
-                f"{p}.post_attention_layernorm.weight",
-                f"{p}.qsa_reader.k_norm.weight",
-                f"{p}.qsa_reader.k_proj.weight",
-                f"{p}.qsa_reader.o_adapt_down.weight",
-                f"{p}.qsa_reader.o_adapt_up.weight",
-                f"{p}.qsa_reader.o_proj.weight",
-                f"{p}.qsa_reader.q_norm.weight",
-                f"{p}.qsa_reader.q_proj.weight",
-                f"{p}.qsa_reader.q_scale",
-                f"{p}.qsa_reader.sink_logits",
-                f"{p}.qsa_reader.v_proj.weight",
-            }
-        )
-    for i, mode in enumerate(DSpine2SpeculatorConfig.gdn_modes):
-        if mode == "none":
-            continue
-        p = f"layers.{i}"
-        keys.update(
-            {
-                f"{p}.clsm_gate.base_scale",
-                f"{p}.clsm_gate.gate_up.weight",
-                f"{p}.clsm_gate.h_down.weight",
-                f"{p}.clsm_gate.s_down.bias",
-                f"{p}.clsm_gate.s_down.weight",
-                f"{p}.gdn_reader.conv_q_weight",
-                f"{p}.gdn_reader.in_proj_z.weight",
-                f"{p}.gdn_reader.norm.weight",
-                f"{p}.gdn_reader.out_proj.weight",
-                f"{p}.gdn_reader.q_proj.weight",
-            }
-        )
-        if mode != "readonly":
-            keys.update(
-                {
-                    f"{p}.gdn_reader.A_log",
-                    f"{p}.gdn_reader.conv_kv_weight",
-                    f"{p}.gdn_reader.dt_bias",
-                    f"{p}.gdn_reader.in_proj_a.weight",
-                    f"{p}.gdn_reader.in_proj_b.weight",
-                    f"{p}.gdn_reader.kv_proj.weight",
-                }
+class _DraftWeights(dict[str, torch.Tensor]):
+    """Use the packing code as the checkpoint schema, including shared weights."""
+
+    def __init__(self, weights: dict[str, torch.Tensor], device: torch.device):
+        super().__init__()
+        self.pending = weights.copy()
+        self.device = device
+
+    def __missing__(self, name: str) -> torch.Tensor:
+        if name not in self.pending:
+            raise ValueError(f"Missing DSpine2 checkpoint weight: {name}")
+        self[name] = self.pending.pop(name).to(self.device)
+        return self[name]
+
+    def check_complete(self) -> None:
+        if self.pending:
+            raise ValueError(
+                f"Unexpected DSpine2 checkpoint weights: {sorted(self.pending)}"
             )
-    keys.update(
-        {
-            "tail_corrector.down_proj.weight",
-            "tail_corrector.embed_norm.weight",
-            "tail_corrector.gate_proj.weight",
-            "tail_corrector.h_norm.weight",
-            "tail_corrector.lm_norm.weight",
-            "tail_corrector.pfx_k.weight",
-            "tail_corrector.pfx_norm.weight",
-            "tail_corrector.pfx_o.weight",
-            "tail_corrector.pfx_q.weight",
-            "tail_corrector.pfx_v.weight",
-            "tail_corrector.up_proj.weight",
-        }
-    )
-    return keys
 
 
 class Qwen4DSpine2DraftModel(nn.Module):
@@ -235,7 +104,6 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self.rope_theta = float(getattr(self.hf_config, "rope_theta", 10_000_000.0))
         self._raw_state: dict[str, torch.Tensor] = {}
         self._packed = False
-        self._expected_keys = _expected_weight_keys()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded: set[str] = set()
@@ -246,13 +114,6 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 raise ValueError(f"Duplicate DSpine2 checkpoint weight: {clean}")
             raw[clean] = tensor.detach()
             loaded.add(name)
-        unknown = sorted(raw.keys() - self._expected_keys)
-        missing = sorted(self._expected_keys - raw.keys())
-        if unknown or missing:
-            raise ValueError(
-                "DSpine2 checkpoint key mismatch: "
-                f"missing={missing}, unexpected={unknown}"
-            )
         self._raw_state = raw
         return loaded
 
@@ -313,21 +174,15 @@ class Qwen4DSpine2DraftModel(nn.Module):
                 "DSpine2 requires TP size to divide 16 QSA/GDN K heads and "
                 f"32 GDN V heads, got {tp_size}."
             )
-        if embed_weight.shape != (self.vocab_size, self.hidden_size):
-            raise ValueError(
-                "Target embedding weight must be "
-                f"[{self.vocab_size}, {self.hidden_size}], got "
-                f"{tuple(embed_weight.shape)}."
-            )
-        if lm_head_weight.shape != (self.vocab_size, self.hidden_size):
-            raise ValueError(
-                "Target lm_head weight must be "
-                f"[{self.vocab_size}, {self.hidden_size}], got "
-                f"{tuple(lm_head_weight.shape)}."
-            )
+        expected = (self.vocab_size, self.hidden_size)
+        for name, weight in (("embedding", embed_weight), ("lm_head", lm_head_weight)):
+            if weight.shape != expected:
+                raise ValueError(
+                    f"Target {name} expected {expected}, got {tuple(weight.shape)}."
+                )
         if not self._raw_state:
             raise RuntimeError("DSpine2 draft weights were not loaded.")
-        raw = {k: v.to(device) for k, v in self._raw_state.items()}
+        raw = _DraftWeights(self._raw_state, device)
         self._validate_codebook(raw)
 
         def bf16(name: str) -> torch.Tensor:
@@ -597,6 +452,7 @@ class Qwen4DSpine2DraftModel(nn.Module):
         self.tail_pfx_o_w = bf16("tail_corrector.pfx_o.weight")
         self.tail_alibi = alibi(16)
 
+        raw.check_complete()
         self._raw_state.clear()
         self._packed = True
 
@@ -640,8 +496,13 @@ class Qwen4DSpine2DraftModel(nn.Module):
         positions = (
             anc_pos[:, None] + torch.arange(bsz, device=anc_pos.device)
         ).reshape(n_rows)
-        q_norm = _apply_rope(q_norm, positions, self.rope_inv_freq)
-        k_norm = _apply_rope(k_norm, positions, self.rope_inv_freq)
+        # QSA rotates only the first 64 channels of each 256-wide head.
+        angles = positions.float()[:, None] * self.rope_inv_freq
+        cos, sin = angles.cos(), angles.sin()
+        for states in (q_norm, k_norm):
+            states[..., :64] = ApplyRotaryEmb.forward_static(
+                states[..., :64], cos, sin, enable_fp32_compute=True
+            )
         q = (q_norm.float() * lp["qsa_q_scale_1p"][None]).to(torch.bfloat16)
         q = q.reshape(c, bsz, n_qh, 256)
         k_blk = k_norm.reshape(c, bsz, n_kvh, 256)
@@ -851,60 +712,42 @@ class Qwen4DSpine2DraftModel(nn.Module):
             _rmsnorm(h, hv["state_norm_w"], self.eps), hv["w_hn_all"]
         ).view(c, bsz, -1)
 
-        q_p = hn_all[..., :512].float()
-        gq_p = hn_all[..., 512:1024].float()
-        cx = hn_all[..., 1024:1536].float()
-        k_p = en_all[..., :512].float()
-        v_p = en_all[..., 512:1024].float()
-        adj_v = en_all[..., 1024:1536].float()
-        ge_p = en_all[..., 1536:2048].float()
-        e_lat = en_all[..., 2048:2560].to(torch.bfloat16)
+        q, gate_q, context = hn_all.float().chunk(3, dim=-1)
+        k, v, adjacent, gate_e, steer = en_all.chunk(5, dim=-1)
+        q = q.view(c, bsz, 8, 64)
+        k = k.float().view_as(q)
+        v = v.float().view_as(q)
 
-        gate_bias = hv["gate_bias"]
-        rec_g = torch.sigmoid(hv["rec_bias"]) if hop > 0 else None
-        u_next = torch.empty((c, bsz, 512), device=h.device, dtype=torch.float32)
-        u_mod = torch.empty((c, bsz, 512), device=h.device, dtype=torch.bfloat16)
-        steer_in = torch.empty((c, bsz, 1024), device=h.device, dtype=torch.bfloat16)
-
-        for i in range(bsz):
-            qi = q_p[:, i].view(c, 8, 64)
-            agg = torch.zeros((c, 8, 64), device=h.device, dtype=torch.float32)
-            m = torch.full((c, 8), -1.0e30, device=h.device, dtype=torch.float32)
-            denom = torch.zeros((c, 8), device=h.device, dtype=torch.float32)
-            for j in range(i + 1):
-                kj = k_p[:, j].view(c, 8, 64)
-                vj = v_p[:, j].view(c, 8, 64)
-                sc = (qi * kj).sum(dim=-1) * 0.125 + self.qsp_alibi[:, i, j][None]
-                m_new = torch.maximum(m, sc)
-                a0 = torch.exp(m - m_new)
-                pj = torch.exp(sc - m_new)
-                agg = agg * a0[..., None] + pj[..., None] * vj
-                denom = denom * a0 + pj
-                m = m_new
-            agg = agg / denom[..., None]
-            gate = torch.sigmoid(gq_p[:, i] + ge_p[:, i] + gate_bias)
-            msg = gate * (agg.reshape(c, 512) + adj_v[:, i])
-            if hop > 0:
-                assert rec_g is not None and u_prev is not None
-                ui = rec_g[None] * u_prev[:, i] + msg
-            else:
-                ui = msg
-            u_next[:, i] = ui
-            ctx_m = torch.tanh(cx[:, i])
-            u_mod[:, i] = (ui * (1.0 + ctx_m)).to(torch.bfloat16)
-            steer_in[:, i, :512] = e_lat[:, i]
-            steer_in[:, i, 512:] = ui.to(torch.bfloat16)
-
-        wproj = F.linear(u_mod.reshape(c * bsz, 512), hv["write_proj"]).view(
-            c, bsz, hidden
-        )
+        # Keep Tencent's online softmax order, batching all queries that
+        # can see each successive key. No future key enters the accumulator.
+        agg = torch.zeros_like(q)
+        maximum = q.new_full((c, bsz, 8), -1.0e30)
+        denom = torch.zeros_like(maximum)
+        for j in range(bsz):
+            score = (q[:, j:] * k[:, j : j + 1]).sum(-1) * 0.125
+            score += self.qsp_alibi[:, j:, j].T
+            prev = maximum[:, j:]
+            new = torch.maximum(prev, score)
+            scale, prob = (prev - new).exp(), (score - new).exp()
+            agg[:, j:] = (
+                agg[:, j:] * scale[..., None] + prob[..., None] * v[:, j : j + 1]
+            )
+            denom[:, j:] = denom[:, j:] * scale + prob
+            maximum[:, j:] = new
+        prefix = (agg / denom[..., None]).flatten(-2)
+        gate = torch.sigmoid(gate_q + gate_e.float() + hv["gate_bias"])
+        u_next = gate * (prefix + adjacent.float())
+        if hop > 0:
+            assert u_prev is not None
+            u_next = hv["rec_bias"].sigmoid() * u_prev + u_next
+        u_mod = (u_next * (1.0 + context.tanh())).bfloat16()
+        steer_in = torch.cat((steer, u_next.bfloat16()), dim=-1)
+        wproj = F.linear(u_mod, hv["write_proj"])
         rms = torch.sqrt(
             h.float().square().mean(dim=-1, keepdim=True).clamp_min(1.0e-30)
         )
         h_wb = (h.float() + rms * hv["write_scale"] * wproj.float()).to(torch.bfloat16)
-        q_steer = F.linear(steer_in.reshape(c * bsz, 1024), hv["steer_out"]).view(
-            c, bsz, hidden
-        )
+        q_steer = F.linear(steer_in, hv["steer_out"])
         return h_wb, e_in, u_next, q_steer
 
     @torch.no_grad()
@@ -982,14 +825,11 @@ class Qwen4DSpine2DraftModel(nn.Module):
             (raw_e_a + mtp_delta).to(torch.bfloat16),
             raw_e_a,
         )
-        for s in range(1, bsz):
-            slot_emb = self.si_embed[s - 1][None]
-            td = tail_delta[:, s - 1]
-            h[:, s] = torch.where(
-                valid_prev[:, None],
-                (anc_rms[:, None] * (slot_emb.float() + td.float())).to(torch.bfloat16),
-                (anc_rms[:, None] * slot_emb.float()).to(torch.bfloat16),
-            )
+        slot_emb = self.si_embed.float()
+        slots = torch.where(
+            valid_prev[:, None, None], slot_emb + tail_delta.float(), slot_emb
+        )
+        h[:, 1:] = anc_rms[:, None, None] * slots
         h = torch.where(
             valid_prev[:, None, None],
             (h + all_ctx_deltas[0][:, None, :]).to(torch.bfloat16),
