@@ -12,7 +12,7 @@ from torch import nn
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import envs
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.quantization import user_activation_override
 from vllm.distributed.communication_op import (
     tensor_model_parallel_all_gather,
@@ -626,8 +626,19 @@ class ErgoMoE(nn.Module, WeightReloadValidator):
         if router_logits is None:
             r = akr.route(x)
             if r is not None:
-                # amd_kernels route `moe_router` (moe.expert_routing)
-                return r.codes, r.scales, r.topk_weights, r.topk_ids
+                # amd_kernels route `moe_router` (moe.expert_routing), which
+                # takes no padding mask. Only piecewise (prefill) graphs mask;
+                # FULL graphs route their padding rows and save the op.
+                topk_ids = r.topk_ids
+                if (
+                    is_forward_context_available()
+                    and get_forward_context().cudagraph_runtime_mode
+                    == CUDAGraphMode.PIECEWISE
+                ):
+                    is_padding = get_moe_padding_mask(x.shape[0])
+                    if is_padding is not None:
+                        topk_ids = topk_ids.masked_fill(is_padding.unsqueeze(1), -1)
+                return r.codes, r.scales, r.topk_weights, topk_ids
             router_logits, _ = self.gate(x)
         router = self.experts.router
         topk_weights, topk_ids = router.select_experts(
