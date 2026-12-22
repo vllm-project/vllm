@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import ClassVar, Protocol
 
@@ -37,7 +37,8 @@ class StoreJobSink(Protocol):
 
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        keys: Sequence[OffloadKey],
+        positions: Sequence[int],
         req_context: ReqContext,
         *,
         drain: bool = False,
@@ -46,6 +47,7 @@ class StoreJobSink(Protocol):
 
         Args:
             keys: the chunks to store.
+            positions: each key's end-token position.
             req_context: per-request context.
             drain: whether this offer continues a finished request's tail.
 
@@ -81,14 +83,14 @@ class StoreJobSink(Protocol):
     def add_job(
         self,
         req_id: ReqId,
-        keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         src_spec: GPULoadStoreSpec,
         dst_spec: LoadStoreSpec,
         *,
         fenced_block_ids: list[int] | None = None,
         deferred_fence_block_ids: list[int] | None = None,
     ) -> None:
-        """Make a store job, and let the scheduler track it."""
+        """Track the accepted keys and their positions in transfer order."""
         ...
 
 

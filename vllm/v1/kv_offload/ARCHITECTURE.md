@@ -73,7 +73,8 @@ Native offload core
 4. **Ownership.** `RequestOffloadState` is the adapter scheduler's per-request
    record. `ReqContext` is the frozen manager-facing context the adapter builds
    for each call: token counts (fixed once the request finishes), transfer
-   params, hints, the session id, the tier filter, and key positions.
+   params, hints, the session id, the tier filter, and key positions. Calls
+   that insert or rank chunks also take each key's position with the keys.
    `RequestOffloadingContext` is the manager's `on_new_request` return: the
    offload policy it applies to that request, not stored state. Managers and
    tiers key their own per-request state by `req_id`.

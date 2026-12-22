@@ -55,6 +55,7 @@ class _RecordingCPUManager(CPUOffloadingManager):
     def __init__(self, num_chunks: int):
         super().__init__(num_chunks=num_chunks)
         self.seen_store_triggers: list[StoreTrigger] = []
+        self.store_positions: list[int] = []
 
     def _get_load_store_spec(self, keys, chunks):
         return MockLoadStoreSpec(list(keys))
@@ -62,13 +63,18 @@ class _RecordingCPUManager(CPUOffloadingManager):
     def prepare_store(
         self,
         keys,
+        positions,
         req_context,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
     ):
         self.seen_store_triggers.append(trigger)
-        return super().prepare_store(keys, req_context, trigger=trigger, drain=drain)
+        assert positions is not None
+        self.store_positions.extend(positions)
+        return super().prepare_store(
+            keys, positions, req_context, trigger=trigger, drain=drain
+        )
 
 
 def _attach_cpu_manager(
@@ -197,6 +203,7 @@ def test_on_preemption_store_trigger_spill_reload_and_prefix_reuse(
         expected_stored=(0, 1, 2, 3, 4, 5),
     )
     assert cpu_manager.seen_store_triggers == [StoreTrigger.ON_PREEMPTION]
+    assert cpu_manager.store_positions == [8, 16, 24]
 
     # Step 3: restore GPU blocks and clear GPU prefix cache -> preempted req
     # reloads all 3 chunks (prompt + decode) from CPU and finishes.
@@ -958,25 +965,40 @@ def test_preemption_split_preserves_non_sequential_cpu_slots(request_runner):
     # LRU evicts non-sequential CPU chunk IDs for [k1, k2, k3].
     dummy_key = OffloadKey(b"dummy" + (0).to_bytes(4, "big"))
     dummy_ctx = req1_status.make_req_context()
+    seed_positions = [4, 4]
     seed_out = manager.prepare_store(
-        [dummy_key, req1_keys[0]], dummy_ctx, trigger=StoreTrigger.ON_PREEMPTION
+        [dummy_key, req1_keys[0]],
+        seed_positions,
+        dummy_ctx,
+        trigger=StoreTrigger.ON_PREEMPTION,
     )
     assert seed_out is not None
     manager.complete_store(
-        seed_out.keys_to_store, dummy_ctx, trigger=StoreTrigger.ON_PREEMPTION
+        seed_out.keys_to_store,
+        seed_positions,
+        dummy_ctx,
+        trigger=StoreTrigger.ON_PREEMPTION,
     )
     fill_keys = [
         OffloadKey(f"fill{i}".encode() + (0).to_bytes(4, "big")) for i in range(6)
     ]
+    fill_positions = [(i + 1) * 4 for i in range(6)]
     fill_out = manager.prepare_store(
-        fill_keys, dummy_ctx, trigger=StoreTrigger.ON_PREEMPTION
+        fill_keys,
+        fill_positions,
+        dummy_ctx,
+        trigger=StoreTrigger.ON_PREEMPTION,
     )
     assert fill_out is not None
     manager.complete_store(
-        fill_out.keys_to_store, dummy_ctx, trigger=StoreTrigger.ON_PREEMPTION
+        fill_out.keys_to_store,
+        fill_positions,
+        dummy_ctx,
+        trigger=StoreTrigger.ON_PREEMPTION,
     )
     pinned_keys = [fill_keys[1], fill_keys[2], fill_keys[4]]
-    manager.prepare_load(pinned_keys, dummy_ctx)
+    pinned_positions = [fill_positions[1], fill_positions[2], fill_positions[4]]
+    manager.prepare_load(pinned_keys, pinned_positions, dummy_ctx)
 
     out2 = sched.schedule()
     assert out2.preempted_req_ids == {"req1"}
@@ -999,7 +1021,8 @@ def test_preemption_split_preserves_non_sequential_cpu_slots(request_runner):
     # Complete both jobs and verify manager.prepare_load maps each key back to
     # the exact non-sequential CPU chunk ID its split store job wrote to.
     _complete_step(sched, out2, token_id=11, completed_jobs={urgent_id: 1, bg_id: 1})
-    load_spec = manager.prepare_load(req1_keys, dummy_ctx)
+    req1_positions = [(i + 1) * 4 for i in range(len(req1_keys))]
+    load_spec = manager.prepare_load(req1_keys, req1_positions, dummy_ctx)
     assert isinstance(load_spec, CPULoadStoreSpec)
     placed = load_spec.chunk_ids[1:].tolist()
     assert placed != list(range(placed[0], placed[0] + len(placed)))
@@ -1048,14 +1071,21 @@ def test_preemption_split_interleaved_chunks(request_runner):
     req_status = conn._req_status["req0"]
     blocks = list(req_status.group_states[0].block_ids[:5])
     keys = list(req_status.group_states[0].offload_keys[:5])
+    offered_positions = [(i + 1) * 4 for i in range(len(keys))]
 
-    emitted: list[tuple[list[int], list[int]]] = []
+    emitted: list[tuple[list[tuple[OffloadKey, int]], list[int], list[int]]] = []
 
     class _RecordingSink:
-        def add_job(self, req_id, job_keys, src_spec, dst_spec, **_):
+        def add_job(self, req_id, positions, src_spec, dst_spec, **_):
             assert isinstance(src_spec, GPULoadStoreSpec)
             assert isinstance(dst_spec, CPULoadStoreSpec)
-            emitted.append((src_spec.block_ids.tolist(), dst_spec.chunk_ids.tolist()))
+            emitted.append(
+                (
+                    list(positions.items()),
+                    src_spec.block_ids.tolist(),
+                    dst_spec.chunk_ids.tolist(),
+                )
+            )
 
     # Offered [k0..k4] with k0 already resident -> accepted [k1..k4] at CPU
     # slots [7, 2, 9, 4]; blocks[2], blocks[4] are urgent (accepted idx 1, 3).
@@ -1069,14 +1099,15 @@ def test_preemption_split_interleaved_chunks(request_runner):
         conn._events_tracker,
         req_status,
         keys,
+        offered_positions,
         [KeyChunk(0, i) for i in range(len(keys))],
         store_output,
         _RecordingSink(),  # type: ignore[arg-type]
         write_candidate_block_ids={blocks[2], blocks[4]},
     )
     assert emitted == [
-        ([blocks[2], blocks[4]], [2, 4]),
-        ([blocks[1], blocks[3]], [7, 9]),
+        ([(keys[2], 12), (keys[4], 20)], [blocks[2], blocks[4]], [2, 4]),
+        ([(keys[1], 8), (keys[3], 16)], [blocks[1], blocks[3]], [7, 9]),
     ]
 
 
@@ -1093,6 +1124,10 @@ def test_preemption_split_partial_failure_cleans_up_fences(request_runner):
     keys = list(req_status.group_states[0].offload_keys[:4])
     assert len(keys) == 4
     req1_ctx = req_status.make_req_context()
+    assert conn._job_statuses[urgent_id].keys == (keys[3],)
+    assert conn._job_statuses[urgent_id].positions == (16,)
+    assert conn._job_statuses[bg_id].keys == tuple(keys[:3])
+    assert conn._job_statuses[bg_id].positions == (4, 8, 12)
 
     _complete_step(
         runner.scheduler,
