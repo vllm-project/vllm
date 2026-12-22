@@ -260,6 +260,7 @@ def _peer_connect_msg(
     fingerprint: str | None = None,
     hash_seed: str = _DEFAULT_HASH_SEED,
     ucx_err_mode: str | None = None,
+    num_blocks: int = 16,
 ) -> dict:
     """Build a ConnectMsg as if the peer sent it."""
     msg = {
@@ -267,7 +268,7 @@ def _peer_connect_msg(
         ConnectMsg.PEER_ID: peer_id,
         ConnectMsg.AGENT_METADATA: b"peer-metadata",
         ConnectMsg.BASE_ADDR: 0x2000,
-        ConnectMsg.NUM_BLOCKS: 16,
+        ConnectMsg.NUM_BLOCKS: num_blocks,
         ConnectMsg.BLOCK_LEN: block_len,
         ConnectMsg.HASH_SEED: hash_seed,
     }
@@ -478,14 +479,34 @@ class TestConnectHandshake:
         assert msg[ConnectMsg.BLOCK_LEN] == 4096
         assert ConnectMsg.AGENT_METADATA in msg
 
-    def test_peer_connect_triggers_add_remote_and_ack(self):
+    @pytest.mark.parametrize(
+        "local_blocks,peer_blocks", [(16, 15), (16, 16), (2_000_000, 2_000_000)]
+    )
+    def test_peer_connect_triggers_add_remote_and_ack(self, local_blocks, peer_blocks):
         """Receiving ConnectMsg registers peer and replies with ConnectAck."""
-        session, conn, transport = _make_session()
-        conn.enqueue(_peer_connect_msg())
+        transport = FakeDataTransport(num_blocks=local_blocks)
+        session, conn, _ = _make_session(transport=transport)
+        conn.enqueue(_peer_connect_msg(num_blocks=peer_blocks))
         session.poll()
-        assert "peer:8000" in transport._remote_peers
+        assert (
+            transport._remote_peers[conn.peer_id][ConnectMsg.NUM_BLOCKS] == peer_blocks
+        )
         ack = next(m for m in conn._sent if m[TYPE_KEY] == ConnectAckMsg.TYPE)
         assert ack[ConnectAckMsg.PEER_ID] == "local:9000"
+
+    @pytest.mark.parametrize(
+        "local_blocks,peer_blocks", [(16, 17), (16, 50_000_000), (2_000_000, 2_000_001)]
+    )
+    def test_oversized_peer_rejected_before_registration(
+        self, local_blocks, peer_blocks
+    ):
+        transport = FakeDataTransport(num_blocks=local_blocks, defer_registration=True)
+        session, conn, _ = _make_session(transport=transport)
+        conn.enqueue(_peer_connect_msg(num_blocks=peer_blocks))
+        session.poll()
+        assert not conn.alive
+        assert transport.complete_registrations() == 0
+        assert not any(m[TYPE_KEY] == ConnectAckMsg.TYPE for m in conn._sent)
 
     def test_ack_withheld_until_registration_completes(self):
         """ConnectAck must not precede registration.
@@ -589,10 +610,11 @@ class TestConnectHandshake:
     def test_block_len_mismatch_marks_dead(self):
         """Mismatched block_len rejects peer and marks connection dead."""
         session, conn, transport = _make_session()
-        conn.enqueue(_peer_connect_msg(block_len=8192))  # mismatch
+        conn.enqueue(_peer_connect_msg(block_len=2048))  # mismatch
         session.poll()
         assert "peer:8000" not in transport._remote_peers
         assert not session.alive
+        assert "block_len mismatch" in session.death_reason
         assert conn._sent[-1][TYPE_KEY] == DisconnectMsg.TYPE
 
     def test_config_fingerprint_mismatch_marks_dead(self):
@@ -4178,6 +4200,19 @@ class TestConnectMsgValidation:
 
     def test_valid_message_passes(self):
         ConnectMsg.validate(self._valid_msg())
+
+    @pytest.mark.parametrize("limit", [8 * 4096, 8 * 4096 + 1])
+    def test_region_within_limit(self, limit):
+        ConnectMsg.validate(self._valid_msg(), max_region_bytes=limit)
+
+    @pytest.mark.parametrize("num_blocks", [8, 50_000_000])
+    def test_region_exceeds_limit(self, num_blocks):
+        msg = self._valid_msg()
+        msg[ConnectMsg.NUM_BLOCKS] = num_blocks
+        limit = 8 * 4096 - 1
+        error = f"num_blocks.*{num_blocks}.*{num_blocks * 4096} bytes.*{limit} bytes"
+        with pytest.raises(ValueError, match=error):
+            ConnectMsg.validate(msg, max_region_bytes=limit)
 
     def test_missing_peer_id(self):
         msg = self._valid_msg()

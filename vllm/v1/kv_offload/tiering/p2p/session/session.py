@@ -669,7 +669,9 @@ class P2PSession:
             self._protocol_error("duplicate connect after handshake")
             return
         try:
-            ConnectMsg.validate(msg)
+            ConnectMsg.validate(
+                msg, max_region_bytes=self._transport.num_blocks * self._local_block_len
+            )
             if msg[ConnectMsg.BLOCK_LEN] != self._local_block_len:
                 raise ValueError(
                     f"block_len mismatch from {self.peer_id}: "
