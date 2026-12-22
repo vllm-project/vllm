@@ -3312,7 +3312,7 @@ def test_whole_prompt_prefix_lm_disables_chunked_prefill_and_prefix_caching(
             max_model_len=4096,
             is_encoder_decoder=False,
             enable_chunked_prefill=True,
-            max_num_batched_tokens=2048,
+            max_num_batched_tokens=4096,
         ),
         cache_config=CacheConfig(enable_prefix_caching=True),
     )
@@ -3321,7 +3321,6 @@ def test_whole_prompt_prefix_lm_disables_chunked_prefill_and_prefix_caching(
     assert not cfg.model_config.is_prefix_caching_supported
     assert not cfg.scheduler_config.enable_chunked_prefill
     assert not cfg.cache_config.enable_prefix_caching
-    assert cfg.scheduler_config.max_num_batched_tokens == 4096
 
 
 def test_dflash_allows_async_scheduling(tmp_path: Path):

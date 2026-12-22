@@ -1857,10 +1857,6 @@ class VllmConfig:
                 )
             self.scheduler_config.enable_chunked_prefill = False
             self.cache_config.enable_prefix_caching = False
-            self.scheduler_config.max_num_batched_tokens = max(
-                self.scheduler_config.max_num_batched_tokens,
-                self.model_config.max_model_len,
-            )
 
         if self.performance_mode != "balanced":
             logger.info_once("Performance mode set to '%s'.", self.performance_mode)
