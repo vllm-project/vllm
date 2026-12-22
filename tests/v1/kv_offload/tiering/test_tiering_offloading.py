@@ -1470,13 +1470,19 @@ class TestTieringOffloadingManager:
         if submitted:
             self._simulate_on_schedule_end()
 
-        self.manager.on_request_finished(_CTX)
-        # Finishing the source on the secondary tier would abort its peer fetch.
-        assert _CTX.req_id in self.manager._req_state
-        self._simulate_on_schedule_end()
-        self._simulate_on_schedule_end()
-        assert self.manager.lookup(keys[0], waiter) is LookupResult.HIT
-        assert _CTX.req_id not in self.manager._req_state
+        with patch.object(
+            self.secondary_tier1,
+            "on_request_finished",
+            wraps=self.secondary_tier1.on_request_finished,
+        ) as finish:
+            self.manager.on_request_finished(_CTX)
+            finish.assert_not_called()
+            if not submitted:
+                self._simulate_on_schedule_end()
+                finish.assert_not_called()
+            self._simulate_on_schedule_end()
+            assert self.manager.lookup(keys[0], waiter) is LookupResult.HIT
+            finish.assert_called_once_with(_CTX)
         self.manager.on_request_finished(waiter)
 
     def test_finished_request_drops_queued_promotion(self, manager_setup):

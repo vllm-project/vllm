@@ -1170,9 +1170,10 @@ class TieringOffloadingManager(OffloadingManager):
         """Drop a request's committed plan, releasing everything it took."""
         state = self._req_state.get(req_id)
         if state is not None:
+            had_plan = bool(state.plan_sources)
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
-            if self._shared_sources:
+            if had_plan and self._shared_sources:
                 self._release_unused_sources()
             if state.is_finished:
                 return
@@ -2007,7 +2008,9 @@ class TieringOffloadingManager(OffloadingManager):
             self._maybe_finalize_request(req_id)
 
     def _maybe_finalize_request(self, req_id: str) -> None:
-        """Keep the original peer session until the last dependent plan lets go."""
+        """Cancel unused promotions and finish the request on secondary tiers
+        once no plan waits on its promotions and no store or cascade is pending.
+        """
         state = self._req_state[req_id]
         if not state.is_finished:
             return
