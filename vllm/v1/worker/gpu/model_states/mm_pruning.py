@@ -29,27 +29,10 @@ class MultiModalPruner:
         model: nn.Module,
         rope_state: RopeState,
         encoder_cache: EncoderCache,
-        inputs_embeds_size: int,
     ) -> None:
         self.model = model
         self.rope_state = rope_state
         self.encoder_cache = encoder_cache
-        # The cleaned embedding width: pruning models append their mrope-position
-        # channels as trailing columns, so embeds[:, :inputs_embeds_size] strips them.
-        self.inputs_embeds_size = inputs_embeds_size
-
-    def strip(self, mm_embeds: list[torch.Tensor]) -> list[torch.Tensor]:
-        """Draft forward: strip the appended position channels only.
-
-        Stripping is per-embedding, so no per-request segmentation is needed. The
-        speculator reuses the target's already-recomputed positions, hence there is
-        no position write-back here.
-        """
-        stripped: list[torch.Tensor] = []
-        for mm in mm_embeds:
-            out = mm[:, : self.inputs_embeds_size]
-            stripped.append(copy_mm_embedding_modality(mm, out))
-        return stripped
 
     def recompute(
         self,
@@ -146,6 +129,4 @@ def maybe_create_mm_pruner(
     ):
         return None
 
-    return MultiModalPruner(
-        model, rope_state, encoder_cache, model_config.get_inputs_embeds_size()
-    )
+    return MultiModalPruner(model, rope_state, encoder_cache)

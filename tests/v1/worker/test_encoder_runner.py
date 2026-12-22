@@ -30,6 +30,7 @@ from vllm.multimodal.inputs import (
 from vllm.multimodal.utils import get_mm_embedding_modality_masks
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.utils import reserve_encoder_cache_residency
 
@@ -633,3 +634,65 @@ def test_gather_attaches_batch_placement():
         mm_embeds, (masks["image"], masks["video"], masks["audio"])
     ):
         assert embeds.shape[0] == int(mask.sum())
+
+
+def test_default_model_state_gather_mm_embeddings_strips_aux_channels():
+    """Draft gather strips DeepStack/EVS trailing channels while keeping target
+    gather untouched and preserving modality and placement metadata."""
+    image = _feature("image_packed", offset=1, length=4)
+    audio = MultiModalFeatureSpec(
+        data=None,
+        modality="audio",
+        identifier="audio_plain",
+        mm_position=PlaceholderRange(offset=5, length=2),
+    )
+    packed = torch.arange(4 * HIDDEN * 4, dtype=torch.float32).reshape(4, HIDDEN * 4)
+    plain = torch.full((2, HIDDEN), -3.0)
+
+    cache = EncoderCache()
+    cache.mm_features["req0"] = [image, audio]
+    cache.encoder_outputs["image_packed"] = packed
+    cache.encoder_outputs["audio_plain"] = plain
+    runner = EncoderRunner(
+        model=None,
+        max_num_tokens=64,
+        hidden_size=HIDDEN,
+        encoder_cache=cache,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+    )
+
+    state = object.__new__(DefaultModelState)
+    state.encoder_cache = cache
+    state.encoder_runner = runner
+    state.inputs_embeds_size = HIDDEN
+
+    # With draft_lookahead=1, query window is [1, 7), covering image [1, 5)
+    # and audio [5, 7) in full.
+    input_batch = SimpleNamespace(
+        req_ids=["req0"],
+        num_tokens=6,
+        num_scheduled_tokens=np.array([6]),
+        query_start_loc_np=np.array([0]),
+        prefill_len_np=np.array([1000]),
+        num_computed_tokens_np=np.array([0]),
+    )
+
+    mm_embeds, is_mm_embed = state.gather_mm_embeddings(input_batch, draft_lookahead=1)
+    assert len(mm_embeds) == 2
+    assert mm_embeds[0].shape == (4, HIDDEN)
+    assert torch.equal(mm_embeds[0], packed[:, :HIDDEN])
+    assert mm_embeds[1].shape == (2, HIDDEN)
+    assert torch.equal(mm_embeds[1], plain)
+    assert [e.modality for e in mm_embeds] == ["image", "audio"]
+    masks = get_mm_embedding_modality_masks(mm_embeds, is_mm_embed)
+    assert masks is not None
+    assert masks["image"].tolist() == [True, True, True, True, False, False]
+    assert masks["audio"].tolist() == [False, False, False, False, True, True]
+
+    # The target gather path must keep the full packed width intact.
+    target_embeds, _ = ModelState.gather_mm_embeddings(
+        state, input_batch, draft_lookahead=1
+    )
+    assert target_embeds[0].shape == (4, HIDDEN * 4)
+    assert torch.equal(target_embeds[0], packed)

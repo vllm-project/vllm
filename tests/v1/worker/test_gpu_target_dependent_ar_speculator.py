@@ -579,6 +579,13 @@ def test_eagle3_llama_embed_input_ids_multimodal_merge():
     with pytest.raises(ValueError, match="is_multimodal"):
         Eagle3LlamaForCausalLM.embed_input_ids(drafter, input_ids, mm_embeds)
 
+    # Guard against silent truncation when embeddings are wider than draft width.
+    wide_mm_embeds = [torch.full((2, 6), -1.0)]
+    with pytest.raises(ValueError, match="Error during index put operation"):
+        Eagle3LlamaForCausalLM.embed_input_ids(
+            drafter, input_ids, wide_mm_embeds, is_multimodal=is_multimodal
+        )
+
 
 @pytest.mark.parametrize("use_mm_embeds", [False, True])
 def test_speculator_load_and_run_model_eagle3_mm_opt_in(monkeypatch, use_mm_embeds):
