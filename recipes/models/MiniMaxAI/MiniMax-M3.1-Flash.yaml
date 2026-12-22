@@ -194,9 +194,6 @@ opt_in_features:
   - mono_decode
   - parallel_topk
 
-hardware_opt_in_features:
-  mi325x: [spec_decoding]
-
 variants:
   default:
     # One checkpoint for both brands: MXFP8 dense layers + NVFP4 experts. The
@@ -2251,22 +2248,21 @@ guide: |
 
   To use FP8 for the main KV cache, replace `--kv-cache-dtype auto` with
   `--kv-cache-dtype fp8` and keep the indexer K cache in BF16. On four
-  MI325X GPUs, both settings passed text and image smoke tests. At the same
-  GPU memory budget, the reported cache capacity grew from 2.37M to 3.55M
-  tokens. This is total cache capacity, not a per-request context limit.
-  Full four-shot GSM8K scored 96.74% (1,276/1,319) with BF16 and 96.13%
-  (1,268/1,319) with FP8. In short runs with 1,024 input and 128 generated
-  tokens per request (EOS ignored), BF16 and FP8 reached 61.8 and 61.0
-  output tokens/s at concurrency 1, and 559.4 and 508.6 at concurrency 16.
-  BF16 remains the default; FP8 trades some accuracy for higher cache
-  capacity in these runs.
+  MI325X GPUs, both settings passed text and image smoke tests with and
+  without speculative decoding. With speculative decoding on, the reported
+  GPU KV capacity grew from 2.21M to 3.28M tokens with FP8 (2.37M to 3.55M
+  with it off). These are total cache capacities, not per-request context
+  limits.
 
-  On MI325X, enable **Speculative decoding** to use the bundled three-token
-  DSpark draft with Triton attention and an FP8 draft KV cache. The main
-  cache can use either BF16 or FP8. On the same short workload, DSpark raised
-  concurrency-1 throughput to 94.2 and 86.6 output tokens/s with BF16 and
-  FP8, respectively. The default had higher throughput at concurrency 16.
-  With DSpark, full four-shot GSM8K scored 96.66% (BF16) and 96.29% (FP8).
+  On MI325X, **Speculative decoding** is on by default and uses the bundled
+  three-token DSpark draft with Triton attention and an FP8 draft KV cache.
+  Full four-shot GSM8K scored 96.66% (1,275/1,319) with BF16 main KV and
+  96.29% (1,270/1,319) with FP8, versus 96.74% and 96.13% with DSpark off.
+  In short runs with 1,024 input and 128 generated tokens per request
+  (EOS ignored), DSpark raised concurrency-1 throughput from 61.8 to 94.2
+  output tokens/s with BF16 and from 61.0 to 86.6 with FP8. At concurrency
+  16, turning off **Speculative decoding** was faster in this test
+  (559.4 vs. 404.5 with BF16; 508.6 vs. 313.7 with FP8).
 
   Allow about 253 GB for the official checkpoint. To stage it in the cache
   mounted by the Docker command, run
