@@ -395,8 +395,15 @@ def mhc_pre_mix_triton(
     assert sqrsum.shape == (splitk, num_tokens)
 
     out = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=gemm_out.device)
-    if num_tokens == 0:
+    if num_tokens == 0 or hc_mult == 0:
         return out
+    assert gemm_out.shape[2] >= hc_mult, (
+        f"gemm_out last dim {gemm_out.shape[2]} < hc_mult {hc_mult}"
+    )
+    assert hc_scale.numel() >= 1, "hc_scale must be non-empty"
+    assert hc_base.numel() >= hc_mult, (
+        f"hc_base numel {hc_base.numel()} < hc_mult {hc_mult}"
+    )
 
     _mhc_pre_mix_kernel[(num_tokens,)](
         gemm_out,
@@ -416,8 +423,8 @@ def mhc_pre_mix_triton(
         1.0 / hc_hidden_size,
         rms_eps,
         hc_pre_eps,
-        SPLITK_BLOCK=triton.next_power_of_2(splitk),
-        HC_BLOCK=triton.next_power_of_2(hc_mult),
+        SPLITK_BLOCK=max(1, triton.next_power_of_2(splitk)),
+        HC_BLOCK=max(1, triton.next_power_of_2(hc_mult)),
         num_warps=1,
         # Match the separate FP32 multiply and add in the Torch reference.
         enable_fp_fusion=False,

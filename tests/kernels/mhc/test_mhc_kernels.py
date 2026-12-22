@@ -24,7 +24,10 @@ from vllm.model_executor.kernels.mhc.torch import (
     mhc_post_torch,
     mhc_pre_delayed_torch,
 )
-from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+from vllm.model_executor.kernels.mhc.triton import (
+    hc_collapse_triton,
+    mhc_pre_mix_triton,
+)
 from vllm.model_executor.layers.mhc import (
     HAS_AITER_MHC,
     HAS_AITER_MHC_FUSED_POST_PRE_DELAYED_RMS_NORM,
@@ -2848,3 +2851,83 @@ def test_deepseek_v41_gfx942_seam_keeps_pre_delayed(seam, monkeypatch):
     assert seen["pre_mix"] is t
     for name in ("sublayer_out", "post_layer_mix", "comb_res_mix", "fn_packed"):
         assert seen[name] is kwargs.get(name)
+
+
+def test_mhc_pre_mix_triton_empty_and_short_inputs():
+    # Zero-sized outputs return immediately without launching Triton.
+    out_zero_tok = mhc_pre_mix_triton(
+        torch.empty(2, 0, 12, device=DEVICE, dtype=torch.float32),
+        torch.empty(2, 0, device=DEVICE, dtype=torch.float32),
+        torch.ones(1, device=DEVICE, dtype=torch.float32),
+        torch.zeros(4, device=DEVICE, dtype=torch.float32),
+        4,
+        64,
+        1e-6,
+        1e-4,
+    )
+    assert out_zero_tok.shape == (0, 4)
+
+    out_zero_hc = mhc_pre_mix_triton(
+        torch.empty(2, 4, 12, device=DEVICE, dtype=torch.float32),
+        torch.zeros(2, 4, device=DEVICE, dtype=torch.float32),
+        torch.ones(1, device=DEVICE, dtype=torch.float32),
+        torch.zeros(4, device=DEVICE, dtype=torch.float32),
+        0,
+        64,
+        1e-6,
+        1e-4,
+    )
+    assert out_zero_hc.shape == (4, 0)
+
+    # Zero splitk keeps kernel block sizes >= 1 with all kmask lanes False.
+    out_zero_splitk = mhc_pre_mix_triton(
+        torch.empty(0, 4, 12, device=DEVICE, dtype=torch.float32),
+        torch.empty(0, 4, device=DEVICE, dtype=torch.float32),
+        torch.ones(1, device=DEVICE, dtype=torch.float32),
+        torch.zeros(4, device=DEVICE, dtype=torch.float32),
+        4,
+        64,
+        1e-6,
+        1e-4,
+    )
+    torch.testing.assert_close(
+        out_zero_splitk,
+        torch.full((4, 4), 0.5 + 1e-4, device=DEVICE, dtype=torch.float32),
+    )
+
+    # Empty or undersized operands fail on the host instead of launching OOB.
+    with pytest.raises(AssertionError, match="gemm_out last dim"):
+        mhc_pre_mix_triton(
+            torch.empty(2, 4, 0, device=DEVICE, dtype=torch.float32),
+            torch.zeros(2, 4, device=DEVICE, dtype=torch.float32),
+            torch.ones(1, device=DEVICE, dtype=torch.float32),
+            torch.zeros(4, device=DEVICE, dtype=torch.float32),
+            4,
+            64,
+            1e-6,
+            1e-4,
+        )
+
+    with pytest.raises(AssertionError, match="hc_scale must be non-empty"):
+        mhc_pre_mix_triton(
+            torch.randn(2, 4, 12, device=DEVICE, dtype=torch.float32),
+            torch.rand(2, 4, device=DEVICE, dtype=torch.float32),
+            torch.empty(0, device=DEVICE, dtype=torch.float32),
+            torch.zeros(4, device=DEVICE, dtype=torch.float32),
+            4,
+            64,
+            1e-6,
+            1e-4,
+        )
+
+    with pytest.raises(AssertionError, match="hc_base numel"):
+        mhc_pre_mix_triton(
+            torch.randn(2, 4, 12, device=DEVICE, dtype=torch.float32),
+            torch.rand(2, 4, device=DEVICE, dtype=torch.float32),
+            torch.ones(1, device=DEVICE, dtype=torch.float32),
+            torch.empty(0, device=DEVICE, dtype=torch.float32),
+            4,
+            64,
+            1e-6,
+            1e-4,
+        )
