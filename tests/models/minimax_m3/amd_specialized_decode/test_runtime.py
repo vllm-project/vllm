@@ -10,11 +10,19 @@ import pytest
 import torch
 
 from vllm.config import CompilationMode, CUDAGraphMode
+from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+    AiterW4A16ExpertsMonolithic,
+)
 from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp4Dynamic
 from vllm.models.minimax_m3.amd.specialized_decode.runtime import decode as runtime
+from vllm.models.minimax_m3.amd.specialized_decode.runtime import guards
+from vllm.models.minimax_m3.amd.specialized_decode.runtime import (
+    weights as mono_weights,
+)
 from vllm.models.minimax_m3.amd.specialized_decode.runtime.caches import CacheBinding
 from vllm.models.minimax_m3.amd.specialized_decode.runtime.executor import (
     FfnExecutor,
@@ -35,6 +43,58 @@ from vllm.models.minimax_m3.common.sparse_attention import (
     MiniMaxM3SparseDecodeMetadata,
     MiniMaxM3SparseMetadata,
 )
+from vllm.platforms import current_platform
+
+MI300X = "AMD_Instinct_MI300X"
+
+
+@pytest.fixture(autouse=True)
+def gfx950(monkeypatch):
+    """The cases describe a gfx950 deployment wherever the file runs, unless
+    they pick another GPU themselves (`_gpu`)."""
+    monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: 4)
+
+
+def _gpu(monkeypatch, cdna, names=(MI300X,) * 4, cus=304, target=None):
+    """Another GPU than the file's default: its CDNA version, the visible
+    devices' names, the CU count and FlyDSL's compile target."""
+
+    def name(index=0):
+        return names[index]
+
+    monkeypatch.setattr("vllm.platforms.rocm.get_cdna_version", lambda: cdna)
+    monkeypatch.setattr(torch.accelerator, "device_count", lambda: len(names))
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(current_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_platform, "get_device_name", name)
+    monkeypatch.setattr(current_platform, "num_compute_units", lambda index=0: cus)
+    monkeypatch.setattr(
+        "vllm.models.deepseek_v41.amd.mono.common.arch.target_arch",
+        lambda: target or {3: "gfx942", 4: "gfx950"}.get(cdna, "gfx90a"),
+    )
+
+
+@pytest.mark.parametrize(
+    "cdna, names, arch",
+    [
+        (4, ("AMD_Instinct_MI355X",) * 4, "gfx950"),
+        (3, (MI300X,) * 4, "gfx942"),
+        (3, (MI300X,), "gfx942"),
+        (3, (MI300X, MI300X, "AMD_Instinct_MI325X", MI300X), None),
+        (3, ("AMD_Instinct_MI325X",) * 4, None),
+        (3, ("AMD_Instinct_MI300X_HF",) * 4, None),
+        (3, ("AMD_Instinct_MI308X",) * 4, None),
+        (3, ("AMD_Instinct_MI300A",) * 4, None),
+        (2, (MI300X,) * 4, None),
+        (5, (MI300X,) * 4, None),
+        (0, (MI300X,) * 4, None),
+    ],
+)
+def test_launch_runs_on_gfx950_and_on_mi300x_only(monkeypatch, cdna, names, arch):
+    """CDNA4 is gfx950 whatever the device is called; of the CDNA3 GPUs only
+    a set of MI300X is gfx942."""
+    _gpu(monkeypatch, cdna, names)
+    assert guards.launch_arch() == arch
 
 
 def _metadata(rows, *, decode_tokens=None, prefills=0, query_len=1, padded=0):
@@ -175,6 +235,37 @@ def test_only_eagle3_speculation_is_accepted(method):
             specialized_decode_config(config)
 
 
+def test_speculative_decoding_is_refused_on_gfx942(monkeypatch):
+    config = _vllm_config()
+    config.speculative_config = SimpleNamespace(method="eagle3")
+    _gpu(monkeypatch, 3)
+    with pytest.raises(ValueError, match="speculative decoding on gfx942"):
+        specialized_decode_config(config)
+    with pytest.raises(ValueError, match="weight transfer or updates"):
+        plain = _vllm_config()
+        plain.weight_transfer_config = SimpleNamespace()
+        specialized_decode_config(plain)
+    assert specialized_decode_config(_vllm_config()) is not None
+
+
+def test_monokernel_takes_the_ffn_launch_on_mi300x(monkeypatch):
+    """--monokernel's order is unchanged: the whole-layer mono decode first,
+    which refuses an MI300X's 304 CUs, then this FFN launch."""
+    from vllm.models.minimax_m3.amd.model import MiniMaxM3Model
+    from vllm.models.minimax_m3.amd.mono import dispatch
+
+    _gpu(monkeypatch, 3)
+    monkeypatch.setattr(dispatch, "_compute_units", lambda: 304)
+    config = _vllm_config()
+    config.compilation_config.cudagraph_mode = None
+    config.model_config.max_model_len = 10240
+    model = SimpleNamespace(layers=[], _mono=None, specialized_decode_config=None)
+    assert dispatch.config_refusal(config, model) == "304 CUs != 256"
+    assert MiniMaxM3Model._init_mono_decode(model, config) is None
+    assert model._mono is None
+    assert model.specialized_decode_config.last_layer == 59
+
+
 def _parameter(shape, dtype, *, meta=True):
     return torch.empty(shape, dtype=dtype, device="meta" if meta else "cpu")
 
@@ -280,6 +371,296 @@ def test_weight_refusals(match):
     WEIGHT_REFUSALS[match](layer)
     with pytest.raises(ValueError, match=match):
         MonoLayerWeights.from_layer(layer, require_cuda=False)
+
+
+def _layer_gfx942():
+    """The layer as vLLM builds it on an MI300X for --monokernel: the routed
+    experts in its Triton kernel's layout, a separate shared expert on BF16
+    activations, and the launch's copy made at load."""
+    layer = _layer()
+    moe = layer.block_sparse_moe
+    experts = _experts(layer)
+    experts.quant_method = SimpleNamespace(
+        mxfp4_backend=Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16,
+        moe_kernel=SimpleNamespace(
+            fused_experts=object.__new__(AiterW4A16ExpertsMonolithic)
+        ),
+    )
+    experts.w13_weight = _parameter((128, HIDDEN // 2, 2 * INTER), torch.uint8)
+    experts.w2_weight = _parameter((128, INTER // 2, HIDDEN), torch.uint8)
+
+    def linear():
+        kernel = SimpleNamespace(config=SimpleNamespace(activation_quant_key=None))
+        return SimpleNamespace(scheme=SimpleNamespace(ocp_mx_linear=kernel))
+
+    moe.is_fused_shared_expert_enabled = False
+    moe.use_aiter_moe_fse = False
+    moe.shared_experts = SimpleNamespace(gate_up_proj=linear(), down_proj=linear())
+    w13 = _parameter((EXPERTS, 2 * INTER, HIDDEN // 2), torch.float4_e2m1fn_x2)
+    w2 = _parameter((EXPERTS, HIDDEN, INTER // 2), torch.float4_e2m1fn_x2)
+    w13.is_shuffled = w2.is_shuffled = True
+    moe.mono_gfx942 = mono_weights.Gfx942ExpertCopy(
+        layout=mono_weights.GFX942_COPY_LAYOUT,
+        w13=w13,
+        s13=_parameter((EXPERTS, 2 * INTER, HIDDEN // 32), torch.uint8),
+        w2=w2,
+        s2=_parameter((EXPERTS, HIDDEN, INTER // 32), torch.uint8),
+        negative_zeros=0,
+    )
+    return layer
+
+
+def test_gfx942_weight_views_come_from_the_load_copy(monkeypatch):
+    """On an MI300X the expert views are the copy's (vLLM's own tensors have
+    its Triton layout there); the gfx950 layer is refused, and the other way."""
+    _gpu(monkeypatch, 3)
+    layer = _layer_gfx942()
+    weights = MonoLayerWeights.from_layer(layer, require_cuda=False)
+    copy = layer.block_sparse_moe.mono_gfx942
+    assert weights.w13.shape == copy.w13.shape and weights.w13.dtype == copy.w13.dtype
+    assert weights.s2.shape == copy.s2.shape and weights.s2.dtype == torch.uint8
+    with pytest.raises(ValueError, match="separate shared expert"):
+        MonoLayerWeights.from_layer(_layer(), require_cuda=False)
+    _gpu(monkeypatch, 4)
+    with pytest.raises(ValueError, match="AITER fused shared expert"):
+        MonoLayerWeights.from_layer(layer, require_cuda=False)
+
+
+def _shared_kernel(layer):
+    return layer.block_sparse_moe.shared_experts.gate_up_proj.scheme.ocp_mx_linear
+
+
+GFX942_WEIGHT_REFUSALS = {
+    "separate shared expert": lambda x: setattr(
+        x.block_sparse_moe, "is_fused_shared_expert_enabled", True
+    ),
+    "AITER_TRITON_MXFP4_BF16": lambda x: setattr(
+        _experts(x).quant_method, "mxfp4_backend", Mxfp4MoeBackend.AITER_MXFP4_BF16
+    ),
+    "linear.activation null": lambda x: setattr(
+        _shared_kernel(x).config, "activation_quant_key", kMxfp4Dynamic
+    ),
+    "no gfx942 copy": lambda x: delattr(x.block_sparse_moe, "mono_gfx942"),
+    "layout": lambda x: setattr(
+        x.block_sparse_moe,
+        "mono_gfx942",
+        mono_weights.Gfx942ExpertCopy("other", *[None] * 4, negative_zeros=0),
+    ),
+    "scale codes 1 through 247": lambda x: setattr(
+        x.block_sparse_moe,
+        "mono_gfx942",
+        "--monokernel on gfx942 requires E8M0 expert scale codes 1 through 247; "
+        "the w13 scales hold 0 through 120.",
+    ),
+    "routed scale": lambda x: setattr(x.block_sparse_moe, "routed_scaling_factor", 1),
+}
+
+
+@pytest.mark.parametrize("match", GFX942_WEIGHT_REFUSALS)
+def test_gfx942_weight_refusals(monkeypatch, match):
+    _gpu(monkeypatch, 3)
+    layer = _layer_gfx942()
+    GFX942_WEIGHT_REFUSALS[match](layer)
+    with pytest.raises(ValueError, match=match):
+        MonoLayerWeights.from_layer(layer, require_cuda=False)
+
+
+def _refusals(monkeypatch, layer):
+    """`model_refusals` of a one-layer model (its tensors are not on a GPU)."""
+    from_layer = MonoLayerWeights.from_layer
+    monkeypatch.setattr(
+        guards,
+        "MonoLayerWeights",
+        SimpleNamespace(from_layer=lambda x: from_layer(x, require_cuda=False)),
+    )
+    layer.is_moe_layer = True
+    layer.self_attn.indexer = object()
+    model = SimpleNamespace(layers=[layer])
+    return guards.model_refusals(model, DecodeConfig(last_layer=3))
+
+
+@pytest.mark.parametrize(
+    "gpu, reason",
+    [
+        (dict(cdna=3), None),
+        (dict(cdna=3, names=("AMD_Instinct_MI325X",) * 4), "requires " + MI300X),
+        (dict(cdna=3, names=(MI300X,) * 3 + ("AMD_Instinct_MI308X",)), MI300X),
+        (dict(cdna=3, cus=256), "requires 304 compute units, found 256"),
+        (dict(cdna=3, target="gfx950"), "FlyDSL compiles for gfx950"),
+        (dict(cdna=4, cus=256), None),
+        (dict(cdna=4, cus=304), "requires 256 compute units, found 304"),
+        (dict(cdna=2, cus=256), "requires CDNA4/gfx950"),
+    ],
+)
+def test_device_refusals(monkeypatch, gpu, reason):
+    """A set of unpartitioned MI300X (304 CUs) or gfx950 with 256 CUs; the
+    other gfx942 GPUs, a partitioned MI300X and a FlyDSL target that is not
+    the GPU's are refused. gfx950's two checks are as they were."""
+    _gpu(monkeypatch, **gpu)
+    reasons = _refusals(monkeypatch, _layer_gfx942() if gpu["cdna"] == 3 else _layer())
+    if reason is None:
+        assert reasons == []
+    else:
+        assert any(reason in r for r in reasons), reasons
+
+
+class _PostLoad:
+    """A quant method whose post-load processing overwrites the checkpoint
+    tensors in place, as vLLM's conversion on gfx942 does."""
+
+    def __init__(self):
+        self.processed = []
+
+    def process_weights_after_loading(self, layer):
+        self.processed.append(layer)
+        for name in ("w13_weight", "w2_weight", "weight"):
+            if hasattr(layer, name):
+                getattr(layer, name).data.fill_(0xEE)
+
+
+def _loaded_layer(seed, layer_id=3):
+    g = torch.Generator().manual_seed(seed)
+
+    def codes(*shape):
+        data = torch.randint(0, 256, shape, dtype=torch.uint8, generator=g)
+        return torch.nn.Parameter(data, requires_grad=False)
+
+    experts = SimpleNamespace(
+        quant_method=_PostLoad(),
+        w13_weight=codes(2, 4, 8),
+        w13_weight_scale=codes(2, 4, 1),
+        w2_weight=codes(2, 8, 2),
+        w2_weight_scale=codes(2, 8, 1),
+    )
+    shared = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(
+            quant_method=_PostLoad(), weight=codes(4, 8), weight_scale=codes(4, 1)
+        ),
+        down_proj=SimpleNamespace(
+            quant_method=_PostLoad(), weight=codes(8, 2), weight_scale=codes(8, 1)
+        ),
+    )
+    moe = SimpleNamespace(
+        experts=SimpleNamespace(routed_experts=experts), shared_experts=shared
+    )
+    return SimpleNamespace(layer_id=layer_id, block_sparse_moe=moe)
+
+
+def _modules(layer):
+    moe = layer.block_sparse_moe
+    shared = moe.shared_experts
+    return [shared.gate_up_proj, shared.down_proj, moe.experts.routed_experts]
+
+
+def _fake_copy(w13, s13, w2, s2, shared):
+    """`gfx942_expert_copy`'s inputs, the shared expert appended, unconverted."""
+    cat = [torch.cat([t, last[None]]) for t, last in zip((w13, s13, w2, s2), shared)]
+    return mono_weights.Gfx942ExpertCopy(
+        mono_weights.GFX942_COPY_LAYOUT, *cat, negative_zeros=0
+    )
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 2, 0)])
+def test_gfx942_copy_is_made_at_load_before_vllm_converts(monkeypatch, order):
+    """The load hook hands the checkpoint-order tensors of the routed experts
+    and of the separate shared expert (as expert 128) to the copy before the
+    stock processing overwrites them, in whatever order the modules are
+    processed; a reload rewrites the first copy in place."""
+    _gpu(monkeypatch, 3)
+    monkeypatch.setattr(mono_weights, "gfx942_expert_copy", _fake_copy)
+    layer = _loaded_layer(0)
+    moe = layer.block_sparse_moe
+    modules = _modules(layer)
+    mono_weights.capture_gfx942_copies([layer], 3, 3)
+
+    def load(seed):
+        """New checkpoint tensors into the modules, then their processing."""
+        fresh = _modules(_loaded_layer(seed))
+        gate_up, down, experts = fresh
+        want = _fake_copy(
+            experts.w13_weight.data.clone(),
+            experts.w13_weight_scale.data.clone(),
+            experts.w2_weight.data.clone(),
+            experts.w2_weight_scale.data.clone(),
+            [
+                gate_up.weight.data.clone(),
+                gate_up.weight_scale.data.clone(),
+                down.weight.data.clone(),
+                down.weight_scale.data.clone(),
+            ],
+        )
+        for module, source in zip(modules, fresh):
+            for name, value in vars(source).items():
+                if name != "quant_method":
+                    getattr(module, name).data.copy_(value.data)
+        for i in order:
+            modules[i].quant_method.process_weights_after_loading(modules[i])
+        return want
+
+    want = load(1)
+    copy = moe.mono_gfx942
+    assert isinstance(copy, mono_weights.Gfx942ExpertCopy)
+    for name in ("w13", "s13", "w2", "s2"):
+        assert torch.equal(getattr(copy, name), getattr(want, name)), name
+    assert copy.w13.shape[0] == 3 and not (copy.w13 == 0xEE).all()
+    assert all(m.quant_method.processed == [m] for m in modules)
+    assert (modules[2].w13_weight == 0xEE).all()
+
+    first = copy.w13
+    want = load(2)
+    assert moe.mono_gfx942 is copy and copy.w13 is first
+    assert torch.equal(copy.w13, want.w13) and torch.equal(copy.s2, want.s2)
+
+
+def test_gfx942_copy_refusal_waits_for_the_startup_checks(monkeypatch):
+    """A layer the copy refuses loads; the reason is kept for the refusals."""
+
+    def refuse(*_):
+        raise ValueError("--monokernel on gfx942 requires E8M0 expert scale codes.")
+
+    _gpu(monkeypatch, 3)
+    monkeypatch.setattr(mono_weights, "gfx942_expert_copy", refuse)
+    layer = _loaded_layer(0)
+    mono_weights.capture_gfx942_copies([layer], 3, 3)
+    for module in _modules(layer):
+        module.quant_method.process_weights_after_loading(module)
+    assert "scale codes" in layer.block_sparse_moe.mono_gfx942
+    assert all(m.quant_method.processed == [m] for m in _modules(layer))
+
+
+def test_load_hook_is_installed_on_gfx942_fused_layers_only(monkeypatch):
+    def hooked(layer):
+        return [
+            "process_weights_after_loading" in vars(m.quant_method)
+            for m in _modules(layer)
+        ]
+
+    layer = _loaded_layer(0)
+    mono_weights.capture_gfx942_copies([layer], 3, 3)  # gfx950: nothing
+    assert hooked(layer) == [False] * 3
+    _gpu(monkeypatch, 3)
+    dense, fused_shared = _loaded_layer(0, layer_id=2), _loaded_layer(0)
+    fused_shared.block_sparse_moe.shared_experts = None
+    mono_weights.capture_gfx942_copies([dense, layer, fused_shared], 3, 3)
+    assert hooked(dense) == [False] * 3 and hooked(layer) == [True] * 3
+
+
+def test_gfx942_copy_checks_scale_codes_and_drops_negative_zero():
+    """The copy refuses E8M0 codes its FP4 conversion does not reproduce
+    (before converting anything), and -0 nibbles become +0 in place."""
+    codes = torch.tensor([0x80, 0x08, 0x88, 0x18, 0x81, 0x00, 0xF7], dtype=torch.uint8)
+    assert mono_weights._drop_negative_zero_(codes) == 6
+    assert codes.tolist() == [0x00, 0x00, 0x00, 0x10, 0x01, 0x00, 0xF7]
+
+    weight = torch.zeros(2, 32, 32, dtype=torch.uint8)
+    good = torch.full((2, 32, 2), 120, dtype=torch.uint8)
+    for bad_code in (0, 248, 255):
+        bad = good.clone()
+        bad[1, 3, 1] = bad_code
+        with pytest.raises(ValueError, match="scale codes 1 through 247"):
+            mono_weights.gfx942_expert_copy(weight, bad, weight, good)
+        with pytest.raises(ValueError, match="the w2 scales hold"):
+            mono_weights.gfx942_expert_copy(weight, good, weight, bad)
 
 
 class _Executor:

@@ -13,12 +13,38 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
     AiterMxfp4Experts,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
+from vllm.platforms import current_platform
 
 HIDDEN = 6144
 QKV_ROWS = 2560
 O_K = 2048
 EXPERTS = 129
 INTER = 768
+
+# gfx942: the layout of the experts' copy the launch reads (`mono/a16w4.py`):
+# the `AITER_MXFP4_MXFP4` post-load layout gfx950 serves from, without -0.
+GFX942_COPY_LAYOUT = "aiter-mxfp4-shuffle16x16+e8m0-shuffle/no-negative-zero"
+# the only CDNA3 GPU the launch is validated on; MI325X, MI308X and the other
+# gfx942 GPUs stay refused
+GFX942_DEVICE = "AMD_Instinct_MI300X"
+
+
+def launch_arch() -> str | None:
+    """The architecture the FFN launch runs on here: gfx950 (CDNA4), gfx942
+    when every visible GPU is an MI300X (CDNA3), else None."""
+    if not current_platform.is_rocm():
+        return None
+    from vllm.platforms.rocm import get_cdna_version
+
+    cdna = get_cdna_version()
+    if cdna == 4:
+        return "gfx950"
+    if cdna == 3 and all(
+        current_platform.get_device_name(i) == GFX942_DEVICE
+        for i in range(torch.accelerator.device_count())
+    ):
+        return "gfx942"
+    return None
 
 
 class EffectiveActivationMode(Enum):
@@ -43,6 +69,230 @@ def effective_activation_mode(experts) -> EffectiveActivationMode:
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(f"--monokernel {message}.")
+
+
+@dataclass(frozen=True, slots=True)
+class Gfx942ExpertCopy:
+    """gfx942: a layer's experts as the launch reads them (`gfx942_expert_copy`)."""
+
+    layout: str
+    w13: torch.Tensor
+    s13: torch.Tensor
+    w2: torch.Tensor
+    s2: torch.Tensor
+    negative_zeros: int
+
+
+def _drop_negative_zero_(codes: torch.Tensor) -> int:
+    """Every -0 nibble (0x8) of packed e2m1 bytes := +0, in place. Returns how
+    many changed. A -0 weight and a +0 weight give the same products."""
+    flat = codes.view(-1)
+    changed = 0
+    step = 1 << 28
+    for i in range(0, flat.numel(), step):
+        part = flat[i : i + step]
+        low = (part & 0x0F) == 0x08
+        high = (part & 0xF0) == 0x80
+        changed += int(low.sum()) + int(high.sum())
+        part.copy_(torch.where(low, part & 0xF0, part))
+        part.copy_(torch.where(high, part & 0x0F, part))
+    return changed
+
+
+def gfx942_expert_copy(
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    shared: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+) -> Gfx942ExpertCopy:
+    """gfx942: the experts' checkpoint-order MXFP4 tensors (`[E, N, K / 2]`
+    packed e2m1, `[E, N, K / 32]` E8M0) -> new tensors in the layout the launch
+    reads, made by the conversion that gives gfx950 its post-load tensors
+    (`AITER_MXFP4_MXFP4`). vLLM converts its own tensors on gfx942 to another
+    layout in place, so the launch needs this copy. The inputs are not
+    modified. `shared`: the separate shared expert's `gate_up_proj` and
+    `down_proj` weights and scales, appended as the last expert (slot 128,
+    where gfx950's fused shared expert is).
+
+    Two things differ from gfx950's tensors, for the gfx942 `dequant`
+    (`mono/a16w4.py`): every -0 weight is +0, and scale codes outside
+    `GFX942_SCALE_CODES` are refused."""
+    from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
+        convert_gpt_oss_weight_to_mxfp4_moe_kernel_format,
+    )
+
+    from ..mono.a16w4 import GFX942_SCALE_CODES
+
+    def fresh(t: torch.Tensor, last: torch.Tensor | None) -> torch.nn.Parameter:
+        # the conversion rebinds its inputs' `.data`: it gets new tensors
+        t = t.detach().view(torch.uint8)
+        if last is None:
+            t = t.clone()
+        else:
+            t = torch.cat([t, last.detach().view(torch.uint8).unsqueeze(0)])
+        return torch.nn.Parameter(t, requires_grad=False)
+
+    extra = shared if shared is not None else (None,) * 4
+    w13_c, s13_c = fresh(w13, extra[0]), fresh(s13, extra[1])
+    w2_c, s2_c = fresh(w2, extra[2]), fresh(s2, extra[3])
+    first, last = GFX942_SCALE_CODES
+    for name, codes in (("w13", s13_c), ("w2", s2_c)):
+        low, high = int(codes.min()), int(codes.max())
+        _require(
+            first <= low and high <= last,
+            f"on gfx942 requires E8M0 expert scale codes {first} through {last}; "
+            f"the {name} scales hold {low} through {high}",
+        )
+    negative_zeros = _drop_negative_zero_(w13_c.data) + _drop_negative_zero_(w2_c.data)
+    w13_m, w2_m, s13_m, s2_m, _, _ = convert_gpt_oss_weight_to_mxfp4_moe_kernel_format(
+        mxfp4_backend=Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+        layer=torch.nn.Module(),
+        w13_weight=w13_c,
+        w2_weight=w2_c,
+        w13_weight_scale=s13_c,
+        w2_weight_scale=s2_c,
+    )
+    return Gfx942ExpertCopy(
+        layout=GFX942_COPY_LAYOUT,
+        w13=w13_m,
+        s13=s13_m,
+        w2=w2_m,
+        s2=s2_m,
+        negative_zeros=negative_zeros,
+    )
+
+
+def _shared_linears(moe) -> tuple:
+    shared = moe.shared_experts
+    return (shared.gate_up_proj, shared.down_proj)
+
+
+def capture_gfx942_copies(layers, first_layer: int, last_layer: int) -> None:
+    """gfx942, before the weights load: wrap the post-load processing of every
+    fused layer's routed experts and separate shared expert, so that the
+    launch's copy (`gfx942_expert_copy`) is made from the checkpoint-order
+    tensors before vLLM converts its own. Made at load, the copies count as
+    model memory when vLLM sizes the KV cache. No-op elsewhere."""
+    if launch_arch() != "gfx942":
+        return
+    for layer in layers:
+        moe = getattr(layer, "block_sparse_moe", None)
+        if (
+            moe is not None
+            and first_layer <= getattr(layer, "layer_id", -1) <= last_layer
+            # a fused shared expert is refused by `MonoLayerWeights.from_layer`
+            and moe.shared_experts is not None
+        ):
+            _capture_gfx942_copy(moe)
+
+
+def _capture_gfx942_copy(moe) -> None:
+    experts = getattr(moe.experts, "routed_experts", moe.experts)
+    gate_up, down = _shared_linears(moe)
+    raw: dict[str, tuple[torch.Tensor, ...]] = {}
+
+    def build() -> bool:
+        if len(raw) < 3:
+            return False
+        w13, s13, w2, s2 = raw["experts"]
+        shared = (*raw["gate_up"], *raw["down"])
+        raw.clear()
+        try:
+            copy = gfx942_expert_copy(w13, s13, w2, s2, shared)
+        except ValueError as err:
+            # reported with every other reason by `model_refusals`
+            moe.mono_gfx942 = str(err)
+            return True
+        kept = getattr(moe, "mono_gfx942", None)
+        if isinstance(kept, Gfx942ExpertCopy):
+            # a reload: the launch and captured graphs read the first copy by
+            # its addresses, so the new one is written into it
+            for name in ("w13", "s13", "w2", "s2"):
+                old, new = getattr(kept, name), getattr(copy, name)
+                old.view(torch.uint8).copy_(new.view(torch.uint8))
+        else:
+            moe.mono_gfx942 = copy
+        return True
+
+    def wrap(module, name: str, grab) -> None:
+        method = module.quant_method
+        original = method.process_weights_after_loading
+
+        def process_weights_after_loading(layer):
+            if layer is module:
+                raw[name] = grab(layer)
+                if not build():
+                    # the copy waits for the other modules; vLLM converts
+                    # these tensors in place meanwhile
+                    raw[name] = tuple(t.clone() for t in raw[name])
+            return original(layer)
+
+        method.process_weights_after_loading = process_weights_after_loading
+
+    def packed(layer) -> tuple[torch.Tensor, torch.Tensor]:
+        return layer.weight.data, layer.weight_scale.data
+
+    wrap(
+        experts,
+        "experts",
+        lambda layer: (
+            layer.w13_weight.data,
+            layer.w13_weight_scale.data,
+            layer.w2_weight.data,
+            layer.w2_weight_scale.data,
+        ),
+    )
+    wrap(gate_up, "gate_up", packed)
+    wrap(down, "down", packed)
+
+
+def _gfx942_copy(layer_id: int, moe, experts) -> Gfx942ExpertCopy:
+    """gfx942: the layer's copy, once its stock MoE is the one the launch
+    reproduces: vLLM's W4A16 Triton experts and a separate shared expert that
+    runs on BF16 activations."""
+    from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp4_w4a16_moe import (
+        AiterW4A16ExpertsMonolithic,
+    )
+
+    _require(
+        not moe.is_fused_shared_expert_enabled and moe.shared_experts is not None,
+        f"layer {layer_id} on gfx942 requires the separate shared expert (vLLM's "
+        "gfx942 MoE kernel does not run a fused one): unset "
+        "VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS",
+    )
+    kernel = getattr(experts.quant_method, "moe_kernel", None)
+    _require(
+        getattr(experts.quant_method, "mxfp4_backend", None)
+        is Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+        and isinstance(
+            getattr(kernel, "fused_experts", None), AiterW4A16ExpertsMonolithic
+        ),
+        f"layer {layer_id} on gfx942 requires the AITER_TRITON_MXFP4_BF16 experts",
+    )
+    for linear in _shared_linears(moe):
+        config = getattr(
+            getattr(getattr(linear, "scheme", None), "ocp_mx_linear", None),
+            "config",
+            None,
+        )
+        _require(
+            config is not None and config.activation_quant_key is None,
+            f"layer {layer_id} on gfx942 requires BF16 shared-expert activations: "
+            "pass --quantization-config.linear.activation null",
+        )
+    copy = getattr(moe, "mono_gfx942", None)
+    _require(
+        not isinstance(copy, str),
+        f"layer {layer_id}: {str(copy).removeprefix('--monokernel ').rstrip('.')}",
+    )
+    _require(
+        isinstance(copy, Gfx942ExpertCopy) and copy.layout == GFX942_COPY_LAYOUT,
+        f"layer {layer_id} has no gfx942 copy of its MXFP4 experts in the "
+        f"{GFX942_COPY_LAYOUT} layout",
+    )
+    assert isinstance(copy, Gfx942ExpertCopy)
+    return copy
 
 
 def _tensor(
@@ -104,25 +354,32 @@ class MonoLayerWeights:
         runner = moe.experts
         experts = getattr(runner, "routed_experts", runner)
 
-        _require(
-            moe.is_fused_shared_expert_enabled and moe.use_aiter_moe_fse,
-            f"layer {layer_id} requires the AITER fused shared expert",
-        )
+        # gfx942: vLLM keeps the experts in another layout there, and the
+        # launch reads the copy made at load (`capture_gfx942_copies`)
+        copy = None
+        if launch_arch() == "gfx942":
+            copy = _gfx942_copy(layer_id, moe, experts)
+        else:
+            _require(
+                moe.is_fused_shared_expert_enabled and moe.use_aiter_moe_fse,
+                f"layer {layer_id} requires the AITER fused shared expert",
+            )
         _require(
             getattr(experts, "top_k", None) == 4,
             f"layer {layer_id} requires top-4 routing",
         )
-        # the kernel reads e8m0_shuffle scales and (16, 16) shuffle_weight
-        # weights, which only this backend's post-load conversion produces
-        _require(
-            getattr(experts.quant_method, "mxfp4_backend", None)
-            is Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
-            f"layer {layer_id} requires the AITER_MXFP4_MXFP4 expert layout",
-        )
-        _require(
-            effective_activation_mode(experts) is EffectiveActivationMode.BF16,
-            f"layer {layer_id} requires effective BF16 expert activations",
-        )
+        if copy is None:
+            # the kernel reads e8m0_shuffle scales and (16, 16) shuffle_weight
+            # weights, which only this backend's post-load conversion produces
+            _require(
+                getattr(experts.quant_method, "mxfp4_backend", None)
+                is Mxfp4MoeBackend.AITER_MXFP4_MXFP4,
+                f"layer {layer_id} requires the AITER_MXFP4_MXFP4 expert layout",
+            )
+            _require(
+                effective_activation_mode(experts) is EffectiveActivationMode.BF16,
+                f"layer {layer_id} requires effective BF16 expert activations",
+            )
         _require(
             float(moe.routed_scaling_factor) == 2.0,
             f"layer {layer_id} routed scale must be 2.0",
@@ -162,10 +419,13 @@ class MonoLayerWeights:
             f"layer {layer_id} requires Gemma norm epsilon 1e-6",
         )
 
-        w13 = experts.w13_weight
-        w2 = experts.w2_weight
-        s13 = experts.w13_weight_scale
-        s2 = experts.w2_weight_scale
+        if copy is not None:
+            w13, w2, s13, s2 = copy.w13, copy.w2, copy.s13, copy.s2
+        else:
+            w13 = experts.w13_weight
+            w2 = experts.w2_weight
+            s13 = experts.w13_weight_scale
+            s2 = experts.w2_weight_scale
         _require(
             w13.dtype == torch.float4_e2m1fn_x2 and w2.dtype == torch.float4_e2m1fn_x2,
             f"layer {layer_id} experts are not MXFP4",

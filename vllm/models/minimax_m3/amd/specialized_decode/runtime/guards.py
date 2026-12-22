@@ -9,7 +9,10 @@ import torch
 from vllm.platforms import current_platform
 
 from .spec import DecodeConfig
-from .weights import MonoLayerWeights
+from .weights import GFX942_DEVICE, MonoLayerWeights, launch_arch
+
+# an unpartitioned MI300X: one CTA per CU on 256 of its 304 CUs
+GFX942_COMPUTE_UNITS = 304
 
 
 def model_refusals(model, config: DecodeConfig) -> list[str]:
@@ -42,8 +45,22 @@ def model_refusals(model, config: DecodeConfig) -> list[str]:
     except ImportError as err:
         reasons.append(f"requires FlyDSL and AITER FlyDSL helpers ({err})")
         return reasons
-    if get_cdna_version() != 4:
+    arch = launch_arch()
+    if arch == "gfx942":
+        from vllm.models.deepseek_v41.amd.mono.common.arch import target_arch
+
+        if not target_arch().startswith(arch):
+            reasons.append(
+                f"FlyDSL compiles for {target_arch()}, not for this GPU ({arch})"
+            )
+    elif get_cdna_version() == 3:
+        reasons.append(
+            f"on CDNA3/gfx942 requires {GFX942_DEVICE} GPUs (MI325X, MI308X and "
+            "the other gfx942 GPUs are not validated)"
+        )
+    elif get_cdna_version() != 4:
         reasons.append("requires CDNA4/gfx950")
+    units = GFX942_COMPUTE_UNITS if arch == "gfx942" else config.blocks
     try:
         cus = current_platform.num_compute_units(
             torch.accelerator.current_device_index()
@@ -51,6 +68,6 @@ def model_refusals(model, config: DecodeConfig) -> list[str]:
     except RuntimeError as err:
         reasons.append(f"cannot determine compute-unit count ({err})")
     else:
-        if cus != config.blocks:
-            reasons.append(f"requires {config.blocks} compute units, found {cus}")
+        if cus != units:
+            reasons.append(f"requires {units} compute units, found {cus}")
     return reasons
