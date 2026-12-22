@@ -1571,11 +1571,7 @@ if not _is_xpu():
 
 if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
-    if USE_PRECOMPILED_EXTENSIONS or (
-        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
-    ):
-        # FA3 requires CUDA 12.3 or later
-        ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C"))
+    ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C"))
     # FA4 CuteDSL - Python-only component for FA4's cute DSL support
     # Optional since this doesn't produce a .so file, just copies Python files
     ext_modules.append(
@@ -1584,26 +1580,14 @@ if _is_cuda():
     if USE_PRECOMPILED_EXTENSIONS or (
         CUDA_HOME and get_nvcc_cuda_version() >= Version("12.9")
     ):
-        # FlashMLA requires CUDA 12.9 or later
-        # Optional since this doesn't get built (produce an .so file) when
-        # not targeting a hopper system
+        # These extensions are optional on unsupported GPU architectures.
         ext_modules.append(CMakeExtension(name="vllm._flashmla_C", optional=True))
         ext_modules.append(
             CMakeExtension(name="vllm._flashmla_extension_C", optional=True)
         )
-        # DeepSelect requires CUDA 12.9 or later (SM100a/SM103a only)
-        # Optional since it won't build on unsupported architectures
         ext_modules.append(CMakeExtension(name="vllm._deepselect_C", optional=True))
-    if USE_PRECOMPILED_EXTENSIONS or (
-        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.0")
-    ):
-        ext_modules.append(CMakeExtension(name="vllm._flashkda_C", optional=True))
-    if envs.VLLM_USE_PRECOMPILED or (
-        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
-    ):
-        # DeepGEMM requires CUDA 12.3+ (SM90/SM100)
-        # Optional since it won't build on unsupported architectures
         ext_modules.append(CMakeExtension(name="vllm._deep_gemm_C", optional=True))
+    ext_modules.append(CMakeExtension(name="vllm._flashkda_C", optional=True))
     # fmha_sm100 is a Python/CuTe-DSL package installed into vllm.third_party.
     ext_modules.append(CMakeExtension(name="vllm.fmha_sm100", optional=True))
     # tml-fa4 is copied into an isolated vllm.third_party package.
@@ -1644,6 +1628,7 @@ package_data = {
         # The ROCm Mamba stochastic-rounding kernels link this LLVM IR.
         "model_executor/layers/mamba/ops/*.ll",
         "kernels/helion/configs/*/*.json",
+        "model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/*.json",
         # Expert placement plans (EPLB initial_placement)
         "distributed/eplb/plans/*.npz",
         "model_executor/layers/quantization/utils/configs/*.json",
@@ -1744,7 +1729,7 @@ setup(
         "zen": ["zentorch==2.14.0.4"],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],
         "tensorizer": ["tensorizer==2.12.1"],
-        "fastsafetensors": ["fastsafetensors >= 0.3.3"],
+        "fastsafetensors": ["fastsafetensors >= 0.5"],
         "instanttensor": ["instanttensor >= 0.2.2"],
         "runai": ["runai-model-streamer[s3,gcs,azure] >= 0.17.1"],
         "audio": [

@@ -28,6 +28,8 @@ from .base import NvFp4LinearKernel, NvFp4LinearLayerConfig
 class CutlassNvFp4LinearKernel(NvFp4LinearKernel):
     """NVFP4 GEMM via the vLLM CUTLASS kernel."""
 
+    backend = "cutlass"
+
     def __init__(self, config: NvFp4LinearLayerConfig) -> None:
         super().__init__(config)
         # The SM120 GEMM can add the bias in its epilogue.

@@ -476,7 +476,7 @@ class InputProcessingContext:
         hf_processor: ProcessorMixin,
         kwargs: Mapping[str, object],
         *,
-        scope: Literal["images_kwargs", "videos_kwargs"],
+        scope: Literal["images_kwargs", "videos_kwargs", "audio_kwargs"],
     ) -> dict[str, Any]:
         """Resolve the kwargs the Hugging Face processor passes to a modality."""
         try:
