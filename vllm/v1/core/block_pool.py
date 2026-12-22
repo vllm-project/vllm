@@ -744,48 +744,24 @@ class BlockPool:
         """Return idle blocks after their last snapshot releases them."""
         cache = self.prefix_cache
         assert cache is not None
-        sub_block = cache.sub_block
-        # Delay moving idle blocks only when no observer can see the batch.
-        batch = not (
-            keep_hashes
-            or self.enable_kv_cache_events
-            or self.cached_block_hashes_by_block
-            or self.metrics_collector
-        )
         reusable = []
         for group in released:
-            filtered = False
+            free = []
             for block in group:
                 if block.cache_ref_cnt:
-                    filtered = True
-                    if sub_block:
+                    if cache.sub_block:
                         self.retain_block_hashes(block, cache.kept_keys(block))
                     continue
                 assert not block.ref_cnt
-                if batch:
-                    key = block.block_hash
-                    if key is not None:
-                        block.reset_hash()
-                        self.cached_block_hash_to_block.pop(key, block.block_id)
-                    continue
                 self.cached_idle_queue.remove(block)
                 if block.block_hash is not None:
                     if keep_hashes:
                         reusable.append(block)
-                        filtered = True
                         continue
                     self._maybe_evict_cached_block(block)
-            # Usually the entire batch is idle and no longer indexed.
-            if filtered:
-                group = [
-                    b for b in group if not b.cache_ref_cnt and b.block_hash is None
-                ]
-            if batch:
-                self.cached_idle_queue.move_to_front(group, self.free_block_queue)
-            else:
-                self.free_block_queue.prepend_n(group)
-        if reusable:
-            self.free_block_queue.append_n(reusable)
+                free.append(block)
+            self.free_block_queue.prepend_n(free)
+        self.free_block_queue.append_n(reusable)
 
     def iter_idle_blocks(self, limit: int) -> Iterator[KVCacheBlock]:
         """Offer up to limit idle blocks, starting with reusable slots."""
@@ -868,18 +844,6 @@ class BlockPool:
         # Clean up metrics tracking first to prevent leaks
         if self.metrics_collector:
             self.metrics_collector.on_block_evicted(block)
-
-        # With one key and no observers, there is no key list to build.
-        if (
-            not block.cache_ref_cnt
-            and not self.enable_kv_cache_events
-            and not self.cached_block_hashes_by_block
-        ):
-            key = block.block_hash
-            if key is None:
-                return False
-            block.reset_hash()
-            return self.cached_block_hash_to_block.pop(key, block.block_id) is not None
 
         evicted_hashes = self._remove_cached_block_hashes(block, lost=lost)
         if not evicted_hashes:
