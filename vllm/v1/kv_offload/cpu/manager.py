@@ -740,12 +740,7 @@ class CPUOffloadingManager(OffloadingManager):
         # One head-to-tail order across groups needs every position.
         if len(positions) == len(keys):
             keys.sort(key=positions.__getitem__)
-        self._policy.on_request_finished(
-            keys,
-            state.inserted_keys - state.reused_keys,
-            state.reused_keys,
-            req_context,
-        )
+        self._policy.on_request_finished(keys, state.reused_keys, req_context)
         return state
 
     @override

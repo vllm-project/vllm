@@ -214,11 +214,9 @@ class ARCCachePolicy(CachePolicy):
     def on_request_finished(
         self,
         keys: Sequence[OffloadKey],
-        insertion_only_keys: set[OffloadKey],
         reused_keys: set[OffloadKey],
         req_context: ReqContext,
     ) -> None:
-        del insertion_only_keys
         state = self._running_by_request.pop(req_context.req_id, None)
         if state is not None:
             for _, key in state.entries:
@@ -229,8 +227,8 @@ class ARCCachePolicy(CachePolicy):
 
         for key in reversed(keys):
             if key not in reused_keys:
-                # A store is not a frequency hit. Preserve T1 membership
-                # while still restoring tail-to-head recency.
+                # A store or a pending offer is not a frequency hit. Preserve
+                # T1 membership while still restoring tail-to-head recency.
                 if key in self.t1:
                     self.t1.move_to_end(key)
                     self._bump_rank(key, in_t2=False)

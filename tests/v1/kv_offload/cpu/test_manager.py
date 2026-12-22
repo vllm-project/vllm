@@ -1230,7 +1230,7 @@ def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
         chunk = ChunkStatus(i)
         chunk.ref_cnt = 0
         policy.insert(key, chunk, None, _EMPTY_REQ_CTX)
-    policy.on_request_finished([frequent], set(), {frequent}, _EMPTY_REQ_CTX)
+    policy.on_request_finished([frequent], {frequent}, _EMPTY_REQ_CTX)
     set_lease_count(policy, recent, 1)
 
     evicted = policy.evict(2, set())
@@ -2572,8 +2572,8 @@ def test_request_finish_forwards_grouped_deduplicated_accesses(monkeypatch):
 
     received = []
 
-    def on_request_finished(keys, insertion_only_keys, reused_keys, req_context):
-        received.append((keys, insertion_only_keys, reused_keys, req_context))
+    def on_request_finished(keys, reused_keys, req_context):
+        received.append((keys, reused_keys, req_context))
 
     monkeypatch.setattr(manager._policy, "on_request_finished", on_request_finished)
     manager.on_request_finished(ctx)
@@ -2582,7 +2582,6 @@ def test_request_finish_forwards_grouped_deduplicated_accesses(monkeypatch):
     assert received == [
         (
             [existing, group_0_new, group_1_head, group_1_tail],
-            {group_0_new, group_1_head, group_1_tail},
             {existing},
             ctx,
         )
@@ -2620,8 +2619,8 @@ def test_failed_store_records_access_once_and_uses_store_miss_hook(monkeypatch):
 
     finalized = []
 
-    def on_request_finished(keys, insertion_only_keys, reused_keys, req_context):
-        finalized.append((keys, insertion_only_keys, reused_keys, req_context))
+    def on_request_finished(keys, reused_keys, req_context):
+        finalized.append((keys, reused_keys, req_context))
 
     monkeypatch.setattr(manager, "_record_request_cache_access", record_access)
     monkeypatch.setattr(manager._policy, "on_store_miss", on_store_miss)
@@ -2638,7 +2637,7 @@ def test_failed_store_records_access_once_and_uses_store_miss_hook(monkeypatch):
 
     manager.on_request_finished(ctx)
     assert finalized == [
-        ([candidate, resident], set(), {resident}, ctx),
+        ([candidate, resident], {resident}, ctx),
     ]
 
     manager.complete_load([resident], pin_ctx)
