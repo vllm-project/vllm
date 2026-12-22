@@ -26,6 +26,10 @@ from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 import regex as re
+from jsonschema import SchemaError, ValidationError
+from jsonschema.validators import validator_for
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionToolsParam
 from vllm.parser.engine.events import EventType, SemanticEvent
@@ -80,6 +84,15 @@ def _decode_value(raw: str) -> object:
         return json.loads(raw)
     except ValueError:
         return raw
+
+
+def _unique_json_members(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON member")
+        result[key] = value
+    return result
 
 
 @functools.cache
@@ -343,11 +356,64 @@ class MuseParser(ParserEngine):
         match = _INVOKE_RE.match(raw_args)
         if match is None:
             return "{}"
+        name = self._registered_name(match.group(1))
         properties, extra = self._parameter_types.for_tools(self._tools).get(
-            self._registered_name(match.group(1)), ({}, None)
+            name, ({}, None)
         )
+        parameters = _PARAMETER_RE.findall(match.group(2))
         arguments = {
             key: convert_value(raw, properties.get(key, extra), _decode_value)
-            for key, raw in _PARAMETER_RE.findall(match.group(2))
+            for key, raw in parameters
         }
+        if len(parameters) == 1 and isinstance(arguments[parameters[0][0]], str):
+            recovered = self._recover_json_members(name, *parameters[0])
+            if recovered is not None:
+                arguments = recovered
         return json.dumps(arguments, ensure_ascii=False)
+
+    def _recover_json_members(self, name: str, key: str, raw: str) -> dict | None:
+        """Accept complete JSON members inside a single array parameter tag."""
+        if not raw.lstrip().startswith("["):
+            return None
+        functions = [
+            tool.function if isinstance(tool, ChatCompletionToolsParam) else tool
+            for tool in get_function_tools(self._tools or [])
+        ]
+        schemas = [tool.parameters for tool in functions if tool.name == name]
+        if len(schemas) != 1 or not isinstance(schemas[0], dict):
+            return None
+        schema = schemas[0]
+        properties = schema.get("properties", {})
+        if schema.get("type") != "object" or not isinstance(properties, dict):
+            return None
+        parameter = properties.get(key)
+        if not isinstance(parameter, dict) or parameter.get("type") != "array":
+            return None
+        try:
+            recovered = json.loads(
+                "{" + json.dumps(key) + ":" + raw + "}",
+                object_pairs_hook=_unique_json_members,
+            )
+            if len(recovered) < 2 or not recovered.keys() <= properties.keys():
+                return None
+            json.dumps(recovered, allow_nan=False)
+            validator = (
+                validator_for(schema, default=None)
+                if "$schema" in schema
+                else validator_for(schema)
+            )
+            if validator is None:
+                return None
+            validator.check_schema(schema)
+            # An empty registry never retrieves external schema references.
+            validator(schema, registry=Registry()).validate(recovered)
+            return recovered
+        except (
+            ValueError,
+            TypeError,
+            RecursionError,
+            SchemaError,
+            ValidationError,
+            Unresolvable,
+        ):
+            return None
