@@ -3,6 +3,7 @@
 """Spec for direct device <-> filesystem offloading."""
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from typing_extensions import override
@@ -10,12 +11,14 @@ from typing_extensions import override
 from vllm.v1.kv_offload.base import (
     CanonicalKVCaches,
     KVCacheAccess,
+    Locality,
     OffloadingManager,
     OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.factory import resolve_enable_kv_events
 from vllm.v1.kv_offload.file_mapper import FileMapper
 from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
 from vllm.v1.kv_offload.fs.manager import DEFAULT_INDEX_SIZE, FSOffloadingManager
@@ -25,7 +28,12 @@ class FSOffloadingSpec(OffloadingSpec):
     """Offloads KV directly between device memory and files, with the worker
     backend picked by the fs_backend key (see FSWorkerFactory)."""
 
-    extra_config_keys = OffloadingSpec.extra_config_keys | {"root_dir", "fs_index_size"}
+    extra_config_keys = OffloadingSpec.extra_config_keys | {
+        "root_dir",
+        "fs_index_size",
+        "enable_kv_events",
+        "locality",
+    }
 
     @classmethod
     @override
@@ -44,6 +52,9 @@ class FSOffloadingSpec(OffloadingSpec):
 
     def __init__(self, config: OffloadingConfig):
         super().__init__(config)
+        self.kv_events_config = replace(
+            self.kv_events_config, primary_removal_expected=False
+        )
         # Fail at startup, on the scheduler too, if the backend is unknown.
         FSWorkerFactory.get_worker_cls(self.extra_config)
         root_dir = self.extra_config.get("root_dir")
@@ -53,6 +64,8 @@ class FSOffloadingSpec(OffloadingSpec):
         self.index_size = int(
             self.extra_config.get("fs_index_size", DEFAULT_INDEX_SIZE)
         )
+        locality = self.extra_config.get("locality")
+        self.locality = Locality(locality) if locality is not None else None
         # Same naming as the FS secondary tier, so either can read the other's
         # files.
         self.file_mapper = FileMapper.from_offloading_spec(
@@ -73,6 +86,12 @@ class FSOffloadingSpec(OffloadingSpec):
             self._manager = FSOffloadingManager(
                 file_mapper=self.file_mapper,
                 index_size=self.index_size,
+                enable_events=resolve_enable_kv_events(
+                    self.kv_events_config,
+                    bool(self.extra_config.get("enable_kv_events", False)),
+                    "FSOffloadingSpec",
+                ),
+                locality=self.locality,
             )
         return self._manager
 
