@@ -142,6 +142,8 @@ class ResolvedHiSparseConfig:
     # verification row's top-k.
     max_union_rows: int
     eager_host_mirror: bool = True
+    shared_hot_pool: bool = False
+    shared_hot_pool_gib: float | None = None
 
     @classmethod
     def from_vllm_config(
@@ -174,7 +176,7 @@ class ResolvedHiSparseConfig:
                 f"{min_device_buffer_size}."
             )
         max_device_buffer_size = torch.iinfo(torch.int16).max + 1
-        if device_buffer_size > max_device_buffer_size:
+        if not config.shared_hot_pool and device_buffer_size > max_device_buffer_size:
             raise ValueError(
                 "HiSparse device_buffer_size exceeds the int16 slot-index "
                 f"limit: got {device_buffer_size}, maximum is "
@@ -198,6 +200,8 @@ class ResolvedHiSparseConfig:
             device_buffer_size=device_buffer_size,
             max_union_rows=min_device_buffer_size,
             eager_host_mirror=config.eager_host_mirror,
+            shared_hot_pool=config.shared_hot_pool,
+            shared_hot_pool_gib=config.shared_hot_pool_gib,
         )
 
     def in_units(self, rows_per_unit: int) -> ResolvedHiSparseConfig:
@@ -756,7 +760,9 @@ class HiSparseRuntime:
         # block table and need not be contiguous in the shared slab.
         self.hot_buffer_stride = config.device_buffer_size
         self.max_union_rows = config.max_union_rows
-        if self.device.type == "cuda":
+        self.use_shared_hot_pool = config.shared_hot_pool
+        self.shared_hot_pool_gib = config.shared_hot_pool_gib
+        if self.device.type == "cuda" and not self.use_shared_hot_pool:
             _check_residency_shared_memory(self.device, config)
 
         row_bytes = row_width * kv_dtype.itemsize
@@ -799,6 +805,9 @@ class HiSparseRuntime:
         self.host_pool: HiSparseHostPool | None = None
         self.request_state_indices: torch.Tensor | None = None
         self.device_group_index = -1
+        self.shared_pool: Any = None
+        self.shared_pool_binding: Any = None
+        self.hot_byte_offset: int = 0
         self._swap_step.clear()
         self._swap_staged.clear()
         self._layer_ready_events.clear()
@@ -852,6 +861,7 @@ class HiSparseRuntime:
         )
         self.hot_backing = raw_tensor
         self.hot_block_table = block_table
+        self.hot_byte_offset = byte_offset
         unit = self.rows_per_unit
         if unit == 1:
             self.residency_hot = self.hot
@@ -917,6 +927,41 @@ class HiSparseRuntime:
         )
         self.cache_ops = self.backend.create_cache_ops(self)
 
+    def bind_shared_hot_pool(
+        self,
+        pool: Any,
+        *,
+        layer_id: int,
+        layer_shared_base_unit: int,
+        full_backing: torch.Tensor,
+        byte_offset: int,
+    ) -> None:
+        """Bind this runtime to a GPU-wide shared PureLRU hot pool."""
+        self.shared_pool = pool
+        self.shared_pool_binding = pool.register_layer(
+            layer_id=layer_id,
+            layer_shared_base_unit=layer_shared_base_unit,
+        )
+        self.hot_backing = full_backing
+        unit = self.rows_per_unit
+        unit_bytes = unit * self.row_width * self.kv_dtype.itemsize
+        total_bytes = full_backing.numel() * full_backing.element_size()
+        num_units = (total_bytes - byte_offset) // unit_bytes
+        flat_view = (
+            full_backing.view(torch.uint8)[byte_offset:][: num_units * unit_bytes]
+            .view(self.kv_dtype)
+            .view(num_units, unit * self.row_width)
+        )
+        self.hot_units = flat_view
+        if unit == 1:
+            block_size = self.hot.block_size
+            usable_blocks = num_units // block_size
+            attn_view = flat_view[: usable_blocks * block_size].view(
+                usable_blocks, block_size, self.row_width
+            )
+            self.hot = replace(self.hot, attention_cache=attn_view)
+            self.residency_hot = self.hot
+
     def gather_prefill_cache(
         self,
         kv_cache: torch.Tensor,
@@ -956,8 +1001,11 @@ class HiSparseRuntime:
         group = self.index_group
         compute_stream = torch.accelerator.current_stream()
         compute_stream.wait_stream(group.copy_stream)
-        group.device_global_indices.fill_(-1)
-        group.lru_slots.copy_(group.lru_init.expand_as(group.lru_slots))
+        if self.shared_pool is not None:
+            self.shared_pool.reset()
+        else:
+            group.device_global_indices.fill_(-1)
+            group.lru_slots.copy_(group.lru_init.expand_as(group.lru_slots))
         group.swap_stats.zero_()
         group.copy_stream.wait_stream(compute_stream)
 
@@ -971,6 +1019,9 @@ class HiSparseRuntime:
             # Slots come in whole blocks, so every unit appears rows_per_unit
             # times in a row.
             sorted_slots = sorted_slots[:: self.rows_per_unit] // self.rows_per_unit
+        if self.shared_pool is not None:
+            self.shared_pool.mark_dirty(sorted_slots.to(torch.int32))
+            return
         device_global_indices = self.index_group.device_global_indices
         active_indices = device_global_indices.index_select(0, state_indices)
         positions = torch.searchsorted(sorted_slots, active_indices)
@@ -1089,6 +1140,64 @@ class HiSparseRuntime:
             shared.swap_counts[shared_rows],
         )
 
+    def _resolve_and_stage_shared_pool(
+        self,
+        *,
+        device_handle: HiSparseCacheHandle,
+        req_id_per_token: torch.Tensor,
+        block_table: torch.Tensor,
+        logical_topk_indices: torch.Tensor,
+        block_size: int,
+        return_valid_counts: bool,
+        shared_rows: slice,
+        attention_indices_out: torch.Tensor | None,
+        valid_counts_out: torch.Tensor | None,
+        num_valid_rows: torch.Tensor,
+    ) -> None:
+        assert self.shared_pool is not None and self.shared_pool_binding is not None
+        num_tokens = logical_topk_indices.shape[0]
+        group = self.index_group
+        shared = group.shared_topk
+        first_request = device_handle.forward.request_offset
+        request_state_indices = self.request_state_indices
+        assert request_state_indices is not None
+        physical_topk_indices = (
+            shared.physical_topk_indices[shared_rows]
+            if attention_indices_out is None
+            else attention_indices_out
+        )
+        valid_topk_counts = None
+        if return_valid_counts:
+            valid_topk_counts = (
+                shared.valid_topk_counts[shared_rows]
+                if valid_counts_out is None
+                else valid_counts_out
+            )
+        host_block_units = block_size // self.rows_per_unit
+        dev_block_units = (
+            device_handle.view.block_size // self.rows_per_unit
+            if device_handle is not None and device_handle.view is not None
+            else 0
+        )
+        self.shared_pool.resolve_and_gather(
+            binding=self.shared_pool_binding,
+            host_cache=self.residency_host_cache,
+            logical_units=logical_topk_indices,
+            req_id_per_token=req_id_per_token[:num_tokens].contiguous(),
+            req_state_indices=request_state_indices[first_request:],
+            host_block_table=block_table[first_request:],
+            device_block_table=(
+                device_handle.block_table if device_handle is not None else None
+            ),
+            num_valid_rows=num_valid_rows,
+            out_physical_units=physical_topk_indices,
+            valid_counts=valid_topk_counts,
+            swap_stats=group.swap_stats,
+            host_block_units=host_block_units,
+            dev_block_units=dev_block_units,
+            dev_attn_block_stride=self.residency_hot.attention_block_stride,
+        )
+
     def _resolve_and_stage_group(
         self,
         *,
@@ -1110,6 +1219,21 @@ class HiSparseRuntime:
         else:
             group.copy_stream.wait_stream(compute_stream)
         with group.copy_stream:
+            if self.shared_pool is not None:
+                self._resolve_and_stage_shared_pool(
+                    device_handle=device_handle,
+                    req_id_per_token=req_id_per_token,
+                    block_table=block_table,
+                    logical_topk_indices=logical_topk_indices,
+                    block_size=block_size,
+                    return_valid_counts=return_valid_counts,
+                    shared_rows=shared_rows,
+                    attention_indices_out=attention_indices_out,
+                    valid_counts_out=valid_counts_out,
+                    num_valid_rows=num_valid_rows,
+                )
+                self._mark_staged(group.copy_stream)
+                return
             self._launch_residency_kernel(
                 device_handle=device_handle,
                 req_id_per_token=req_id_per_token,
@@ -1223,6 +1347,11 @@ class HiSparseSlotInvalidator:
         unit = units.pop()
         if unit > 1:
             written_slots = written_slots[:num_tokens] // unit
+        if leaders[0].shared_pool is not None:
+            leaders[0].shared_pool.mark_dirty(
+                written_slots[:num_tokens].to(torch.int32)
+            )
+            return
         tables = [leader.index_group.device_global_indices for leader in leaders]
         key = tuple(int64_address(table) for table in tables)
         group_table = self._group_tables.get(key)

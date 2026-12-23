@@ -40,6 +40,16 @@ class HiSparseConfig:
     `--kv-transfer-config` (e.g. NIXL for P/D) is kept as written and composed
     with them through `MultiConnector`."""
 
+    shared_hot_pool: bool = False
+    """Use a single GPU-wide shared exact-LRU hot pool (PureLRU) across all
+    active requests and sparse layers instead of static per-request,
+    per-layer hot-buffer partitions."""
+
+    shared_hot_pool_gib: float | None = Field(default=None, gt=0)
+    """Explicit HBM budget in GiB for the GPU-wide shared hot pool when
+    `shared_hot_pool=True`. Defaults to the equivalent total hot-buffer budget
+    (`max_num_seqs * device_buffer_size * num_sparse_layers`)."""
+
 
 @config
 class AttentionConfig:
