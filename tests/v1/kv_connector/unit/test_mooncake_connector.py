@@ -3778,6 +3778,7 @@ def test_sleep_unregisters_and_restores_kv_caches():
 
 
 def test_sleep_retries_failed_unregistration():
+    """A failed unregister must stay retryable and must not look like sleep."""
     kv_cache_config, kv_caches = _sleep_kv_fixture()
     with mooncake_register_worker(kv_cache_config) as (worker, reg):
         worker.register_kv_caches(kv_caches)
@@ -4013,6 +4014,7 @@ async def test_restore_kv_caches_allows_send_again():
 
 @pytest.mark.asyncio
 async def test_pending_push_cannot_cross_sleep_and_wake():
+    """A push waiting for blocks must not start after sleep and wake."""
     kv_cache_config, kv_caches = _sleep_kv_fixture()
     with mooncake_register_worker(kv_cache_config, kv_role="kv_producer") as (
         worker,

@@ -1122,13 +1122,14 @@ def test_read_leases_rejects_expired_renew_and_report():
 
 
 def test_read_leases_keep_expired_reader_during_drain():
+    """Drain must keep an expired reader until the remote READ reports done."""
     leases = ReadLeases()
     reader = ("d-engine", 0, 0)
     assert leases.hand_out("xfer", reader, now=10.0)
     assert not leases.renew("xfer", reader, timeout=1.0, now=12.0, keep_expired=True)
-    assert leases.has_readers()
+    assert leases.holders("xfer") == [reader]
     assert not leases.report("xfer", reader, timeout=1.0, now=12.1)
-    assert not leases.has_readers()
+    assert not leases.holders("xfer")
 
 
 @pytest.mark.parametrize("producer_lease", [0.2], indirect=True)
@@ -1271,6 +1272,7 @@ async def test_producer_sleep_rejects_new_pull_and_restores(pair):
 
 @pytest.mark.asyncio
 async def test_pending_pull_cannot_cross_sleep_and_wake(pair):
+    """A pull waiting for blocks must not start after sleep and wake."""
     producer, decoder = pair.producer, pair.decoder
     pair.fill()
     pair.read({"d-req-pending": ("xfer-pending", [[10]])})
@@ -1302,7 +1304,9 @@ async def test_producer_unregister_waits_for_remote_read(pair):
 
     sleep = asyncio.create_task(asyncio.to_thread(producer.unregister_kv_caches))
     try:
-        await wait_for(lambda: producer._kv_xfers_blocked)
+        done, _ = await asyncio.wait({sleep}, timeout=0.5)
+        assert not done
+        assert transfer_engine(producer).registered
         pair.ready("xfer-late", "p-req-late", [[3]])
         pair.read({"d-req-late": ("xfer-late", [[11]])})
         assert await wait_for(lambda: finished_recved(decoder)) == {"d-req-late"}
