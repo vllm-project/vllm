@@ -52,6 +52,61 @@ def _canonical_block_sizes(
     return canonical_bytes_per_block
 
 
+def _canonical_tensor_layout(
+    layer_refs_per_group: list[list[CanonicalKVCacheRef]], num_tensors: int
+) -> list[tuple[int, int]]:
+    """Per-tensor `(row_offset, canonical_block_bytes)` within a chunk row.
+
+    Disjoint cache groups each start at byte 0 in ref order so mixed-page-size
+    packed groups do not stack past `row_stride`. Groups sharing any
+    `tensor_idx` (legacy overlaid LBNHC/LBHNC layouts, which may visit shared
+    indices in different orders) stay in one component laid out consecutively
+    from byte 0 in ascending `tensor_idx` order.
+    """
+    sizes = _canonical_block_sizes(layer_refs_per_group, num_tensors)
+    parent = list(range(num_tensors))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for layer_refs in layer_refs_per_group:
+        if not layer_refs:
+            continue
+        first = find(layer_refs[0].tensor_idx)
+        for ref in layer_refs[1:]:
+            root = find(ref.tensor_idx)
+            if root != first:
+                parent[root] = first
+
+    groups_by_root: dict[int, list[list[CanonicalKVCacheRef]]] = {}
+    for layer_refs in layer_refs_per_group:
+        if layer_refs:
+            groups_by_root.setdefault(find(layer_refs[0].tensor_idx), []).append(
+                layer_refs
+            )
+
+    offsets: list[int | None] = [None] * num_tensors
+    for comp_groups in groups_by_root.values():
+        if len(comp_groups) == 1:
+            order = [ref.tensor_idx for ref in comp_groups[0]]
+        else:
+            order = sorted({ref.tensor_idx for refs in comp_groups for ref in refs})
+        group_offset = 0
+        for t_idx in order:
+            assert offsets[t_idx] is None, f"Duplicate canonical tensor {t_idx}"
+            offsets[t_idx] = group_offset
+            group_offset += sizes[t_idx]
+
+    result: list[tuple[int, int]] = []
+    for off, size in zip(offsets, sizes):
+        assert off is not None
+        result.append((off, size))
+    return result
+
+
 def pin_mmap_region(
     region: SharedOffloadRegion,
     worker_slot_only: bool = False,
@@ -189,8 +244,8 @@ class LocalCPUEndpoint(CPUEndpoint):
             self._host_memory_is_pinned = self._pin_memory and (
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
             )
-            canonical_bytes_per_block = (
-                _canonical_block_sizes(
+            canonical_layout_views = (
+                _canonical_tensor_layout(
                     kv_caches.group_data_refs, len(kv_caches.tensors)
                 )
                 if canonical_layout
@@ -201,10 +256,12 @@ class LocalCPUEndpoint(CPUEndpoint):
                 device_page_size_bytes = kv_cache_tensor.page_size_bytes
                 cpu_page_size_bytes = device_page_size_bytes * blocks_per_chunk
 
-                if canonical_bytes_per_block is not None:
+                if canonical_layout_views is not None:
                     assert mmap_region is not None
-                    cpu_tensor = mmap_region.create_next_canonical_view(
-                        canonical_bytes_per_block[t_idx] * blocks_per_chunk
+                    row_offset, canonical_bytes = canonical_layout_views[t_idx]
+                    cpu_tensor = mmap_region.create_canonical_view(
+                        row_offset * blocks_per_chunk,
+                        canonical_bytes * blocks_per_chunk,
                     )
                 elif mmap_region is not None:
                     cpu_tensor = mmap_region.create_next_worker_view(

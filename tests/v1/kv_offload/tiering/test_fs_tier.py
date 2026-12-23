@@ -1528,17 +1528,23 @@ def test_direct_head_sharded_fs_misses_across_tp_sizes(tmp_path):
         canon_reader.shutdown()
 
 
-def test_canonical_fs_isolates_incompatible_kv_layouts(tmp_path):
+@pytest.mark.parametrize(
+    ("writer_layout", "other_layout"),
+    [("LBNHC", "LBHNC"), ("BLHNC", "LBHNC"), ("BLNHC", "LBNHC")],
+)
+def test_canonical_fs_isolates_incompatible_kv_layouts(
+    tmp_path, writer_layout, other_layout
+):
     """Canonical FS hits across TP for the same layout family and misses when
-    the KV cache layout family differs (NHD vs HND)."""
+    the KV cache layout family differs (including packed vs layer-outermost)."""
     writer_spec = make_gqa_offloading_spec(
-        1, canonical=True, layout="LBNHC", total_kv_heads=4
+        1, canonical=True, layout=writer_layout, total_kv_heads=4
     )
     same_layout_spec = make_gqa_offloading_spec(
-        2, canonical=True, layout="LBNHC", total_kv_heads=4
+        2, canonical=True, layout=writer_layout, total_kv_heads=4
     )
     other_layout_spec = make_gqa_offloading_spec(
-        2, canonical=True, layout="LBHNC", total_kv_heads=4
+        2, canonical=True, layout=other_layout, total_kv_heads=4
     )
     chunk_bytes = writer_spec.kv_bytes_per_chunk
     expected = torch.arange(2 * chunk_bytes, dtype=torch.int64).reshape(2, -1)

@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.cpu.endpoints import local as endpoint_module
 from vllm.v1.kv_offload.cpu.endpoints.local import (
     LocalCPUEndpoint,
     _canonical_block_sizes,
+    _canonical_tensor_layout,
     pin_mmap_region,
 )
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
@@ -202,6 +203,27 @@ def test_canonical_block_sizes_take_max_per_tensor():
     small = CanonicalPageMapping(2048, 512, (identity,), 1, 0, False)
     refs = [[_ref(_nhd_mapping(), 0), _ref(small, 0)], [_ref(small, 1)]]
     assert _canonical_block_sizes(refs, 2) == [4096, 2048]
+
+
+def test_canonical_tensor_layout_isolates_groups_from_offset_zero():
+    """Disjoint groups start from byte 0; groups sharing tensor indices keep
+    ascending tensor_idx offsets even when visited in different orders."""
+    r4k = _ref(_nhd_mapping(), 0)
+    r4k_b = _ref(_nhd_mapping(), 1)
+    big_map = CanonicalPageMapping(
+        8192, 8192, (CopyRun(0, 0, 8192, 1, 8192, 8192),), 1, 0, True
+    )
+    r8k = _ref(big_map, 2)
+    assert _canonical_tensor_layout([[r4k, r4k_b], [r8k]], 3) == [
+        (0, 4096),
+        (4096, 4096),
+        (0, 8192),
+    ]
+    assert _canonical_tensor_layout([[r4k, r4k_b, r8k], [r4k, r8k, r4k_b]], 3) == [
+        (0, 4096),
+        (4096, 4096),
+        (8192, 8192),
+    ]
 
 
 @pytest.mark.parametrize("worker_slot_only", [False, True])

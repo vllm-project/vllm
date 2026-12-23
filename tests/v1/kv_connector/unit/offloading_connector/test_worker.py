@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import cast
 from unittest.mock import MagicMock
@@ -1391,3 +1392,414 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+def _packed_kv_cache_config(
+    spec: AttentionSpec,
+    layers: list[str],
+    layout: KVCacheLayout,
+    *,
+    num_blocks: int = NUM_BLOCKS,
+) -> KVCacheConfig:
+    from vllm.v1.kv_cache_interface import compute_layout_strides
+
+    layer_stride, block_stride, *_ = compute_layout_strides(
+        spec, num_blocks, len(layers), layout
+    )
+    tensor = KVCacheTensor(
+        size=len(layers) * spec.page_size_bytes * num_blocks,
+        layers=layers,
+        layer_stride=layer_stride,
+        block_stride=block_stride,
+    )
+    return KVCacheConfig(num_blocks, [tensor], [make_kv_cache_group(layers, spec)])
+
+
+def _register_packed_canonical(
+    kv_cache_config: KVCacheConfig,
+    layout: KVCacheLayout,
+    *,
+    tp_size: int = 1,
+    rank: int = 0,
+    total_kv_heads: int = NUM_KV_HEADS,
+    kernel_block_sizes: list[int] | None = None,
+    canonical_layout: bool = True,
+    device: torch.device | None = None,
+):
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    kv_caches = allocate_kv_cache(
+        kv_cache_config,
+        device or torch.device(f"{DEVICE_TYPE}:0"),
+        layout,
+        kernel_block_sizes,
+    )
+    worker, spec = _make_worker(
+        kv_cache_config, rank=rank, canonical_layout=canonical_layout
+    )
+    cfg = _single_rank_vllm_config(total_kv_heads)
+    cfg.parallel_config.tensor_parallel_size = cfg.parallel_config.world_size = tp_size
+    cfg.parallel_config.rank = rank
+    worker.vllm_config = cfg
+    worker.register_kv_caches(kv_caches)
+    return kv_caches, spec.get_worker.call_args[0][0]
+
+
+def _run_copy_planner(
+    kv_caches: CanonicalKVCaches, cpu_rows: list, num_blocks: int, device_to_cpu: bool
+) -> None:
+    import ctypes
+
+    import numpy as np
+
+    from vllm.v1.kv_offload.base import GPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.worker import CopyPlanner
+    from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+    assert all(t.tensor.is_cpu for t in kv_caches.tensors)
+    planner = CopyPlanner(
+        cpu_rows, 1, kv_caches.group_data_refs, device_to_cpu, canonical_layout=True
+    )
+    block_ids = list(range(num_blocks))
+    ptrs = resolve_device_pointers(
+        GPULoadStoreSpec(block_ids, (num_blocks,), (0,)), kv_caches
+    )
+    n = planner._estimate_max_copy_ops([num_blocks])
+    src, dst, sizes = (np.empty(n, dtype=np.uint64) for _ in range(3))
+    filled, _ = planner._fill_ops(ptrs, CPULoadStoreSpec(block_ids), src, dst, sizes)
+    for s, d, sz in zip(src[:filled], dst[:filled], sizes[:filled]):
+        ctypes.memmove(int(d), int(s), int(sz))
+
+
+@contextmanager
+def _canonical_endpoint(canonical: CanonicalKVCaches, row_bytes: int, mmap_path):
+    from tests.v1.kv_offload.cpu.helpers import _cleanup_file, _make_region
+    from vllm.utils.math_utils import round_up
+    from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
+    from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+    from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+    num_chunks = canonical.tensors[0].tensor.shape[0]
+    row_stride = round_up(row_bytes, SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT)
+    region = _make_region(
+        "packed-canonical-test",
+        num_chunks=num_chunks,
+        cpu_page_size=row_stride,
+        populate=False,
+        mmap_path=str(mmap_path),
+    )
+    endpoint = None
+    try:
+        endpoint = LocalCPUEndpoint(
+            kv_caches=canonical,
+            blocks_per_chunk=1,
+            num_cpu_chunks=num_chunks,
+            mmap_region=region,
+            canonical_layout=True,
+            runtime=MagicMock(spec=DeviceRuntime),
+        )
+        yield region, endpoint
+    finally:
+        if endpoint is not None:
+            endpoint.cleanup()
+        else:
+            region.abort_startup_cleanup()
+        _cleanup_file(str(mmap_path))
+
+
+def _validate_tiering_canonical(canonical: CanonicalKVCaches) -> bool:
+    from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
+
+    cfg = _offloading_config(rank=0)
+    tiering = TieringOffloadingSpec(
+        replace(
+            cfg,
+            extra_config={"cpu_bytes_to_use": 1 << 20},
+            canonical_layout=True,
+            parallel=replace(cfg.parallel, is_parallelism_agnostic=True),
+        )
+    )
+    tiering._validate_canonical_refs(canonical)
+    assert tiering.all_layers_portable is not None
+    return tiering.all_layers_portable
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.BLHNC, KVCacheLayout.BLNHC])
+def test_register_packed_canonical_cross_tp_roundtrip(layout: KVCacheLayout, tmp_path):
+    """Packed BLHNC/BLNHC caches roundtrip bit-exact across TP=1 and TP=2 via
+    CopyPlanner and LocalCPUEndpoint; direct mode keeps whole-slot offload."""
+    layers = ["layer0", "layer1"]
+    tp1_spec = AttentionSpec(
+        block_size=4, num_kv_heads=4, head_size=16, dtype=torch.int8
+    )
+    tp2_spec = replace(tp1_spec, num_kv_heads=2)
+    slot_bytes, num_blocks = 2 * tp1_spec.page_size_bytes, 3
+
+    cpu = torch.device("cpu")
+    _, direct = _register_packed_canonical(
+        _packed_kv_cache_config(tp1_spec, layers, layout, num_blocks=num_blocks),
+        layout,
+        total_kv_heads=4,
+        canonical_layout=False,
+        device=cpu,
+    )
+    assert len(direct.tensors) == 1
+    assert direct.group_data_refs == [[CanonicalKVCacheRef(0, slot_bytes)]]
+
+    tp1_views, tp1_canon = _register_packed_canonical(
+        _packed_kv_cache_config(tp1_spec, layers, layout, num_blocks=num_blocks),
+        layout,
+        total_kv_heads=4,
+        device=cpu,
+    )
+    assert len(tp1_canon.tensors) == 2
+    assert _validate_tiering_canonical(tp1_canon) is True
+    gen = torch.Generator().manual_seed(7)
+    for layer in layers:
+        tp1_views[layer].copy_(
+            torch.randint(
+                -128, 128, tp1_views[layer].shape, dtype=torch.int8, generator=gen
+            )
+        )
+    tp2_ranks = [
+        _register_packed_canonical(
+            _packed_kv_cache_config(tp2_spec, layers, layout, num_blocks=num_blocks),
+            layout,
+            tp_size=2,
+            rank=r,
+            total_kv_heads=4,
+            device=cpu,
+        )
+        for r in range(2)
+    ]
+    with (
+        _canonical_endpoint(tp1_canon, slot_bytes, tmp_path / "w.mmap") as (rw, ew),
+        _canonical_endpoint(tp2_ranks[0][1], slot_bytes, tmp_path / "r.mmap") as (
+            rr,
+            er,
+        ),
+    ):
+        _run_copy_planner(tp1_canon, ew.cpu_rows, num_blocks, True)
+        for r, (views2, canon2) in enumerate(tp2_ranks):
+            _run_copy_planner(canon2, ew.cpu_rows, num_blocks, False)
+            for layer in layers:
+                assert torch.equal(
+                    views2[layer], tp1_views[layer][:, r * 2 : (r + 1) * 2]
+                )
+            _run_copy_planner(canon2, er.cpu_rows, num_blocks, True)
+        assert torch.equal(
+            rw.base_tensor.view(num_blocks, -1)[:, :slot_bytes],
+            rr.base_tensor.view(num_blocks, -1)[:, :slot_bytes],
+        )
+
+
+def test_register_packed_canonical_mixed_groups(tmp_path):
+    """Mixed-page-size packed groups certify portable mappings and lay out from
+    byte 0 in LocalCPUEndpoint."""
+    spec_a = AttentionSpec(block_size=4, num_kv_heads=2, head_size=64, dtype=torch.int8)
+    spec_b = AttentionSpec(
+        block_size=4, num_kv_heads=2, head_size=128, dtype=torch.int8
+    )
+    page_a, page_b = spec_a.page_size_bytes, spec_b.page_size_bytes
+    cfg = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(page_b * 2, ["g0_l0", "g0_l1"], page_a, page_b),
+            KVCacheTensor(page_b * 2, ["g1_l0"], page_b, page_b),
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(["g0_l0", "g0_l1"], spec_a),
+            make_kv_cache_group(["g1_l0"], spec_b),
+        ],
+    )
+    _, canonical = _register_packed_canonical(
+        cfg, KVCacheLayout.BLHNC, total_kv_heads=2
+    )
+    assert _validate_tiering_canonical(canonical) is True
+    with _canonical_endpoint(canonical, page_b, tmp_path / "m.mmap") as (region, ep):
+        base = region.base_tensor.data_ptr()
+        assert [row.base - base for row in ep.cpu_rows] == [0, page_a, 0]
+
+
+def test_register_packed_canonical_mla():
+    """Packed MLA (2 layers, TP=2) certifies per layer with writer rotation."""
+    mla = MLAAttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8)
+    _, canon = _register_packed_canonical(
+        _packed_kv_cache_config(
+            mla, ["mla0", "mla1"], KVCacheLayout.BLHNC, num_blocks=2
+        ),
+        KVCacheLayout.BLHNC,
+        tp_size=2,
+        rank=1,
+        total_kv_heads=1,
+    )
+    assert _validate_tiering_canonical(canon) is True
+    assert all(
+        r.mapping and r.mapping.num_writers == 2 for r in canon.group_data_refs[0]
+    )
+
+
+@pytest.mark.parametrize("layout", [KVCacheLayout.LBNHC, KVCacheLayout.LBHNC])
+@pytest.mark.parametrize("use_mla", [False, True])
+def test_canonical_lbnhc_preserves_legacy_aliased_row_offsets(
+    layout: KVCacheLayout, use_mla: bool, tmp_path
+):
+    """Overlaid LBNHC/LBHNC groups with equal physical pages, including
+    interleaved specs grouped into permuted tensor_idx order, keep aliased
+    tensors and ascending row offsets."""
+    if use_mla:
+        spec_full = MLAAttentionSpec(
+            block_size=4, num_kv_heads=1, head_size=64, dtype=torch.int8
+        )
+        page = spec_full.page_size_bytes
+        spec_pad = MLAAttentionSpec(
+            block_size=4,
+            num_kv_heads=1,
+            head_size=48,
+            dtype=torch.int8,
+            page_size_padded=page,
+        )
+        total_heads = 1
+    else:
+        spec_full = AttentionSpec(
+            block_size=4, num_kv_heads=2, head_size=64, dtype=torch.int8
+        )
+        page = spec_full.page_size_bytes
+        spec_pad = AttentionSpec(
+            block_size=4,
+            num_kv_heads=2,
+            head_size=48,
+            dtype=torch.int8,
+            page_size_padded=page,
+        )
+        total_heads = 2
+    cfg = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[
+            KVCacheTensor(6 * page, ["g0_l0", "g0_l1", "g0_l2"], 2 * page, page),
+            # Physical grouping by spec splits g1 into separate tensors and
+            # places g1_l1 (spec_pad) last while logical layer_names stay
+            # [g1_l0, g1_l1, g1_l2] -> [0, 2, 1].
+            KVCacheTensor(6 * page, ["g1_l0", "g1_l2"], 2 * page, page, offset=0),
+            KVCacheTensor(6 * page, ["g1_l1"], 2 * page, page, offset=4 * page),
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group_from_specs(
+                {"g0_l0": spec_full, "g0_l1": spec_full, "g0_l2": spec_full}
+            ),
+            make_kv_cache_group_from_specs(
+                {"g1_l0": spec_full, "g1_l1": spec_pad, "g1_l2": spec_full}
+            ),
+        ],
+    )
+    _, canonical = _register_packed_canonical(cfg, layout, total_kv_heads=total_heads)
+    assert len(canonical.tensors) == 3
+    assert [r.tensor_idx for r in canonical.group_data_refs[0]] == [0, 1, 2]
+    assert [r.tensor_idx for r in canonical.group_data_refs[1]] == [0, 2, 1]
+    assert _validate_tiering_canonical(canonical) is True
+    with _canonical_endpoint(canonical, 3 * page, tmp_path / "l.mmap") as (region, ep):
+        base = region.base_tensor.data_ptr()
+        assert [row.base - base for row in ep.cpu_rows] == [0, page, 2 * page]
+
+
+def test_register_packed_canonical_rejects_unsafe_layouts():
+    """BHLNC, split kernel blocks, overlapping spans/segments (within and across
+    groups), out-of-segment spans, and view/span mismatches fail closed."""
+    from vllm.v1.kv_cache_interface import KVCacheBlockSpan, KVCacheMemory, KVCacheViews
+
+    layers = ["layer0", "layer1"]
+    spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=16, dtype=torch.int8)
+    page = spec.page_size_bytes
+
+    def check_tiering_err(layout, s, total_heads, pattern, kernel_bs=None):
+        _, canon = _register_packed_canonical(
+            _packed_kv_cache_config(s, layers, layout, num_blocks=2),
+            layout,
+            total_kv_heads=total_heads,
+            kernel_block_sizes=kernel_bs,
+        )
+        with pytest.raises(RuntimeError, match=pattern):
+            _validate_tiering_canonical(canon)
+
+    check_tiering_err(KVCacheLayout.BHLNC, spec, 2, "could not be certified")
+    check_tiering_err(
+        KVCacheLayout.BHLNC, replace(spec, num_kv_heads=1), 1, "parallelism-agnostic"
+    )
+    check_tiering_err(KVCacheLayout.LBNHC, spec, 2, "could not be certified", [2])
+
+    kv_cfg = _packed_kv_cache_config(spec, layers, KVCacheLayout.BLHNC, num_blocks=2)
+    views, _ = _register_packed_canonical(kv_cfg, KVCacheLayout.BLHNC, total_kv_heads=2)
+    worker, _ = _make_worker(kv_cfg, canonical_layout=True)
+    worker.vllm_config = _single_rank_vllm_config(2)
+    mem = views.memory
+    s0, s1 = mem.layer_spans["layer0"][0], mem.layer_spans["layer1"][0]
+    base_view, kbs = views["layer0"], views.kernel_block_sizes
+
+    def as_mem(segs, spans):
+        return KVCacheMemory(mem.base_tensors, mem.registration_tensors, segs, spans)
+
+    def expect_err(layer_views, memory, pattern):
+        with pytest.raises(ValueError, match=pattern):
+            worker.register_kv_caches(KVCacheViews(layer_views, memory, kbs))
+
+    shifted = base_view.as_strided(
+        views["layer1"].shape, views["layer1"].stride(), page // 2
+    )
+    expect_err(
+        {"layer0": base_view, "layer1": shifted},
+        as_mem(
+            mem.segments, {"layer0": (s0,), "layer1": (s1._replace(offset=page // 2),)}
+        ),
+        "overlap",
+    )
+    expect_err(
+        dict(views),
+        as_mem(
+            mem.segments,
+            {"layer0": (s0,), "layer1": (s1._replace(offset=s1.offset + 16),)},
+        ),
+        "segment",
+    )
+    expect_err(
+        {"layer0": views["layer1"], "layer1": views["layer1"]},
+        mem,
+        "expected span address",
+    )
+    short = s0._replace(block_stride=page // 2)
+    expect_err(
+        dict(views),
+        as_mem((short,), {"layer0": (short,), "layer1": (s1,)}),
+        "invalid canonical byte span",
+    )
+    seg0 = KVCacheBlockSpan(0, 0, page, page)
+    seg1 = KVCacheBlockSpan(0, page, page, page)
+    v0 = base_view.as_strided(base_view.shape, (page, *base_view.stride()[1:]), 0)
+    v1 = base_view.as_strided(
+        views["layer1"].shape, (page, *views["layer1"].stride()[1:]), page
+    )
+    expect_err(
+        {"layer0": v0, "layer1": v1},
+        as_mem((seg0, seg1), {"layer0": (seg0,), "layer1": (seg1,)}),
+        "Segments across blocks.*overlap",
+    )
+
+    big_stride = page + page // 2
+    g_cfg = KVCacheConfig(
+        num_blocks=3,
+        kv_cache_tensors=[
+            KVCacheTensor(3 * big_stride, ["g0"], big_stride, big_stride),
+            KVCacheTensor(3 * big_stride, ["g1"], page, page, offset=page),
+        ],
+        kv_cache_groups=[
+            make_kv_cache_group(["g0"], spec),
+            make_kv_cache_group(["g1"], spec),
+        ],
+    )
+    g_views, _ = _register_packed_canonical(
+        g_cfg, KVCacheLayout.LBNHC, total_kv_heads=2, canonical_layout=False
+    )
+    g_worker, _ = _make_worker(g_cfg, canonical_layout=True)
+    g_worker.vllm_config = _single_rank_vllm_config(2)
+    with pytest.raises(ValueError, match="Segments across blocks.*overlap"):
+        g_worker.register_kv_caches(g_views)
