@@ -4,7 +4,7 @@
 import json
 import math
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import httpx
@@ -1433,3 +1433,266 @@ def test_omni_mamba_ssm_cache_dtype(
         max_model_len=4096,
     ).create_engine_config()
     assert vllm_config.cache_config.mamba_ssm_cache_dtype == expected
+
+
+_CG_STUB_VLLM_CFG = cast(
+    Any,
+    SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=5120),
+        model_config=SimpleNamespace(max_model_len=4096),
+    ),
+)
+
+
+def _make_cg_stub_model(
+    *,
+    dynamic_resolution: bool = False,
+    mm_device_do_normalize: bool = True,
+    video_temporal_patch_size: int = 1,
+    video_pruning_rate: float | None = None,
+    video_target_num_patches: int | None = None,
+    video_target_img_size: int | None = None,
+    vision_final_layernorm: bool = False,
+    max_num_patches: int | None = 256,
+    ps_version: str = "v2",
+    attn_backend=None,
+    dynamic_fp8: bool = False,
+    param_device: str = "meta",
+) -> NemotronH_Nano_VL_V2:
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    model = _uninitialized_model()
+    nn.Module.__init__(model)
+    model.patch_size, model.downsample_ratio, model.ps_version = 16, 0.5, ps_version
+    model.num_image_token = 4  # (64 // 16)^2 * 0.5^2
+    model.dynamic_resolution = dynamic_resolution
+    model.video_temporal_patch_size = video_temporal_patch_size
+    model.video_pruning_rate = video_pruning_rate
+    model.llm_dtype = torch.bfloat16
+    vision_args = (
+        {"min_num_patches": 16, "max_num_patches": max_num_patches}
+        if dynamic_resolution
+        else {}
+    )
+    model.config = SimpleNamespace(
+        force_image_size=64,
+        patch_size=16,
+        downsample_ratio=0.5,
+        text_config=SimpleNamespace(hidden_size=64),
+        vision_config=SimpleNamespace(
+            args=vision_args,
+            video_target_num_patches=video_target_num_patches,
+            video_target_img_size=video_target_img_size,
+        ),
+    )
+    model.input_norm = (
+        FusedMMInputNorm(_NORM_MEAN, _NORM_STD, 1.0 / 255.0)
+        if mm_device_do_normalize
+        else None
+    )
+    vision_model = nn.Module()
+    vision_model.embeddings = nn.Module()
+    vision_model.embeddings.num_skip, vision_model.embeddings.embed_dim = 4, 32
+    vision_model.embeddings.position_embedding = nn.Parameter(
+        torch.empty((1, 16, 32), device=param_device, dtype=torch.bfloat16)
+    )
+    attn = SimpleNamespace(
+        attn_backend=attn_backend or AttentionBackendEnum.FLASH_ATTN,
+        _fp8_dynamic_scale=dynamic_fp8,
+    )
+    vision_model.encoder = SimpleNamespace(
+        layer=[SimpleNamespace(attention=SimpleNamespace(attn=attn))]
+    )
+    model.vision_model = vision_model
+    model.vision_final_layernorm = (
+        nn.LayerNorm(32, device=param_device, dtype=torch.bfloat16)
+        if vision_final_layernorm
+        else None
+    )
+    model.mlp1 = nn.Linear(128, 64, device=param_device, dtype=torch.bfloat16)
+    return model
+
+
+def test_nano_nemotron_vl_encoder_cudagraph_config_and_guards(default_vllm_config):
+    from vllm.model_executor.models.utils import StageMissingLayer
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    # Static tiling: image + video with tile-multiple min_token_budget (incl. SDPA).
+    static = _make_cg_stub_model()
+    cfg = static.get_encoder_cudagraph_config()
+    assert cfg.modalities == ["image", "video"] and cfg.out_hidden_size == 64
+    assert cfg.buffer_keys == ["pixel_values_flat"]
+    assert cfg.paths["default"].min_token_budget == 4
+    assert cfg.eager_fallback_fast_path and static.get_max_frames_per_video() == 1
+    assert _make_cg_stub_model(
+        attn_backend=AttentionBackendEnum.TORCH_SDPA
+    ).get_encoder_cudagraph_config().modalities == ["image", "video"]
+
+    # Video-only disables: EVS, T>1 temporal compression, custom video frame sizing.
+    for kw in (
+        {"video_pruning_rate": 0.5},
+        {"video_temporal_patch_size": 2},
+        {"video_target_num_patches": 16},
+        {"video_target_img_size": 64},
+    ):
+        m = _make_cg_stub_model(**kw)
+        assert m.get_encoder_cudagraph_config().modalities == ["image"]
+        assert m.get_max_frames_per_video() == 0
+
+    # Dynamic resolution: image-only with packed gather/cu_seqlens buffers.
+    dyn = _make_cg_stub_model(dynamic_resolution=True, vision_final_layernorm=True)
+    dyn_cfg = dyn.get_encoder_cudagraph_config()
+    assert dyn_cfg.modalities == ["image"] and dyn.get_max_frames_per_video() == 0
+    assert dyn_cfg.paths["default"].min_token_budget is None
+    assert dyn_cfg.buffer_keys == [
+        "pixel_values_flat",
+        "pos_embeds",
+        "input_gather_idx",
+        "output_gather_idx",
+        "cu_seqlens",
+        "max_seqlen",
+    ]
+
+    # Full-disable guards: non-capturable backends, dynamic FP8, CPU weights, PP stage.
+    for kw in (
+        {"dynamic_resolution": True, "attn_backend": AttentionBackendEnum.TORCH_SDPA},
+        {"attn_backend": AttentionBackendEnum.FLASHINFER},
+        {"dynamic_fp8": True},
+        {"param_device": "cpu"},
+    ):
+        assert _make_cg_stub_model(**kw).get_encoder_cudagraph_config().modalities == []
+    missing = _make_cg_stub_model()
+    missing.vision_model = StageMissingLayer("vision_tower", missing.vision_model)
+    assert missing.get_encoder_cudagraph_config().modalities == []
+
+
+def test_nano_nemotron_vl_encoder_cudagraph_static_specs_select_and_capture(
+    default_vllm_config,
+):
+    model = _make_cg_stub_model(mm_device_do_normalize=True)
+    assert model.get_encoder_cudagraph_budget_range(_CG_STUB_VLLM_CFG) == (4, 4096)
+
+    # Static images: flat tiles + CPU image_num_patches.
+    img_pv = torch.arange(3 * 3 * 64 * 64, dtype=torch.uint8).reshape(3, 3, 64, 64)
+    img_b = {"pixel_values_flat": img_pv, "image_num_patches": torch.tensor([1, 2])}
+    specs = model.get_encoder_cudagraph_item_specs(img_b)
+    assert [(s.input_size, s.output_tokens) for s in specs] == [(1, 4), (2, 8)]
+
+    reordered = model.select_encoder_cudagraph_items(img_b, [1, 0])
+    assert reordered["image_num_patches"].tolist() == [2, 1]
+    torch.testing.assert_close(
+        reordered["pixel_values_flat"],
+        torch.cat([img_pv[1:3], img_pv[:1]]),
+        rtol=0,
+        atol=0,
+    )
+    assert (
+        model.get_encoder_cudagraph_item_specs(
+            model.select_encoder_cudagraph_items(img_b, [])
+        )
+        == []
+    )
+
+    # Static videos: stacked 5D and ragged list[Tensor].
+    vid_5d = {
+        "pixel_values_flat_video": torch.zeros((2, 3, 3, 64, 64), dtype=torch.uint8),
+        "video_num_patches": torch.tensor([3, 3]),
+    }
+    assert model.get_input_modality(vid_5d) == "video"
+    v_specs = model.get_encoder_cudagraph_item_specs(vid_5d)
+    assert [(s.input_size, s.output_tokens) for s in v_specs] == [(3, 12), (3, 12)]
+    sel_5d = model.select_encoder_cudagraph_items(vid_5d, [1])
+    assert isinstance(sel_5d["pixel_values_flat_video"], list)
+    assert model._flatten_static_pixel_values(sel_5d).shape == (3, 3, 64, 64)
+
+    vid_list = {
+        "pixel_values_flat_video": [
+            torch.ones((1, 3, 64, 64), dtype=torch.uint8),
+            torch.full((2, 3, 64, 64), 2, dtype=torch.uint8),
+        ],
+        "video_num_patches": torch.tensor([1, 2]),
+    }
+    flat_list = model._flatten_static_pixel_values(
+        model.select_encoder_cudagraph_items(vid_list, [1, 0])
+    )
+    assert flat_list.shape == (3, 3, 64, 64)
+    assert flat_list[:2].eq(2).all() and flat_list[2:].eq(1).all()
+
+    for do_norm, exp_dtype in ((True, torch.uint8), (False, torch.bfloat16)):
+        cap = _make_cg_stub_model(
+            mm_device_do_normalize=do_norm
+        ).prepare_encoder_cudagraph_capture_inputs(
+            12, 4, 4, torch.device("cpu"), torch.bfloat16
+        )
+        assert cap.values["pixel_values_flat"].shape == (3, 3, 64, 64)
+        assert cap.values["pixel_values_flat"].dtype == exp_dtype
+
+
+@pytest.mark.parametrize("ps_version", ["v1", "v2"])
+def test_nano_nemotron_vl_encoder_cudagraph_dynamic_gather_matches_pixel_shuffle(
+    ps_version: str, default_vllm_config
+):
+    model = _make_cg_stub_model(
+        dynamic_resolution=True, max_num_patches=None, ps_version=ps_version
+    )
+    # min_num_patches=16, r=2 -> min_tokens=4 (also handles max_num_patches=None).
+    assert model.get_encoder_cudagraph_budget_range(_CG_STUB_VLLM_CFG) == (4, 4096)
+
+    imgs_sizes = [(32, 64), (64, 32)]  # 2x4=8 patches (2 tok), 4x2=8 patches (2 tok)
+    num_skip = model.vision_model.embeddings.num_skip
+    in_idx, out_idx, cu_seqlens = model._build_dynamic_gather_metadata(
+        imgs_sizes, device=torch.device("cpu")
+    )
+    assert cu_seqlens.tolist() == [0, 8 + num_skip, 16 + 2 * num_skip]
+
+    # Verify input/output gather match eager CLS insertion + pixel_shuffle_dynamic_res.
+    dim = 6
+    cls_tok = torch.arange(num_skip * dim, dtype=torch.float32).reshape(num_skip, dim)
+    patches = (1000 + torch.arange(16 * dim, dtype=torch.float32)).reshape(16, dim)
+    packed = torch.cat([cls_tok, patches]).index_select(0, in_idx)
+    torch.testing.assert_close(
+        packed,
+        torch.cat([cls_tok, patches[:8], cls_tok, patches[8:]]),
+        rtol=0,
+        atol=0,
+    )
+    gathered = packed.index_select(0, out_idx).reshape(1, -1, dim * 4)
+    expected = model.pixel_shuffle_dynamic_res(
+        patches.unsqueeze(0), imgs_sizes=imgs_sizes
+    )
+    torch.testing.assert_close(gathered, expected, rtol=0, atol=0)
+
+    # Verify capture buffer shapes, CPU max_seqlen, reordering, and empty selection.
+    cap = model.prepare_encoder_cudagraph_capture_inputs(
+        8, 3, 0, torch.device("cpu"), torch.bfloat16
+    )
+    vals = cap.values
+    assert vals["pixel_values_flat"].shape == (32, 3 * 16 * 16)
+    assert vals["pixel_values_flat"].dtype == torch.uint8
+    assert vals["pos_embeds"].shape == (32, 32)
+    assert vals["input_gather_idx"].shape == (32 + 3 * num_skip,)
+    assert vals["output_gather_idx"].shape == (32,)
+    assert vals["cu_seqlens"].shape == (4,)
+    assert vals["max_seqlen"].device.type == "cpu"
+    assert vals["max_seqlen"].item() == 32 + num_skip
+
+    dyn_b = {
+        "pixel_values_flat": torch.arange(16 * 3 * 16 * 16, dtype=torch.uint8).reshape(
+            16, 3 * 16 * 16
+        ),
+        "image_num_patches": torch.tensor([8, 8]),
+        "imgs_sizes": imgs_sizes,
+        "num_tokens_per_image": [2, 2],
+    }
+    d_specs = model.get_encoder_cudagraph_item_specs(dyn_b)
+    assert [(s.input_size, s.output_tokens) for s in d_specs] == [(8, 2), (8, 2)]
+    assert model.select_encoder_cudagraph_items(dyn_b, [1, 0])["imgs_sizes"] == [
+        (64, 32),
+        (32, 64),
+    ]
+    assert (
+        model.get_encoder_cudagraph_item_specs(
+            model.select_encoder_cudagraph_items(dyn_b, [])
+        )
+        == []
+    )
