@@ -204,7 +204,9 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
                 int(max_query_len) if input_batch.decode_graph_eligible else None
             ),
             need_eager=is_profile,
-            dp_sync_state=dp_sync_state,
+            # Under PCP the draft prefill runs this rank's partition eagerly,
+            # not the target's synced batch, so every rank syncs it afresh.
+            dp_sync_state=None if self.pcp_manager is not None else dp_sync_state,
             parallel_config=self.vllm_config.parallel_config,
         )
         num_tokens_across_dp = (

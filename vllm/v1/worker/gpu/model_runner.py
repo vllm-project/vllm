@@ -908,8 +908,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
         if self.speculator is not None:
             # After set_attn, so the speculator can size its cudagraph mode
-            # to its own attention support.
-            self.speculator.init_cudagraph_manager(cudagraph_mode)
+            # to its own attention support. A full draft graph cannot hold the
+            # PCP sparse indexer, so the draft runs eagerly on PCP (prefill)
+            # instances.
+            draft_cudagraph_mode = cudagraph_mode
+            if self.parallel_config.prefill_context_parallel_size > 1:
+                draft_cudagraph_mode = CUDAGraphMode.NONE
+            self.speculator.init_cudagraph_manager(draft_cudagraph_mode)
 
         allocate_fn: Callable[[int], torch.Tensor] | None = None
         if self.extensible_kv_cache is not None:

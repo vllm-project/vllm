@@ -1,0 +1,32 @@
+group: Models - GLM Loop
+depends_on:
+  - image-build
+steps:
+- label: ":nvidia: (H200) GLM Loop"
+  key: glm-loop-unit-tests
+  timeout_in_minutes: 20
+  device: h200_35gb
+  source_file_dependencies:
+  - .buildkite/test_areas/models_glm_loop.yaml
+  - vllm/models/glm_loop/
+  - vllm/config/vllm.py
+  - vllm/models/glm5next/common/
+  - vllm/model_executor/models/deepseek_v2.py
+  - vllm/model_executor/layers/rotary_embedding/
+  - vllm/models/deepseek_v32/
+  - vllm/config/speculative.py
+  - vllm/v1/worker/gpu/spec_decode/mtp/
+  - vllm/v1/attention/backends/mla/flashmla_sparse.py
+  - vllm/v1/core/kv_cache_config_builder.py
+  - vllm/v1/core/kv_cache_planning.py
+  - vllm/v1/executor/abstract.py
+  - vllm/v1/kv_cache_interface.py
+  - vllm/v1/worker/utils.py
+  - vllm/model_executor/models/config.py
+  - vllm/model_executor/models/registry.py
+  - vllm/transformers_utils/model_arch_config_convertor.py
+  - vllm/transformers_utils/config.py
+  - vllm/transformers_utils/configs/glm_loop.py
+  - tests/models/glm_loop/
+  commands:
+    - pytest -v -s models/glm_loop

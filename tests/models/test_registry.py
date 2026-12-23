@@ -63,6 +63,11 @@ def test_registry_imports(model_arch):
     ):
         pytest.skip("Dots3 NOTE is only supported on CUDA")
 
+    if model_arch in ("GlmLoopForCausalLM", "GlmLoopMTPModel") and not (
+        current_platform.is_cuda()
+    ):
+        pytest.skip("GLM LoopLM is only supported on CUDA")
+
     if model_arch in ("HYV4ForCausalLM", "HYV4MTPModel") and not (
         current_platform.is_cuda() or current_platform.is_rocm()
     ):

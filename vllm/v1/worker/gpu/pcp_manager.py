@@ -183,13 +183,14 @@ class PCPManager:
             and model_config.architecture
             in (
                 "DeepseekV41ForCausalLM",
+                "GlmLoopForConditionalGeneration",
                 "KimiVLForConditionalGeneration",
                 "KimiK25ForConditionalGeneration",
             )
         ):
             raise NotImplementedError(
                 "MRV2 PCP supports MM inputs on CUDA for DeepSeek-V4.1, "
-                "Kimi-VL, and Kimi-K2.5/K2.6."
+                "GLM-5.4, Kimi-VL, and Kimi-K2.5/K2.6."
             )
         if vllm_config.lora_config is not None:
             raise NotImplementedError("MRV2 PCP does not support LoRA yet.")
