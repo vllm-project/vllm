@@ -455,7 +455,7 @@ def test_range_load_trims_payload_clears_stale_store_key_boundary(end):
 
 
 @pytest.mark.parametrize("mamba", [False, True])
-def test_range_capability_excludes_recurrent_state(mamba):
+def test_range_capability_only_includes_full_attention(mamba):
     from .utils import create_vllm_config, make_kv_cache_config
 
     config = create_vllm_config(kv_connector="MooncakeStoreConnector")
@@ -463,7 +463,8 @@ def test_range_capability_excludes_recurrent_state(mamba):
     module = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler"
     with patch(f"{module}.LookupKeyClient"):
         scheduler = MooncakeStoreScheduler(config, caches)
-    assert scheduler.supports_load_range is not mamba
+    assert scheduler.supports_load_range
+    assert scheduler._range_load_group_ids == (0,)
 
 
 def _setup_decode_request(
@@ -1092,7 +1093,10 @@ class _StubLookupClient:
         num_tokens: int,
         block_hashes: list[bytes],
         non_block: bool = False,
+        *,
+        full_only: bool = False,
     ) -> MooncakeLookupResult:
+        assert not full_only
         self.num_tokens.append(num_tokens)
         return MooncakeLookupResult(self._hit_tokens)
 

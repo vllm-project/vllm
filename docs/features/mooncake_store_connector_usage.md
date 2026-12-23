@@ -218,8 +218,21 @@ endpoint may be partial.
 Piecewise P/D loading supports ordinary full-attention and sliding-window
 groups with PCP=DCP=1. Store supplies full-attention ranges; a P/D source can
 separately supply an entire SWA window at its original prefill endpoint.
-Missing window coverage, recurrent state, packed/MLA layouts and context
-parallelism use the default single-source path. Both P/D endpoints must run
+
+For hybrid models with prefix-cached recurrent state (e.g. GDN), configure
+the decoder with the two connectors in the order above and asynchronous
+Store loads. With a valid remote prefill, Store matches full attention alone:
+it need not have a state checkpoint at the split. The prefiller supplies
+the remaining attention pages and the complete state at the prefill endpoint.
+For example, for a 97-token prompt and a 64-token Store hit, the decoder
+loads attention for tokens `[0, 64)` from Store and `[64, 96)` plus state
+`h(96)` from the prefiller. With all 96 attention tokens in Store, the
+prefiller sends only the state. Decode waits for both loads before computing
+the last token. A state at a later endpoint cannot replace an earlier one.
+
+Without a valid state source, Store lookup requires a joint hit across groups.
+Pure recurrent models, speculative hybrid decoding, unsupported layouts and
+context parallelism use the single-source path. Both P/D endpoints must run
 this range protocol: range requests use a distinct wire representation so
 an older producer rejects them instead of silently selecting the wrong blocks.
 Ordinary single-source requests retain their existing wire format.

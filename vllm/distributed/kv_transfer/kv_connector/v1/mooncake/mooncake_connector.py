@@ -1200,16 +1200,34 @@ class MooncakeConnectorScheduler:
         self._bounded_replay = any(
             g.prefix_replay_tokens > 0 for g in kv_cache_config.kv_cache_groups
         )
-        # Attention pages are independently addressable. Recurrent-state pages
-        # cannot be safely composed from concurrent prefix sources.
+        # Split attention pages only; the prefiller owns the endpoint state.
         parallel = vllm_config.parallel_config
         self.supports_load_range = (
             not self._layerwise
             and parallel.decode_context_parallel_size == 1
             and parallel.prefill_context_parallel_size == 1
+            and (
+                not self._has_mamba
+                or (
+                    self._is_hma_required
+                    and self.is_kv_consumer
+                    and vllm_config.speculative_config is None
+                    and any(
+                        g.manager_cls is FullAttentionManager
+                        for g in kv_cache_config.transfer_groups
+                    )
+                )
+            )
             and all(
-                g.manager_cls in (FullAttentionManager, SlidingWindowManager)
-                and all(type(s) is AttentionSpec for s in g.kv_cache_specs.values())
+                (
+                    g.manager_cls in (FullAttentionManager, SlidingWindowManager)
+                    and all(type(s) is AttentionSpec for s in g.kv_cache_specs.values())
+                )
+                or (
+                    g.manager_cls is MambaManager
+                    and isinstance(g.manager_config.params, MambaManager.Params)
+                    and g.manager_config.params.enable_prefix_caching
+                )
                 for g in kv_cache_config.kv_cache_groups
             )
         )
@@ -1530,7 +1548,7 @@ class MooncakeConnectorScheduler:
             i
             for i in self.kv_cache_config.transfer_group_ids
             if self.kv_cache_config.kv_cache_groups[i].manager_cls
-            is SlidingWindowManager
+            in (SlidingWindowManager, MambaManager)
         )
 
     def update_state_after_alloc_for_range(
@@ -1556,7 +1574,20 @@ class MooncakeConnectorScheduler:
         ):
             manager = self.kv_cache_config.kv_cache_groups[group_id].manager_cls
             group = block_ids[group_id]
-            if manager is SlidingWindowManager:
+            if manager is MambaManager:
+                if group_id not in load_range.window_group_ids:
+                    selected.append([])
+                    starts.append(None)
+                    continue
+                end = load_range.window_end_token
+                assert end is not None and end == self._get_remote_prefill_token_count(
+                    request
+                )
+                index = cdiv(end, block_size) - 1
+                assert group[index] != NULL_BLOCK_ID
+                selected.append([group[index]])
+                starts.append(index)
+            elif manager is SlidingWindowManager:
                 if group_id in load_range.window_group_ids:
                     assert load_range.window_end_token is not None
                     end = cdiv(load_range.window_end_token, block_size)

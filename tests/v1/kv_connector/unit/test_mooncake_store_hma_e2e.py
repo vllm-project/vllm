@@ -1531,6 +1531,30 @@ def _store_full_history(worker, store):
     return hs
 
 
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("selective", ["0", "1"])
+def test_hybrid_range_lookup_without_recurrent_checkpoint(monkeypatch, selective):
+    monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", selective)
+    store = _LeaseTrackingStore()
+    worker = _full_plus_mamba_worker(store)
+    hashes = _store_full_history(worker, store)
+    for h in hashes:
+        for key in _store_keys(worker, 1, h):
+            del store._data[key]
+
+    assert worker.lookup(65, hashes).hit_length == 0
+    store.lease_calls.clear()
+    result = worker.lookup(65, hashes, full_only=True)
+    assert result.hit_length == 64
+    assert set(store.lease_calls[-1]) == {
+        key for h in hashes for key in _store_keys(worker, 0, h)
+    }
+
+    # A hole in attention still stops the prefix, even when P owns the state.
+    del store._data[_store_keys(worker, 0, hashes[2])[0]]
+    assert worker.lookup(65, hashes, full_only=True).hit_length == 32
+
+
 def test_lookup_leases_every_probed_key_by_default():
     """Without the flag, the lookup leases every candidate it finds, including
     the Mamba states at earlier block boundaries."""
@@ -1627,14 +1651,16 @@ def test_selective_lease_reports_no_hit_when_lease_raises(monkeypatch):
     assert worker.lookup(num_tokens=65, block_hashes=hs).hit_length == 0
 
 
-def test_selective_lease_covers_every_key_the_load_reads(monkeypatch):
+@pytest.mark.parametrize("full_only", [False, True])
+def test_selective_lease_covers_every_key_the_load_reads(monkeypatch, full_only):
     """Every key the receive thread reads for the hit was leased by the
     lookup, so the two key walks cannot drift apart."""
     monkeypatch.setenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "1")
     store = _LeaseTrackingStore()
     worker = _full_plus_mamba_worker(store)
     hs = _store_full_history(worker, store)
-    hit = worker.lookup(num_tokens=65, block_hashes=hs)
+    hit = worker.lookup(num_tokens=65, block_hashes=hs, full_only=full_only)
+    assert hit.hit_length == 64
 
     read_keys: list[str] = []
 
@@ -1663,11 +1689,14 @@ def test_selective_lease_covers_every_key_the_load_reads(monkeypatch):
                 can_load=True,
                 token_len=hit.hit_length,
                 tail_key_boundaries=hit.tail_key_boundaries,
+                load_group_ids=(0,) if full_only else None,
             ),
         )
     )
     recv._handle_request(recv.request_queue.get())
 
+    if full_only:
+        assert set(read_keys) == {key for h in hs for key in _store_keys(worker, 0, h)}
     assert read_keys
     assert set(read_keys) <= set(store.lease_calls[0])
 

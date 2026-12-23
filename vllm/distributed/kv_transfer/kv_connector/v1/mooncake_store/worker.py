@@ -77,6 +77,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.layout import (
     TokenMajorStoreLayout,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    LOOKUP_FULL_ONLY_MSG,
     LOOKUP_MSG,
     RESET_MSG,
     RESP_ERR,
@@ -2737,7 +2738,11 @@ class MooncakeStoreWorker:
         return MooncakeStoreWorkerMetadata(completed_saves=completed_saves)
 
     def lookup(
-        self, num_tokens: int, block_hashes: Sequence[BlockHash]
+        self,
+        num_tokens: int,
+        block_hashes: Sequence[BlockHash],
+        *,
+        full_only: bool = False,
     ) -> MooncakeLookupResult | None:
         """Check how many prefix tokens exist in the store.
 
@@ -2759,6 +2764,8 @@ class MooncakeStoreWorker:
         fine_grained = self.coord.enable_partial_hash_hits
         lookup_masks = None if fine_grained else self.coord.lookup_mask(token_len)
         for g_idx, db in enumerate(self.token_dbs):
+            if full_only and g_idx not in self.coord.full_group_ids:
+                continue
             if not self._kv_cache_groups[g_idx].prefix_cacheable:
                 continue
             spec_block_size = self._kv_cache_groups[g_idx].block_size
@@ -2843,9 +2850,10 @@ class MooncakeStoreWorker:
                 preceding_chunks_present &= present
             pos += count
 
-        hit, load_masks = self._longest_hit(
-            num_tokens, token_len, block_hashes, exists_set
+        find_hit = functools.partial(
+            self._longest_hit, num_tokens, token_len, block_hashes, full_only=full_only
         )
+        hit, load_masks = find_hit(exists_set)
         if self._selective_lease is None:
             return hit
         return self._selective_lease.lease_hit(
@@ -2853,7 +2861,7 @@ class MooncakeStoreWorker:
             hit,
             load_masks,
             exists_set,
-            functools.partial(self._longest_hit, num_tokens, token_len, block_hashes),
+            find_hit,
         )
 
     def _longest_hit(
@@ -2862,6 +2870,8 @@ class MooncakeStoreWorker:
         token_len: int,
         block_hashes: Sequence[BlockHash],
         exists_set: set[tuple[int, bytes]],
+        *,
+        full_only: bool = False,
     ) -> tuple[MooncakeLookupResult, tuple[list[bool], ...]]:
         """Longest prefix hit and its load masks over the stored group/hash pairs."""
         cached_block_pool = ExternalCachedBlockPool(
@@ -2872,6 +2882,7 @@ class MooncakeStoreWorker:
             block_hashes,
             token_len,
             cached_block_pool,
+            full_only=full_only,
         )
         if hit_length >= num_tokens:
             usable_length = self.coord.align_lookup_length(num_tokens - 1)
@@ -2881,6 +2892,7 @@ class MooncakeStoreWorker:
                 block_hashes,
                 usable_length,
                 cached_block_pool,
+                full_only=full_only,
             )
         return (
             MooncakeLookupResult(
@@ -2991,8 +3003,8 @@ class MooncakeStoreWorker:
 class LookupKeyServer:
     """ZMQ server on worker rank 0 for the LookupKey admin channel.
 
-    Handles two request types, tagged at frame 0:
-    - `LOOKUP_MSG`: prefix-cache hit query, returns its load plan.
+    Handles request types tagged at frame 0:
+    - `LOOKUP_MSG` and `LOOKUP_FULL_ONLY_MSG`: prefix-cache hit queries.
     - `RESET_MSG`: drains the send thread queue, then runs
       `store.remove_all(force=True)`. Caller must have paused the
       scheduler first.
@@ -3023,13 +3035,17 @@ class LookupKeyServer:
                 all_frames = self.socket.recv_multipart(copy=False)
                 msg_type = bytes(all_frames[0])
 
-                if msg_type == LOOKUP_MSG:
+                if msg_type in (LOOKUP_MSG, LOOKUP_FULL_ONLY_MSG):
                     num_tokens = int.from_bytes(all_frames[1], byteorder="big")
                     hash_len = int.from_bytes(all_frames[2], byteorder="big")
                     blob = all_frames[3].buffer
                     block_hashes = BlobBlockHashes(blob, hash_len)
                     try:
-                        result = self.store_worker.lookup(num_tokens, block_hashes)
+                        result = self.store_worker.lookup(
+                            num_tokens,
+                            block_hashes,
+                            full_only=msg_type == LOOKUP_FULL_ONLY_MSG,
+                        )
                         self.socket.send(
                             RESP_ERR
                             if result is None
@@ -3085,7 +3101,7 @@ RESET_TIMEOUT_S = 60.0
 @dataclasses.dataclass(slots=True)
 class LookupState:
     future: Future[MooncakeLookupResult]
-    signature: tuple[int, int, bytes]
+    signature: tuple[int, int, bytes, bool]
     deadline: float
     # Freshness runs from when the RPC returned, not when it was queued.
     completed_at: float | None = None
@@ -3100,13 +3116,14 @@ class LookupState:
 
 
 def _lookup_signature(
-    num_tokens: int, block_hashes: list[BlockHash]
-) -> tuple[int, int, bytes]:
+    num_tokens: int, block_hashes: list[BlockHash], full_only: bool = False
+) -> tuple[int, int, bytes, bool]:
     # Block hashes form a cumulative chain; its last hash identifies it.
     return (
         num_tokens,
         len(block_hashes),
         bytes(block_hashes[-1]) if block_hashes else b"",
+        full_only,
     )
 
 
@@ -3174,13 +3191,17 @@ class LookupKeyClient:
                 continue
 
     def _lookup(
-        self, num_tokens: int, block_hashes: list[BlockHash], deadline: float
+        self,
+        num_tokens: int,
+        block_hashes: list[BlockHash],
+        deadline: float,
+        full_only: bool = False,
     ) -> MooncakeLookupResult:
         if time.monotonic() >= deadline:
             raise self._LookupExpired("Mooncake lookup expired while queued")
         hash_len = len(block_hashes[0]) if block_hashes else 0
         all_frames = (
-            LOOKUP_MSG,
+            LOOKUP_FULL_ONLY_MSG if full_only else LOOKUP_MSG,
             num_tokens.to_bytes(4, byteorder="big"),
             hash_len.to_bytes(2, byteorder="big"),
             b"".join(block_hashes),
@@ -3193,11 +3214,13 @@ class LookupKeyClient:
         num_tokens: int,
         block_hashes: list[BlockHash],
         non_block: bool = False,
+        *,
+        full_only: bool = False,
     ) -> MooncakeLookupResult | None:
         """If non_block is True, will return None until the result is ready,
         then cache it until expiry or discard()."""
         now = time.monotonic()
-        signature = _lookup_signature(num_tokens, block_hashes)
+        signature = _lookup_signature(num_tokens, block_hashes, full_only)
         state = self._lookups.get(req_id)
         if state is not None and (
             state.signature != signature
@@ -3215,7 +3238,7 @@ class LookupKeyClient:
             deadline = now + self._lookup_timeout_s
             state = LookupState(
                 future=self.executor.submit(
-                    self._lookup, num_tokens, list(block_hashes), deadline
+                    self._lookup, num_tokens, list(block_hashes), deadline, full_only
                 ),
                 signature=signature,
                 deadline=deadline,

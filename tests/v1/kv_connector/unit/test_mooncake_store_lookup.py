@@ -17,6 +17,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (  
     MooncakeLookupResult,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.protocol import (  # noqa: E501
+    LOOKUP_FULL_ONLY_MSG,
+    LOOKUP_MSG,
     encode_lookup_response,
 )
 
@@ -74,6 +76,23 @@ def _resolve_lookup(
             return result
         threading.Event().wait(0.001)
     raise AssertionError("lookup remained pending")
+
+
+def test_hybrid_range_lookup_cache_separates_attention_and_state(lookup_service):
+    client, peer = lookup_service
+    with ThreadPoolExecutor(max_workers=1) as requests:
+        # Same request, length and hashes. Only the required groups change.
+        for full_only, expected, tag in (
+            (False, 16, LOOKUP_MSG),
+            (True, 64, LOOKUP_FULL_ONLY_MSG),
+            (False, 16, LOOKUP_MSG),
+        ):
+            future = requests.submit(
+                client.lookup, "hybrid", 65, [], full_only=full_only
+            )
+            assert peer.recv_multipart()[0] == tag
+            peer.send(encode_lookup_response(MooncakeLookupResult(expected)))
+            assert future.result(5) == MooncakeLookupResult(expected)
 
 
 @pytest.mark.parametrize("mode", ["blocking", "async", "prefetch"])

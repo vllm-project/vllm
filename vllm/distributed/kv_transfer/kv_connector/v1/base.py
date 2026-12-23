@@ -659,6 +659,15 @@ class KVConnectorBase_V1(ABC):
         """
         return ()
 
+    def get_num_new_matched_attention_tokens(
+        self, request: "Request", num_computed_tokens: int
+    ) -> tuple[int | None, bool] | None:
+        """Match full attention given a separate endpoint-state source.
+
+        None means unsupported. An attention-only hit is not a standalone hit.
+        """
+        return None
+
     @abstractmethod
     def get_num_new_matched_tokens(
         self,

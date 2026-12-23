@@ -55,6 +55,7 @@ from .test_mooncake_connector import (
     mooncake_register_worker,
 )
 from .utils import (
+    create_model_runner_output,
     create_request,
     create_scheduler,
     create_vllm_config,
@@ -142,10 +143,151 @@ def make_hybrid_gdn_scheduler(
     )
 
 
+def _hybrid_range_scheduler(store_hit, *, policy="range_aware"):
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
+        MooncakeLookupResult,
+    )
+
+    config = create_vllm_config(
+        max_num_batched_tokens=128,
+        kv_load_failure_policy="recompute",
+        kv_connector="MultiConnector",
+        kv_role="kv_consumer",
+        kv_connector_extra_config={
+            "load_policy": policy,
+            "connectors": [
+                {"kv_connector": name, "kv_role": "kv_consumer"}
+                for name in ("MooncakeStoreConnector", "MooncakeConnector")
+            ],
+        },
+    )
+    config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.cache_config.enable_prefix_caching = True
+    cache = make_hybrid_gdn_kv_cache_config(16, 64, enable_prefix_caching=True)
+    module = "vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.scheduler"
+    with patch(f"{module}.LookupKeyClient") as client:
+        client.return_value.lookup.return_value = MooncakeLookupResult(store_hit)
+        scheduler = create_scheduler(config, num_blocks=64, kv_cache_config=cache)
+    return scheduler, client.return_value
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("policy,remote", [(None, True), ("range_aware", False)])
+def test_hybrid_range_needs_a_state_owner(policy, remote):
+    scheduler, client = _hybrid_range_scheduler(64, policy=policy)
+    request = create_request(num_tokens=97, do_remote_prefill=remote)
+    if remote:
+        request.kv_transfer_params.update(
+            remote_bootstrap_addr="localhost:12345", transfer_id="transfer"
+        )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert request.num_computed_tokens == 64
+    assert not client.lookup.call_args.kwargs["full_only"]
+    store, _ = output.kv_connector_metadata.metadata
+    [load] = store.requests
+    assert load.load_spec.load_group_ids is None
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("store_hit", [0, 64, 96])
+@pytest.mark.parametrize("prompt_len", [97, 104])
+def test_hybrid_range_store_and_remote_gdn(store_hit, prompt_len):
+    """Only the original prefill endpoint supplies state, even on a full KV hit."""
+    scheduler, client = _hybrid_range_scheduler(store_hit)
+    request = create_request(num_tokens=prompt_len, do_remote_prefill=True)
+    request.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345", transfer_id="transfer"
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert request.num_computed_tokens == prompt_len - 1
+    assert client.lookup.call_args.kwargs["full_only"]
+    connector = scheduler.connector
+    assert connector.get_loaded_kv_cache_group_ids_for_prefix(request, 64) == ()
+    assert connector.get_loaded_kv_cache_group_ids_for_prefix(
+        request, prompt_len - 1
+    ) == (0, 1)
+    metadata = output.kv_connector_metadata
+    store, pd = metadata.metadata
+    [pull] = pd.reqs_to_recv["my-engine-id"].values()
+    fa, gdn = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    state_idx = (prompt_len - 2) // 16
+    assert pull.local_block_ids == [fa[store_hit // 16 :], [gdn[state_idx]]]
+    assert gdn[state_idx] != NULL_BLOCK_ID
+    if store_hit:
+        assert pull.start_blocks == [store_hit // 16, state_idx]
+        assert metadata.pending_async_loads == {request.request_id: (0, 1)}
+        [load] = store.requests
+        assert load.load_spec.load_group_ids == (0,)
+        assert load.load_spec.kvpool_cached_tokens == store_hit
+    else:
+        assert not store.requests
+        assert metadata.pending_async_loads == {request.request_id: (1,)}
+
+
+@pytest.mark.cpu_test
+def test_hybrid_range_pending_lookup_does_not_admit_partial_hit():
+    scheduler, client = _hybrid_range_scheduler(64)
+    store, _ = scheduler.connector.sub_connectors
+    store.connector_scheduler.lookup_async = True
+    client.lookup.side_effect = [None, client.lookup.return_value]
+    request = create_request(num_tokens=97, do_remote_prefill=True)
+    request.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345", transfer_id="transfer"
+    )
+    scheduler.add_request(request)
+    waiting = scheduler.schedule()
+    assert request.num_computed_tokens == 0
+    assert client.lookup.call_args.kwargs["non_block"]
+    assert not waiting.kv_connector_metadata.pending_async_loads
+    assert not waiting.kv_connector_metadata.metadata[0].requests
+    ready = scheduler.schedule()
+    assert request.num_computed_tokens == 96
+    assert ready.kv_connector_metadata.pending_async_loads == {
+        request.request_id: (0, 1)
+    }
+    assert [call.kwargs["full_only"] for call in client.lookup.call_args_list] == [
+        True,
+        True,
+    ]
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("failed", [False, True])
+def test_hybrid_range_state_only_completion(failed):
+    scheduler, client = _hybrid_range_scheduler(96)
+    request = create_request(num_tokens=97, do_remote_prefill=True)
+    request.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345", transfer_id="transfer"
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert request.request_id not in output.num_scheduled_tokens
+    assert request.num_computed_tokens == 96
+    scheduler.update_from_output(
+        output,
+        create_model_runner_output(
+            [],
+            finished_recving={request.request_id},
+            failed_recving={request.request_id} if failed else None,
+        ),
+    )
+    step = scheduler.schedule()
+    [scheduled] = step.scheduled_new_reqs
+    assert scheduled.num_computed_tokens == (0 if failed else 96)
+    assert step.num_scheduled_tokens[request.request_id] == (96 if failed else 1)
+    assert client.lookup.call_count == 1
+
+
 @pytest.mark.cpu_test
 def test_hybrid_gdn_remote_prefill_uses_mamba_n_minus_one():
     scheduler = make_hybrid_gdn_scheduler(kv_role="kv_consumer")
     request = create_request(num_tokens=10, do_remote_prefill=True)
+    assert request.kv_transfer_params is not None
+    request.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345", transfer_id="transfer"
+    )
 
     num_new_tokens, is_async = scheduler.get_num_new_matched_tokens(
         request, num_computed_tokens=0
@@ -431,6 +573,27 @@ def test_hybrid_gdn_transfer_params_preserve_group_identity():
     assert dst.tolist() == [0x5000 + 7 * 256, 0x1000 + 30 * 256]
     assert sizes.tolist() == [256, 512]
 
+    target = [
+        TransferRegion("state", 0x6000, 256, 256, 1),
+        TransferRegion("attention", 0x2000, 256, 256),
+    ]
+    plan = _test_plan(layers, target, (1, 1), (1,))
+    # A null preceding checkpoint still occupies a logical page.
+    for offset in (1, 2):
+        partial = replace(
+            request, dst_block_ids=[[30, 31][offset:], [7]], start_blocks=[offset, 1]
+        )
+        src, dst, sizes, errors, msg = plan_transfer_descriptors([partial], plan)
+        assert not errors and msg is None
+        assert src.tolist() == [0x5000 + 4 * 256, 0x1000 + 11 * 256][: 3 - offset]
+        assert dst.tolist() == [0x6000 + 7 * 256, 0x2000 + 31 * 256][: 3 - offset]
+        assert sizes.tolist() == [256] * (3 - offset)
+
+    missing = replace(request, dst_block_ids=[[], [7]], start_blocks=[2, 0])
+    src, dst, sizes, errors, msg = plan_transfer_descriptors([missing], plan)
+    assert errors == ["d"] and msg == "P num blocks less than D"
+    assert len(src) == len(dst) == len(sizes) == 0
+
 
 def test_logical_to_kernel_block_ids_expands_fa_not_gdn():
     """Each logical attention page expands independently of the recurrent state."""
@@ -483,6 +646,10 @@ def test_mooncake_mamba_checkpoint_cut(
     assert p_req.num_prompt_tokens == expected
 
     d_req = create_request(num_tokens=num_tokens, do_remote_prefill=True)
+    assert d_req.kv_transfer_params is not None
+    d_req.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345", transfer_id="transfer"
+    )
     assert d_sched.get_num_new_matched_tokens(d_req, 0) == (expected, True)
 
 
@@ -501,6 +668,9 @@ def test_mooncake_mamba_checkpoint_cut_d_follows_prefiller(
     _bind_mooncake_mamba_checkpoints(d_sched)
     req = create_request(num_tokens=50, do_remote_prefill=True)
     assert req.kv_transfer_params is not None
+    req.kv_transfer_params.update(
+        remote_bootstrap_addr="localhost:12345", transfer_id="transfer"
+    )
     req.kv_transfer_params["remote_num_tokens"] = remote_num_tokens
 
     count, _ = d_sched.get_num_new_matched_tokens(req, num_computed_tokens=0)

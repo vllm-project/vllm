@@ -238,6 +238,8 @@ class MooncakeStoreScheduler:
         self,
         request: Request,
         num_computed_tokens: int,
+        *,
+        full_only: bool = False,
     ) -> tuple[int | None, bool]:
         """Check for external KV cache hit.
 
@@ -254,11 +256,15 @@ class MooncakeStoreScheduler:
         if request.num_tokens < self._lookup_align():
             return 0, False
 
+        if full_only and not self.load_async:
+            # The state source writes asynchronously.
+            return 0, False
         lookup_result = self.client.lookup(
             request.request_id,
             request.num_tokens,
             request.block_hashes,
             non_block=self.lookup_async,
+            full_only=full_only,
         )
         if lookup_result is None:
             # Lookup not ready yet; scheduler will retry on a later step.
@@ -332,7 +338,7 @@ class MooncakeStoreScheduler:
 
     @property
     def supports_load_range(self) -> bool:
-        return bool(self._range_load_group_ids) and not self._boundary_state_group_ids
+        return bool(self._range_load_group_ids)
 
     def update_state_after_alloc_for_range(
         self,
