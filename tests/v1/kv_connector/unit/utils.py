@@ -1051,7 +1051,8 @@ def make_moriio_writer(fake_worker: Any) -> Any:
     writer._sealed_writes = {}
     writer._unconnected = set()
     writer._transfer_states = {}
-    writer._deferred_tasks = []
+    writer._deferred_tasks = {}
+    writer._next_defer_sweep = 0.0
     writer._defer_timeout = 60.0
     # Tests execute write tasks directly, without starting a background thread.
     writer._write_worker_started = True

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import threading
 import time
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Iterable
 from math import ceil
 from queue import Empty, Queue
@@ -83,6 +83,8 @@ except ImportError:
 
 _MAX_TERMINAL_TRANSFER_IDS = 4096
 _NATIVE_WAIT_SLICE_S = 0.01
+_MAX_ALLOCATION_WAKES = 4096
+_DEFER_SWEEP_INTERVAL_S = 0.05
 
 
 WriteGeometryKey = tuple[tuple[int, ...], tuple[int, ...], torch.dtype]
@@ -114,7 +116,8 @@ class MoRIIOWriter:
         self._write_worker_started = False
         self._write_worker_lock = threading.Lock()
         self._write_state_lock = threading.Lock()
-        self._deferred_tasks: list[WriteTask] = []
+        self._deferred_tasks: dict[TransferId, list[WriteTask]] = {}
+        self._next_defer_sweep = 0.0
         self._scheduled_writes: dict[TransferId, int] = defaultdict(int)
         self._scheduled_layers: dict[TransferId, set[str]] = defaultdict(set)
         self._sealed_writes: dict[TransferId, int] = {}
@@ -304,8 +307,11 @@ class MoRIIOWriter:
     def _write_worker_loop(self) -> None:
         """Main loop for the write worker thread."""
         while True:
-            # Process deferred tasks first
-            self._process_deferred_tasks()
+            self._run_woken_transfers()
+            now = time.perf_counter()
+            if now >= self._next_defer_sweep:
+                self._next_defer_sweep = now + _DEFER_SWEEP_INTERVAL_S
+                self._process_deferred_tasks()
 
             # Get new task
             try:
@@ -319,10 +325,12 @@ class MoRIIOWriter:
                 self._clear_transfer_state(task.transfer_id, task.transfer_state)
                 continue
 
-            # Check if remote blocks are ready
+            # Check if remote blocks are ready. An allocation that lands after
+            # this check still wakes the task: its wake is queued together with
+            # the allocation, and only this thread drains it.
             if not self._is_remote_ready(task):
                 # task.retry_count += 1
-                self._deferred_tasks.append(task)
+                self._deferred_tasks.setdefault(task.transfer_id, []).append(task)
                 # logger.debug(
                 #     "Deferred task for request %s (retry %d)",
                 #     task.request_id, task.retry_count
@@ -339,39 +347,61 @@ class MoRIIOWriter:
                 )
                 self._mark_request_done(task.transfer_id)
 
+    def _run_woken_transfers(self) -> None:
+        wrapper = self.worker.moriio_wrapper
+        if not wrapper.allocated_transfers:
+            return
+        with wrapper.lock:
+            woken = list(wrapper.allocated_transfers)
+            wrapper.allocated_transfers.clear()
+        for transfer_id in woken:
+            tasks = self._deferred_tasks.get(transfer_id)
+            if tasks is None or not self._is_remote_ready(tasks[0]):
+                continue
+            del self._deferred_tasks[transfer_id]
+            for task in tasks:
+                self._run_deferred_task(task)
+
+    def _run_deferred_task(self, task: WriteTask) -> None:
+        if task.transfer_state is not None and task.transfer_state.cancelled:
+            return
+        if self._is_transfer_terminal(task.transfer_id):
+            self._clear_transfer_state(task.transfer_id, task.transfer_state)
+            return
+        try:
+            self._execute_write_task(task)
+        except Exception:
+            logger.exception(
+                "Deferred write task failed for request %s, marking done",
+                task.request_id,
+            )
+            self._mark_request_done(task.transfer_id)
+
     def _process_deferred_tasks(self) -> None:
         """Process tasks that were previously deferred."""
-        if not self._deferred_tasks:
-            return
-
-        defer_timeout = self._defer_timeout
         now = time.perf_counter()
-        still_deferred: list[WriteTask] = []
-
-        for task in self._deferred_tasks:
-            if task.transfer_state is not None and task.transfer_state.cancelled:
-                continue
-            if self._is_transfer_terminal(task.transfer_id):
-                self._clear_transfer_state(task.transfer_id, task.transfer_state)
-                continue
-            if self._is_remote_ready(task):
-                try:
-                    self._execute_write_task(task)
-                except Exception:
-                    logger.exception(
-                        "Deferred write task failed for request %s, marking done",
-                        task.request_id,
-                    )
-                    self._mark_request_done(task.transfer_id)
-            elif (
-                now - task.enqueue_time > defer_timeout
-                and self.worker.moriio_wrapper.fail_unallocated_write(task.transfer_id)
+        for transfer_id, tasks in list(self._deferred_tasks.items()):
+            tasks = [
+                task
+                for task in tasks
+                if task.transfer_state is None or not task.transfer_state.cancelled
+            ]
+            if not tasks:
+                del self._deferred_tasks[transfer_id]
+            elif self._is_remote_ready(tasks[0]) or self._is_transfer_terminal(
+                transfer_id
             ):
-                self._notify_write_failed(task, now - task.enqueue_time)
+                del self._deferred_tasks[transfer_id]
+                for task in tasks:
+                    self._run_deferred_task(task)
+            elif (
+                now - tasks[0].enqueue_time > self._defer_timeout
+                and self.worker.moriio_wrapper.fail_unallocated_write(transfer_id)
+            ):
+                del self._deferred_tasks[transfer_id]
+                self._notify_write_failed(tasks[0], now - tasks[0].enqueue_time)
             else:
-                still_deferred.append(task)
-
-        self._deferred_tasks = still_deferred
+                self._deferred_tasks[transfer_id] = tasks
 
     def _notify_write_failed(self, task: WriteTask, age: float) -> None:
         self._clear_transfer_state(task.transfer_id)
@@ -1024,6 +1054,11 @@ class MoRIIOWrapper:
         self.lock = threading.Lock()
         self.done_req_ids: list[MoRIIOTransferAck] = []
         self.done_remote_allocate_req_dict: dict[TransferId, RemoteAllocInfo] = {}
+        # Drained by the write worker. A transfer whose wake is dropped at
+        # maxlen runs at the worker's next periodic sweep instead.
+        self.allocated_transfers: deque[TransferId] = deque(
+            maxlen=_MAX_ALLOCATION_WAKES
+        )
         self.done_write_cache_req_ids: list[str] = []
         self.failed_write_cache_req_ids: list[str] = []
         # Writers that reported, per transfer whose writers are not all in, and
@@ -1393,6 +1428,7 @@ class MoRIIOWrapper:
                 ),
                 decode_dp_rank=decode_dp_rank,
             )
+            self.allocated_transfers.append(transfer_id)
 
     def _handle_write_done_message(self, data: dict):
         assert get_role() != ROLE.PRODUCER, (
