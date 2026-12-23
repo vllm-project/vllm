@@ -103,21 +103,6 @@ class UMBPStoreKVEvents(KVConnectorKVEvents):
         self._num_workers = 1
 
 
-def _reject_stage_missing_groups(kv_cache_config: KVCacheConfig) -> None:
-    """Reject missing groups that participate in UMBP's prefix objects."""
-    missing = [
-        group_id
-        for group_id in kv_cache_config.prefix_cacheable_group_ids
-        if not kv_cache_config.kv_cache_groups[group_id].layer_names
-    ]
-    if missing:
-        raise NotImplementedError(
-            "UMBP with pipeline parallelism needs every transferable, "
-            "prefix-cacheable KV cache group on every stage, but this stage "
-            f"holds no layers of cache groups {missing}"
-        )
-
-
 def _gather_pp_stage_namespaces(local: UMBPNamespace) -> list[str]:
     """All-gather the namespace each pipeline stage derived, in stage order."""
     from vllm.distributed.parallel_state import get_pp_group
@@ -202,6 +187,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             runtime, "shares_pool_across_ranks", False
         ) and bool(runtime_config.options.get("dedup_tp_replicated_kv", True))
         self._replicated_groups: frozenset[int] = frozenset()
+        self._missing_groups: frozenset[tuple[int, int]] = frozenset()
         self._store_submitted = False
         self._kv_cache_events: UMBPStoreKVEvents | None = None
         self._namespace: UMBPNamespace | None = None
@@ -226,8 +212,12 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
                         _gather_pp_stage_namespaces(self._namespace)
                     )
                 _warn_if_pp_stages_span_nodes()
-                # After the collectives, so that no stage is left waiting in them.
-                _reject_stage_missing_groups(kv_cache_config)
+                # Groups of layers on other stages only, e.g. a drafter's.
+                self._missing_groups = frozenset(
+                    (topology.pp_rank, group_id)
+                    for group_id in kv_cache_config.prefix_cacheable_group_ids
+                    if not kv_cache_config.kv_cache_groups[group_id].layer_names
+                )
             layout = KVLayoutPlanner.from_kv_cache_config(kv_cache_config)
             if self._dedup_tp_replicated:
                 self._replicated_groups = tp_replicated_group_ids(
@@ -255,6 +245,7 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
             pcp_rank=topology.pcp_rank,
             dcp_rank=topology.dcp_rank,
             replicated_groups=self._replicated_groups,
+            missing_groups=self._missing_groups,
         )
 
     def _bind_scheduler_namespace(self, namespace: UMBPNamespace) -> None:
@@ -273,14 +264,22 @@ class UMBPStoreConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_worker is None or self._namespace is None:
             return None
         return UMBPHandshakeMetadata(
-            self._namespace.value, tuple(sorted(self._replicated_groups))
+            self._namespace.value,
+            tuple(sorted(self._replicated_groups)),
+            tuple(sorted(group_id for _, group_id in self._missing_groups)),
         )
 
     def set_xfer_handshake_metadata_pp_aware(
         self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
     ) -> None:
-        # Every PP stage reports the shared namespace (see for_pipeline), and
-        # only the reported values matter, not the rank they are keyed by.
+        # Every PP stage reports the shared namespace (see for_pipeline); the
+        # PP rank matters only for the groups a stage holds no layers of.
+        self._missing_groups = frozenset(
+            (pp_rank, group_id)
+            for (pp_rank, _), report in metadata.items()
+            if isinstance(report, UMBPHandshakeMetadata)
+            for group_id in report.missing_groups
+        )
         self.set_xfer_handshake_metadata(dict(enumerate(metadata.values())))
 
     def set_xfer_handshake_metadata(

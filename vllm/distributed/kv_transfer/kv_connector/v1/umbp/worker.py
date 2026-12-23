@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TypeVar, cast
 
@@ -32,6 +33,7 @@ from .stats import UMBPStoreConnectorStats
 logger = init_logger(__name__)
 
 _T = TypeVar("_T")
+_Plans = list[BlockTransferPlan] | BlockLoadBatch | BlockStoreBatch
 
 
 @dataclass(slots=True)
@@ -113,6 +115,14 @@ class UMBPStoreConnectorWorker:
         del forward_context
         self._report_load_completions = metadata.async_load
         for request_id, plans in metadata.load_requests.items():
+            if plans and self.codec is not None and self.codec.missing_groups:
+                plans = cast(
+                    "list[BlockTransferPlan] | BlockLoadBatch",
+                    self._local_plans(plans, self.codec.holds_group),
+                )
+                if not plans and metadata.async_load:
+                    # The other stages load this request.
+                    self._finished_recving.add(request_id)
             if plans:
                 self._submit_loads(request_id, plans)
         if not metadata.async_load:
@@ -220,36 +230,54 @@ class UMBPStoreConnectorWorker:
                     )
                 self._pending_stores.remove(batch)
 
-    def _owned_store_plans(
-        self, plans: list[BlockTransferPlan] | BlockStoreBatch
-    ) -> list[BlockTransferPlan] | BlockStoreBatch:
-        """Drop TP-replicated objects that another rank stores for us."""
-        codec = self.codec
-        if codec is None or codec.tp_rank == 0 or not codec.replicated_groups:
+    def _local_plans(self, plans: _Plans, keep_group: Callable[[int], bool]) -> _Plans:
+        """The plans of the groups `keep_group` accepts."""
+        if not isinstance(plans, (BlockLoadBatch, BlockStoreBatch)):
+            return [
+                plan
+                for plan in plans
+                if plan.group_id is None or keep_group(plan.group_id)
+            ]
+        keep = [keep_group(group) for group in plans.group_ids]
+        if all(keep):
             return plans
-        if isinstance(plans, BlockStoreBatch):
-            keep = [codec.stores_group(group) for group in plans.group_ids]
-            if all(keep):
-                return plans
 
-            def kept(column: list[_T]) -> list[_T]:
-                return [value for value, k in zip(column, keep, strict=True) if k]
+        def kept(column: list[_T]) -> list[_T]:
+            return [value for value, k in zip(column, keep, strict=True) if k]
 
+        if isinstance(plans, BlockLoadBatch):
             return replace(
                 plans,
                 keys=kept(plans.keys),
                 block_ids=kept(plans.block_ids),
                 group_ids=kept(plans.group_ids),
-                block_hashes=kept(plans.block_hashes),
-                parent_block_hashes=kept(plans.parent_block_hashes),
-                token_ids=kept(plans.token_ids),
-                block_sizes=kept(plans.block_sizes),
             )
-        return [
-            plan
-            for plan in plans
-            if plan.group_id is None or codec.stores_group(plan.group_id)
-        ]
+        return replace(
+            plans,
+            keys=kept(plans.keys),
+            block_ids=kept(plans.block_ids),
+            group_ids=kept(plans.group_ids),
+            block_hashes=kept(plans.block_hashes),
+            parent_block_hashes=kept(plans.parent_block_hashes),
+            token_ids=kept(plans.token_ids),
+            block_sizes=kept(plans.block_sizes),
+        )
+
+    def _owned_store_plans(
+        self, plans: list[BlockTransferPlan] | BlockStoreBatch
+    ) -> list[BlockTransferPlan] | BlockStoreBatch:
+        """Drop objects that another rank stores for us (TP-replicated) or that
+        this pipeline stage holds no layers of."""
+        codec = self.codec
+        if codec is None or (
+            (codec.tp_rank == 0 or not codec.replicated_groups)
+            and not codec.missing_groups
+        ):
+            return plans
+        return cast(
+            "list[BlockTransferPlan] | BlockStoreBatch",
+            self._local_plans(plans, codec.stores_group),
+        )
 
     def _submit_store_plans(
         self, plans: list[BlockTransferPlan] | BlockStoreBatch, request_id: str

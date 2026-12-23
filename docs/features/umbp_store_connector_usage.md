@@ -168,9 +168,9 @@ recomputed window rebuilds the draft's cache too.
 
 ## Limitations
 
-- Pipeline parallelism is supported in `standalone` mode when every stage
-  holds layers of every prefix-cacheable, transferable cache group. Other modes
-  and a stage missing a required group are rejected at startup. With an automatic
+- Pipeline parallelism is supported in `standalone` mode; other modes are
+  rejected at startup. A cache group whose layers sit on some stages only (e.g.
+  a drafter's on the last stage) is stored and loaded by those stages. With an automatic
   `key_namespace`, workers combine all stages' layout fingerprints into one
   namespace; keys also include the pipeline rank. On multiple nodes the
   scheduler queries its local UMBP server, so objects stored only on a remote

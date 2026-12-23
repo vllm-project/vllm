@@ -709,30 +709,6 @@ def test_standalone_pp_stages_share_one_namespace(monkeypatch, pp_collectives):
             worker.shutdown()
 
 
-def test_pp_stage_without_a_cache_group_is_rejected(monkeypatch, pp_collectives):
-    """A PP stage may hold no layers of a global cache group (e.g. an indexer
-    group only on the last stage). UMBP assumes every stage holds every group,
-    so such a worker fails at startup rather than on its first save, after
-    joining the collectives the other stages wait in."""
-    runtime = MemoryRuntime()
-    monkeypatch.setitem(UMBPRuntimeFactory._builders, "standalone", lambda _: runtime)
-
-    def gather(local: UMBPNamespace) -> list[str]:
-        pp_collectives.append("gather")
-        return [local.value] * 2
-
-    monkeypatch.setattr(umbp_connector, "_gather_pp_stage_namespaces", gather)
-    config = _pp_stage_kv_cache_config("layer0")
-    config.kv_cache_groups.append(new_kv_cache_group([], _LAYER1_SPEC))
-    with pytest.raises(NotImplementedError, match=r"cache groups \[1\]"):
-        UMBPStoreConnector(
-            _pp_vllm_config({"mode": "standalone"}, rank=0),
-            KVConnectorRole.WORKER,
-            config,
-        )
-    assert pp_collectives == ["gather", "node_check"]
-
-
 def _pp_connector_config(rank: int, tp_size: int = 2) -> VllmConfig:
     config = create_vllm_config(
         kv_connector="UMBPStoreConnector",
@@ -828,6 +804,79 @@ def test_pp_handshake_uses_global_cacheable_group_specs(
             assert worker_codec is not None
             assert worker_codec.key(b"block") in keys
             assert worker_codec.stores_group(0) == (not all_replicated or rank % 2 == 0)
+    finally:
+        scheduler.shutdown()
+        for worker in workers:
+            worker.shutdown()
+
+
+def test_pp_stage_without_a_cache_group_has_no_keys_for_it(monkeypatch, pp_collectives):
+    """A drafter's cache group lives only on the last PP stage. The other
+    stages start, report it missing, and neither store nor load it; the
+    scheduler expects its keys only from the stage that holds it."""
+    runtime = MemoryRuntime()
+    monkeypatch.setitem(UMBPRuntimeFactory._builders, "standalone", lambda _: runtime)
+    target = {
+        name: FullAttentionManager.layer_config(_LAYER2_SPEC)
+        for name in ("layer0", "layer1")
+    }
+    draft = {"draft": FullAttentionManager.layer_config(_LAYER1_SPEC)}
+    global_groups = [KVCacheGroup.from_layers(target), KVCacheGroup.from_layers(draft)]
+    scheduler_config = as_pipeline_stage(
+        KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=global_groups),
+        global_groups,
+        [["layer0"], ["layer1", "draft"]],
+    )
+    stage_configs = make_stage_configs(scheduler_config)
+    scheduler = UMBPStoreConnector(
+        _pp_connector_config(0), KVConnectorRole.SCHEDULER, scheduler_config
+    )
+    workers = [
+        UMBPStoreConnector(
+            _pp_connector_config(rank), KVConnectorRole.WORKER, stage_configs[rank // 2]
+        )
+        for rank in range(4)
+    ]
+    try:
+        reports = {
+            (rank // 2, rank % 2): _handshake_report(worker)
+            for rank, worker in enumerate(workers)
+        }
+        assert [report.missing_groups for report in reports.values()] == [
+            (1,),
+            (1,),
+            (),
+            (),
+        ]
+        scheduler.set_xfer_handshake_metadata_pp_aware(reports)
+
+        assert scheduler.connector_scheduler is not None
+        codec = scheduler.connector_scheduler.codec
+        assert codec is not None
+        topology = RankTopology(tp_size=2, pp_size=2)
+        draft_keys = codec.keys_for_topology(b"block", topology, [1])
+        assert len(draft_keys) == codec.keys_per_object(topology, 1) == 2
+        assert all(":pp1:" in key for key in draft_keys)
+        assert codec.keys_per_object(topology, 0) == 4
+        for rank, worker in enumerate(workers):
+            assert worker.connector_worker is not None
+            worker_codec = worker.connector_worker.codec
+            assert worker_codec is not None
+            assert worker_codec.stores_group(1) == (rank >= 2)
+            assert worker_codec.key(b"block") in codec.keys_for_topology(
+                b"block", topology, [0]
+            )
+
+        # A load of the drafter's blocks only is done at once on stage 0.
+        stage0 = workers[0]
+        stage0.bind_connector_metadata(
+            UMBPConnectorMetadata(
+                async_load=True,
+                load_requests={"r": BlockLoadBatch(["k"], [3], [1], "r")},
+            )
+        )
+        stage0.start_load_kv(None)
+        assert stage0.get_finished(set()) == (None, {"r"})
     finally:
         scheduler.shutdown()
         for worker in workers:
