@@ -267,7 +267,7 @@ class TestCMakeGuards:
         assert REPO_ROOT is not None
         kernels = REPO_ROOT / "cmake" / "kernels"
         registration = kernels / "rocm" / "misc.cmake"
-        cmake = registration.read_text()
+        cmake = _read_source_or_skip(*registration.relative_to(REPO_ROOT).parts)
         marker = f'if(VLLM_GPU_ARCHES MATCHES "{pattern}")'
         assert marker in cmake
         before, _, rest = cmake.partition(marker)
