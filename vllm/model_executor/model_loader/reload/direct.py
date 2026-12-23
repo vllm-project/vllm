@@ -16,8 +16,8 @@ and those preserved by level 2 sleep (`--sleep-preserve-parameter-names`).
 `finish` checks it before rerunning PWAL, which would otherwise reprocess the
 kept runtime bytes of a parameter the update left out.
 `allow_partial_updates` (weight transfer config) checks only `fill_on_reload` ones,
-and a linear or MoE layer the update left out whole keeps its runtime bytes
-and skips PWAL; one left out in part raises.
+and a layer with a quant method that the update left out whole keeps its
+runtime bytes and skips PWAL; one left out in part raises.
 A parameter flagged `fill_on_reload` must also be delivered whole: `begin`
 zero-fills each such tensor this model owns whole, as its checkpoint-layout
 view (padding the loaders skip or fill, and a load plan skips loader fills);
@@ -229,17 +229,12 @@ def _check_update_complete(
 def _keep_left_out(
     model: torch.nn.Module, sent: set[int], left_out: set[int]
 ) -> set[int]:
-    """Return the linear and MoE layers a partial update left out whole, with
-    their tensors back in runtime layout, so that PWAL skips them."""
-    from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
-        FusedMoEMethodBase,
-    )
-    from vllm.model_executor.layers.linear import LinearMethodBase
-
+    """Return the layers with a quant method that a partial update left out
+    whole, with their tensors back in runtime layout, so that PWAL skips them."""
     skip: set[int] = set()
     for name, module in model.named_modules():
         method = getattr(module, "quant_method", None)
-        if not isinstance(method, (LinearMethodBase, FusedMoEMethodBase)):
+        if not isinstance(method, QuantizeMethodBase):
             continue
         own = [p for p in module.parameters(recurse=False) if hasattr(p, "_ckpt")]
         if not any(id(p) in left_out for p in own):

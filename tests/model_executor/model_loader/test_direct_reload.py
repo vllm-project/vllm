@@ -396,6 +396,70 @@ class TestUnsent:
         with pytest.raises(NotImplementedError, match="nvfp4 got only some"):
             _reload(model, updated, allow_partial=True)
 
+    def test_partial_update_skips_direct_quant_method_left_out_whole(self, monkeypatch):
+        from vllm.model_executor.layers.quantization.base_config import (
+            QuantizeMethodBase,
+        )
+
+        class _DirectMethod(QuantizeMethodBase):
+            def __init__(self):
+                self.runs = 0
+
+            def create_weights(self, layer, *args, **kwargs):
+                pass
+
+            def apply(self, layer, *args, **kwargs):
+                raise NotImplementedError
+
+            def process_weights_after_loading(self, layer):
+                self.runs += 1
+                if layer.ready:
+                    return
+                replace_parameter(
+                    layer, "w13_weight", layer.w13_weight.t().contiguous()
+                )
+                replace_parameter(layer, "w2_weight", layer.w2_weight.t().contiguous())
+                layer.ready = True
+
+        init = _ToyModel.__init__
+
+        def with_direct_experts(self):
+            init(self)
+            experts = torch.nn.Module()
+            experts.ready = False
+            experts.quant_method = _DirectMethod()
+            experts.register_parameter(
+                "w13_weight", torch.nn.Parameter(torch.empty((8, 6)), False)
+            )
+            experts.register_parameter(
+                "w2_weight", torch.nn.Parameter(torch.empty((6, 8)), False)
+            )
+            self.add_module("routed_experts", experts)
+
+        monkeypatch.setattr(_ToyModel, "__init__", with_direct_experts)
+        cold_weights = _checkpoint() | {
+            "routed_experts.w13_weight": torch.arange(48.0).reshape(8, 6),
+            "routed_experts.w2_weight": torch.arange(48.0).reshape(6, 8),
+        }
+        model = _cold_start(cold_weights)
+        cold_state = _state(model)
+        assert model.routed_experts.ready
+        assert model.routed_experts.quant_method.runs == 1
+
+        updated = _checkpoint(1.01)
+        _reload(model, updated, allow_partial=True)
+        _assert_same(
+            _state(model),
+            cold_state,
+            names=["routed_experts.w13_weight", "routed_experts.w2_weight"],
+            addresses=True,
+        )
+        assert model.routed_experts.quant_method.runs == 1
+
+        partial = updated | {"routed_experts.w13_weight": torch.zeros(8, 6)}
+        with pytest.raises(NotImplementedError, match="routed_experts got only some"):
+            _reload(model, partial, allow_partial=True)
+
     def test_first_update_after_dummy_start_sets_what_is_required(self):
         with _DEVICE:
             model = _ToyModel()
