@@ -36,6 +36,9 @@ from vllm.model_executor.layers.fused_moe.experts.aiter_mxfp8_moe import (  # no
 from vllm.model_executor.layers.fused_moe.experts.mxfp8_emulation_moe import (  # noqa: E402
     Mxfp8EmulationTritonExperts,
 )
+from vllm.model_executor.layers.fused_moe.experts.mxfp8_native_moe import (  # noqa: E402
+    Mxfp8NativeTritonExperts,
+)
 from vllm.model_executor.layers.fused_moe.modular_kernel import (  # noqa: E402
     FusedMoEActivationFormat,
 )
@@ -181,6 +184,39 @@ def test_no_aiter_picks_emulation():
         backend, experts_cls = select_mxfp8_moe_backend(_config())
     assert backend is Fp8MoeBackend.EMULATION
     assert experts_cls is Mxfp8EmulationTritonExperts
+
+
+@pytest.mark.parametrize(
+    "activation,hidden_dim,intermediate_size,experts_cls",
+    [
+        (MoEActivation.SILU, 4096, 1024, Mxfp8NativeTritonExperts),
+        (MoEActivation.SWIGLUOAI_UNINTERLEAVE, 4096, 1024, Mxfp8NativeTritonExperts),
+        (MoEActivation.SWIGLUOAI, 4096, 1024, Mxfp8EmulationTritonExperts),
+        (MoEActivation.SWIGLUSTEP, 4096, 1024, Mxfp8EmulationTritonExperts),
+        (MoEActivation.GELU, 4096, 1024, Mxfp8EmulationTritonExperts),
+        (MoEActivation.GELU_TANH, 4096, 1024, Mxfp8EmulationTritonExperts),
+        (MoEActivation.SILU, 4096, 704, Mxfp8EmulationTritonExperts),
+        (MoEActivation.SILU, 4160, 1024, Mxfp8EmulationTritonExperts),
+    ],
+)
+def test_gfx950_native_triton_limits(
+    activation, hidden_dim, intermediate_size, experts_cls
+):
+    """The native kernel only computes SwiGLU and tiles K by 128; everything
+    else must fall back to the emulation kernel."""
+    cfg = make_dummy_moe_config(
+        num_experts=128,
+        experts_per_token=8,
+        hidden_dim=hidden_dim,
+        intermediate_size=intermediate_size,
+        activation=activation,
+    )
+    with (
+        patch(f"{_AITER_MOD}.current_platform.supports_mx", return_value=True),
+        _gfx942(False),
+        _aiter_moe_enabled(False),
+    ):
+        assert select_mxfp8_moe_backend(cfg)[1] is experts_cls
 
 
 # --- gfx942: AITER Triton moe_gemm_a8w8 --------------------------------------
