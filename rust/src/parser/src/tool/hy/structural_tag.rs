@@ -195,6 +195,7 @@ mod tests {
                 tool_strict_level: options.tool_strict_level,
                 parallel_tool_calls: options.parallel_tool_calls,
                 answer: None,
+                commentary: None,
             })
             .unwrap()
             .expect("tool grammar");

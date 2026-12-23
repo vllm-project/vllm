@@ -72,7 +72,8 @@ By default, `MultiConnector` loads from the first child with a positive hit and
 saves through all children. Set `"load_policy": "range_aware"` in
 `kv_connector_extra_config` to let ordered children load adjacent ranges of one
 prefix. A suffix loader must implement `supports_load_range` and
-`update_state_after_alloc_for_range`.
+`update_state_after_alloc_for_range`. Each child then sees
+`"range_aware_load": true` in its `kv_connector_extra_config`.
 
 Load ranges follow the scheduler's and each child's alignment requirements.
 Multi-source loading is used when compatible ranges cover the longest hit and
@@ -87,8 +88,11 @@ cache group independently selects a source that provides its complete window.
 The scheduler finalizes the load plan and window sources using the adopted
 prefix length.
 
-Recurrent state and legacy hybrid loaders use the existing single-source load
-path, with bounded replay handled by the backend.
+A Mamba cache group, or a ring-buffer group such as the DeepSeek-V4.1 KV
+compressor state, selects a source the same way: that source restores the
+group's state at the end of the prefix. Models without a full-attention group,
+and legacy hybrid loaders, use the existing single-source load path, with
+bounded replay handled by the backend.
 
 ## Reusing prefill token ids on decode
 
@@ -123,6 +127,8 @@ If `messages` has non-text content, or `echo` or `return_prompt_text` is set, th
 !!! warning "Behavior change for aggregated servers without a KV connector"
     Forwarded `prompt_token_ids` used to be honored on any server. They are now ignored unless the server has a connector that supports prompt-id reuse or is started with `--enable-prompt-token-ids`. Offload-only configurations are included in the ignore path. A deployment that forwards ids to an aggregated server, such as a KV-cache-aware router that tokenizes once, goes back to rendering and tokenizing `messages` after the upgrade. The request still succeeds, but `usage.prompt_tokens` can differ from the forwarded list, and a one-time warning names `--enable-prompt-token-ids`. Start the server with that flag to keep reusing the ids.
 
+When the decode server uses transferred M-RoPE positions for a text-only prompt, the offset must keep the requested positions within the decode workers' supported range.
+
 ## Generate API output modes
 
 When the prefill and decode stages use the [Generate API](../serving/online_serving/token_in_token_out.md) (`/inference/v1/generate`), only the decode response reaches the client, so set `output_mode` on the decode request only. A proxy that reuses the client's request body for the prefill request must reset `output_mode` to `tokens` there. A prefill instance started with `--tokens-only` has no tokenizer and rejects `output_mode: "text"` with a 400.
@@ -149,7 +155,7 @@ vllm serve <MODEL> \
 
 Notes and current limits:
 
-- **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector` and `MooncakeConnector` carry checksums on their transfer side channels.
+- **Connector support:** Connectors that forward `kv_transfer_params` (such as `NixlConnector` pull mode) carry checksums automatically. `NixlPushConnector`, `MooncakeConnector`, and `MooncakePullConnector` carry checksums on their transfer side channels.
 - **Topology support** includes different tensor-parallel (TP), pipeline-parallel (PP), prefill context-parallel (PCP) and decode context-parallel (DCP) sizes, block sizes and KV cache layouts. The connector's topology limits still apply. For DCP-sharded groups, workers must split tokens across ranks that hold the same KV heads.
 - **Prefix cache hits** must leave the first loaded block aligned with a producer block. With 16 tokens per local block and DCP 2 on the producer, each checksum covers 32 tokens in a sharded group. A consumer with DCP 1 can verify a load starting at token 32. A load starting at token 16 is unverified and follows `kv_load_failure_policy`.
 - **Platform requirements:** `enable_kv_checksum` requires Triton on CUDA, ROCm, or XPU.

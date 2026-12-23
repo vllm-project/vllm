@@ -12,7 +12,9 @@ tag | complement of the token id), puts it into every rank's mailbox (an
 amd-kernels `Rank8Comm` block, mapped on every peer) and polls its own mailbox
 for the other ranks' words; the maximum word is the step's token on every rank.
 After the last step the shards are all-gathered once into the replicated
-draft-logits cache, so every verify sampler reads it unchanged.
+draft-logits cache, so every verify sampler reads it unchanged. Under
+batch-sharded sampling an all-to-all instead gives each rank the full rows of
+the requests it verifies, for its rows of the batch-sharded cache.
 
 A combine that waits too long for a peer rank sets a health word; the model
 state checks it every step (asynchronous copy) and raises (fail-stop).
@@ -28,6 +30,7 @@ from vllm.models.ergo.amd.akr_spec import (
     sharded_reason,
 )
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.sample.batch_shard import all_to_all_vocab_shards
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_noised_argmax, spec_step_seed
 from vllm.v1.worker.gpu.spec_decode.draft_logits import draft_logits_row
 
@@ -200,6 +203,10 @@ class Fp32ShardedMarkov:
     """The Markov steps of a DSpark speculator with an FP32 draft-logits cache,
     on this rank's vocabulary shard (TP8)."""
 
+    # It writes a batch-sharded cache through its row_mapping (a flag that
+    # DSparkSpeculator reads, unlike the speculator method of the same name).
+    supports_batch_sharded_draft_logits = True
+
     def __init__(self, model, num_steps: int, max_rows: int, vocab_shard: int) -> None:
         from amd_kernels.common.rank8_comm import Rank8Comm
 
@@ -260,18 +267,21 @@ class Fp32ShardedMarkov:
         i64 = torch.int64
         base = torch.empty(1, n, self.vocab_local, dtype=torch.float32, device=dev)
         bias = torch.empty(1, self.vocab_local, dtype=torch.float32, device=dev)
-        self._steps(
-            1,
-            base,
-            lambda i: bias,
-            torch.full((1, n), -1, dtype=i64, device=dev),
-            torch.zeros(1, n, dtype=i64, device=dev),
-            torch.ones(1, dtype=torch.float32, device=dev),
-            torch.zeros(1, dtype=i64, device=dev),
-            torch.zeros(1, n, dtype=i64, device=dev),
-            torch.empty(1, n, self.vocab, dtype=torch.float32, device=dev),
-            warm=True,
-        )
+        # a replicated and a batch-sharded cache (row_mapping)
+        for row_mapping in (None, torch.full((1,), -1, dtype=torch.int32, device=dev)):
+            self._steps(
+                1,
+                base,
+                lambda i: bias,
+                torch.full((1, n), -1, dtype=i64, device=dev),
+                torch.zeros(1, n, dtype=i64, device=dev),
+                torch.ones(1, dtype=torch.float32, device=dev),
+                torch.zeros(1, dtype=i64, device=dev),
+                torch.zeros(1, n, dtype=i64, device=dev),
+                torch.empty(1, n, self.vocab, dtype=torch.float32, device=dev),
+                row_mapping,
+                warm=True,
+            )
         torch.distributed.barrier(group=get_tp_group().cpu_group)
 
     def poll_health(self) -> None:
@@ -302,7 +312,7 @@ class Fp32ShardedMarkov:
             self,
             "ergo_draft_markov_sharded",
             lambda: (
-                markov_static_reason(spec, model, torch.float32)
+                markov_static_reason(spec, model, torch.float32, sharded_cache=True)
                 or sharded_reason(spec, model)
             ),
         ):
@@ -332,6 +342,7 @@ class Fp32ShardedMarkov:
             spec.seeds,
             spec.draft_tokens,
             spec.draft_logits.values,
+            spec.draft_logits.row_mapping,
             warm=False,
         )
         return True
@@ -347,6 +358,7 @@ class Fp32ShardedMarkov:
         seeds,
         out,
         cache_values,
+        row_mapping,
         warm,
     ) -> None:
         """Launch (or with `warm`, only compile) the chain's kernels."""
@@ -414,24 +426,52 @@ class Fp32ShardedMarkov:
                 RANK_DIM=self.rank_dim,
             )
         # The draft distribution the verify sampler reads: every rank's biased
-        # logits, in the replicated cache.
-        local = cache[:num_reqs].view(num_sample, self.vocab_local)
-        if warm:
-            full = local.new_empty(num_sample, self.vocab)
+        # logits, in the replicated cache, or of the requests this rank verifies
+        # in the batch-sharded one.
+        local = cache[:num_reqs]
+        if row_mapping is None:
+            reqs = idx_map
+            if warm:
+                full = local.new_empty(num_sample, self.vocab)
+            else:
+                full = tensor_model_parallel_all_gather(
+                    local.view(num_sample, self.vocab_local), dim=-1
+                )
         else:
-            full = tensor_model_parallel_all_gather(local, dim=-1)
+            full, reqs = self._verifier_rows(local, idx_map, warm)
         launch(
             _cache_copy_kernel,
-            (num_sample, triton.cdiv(self.vocab, 8192)),
+            (reqs.numel(), triton.cdiv(self.vocab, 8192)),
             full,
             full.stride(0),
             cache_values,
             cache_values.stride(0),
             cache_values.stride(1),
-            None,  # a replicated cache
-            idx_map,
-            idx_map.stride(0),
+            row_mapping,
+            reqs,
+            reqs.stride(0),
             self.vocab,
             NSPEC=n_spec,
             BLOCK_SIZE=8192,
         )
+
+    def _verifier_rows(self, local, idx_map, warm):
+        """Every rank's columns of the requests this rank verifies (batch
+        positions rank, rank + world, ...: `shard_owner`), and their request
+        state indices (-1 for padding). The shapes depend only on the batch
+        size, so the step can be captured."""
+        num_reqs, world, n_spec = local.shape[0], self.world, self.nspec
+        cap = triton.cdiv(num_reqs, world)
+        # pos[r, k] = k * world + r, the batch positions rank r verifies
+        pos = torch.arange(cap * world, device=local.device).view(cap, world).t()
+        last = num_reqs - 1
+        if warm:
+            full = local.new_empty(cap * n_spec, self.vocab)
+        else:
+            send = local[pos.clamp(max=last).flatten()]
+            full = all_to_all_vocab_shards(
+                send.view(-1, self.vocab_local), [cap * n_spec] * world, cap * n_spec
+            )
+        own = pos[self.rank]
+        reqs = torch.where((own <= last)[:, None], idx_map[own.clamp(max=last)], -1)
+        return full, reqs

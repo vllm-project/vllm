@@ -19,19 +19,23 @@ use tracing::warn;
 use uuid::Uuid;
 use vllm_chat::{
     AssistantContentBlock, AssistantToolCall, ChatContent, ChatContentPart, ChatMessage,
-    ChatOptions, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode, ResolvedToolContext,
+    ChatOptions, ChatRequest, ChatTool, ChatToolChoice, GenerationPromptMode, Phase,
+    ResolvedToolContext,
 };
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
 
-use super::tools::{ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools};
+use super::tools::{
+    ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools,
+    place_additional_tools,
+};
 use super::types::{
     AgentMessageContentPart, InputTokensDetails, OutputTokensDetails, ResponseEchoFields,
-    ResponseInputAgentMessage, ResponseInputContentPart, ResponseInputItem, ResponseInputReasoning,
-    ResponseInputRole, ResponseItemStatus, ResponseMessageContent, ResponseObject,
-    ResponseTextConfig, ResponseTextFormat, ResponseToolChoice, ResponseToolChoiceObject,
-    ResponseTruncation, ResponseUsage, ResponsesInput, ResponsesReasoning, ResponsesRequest,
-    ResponsesResponse, ResponsesTool, ServiceTier,
+    ResponseInclude, ResponseInputAgentMessage, ResponseInputContentPart, ResponseInputItem,
+    ResponseInputReasoning, ResponseInputRole, ResponseItemStatus, ResponseMessageContent,
+    ResponseObject, ResponseTextConfig, ResponseTextFormat, ResponseToolChoice,
+    ResponseToolChoiceObject, ResponseTruncation, ResponseUsage, ResponsesInput,
+    ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool, ServiceTier,
 };
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error};
@@ -62,7 +66,7 @@ pub(crate) struct ResponseMeta {
     pub previous_response_id: Option<String>,
     pub reasoning: Option<ResponsesReasoning>,
     pub service_tier: ServiceTier,
-    pub top_logprobs: Option<i32>,
+    pub top_logprobs: i32,
     pub text: Option<ResponseTextConfig>,
     pub truncation: ResponseTruncation,
 }
@@ -75,6 +79,9 @@ pub(crate) struct PreparedResponsesRequest {
     pub meta: ResponseMeta,
     /// Whether reasoning items appear in the output.
     pub include_reasoning: bool,
+    /// The ranked candidates per sampled token of the answer's `output_text`
+    /// parts, when `include` selects their logprobs.
+    pub output_text_top_logprobs: Option<usize>,
     /// Maps called tool names back to namespaced functions in the output.
     pub tool_names: ResponsesToolNames,
     pub chat_request: ChatRequest,
@@ -117,7 +124,7 @@ pub(crate) fn prepare_responses_request(
         top_logprobs,
         text,
         truncation,
-        include: _,
+        include,
         presence_penalty,
         frequency_penalty,
         repetition_penalty,
@@ -150,9 +157,10 @@ pub(crate) fn prepare_responses_request(
     hoist_additional_tools(&mut input, &mut tools);
     let (converted_tools, mut tool_names) = ResponsesToolNames::convert(&tools);
     let ConvertedInput {
-        messages,
+        mut messages,
         continue_final,
         loaded_tools,
+        additional_tools,
     } = convert_input(&instructions, input, &mut tool_names, &converted_tools)?;
     let generation_prompt_mode = if continue_final {
         GenerationPromptMode::ContinueFinalAssistant
@@ -166,6 +174,7 @@ pub(crate) fn prepare_responses_request(
         &tool_names,
         converted_tools.is_empty() && loaded_tools.is_empty(),
     )?;
+    let converted_tools = place_additional_tools(&mut messages, converted_tools, additional_tools);
     let tool_context = ResolvedToolContext::new(
         &messages,
         converted_tools,
@@ -225,6 +234,14 @@ pub(crate) fn prepare_responses_request(
     let truncation = truncation.unwrap_or_default();
     let prompt_truncation = response_prompt_truncation(truncation)?;
 
+    // Validated to 0–20. The engine scores tokens only for a selected part,
+    // which is always visible: `include_reasoning` hides reasoning only.
+    let top_logprobs = top_logprobs.unwrap_or(0);
+    let output_text_logprobs = include
+        .iter()
+        .flatten()
+        .any(|value| *value == ResponseInclude::OutputTextLogprobs);
+
     let chat_request = ChatRequest {
         request_id: request_id.clone(),
         messages,
@@ -237,7 +254,7 @@ pub(crate) fn prepare_responses_request(
             max_tokens: max_output_tokens,
             min_tokens,
             thinking_token_budget,
-            logprobs: None,
+            logprobs: output_text_logprobs.then_some(top_logprobs),
             prompt_logprobs: None,
             prompt_logprob_token_ids: None,
             prompt_logprob_start: None,
@@ -288,6 +305,9 @@ pub(crate) fn prepare_responses_request(
         session_id,
         lora_request: lora_resolution.lora_request.clone(),
         return_prompt_text: false,
+        attach_logprobs_to_blocks: output_text_logprobs,
+        // The `phase` of output messages labels commentary.
+        label_commentary: true,
     };
 
     let meta = ResponseMeta {
@@ -309,6 +329,7 @@ pub(crate) fn prepare_responses_request(
         request_id,
         meta,
         include_reasoning,
+        output_text_top_logprobs: output_text_logprobs.then_some(top_logprobs as usize),
         tool_names,
         chat_request,
     })
@@ -418,6 +439,9 @@ struct ConvertedInput {
     continue_final: bool,
     /// The tools `tool_search_output` items loaded, in input order.
     loaded_tools: Vec<ResponsesTool>,
+    /// The tools of each `additional_tools` item, with the index of the empty
+    /// developer message that stands at its position.
+    additional_tools: Vec<(usize, Vec<ResponsesTool>)>,
 }
 
 /// Convert the request input into chat messages.
@@ -447,6 +471,7 @@ fn convert_input(
                 messages,
                 continue_final: false,
                 loaded_tools: Vec::new(),
+                additional_tools: Vec::new(),
             });
         }
         ResponsesInput::Items(items) => items,
@@ -457,6 +482,7 @@ fn convert_input(
     let mut assistant = AssistantTurn::default();
     let mut tool_search_call_ids = ToolSearchCallIds::new(&items);
     let mut loaded_tools = Vec::new();
+    let mut additional_tools = Vec::new();
     for item in items {
         match item {
             ResponseInputItem::Message(message) => match message.role {
@@ -470,12 +496,13 @@ fn convert_input(
                             strip_system_billing_headers(&mut content);
                             ChatMessage::system(content)
                         }
-                        ResponseInputRole::Developer => ChatMessage::developer(content, None),
+                        ResponseInputRole::Developer => ChatMessage::developer(content),
                         _ => ChatMessage::user(content),
                     });
                 }
                 ResponseInputRole::Assistant => {
-                    assistant.push_text(&mut messages, assistant_text_blocks(message.content)?);
+                    let blocks = assistant_text_blocks(message.content, message.phase)?;
+                    assistant.push_text(&mut messages, blocks, message.phase);
                 }
             },
             ResponseInputItem::FunctionCall(call) => {
@@ -545,8 +572,10 @@ fn convert_input(
                 let content = agent_message_content(message)?;
                 messages.push(ChatMessage::user(convert_content_parts(content)?));
             }
-            ResponseInputItem::AdditionalTools(_) => {
-                unreachable!("additional_tools items are hoisted into the tools before conversion")
+            ResponseInputItem::AdditionalTools(item) => {
+                assistant.flush(&mut messages);
+                additional_tools.push((messages.len(), item.tools));
+                messages.push(ChatMessage::developer(""));
             }
             ResponseInputItem::ItemReference {} => {
                 bail_invalid_request!(
@@ -572,6 +601,7 @@ fn convert_input(
         messages,
         continue_final,
         loaded_tools,
+        additional_tools,
     })
 }
 
@@ -717,30 +747,46 @@ impl ToolSearchCallIds {
 /// frontend: a text item starts a new assistant turn when the pending turn
 /// already has visible text, a reasoning item starts a new turn when the
 /// pending turn already has reasoning, and function calls always merge.
+///
+/// Text that carries a `phase` adds three rules, so that it keeps its place
+/// among the items around it: such text starts a new turn when the pending turn
+/// already has a function call, a reasoning item after it starts a new turn,
+/// and a `final_answer` item ends its turn. Every turn holds the text of at
+/// most one item, and so of one phase.
 #[derive(Default)]
 struct AssistantTurn {
     blocks: Vec<AssistantContentBlock>,
 }
 
 impl AssistantTurn {
-    /// Push the text blocks of one assistant message item.
-    fn push_text(&mut self, messages: &mut Vec<ChatMessage>, blocks: Vec<AssistantContentBlock>) {
-        if self
-            .blocks
-            .iter()
-            .any(|block| matches!(block, AssistantContentBlock::Text { .. }))
-        {
+    /// Push the text blocks of one assistant message item of `phase`.
+    fn push_text(
+        &mut self,
+        messages: &mut Vec<ChatMessage>,
+        blocks: Vec<AssistantContentBlock>,
+        phase: Option<Phase>,
+    ) {
+        if self.blocks.iter().any(|block| match block {
+            AssistantContentBlock::Text { .. } => true,
+            AssistantContentBlock::ToolCall(_) => phase.is_some(),
+            AssistantContentBlock::Reasoning { .. } => false,
+        }) {
             self.flush(messages);
         }
         self.blocks.extend(blocks);
+        if phase == Some(Phase::FinalAnswer) {
+            self.flush(messages);
+        }
     }
 
     fn push_reasoning(&mut self, messages: &mut Vec<ChatMessage>, text: String) {
-        if self
-            .blocks
-            .iter()
-            .any(|block| matches!(block, AssistantContentBlock::Reasoning { .. }))
-        {
+        if self.blocks.iter().any(|block| {
+            matches!(
+                block,
+                AssistantContentBlock::Reasoning { .. }
+                    | AssistantContentBlock::Text { phase: Some(_), .. }
+            )
+        }) {
             self.flush(messages);
         }
         self.push_block(AssistantContentBlock::Reasoning { text });
@@ -782,11 +828,12 @@ fn reasoning_content_string(reasoning: &ResponseInputReasoning) -> String {
     String::new()
 }
 
-/// Lower the content of an assistant message item into one text block per
-/// part, as chat completions does, so the renderer joins them. Python's
-/// converter keeps only the first part.
+/// Lower the content of an assistant message item of `phase` into one text
+/// block per part, as chat completions does, so the renderer joins them.
+/// Python's converter keeps only the first part.
 fn assistant_text_blocks(
     content: ResponseMessageContent,
+    phase: Option<Phase>,
 ) -> Result<Vec<AssistantContentBlock>, ApiError> {
     let texts = match content {
         ResponseMessageContent::Text(text) => vec![text],
@@ -811,9 +858,13 @@ fn assistant_text_blocks(
     if texts.is_empty() {
         return Ok(vec![AssistantContentBlock::Text {
             text: String::new(),
+            phase,
         }]);
     }
-    Ok(texts.into_iter().map(|text| AssistantContentBlock::Text { text }).collect())
+    Ok(texts
+        .into_iter()
+        .map(|text| AssistantContentBlock::Text { text, phase })
+        .collect())
 }
 
 impl ResponseMessageContent {
@@ -955,12 +1006,18 @@ fn should_continue_final_message(items: &[ResponseInputItem]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use expect_test::expect;
     use serde_json::{Value, json};
     use vllm_chat::{
-        AllowedToolsMode, AssistantMessageExt as _, ChatTokenUsage, ChatTool, InputAudioFormat,
+        AllowedToolsMode, AssistantMessageExt as _, ChatRenderer as _, ChatTokenUsage, ChatTool,
+        InputAudioFormat, KimiK3ChatRenderer, KimiK3Variant,
     };
     use vllm_llm::TokenUsage;
+    use vllm_text::Prompt;
+    use vllm_tokenizer::Tokenizer as _;
+    use vllm_tokenizer::test_utils::TestTokenizer;
 
     use super::*;
     use crate::model_names::ServedModelNames;
@@ -1164,6 +1221,114 @@ mod tests {
         );
     }
 
+    /// An `additional_tools` item after the conversation started loads its
+    /// functions where it stands, and the response still echoes every
+    /// declared tool.
+    #[test]
+    fn additional_tools_items_in_the_conversation_declare_tools_in_place() {
+        let item =
+            |tools: Value| json!({"type": "additional_tools", "role": "developer", "tools": tools});
+        let weather = |description: &str| json!({"type": "function", "name": "get_weather", "description": description});
+        let prepared = prepare_json(json!({
+            "input": [
+                {"role": "developer", "content": "rules"},
+                item(json!([github(&["open_pr"])])),
+                {"role": "user", "content": "one"},
+                // Declared again by the last item, so nothing is left here.
+                item(json!([github(&["close_pr"])])),
+                {"role": "user", "content": "two"},
+                item(json!([weather("v2"), jira_search(), tool_search_tool()])),
+                {"role": "user", "content": "three"},
+                item(json!([github(&["close_pr"])])),
+            ],
+            "tools": [weather("v1")],
+            "tool_choice": {"type": "function", "name": "close_pr"},
+        }))
+        .unwrap();
+
+        let names = |tools: &[ChatTool]| {
+            tools
+                .iter()
+                .map(|tool| match (&tool.description, tool.defer_loading) {
+                    (_, Some(true)) => format!("{} (deferred)", tool.name),
+                    (Some(description), _) => format!("{} ({description})", tool.name),
+                    (None, _) => tool.name.clone(),
+                })
+                .join(", ")
+        };
+        let request = &prepared.chat_request;
+        let messages = request
+            .messages
+            .iter()
+            .map(|message| match message.declared_tools() {
+                Some(tools) => format!("{} [{}]", message.role().as_str(), names(tools)),
+                None => message.role().as_str().to_string(),
+            })
+            .join(", ");
+        let echoed = serde_json::to_value(&prepared.meta.tools).unwrap();
+        let lines = [
+            format!("messages: {messages}"),
+            format!(
+                "request tools: {}",
+                names(request.tool_context.initial_tools())
+            ),
+            format!("tool choice: {:?}", request.tool_context.tool_choice),
+            format!("echoed: {echoed}"),
+        ]
+        .join("\n");
+        expect![[r#"
+            messages: developer, user, user, developer [get_weather (v2)], user, developer [github__close_pr]
+            request tools: github__open_pr, jira_search (deferred), tool_search (Search for tools that are not loaded yet and load the matching ones.)
+            tool choice: Function { name: "github__close_pr" }
+            echoed: [{"type":"function","name":"get_weather","description":"v2","parameters":null},{"type":"namespace","name":"github","description":"GitHub","tools":[{"type":"function","name":"open_pr","parameters":{"type":"object"}},{"type":"function","name":"close_pr","parameters":{"type":"object"}}]},{"type":"function","name":"jira_search","description":"Search Jira","parameters":{"type":"object","properties":{}},"defer_loading":true},{"type":"tool_search","execution":"client"}]"#]].assert_eq(&lines);
+    }
+
+    /// On a renderer whose format declares tools mid-conversation, an item
+    /// that adds functions leaves the prompt before it unchanged: the next
+    /// request's Kimi K3 prompt extends the previous one's.
+    #[test]
+    fn additional_tools_item_keeps_the_prompt_before_it() {
+        let item =
+            |tools: Value| json!({"type": "additional_tools", "role": "developer", "tools": tools});
+        let function = |name: &str| json!({"type": "function", "name": name, "parameters": {"type": "object"}});
+        let render = |input: Value| {
+            let prepared = prepare_json(json!({"input": input})).unwrap();
+            let tokenizer = Arc::new(TestTokenizer::new());
+            let prompt =
+                KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), KimiK3Variant::K3)
+                    .render(&prepared.chat_request)
+                    .expect("Kimi K3 rendering succeeds")
+                    .prompt;
+            let Prompt::TokenIds(prompt_token_ids) = prompt else {
+                panic!("Kimi K3 renders token IDs");
+            };
+            tokenizer.decode(&prompt_token_ids, false).unwrap()
+        };
+
+        let first = render(json!([
+            item(json!([function("get_weather")])),
+            {"role": "user", "content": "Weather in Paris?"},
+        ]));
+        let second = render(json!([
+            item(json!([function("get_weather")])),
+            {"role": "user", "content": "Weather in Paris?"},
+            {"role": "assistant", "content": "It is sunny."},
+            item(json!([function("get_time")])),
+            {"role": "user", "content": "And the time?"},
+        ]));
+
+        let added = second.strip_prefix(&first).expect("the second prompt extends the first");
+        expect![[r#"
+            <|close|>think<|sep|><|open|>response<|sep|>It is sunny.<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|><|open|>message role="system" type="tool-declare"<|sep|>## New Tools Available
+            The system dynamically extends the toolset via lazy-loading.
+            You have access to all existing and extended tools.
+            Here are the specs for the extended tools.
+
+            ```json
+            [{"function":{"name":"get_time","parameters":{"type":"object"}},"type":"function"}]
+            ```<|close|>message<|sep|><|end_of_msg|><|open|>message role="user"<|sep|>And the time?<|close|>message<|sep|><|end_of_msg|><|open|>message role="assistant"<|sep|><|open|>think<|sep|>"#]].assert_eq(added);
+    }
+
     #[test]
     fn usage_preserves_reasoning_and_prompt_cache_token_counts() {
         let usage = build_usage(&ChatTokenUsage {
@@ -1233,10 +1398,12 @@ mod tests {
             [
                 ChatMessage::assistant_blocks(vec![
                     AssistantContentBlock::Text {
-                        text: "Let me check.".to_string()
+                        text: "Let me check.".to_string(),
+                        phase: None,
                     },
                     AssistantContentBlock::Text {
-                        text: "One moment.".to_string()
+                        text: "One moment.".to_string(),
+                        phase: None,
                     },
                     AssistantContentBlock::ToolCall(AssistantToolCall {
                         id: "call_1".to_string(),
@@ -1251,6 +1418,70 @@ mod tests {
                     ]),
                     "call_1",
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_assistant_message_holds_text_of_one_phase() {
+        let messages = convert_messages(json!([
+            {"role": "user", "content": "What is the weather?"},
+            // Commentary items stay apart, and a call joins the last one.
+            {"role": "assistant", "phase": "commentary", "content": "Checking."},
+            {"role": "assistant", "phase": "commentary", "content": "Calling."},
+            {"type": "function_call", "call_id": "call_1", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "25C"},
+            // Reasoning stays in front of the answer, a call after the answer
+            // does not join it, and commentary after the call does not join
+            // the call.
+            {"role": "assistant", "phase": "commentary", "content": "Got it."},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Warm."}]},
+            {"role": "assistant", "phase": "final_answer", "content": "Sunny."},
+            {"type": "function_call", "call_id": "call_2", "name": "f", "arguments": "{}"},
+            {"role": "assistant", "phase": "commentary", "content": "Calling again."},
+            {"type": "function_call", "call_id": "call_3", "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_2", "output": "26C"},
+            {"type": "function_call_output", "call_id": "call_3", "output": "27C"},
+            {"role": "assistant", "phase": "commentary", "content": "Checked again."},
+            {"role": "assistant", "phase": "final_answer", "content": "Still sunny."},
+            {"role": "assistant", "phase": "commentary", "content": "Anything else?"},
+            // Reasoning after text without a phase joins it, as in Python.
+            {"role": "assistant", "content": "Unlabeled."},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Done."}]}
+        ]))
+        .expect("convert Responses input");
+        let text = |text: &str, phase| AssistantContentBlock::Text {
+            text: text.to_string(),
+            phase,
+        };
+        let commentary = |content| text(content, Some(Phase::Commentary));
+        let answer = |content| text(content, Some(Phase::FinalAnswer));
+        let reasoning = |text: &str| AssistantContentBlock::Reasoning {
+            text: text.to_string(),
+        };
+        let call = |id: &str| {
+            AssistantContentBlock::ToolCall(AssistantToolCall {
+                id: id.to_string(),
+                name: "f".to_string(),
+                arguments: "{}".to_string(),
+            })
+        };
+        assert_eq!(
+            messages[1..],
+            [
+                ChatMessage::assistant_blocks(vec![commentary("Checking.")]),
+                ChatMessage::assistant_blocks(vec![commentary("Calling."), call("call_1")]),
+                ChatMessage::tool_response("25C", "call_1"),
+                ChatMessage::assistant_blocks(vec![commentary("Got it.")]),
+                ChatMessage::assistant_blocks(vec![reasoning("Warm."), answer("Sunny.")]),
+                ChatMessage::assistant_blocks(vec![call("call_2")]),
+                ChatMessage::assistant_blocks(vec![commentary("Calling again."), call("call_3")]),
+                ChatMessage::tool_response("26C", "call_2"),
+                ChatMessage::tool_response("27C", "call_3"),
+                ChatMessage::assistant_blocks(vec![commentary("Checked again.")]),
+                ChatMessage::assistant_blocks(vec![answer("Still sunny.")]),
+                ChatMessage::assistant_blocks(vec![commentary("Anything else?")]),
+                ChatMessage::assistant_blocks(vec![text("Unlabeled.", None), reasoning("Done.")]),
             ]
         );
     }
