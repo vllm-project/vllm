@@ -1679,36 +1679,53 @@ def test_get_inductor_factors_includes_configs():
     assert baseline != patched, "functorch config change was not reflected"
 
 
+@pytest.fixture(params=[False, True], ids=["simulated-reset", "aot"])
+def deterministic_aot(request, monkeypatch, fresh_vllm_cache):
+    # Set the flag before the spawned interpreter imports Inductor.
+    use_aot = request.param
+    monkeypatch.setenv("TORCHINDUCTOR_DETERMINISTIC", "1")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "0" if use_aot else "1")
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1" if use_aot else "0")
+    return use_aot
+
+
 @create_new_process_for_each_test("spawn")
-def test_inductor_determinism_survives_tracing(vllm_runner, monkeypatch):
+def test_inductor_determinism_survives_tracing(vllm_runner, deterministic_aot):
     from torch._inductor import config as inductor_config
 
     from vllm.compilation.passes.inductor_pass import CallableInductorPass
 
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.setenv("VLLM_DISABLE_COMPILE_CACHE", "1")
     observed = []
 
     def record_determinism(graph):
         observed.append(inductor_config.deterministic)
 
-    with inductor_config.patch(deterministic=True):
-        config = CompilationConfig(
-            cudagraph_mode=CUDAGraphMode.NONE,
-            inductor_compile_config={
-                "post_grad_custom_post_pass": CallableInductorPass(record_determinism)
-            },
-        )
+    assert inductor_config.deterministic
+    config = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.NONE,
+        inductor_compile_config={
+            "post_grad_custom_post_pass": CallableInductorPass(record_determinism)
+        },
+    )
 
-    # Simulate Dynamo restoring the global setting before backend compilation.
+    # Exercise the reset even on torch versions that preserve the flag.
+    reset = (
+        nullcontext()
+        if deterministic_aot
+        else inductor_config.patch(deterministic=False)
+    )
+    before = compilation_counter.num_aot_compiles
     with (
-        inductor_config.patch(deterministic=False),
+        reset,
         vllm_runner(
             "facebook/opt-125m",
             compilation_config=config,
             gpu_memory_utilization=0.4,
         ),
     ):
+        if deterministic_aot:
+            assert compilation_counter.num_aot_compiles > before
         assert observed and all(observed)
 
 
