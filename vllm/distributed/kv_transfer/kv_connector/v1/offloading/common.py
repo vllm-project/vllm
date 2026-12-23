@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorMetadata,
     KVConnectorWorkerMetadata,
 )
+from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadKey, StoreTrigger
 
 ReqId = str
+CachedBlockIds = Callable[[BlockHash, list[int]], list[int] | None]
 
 
 @dataclass(slots=True)
@@ -77,6 +80,7 @@ class TransferJobStatus:
     # Offload keys this job covers, in prefix order; passed to
     # manager.complete_*().
     keys: tuple[OffloadKey, ...]
+    positions: tuple[int, ...]
     is_store: bool
     # Unlike an async load, store jobs may be created next to it.
     is_sync_load: bool = False

@@ -694,7 +694,12 @@ class ShardedWeightTransferEngine(WeightTransferEngine[TInitInfo, TUpdateInfo]):
         """Rerun post-load processing on the received weights."""
         from vllm.model_executor.model_loader.reload import finish_reload
 
-        finish_reload(self.model, self.model_config, self.device)
+        finish_reload(
+            self.model,
+            self.model_config,
+            self.device,
+            allow_partial=self.config.allow_partial_updates,
+        )
 
     def _drop_plan(self) -> None:
         self._planned = False

@@ -78,10 +78,7 @@ from vllm.model_executor.model_loader.base_loader import (
     unbind_model_loader,
 )
 from vllm.model_executor.model_loader.reload.staging import mark_staging_thread
-from vllm.model_executor.model_loader.weight_checksum import (
-    compute_tensor_digests,
-    zero_weights,
-)
+from vllm.model_executor.model_loader.weight_checksum import WeightCheckerModel
 from vllm.model_executor.model_loader.weight_utils import (
     release_checkpoint_page_cache,
 )
@@ -150,12 +147,21 @@ from vllm.v1.worker.startup_plan import (
     maybe_apply_startup_plan,
     maybe_save_startup_plan,
 )
+from vllm.v1.worker.weight_checker import (
+    compute_worker_weight_checksums,
+    reset_worker_weights,
+    weight_checker_conflict,
+)
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
-from .gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
+from .gpu.warmup import (
+    preserve_serving_state,
+    run_kv_cache_sizing_warmup,
+    warmup_kernels,
+)
 from .utils import request_memory
 
 logger = init_logger(__name__)
@@ -342,6 +348,10 @@ class Worker(WorkerBase):
         return set(storage.values()) - preserved
 
     def sleep(self, level: int = 1) -> None:
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
+
         if loader := _bound_model_loader(self.model_runner):
             loader.on_sleep(level)
 
@@ -409,6 +419,9 @@ class Worker(WorkerBase):
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
+        aux_connector = getattr(self.model_runner, "aux_output_connector", None)
+        if aux_connector is not None:
+            aux_connector.flush()
         # Connectors are created after the communicators, so release them first.
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_prepare()
@@ -422,23 +435,25 @@ class Worker(WorkerBase):
         if has_kv_transfer_group():
             get_kv_transfer_group().checkpoint_restore()
 
-    def _weight_checksum_prefix(self) -> str:
-        # data_parallel_rank is 0 in dense workers; only the index is unique.
-        dp = self.parallel_config.data_parallel_index
-        pp = get_pp_group().rank_in_group
-        pcp = get_pcp_group().rank_in_group
-        tp = get_tp_group().rank_in_group
-        return f"dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:"
+    def weight_checker_conflict(
+        self, model: WeightCheckerModel, reset: bool
+    ) -> str | None:
+        return weight_checker_conflict(self, model, reset)
 
-    def compute_weight_checksums(self) -> dict[str, str]:
-        prefix = self._weight_checksum_prefix()
-        digests = compute_tensor_digests(self.model_runner.get_model())
-        return {prefix + name: digest for name, digest in digests.items()}
+    def compute_weight_checksums(
+        self, model: WeightCheckerModel = "target"
+    ) -> dict[str, str]:
+        return compute_worker_weight_checksums(self, model)
 
-    def reset_weights(self) -> None:
-        zero_weights(self.model_runner.get_model())
+    def reset_weights(self, model: WeightCheckerModel = "target") -> None:
+        reset_worker_weights(self, model)
 
     def _maybe_get_memory_pool_context(self, tag: str) -> AbstractContextManager:
+        if tag == "kv_cache" and self.vllm_config.cache_config.kv_cache_host_pinned:
+            self._check_host_pinned_kv_cache()
+            # The KV cache is registered host memory, outside any pool.
+            return nullcontext()
+
         if (
             current_platform.is_cuda_alike()
             and not self.vllm_config.model_config.enable_cumem_allocator
@@ -455,6 +470,45 @@ class Worker(WorkerBase):
             return nullcontext()
 
         return get_mem_allocator_instance().use_memory_pool(tag=tag)
+
+    def _check_host_pinned_kv_cache(self) -> None:
+        """See CacheConfig.kv_cache_host_pinned. Integrated (unified-memory)
+        GPUs only: on every other part the GPU has its own memory, and the KV
+        cache belongs there."""
+        if not (
+            current_platform.is_cuda()
+            and current_platform.is_integrated_gpu(self.local_rank)
+        ):
+            raise ValueError(
+                "kv_cache_host_pinned is only supported on integrated "
+                "(unified-memory) GPUs such as GB10 / DGX Spark or Thor, whose "
+                "device memory the NIC cannot register for RDMA."
+            )
+        if self.vllm_config.model_config.enable_sleep_mode:
+            # The host mapping cannot be released while keeping the virtual
+            # address that the KV views and captured CUDA graphs point to.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with enable_sleep_mode."
+            )
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        if kv_transfer_config is None or kv_transfer_config.kv_connector is None:
+            # It only speeds up KV transfers; without them decode just pays the
+            # cost of host memory (7-10% TPOT at long contexts on GB10).
+            raise ValueError(
+                "kv_cache_host_pinned only speeds up KV transfers and needs a KV "
+                "connector (kv_transfer_config)."
+            )
+        if (
+            kv_transfer_config is not None
+            and kv_transfer_config.kv_buffer_device == "cpu"
+        ):
+            # The KV cache is already in host memory: a host staging buffer
+            # would only add a copy, and the deferred block release needs CUDA.
+            raise ValueError(
+                "kv_cache_host_pinned is not supported with kv_buffer_device='cpu'."
+            )
+        if self.vllm_config.attention_config.hisparse_config is not None:
+            raise ValueError("kv_cache_host_pinned is not supported with HiSparse.")
 
     @contextmanager
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
@@ -499,7 +553,10 @@ class Worker(WorkerBase):
             if assigned_physical_gpu_ids is not None:
                 from vllm.platforms.interface import set_assigned_physical_gpu_ids
 
-                set_assigned_physical_gpu_ids(assigned_physical_gpu_ids)
+                set_assigned_physical_gpu_ids(
+                    assigned_physical_gpu_ids,
+                    parallel_config.assigned_visible_device_ids,
+                )
                 assert self.local_rank < len(assigned_physical_gpu_ids), (
                     f"local_rank {self.local_rank} is out of bounds for "
                     f"assigned_physical_gpu_ids {assigned_physical_gpu_ids}"
@@ -524,6 +581,8 @@ class Worker(WorkerBase):
                         f"({len(assigned_physical_gpu_ids)})"
                     )
             else:
+                # Before initialization, unnamed MIG devices count as one GPU.
+                torch.cuda.init()
                 assert self.local_rank < torch.accelerator.device_count(), (
                     f"DP adjusted local rank {self.local_rank} is out of "
                     f"bounds for {torch.accelerator.device_count()} devices."
@@ -654,6 +713,15 @@ class Worker(WorkerBase):
             ):
                 yield
 
+        # Fingerprint before loading: model init and process_weights_after_loading
+        # may mutate cache_config or hf_config.quantization_config.
+        if not load_dummy_weights and self.vllm_config.model_share_config is not None:
+            self.model_share_engine = ModelShareEngine.from_config(
+                self.vllm_config,
+                export=self.vllm_config.model_share_config.export,
+            )
+            self.model_share_engine.pull_before_load()
+
         with set_current_vllm_config(self.vllm_config):
             self.model_runner.load_model(
                 load_dummy_weights=load_dummy_weights,
@@ -700,16 +768,6 @@ class Worker(WorkerBase):
                 self.device,
                 self.model_runner.get_model(),
             )
-
-        if (
-            not load_dummy_weights
-            and self.vllm_config.model_share_config is not None
-            and self.vllm_config.model_share_config.export
-        ):
-            self.model_share_engine = ModelShareEngine.from_config(
-                self.vllm_config, export=True
-            )
-            self.model_share_engine.share(self.model_runner.get_model())
 
         # Preserve parallel weight loading, then use serving's thread count
         # for profiling and compilation so Dynamo's global-state guards remain
@@ -1171,6 +1229,9 @@ class Worker(WorkerBase):
             )
         self.model_runner.maybe_remove_all_loras(self.model_runner.lora_config)
 
+        if self.model_share_engine is not None:
+            self.model_share_engine.pull_before_warmup(self.model_runner.get_model())
+
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
         kernel_warmup(self)
@@ -1188,21 +1249,22 @@ class Worker(WorkerBase):
             assert kv_cache is not None
             # The blocks warmup_kernels committed hold garbage and can take
             # nearly all the memory warmup may commit: release them, so the
-            # sizing steps run beside only the blocks they address.
+            # sizing steps and capture run beside only the null block.
             kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
-            run_kv_cache_sizing_warmup(
-                self.model_runner, self.execute_model, self.sample_tokens
-            )
+            # Blocks committed for the steps' prompts would take the memory they
+            # measure, so their KV goes to the null block.
+            with preserve_serving_state(self.model_runner):
+                run_kv_cache_sizing_warmup(
+                    self.model_runner, self.execute_model, self.sample_tokens
+                )
             # Measure before capture, whose persistent allocations would
             # hide part of the peak from a later peak - current.
             kv_cache.record_transient_peak()
             active_peak_tracker.reset(peak_tracker_token)
-            if not self.model_config.enforce_eager:
-                # Warmup's blocks hold garbage and capture addresses only the
-                # null block: release them so the graphs fit (encoder graphs
-                # can take GiBs). extend_kv_cache commits the size measured
-                # after capture.
-                kv_cache.commit(kv_cache.min_committed_blocks, shrink=True)
+            # Sliding-window attention loads the null block under mask, where a
+            # NaN would still propagate: remap it to drop the steps' KV.
+            kv_cache.release_physical()
+            kv_cache.recommit()
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -1331,6 +1393,10 @@ class Worker(WorkerBase):
         wait_for_async_model_load(self.model_runner.model)
         startup_timing.dump()
 
+        if self.model_share_engine is not None:
+            self.model_share_engine.push_warmup_caches()
+            self.model_share_engine.share(self.model_runner.get_model())
+
         # All warmup is done — start monitoring for unexpected JIT
         # compilations that would cause latency spikes during inference.
         self._maybe_activate_jit_monitor()
@@ -1405,16 +1471,23 @@ class Worker(WorkerBase):
     def get_draft_model(self) -> nn.Module | None:
         return self.model_runner.get_draft_model()
 
+    def has_resident_draft_config(self) -> bool:
+        spec = self.speculative_config
+        return (
+            spec is not None
+            and spec.draft_model_config is not None
+            and not spec.prefill_context_kv_only
+        )
+
+    def get_resident_draft_model(self) -> nn.Module | None:
+        return self.get_draft_model() if self.has_resident_draft_config() else None
+
     def supports_draft_weight_updates(self) -> bool:
         engine = self.weight_transfer_engine
-        speculative_config = self.speculative_config
         return (
             engine is not None
             and engine.supports_draft_weight_update
-            and self.model_runner.get_draft_model() is not None
-            and speculative_config is not None
-            and speculative_config.draft_model_config is not None
-            and not speculative_config.prefill_context_kv_only
+            and self.get_resident_draft_model() is not None
         )
 
     def _set_draft_weight_update_target(self) -> None:

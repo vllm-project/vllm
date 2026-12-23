@@ -43,6 +43,7 @@ try:
         AmdSmiException,
         AmdSmiMemoryType,
         amdsmi_get_gpu_asic_info,
+        amdsmi_get_gpu_device_bdf,
         amdsmi_get_gpu_device_uuid,
         amdsmi_get_gpu_memory_total,
         amdsmi_get_processor_handles,
@@ -56,9 +57,9 @@ except ImportError as e:
 
 # import custom ops, trigger op registration
 try:
-    import vllm._C_stable_libtorch  # noqa: F401
+    import vllm._C  # noqa: F401
 except ImportError as e:
-    logger.warning("Failed to import from vllm._C_stable_libtorch with %r", e)
+    logger.warning("Failed to import from vllm._C with %r", e)
 
 # Models not supported by ROCm.
 _ROCM_UNSUPPORTED_MODELS: list[str] = []
@@ -686,15 +687,6 @@ class RocmPlatform(Platform):
         from vllm.model_executor.amd_kernels_routes import serving_transient_bytes
 
         return serving_transient_bytes(vllm_config.kernel_config.amd_kernels)
-
-    @classmethod
-    def import_kernels(cls) -> None:
-        """Import ROCm-specific kernels."""
-        import contextlib
-
-        # Not super().import_kernels(): vllm._C isn't built on ROCm.
-        with contextlib.suppress(ImportError):
-            import vllm._moe_C_stable_libtorch  # noqa: F401
 
     @classmethod
     def check_runner_kv_caches_multi_layer(cls) -> None:
@@ -1518,6 +1510,18 @@ class RocmPlatform(Platform):
         except Exception as e:
             logger.warning("Failed to get NUMA nodes for GPUs: %s", e)
             return None
+
+    @classmethod
+    @with_amdsmi_context
+    def get_all_gpu_pci_bus_ids(cls) -> dict[int, str]:
+        """Query amdsmi for GPU index -> PCI bus ID mapping."""
+        handles = amdsmi_get_processor_handles()
+        if not handles:
+            raise RuntimeError("amdsmi returned no GPU processor handles")
+        out: dict[int, str] = {}
+        for idx, handle in enumerate(handles):
+            out[idx] = amdsmi_get_gpu_device_bdf(handle)
+        return out
 
     @classmethod
     def get_accelerator_view_from_cpu_tensor(
