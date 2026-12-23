@@ -259,6 +259,7 @@ def _gate_vllm_config(
             tensor_parallel_size=1,
             pipeline_parallel_size=1,
             decode_context_parallel_size=dcp_size,
+            decode_context_parallel_group_sizes={},
             data_parallel_rank=0,
             data_parallel_size_local=1,
             data_parallel_size=1,
