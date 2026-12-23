@@ -13,6 +13,7 @@ mod hy;
 mod inkling;
 mod kimi_k3;
 mod muse;
+mod nemotron4;
 
 use std::sync::Arc;
 
@@ -27,6 +28,9 @@ pub use hy::{HyV3UnifiedParser, HyV4UnifiedParser};
 pub use inkling::InklingUnifiedParser;
 pub use kimi_k3::KimiK3UnifiedParser;
 pub use muse::MuseUnifiedParser;
+pub use nemotron4::{
+    NEMOTRON4_VERSION, Nemotron4Options, Nemotron4ToolChoice, Nemotron4UnifiedParser,
+};
 use thiserror::Error;
 use thiserror_ext::Macro;
 use vllm_tokenizer::{DecodedText, DynTokenizer};

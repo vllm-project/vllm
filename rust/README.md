@@ -233,3 +233,32 @@ curl http://127.0.0.1:8000/v1/chat/completions \
     "stream": true
   }'
 ```
+
+## Parser library development
+
+`vllm-parser` exposes `Nemotron4UnifiedParser` for composing Nemotron4 reasoning
+and XML-style tool-call parsing. It reuses the shared delimited reasoning and Qwen
+Coder parsers. Set `Nemotron4Options` with the effective chat template before
+initializing the rendered prompt IDs, then feed token-attributed `DecodedText`
+deltas through `UnifiedParser`. Namespaced markers are selected from that template
+or explicit options. A call ending an unfinished reasoning turn is a tool call;
+a call followed by more reasoning remains part of that reasoning.
+
+This library API is not yet registered under a serving CLI parser name. It does
+not change the existing `nemotron_v3`, `qwen3_coder`, or `hf` selections. Argument
+values use the existing XML schema conversion and serializer. Malformed calls
+follow the existing Qwen parser's error behavior; Python literal evaluation and
+plugin-specific malformed-parameter recovery are not included.
+
+To check token identity and chunking with checkpoint tokenizer files, without
+loading weights or starting an engine:
+
+```bash
+cd rust
+cargo run -p vllm-parser --example nemotron4_parse -- /path/to/tokenizer.json
+```
+
+The example checks dedicated versus ordinary-token call wrappers, trailing calls,
+and draft calls at three chunk sizes. It is a tokenizer/parser check, not a model
+quality evaluation. HTTP/CLI integration and checkpoint render/parse round-trip
+coverage are follow-up work before enabling this parser in serving.
