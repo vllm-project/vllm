@@ -21,7 +21,7 @@ from vllm.lora.request import LoRARequest
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalFeatureSpec
-from vllm.multimodal.utils import argsort_mm_positions
+from vllm.multimodal.utils import build_mm_features
 from vllm.platforms import current_platform
 from vllm.pooling_params import PoolingParams
 from vllm.renderers import BaseRenderer, renderer_from_config
@@ -32,7 +32,6 @@ from vllm.tokenizers import TokenizerLike
 from vllm.utils import length_from_prompt_token_ids_or_embeds, random_uuid
 from vllm.utils.async_utils import make_async
 from vllm.utils.diffusion import validate_diffusion_sampling_params
-from vllm.utils.jsontree import json_iter_leaves
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.kv_hints import KvHintsEnvelope
 
@@ -554,48 +553,10 @@ class InputProcessor:
         mm_features: list[MultiModalFeatureSpec] | None = None
 
         if decoder_input["type"] == "multimodal":
-            decoder_mm_inputs = decoder_input["mm_kwargs"]
-            decoder_mm_positions = decoder_input["mm_placeholders"]
-            decoder_mm_hashes = decoder_input["mm_hashes"]
-            skip_mm_cache = bool(decoder_input.get("skip_mm_cache", False))
-            metadata_only = decoder_input.get("mm_metadata_only", {})
-
-            if not all(
-                isinstance(leaf, str) for leaf in json_iter_leaves(decoder_mm_hashes)
-            ):
-                raise ValueError(
-                    f"mm_hashes must contain only strings, got: {decoder_mm_hashes}. "
-                    "This is likely due to an incorrect custom implementation of "
-                    "MultiModalProcessor.apply method."
-                )
-
-            # Merge and flatten multimodal placeholders, hashes and inputs
-            # from dictionaries to lists, and sort them by each item's position
-            # in the input sequence.
-            sorted_mm_idxs = argsort_mm_positions(decoder_mm_positions)
-
-            mm_features = []
-            for modality, idx in sorted_mm_idxs:
-                base_mm_hash = decoder_mm_hashes[modality][idx]
-                mm_item = decoder_mm_inputs[modality][idx]
-                is_metadata_only = idx in metadata_only.get(modality, ())
-                item_skip_mm_cache = skip_mm_cache or (
-                    mm_item is not None
-                    and any(elem.skip_mm_cache for elem in mm_item.values())
-                )
-                mm_features.append(
-                    MultiModalFeatureSpec(
-                        data=mm_item,
-                        modality=modality,
-                        identifier=self._get_mm_identifier(
-                            base_mm_hash,
-                            lora_request,
-                        ),
-                        mm_position=decoder_mm_positions[modality][idx],
-                        mm_hash=base_mm_hash,
-                        skip_mm_cache=item_skip_mm_cache or is_metadata_only,
-                        is_metadata_only=is_metadata_only,
-                    )
+            mm_features = build_mm_features(decoder_input)
+            for feature in mm_features:
+                feature.identifier = self._get_mm_identifier(
+                    feature.identifier, lora_request
                 )
 
         return EngineCoreRequest(

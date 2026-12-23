@@ -13,8 +13,9 @@ import numpy as np
 import numpy.typing as npt
 from PIL import Image
 
-from vllm.inputs import MultiModalPlaceholders
+from vllm.inputs import MultiModalInput, MultiModalPlaceholders
 from vllm.utils.import_utils import LazyLoader
+from vllm.utils.jsontree import json_iter_leaves
 
 from .inputs import (
     BatchedTensorInputs,
@@ -179,6 +180,44 @@ def argsort_mm_positions(
     sorted_flat_items = sorted(flat_items, key=lambda x: x[2].offset)
 
     return [(modality, idx) for modality, idx, _ in sorted_flat_items]
+
+
+def build_mm_features(mm_input: MultiModalInput) -> list[MultiModalFeatureSpec]:
+    """Flatten the per-modality items of `mm_input` into one feature per item, in
+    prompt order."""
+    mm_kwargs = mm_input["mm_kwargs"]
+    mm_positions = mm_input["mm_placeholders"]
+    mm_hashes = mm_input["mm_hashes"]
+    skip_mm_cache = bool(mm_input.get("skip_mm_cache", False))
+    metadata_only = mm_input.get("mm_metadata_only", {})
+
+    if not all(isinstance(leaf, str) for leaf in json_iter_leaves(mm_hashes)):
+        raise ValueError(
+            f"mm_hashes must contain only strings, got: {mm_hashes}. "
+            "This is likely due to an incorrect custom implementation of "
+            "MultiModalProcessor.apply method."
+        )
+
+    mm_features = []
+    for modality, idx in argsort_mm_positions(mm_positions):
+        mm_hash = mm_hashes[modality][idx]
+        mm_item = mm_kwargs[modality][idx]
+        is_metadata_only = idx in metadata_only.get(modality, ())
+        item_skip_mm_cache = skip_mm_cache or (
+            mm_item is not None and any(elem.skip_mm_cache for elem in mm_item.values())
+        )
+        mm_features.append(
+            MultiModalFeatureSpec(
+                data=mm_item,
+                modality=modality,
+                identifier=mm_hash,
+                mm_position=mm_positions[modality][idx],
+                mm_hash=mm_hash,
+                skip_mm_cache=item_skip_mm_cache or is_metadata_only,
+                is_metadata_only=is_metadata_only,
+            )
+        )
+    return mm_features
 
 
 def _can_batch_mm_items(
