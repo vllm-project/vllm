@@ -57,3 +57,28 @@ llm = LLM(
 
 !!! tip "Use adaptive verification at higher concurrency"
     Verifying every draft slot costs compute once the GPU is no longer memory-bound, so without trimming suffix decoding can be slower than no speculation at high concurrency. With [adaptive verification](adaptive_verification.md), the speculator reports a per-slot acceptance estimate (learned online by draft source, match length and position) and the scheduler verifies only the slots worth their cost. It requires full CUDA graphs and an attention backend that replays variable-length decode batches (for example `TRITON_ATTN`, or FlashAttention 3).
+
+## Suffix cascade with draft models
+
+For draft-model speculators (`dflash`, `dflash2`, `eagle`, `eagle3`, `mtp`, `draft_model`), setting `suffix_cascade_min_match > 0` runs GPU suffix decoding ahead of the neural drafter in a zero-host-sync cascade:
+
+```python
+llm = LLM(
+    model="meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    speculative_config={
+        "method": "dflash",
+        "model": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+        "num_speculative_tokens": 64,
+        "suffix_cascade_min_match": 4,
+        "suffix_cascade_min_valid": 4,
+        "suffix_decoding_max_tree_depth": 64,
+        "num_speculative_tokens_per_batch_size": [[1, 2, 64], [3, 8, 15], [9, 256, 0]],
+    },
+)
+```
+
+- `suffix_cascade_min_match` (`int`, default `0`, disabled): minimum suffix match length required for a request to take the suffix draft instead of the neural draft.
+- `suffix_cascade_min_valid` (`int`, default `4`): minimum valid continuation tokens required for a suffix hit.
+- `suffix_cascade_neural_tokens` (`int | None`, default `None`): number of tokens proposed by the inner neural drafter when `num_speculative_tokens` is wider than the neural block. Auto-derived from `dflash_config.block_size - 1` for DFlash/DFlash-2 models when `num_speculative_tokens` exceeds it.
+
+For probabilistic verification (`draft_sample_method="probabilistic"`), suffix-selected rows receive an exact one-hot entry in the shared `DraftLogitsCache` so rejection sampling remains lossless. When `num_speculative_tokens` exceeds `suffix_cascade_neural_tokens` without `enable_adaptive_verification`, non-matching requests still verify trailing filler slots; pair wide windows with `enable_adaptive_verification: True` or `num_speculative_tokens_per_batch_size` as shown above.
