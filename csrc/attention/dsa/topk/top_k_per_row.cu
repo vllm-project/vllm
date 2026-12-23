@@ -2,6 +2,8 @@
 #include "dispatch_utils.h"
 #include "torch_utils.h"
 
+#include <torch/csrc/stable/macros.h>
+
 #include <cstring>
 
 #ifndef USE_ROCM
@@ -1208,6 +1210,20 @@ __device__ int gfx950TopK512ActiveBlocks(int rowLength, int numRows,
   return min(min(activeBlocks, maxBlocks), max(1, rowLength / 512));
 }
 
+constexpr int kGfx950TopK512FewRowsOneBlockMaxRowLength = 36 * 1024;
+static_assert(kGfx950TopK512FewRowsOneBlockMaxRowLength <= 64 * 1024);
+
+__device__ bool gfx950TopK512FewRowsFitOneBlock(const int* seqLens, int numRows,
+                                                int next_n, int seqLensIs2D) {
+  const int row = threadIdx.x % 32;
+  int rowEnd = 0;
+  if (row < numRows) {
+    rowEnd = seqLensIs2D ? seqLens[row]
+                         : seqLens[row / next_n] - next_n + row % next_n + 1;
+  }
+  return __ballot(rowEnd > kGfx950TopK512FewRowsOneBlockMaxRowLength) == 0;
+}
+
 struct CandidatePositions {
   const int* positions;
   int64_t stride;
@@ -1241,8 +1257,13 @@ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode512DeviceLengthAware
       seqLensIs2D
           ? max(0, seqLens[rowIdx])
           : max(0, seqLens[rowIdx / next_n] - next_n + rowIdx % next_n + 1);
-  const int activeBlocks =
-      gfx950TopK512ActiveBlocks(rowEnd, gridDim.x, maxBlocks);
+  int activeBlocks = gfx950TopK512ActiveBlocks(rowEnd, gridDim.x, maxBlocks);
+  if (gridDim.x <= 32 && activeBlocks > 1 &&
+      rowEnd <= kGfx950TopK512FewRowsOneBlockMaxRowLength &&
+      gfx950TopK512FewRowsFitOneBlock(seqLens, gridDim.x, next_n,
+                                      seqLensIs2D)) {
+    activeBlocks = 1;
+  }
   const auto indexMap = rowIndexMap(rowIdx, pool...);
   outIndices += static_cast<int64_t>(rowIdx) * topK;
   if constexpr (mergeBlocks) {
@@ -1313,7 +1334,8 @@ static void launchGfx950TopK512(const torch::stable::Tensor& logits,
   constexpr int topK = 512;
   const auto numColumns = logits.size(1);
   int multipleBlocksPerRowConfig = 1;
-  if (numRows <= 32 && numColumns > 16 * 1024) {
+  if (numRows <= 32 &&
+      numColumns > vllm::kGfx950TopK512FewRowsOneBlockMaxRowLength) {
     multipleBlocksPerRowConfig = 16;
   } else if (numRows <= 128 && numColumns > 64 * 1024) {
     multipleBlocksPerRowConfig = 10;
@@ -1393,6 +1415,8 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
     const int smemBytes =
         vllm::dynamicSmemBytes(topK * sizeof(int32_t), bitmapCols);
     if (numColumns < kSortingAlgorithmThreshold) {
+      STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+          (vllm::topKPerRowDecode<kNumThreadsPerBlock, false>), smemBytes));
       // Use insertion sort
       vllm::topKPerRowDecode<kNumThreadsPerBlock, false>
           <<<numRows, kNumThreadsPerBlock, smemBytes, stream>>>(
@@ -1402,6 +1426,8 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
               static_cast<int>(next_n), seqLensIs2D, nullptr, 0, nullptr,
               nullptr, bitmapCols);
     } else {
+      STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+          (vllm::topKPerRowDecode<kNumThreadsPerBlock, true>), smemBytes));
       // From this threshold, use radix sort instead
       vllm::topKPerRowDecode<kNumThreadsPerBlock, true>
           <<<numRows, kNumThreadsPerBlock, smemBytes, stream>>>(
@@ -1496,25 +1522,32 @@ void top_k_per_row_decode(const torch::stable::Tensor& logits, int64_t next_n,
     } else {
       const int bitmapCols =
           vllm::bitmapColsFor(splitCols, kNumThreadsPerBlock);
+      const int splitSmemBytes =
+          vllm::dynamicSmemBytes(2 * topK * sizeof(int32_t), bitmapCols);
+      STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+          (vllm::topKPerRowDecode<kNumThreadsPerBlock, true, true>),
+          splitSmemBytes));
       vllm::topKPerRowDecode<kNumThreadsPerBlock, true, true>
           <<<dim3(numRows, multipleBlocksPerRowConfig), kNumThreadsPerBlock,
-             vllm::dynamicSmemBytes(2 * topK * sizeof(int32_t), bitmapCols),
-             stream>>>(logits.const_data_ptr<float>(),
-                       seqLens.const_data_ptr<int>(),
-                       outIndicesAux.mutable_data_ptr<int>(),
-                       static_cast<int>(stride0), static_cast<int>(stride1),
-                       static_cast<int>(topK), static_cast<int>(next_n),
-                       seqLensIs2D, outLogitsAux.mutable_data_ptr<float>(), 0,
-                       nullptr, indices.mutable_data_ptr<int>(), bitmapCols);
+             splitSmemBytes, stream>>>(
+              logits.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
+              outIndicesAux.mutable_data_ptr<int>(), static_cast<int>(stride0),
+              static_cast<int>(stride1), static_cast<int>(topK),
+              static_cast<int>(next_n), seqLensIs2D,
+              outLogitsAux.mutable_data_ptr<float>(), 0, nullptr,
+              indices.mutable_data_ptr<int>(), bitmapCols);
     }
 
     constexpr int kNumThreadsPerBlockMerge = 1024;
     const int mergeBitmapCols = vllm::bitmapColsFor(
         multipleBlocksPerRowConfig * topK, kNumThreadsPerBlockMerge);
+    const int mergeSmemBytes =
+        vllm::dynamicSmemBytes(topK * sizeof(int32_t), mergeBitmapCols);
+    STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+        (vllm::topKPerRowDecode<kNumThreadsPerBlockMerge, true, false, true>),
+        mergeSmemBytes));
     vllm::topKPerRowDecode<kNumThreadsPerBlockMerge, true, false, true>
-        <<<numRows, kNumThreadsPerBlockMerge,
-           vllm::dynamicSmemBytes(topK * sizeof(int32_t), mergeBitmapCols),
-           stream>>>(
+        <<<numRows, kNumThreadsPerBlockMerge, mergeSmemBytes, stream>>>(
             outLogitsAux.const_data_ptr<float>(), seqLens.const_data_ptr<int>(),
             indices.mutable_data_ptr<int>(), multipleBlocksPerRowConfig * topK,
             1, static_cast<int>(topK), static_cast<int>(next_n), seqLensIs2D,
@@ -1607,18 +1640,10 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
       vllm::bitmapColsFor(logits.size(1), kNumThreadsPerBlock, bitmapBytes);
   const int smemBytes =
       vllm::dynamicSmemBytes(topK * sizeof(int32_t), bitmapCols);
-#ifndef USE_ROCM
-  if (bitmapBytes > 0) {
-    cudaFuncSetAttribute(vllm::topKPerRowPrefill<kNumThreadsPerBlock, false>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         smemBytes);
-    cudaFuncSetAttribute(vllm::topKPerRowPrefill<kNumThreadsPerBlock, true>,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                         smemBytes);
-  }
-#endif
   int numInsertionBlocks =
       std::min(static_cast<int>(numRows), kSortingAlgorithmThreshold);
+  STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+      (vllm::topKPerRowPrefill<kNumThreadsPerBlock, false>), smemBytes));
   vllm::topKPerRowPrefill<kNumThreadsPerBlock, false>
       <<<numInsertionBlocks, kNumThreadsPerBlock, smemBytes, stream>>>(
           logits.const_data_ptr<float>(), rowStarts.const_data_ptr<int>(),
@@ -1628,6 +1653,8 @@ void top_k_per_row_prefill(const torch::stable::Tensor& logits,
 
   if (numRows > kSortingAlgorithmThreshold) {
     int numRadixBlocks = numRows - kSortingAlgorithmThreshold;
+    STD_CUDA_CHECK(VLLM_DevFuncAttribute_SET_MaxDynamicSharedMemorySize(
+        (vllm::topKPerRowPrefill<kNumThreadsPerBlock, true>), smemBytes));
     vllm::topKPerRowPrefill<kNumThreadsPerBlock, true>
         <<<numRadixBlocks, kNumThreadsPerBlock, smemBytes, stream>>>(
             logits.const_data_ptr<float>(), rowStarts.const_data_ptr<int>(),
