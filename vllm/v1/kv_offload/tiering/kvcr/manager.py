@@ -73,7 +73,7 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     get_offload_block_hash,
 )
-from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.config import OffloadAccessMode, get_bool_option
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -294,7 +294,7 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
     def build_metric_definitions(
         cls, extra_config: dict[str, Any]
     ) -> dict[str, OffloadingMetricMetadata]:
-        if not extra_config.get("enable_telemetry", False):
+        if not get_bool_option(extra_config, "enable_telemetry", False):
             return {}
         return _kvcr_metric_definitions()
 

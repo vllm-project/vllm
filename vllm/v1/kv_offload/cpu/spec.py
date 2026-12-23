@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from collections.abc import Mapping
 from typing import Any
 
 from typing_extensions import override
@@ -77,6 +78,11 @@ class CPUOffloadingSpec(OffloadingSpec):
         "max_tracker_size",
         "store_threshold",
     }
+
+    @staticmethod
+    def _store_threshold(extra_config: Mapping[str, Any]) -> int:
+        """Read the `store_threshold` option."""
+        return int(extra_config.get("store_threshold", 0))
 
     @classmethod
     def build_metric_definitions(
@@ -181,8 +187,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 )
             ),
         }
-        store_threshold = int(extra_config.get("store_threshold", 0))
-        if store_threshold >= 2:
+        if cls._store_threshold(extra_config) >= 2:
             definitions[CPUOffloadingMetrics.STORES_SKIPPED] = (
                 OffloadingCounterMetadata(
                     documentation=(
@@ -290,7 +295,7 @@ class CPUOffloadingSpec(OffloadingSpec):
         )
         # How many times a chunk must be offered before it is eligible
         # for offloading. Values < 2 disable filtering (0 is the default).
-        self.store_threshold = int(self.extra_config.get("store_threshold", 0))
+        self.store_threshold = self._store_threshold(self.extra_config)
         # Maximum entries in the internal tracker's LRU table.
         self.max_tracker_size = int(self.extra_config.get("max_tracker_size", 64_000))
         if self.store_threshold >= 2 and self.max_tracker_size < 1:
