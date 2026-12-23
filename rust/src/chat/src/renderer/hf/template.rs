@@ -216,16 +216,16 @@ pub(super) struct CompiledChatTemplate {
 enum ContentFormatSelection {
     /// Configured with `--chat-template-content-format`.
     Configured(ChatTemplateContentFormat),
-    /// Chosen per request from the template's capabilities, probed when the
+    /// Chosen per message from the template's capabilities, probed when the
     /// template is compiled.
     Auto(ContentCapabilities),
 }
 
 impl ContentFormatSelection {
-    fn content_format_for(&self, messages: &[ChatMessage]) -> ChatTemplateContentFormat {
+    fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
         match self {
             Self::Configured(content_format) => *content_format,
-            Self::Auto(capabilities) => capabilities.content_format_for(messages),
+            Self::Auto(capabilities) => capabilities.content_format_for(message),
         }
     }
 }
@@ -265,7 +265,7 @@ impl CompiledChatTemplate {
         let none_effort_fallback = none_effort_fallback(
             &|ctx| render(&env, ctx),
             probe,
-            content_format.content_format_for(&[ChatMessage::user("")]),
+            content_format.content_format_for(&ChatMessage::user("")),
         );
         Ok(Self {
             env,
@@ -282,9 +282,9 @@ impl CompiledChatTemplate {
         render(&self.env, ctx)
     }
 
-    /// The content format to render `messages` with.
-    pub fn content_format_for(&self, messages: &[ChatMessage]) -> ChatTemplateContentFormat {
-        self.content_format.content_format_for(messages)
+    /// The content format to render `message` with.
+    pub fn content_format_for(&self, message: &ChatMessage) -> ChatTemplateContentFormat {
+        self.content_format.content_format_for(message)
     }
 
     /// How developer messages reach this template.
@@ -326,7 +326,7 @@ mod tests {
     fn content_format_for_user_message(
         template: &CompiledChatTemplate,
     ) -> ChatTemplateContentFormat {
-        template.content_format_for(&[ChatMessage::user("hello")])
+        template.content_format_for(&ChatMessage::user("hello"))
     }
 
     #[test]

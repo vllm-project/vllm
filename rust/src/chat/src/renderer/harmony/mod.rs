@@ -25,7 +25,7 @@ use super::{ChatRenderer, DynChatRenderer, RenderedPrompt, RendererContext};
 use crate::AssistantMessageExt as _;
 use crate::EffortValue;
 use crate::error::{Error, Result, invalid_messages};
-use crate::event::AssistantContentBlock;
+use crate::event::{AssistantContentBlock, Phase};
 use crate::reasoning::ReasoningControl;
 use crate::request::{
     ChatContent, ChatMessage, ChatRequest, ChatTool, GenerationPromptMode, OperatorRole,
@@ -514,27 +514,25 @@ fn peel_leading_instructions<'a>(
 
 /// Write assistant history as Harmony channels.
 ///
-/// Plain assistant text goes to `final`. When the assistant has tool calls,
-/// visible text goes to `commentary`, reasoning goes to `analysis`, and each
-/// function call becomes a `commentary` message to `functions.{name}` with JSON
+/// Text whose phase names its message goes to that channel: `commentary` for
+/// commentary and `final` for the answer. Text without a phase goes by
+/// position: to `final` for plain assistant text, and to `commentary` when the
+/// assistant has tool calls. Reasoning goes to `analysis`, and each function
+/// call becomes a `commentary` message to `functions.{name}` with JSON
 /// content.
 fn write_assistant(
     out: &mut HarmonyWriter<'_>,
     content: &[AssistantContentBlock],
     keep_analysis: bool,
 ) -> Result<()> {
-    let has_tool_calls = content.has_tool_calls();
-
-    if has_tool_calls {
-        let text = content.text();
-        if !text.is_empty() {
-            out.message(
-                Header::Assistant {
-                    channel: "commentary",
-                },
-                [text.as_str()],
-            )?;
-        }
+    let commentary = commentary_text(content);
+    if !commentary.is_empty() {
+        out.message(
+            Header::Assistant {
+                channel: "commentary",
+            },
+            [commentary.as_str()],
+        )?;
     }
 
     if keep_analysis && let Some(reasoning) = content.reasoning() {
@@ -546,35 +544,58 @@ fn write_assistant(
         )?;
     }
 
-    if has_tool_calls {
-        for tool_call in content.tool_calls() {
-            out.message(
-                Header::ToolCall {
-                    name: &tool_call.name,
-                },
-                [tool_call.arguments.as_str()],
-            )?;
-        }
-    } else if let Some(parts) = final_parts(content) {
+    for tool_call in content.tool_calls() {
+        out.message(
+            Header::ToolCall {
+                name: &tool_call.name,
+            },
+            [tool_call.arguments.as_str()],
+        )?;
+    }
+    if let Some(parts) = final_parts(content) {
         out.message(Header::Assistant { channel: "final" }, parts)?;
     }
     Ok(())
 }
 
+/// The `commentary` text of an assistant message: its text blocks whose phase
+/// is commentary and, with tool calls, its text without a phase.
+fn commentary_text(content: &[AssistantContentBlock]) -> String {
+    let has_tool_calls = content.has_tool_calls();
+    content
+        .iter()
+        .filter_map(|block| match block {
+            AssistantContentBlock::Text {
+                text,
+                phase: Some(Phase::Commentary),
+            } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, phase: None } if has_tool_calls => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Text parts of the `final` answer of an assistant message, if it has one:
-/// an assistant message without tool calls that has any non-empty text part.
+/// its text blocks whose phase is the answer and, without tool calls, its text
+/// without a phase, when any part is non-empty.
 ///
 /// Each part is encoded on its own, as Python does. Python checks only the
 /// first part (`contents[0].text`), so it drops an answer behind an empty first
 /// part; we keep it.
 fn final_parts(content: &[AssistantContentBlock]) -> Option<Vec<&str>> {
-    if content.has_tool_calls() {
-        return None;
-    }
+    let has_tool_calls = content.has_tool_calls();
     let parts = content
         .iter()
         .filter_map(|block| match block {
-            AssistantContentBlock::Text { text } => Some(text.as_str()),
+            AssistantContentBlock::Text {
+                text,
+                phase: Some(Phase::FinalAnswer),
+            } => Some(text.as_str()),
+            AssistantContentBlock::Text { text, phase: None } if !has_tool_calls => {
+                Some(text.as_str())
+            }
             _ => None,
         })
         .collect::<Vec<_>>();

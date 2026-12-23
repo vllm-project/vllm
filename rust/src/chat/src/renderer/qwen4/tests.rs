@@ -144,18 +144,23 @@ fn assistant_text_trims_only_nonempty_outer_parts() {
         messages: vec![ChatMessage::assistant_blocks(vec![
             AssistantContentBlock::Text {
                 text: "  ".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " first ".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: "".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " second  ".to_string(),
+                phase: None,
             },
             AssistantContentBlock::Text {
                 text: " ".to_string(),
+                phase: None,
             },
         ])],
         ..crate::ChatRequest::for_test()
