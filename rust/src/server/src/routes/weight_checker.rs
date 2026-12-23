@@ -123,19 +123,9 @@ pub async fn weight_checker(
 }
 
 /// Merge every worker's weight checksums, rejecting duplicate keys.
-pub(crate) async fn weight_checksums(
-    client: &EngineCoreClient,
-    model: WeightCheckerModel,
+pub(crate) fn merge_weight_checksums(
+    workers: Vec<rmpv::Value>,
 ) -> Result<BTreeMap<String, String>, ApiError> {
-    let workers = client
-        .collective_rpc(
-            "compute_weight_checksums",
-            None,
-            (model.as_str(),),
-            BTreeMap::<String, JsonValue>::new(),
-        )
-        .await
-        .map_err(|error| utility_call_error("compute_weight_checksums", error))?;
     let mut checksums = BTreeMap::new();
     for worker in workers {
         let worker: BTreeMap<String, String> = rmpv::ext::from_value(worker).map_err(|error| {
@@ -151,6 +141,23 @@ pub(crate) async fn weight_checksums(
         }
     }
     Ok(checksums)
+}
+
+/// Gather and merge every worker's weight checksums, rejecting duplicate keys.
+async fn weight_checksums(
+    client: &EngineCoreClient,
+    model: WeightCheckerModel,
+) -> Result<BTreeMap<String, String>, ApiError> {
+    let workers = client
+        .collective_rpc(
+            "compute_weight_checksums",
+            None,
+            (model.as_str(),),
+            BTreeMap::<String, JsonValue>::new(),
+        )
+        .await
+        .map_err(|error| utility_call_error("compute_weight_checksums", error))?;
+    merge_weight_checksums(workers)
 }
 
 /// Keys whose digest differs from the baseline or is missing on either side.

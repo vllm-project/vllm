@@ -14935,43 +14935,28 @@ async fn finish_weight_update_compares_weights_against_baseline() {
     let calls = vec![
         (
             "collective_rpc",
-            json!(["finish_weight_update", null, [], {"keep_incomplete": true}]),
-            json!([false]),
-        ),
-        (
-            "collective_rpc",
-            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!(["finish_weight_update", null, [], {"verify": true}]),
             json!([{"tp0:a": "1"}]),
         ),
         (
             "collective_rpc",
-            json!(["finish_weight_update", null, [], {"keep_incomplete": true}]),
-            json!([false]),
-        ),
-        (
-            "collective_rpc",
-            json!(["compute_weight_checksums", null, ["target"], {}]),
+            json!(["finish_weight_update", null, [], {"verify": true}]),
             json!([{"tp0:a": "1"}]),
         ),
         (
             "collective_rpc",
-            json!(["confirm_weight_update", null, [false], {}]),
+            json!(["confirm_weight_update", null, [], {}]),
             json!([null]),
         ),
         ("set_weight_version", json!(["v2"]), json!(null)),
         (
             "collective_rpc",
-            json!(["finish_weight_update", null, [], {"keep_incomplete": true}]),
-            json!([true]),
-        ),
-        (
-            "collective_rpc",
-            json!(["compute_weight_checksums", null, ["draft"], {}]),
+            json!(["finish_weight_update", null, [], {"verify": true}]),
             json!([{"draft:tp0:a": "2"}]),
         ),
         (
             "collective_rpc",
-            json!(["confirm_weight_update", null, [true], {}]),
+            json!(["confirm_weight_update", null, [], {}]),
             json!([null]),
         ),
         ("set_weight_version", json!(["v3"]), json!(null)),
@@ -15022,7 +15007,7 @@ async fn finish_weight_update_compares_weights_against_baseline() {
         json!({"message": "Weight update finished", "match": true, "mismatches": []})
     );
 
-    // Draft match checks draft checksums, confirms draft, and advances weight_version.
+    // Draft match confirms the draft update and advances weight_version.
     let (status, body) = post_json(
         &mut app,
         "/finish_weight_update",

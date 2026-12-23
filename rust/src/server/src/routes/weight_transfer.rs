@@ -10,7 +10,7 @@ use serde_json::Value as JsonValue;
 use vllm_metrics::METRICS;
 
 use crate::error::{ApiError, invalid_request};
-use crate::routes::weight_checker::{WeightCheckerModel, mismatches, weight_checksums};
+use crate::routes::weight_checker::{merge_weight_checksums, mismatches};
 use crate::state::AppState;
 use crate::utils::Json;
 use crate::utils::utility_call_error;
@@ -173,38 +173,31 @@ pub async fn finish_weight_update(
 
     let client = state.engine_core_client();
     let _recorder = METRICS.api_server.record_weight_operation("finish");
-    let is_draft = if request.baseline.is_some() {
-        let results = client
-            .collective_rpc(
-                "finish_weight_update",
-                None,
-                Vec::<JsonValue>::new(),
-                BTreeMap::from([("keep_incomplete".to_string(), JsonValue::Bool(true))]),
-            )
-            .await
-            .map_err(|error| utility_call_error("finish_weight_update", error))?;
-        results.iter().any(|v| v.as_bool() == Some(true))
+    let worker_checksums = if request.baseline.is_some() {
+        Some(
+            client
+                .collective_rpc(
+                    "finish_weight_update",
+                    None,
+                    Vec::<JsonValue>::new(),
+                    BTreeMap::from([("verify".to_string(), JsonValue::Bool(true))]),
+                )
+                .await
+                .map_err(|error| utility_call_error("finish_weight_update", error))?,
+        )
     } else {
         client
             .finish_weight_update()
             .await
             .map_err(|error| utility_call_error("finish_weight_update", error))?;
-        false
+        None
     };
 
-    let mismatches = match request.baseline {
-        Some(baseline) => {
-            let model = if is_draft {
-                WeightCheckerModel::Draft
-            } else {
-                WeightCheckerModel::Target
-            };
-            Some(mismatches(
-                &weight_checksums(client, model).await?,
-                &baseline,
-            ))
+    let mismatches = match (request.baseline, worker_checksums) {
+        (Some(baseline), Some(workers)) => {
+            Some(mismatches(&merge_weight_checksums(workers)?, &baseline))
         }
-        None => None,
+        _ => None,
     };
     let matched = mismatches.as_ref().map(Vec::is_empty);
     if matched != Some(false) {
@@ -213,7 +206,7 @@ pub async fn finish_weight_update(
                 .collective_rpc(
                     "confirm_weight_update",
                     None,
-                    (is_draft,),
+                    Vec::<JsonValue>::new(),
                     BTreeMap::<String, JsonValue>::new(),
                 )
                 .await
