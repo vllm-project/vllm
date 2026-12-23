@@ -370,7 +370,9 @@ def test_text_draft_inputs_mask_only_out_of_vocab_ids(
     num_sampled = torch.tensor([int(sampled)], dtype=torch.int32, device=device)
     rejected = torch.zeros(1, dtype=torch.int32, device=device)
     last_sampled = torch.tensor([9, 7], device=device)
-    next_prefill = torch.tensor([[9, 32], [9, -1], [9, 31], [9, 0]], device=device)
+    next_prefill = torch.tensor(
+        [[9, 32], [9, -1], [9, 31], [9, 0]], dtype=torch.int32, device=device
+    )
     if multi_module:
         overrides = torch.full((max_reqs, steps - 1), -1, device=device)
         prepare_input_buffers(
