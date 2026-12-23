@@ -116,7 +116,10 @@ class SharedCPUBlockPool(BlockPool):
                 )
             ).encode()
         ).digest()
-        self._region = SharedOffloadRegion(f"simple_index_{identity}", 1, None, size, 0)
+        # Schedulers attach independently. Only the last one can unlink the index.
+        self._region = SharedOffloadRegion(
+            f"simple_index_{identity}", 1, None, size, 0, unlink_owner=False
+        )
         assert self._region.fd is not None
         self._lock_fd = self._region.fd
         fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
@@ -151,8 +154,10 @@ class SharedCPUBlockPool(BlockPool):
                 self._start, self._end
             )
             if self._header[1 : 1 + metadata.local_size].all():
-                os.unlink(self._region.mmap_path)
-            self._region._creator = False
+                path = self._region.mmap_path
+                with contextlib.suppress(FileNotFoundError):
+                    if os.path.samefile(self._lock_fd, path):
+                        os.unlink(path)
         except BaseException:
             self._release_metadata()
             raise

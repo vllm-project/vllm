@@ -151,6 +151,7 @@ def allocate_shared_offload(
         ),
         cpu_page_size=0,
         barrier=group.barrier,
+        unlink_owner=local_rank == 0,
         populate_shard=(local_rank, local_size),
         registrar=get_device_runtime() if pin_memory else None,
     )

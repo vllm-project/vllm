@@ -782,10 +782,15 @@ def _store_shared_request(fix, request):
     )
 
 
-def test_shared_dp_joiner_can_initialize_before_creator(tmp_path, monkeypatch):
-    """Joining first must initialize metadata without losing a published prefix."""
+@pytest.mark.parametrize("replace_index", [False, True])
+def test_shared_dp_joiner_can_initialize_before_creator(
+    tmp_path, monkeypatch, replace_index
+):
+    """The last scheduler keeps peer data and unlinks only its own index."""
+    from vllm.v1.kv_offload.cpu import shared_offload_region
     from vllm.v1.simple_kv_offload import shared_block_pool
 
+    monkeypatch.setattr(shared_offload_region, "SHM_PATH", str(tmp_path))
     creator, joiner = [make_scheduler(num_cpu_blocks=3) for _ in range(2)]
     metadata = SimpleCPUOffloadHandshake(
         str(tmp_path), 0, 2, 3, shared_hash_signature(creator.vllm_config)
@@ -802,6 +807,10 @@ def test_shared_dp_joiner_can_initialize_before_creator(tmp_path, monkeypatch):
         joiner.scheduler.set_shared_pool(replace(metadata, local_rank=1))
         meta = _store_shared_request(joiner, request)
         simulate_store_completion(joiner.scheduler, meta.store_event)
+        if replace_index:
+            path = Path(region.mmap_path)
+            path.unlink()
+            path.write_bytes(b"replacement")
 
     monkeypatch.setattr(region_cls, "__init__", delay_creator)
     try:
@@ -811,8 +820,10 @@ def test_shared_dp_joiner_can_initialize_before_creator(tmp_path, monkeypatch):
             True,
         )
         creator.scheduler.request_finished(request, [])
-        assert not Path(regions[0].mmap_path).exists()
-        assert list(tmp_path.iterdir()) == []
+        if replace_index:
+            assert Path(regions[0].mmap_path).read_bytes() == b"replacement"
+        else:
+            assert list(tmp_path.iterdir()) == []
     finally:
         creator.scheduler.shutdown()
         joiner.scheduler.shutdown()
