@@ -1814,8 +1814,27 @@ async fn queue_limits_follow_engine_outputs_not_stream_reads() {
         .map(|_| ())
         .unwrap_err();
     assert!(matches!(error, Error::PrefillBacklogFull), "{error:?}");
-    let progress = batch(&[(first.request_id(), false), (barrier.request_id(), false)]);
-    outputs_tx.send(progress).unwrap();
+
+    // Prefill updates must not release the prompt before the first token.
+    let progress = RequestBatchOutputs {
+        outputs: vec![
+            EngineCoreOutput {
+                remaining_prefill_tokens: Some(1),
+                ..request_output(first.request_id(), vec![], None)
+            },
+            request_output(barrier.request_id(), vec![1], None),
+        ],
+        ..Default::default()
+    };
+    outputs_tx.send(progress.into()).unwrap();
+    barrier.next().await.unwrap().unwrap();
+    let error = (llm.generate(sample_generate_request("req-b", 2)).await)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(error, Error::PrefillBacklogFull), "{error:?}");
+
+    let first_token = batch(&[(first.request_id(), false), (barrier.request_id(), false)]);
+    outputs_tx.send(first_token).unwrap();
     barrier.next().await.unwrap().unwrap();
     let second = llm.generate(sample_generate_request("req-b", 2)).await.unwrap();
 
