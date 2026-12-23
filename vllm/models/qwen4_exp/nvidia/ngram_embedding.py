@@ -13,6 +13,7 @@ from transformers import Qwen4ExpTextConfig
 from vllm.config import get_current_vllm_config
 from vllm.distributed import get_engram_dp_group, get_etp_group, get_tp_group
 from vllm.distributed.engram_pool import EngramTable, get_engram_pool
+from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_as
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
@@ -21,6 +22,8 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
 from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
+from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
+from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.math_utils import round_up
 from vllm.utils.platform_utils import is_uva_available
@@ -73,22 +76,50 @@ def _maps_entry(ptr: int) -> tuple[str, int]:
 class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
     """PLE rows read on the host from the checkpoint shard files.
 
-    No table is allocated; the rows stay in the safetensors files.
+    Weight rows stay in the safetensors files. For NVFP4, `weight_scale`
+    stays in host RAM (shared via `/dev/shm` across co-located ranks when
+    available) so only `weight` hits disk, falling back to reading both
+    planes from disk when `/dev/shm` or host memory is insufficient.
     Every ETP rank stages full rows, so no ETP reduction is needed.
     """
 
     def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        self._distinct_rows = {
-            name: torch.empty_like(host).view(torch.uint8).flatten(0, 1)
-            for name, (_, host) in self._planes.items()
-        }
         self._dummy = get_current_vllm_config().load_config.load_format == "dummy"
-        self._shards: dict[str, dict[int, torch.Tensor]] = {n: {} for n in self._planes}
+        self._scale_shm_groups: list[GroupCoordinator] = []
+        super().__init__(*args, **kwargs)
+        self._scale_in_host = (
+            self._nvfp4
+            and self.weight_scale.numel() > 0
+            and not self.weight_scale.is_meta
+        )
+        disk_planes = (
+            ("weight",)
+            if not self._nvfp4 or self._scale_in_host or self._dummy
+            else ("weight", "weight_scale")
+        )
+        self._distinct_rows = {
+            name: torch.empty_like(self._planes[name][1])
+            .view(torch.uint8)
+            .flatten(0, 1)
+            for name in disk_planes
+        }
+        self._shards: dict[str, dict[int, torch.Tensor]] = {
+            name: {} for name in disk_planes
+        }
+        self._scale_shards: dict[int, int] = {}
         self._shard_size = 0
         self._bound = False
         self._fds: dict[str, int] = {}
         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _resolve_scale_shm_groups(self) -> list[GroupCoordinator]:
+        edp = get_engram_dp_group()
+        tp = get_tp_group()
+        if edp is not None and edp.world_size > 1:
+            return [edp, tp] if tp.world_size > 1 else [edp]
+        if tp.world_size > 1 and all(in_the_same_node_as(tp.cpu_group, 0)):
+            return [tp]
+        return []
 
     def allocate_embedding_weight(
         self,
@@ -96,8 +127,50 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         embedding_dim: int,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Allocate no rows; they stay in the checkpoint files."""
+        """Allocate no weight rows; they stay in the checkpoint files."""
         return torch.empty(0, embedding_dim, dtype=dtype)
+
+    def allocate_embedding_scale(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Allocate full-vocab block scales in host RAM or fall back to disk."""
+        del num_embeddings
+        device = torch.get_default_device()
+        if self._dummy:
+            return torch.empty(0, embedding_dim, dtype=dtype)
+        if device.type == "meta":
+            return torch.empty(
+                self.org_vocab_size, embedding_dim, dtype=dtype, device="meta"
+            )
+        num_bytes = self.org_vocab_size * embedding_dim * dtype.itemsize
+        if groups := self._resolve_scale_shm_groups():
+            try:
+                raw = DPSharedEngramStorage.map_host_shm_file(num_bytes, groups)
+            except RuntimeError as exc:
+                logger.warning_once("Keeping NVFP4 PLE weight_scale on disk: %s", exc)
+                return torch.empty(0, embedding_dim, dtype=dtype)
+            self._scale_shm_groups = groups
+            return raw.view(dtype).view(self.org_vocab_size, embedding_dim)
+        if get_tp_group().world_size > 1:
+            logger.warning_once(
+                "Keeping NVFP4 PLE weight_scale on disk: TP ranks cannot share /dev/shm"
+            )
+            return torch.empty(0, embedding_dim, dtype=dtype)
+        available = get_available_memory()
+        if num_bytes > available:
+            logger.warning_once(
+                "Keeping NVFP4 PLE weight_scale on disk: %.1f GiB exceeds "
+                "the %.1f GiB of available host memory",
+                num_bytes / 2**30,
+                available / 2**30,
+            )
+            return torch.empty(0, embedding_dim, dtype=dtype)
+        return torch.empty(
+            self.org_vocab_size, embedding_dim, dtype=dtype, device="cpu"
+        )
 
     def accept_checkpoint_shard(
         self,
@@ -106,7 +179,7 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
         shard_size: int,
         name: str,
     ) -> None:
-        """Keep a checkpoint shard as a zero-copy byte view of its storage."""
+        """Keep a shard view for disk reads or copy an NVFP4 scale shard to RAM."""
         if self._bound:
             raise RuntimeError("PLE disk offload does not support weight reload")
         dtype = getattr(self, name).dtype
@@ -115,24 +188,47 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                 f"PLE shard {name} dtype {loaded_weight.dtype} must match the "
                 f"embedding dtype {dtype}; disk offload serves rows as stored"
             )
-        if shard_index in self._shards[name]:
+        if name == "weight_scale" and self._scale_in_host:
+            if shard_index in self._scale_shards:
+                raise ValueError(f"Duplicate PLE embedding shard {shard_index} {name}")
+            rows = loaded_weight.shape[0]
+            self._scale_shards[shard_index] = rows
+            self._shard_size = shard_size
+            if rows and all(g.rank_in_group == 0 for g in self._scale_shm_groups):
+                start = shard_index * shard_size
+                target = self.weight_scale.view(torch.uint8).narrow(0, start, rows)
+                with torch.no_grad():
+                    target.copy_(loaded_weight.view(torch.uint8))
+            return
+        plane_shards = self._shards[name]
+        if shard_index in plane_shards:
             raise ValueError(f"Duplicate PLE embedding shard {shard_index} {name}")
-        self._shards[name][shard_index] = loaded_weight.view(torch.uint8)
+        plane_shards[shard_index] = loaded_weight.view(torch.uint8)
         self._shard_size = shard_size
 
     def bind_file_shards(self) -> None:
-        """Record each shard's file and offset and release the loader's views."""
+        """Record shard files and offsets, release views, and sync host scales."""
         if self._bound or self._dummy:
             self._bound = True
             return
-        for name, shards in self._shards.items():
-            rows = sum(shard.shape[0] for shard in shards.values())
+        for name, plane_shards in self._shards.items():
+            rows = sum(shard.shape[0] for shard in plane_shards.values())
             if rows != self.org_vocab_size:
                 raise ValueError(
                     f"PLE {name} shards cover {rows} of {self.org_vocab_size} rows"
                 )
-            fds, bases = torch.zeros(2, len(shards)).long()
-            for index, shard in shards.items():
+        if self._scale_in_host:
+            scale_rows = sum(self._scale_shards.values())
+            if scale_rows != self.org_vocab_size:
+                raise ValueError(
+                    f"PLE weight_scale shards cover {scale_rows} of "
+                    f"{self.org_vocab_size} rows"
+                )
+        # Validate every mmap view before opening any file descriptors.
+        entries: dict[str, list[tuple[int, str, int]]] = {}
+        for name, plane_shards in self._shards.items():
+            plane_entries: list[tuple[int, str, int]] = []
+            for index, shard in plane_shards.items():
                 # The loader hands over mmap views, so find their files here.
                 path, offset = _maps_entry(shard.data_ptr())
                 if not path or not os.path.isfile(path):
@@ -140,29 +236,51 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
                         f"PLE embedding shard {index} {name} is not a "
                         f"file-backed view ({path or 'anonymous'})"
                     )
+                plane_entries.append((index, path, offset))
+            entries[name] = plane_entries
+        for name, plane_entries in entries.items():
+            fds, bases = torch.zeros(2, len(plane_entries)).long()
+            for index, path, offset in plane_entries:
                 if path not in self._fds:
                     self._fds[path] = os.open(path, os.O_RDONLY)
                 fds[index], bases[index] = self._fds[path], offset
             self._sources[name] = (fds, bases)
-        self._shards.clear()
+        for plane_shards in self._shards.values():
+            plane_shards.clear()
+        if self._scale_in_host:
+            self._scale_shards.clear()
+            for group in self._scale_shm_groups:
+                torch.distributed.barrier(group=group.cpu_group)
         self._bound = True
 
     def _gather_host_rows(self, ids: torch.Tensor) -> None:
         num_tokens = ids.shape[0]
-        if not self._fds:
+        if not self._sources:
             for _, host in self._planes.values():
                 host[:num_tokens].view(torch.uint8).zero_()
             return
-        ids, inverse = ids.flatten().unique(return_inverse=True)
-        if ids.numel() and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
+        flat_ids = ids.flatten()
+        if not flat_ids.numel():
+            return
+        distinct_ids, inverse = flat_ids.unique(return_inverse=True)
+        if not 0 <= distinct_ids[0] <= distinct_ids[-1] < self.org_vocab_size:
             raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
-        shard = ids // self._shard_size
-        local = ids - shard * self._shard_size
-        for name, (_, host) in self._planes.items():
-            rows = self._distinct_rows[name][: ids.numel()]
+        shard = distinct_ids // self._shard_size
+        local = distinct_ids - shard * self._shard_size
+        for name, buf in self._distinct_rows.items():
+            rows = buf[: distinct_ids.numel()]
             self._read_rows(name, shard, local, rows)
-            out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
+            out = self._planes[name][1][:num_tokens].flatten(0, 1).view(torch.uint8)
             torch.index_select(rows, 0, inverse, out=out)
+        if self._scale_in_host:
+            scale_out = (
+                self._planes["weight_scale"][1][:num_tokens]
+                .flatten(0, 1)
+                .view(torch.uint8)
+            )
+            torch.index_select(
+                self.weight_scale.view(torch.uint8), 0, flat_ids, out=scale_out
+            )
 
     def _read_rows(
         self,

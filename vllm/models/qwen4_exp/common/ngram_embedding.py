@@ -118,6 +118,15 @@ class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
         """Allocate storage for the complete embedding weight."""
         raise NotImplementedError
 
+    def allocate_embedding_scale(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Allocate storage for block scales (defaults to weight storage)."""
+        return self.allocate_embedding_weight(num_embeddings, embedding_dim, dtype)
+
     def dequantize(
         self,
         embeddings: torch.Tensor,
@@ -473,7 +482,11 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
                 torch.float8_e4m3fn,
             ),
         ):
-            data = layer.allocate_embedding_weight(num_rows, width, dtype)
+            data = (
+                layer.allocate_embedding_scale(num_rows, width, dtype)
+                if name == "weight_scale"
+                else layer.allocate_embedding_weight(num_rows, width, dtype)
+            )
             parameter = ModelWeightParameter(
                 data=data,
                 input_dim=1,
@@ -522,15 +535,6 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
 
     def embedding(self, layer: nn.Module, input_: torch.Tensor) -> torch.Tensor:
         ids = input_.reshape(-1)
-        if not input_.is_cuda:
-            rows = dequantize_to_dtype(
-                F.embedding(ids, layer.weight),
-                F.embedding(ids, layer.weight_scale),
-                layer.weight_scale_2,
-                layer.params_dtype,
-                swizzle=False,
-            )
-            return rows.reshape(*input_.shape, layer.embedding_dim)
         output = torch.empty(
             (*input_.shape, layer.embedding_dim),
             dtype=layer.params_dtype,
@@ -559,18 +563,38 @@ class Qwen4ExpPLENvFp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
         vocab_end: int,
     ) -> None:
         """Decode the rows of `ids` in `[vocab_start, vocab_end)` into `output`."""
-        if ids.numel():
-            _lookup_nvfp4_ple_embedding_kernel[(ids.numel(),)](
-                weight,
-                weight_scale.view(torch.uint8),
+        if not ids.numel():
+            return
+        if weight.device.type == "cpu":
+            flat_weight = weight.reshape(-1, weight.shape[-1])
+            if flat_weight.shape[0] == 0:
+                output.zero_()
+                return
+            flat_scale = weight_scale.reshape(-1, weight_scale.shape[-1])
+            owned = (ids >= vocab_start) & (ids < vocab_end)
+            safe = (ids - vocab_start).clamp(0, flat_weight.shape[0] - 1)
+            decoded = dequantize_to_dtype(
+                F.embedding(safe, flat_weight),
+                F.embedding(safe, flat_scale),
                 weight_scale_2,
-                ids,
-                output,
-                output.shape[-1],
-                vocab_start,
-                vocab_end,
-                BLOCK_D=triton.next_power_of_2(output.shape[-1]),
+                output.dtype,
+                swizzle=False,
             )
+            if not owned.all():
+                decoded = decoded.masked_fill(~owned.unsqueeze(-1), 0)
+            output.copy_(decoded.reshape(output.shape))
+            return
+        _lookup_nvfp4_ple_embedding_kernel[(ids.numel(),)](
+            weight,
+            weight_scale.view(torch.uint8),
+            weight_scale_2,
+            ids,
+            output,
+            output.shape[-1],
+            vocab_start,
+            vocab_end,
+            BLOCK_D=triton.next_power_of_2(output.shape[-1]),
+        )
 
     def lookup_from_pinned(
         self,
