@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import bisect
 import copy
 import functools
 import os
 from collections.abc import Callable, Mapping
-from dataclasses import field
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Self, get_args
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
@@ -587,6 +588,15 @@ class SpeculativeConfig:
     Each entry is `(range_start, range_end, num_speculative_tokens)` with an
     inclusive batch-size range.
     """
+    num_speculative_tokens_per_prefill_tokens: list[tuple[int, int, int]] | None = None
+    """Prefill-token schedule used to dynamically cap speculative-token count.
+
+    Each entry is `(range_start, range_end, num_speculative_tokens)` with an
+    inclusive range of scheduled prefill tokens in the current step, starting
+    at `0` (pure decode step). When combined with
+    `num_speculative_tokens_per_batch_size`, the scheduler takes
+    `min(k_batch, k_prefill)` at each step.
+    """
 
     # params generated in the post-init stage
     draft_model_config: SkipValidation[ModelConfig] = None
@@ -794,6 +804,7 @@ class SpeculativeConfig:
             "target_model_config",
             "target_parallel_config",
             "num_speculative_tokens_per_batch_size",
+            "num_speculative_tokens_per_prefill_tokens",
             "draft_parallel_config",
             "suffix_decoding_max_tree_depth",
             "suffix_decoding_max_cached_requests",
@@ -1626,6 +1637,7 @@ class SpeculativeConfig:
             )
             self.enable_adaptive_verification = False
             self.num_speculative_tokens_per_batch_size = None
+            self.num_speculative_tokens_per_prefill_tokens = None
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
@@ -1649,7 +1661,7 @@ class SpeculativeConfig:
             if self.uses_dynamic_speculative_decoding():
                 raise ValueError(
                     "draft_early_exit is not supported with "
-                    "num_speculative_tokens_per_batch_size."
+                    "dynamic speculative decoding."
                 )
             parallel_config = self.target_parallel_config
             if parallel_config is not None and parallel_config.data_parallel_size > 1:
@@ -2214,7 +2226,10 @@ class SpeculativeConfig:
         return self.method == "dspark"
 
     def uses_dynamic_speculative_decoding(self) -> bool:
-        return self.num_speculative_tokens_per_batch_size is not None
+        return (
+            self.num_speculative_tokens_per_batch_size is not None
+            or self.num_speculative_tokens_per_prefill_tokens is not None
+        )
 
     def num_mtp_modules(self) -> int:
         """Number of MTP modules the drafter selects among by draft step."""
@@ -2393,3 +2408,169 @@ def build_dynamic_sd_schedule_lookup(
         )
 
     return dense_schedule
+
+
+@dataclass(frozen=True, slots=True)
+class DynamicPrefillScheduleLookup:
+    """Compact sorted lookup table mapping step prefill token counts to K caps.
+
+    Because gaps between configured ranges and values beyond the final range
+    carry forward the previous range's K (matching batch-size DSD semantics),
+    a binary search over `starts` resolves any `num_prefill_tokens >= 0` in
+    O(log R) time without allocating a dense table over `max_num_batched_tokens`.
+    """
+
+    starts: tuple[int, ...]
+    caps: tuple[int, ...]
+
+
+def validate_and_normalize_dynamic_prefill_schedule(
+    num_speculative_tokens_per_prefill_tokens: object,
+) -> DynamicSDSchedule:
+    """Validate and normalize a Dynamic SD prefill-token schedule.
+
+    The schedule is expressed as a list of inclusive ranges:
+
+    `[(range_start, range_end, num_speculative_tokens), ...]`
+
+    where `range_start` and `range_end` are non-negative prefill token counts
+    scheduled in the current step, and the first range must start at `0` so
+    pure-decode steps have a defined K.
+    """
+    if num_speculative_tokens_per_prefill_tokens is None:
+        raise ValueError(
+            "num_speculative_tokens_per_prefill_tokens is required for "
+            "prefill-aware dynamic speculative decoding."
+        )
+    if not isinstance(num_speculative_tokens_per_prefill_tokens, list):
+        raise ValueError(
+            "num_speculative_tokens_per_prefill_tokens must be a non-empty list of "
+            "(range_start, range_end, num_speculative_tokens) entries."
+        )
+    if not num_speculative_tokens_per_prefill_tokens:
+        raise ValueError("num_speculative_tokens_per_prefill_tokens must not be empty.")
+
+    parsed_schedule: DynamicSDSchedule = []
+    for entry in num_speculative_tokens_per_prefill_tokens:
+        if not isinstance(entry, list | tuple) or len(entry) != 3:
+            raise ValueError(
+                "Each num_speculative_tokens_per_prefill_tokens entry must be a "
+                "3-item sequence: (range_start, range_end, num_speculative_tokens)."
+            )
+        if any(isinstance(v, bool) for v in entry):
+            raise ValueError(
+                "num_speculative_tokens_per_prefill_tokens entries must be integers, "
+                "not booleans."
+            )
+
+        range_start, range_end, num_speculative_tokens = (
+            int(entry[0]),
+            int(entry[1]),
+            int(entry[2]),
+        )
+
+        if range_start < 0 or range_end < 0:
+            raise ValueError(
+                f"Prefill-token range ({range_start}, {range_end}) must be >= 0."
+            )
+        if range_start > range_end:
+            raise ValueError(
+                "Prefill-token range start must be <= end for "
+                f"({range_start}, {range_end}, {num_speculative_tokens})."
+            )
+        if num_speculative_tokens < 0:
+            raise ValueError(
+                "num_speculative_tokens_per_prefill_tokens values must be >= 0."
+            )
+
+        parsed_schedule.append((range_start, range_end, num_speculative_tokens))
+
+    parsed_schedule.sort(key=lambda entry: entry[0])
+
+    previous_end = -1
+    for range_start, range_end, _ in parsed_schedule:
+        if range_start <= previous_end:
+            raise ValueError("Prefill-token ranges must be non-overlapping and sorted.")
+        previous_end = range_end
+
+    if parsed_schedule[0][0] != 0:
+        raise ValueError(
+            "The first prefill-token range must start at 0 so pure-decode "
+            "steps have a defined schedule."
+        )
+
+    return parsed_schedule
+
+
+def build_dynamic_prefill_schedule_lookup(
+    num_speculative_tokens_per_prefill_tokens: object,
+    vllm_num_speculative_tokens: int,
+) -> DynamicPrefillScheduleLookup:
+    """Build a compact lookup table for prefill-token-aware Dynamic SD."""
+    if vllm_num_speculative_tokens <= 0:
+        raise ValueError("vllm_num_speculative_tokens must be > 0.")
+
+    parsed_schedule = validate_and_normalize_dynamic_prefill_schedule(
+        num_speculative_tokens_per_prefill_tokens
+    )
+    starts = tuple(entry[0] for entry in parsed_schedule)
+    caps = tuple(
+        min(vllm_num_speculative_tokens, entry[2]) for entry in parsed_schedule
+    )
+    return DynamicPrefillScheduleLookup(starts=starts, caps=caps)
+
+
+def lookup_dynamic_prefill_k(
+    lookup: DynamicPrefillScheduleLookup,
+    num_prefill_tokens: int,
+) -> int:
+    """Resolve the dynamic K cap for `num_prefill_tokens` scheduled in a step."""
+    if num_prefill_tokens < 0:
+        raise ValueError("num_prefill_tokens must be >= 0.")
+    idx = bisect.bisect_right(lookup.starts, num_prefill_tokens) - 1
+    return lookup.caps[idx]
+
+
+def get_dynamic_sd_k_to_max_batch_size(
+    num_speculative_tokens_per_batch_size: object,
+    num_speculative_tokens_per_prefill_tokens: object,
+    vllm_max_batch_size: int,
+    vllm_num_speculative_tokens: int,
+) -> dict[int, int]:
+    """Compute `{k: max_batch_size}` across all configured Dynamic SD schedules.
+
+    When both batch-size and prefill-token schedules are configured, the
+    scheduler uses `min(k_batch, k_prefill)` at each step, so every reachable
+    effective `k` is mapped to the widest batch size that can draft it.
+    """
+    if vllm_max_batch_size <= 0:
+        raise ValueError("vllm_max_batch_size must be > 0.")
+    if vllm_num_speculative_tokens <= 0:
+        raise ValueError("vllm_num_speculative_tokens must be > 0.")
+
+    if num_speculative_tokens_per_batch_size is not None:
+        batch_schedule = build_dynamic_sd_schedule_lookup(
+            num_speculative_tokens_per_batch_size,
+            vllm_max_batch_size=vllm_max_batch_size,
+            vllm_num_speculative_tokens=vllm_num_speculative_tokens,
+        )
+    else:
+        batch_schedule = [0] + [vllm_num_speculative_tokens] * vllm_max_batch_size
+
+    if num_speculative_tokens_per_prefill_tokens is not None:
+        prefill_caps = set(
+            build_dynamic_prefill_schedule_lookup(
+                num_speculative_tokens_per_prefill_tokens,
+                vllm_num_speculative_tokens=vllm_num_speculative_tokens,
+            ).caps
+        )
+    else:
+        prefill_caps = {vllm_num_speculative_tokens}
+
+    k_to_max_batch_size: dict[int, int] = {}
+    for batch_size in range(1, vllm_max_batch_size + 1):
+        k_batch = batch_schedule[batch_size]
+        for k_prefill in prefill_caps:
+            k_eff = min(k_batch, k_prefill)
+            k_to_max_batch_size[k_eff] = batch_size
+    return k_to_max_batch_size
