@@ -44,7 +44,6 @@ impl InklingChatRenderer {
         // its text is, and writes no block without text.
         let messages: Vec<_> =
             messages.iter().filter_map(ChatMessage::without_declared_tools).collect();
-        let messages: Vec<&ChatMessage> = messages.iter().map(Cow::as_ref).collect();
 
         let mut out = Vec::new();
         let tools = inkling2_declared_tools(request);
@@ -56,7 +55,7 @@ impl InklingChatRenderer {
             && let Some(instruction) =
                 tool_choice_instruction(request.tool_choice(), request.parallel_tool_calls())
         {
-            match messages.first() {
+            match messages.first().map(Cow::as_ref) {
                 Some(ChatMessage::System { content } | ChatMessage::Developer { content }) => {
                     first_system_content = Some(with_appended_text(content, &instruction));
                 }
@@ -68,7 +67,7 @@ impl InklingChatRenderer {
 
         let tool_context = &request.tool_context;
         let mut tool_call_id_to_name = HashMap::new();
-        for (index, message) in messages.iter().enumerate() {
+        for (index, message) in messages.iter().map(Cow::as_ref).enumerate() {
             if !matches!(
                 message,
                 ChatMessage::System { .. } | ChatMessage::Developer { .. }

@@ -504,7 +504,7 @@ mod tests {
     };
     use crate::renderer::hf::template::CompiledChatTemplate;
     use crate::renderer::test_utils::tool;
-    use crate::request::{ChatContentPart, ChatMessage};
+    use crate::request::{ChatContentPart, ChatMessage, OperatorRole};
 
     /// Probe `template` with generic special tokens, as a model's tokenizer
     /// config provides them.
@@ -763,6 +763,16 @@ mod tests {
         const PARTS_IN_USER: &str = "{%- for m in messages %}<{{ m.role }}>{%- if m.role == 'user' and m.content is not string %}{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- elif p.type == 'text' %}{{ p.text }}{%- endif %}{%- endfor %}{%- else %}{{ m.content }}{%- endif %}{%- endfor %}";
         // Parts are looped over without a string branch.
         const PARTS_ONLY: &str = "{%- for m in messages %}<{{ m.role }}>{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- else %}{{ p.text }}{%- endif %}{%- endfor %}{%- endfor %}";
+        // Developer content is printed; other roles may be parts.
+        const DEVELOPER_PRINTED: &str = "{%- for m in messages %}<{{ m.role }}>{%- if m.role == 'developer' or m.content is string %}{{ m.content }}{%- else %}{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- elif p.type == 'text' %}{{ p.text }}{%- endif %}{%- endfor %}{%- endif %}{%- endfor %}";
+        let lookup = || {
+            vec![tool(
+                "lookup",
+                "Look up",
+                serde_json::json!({"type": "object"}),
+                false,
+            )]
+        };
         let cases: Vec<(&str, &str, Vec<ChatMessage>)> = vec![
             // Qwen3: content is printed.
             (
@@ -819,12 +829,28 @@ mod tests {
                 PARTS_ONLY,
                 vec![ChatMessage::custom("c", "c"), ChatMessage::user("u")],
             ),
-            // Developer content is printed; other roles may be parts.
             (
                 "developer_content_printed",
-                "{%- for m in messages %}<{{ m.role }}>{%- if m.role == 'developer' or m.content is string %}{{ m.content }}{%- else %}{%- for p in m.content %}{%- if p.type == 'image' %}<image>{%- elif p.type == 'text' %}{{ p.text }}{%- endif %}{%- endfor %}{%- endif %}{%- endfor %}",
+                DEVELOPER_PRINTED,
                 vec![
                     ChatMessage::developer("d"),
+                    ChatMessage::user(vec![image()]),
+                ],
+            ),
+            // A tool declaration is a message of its text's role.
+            (
+                "declaration_developer",
+                DEVELOPER_PRINTED,
+                vec![
+                    ChatMessage::tool_declaration_with_text(lookup(), OperatorRole::Developer, "d"),
+                    ChatMessage::user(vec![image()]),
+                ],
+            ),
+            (
+                "declaration_system",
+                DEVELOPER_PRINTED,
+                vec![
+                    ChatMessage::tool_declaration_with_text(lookup(), OperatorRole::System, "s"),
                     ChatMessage::user(vec![image()]),
                 ],
             ),
@@ -889,6 +915,8 @@ mod tests {
             parts_only                 openai string=false parts=[user,system,developer,assistant,tool] media=[image]
             parts_only_unprobed_role   openai string=false parts=[user,system,developer,assistant,tool] media=[image]
             developer_content_printed  string string=true  parts=[user,system,assistant,tool] media=[image]
+            declaration_developer      string string=true  parts=[user,system,assistant,tool] media=[image]
+            declaration_system         openai string=true  parts=[user,system,assistant,tool] media=[image]
             audio_only                 openai string=false parts=[] media=[audio]
             tools_required             string string=true  parts=[] media=[]
             bos_token_concatenated     string string=true  parts=[] media=[]
