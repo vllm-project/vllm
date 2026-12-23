@@ -1122,6 +1122,31 @@ mod tests {
     }
 
     #[test]
+    fn native_developer_messages_keep_media_parts() {
+        // Muse Spark: the template names `developer` and escapes placeholder
+        // spellings in string content, so an image renders only as a part.
+        let template = "{%- macro render_content(content) %}{%- if content is string %}{{ content | replace('<image>', '< image>') }}{%- else %}{%- for part in content %}{%- if part.type == 'image' %}<image>{%- else %}{{ part.text | replace('<image>', '< image>') }}{%- endif %}{%- endfor %}{%- endif %}{%- endmacro %}{%- for m in messages %}{%- if m.role in ['system', 'developer', 'user'] %}<{{ m.role }}>{{ render_content(m.content) }}{%- endif %}{%- endfor %}";
+        let render = |first| {
+            let request = sample_request(vec![
+                first,
+                ChatMessage::user(vec![
+                    ChatContentPart::text("question"),
+                    ChatContentPart::image_url("data:image/png;base64,a"),
+                ]),
+            ]);
+            render_mm(template, &request, ChatTemplateContentFormatOption::Auto)
+                .unwrap()
+                .prompt
+                .into_text()
+                .unwrap()
+        };
+        expect!["<developer>base<user>question<image>"]
+            .assert_eq(&render(ChatMessage::developer("base", None)));
+        expect!["<system>base<user>question<image>"]
+            .assert_eq(&render(ChatMessage::system("base")));
+    }
+
+    #[test]
     fn developer_fallback_keeps_media_in_place() {
         // A developer message after the leading run joins the user turn
         // next to it, so its media placeholder stays in media order.
