@@ -1143,7 +1143,7 @@ def test_partial_tail_pending_promotion_captures_payload_before_inventory(
     req_status = SimpleNamespace(
         req=req,
         make_req_context=lambda *_: ctx,
-        register_boundary_key=lambda group_idx, b: key,
+        boundary_key=lambda group_idx, b: key,
     )
     scheduler = SimpleNamespace(
         config=SimpleNamespace(kv_group_configs=[group]),
@@ -1218,7 +1218,7 @@ def test_partial_tail_lookup_retry_does_not_record_metadata():
     req_status = SimpleNamespace(
         req=req,
         make_req_context=lambda *_: ctx,
-        register_boundary_key=lambda group_idx, b: key,
+        boundary_key=lambda group_idx, b: key,
     )
     scheduler = SimpleNamespace(
         config=SimpleNamespace(kv_group_configs=[group]),
@@ -1257,7 +1257,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         max_load_tokens=None,
         partial_tail_boundary=None,
         group_states=[group_state],
-        register_boundary_key=lambda group_idx, b: tail_key,
+        register_boundary_key=lambda group, b: tail_key,
     )
     scheduler = SimpleNamespace(
         config=SimpleNamespace(
@@ -1321,7 +1321,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
                 max_load_tokens=None,
                 partial_tail_boundary=None,
                 group_states=[group_state],
-                register_boundary_key=lambda group_idx, b: tail_key,
+                register_boundary_key=lambda group, b: tail_key,
             ),
             complete_hit=0,
             full_attention_hit_boundary=8,
@@ -1379,7 +1379,7 @@ def test_partial_tail_multigroup_hit_pending_before_miss_captures_payload():
     req_status = SimpleNamespace(
         req=req,
         make_req_context=lambda *_: ctx,
-        register_boundary_key=lambda group_idx, b: key0 if group_idx == 0 else key1,
+        boundary_key=lambda group_idx, b: key0 if group_idx == 0 else key1,
     )
     scheduler = SimpleNamespace(
         config=SimpleNamespace(kv_group_configs=[group0, group1]),
