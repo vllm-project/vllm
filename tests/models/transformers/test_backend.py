@@ -570,6 +570,11 @@ def test_dsa_follows_layer_types(monkeypatch, default_vllm_config):
     assert buffers[0] is buffers[2] is not None
     assert dense.attn.kv_cache_dtype == "auto"
 
+    # Up to `index_topk` tokens it is the same as dense MLA
+    backend.model_config.max_model_len = 64
+    backend._create_attention_instances()
+    assert not full.attn.use_sparse and not shared.attn.use_sparse
+
     # Not sparse by its type, but it would drop what its indexer selects
     backend.fusers[prefixes[1]] = with_indexer
     with pytest.raises(ValueError, match="has a DSA indexer"):

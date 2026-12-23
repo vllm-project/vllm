@@ -956,12 +956,16 @@ class Base(
                     kv_b_proj=attn_module.get_submodule(mla_fuser.kv_b_proj_name),
                     sliding_window=sliding_window,
                 )
-                if is_dsa(i):
+                # Up to `index_topk` tokens it is the same as dense MLA
+                if is_dsa(i) and (
+                    self.model_config.max_model_len > text_config.index_topk
+                ):
                     from vllm.model_executor.models.transformers.dsa import (
                         TopkBuffers,
                         TopkSelector,
                     )
 
+                    hint = f"`--max-model-len {text_config.index_topk}` avoids this."
                     # Layers without an indexer reuse the previous indexer's top-k
                     indexer = None
                     if (indexer_name := mla_fuser.indexer_name) is not None:
@@ -970,7 +974,7 @@ class Base(
                             raise ValueError(
                                 f"{type(hf_indexer).__name__} has no `selector` for "
                                 "vLLM to replace. It may need a newer version of "
-                                "Transformers."
+                                f"Transformers. {hint}"
                             )
                         if topk_buffers is None:
                             topk_buffers = TopkBuffers(
@@ -989,7 +993,7 @@ class Base(
                         raise ValueError(
                             f"Layer {i} ({attn_prefix}) is an `indexed_attention` "
                             "layer, but `MLAFuser` found no indexer in it or before it "
-                            "on this pipeline rank to provide its top-k."
+                            f"on this pipeline rank to provide its top-k. {hint}"
                         )
                     kwargs.update(
                         use_sparse=True,
@@ -997,7 +1001,7 @@ class Base(
                         topk_indices_buffer=topk_buffers.attention_input,
                         index_group_builder=topk_buffers.index_group_builder,
                     )
-                elif mla_fuser.indexer_name is not None:
+                elif mla_fuser.indexer_name is not None and not is_dsa(i):
                     raise ValueError(
                         f"Layer {i} ({attn_prefix}) has a DSA indexer, but the config "
                         "doesn't list it as `indexed_attention` in `layer_types`."
