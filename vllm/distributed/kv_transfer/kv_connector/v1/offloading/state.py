@@ -18,6 +18,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     SingleTypeKVCacheManager,
     SlidingWindowManager,
 )
@@ -66,6 +67,13 @@ class GroupOffloadConfig(NamedTuple):
     @property
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
+
+    def cache_hit_first_chunk(self, num_tokens: int) -> int | None:
+        """First chunk a DFlash hit for `num_tokens` reads; None for other groups."""
+        if not issubclass(self.manager_cls, DFlashSlidingWindowManager):
+            return None
+        reach = self.manager_cls.sliding_window_reach(self.manager_config)
+        return max(num_tokens - reach, 0) // self.tokens_per_chunk
 
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks
@@ -531,6 +539,10 @@ class RequestOffloadState:
     max_offload_tokens: int | None = None
     # number of hits in the GPU cache
     num_locally_computed_tokens: int = 0
+    # Offload tokens beyond the locally computed prefix that this admission's
+    # own lookup confirmed readable from the offload tiers. 0 when lookup
+    # missed (e.g. when this connector cannot read the producer's tier).
+    num_offload_hit_tokens: int = 0
     # In-flight job IDs. Per the connector's invariant, at any given time
     # this contains either a single load job, or one or more store jobs.
     transfer_jobs: set[int] = field(default_factory=set)
