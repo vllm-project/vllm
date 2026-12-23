@@ -641,9 +641,16 @@ def _indexer_row_split(
     enabled: bool,
     indices: torch.Tensor | None,
     dcp_world_size: int,
+    candidate_write: bool = False,
 ) -> _IndexerRowSplit | None:
     """Split prefill indexer scoring rows across TP ranks."""
-    if not enabled or indices is not None or dcp_world_size != 1:
+    if (
+        not enabled
+        or indices is not None
+        or dcp_world_size != 1
+        or candidate_write
+        or any(c.pcp_deinterleave_idx is not None for c in prefill_chunks)
+    ):
         return None
     tp = get_tp_group()
     if tp.world_size <= 1:
@@ -1002,6 +1009,7 @@ def sparse_attn_indexer(
             enabled=tp_row_split,
             indices=indices,
             dcp_world_size=prefill_dcp_world_size,
+            candidate_write=candidate_write,
         )
         q_row_offset = _own_rows_query_offset(split, prefill_q.shape[0], has_decode)
         for chunk in prefill_chunks:

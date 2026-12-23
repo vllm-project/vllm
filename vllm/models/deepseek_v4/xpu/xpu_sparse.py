@@ -119,16 +119,8 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
     PREFILL_CHUNK_AREA: ClassVar[int] = 16384
 
     def __init__(self, *args, token_parallel: bool = False, **kwargs) -> None:
-        # torch.cuda.Event() raises RuntimeError on XPU ("dummy base class").
-        # The Base and DeepseekV4Indexer both create cuda Events in __init__, so
-        # we temporarily redirect torch.cuda.Event → torch.xpu.Event.
         kwargs["replicate_heads"] = token_parallel
-        _orig_event = torch.cuda.Event
-        torch.cuda.Event = torch.xpu.Event  # type: ignore[misc]
-        try:
-            super().__init__(*args, **kwargs)
-        finally:
-            torch.cuda.Event = _orig_event  # type: ignore[misc]
+        super().__init__(*args, **kwargs)
         self.token_parallel = token_parallel
         self.tp_weights: tpa.TPWeightViews | None = None
         self._tpa_shard = None
@@ -186,6 +178,14 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
         return num_heads
 
     def _o_proj(self, o: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+        # Precomputed [G, K, N] weight view and [G, K/bs, N/bs] scale.
+        if self.tp_weights is not None:
+            wo_a_weight = self.tp_weights.wo_a_weight
+            wo_a_scale = self.tp_weights.wo_a_scale
+        else:
+            wo_a_weight = self.wo_a.bmm_weight
+            wo_a_scale = self.wo_a.bmm_scale
+
         o_fp8, o_scale = xpu_ops.deepseek_inv_rope_fp8_quant(
             o,
             positions,
@@ -194,16 +194,8 @@ class DeepseekV4XPUAttention(DeepseekV4Attention):
             heads_per_group=self.n_local_heads // self.n_local_groups,
             nope_dim=self.nope_head_dim,
             rope_dim=self.rope_head_dim,
-            use_mxfp8=True,
+            use_mxfp8=wo_a_scale.dtype == torch.float8_e8m0fnu,
         )
-
-        # Precomputed [G, K, N] weight view and [G, K/bs, N/bs] scale.
-        if self.tp_weights is not None:
-            wo_a_weight = self.tp_weights.wo_a_weight
-            wo_a_scale = self.tp_weights.wo_a_scale
-        else:
-            wo_a_weight = self.wo_a.bmm_weight
-            wo_a_scale = self.wo_a.bmm_scale
 
         z = torch.ops.vllm.xpu_fp8_bmm(
             o_fp8,

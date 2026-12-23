@@ -1343,7 +1343,7 @@ class xpu_ops:
         )
 
     @staticmethod
-    def has_qnorm_rope_kv_quant_insert() -> bool:  # unref: ignore[unused-method]
+    def has_qnorm_rope_kv_quant_insert() -> bool:
         return _DEEPKLOX_AVAILABLE
 
     @staticmethod

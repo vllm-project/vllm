@@ -12,11 +12,16 @@ logger = init_logger(__name__)
 _SYCL_COMPRESS_OP_NAME = "fused_kv_compress_norm_rope_insert_sparse_attn"
 
 
-def _can_use_sycl_compress(kv_cache: torch.Tensor) -> bool:
+def _can_use_sycl_compress(kv_cache: torch.Tensor, use_fp4_cache: bool) -> bool:
     if getattr(torch.ops._xpu_C, _SYCL_COMPRESS_OP_NAME, None) is None:
         return False
-    # The op writes only the paged [num_blocks, block_size, 584] layout.
-    return kv_cache.ndim == 3
+    # The op writes only the paged [num_blocks, block_size, 584] uint8 layout.
+    return (
+        kv_cache.ndim == 3
+        and kv_cache.dtype == torch.uint8
+        and kv_cache.shape[-1] == 584
+        and not use_fp4_cache
+    )
 
 
 def compress_norm_rope_store_sycl_fp8mix(
@@ -47,10 +52,11 @@ def compress_norm_rope_store_sycl_fp8mix(
             f"This vllm_xpu_kernels build does not provide {_SYCL_COMPRESS_OP_NAME}."
         )
 
-    if kv_cache.ndim != 3:
+    if kv_cache.ndim != 3 or kv_cache.dtype != torch.uint8 or kv_cache.shape[-1] != 584:
         raise ValueError(
-            "SYCL fp8mix path expects kv_cache layout [num_blocks, block_size, 584], "
-            f"got ndim={kv_cache.ndim}."
+            "SYCL fp8mix path expects uint8 kv_cache layout "
+            "[num_blocks, block_size, 584], "
+            f"got shape={tuple(kv_cache.shape)}, dtype={kv_cache.dtype}."
         )
 
     # The SYCL op accepts fp32 or bf16 RMSNorm weight and upcasts to fp32
@@ -108,7 +114,7 @@ def _fused_kv_compress_norm_rope_insert_sparse_attn_xpu(
     Returns True when SYCL path completes and caller should return early.
     Returns False when caller should continue with Triton launch.
     """
-    if _can_use_sycl_compress(kv_cache):
+    if _can_use_sycl_compress(kv_cache, use_fp4_cache):
         logger.info_once(
             "XPU fused KV insert path: sparse_attn_sycl (head_dim=%d)",
             head_dim,

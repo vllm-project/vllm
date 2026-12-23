@@ -356,7 +356,6 @@ if TYPE_CHECKING:
     VLLM_DISABLE_LOG_LOGO: bool = False
     VLLM_ENABLE_CUDA_COMPATIBILITY: bool = False
     VLLM_CUDA_COMPATIBILITY_PATH: str | None = None
-    VLLM_XPU_TOKEN_PARALLEL_ATTN: bool = False
     VLLM_SKIP_MODEL_NAME_VALIDATION: bool = False
     """If set, vLLM will skip model name validation in API requests.
     This allows any model name to be accepted in the 'model' field of requests,
@@ -367,6 +366,7 @@ if TYPE_CHECKING:
     VLLM_XPU_SUPPORT_FP8_QUERY: bool | None = None
     VLLM_XPU_USE_SAMPLER_KERNEL: bool = True
     VLLM_XPU_INC_WNA16_BACKEND: Literal["auto", "ark", "w4a16", "w4a8"] = "auto"
+    VLLM_XPU_TOKEN_PARALLEL_ATTN: bool = False
     VLLM_GPU_NIC_PCIE_MAPPING: str = ""
     VLLM_NIC_SELECTION_VARS: str = ""
     VLLM_ENABLE_HPC_OPS: bool = False
@@ -2465,12 +2465,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS": lambda: int(
         os.getenv("VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS", "0")
     ),
-    # Enable Token-Parallel Attention (TPA) for XPU prefill on TP > 1.
-    # Replicates attention heads across TP ranks and shards prefill tokens
-    # across ranks to eliminate per-layer attention all-reduce on prefill.
-    "VLLM_XPU_TOKEN_PARALLEL_ATTN": lambda: bool(
-        int(os.getenv("VLLM_XPU_TOKEN_PARALLEL_ATTN", "0"))
-    ),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.
     # Set to 1 when pinned memory or UVA is required (e.g. CPU offloading
@@ -2536,6 +2530,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Which one is fastest is device-dependent, so this is left as an opt-in.
     "VLLM_XPU_INC_WNA16_BACKEND": env_with_choices(
         "VLLM_XPU_INC_WNA16_BACKEND", "auto", ["auto", "ark", "w4a16", "w4a8"]
+    ),
+    # Enable Token-Parallel Attention (TPA) for XPU prefill on TP > 1.
+    # Replicates attention heads across TP ranks and shards prefill tokens
+    # across ranks to eliminate per-layer attention all-reduce on prefill.
+    "VLLM_XPU_TOKEN_PARALLEL_ATTN": lambda: bool(
+        int(os.getenv("VLLM_XPU_TOKEN_PARALLEL_ATTN", "0"))
     ),
     # Enable simple KV offload.
     "VLLM_USE_SIMPLE_KV_OFFLOAD": lambda: bool(

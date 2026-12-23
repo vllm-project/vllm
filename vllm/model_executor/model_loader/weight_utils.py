@@ -1656,14 +1656,25 @@ def load_attention_sink(param: torch.Tensor, loaded_weight: torch.Tensor) -> Non
     param.data[local_heads:].fill_(-float("inf"))
 
 
+def load_replicated_attention_sink(
+    param: torch.Tensor, loaded_weight: torch.Tensor
+) -> None:
+    """Load all heads of a global sink; padded heads are set to -inf."""
+    heads = loaded_weight.numel()
+    default_weight_loader(param[:heads], loaded_weight)
+    param.data[heads:].fill_(-float("inf"))
+
+
 def make_attention_sink(
-    num_heads: int, dtype: torch.dtype | None = None
+    num_heads: int, dtype: torch.dtype | None = None, replicate: bool = False
 ) -> torch.nn.Parameter:
-    """Create a sink with -inf padding and register its TP weight loader."""
+    """Create a sink with -inf padding and register its weight loader."""
     sink = torch.nn.Parameter(
         torch.full((num_heads,), -float("inf"), dtype=dtype), requires_grad=False
     )
-    sink.weight_loader = load_attention_sink
+    sink.weight_loader = (
+        load_replicated_attention_sink if replicate else load_attention_sink
+    )
     return sink
 
 

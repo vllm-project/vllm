@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
+from vllm._xpu_ops import xpu_ops
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_ep_group,
@@ -19,6 +20,7 @@ from vllm.distributed import (
     tensor_model_parallel_all_reduce,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
@@ -70,6 +72,8 @@ from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
 from vllm.utils.import_utils import mayiuse_deepklox
 from vllm.utils.torch_utils import direct_register_custom_op
+
+logger = init_logger(__name__)
 
 
 class DeepseekV4MLP(nn.Module):
@@ -825,6 +829,12 @@ class DeepseekV4DecoderLayer(nn.Module):
             and get_tensor_model_parallel_world_size() > 1
             and extract_layer_index(prefix) < config.num_hidden_layers
         )
+        if token_parallel and not xpu_ops.has_qnorm_rope_kv_quant_insert():
+            logger.warning_once(
+                "VLLM_XPU_TOKEN_PARALLEL_ATTN=1 requires DeepKLOX "
+                "qnorm_rope_kv_quant_insert; disabling token-parallel attention."
+            )
+            token_parallel = False
         self.attn = DeepseekV4XPUAttention(
             vllm_config,
             prefix=f"{prefix}.attn",

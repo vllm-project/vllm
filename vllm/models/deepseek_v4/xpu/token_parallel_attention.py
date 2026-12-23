@@ -20,7 +20,10 @@ from vllm.distributed import (
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     xpu_mxfp8_quantize,
 )
@@ -254,6 +257,7 @@ def _can_project_own_rows(attn, num_tokens: int) -> bool:
         and chunks
         and getattr(op, "dcp_world_size", 1) == 1
         and not getattr(op, "use_pcp", False)
+        and not getattr(op, "candidate_write", False)
         and all(chunk.pcp_deinterleave_idx is None for chunk in chunks)
     ):
         return False
@@ -274,11 +278,15 @@ def _own_rows_input_projections(attn, hidden_states, shard):
 
     indexer = attn.indexer
     full_hidden_states = hidden_states
-    hidden_data, hidden_scale = xpu_mxfp8_quantize(full_hidden_states)
-    q_a = weights.wqa(
-        _mxfp8(hidden_data[start:end], hidden_scale[start:end].contiguous())
-    )
-    kv = weights.wkv(_mxfp8(hidden_data, hidden_scale))
+    if get_input_quant_key(attn.fused_wqa_wkv) == kMxfp8Dynamic:
+        hidden_data, hidden_scale = xpu_mxfp8_quantize(full_hidden_states)
+        q_a = weights.wqa(
+            _mxfp8(hidden_data[start:end], hidden_scale[start:end].contiguous())
+        )
+        kv = weights.wkv(_mxfp8(hidden_data, hidden_scale))
+    else:
+        q_a = weights.wqa(full_hidden_states[start:end])
+        kv = weights.wkv(full_hidden_states)
     kv_score = (
         attn.compressor.fused_wkv_wgate(full_hidden_states)
         if attn.compressor is not None
@@ -386,6 +394,7 @@ def token_parallel_forward(attn, positions, hidden_states):
 
 
 def _output_projection(attn, output, positions):
+    wo_a_scale = attn.wo_a.bmm_scale
     output_fp8, output_scale = xpu_ops.deepseek_inv_rope_fp8_quant(
         output,
         positions,
@@ -394,14 +403,14 @@ def _output_projection(attn, output, positions):
         heads_per_group=attn.n_heads // attn.n_groups,
         nope_dim=attn.nope_head_dim,
         rope_dim=attn.rope_head_dim,
-        use_mxfp8=True,
+        use_mxfp8=wo_a_scale.dtype == torch.float8_e8m0fnu,
     )
     projected = torch.ops.vllm.xpu_fp8_bmm(
         output_fp8,
         attn.wo_a.bmm_weight,
         torch.bfloat16,
         output_scale,
-        attn.wo_a.bmm_scale,
+        wo_a_scale,
         None,
     )
     return attn.wo_b(projected.transpose(0, 1).flatten(1).contiguous())
