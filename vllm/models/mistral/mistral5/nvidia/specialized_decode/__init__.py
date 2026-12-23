@@ -5,8 +5,9 @@ FULL-graph speculative decode steps of the target and its MTP draft as a chain o
 replaceable stages. Every other step runs the stock forward. `stages.py` defines what
 plugs in, `policy.py` when it runs.
 
-Off by default. `additional_config={"decode_backend": "latency_specialized"}` turns it
-on, and raises where the deployment is unsupported.
+On by default for the deployments it was measured on; every other one runs the stock
+decode. In `additional_config`, `"decode_backend": "stock"` turns it off, and
+`"latency_specialized"` or a `"policy"` requires it: an unsupported deployment raises.
 """
 
 from dataclasses import dataclass
@@ -104,8 +105,9 @@ def _model(config: PreTrainedConfig) -> tuple[str, list[str]]:
     return model, differences[model]
 
 
-def unsupported(vllm_config: VllmConfig) -> list[str]:
-    """What this deployment lacks for the specialized decode; empty if it can run."""
+def unsupported(vllm_config: VllmConfig, *, default: bool = False) -> list[str]:
+    """What this deployment lacks for the specialized decode; empty if it can run.
+    `default`: to run it unasked, which takes what it was measured with."""
     parallel = vllm_config.parallel_config
     spec = vllm_config.speculative_config
     cache = vllm_config.cache_config
@@ -113,10 +115,14 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
     cudagraph_mode = compilation.cudagraph_mode
     model, differences = _model(vllm_config.model_config.hf_text_config)
     draft_config = spec.draft_model_config if spec is not None else None
+    gpus = (100,) if default else (100, 103)
     requirements = {
-        "an SM100 or SM103 GPU": (
+        f"an {' or '.join(f'SM{sm}' for sm in gpus)} GPU": (
             current_platform.is_cuda()
-            and any(current_platform.is_device_capability(sm) for sm in (100, 103))
+            and any(current_platform.is_device_capability(sm) for sm in gpus)
+        ),
+        "no FlashInfer autotuning": not (
+            default and vllm_config.kernel_config.enable_flashinfer_autotune
         ),
         "CuTe DSL": has_cutedsl(),
         f"the NemoChonk {model} geometry ({', '.join(differences)})": not differences,
@@ -157,11 +163,9 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
         ),
         "FULL CUDA graphs for decode batches only (FULL_AND_PIECEWISE or "
         "FULL_DECODE_ONLY)": cudagraph_mode
-        in (
-            CUDAGraphMode.FULL_AND_PIECEWISE,
-            CUDAGraphMode.FULL_DECODE_ONLY,
-            CUDAGraphMode.NONE,  # `vllm bench forward` captures its own graphs
-        ),
+        in (CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY)
+        # `vllm bench forward` captures its own graphs.
+        or (cudagraph_mode == CUDAGraphMode.NONE and not default),
         "no torch.compile": compilation.mode == CompilationMode.NONE,
         "no sleep mode, weight updates, LoRA, KV transfer or batch invariance": (
             not vllm_config.model_config.enable_sleep_mode
@@ -170,6 +174,8 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
             and vllm_config.kv_transfer_config is None
             and not envs.VLLM_BATCH_INVARIANT
         ),
+        # A peer would read weights where they were before `Stage.prepare` moved them.
+        "no ModelExpress": vllm_config.load_config.load_format != "modelexpress",
     }
     return [need for need, ok in requirements.items() if not ok]
 
@@ -178,20 +184,23 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
     """The settings, or None for the stock decode."""
     extra = vllm_config.additional_config
     extra = extra if isinstance(extra, dict) else {}
-    backend = extra.get("decode_backend", "stock")
-    if backend not in ("stock", "latency_specialized"):
+    backend = extra.get("decode_backend", "auto")
+    if backend not in ("auto", "stock", "latency_specialized"):
         raise ValueError(
-            "Supported decode_backend values are stock/latency_specialized"
+            "Supported decode_backend values are auto/stock/latency_specialized"
         )
     if backend == "stock":
         return None
-    if missing := unsupported(vllm_config):
-        raise ValueError(
-            f"decode_backend=latency_specialized needs {'; '.join(missing)}."
-        )
     policy = extra.get("policy", {})
     if not isinstance(policy, dict):
         raise ValueError(f"The specialized decode policy {policy!r} is not a dict")
+    default = backend == "auto" and not policy
+    if missing := unsupported(vllm_config, default=default):
+        needs = f"The Mistral 5 specialized decode needs {'; '.join(missing)}."
+        if not default:
+            raise ValueError(needs)
+        logger.info_once("Running the stock decode. %s", needs)
+        return None
 
     model, _ = _model(vllm_config.model_config.hf_text_config)
     q = vllm_config.uniform_decode_query_len
@@ -217,5 +226,5 @@ def specialized_decode_config(vllm_config: VllmConfig) -> DecodeConfig | None:
         tp_size=vllm_config.parallel_config.tensor_parallel_size,
         q=q,
         requests=tuple(requests),
-        policy=Policy(DEFAULT[model] | policy),
+        policy=Policy(policy, DEFAULT[model]),
     )

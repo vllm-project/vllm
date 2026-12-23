@@ -186,8 +186,7 @@ def _check(path, model, tp_size, rank, device):
         assert not pool & {stage.side.cuda_stream, stage.memset.cuda_stream}
         assert stage.side != stage.memset
         kernel._tactics = None  # what FlashInfer's autotuning leaves
-        with pytest.raises(ValueError, match="autotuning"):
-            type(stage)([mlp], config)
+        assert "autotuning" in type(stage).unsupported([mlp])
         kernel._tactics = tactics
 
 

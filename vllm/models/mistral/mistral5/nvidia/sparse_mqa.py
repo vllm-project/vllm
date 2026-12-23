@@ -54,6 +54,9 @@ from vllm.models.mistral.mistral5.nvidia.sparse_mqa_triton import (
     triton_sparse_mqa_fp8_gather_bf16,
     triton_sparse_mqa_fwd,
 )
+from vllm.models.mistral.mistral5.nvidia.specialized_decode import (
+    specialized_decode_config,
+)
 from vllm.platforms import current_platform
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -283,11 +286,10 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             dtype=torch.int32,
             device=device,
         )
-        # Its wider draft graph can take 2 GiB more: only for the specialized decode.
-        # TODO: enable with tensor parallelism once measured there.
+        # TODO: enable for the stock decode and tensor parallelism once measured.
         self.supports_draft_decode_metadata_update = (
-            vllm_config.kernel_config.monokernel
-            and vllm_config.parallel_config.tensor_parallel_size == 1
+            vllm_config.parallel_config.tensor_parallel_size == 1
+            and specialized_decode_config(vllm_config) is not None
         )
         self.is_fp8 = kv_cache_spec.dtype == torch.uint8
         if self.is_fp8:

@@ -728,14 +728,12 @@ def test_mistral5_sparse_mqa_sm100_kernel_selection():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-@pytest.mark.parametrize("monokernel,tp_size", [(True, 1), (True, 4), (False, 1)])
-def test_mistral5_sparse_mqa_draft_decode_update(monokernel, tp_size):
-    """Only the specialized decode without tensor parallelism updates draft metadata
-    in place. The update undoes what a later build left in the builder's buffer."""
+def test_mistral5_sparse_mqa_draft_decode_update():
+    """The update undoes what a later build left in the builder's buffer."""
     config = SimpleNamespace(
-        kernel_config=SimpleNamespace(monokernel=monokernel),
+        additional_config={"decode_backend": "stock"},
         parallel_config=SimpleNamespace(
-            decode_context_parallel_size=1, tensor_parallel_size=tp_size
+            decode_context_parallel_size=1, tensor_parallel_size=1
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
     )
@@ -743,8 +741,6 @@ def test_mistral5_sparse_mqa_draft_decode_update(monokernel, tp_size):
         block_size=64, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
     )
     builder = SparseMQAMetadataBuilder(spec, [], config, torch.device("cuda"))
-    supported = monokernel and tp_size == 1
-    assert builder.supports_draft_decode_metadata_update is supported
 
     def build(query_lens: list[int]):
         batch = BatchSpec(seq_lens=[100, 200, 300], query_lens=query_lens)
