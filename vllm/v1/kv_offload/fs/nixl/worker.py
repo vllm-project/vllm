@@ -49,10 +49,9 @@ _MIN_POLL_S = 20e-6
 _MAX_POLL_S = 200e-6
 # In-flight transfers not finished after this are given up as stuck.
 _STUCK_S = 60
-
-
-class _ProbeHung(TimeoutError):
-    pass
+# Agents and KV cache tensors that abandoned transfers may still use. They
+# outlive their worker, which init failure or shutdown drops.
+_KEPT_ALIVE: list[Any] = []
 
 
 class _Xfer:
@@ -67,6 +66,7 @@ class _Xfer:
         "publish",
         "reg",
         "handle",
+        "posted_at",
         "error",
     )
 
@@ -87,6 +87,7 @@ class _Xfer:
         self.publish: list[tuple[str, str]] = []
         self.reg: Any = None
         self.handle: Any = None
+        self.posted_at = 0.0
         self.error: Exception | None = None
 
     def ready(self) -> bool:
@@ -176,7 +177,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         self._file_ids = itertools.count(1 << 30)
         self._thread: threading.Thread | None = None
         self._vram_reg: Any = None
-        self._probe_kv: Any = None  # unref: ignore[unused-attribute]
+        self._kv_tensors = [t.tensor for t in kv_caches.tensors]
         # A transfer was given up while it may still use the KV cache and NIXL.
         self._abandoned = False
         self._name = f"vllm-fs-{uuid.uuid4().hex}"
@@ -212,16 +213,9 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             self._thread.start()
             if self._can_write:
                 self._probe(kv_caches.tensors[0], root_dir, backend)
-        except Exception as e:
-            if isinstance(e, _ProbeHung):
-                # The probe may still use the KV cache and NIXL: keep both, and
-                # let the dispatcher (a daemon thread) exit once it ends.
-                with self._cv:
-                    self._closing = True
-                    self._cv.notify()
-            else:
-                self.shutdown_dispatch()
-                self.shutdown_backend()
+        except Exception:
+            self.shutdown_dispatch()
+            self.shutdown_backend()
             raise
         logger.info("NIXL offloading worker: backend %s, params %s", backend, params)
 
@@ -247,21 +241,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                 event.record()
                 (completion,) = self.submit_io([(path, ops)], is_store, event)
                 assert isinstance(completion, Future)
-                try:
-                    completion.result(timeout=_STUCK_S)
-                except TimeoutError:
-                    if completion.done():
-                        raise
-                    # It may still end and publish the file.
-                    completion.add_done_callback(cleanup)
-                    # Keep the KV cache alive while the probe may still use it.
-                    self._probe_kv = kv
-                    raise _ProbeHung(
-                        f"NIXL {backend} probe under root_dir={root_dir!r} did "
-                        f"not finish in {_STUCK_S} s"
-                    ) from None
-        except _ProbeHung:
-            raise
+                completion.result()
         except Exception as e:
             raise RuntimeError(
                 f"NIXL {backend} probe failed under root_dir={root_dir!r}: {e}"
@@ -309,10 +289,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                     if not x.handle and not x.future.done():
                         x.error = RuntimeError(msg)
                         self._finish(x)
-                deadline = time.monotonic() + _STUCK_S
                 while inflight:
-                    if time.monotonic() > deadline:
-                        raise TimeoutError(f"no result after {_STUCK_S} s")
                     inflight = [x for x in inflight if not self._poll(x)]
                     time.sleep(_MAX_POLL_S)
             except BaseException:
@@ -365,6 +342,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         mem: list[tuple[int, int, int]] = []
         files: list[tuple[int, int, int]] = []
         try:
+            if self._abandoned:
+                raise RuntimeError("NIXL offloading worker abandoned a transfer")
             x.ready_event.synchronize()
             for path, ops in x.file_ops:
                 if x.is_store:
@@ -392,6 +371,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
                     agent.get_xfer_descs(files, "FILE"),
                     self._name,
                 )
+                x.posted_at = time.monotonic()
                 state = agent.transfer(x.handle)
                 if state == "PROC":
                     return False
@@ -410,6 +390,8 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
         except Exception as e:
             return self._abandon(x, f"NIXL transfer state unknown: {e}", e)
         if state == "PROC":
+            if time.monotonic() - x.posted_at > _STUCK_S:
+                return self._abandon(x, f"NIXL transfer not done after {_STUCK_S} s")
             return False
         if state != "DONE":
             x.error = RuntimeError(f"NIXL transfer state {state}")
@@ -444,6 +426,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
             msg = f"NIXL transfer could not be released, keeping its files: {e}"
             # With a handle, it may still be in flight.
             in_flight = x.handle is not None
+            self._abandoned = True
             if in_flight:
                 self._abandon(x, msg, e)
             else:
@@ -480,6 +463,7 @@ class NIXLOffloadingWorker(FSOffloadingWorker):
     def shutdown_backend(self) -> None:
         if self._abandoned:
             logger.warning("Keeping NIXL resources that abandoned transfers may use")
+            _KEPT_ALIVE.append((self._agent, self._kv_tensors, self._vram_reg))
             return
         if self._vram_reg is not None:
             try:

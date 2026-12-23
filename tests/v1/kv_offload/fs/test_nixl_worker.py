@@ -417,21 +417,21 @@ def test_init_failure_raises_and_releases_everything(
 def test_hung_probe_fails_init_and_keeps_what_it_uses(
     nixl, mapper, kv_caches, tmp_path, monkeypatch
 ):
-    """A probe transfer that never finishes fails init instead of hanging it,
-    and leaves no file behind. The KV cache stays registered while the
-    transfer may still use it, and the dispatcher exits once it ends."""
-    monkeypatch.setattr(nixl_worker, "_STUCK_S", 1)
+    """A probe transfer that never finishes is abandoned and fails init
+    instead of hanging it. The agent and the KV cache stay alive, and the
+    KV cache stays registered, because the transfer may still use them."""
+    monkeypatch.setattr(nixl_worker, "_STUCK_S", 0.1)
+    monkeypatch.setattr(nixl_worker, "_KEPT_ALIVE", kept := [])
     nixl.hold = True
 
     try:
-        with pytest.raises(TimeoutError, match="did not finish"):
+        with pytest.raises(RuntimeError, match="not done after"):
             _make_worker(mapper, kv_caches, tmp_path)
-        _wait_until(lambda: len(nixl.live) == 1)
+        _wait_until(lambda: not _dispatcher_alive())
         assert [t for t, _ in nixl.regs] == ["VRAM", "FILE"]
+        assert len(kept) == 1
     finally:
         nixl.complete()
-    _wait_until(lambda: not _dispatcher_alive())
-    assert [t for t, _ in nixl.regs] == ["VRAM"] and nixl.violations == []
     assert _files_under(tmp_path) == []
 
 
@@ -708,7 +708,7 @@ def test_dispatcher_failure_abandons_stuck_transfers(
 
     _submit(w, [(str(tmp_path / "b.bin"), ops)], True)
 
-    with pytest.raises(AbandonedIOError, match="dispatcher failed"):
+    with pytest.raises(AbandonedIOError, match="not done after"):
         stuck.result(timeout=_TIMEOUT_S)
     w.shutdown()
     assert not _dispatcher_alive() and nixl.regs[0][0] == "VRAM"
