@@ -130,6 +130,82 @@ def test_fused_norm_preserves_fp32_affine_for_strided_rows(dtype, shape):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(33, 513), (17, 6, 128)])
+@torch.inference_mode()
+def test_fused_norm_accepts_strided_weight(dtype, shape):
+    """A non-contiguous affine weight must be read with its own stride."""
+    from vllm.models.beam import beam_rms_norm
+
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn(shape, device="cuda", dtype=dtype, generator=generator)
+    weight = torch.randn(shape[-1], device="cuda", dtype=dtype, generator=generator)
+    padded = torch.randn(
+        2 * shape[-1], device="cuda", dtype=dtype, generator=generator
+    )
+    padded[::2] = weight
+    strided = padded[::2]
+    assert strided.stride(0) == 2 and not strided.is_contiguous()
+
+    expected = beam_rms_norm(x, weight, 1e-6)
+    actual = beam_rms_norm(x, strided, 1e-6)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("next_", [False, True])
+@torch.inference_mode()
+def test_norm_residual_norm_accepts_strided_weights(dtype, next_):
+    """Post-norm and next-norm weights may be non-contiguous views."""
+    from vllm.models.beam import beam_norm_residual_norm
+
+    torch.manual_seed(42)
+    shape = (33, 513)
+    x = torch.randn(shape, device="cuda", dtype=dtype)
+    residual = torch.randn_like(x)
+    post_weight = torch.randn(shape[-1], device="cuda", dtype=dtype)
+    next_weight = (
+        torch.randn(shape[-1], device="cuda", dtype=dtype) if next_ else None
+    )
+    post_padded = torch.randn(2 * shape[-1], device="cuda", dtype=dtype)
+    post_padded[::2] = post_weight
+    post_strided = post_padded[::2]
+    next_strided = None
+    if next_weight is not None:
+        next_padded = torch.randn(2 * shape[-1], device="cuda", dtype=dtype)
+        next_padded[::2] = next_weight
+        next_strided = next_padded[::2]
+        assert next_strided.stride(0) == 2 and not next_strided.is_contiguous()
+    assert post_strided.stride(0) == 2 and not post_strided.is_contiguous()
+    scales = (0.125, 0.9682458365518543)
+
+    expected = beam_norm_residual_norm(
+        x,
+        residual,
+        post_weight,
+        1e-6,
+        next_weight,
+        1e-6 if next_ else None,
+        scales,
+    )
+    actual = beam_norm_residual_norm(
+        x,
+        residual,
+        post_strided,
+        1e-6,
+        next_strided,
+        1e-6 if next_ else None,
+        scales,
+    )
+    for value, reference in zip(actual, expected):
+        if reference is None:
+            assert value is None
+        else:
+            torch.testing.assert_close(value, reference, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("shape", [(0, 5120), (33, 513)])
 @pytest.mark.parametrize("next_", [False, True])

@@ -30,6 +30,7 @@ def _rms_norm_kernel(
     STRIDE_HEAD: tl.constexpr,
     EPS: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
+    STRIDE_W: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -42,7 +43,7 @@ def _rms_norm_kernel(
     mean = tl.sum(x * x, 0) / N
     y = x * tl.rsqrt(mean + EPS)
     if HAS_WEIGHT:
-        w = tl.load(W + idx, idx < N, other=0).to(tl.float32)
+        w = tl.load(W + idx * STRIDE_W, idx < N, other=0).to(tl.float32)
         y = y * w
     tl.store(Y + row * N + idx, y, idx < N)
 
@@ -67,6 +68,7 @@ def beam_rms_norm(
         x.stride(-2) if x.ndim == 3 else n,
         eps,
         weight is not None,
+        weight.stride(0) if weight is not None else 0,
         triton.next_power_of_2(n),
         num_warps=4 if n <= 1024 else 8,
         enable_fp_fusion=False,
@@ -82,6 +84,8 @@ def _boundary_math(
     NEXT_W,
     col,
     dtype: tl.constexpr,
+    POST_W_STRIDE: tl.constexpr,
+    NEXT_W_STRIDE: tl.constexpr,
     N: tl.constexpr,
     POST_EPS: tl.constexpr,
     NEXT_EPS: tl.constexpr,
@@ -96,7 +100,7 @@ def _boundary_math(
     if POST_NORM:
         x = x * tl.rsqrt(tl.sum(x * x, 0) / N + POST_EPS)
         if POST_WEIGHT:
-            w = tl.load(POST_W + col, col < N, other=0).to(tl.float32)
+            w = tl.load(POST_W + col * POST_W_STRIDE, col < N, other=0).to(tl.float32)
             x = x * w
         x = x.to(dtype).to(tl.float32)
     if SCALED:
@@ -107,7 +111,7 @@ def _boundary_math(
         h_fp32 = tl.where(col < N, h.to(tl.float32), 0)
         y = h_fp32 * tl.rsqrt(tl.sum(h_fp32 * h_fp32, 0) / N + NEXT_EPS)
         if NEXT_WEIGHT:
-            w = tl.load(NEXT_W + col, col < N, other=0).to(tl.float32)
+            w = tl.load(NEXT_W + col * NEXT_W_STRIDE, col < N, other=0).to(tl.float32)
             y = y * w
     else:
         y = h
@@ -125,6 +129,8 @@ def _norm_residual_norm_kernel(
     N: tl.constexpr,
     X_STRIDE: tl.constexpr,
     R_STRIDE: tl.constexpr,
+    POST_W_STRIDE: tl.constexpr,
+    NEXT_W_STRIDE: tl.constexpr,
     POST_EPS: tl.constexpr,
     NEXT_EPS: tl.constexpr,
     X_SCALE,
@@ -148,6 +154,8 @@ def _norm_residual_norm_kernel(
         NEXT_W,
         col,
         dtype,
+        POST_W_STRIDE,
+        NEXT_W_STRIDE,
         N,
         POST_EPS,
         NEXT_EPS,
@@ -190,6 +198,8 @@ def beam_norm_residual_norm(
             n,
             x.stride(0),
             residual.stride(0),
+            post_weight.stride(0) if post_weight is not None else 0,
+            next_weight.stride(0) if next_weight is not None else 0,
             post_eps or 0.0,
             next_eps or 0.0,
             *(scales if scales is not None else (1.0, 1.0)),
