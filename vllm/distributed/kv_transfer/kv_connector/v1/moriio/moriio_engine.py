@@ -643,10 +643,15 @@ class MoRIIOWriter:
                 and self.worker.layer_to_spec[task.layer_name].dcp_sharded
             )
             skip = request_info.num_skip_blocks
+            if not isinstance(skip, int):
+                skip = skip[group]
             # A consumer block of a DCP-sharded layer holds dcp_size producer blocks.
             local_skip = skip * dcp_size if dcp_write else skip
             local_blocks = task.local_block_ids[group][local_skip:]
             remote_blocks = request_info.block_ids[group][skip:]
+            if not dcp_write:
+                # A range load can end before P's last block.
+                local_blocks = local_blocks[: len(remote_blocks)]
             if self.worker._has_mamba:
                 # D can reserve a tail block for the token recomputed locally.
                 remote_blocks = remote_blocks[: len(local_blocks)]
@@ -995,6 +1000,10 @@ class MoRIIOWrapper:
         dp_rank: Data parallel rank
 
     """
+
+    # prefill_admission="after_decode_alloc": transfers the decode allocated or
+    # released since the worker last reported them. None otherwise.
+    new_allocated_transfer_ids: list[TransferId] | None = None
 
     def __init__(
         self,
@@ -1383,9 +1392,13 @@ class MoRIIOWrapper:
                     if isinstance(block_notify_list[0], int)
                     else block_notify_list
                 ),
-                num_skip_blocks=int(data.get("num_skip_blocks", 0)),
+                num_skip_blocks=data.get(
+                    "num_skip_blocks_per_group", data.get("num_skip_blocks", 0)
+                ),
                 decode_dp_rank=decode_dp_rank,
             )
+            if self.new_allocated_transfer_ids is not None:
+                self.new_allocated_transfer_ids.append(transfer_id)
 
     def _handle_write_done_message(self, data: dict):
         assert get_role() != ROLE.PRODUCER, (
@@ -1435,6 +1448,12 @@ class MoRIIOWrapper:
             self.done_req_ids.append(MoRIIOTransferAck(transfer_id, consumer_tp_size))
             self.done_remote_allocate_req_dict.pop(transfer_id, None)
             self._mark_transfer_terminal_locked(transfer_id)
+            # The decode will never allocate this transfer (it aborted the
+            # request or needs nothing from the prefill): release any prefill
+            # held for the allocation. The transfer is terminal, so its KV is
+            # not written.
+            if self.new_allocated_transfer_ids is not None:
+                self.new_allocated_transfer_ids.append(transfer_id)
 
     def fail_unallocated_write(self, transfer_id: TransferId) -> bool:
         """Mark a WRITE transfer terminal and release its source blocks if
