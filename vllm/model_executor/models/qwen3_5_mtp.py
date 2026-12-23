@@ -11,7 +11,6 @@ from transformers import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
-from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import ColumnParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -48,8 +47,6 @@ from .utils import (
     maybe_fuse_shared_experts,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)
 
 
 @support_torch_compile(

@@ -5,7 +5,9 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.tiering.base import SecondaryTierManager
+from vllm.v1.kv_offload.base import Locality
+from vllm.v1.kv_offload.factory import resolve_enable_kv_events
+from vllm.v1.kv_offload.tiering.base import ParentContext, SecondaryTierManager
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.backpressure import BackpressureDetector
@@ -62,7 +64,7 @@ class SecondaryTierFactory:
     def create_secondary_tier(
         cls,
         tier_config: dict,
-        primary_kv_view: memoryview,
+        parent_ctx: ParentContext,
         offloading_spec: "OffloadingSpec",
     ) -> SecondaryTierManager:
         tier_cls = cls.get_tier_class(tier_config)
@@ -70,6 +72,14 @@ class SecondaryTierFactory:
         tier_type = config.pop("type")
         config.pop("module_path", None)
         locality = config.get("locality")
+        if locality is not None:
+            locality = config["locality"] = Locality(locality)
+        if "enable_kv_events" in config:
+            config["enable_kv_events"] = resolve_enable_kv_events(
+                offloading_spec.kv_events_config,
+                bool(config["enable_kv_events"]),
+                f"secondary tier '{tier_type}'",
+            )
         bp_config = config.pop("backpressure", None)
         bp_detector = None
         if bp_config is not None:
@@ -90,7 +100,7 @@ class SecondaryTierFactory:
             bp_detector = detector_cls(policy=policy, **bp_config)
         return tier_cls(
             offloading_spec=offloading_spec,
-            primary_kv_view=primary_kv_view,
+            parent_ctx=parent_ctx,
             tier_type=tier_type,
             backpressure_detector=bp_detector,
             **config,

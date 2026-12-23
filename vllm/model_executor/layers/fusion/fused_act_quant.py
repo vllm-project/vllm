@@ -21,6 +21,7 @@ import torch
 
 from vllm.model_executor.layers.activation import (
     GELU,
+    GeluAndMul,
     ReLUSquaredActivation,
     SiluAndMul,
 )
@@ -39,6 +40,7 @@ from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kFp8Dynamic128Sym,
+    kFp8DynamicTokenSym,
     kFp8StaticTensorSym,
     kNvfp4Dynamic,
 )
@@ -81,7 +83,10 @@ def _silu_and_mul_fp8_dynamic_block(
     num_groups = d // group_size
 
     result = torch.empty((num_tokens, d), dtype=FP8_DTYPE, device=x.device)
-    scales = torch.empty((num_tokens, num_groups), dtype=torch.float32, device=x.device)
+    # Column-major scales, the layout the CUTLASS block-FP8 consumer reads.
+    scales = torch.empty(
+        (num_groups, num_tokens), dtype=torch.float32, device=x.device
+    ).t()
 
     torch.ops._C.silu_and_mul_per_block_quant(
         out=result,
@@ -89,7 +94,7 @@ def _silu_and_mul_fp8_dynamic_block(
         scales=scales,
         group_size=group_size,
         scale_ub=None,
-        is_scale_transposed=False,
+        is_scale_transposed=True,
     )
 
     return QuantizedActivation(
@@ -243,6 +248,37 @@ if current_platform.is_cuda() and current_platform.has_device_capability(90):
     _FUSED_ACT_QUANT[_RELU2_STATIC_FP8_KEY] = relu_squared_static_fp8_quant
     _FUSED_ACT_QUANT_SUPPORT[_RELU2_STATIC_FP8_KEY] = (
         _relu_squared_static_fp8_quant_supported
+    )
+
+
+def _gelu_tanh_mul_fp8_per_token_supported(
+    act_fn: torch.nn.Module,
+    x: torch.Tensor,
+    linear: LinearBase,
+) -> bool:
+    d = x.shape[-1] // 2
+    return (
+        getattr(act_fn, "approximate", None) == "tanh"
+        and getattr(act_fn._forward_method, "__func__", None)
+        is type(act_fn).forward_hip
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and x.shape[-1] == 2 * d
+        and d % 16 == 0
+        and 0 < d <= 16384
+    )
+
+
+if current_platform.is_rocm():
+    from vllm.model_executor.layers.fusion.gelu_tanh_mul_fp8_quant import (
+        gelu_tanh_mul_fp8_per_token_quant,
+    )
+
+    _GELU_TOKEN_FP8_KEY = (GeluAndMul, kFp8DynamicTokenSym)
+    _FUSED_ACT_QUANT[_GELU_TOKEN_FP8_KEY] = gelu_tanh_mul_fp8_per_token_quant
+    _FUSED_ACT_QUANT_SUPPORT[_GELU_TOKEN_FP8_KEY] = (
+        _gelu_tanh_mul_fp8_per_token_supported
     )
 
 # Add CUDA-specific entries for dynamic block quantization

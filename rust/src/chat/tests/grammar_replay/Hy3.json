@@ -9,15 +9,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think:opensource>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
             },
             {
               "type": "triggered_tags",
@@ -33,52 +38,37 @@
                     "tags": [
                       {
                         "type": "tag",
-                        "begin": "<tool_call:opensource>get_weather<tool_sep:opensource>\n",
+                        "begin": "<tool_call:opensource>get_weather<tool_sep:opensource>",
                         "content": {
                           "type": "sequence",
                           "elements": [
                             {
+                              "type": "const_string",
+                              "value": "\n"
+                            },
+                            {
                               "type": "sequence",
                               "elements": [
                                 {
-                                  "type": "const_string",
-                                  "value": "<arg_key:opensource>"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "location"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "</arg_key:opensource>"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "\n"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "<arg_value:opensource>"
-                                },
-                                {
-                                  "type": "any_text",
-                                  "excludes": [
-                                    "<tool_calls:opensource>",
-                                    "</tool_calls:opensource>",
-                                    "<tool_call:opensource>",
-                                    "</tool_call:opensource>",
-                                    "<tool_sep:opensource>",
-                                    "<arg_key:opensource>",
-                                    "</arg_key:opensource>",
-                                    "<arg_value:opensource>",
-                                    "</arg_value:opensource>"
-                                  ],
-                                  "max_tokens": null,
-                                  "max_chars": null
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "</arg_value:opensource>"
+                                  "type": "tag",
+                                  "begin": "<arg_key:opensource>location</arg_key:opensource>\n<arg_value:opensource>",
+                                  "content": {
+                                    "type": "any_text",
+                                    "excludes": [
+                                      "<tool_calls:opensource>",
+                                      "</tool_calls:opensource>",
+                                      "<tool_call:opensource>",
+                                      "</tool_call:opensource>",
+                                      "<tool_sep:opensource>",
+                                      "<arg_key:opensource>",
+                                      "</arg_key:opensource>",
+                                      "<arg_value:opensource>",
+                                      "</arg_value:opensource>"
+                                    ],
+                                    "max_tokens": null,
+                                    "max_chars": null
+                                  },
+                                  "end": "</arg_value:opensource>"
                                 },
                                 {
                                   "type": "const_string",
@@ -92,52 +82,41 @@
                       },
                       {
                         "type": "tag",
-                        "begin": "<tool_call:opensource>add<tool_sep:opensource>\n",
+                        "begin": "<tool_call:opensource>add<tool_sep:opensource>",
                         "content": {
                           "type": "sequence",
                           "elements": [
                             {
+                              "type": "const_string",
+                              "value": "\n"
+                            },
+                            {
                               "type": "sequence",
                               "elements": [
                                 {
-                                  "type": "const_string",
-                                  "value": "<arg_key:opensource>"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "y"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "</arg_key:opensource>"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "\n"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "<arg_value:opensource>"
-                                },
-                                {
-                                  "type": "any_text",
-                                  "excludes": [
-                                    "<tool_calls:opensource>",
-                                    "</tool_calls:opensource>",
-                                    "<tool_call:opensource>",
-                                    "</tool_call:opensource>",
-                                    "<tool_sep:opensource>",
-                                    "<arg_key:opensource>",
-                                    "</arg_key:opensource>",
-                                    "<arg_value:opensource>",
-                                    "</arg_value:opensource>"
-                                  ],
-                                  "max_tokens": null,
-                                  "max_chars": null
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "</arg_value:opensource>"
+                                  "type": "tag",
+                                  "begin": "<arg_key:opensource>y</arg_key:opensource>\n<arg_value:opensource>",
+                                  "content": {
+                                    "type": "json_schema",
+                                    "json_schema": {
+                                      "type": "number"
+                                    },
+                                    "style": "json",
+                                    "any_order": false,
+                                    "max_whitespace_cnt": null,
+                                    "excludes": [
+                                      "<tool_calls:opensource>",
+                                      "</tool_calls:opensource>",
+                                      "<tool_call:opensource>",
+                                      "</tool_call:opensource>",
+                                      "<tool_sep:opensource>",
+                                      "<arg_key:opensource>",
+                                      "</arg_key:opensource>",
+                                      "<arg_value:opensource>",
+                                      "</arg_value:opensource>"
+                                    ]
+                                  },
+                                  "end": "</arg_value:opensource>"
                                 },
                                 {
                                   "type": "const_string",
@@ -149,44 +128,29 @@
                               "type": "sequence",
                               "elements": [
                                 {
-                                  "type": "const_string",
-                                  "value": "<arg_key:opensource>"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "x"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "</arg_key:opensource>"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "\n"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "<arg_value:opensource>"
-                                },
-                                {
-                                  "type": "any_text",
-                                  "excludes": [
-                                    "<tool_calls:opensource>",
-                                    "</tool_calls:opensource>",
-                                    "<tool_call:opensource>",
-                                    "</tool_call:opensource>",
-                                    "<tool_sep:opensource>",
-                                    "<arg_key:opensource>",
-                                    "</arg_key:opensource>",
-                                    "<arg_value:opensource>",
-                                    "</arg_value:opensource>"
-                                  ],
-                                  "max_tokens": null,
-                                  "max_chars": null
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "</arg_value:opensource>"
+                                  "type": "tag",
+                                  "begin": "<arg_key:opensource>x</arg_key:opensource>\n<arg_value:opensource>",
+                                  "content": {
+                                    "type": "json_schema",
+                                    "json_schema": {
+                                      "type": "number"
+                                    },
+                                    "style": "json",
+                                    "any_order": false,
+                                    "max_whitespace_cnt": null,
+                                    "excludes": [
+                                      "<tool_calls:opensource>",
+                                      "</tool_calls:opensource>",
+                                      "<tool_call:opensource>",
+                                      "</tool_call:opensource>",
+                                      "<tool_sep:opensource>",
+                                      "<arg_key:opensource>",
+                                      "</arg_key:opensource>",
+                                      "<arg_value:opensource>",
+                                      "</arg_value:opensource>"
+                                    ]
+                                  },
+                                  "end": "</arg_value:opensource>"
                                 },
                                 {
                                   "type": "const_string",
@@ -198,44 +162,32 @@
                               "type": "sequence",
                               "elements": [
                                 {
-                                  "type": "const_string",
-                                  "value": "<arg_key:opensource>"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "items"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "</arg_key:opensource>"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "\n"
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "<arg_value:opensource>"
-                                },
-                                {
-                                  "type": "any_text",
-                                  "excludes": [
-                                    "<tool_calls:opensource>",
-                                    "</tool_calls:opensource>",
-                                    "<tool_call:opensource>",
-                                    "</tool_call:opensource>",
-                                    "<tool_sep:opensource>",
-                                    "<arg_key:opensource>",
-                                    "</arg_key:opensource>",
-                                    "<arg_value:opensource>",
-                                    "</arg_value:opensource>"
-                                  ],
-                                  "max_tokens": null,
-                                  "max_chars": null
-                                },
-                                {
-                                  "type": "const_string",
-                                  "value": "</arg_value:opensource>"
+                                  "type": "tag",
+                                  "begin": "<arg_key:opensource>items</arg_key:opensource>\n<arg_value:opensource>",
+                                  "content": {
+                                    "type": "json_schema",
+                                    "json_schema": {
+                                      "type": "array",
+                                      "items": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "style": "json",
+                                    "any_order": false,
+                                    "max_whitespace_cnt": null,
+                                    "excludes": [
+                                      "<tool_calls:opensource>",
+                                      "</tool_calls:opensource>",
+                                      "<tool_call:opensource>",
+                                      "</tool_call:opensource>",
+                                      "<tool_sep:opensource>",
+                                      "<arg_key:opensource>",
+                                      "</arg_key:opensource>",
+                                      "<arg_value:opensource>",
+                                      "</arg_value:opensource>"
+                                    ]
+                                  },
+                                  "end": "</arg_value:opensource>"
                                 },
                                 {
                                   "type": "const_string",
@@ -256,7 +208,7 @@
                 }
               ],
               "at_least_one": false,
-              "stop_after_first": false,
+              "stop_after_first": true,
               "excludes": []
             }
           ]
@@ -276,15 +228,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think:opensource>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
             },
             {
               "type": "sequence",
@@ -298,52 +255,37 @@
                   "tags": [
                     {
                       "type": "tag",
-                      "begin": "<tool_call:opensource>get_weather<tool_sep:opensource>\n",
+                      "begin": "<tool_call:opensource>get_weather<tool_sep:opensource>",
                       "content": {
                         "type": "sequence",
                         "elements": [
                           {
+                            "type": "const_string",
+                            "value": "\n"
+                          },
+                          {
                             "type": "sequence",
                             "elements": [
                               {
-                                "type": "const_string",
-                                "value": "<arg_key:opensource>"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "location"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "</arg_key:opensource>"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "\n"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "<arg_value:opensource>"
-                              },
-                              {
-                                "type": "any_text",
-                                "excludes": [
-                                  "<tool_calls:opensource>",
-                                  "</tool_calls:opensource>",
-                                  "<tool_call:opensource>",
-                                  "</tool_call:opensource>",
-                                  "<tool_sep:opensource>",
-                                  "<arg_key:opensource>",
-                                  "</arg_key:opensource>",
-                                  "<arg_value:opensource>",
-                                  "</arg_value:opensource>"
-                                ],
-                                "max_tokens": null,
-                                "max_chars": null
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "</arg_value:opensource>"
+                                "type": "tag",
+                                "begin": "<arg_key:opensource>location</arg_key:opensource>\n<arg_value:opensource>",
+                                "content": {
+                                  "type": "any_text",
+                                  "excludes": [
+                                    "<tool_calls:opensource>",
+                                    "</tool_calls:opensource>",
+                                    "<tool_call:opensource>",
+                                    "</tool_call:opensource>",
+                                    "<tool_sep:opensource>",
+                                    "<arg_key:opensource>",
+                                    "</arg_key:opensource>",
+                                    "<arg_value:opensource>",
+                                    "</arg_value:opensource>"
+                                  ],
+                                  "max_tokens": null,
+                                  "max_chars": null
+                                },
+                                "end": "</arg_value:opensource>"
                               },
                               {
                                 "type": "const_string",
@@ -357,52 +299,41 @@
                     },
                     {
                       "type": "tag",
-                      "begin": "<tool_call:opensource>add<tool_sep:opensource>\n",
+                      "begin": "<tool_call:opensource>add<tool_sep:opensource>",
                       "content": {
                         "type": "sequence",
                         "elements": [
                           {
+                            "type": "const_string",
+                            "value": "\n"
+                          },
+                          {
                             "type": "sequence",
                             "elements": [
                               {
-                                "type": "const_string",
-                                "value": "<arg_key:opensource>"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "y"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "</arg_key:opensource>"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "\n"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "<arg_value:opensource>"
-                              },
-                              {
-                                "type": "any_text",
-                                "excludes": [
-                                  "<tool_calls:opensource>",
-                                  "</tool_calls:opensource>",
-                                  "<tool_call:opensource>",
-                                  "</tool_call:opensource>",
-                                  "<tool_sep:opensource>",
-                                  "<arg_key:opensource>",
-                                  "</arg_key:opensource>",
-                                  "<arg_value:opensource>",
-                                  "</arg_value:opensource>"
-                                ],
-                                "max_tokens": null,
-                                "max_chars": null
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "</arg_value:opensource>"
+                                "type": "tag",
+                                "begin": "<arg_key:opensource>y</arg_key:opensource>\n<arg_value:opensource>",
+                                "content": {
+                                  "type": "json_schema",
+                                  "json_schema": {
+                                    "type": "number"
+                                  },
+                                  "style": "json",
+                                  "any_order": false,
+                                  "max_whitespace_cnt": null,
+                                  "excludes": [
+                                    "<tool_calls:opensource>",
+                                    "</tool_calls:opensource>",
+                                    "<tool_call:opensource>",
+                                    "</tool_call:opensource>",
+                                    "<tool_sep:opensource>",
+                                    "<arg_key:opensource>",
+                                    "</arg_key:opensource>",
+                                    "<arg_value:opensource>",
+                                    "</arg_value:opensource>"
+                                  ]
+                                },
+                                "end": "</arg_value:opensource>"
                               },
                               {
                                 "type": "const_string",
@@ -414,44 +345,29 @@
                             "type": "sequence",
                             "elements": [
                               {
-                                "type": "const_string",
-                                "value": "<arg_key:opensource>"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "x"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "</arg_key:opensource>"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "\n"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "<arg_value:opensource>"
-                              },
-                              {
-                                "type": "any_text",
-                                "excludes": [
-                                  "<tool_calls:opensource>",
-                                  "</tool_calls:opensource>",
-                                  "<tool_call:opensource>",
-                                  "</tool_call:opensource>",
-                                  "<tool_sep:opensource>",
-                                  "<arg_key:opensource>",
-                                  "</arg_key:opensource>",
-                                  "<arg_value:opensource>",
-                                  "</arg_value:opensource>"
-                                ],
-                                "max_tokens": null,
-                                "max_chars": null
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "</arg_value:opensource>"
+                                "type": "tag",
+                                "begin": "<arg_key:opensource>x</arg_key:opensource>\n<arg_value:opensource>",
+                                "content": {
+                                  "type": "json_schema",
+                                  "json_schema": {
+                                    "type": "number"
+                                  },
+                                  "style": "json",
+                                  "any_order": false,
+                                  "max_whitespace_cnt": null,
+                                  "excludes": [
+                                    "<tool_calls:opensource>",
+                                    "</tool_calls:opensource>",
+                                    "<tool_call:opensource>",
+                                    "</tool_call:opensource>",
+                                    "<tool_sep:opensource>",
+                                    "<arg_key:opensource>",
+                                    "</arg_key:opensource>",
+                                    "<arg_value:opensource>",
+                                    "</arg_value:opensource>"
+                                  ]
+                                },
+                                "end": "</arg_value:opensource>"
                               },
                               {
                                 "type": "const_string",
@@ -463,44 +379,32 @@
                             "type": "sequence",
                             "elements": [
                               {
-                                "type": "const_string",
-                                "value": "<arg_key:opensource>"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "items"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "</arg_key:opensource>"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "\n"
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "<arg_value:opensource>"
-                              },
-                              {
-                                "type": "any_text",
-                                "excludes": [
-                                  "<tool_calls:opensource>",
-                                  "</tool_calls:opensource>",
-                                  "<tool_call:opensource>",
-                                  "</tool_call:opensource>",
-                                  "<tool_sep:opensource>",
-                                  "<arg_key:opensource>",
-                                  "</arg_key:opensource>",
-                                  "<arg_value:opensource>",
-                                  "</arg_value:opensource>"
-                                ],
-                                "max_tokens": null,
-                                "max_chars": null
-                              },
-                              {
-                                "type": "const_string",
-                                "value": "</arg_value:opensource>"
+                                "type": "tag",
+                                "begin": "<arg_key:opensource>items</arg_key:opensource>\n<arg_value:opensource>",
+                                "content": {
+                                  "type": "json_schema",
+                                  "json_schema": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "style": "json",
+                                  "any_order": false,
+                                  "max_whitespace_cnt": null,
+                                  "excludes": [
+                                    "<tool_calls:opensource>",
+                                    "</tool_calls:opensource>",
+                                    "<tool_call:opensource>",
+                                    "</tool_call:opensource>",
+                                    "<tool_sep:opensource>",
+                                    "<arg_key:opensource>",
+                                    "</arg_key:opensource>",
+                                    "<arg_value:opensource>",
+                                    "</arg_value:opensource>"
+                                  ]
+                                },
+                                "end": "</arg_value:opensource>"
                               },
                               {
                                 "type": "const_string",
@@ -540,15 +444,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think:opensource>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
             },
             {
               "type": "sequence",
@@ -558,63 +467,56 @@
                   "value": "<tool_calls:opensource>\n"
                 },
                 {
-                  "type": "tag",
-                  "begin": "<tool_call:opensource>get_weather<tool_sep:opensource>\n",
-                  "content": {
-                    "type": "sequence",
-                    "elements": [
-                      {
+                  "type": "tags_with_separator",
+                  "tags": [
+                    {
+                      "type": "tag",
+                      "begin": "<tool_call:opensource>get_weather<tool_sep:opensource>",
+                      "content": {
                         "type": "sequence",
                         "elements": [
                           {
                             "type": "const_string",
-                            "value": "<arg_key:opensource>"
-                          },
-                          {
-                            "type": "const_string",
-                            "value": "location"
-                          },
-                          {
-                            "type": "const_string",
-                            "value": "</arg_key:opensource>"
-                          },
-                          {
-                            "type": "const_string",
                             "value": "\n"
                           },
                           {
-                            "type": "const_string",
-                            "value": "<arg_value:opensource>"
-                          },
-                          {
-                            "type": "any_text",
-                            "excludes": [
-                              "<tool_calls:opensource>",
-                              "</tool_calls:opensource>",
-                              "<tool_call:opensource>",
-                              "</tool_call:opensource>",
-                              "<tool_sep:opensource>",
-                              "<arg_key:opensource>",
-                              "</arg_key:opensource>",
-                              "<arg_value:opensource>",
-                              "</arg_value:opensource>"
-                            ],
-                            "max_tokens": null,
-                            "max_chars": null
-                          },
-                          {
-                            "type": "const_string",
-                            "value": "</arg_value:opensource>"
-                          },
-                          {
-                            "type": "const_string",
-                            "value": "\n"
+                            "type": "sequence",
+                            "elements": [
+                              {
+                                "type": "tag",
+                                "begin": "<arg_key:opensource>location</arg_key:opensource>\n<arg_value:opensource>",
+                                "content": {
+                                  "type": "any_text",
+                                  "excludes": [
+                                    "<tool_calls:opensource>",
+                                    "</tool_calls:opensource>",
+                                    "<tool_call:opensource>",
+                                    "</tool_call:opensource>",
+                                    "<tool_sep:opensource>",
+                                    "<arg_key:opensource>",
+                                    "</arg_key:opensource>",
+                                    "<arg_value:opensource>",
+                                    "</arg_value:opensource>"
+                                  ],
+                                  "max_tokens": null,
+                                  "max_chars": null
+                                },
+                                "end": "</arg_value:opensource>"
+                              },
+                              {
+                                "type": "const_string",
+                                "value": "\n"
+                              }
+                            ]
                           }
                         ]
-                      }
-                    ]
-                  },
-                  "end": "</tool_call:opensource>"
+                      },
+                      "end": "</tool_call:opensource>"
+                    }
+                  ],
+                  "separator": "\n",
+                  "at_least_one": true,
+                  "stop_after_first": true
                 },
                 {
                   "type": "const_string",
@@ -639,15 +541,20 @@
           "type": "sequence",
           "elements": [
             {
-              "type": "tag",
-              "begin": "",
-              "content": {
-                "type": "any_text",
-                "excludes": [],
-                "max_tokens": null,
-                "max_chars": null
-              },
-              "end": "</think:opensource>"
+              "type": "sequence",
+              "elements": [
+                {
+                  "type": "any_tokens",
+                  "exclude_tokens": [
+                    "</think:opensource>"
+                  ],
+                  "max_tokens": null
+                },
+                {
+                  "type": "token",
+                  "token": "</think:opensource>"
+                }
+              ]
             },
             {
               "type": "or",
@@ -664,52 +571,37 @@
                       "tags": [
                         {
                           "type": "tag",
-                          "begin": "<tool_call:opensource>get_weather<tool_sep:opensource>\n",
+                          "begin": "<tool_call:opensource>get_weather<tool_sep:opensource>",
                           "content": {
                             "type": "sequence",
                             "elements": [
                               {
+                                "type": "const_string",
+                                "value": "\n"
+                              },
+                              {
                                 "type": "sequence",
                                 "elements": [
                                   {
-                                    "type": "const_string",
-                                    "value": "<arg_key:opensource>"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "location"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "</arg_key:opensource>"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "\n"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "<arg_value:opensource>"
-                                  },
-                                  {
-                                    "type": "any_text",
-                                    "excludes": [
-                                      "<tool_calls:opensource>",
-                                      "</tool_calls:opensource>",
-                                      "<tool_call:opensource>",
-                                      "</tool_call:opensource>",
-                                      "<tool_sep:opensource>",
-                                      "<arg_key:opensource>",
-                                      "</arg_key:opensource>",
-                                      "<arg_value:opensource>",
-                                      "</arg_value:opensource>"
-                                    ],
-                                    "max_tokens": null,
-                                    "max_chars": null
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "</arg_value:opensource>"
+                                    "type": "tag",
+                                    "begin": "<arg_key:opensource>location</arg_key:opensource>\n<arg_value:opensource>",
+                                    "content": {
+                                      "type": "any_text",
+                                      "excludes": [
+                                        "<tool_calls:opensource>",
+                                        "</tool_calls:opensource>",
+                                        "<tool_call:opensource>",
+                                        "</tool_call:opensource>",
+                                        "<tool_sep:opensource>",
+                                        "<arg_key:opensource>",
+                                        "</arg_key:opensource>",
+                                        "<arg_value:opensource>",
+                                        "</arg_value:opensource>"
+                                      ],
+                                      "max_tokens": null,
+                                      "max_chars": null
+                                    },
+                                    "end": "</arg_value:opensource>"
                                   },
                                   {
                                     "type": "const_string",
@@ -723,52 +615,41 @@
                         },
                         {
                           "type": "tag",
-                          "begin": "<tool_call:opensource>add<tool_sep:opensource>\n",
+                          "begin": "<tool_call:opensource>add<tool_sep:opensource>",
                           "content": {
                             "type": "sequence",
                             "elements": [
                               {
+                                "type": "const_string",
+                                "value": "\n"
+                              },
+                              {
                                 "type": "sequence",
                                 "elements": [
                                   {
-                                    "type": "const_string",
-                                    "value": "<arg_key:opensource>"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "y"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "</arg_key:opensource>"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "\n"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "<arg_value:opensource>"
-                                  },
-                                  {
-                                    "type": "any_text",
-                                    "excludes": [
-                                      "<tool_calls:opensource>",
-                                      "</tool_calls:opensource>",
-                                      "<tool_call:opensource>",
-                                      "</tool_call:opensource>",
-                                      "<tool_sep:opensource>",
-                                      "<arg_key:opensource>",
-                                      "</arg_key:opensource>",
-                                      "<arg_value:opensource>",
-                                      "</arg_value:opensource>"
-                                    ],
-                                    "max_tokens": null,
-                                    "max_chars": null
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "</arg_value:opensource>"
+                                    "type": "tag",
+                                    "begin": "<arg_key:opensource>y</arg_key:opensource>\n<arg_value:opensource>",
+                                    "content": {
+                                      "type": "json_schema",
+                                      "json_schema": {
+                                        "type": "number"
+                                      },
+                                      "style": "json",
+                                      "any_order": false,
+                                      "max_whitespace_cnt": null,
+                                      "excludes": [
+                                        "<tool_calls:opensource>",
+                                        "</tool_calls:opensource>",
+                                        "<tool_call:opensource>",
+                                        "</tool_call:opensource>",
+                                        "<tool_sep:opensource>",
+                                        "<arg_key:opensource>",
+                                        "</arg_key:opensource>",
+                                        "<arg_value:opensource>",
+                                        "</arg_value:opensource>"
+                                      ]
+                                    },
+                                    "end": "</arg_value:opensource>"
                                   },
                                   {
                                     "type": "const_string",
@@ -780,44 +661,29 @@
                                 "type": "sequence",
                                 "elements": [
                                   {
-                                    "type": "const_string",
-                                    "value": "<arg_key:opensource>"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "x"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "</arg_key:opensource>"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "\n"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "<arg_value:opensource>"
-                                  },
-                                  {
-                                    "type": "any_text",
-                                    "excludes": [
-                                      "<tool_calls:opensource>",
-                                      "</tool_calls:opensource>",
-                                      "<tool_call:opensource>",
-                                      "</tool_call:opensource>",
-                                      "<tool_sep:opensource>",
-                                      "<arg_key:opensource>",
-                                      "</arg_key:opensource>",
-                                      "<arg_value:opensource>",
-                                      "</arg_value:opensource>"
-                                    ],
-                                    "max_tokens": null,
-                                    "max_chars": null
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "</arg_value:opensource>"
+                                    "type": "tag",
+                                    "begin": "<arg_key:opensource>x</arg_key:opensource>\n<arg_value:opensource>",
+                                    "content": {
+                                      "type": "json_schema",
+                                      "json_schema": {
+                                        "type": "number"
+                                      },
+                                      "style": "json",
+                                      "any_order": false,
+                                      "max_whitespace_cnt": null,
+                                      "excludes": [
+                                        "<tool_calls:opensource>",
+                                        "</tool_calls:opensource>",
+                                        "<tool_call:opensource>",
+                                        "</tool_call:opensource>",
+                                        "<tool_sep:opensource>",
+                                        "<arg_key:opensource>",
+                                        "</arg_key:opensource>",
+                                        "<arg_value:opensource>",
+                                        "</arg_value:opensource>"
+                                      ]
+                                    },
+                                    "end": "</arg_value:opensource>"
                                   },
                                   {
                                     "type": "const_string",
@@ -829,44 +695,32 @@
                                 "type": "sequence",
                                 "elements": [
                                   {
-                                    "type": "const_string",
-                                    "value": "<arg_key:opensource>"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "items"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "</arg_key:opensource>"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "\n"
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "<arg_value:opensource>"
-                                  },
-                                  {
-                                    "type": "any_text",
-                                    "excludes": [
-                                      "<tool_calls:opensource>",
-                                      "</tool_calls:opensource>",
-                                      "<tool_call:opensource>",
-                                      "</tool_call:opensource>",
-                                      "<tool_sep:opensource>",
-                                      "<arg_key:opensource>",
-                                      "</arg_key:opensource>",
-                                      "<arg_value:opensource>",
-                                      "</arg_value:opensource>"
-                                    ],
-                                    "max_tokens": null,
-                                    "max_chars": null
-                                  },
-                                  {
-                                    "type": "const_string",
-                                    "value": "</arg_value:opensource>"
+                                    "type": "tag",
+                                    "begin": "<arg_key:opensource>items</arg_key:opensource>\n<arg_value:opensource>",
+                                    "content": {
+                                      "type": "json_schema",
+                                      "json_schema": {
+                                        "type": "array",
+                                        "items": {
+                                          "type": "string"
+                                        }
+                                      },
+                                      "style": "json",
+                                      "any_order": false,
+                                      "max_whitespace_cnt": null,
+                                      "excludes": [
+                                        "<tool_calls:opensource>",
+                                        "</tool_calls:opensource>",
+                                        "<tool_call:opensource>",
+                                        "</tool_call:opensource>",
+                                        "<tool_sep:opensource>",
+                                        "<arg_key:opensource>",
+                                        "</arg_key:opensource>",
+                                        "<arg_value:opensource>",
+                                        "</arg_value:opensource>"
+                                      ]
+                                    },
+                                    "end": "</arg_value:opensource>"
                                   },
                                   {
                                     "type": "const_string",

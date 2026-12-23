@@ -14,6 +14,7 @@ import torch
 
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
 from vllm.distributed.ec_transfer.ec_connector.mooncake.metadata import (
+    ECMooncakeConnectorMetadata,
     ECMooncakeWorkerMetadata,
 )
 from vllm.distributed.ec_transfer.ec_connector.mooncake_store_embedding import (
@@ -108,9 +109,11 @@ def test_embedding_ssd_setup_is_local_to_ec(monkeypatch, mode, offload):
 
     native = NativeStore()
     binding = ModuleType("mooncake.store")
-    binding.MooncakeDistributedStore = lambda: native
-    binding.ReplicateConfig = ReplicateConfig
-    binding.ObjectDataType = ObjectDataType
+    monkeypatch.setattr(
+        binding, "MooncakeDistributedStore", lambda: native, raising=False
+    )
+    monkeypatch.setattr(binding, "ReplicateConfig", ReplicateConfig, raising=False)
+    monkeypatch.setattr(binding, "ObjectDataType", ObjectDataType, raising=False)
     monkeypatch.setitem(sys.modules, "mooncake.store", binding)
     config = MooncakeStoreConfig(
         metadata_server="metadata",
@@ -330,9 +333,12 @@ def _empty_store_step():
     )
 
 
-@pytest.mark.parametrize("disable_chunking,a_offset", [(False, 576), (True, 574)])
+@pytest.mark.parametrize(
+    "disable_chunking,a_offset,warm_cache",
+    [(False, 576, False), (True, 574, False), (False, 576, True)],
+)
 def test_core_scheduler_loads_only_this_steps_images(
-    monkeypatch, disable_chunking, a_offset
+    monkeypatch, disable_chunking, a_offset, warm_cache
 ):
     """Text-only steps do no Store I/O; an A load never reserves future B."""
     from tests.v1.core.utils import create_requests, create_scheduler
@@ -392,9 +398,19 @@ def test_core_scheduler_loads_only_this_steps_images(
     try:
         first = scheduler.schedule()
         assert first.num_scheduled_tokens[request.request_id] == a_offset
+        assert isinstance(first.ec_connector_metadata, ECMooncakeConnectorMetadata)
         assert not first.ec_connector_metadata.store_loads
         assert not native.queries
         assert not manager.num_embeds_by_hash
+
+        if warm_cache:
+            image = TensorSpec(
+                (manager.cache_size, 2), "torch.float16", 4 * manager.cache_size
+            )
+            seed = _store_request("seed", {"old": image})
+            assert manager.can_allocate(seed, 0, manager.cache_size, 0)
+            manager.allocate(seed, 0)
+            manager.free(seed)
 
         (sharer,) = create_requests(
             num_requests=1,
@@ -407,12 +423,14 @@ def test_core_scheduler_loads_only_this_steps_images(
         scheduler.add_request(sharer)
         scheduler.add_request(other)
         second = scheduler.schedule()
+        assert isinstance(second.ec_connector_metadata, ECMooncakeConnectorMetadata)
         loads = second.ec_connector_metadata.store_loads
         assert [spec.identifier for spec in loads.values()] == ["a"]
         assert request.request_id not in second.num_scheduled_tokens
         assert sharer.request_id not in second.num_scheduled_tokens
         assert second.num_scheduled_tokens[other.request_id] == 8
         assert set(manager.num_embeds_by_hash) == {"a"}
+        assert manager.num_free_slots == manager.cache_size - 4
         assert [len(query) for query in native.queries] == [1]
         scheduler.finish_requests(sharer.request_id, RequestStatus.FINISHED_ABORTED)
         scheduler.finish_requests(other.request_id, RequestStatus.FINISHED_ABORTED)
@@ -427,10 +445,12 @@ def test_core_scheduler_loads_only_this_steps_images(
         for _ in range(2):
             step = scheduler.schedule()
             assert step.num_scheduled_tokens[request.request_id] == 576
+            assert isinstance(step.ec_connector_metadata, ECMooncakeConnectorMetadata)
             assert not step.ec_connector_metadata.store_loads
             assert "b" not in manager.num_embeds_by_hash
             assert len(native.queries) == 1
         last = scheduler.schedule()
+        assert isinstance(last.ec_connector_metadata, ECMooncakeConnectorMetadata)
         assert [
             spec.identifier for spec in last.ec_connector_metadata.store_loads.values()
         ] == ["b"]
@@ -601,7 +621,9 @@ def test_scheduler_lookup_selects_get_or_local_encode(monkeypatch, outcome):
             )
         ]
         assert manager.num_free_slots == (14 if hit else 16)
-        loads = scheduler.build_connector_meta(_empty_store_step()).store_loads
+        metadata = scheduler.build_connector_meta(_empty_store_step())
+        assert isinstance(metadata, ECMooncakeConnectorMetadata)
+        loads = metadata.store_loads
         assert [spec.identifier for spec in loads.values()] == (["a"] if hit else [])
         if hit:
             for load_id, spec in loads.items():

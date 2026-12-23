@@ -19,7 +19,6 @@ def _uninitialized_comm() -> fi_ar.FlashInferAllReduce:
     comm.world_size = 2
     comm.rank = 0
     comm.max_workspace_size = 8 * MiB
-    comm.max_num_tokens = 0
     return comm
 
 
@@ -42,6 +41,7 @@ def _fake_tensor(shape, dtype) -> SimpleNamespace:
         # Mamba2 with n_groups=1 all-reduces an fp32 (num_tokens, 1) partial sum.
         ((16, 1), torch.float32, False),
         ((16, 2), torch.float32, False),
+        ((16, 0), torch.bfloat16, False),
         ((16, 1), torch.bfloat16, False),
         ((16, 4), torch.bfloat16, False),
         ((16, 4), torch.float32, True),
@@ -74,3 +74,25 @@ def test_narrow_row_does_not_allocate_a_workspace(monkeypatch):
 
     comm = _uninitialized_comm()
     assert comm.should_use_fi_ar(_fake_tensor((16, 1), torch.float32)) is False
+
+
+def test_token_bound_follows_row_width(monkeypatch):
+    # The size cutoff bounds every row width: the first width seen must not set
+    # the row limit of narrower inputs, or the workspace size they request.
+    requested_bytes = []
+
+    def get_workspace(max_token_num, hidden_dim, dtype, **_):
+        requested_bytes.append(max_token_num * hidden_dim * dtype.itemsize)
+        return SimpleNamespace(is_buffer_size_sufficient=lambda **_: True)
+
+    monkeypatch.setattr(fi_ar, "get_fi_ar_workspace", get_workspace)
+
+    comm = _uninitialized_comm()
+    for rows, hidden_dim, expected in [
+        (1024, 4096, True),
+        (4096, 1024, True),
+        (4097, 1024, False),
+    ]:
+        x = _fake_tensor((rows, hidden_dim), torch.bfloat16)
+        assert comm.should_use_fi_ar(x) is expected
+    assert set(requested_bytes) == {comm.max_workspace_size}

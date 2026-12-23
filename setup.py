@@ -1117,6 +1117,10 @@ class precompiled_wheel_utils:
                     exact_members.update(
                         {
                             "vllm/_C.abi3.so",
+                            # x86 CPU wheels ship per-ISA variants of _C;
+                            # CpuPlatform.import_kernels() selects one at runtime.
+                            "vllm/_C_AVX512.abi3.so",
+                            "vllm/_C_AVX2.abi3.so",
                             "vllm/_C_stable_libtorch.abi3.so",
                             "vllm/_moe_C_stable_libtorch.abi3.so",
                             "vllm/_flashmla_C.abi3.so",
@@ -1129,8 +1133,6 @@ class precompiled_wheel_utils:
                             "vllm/cumem_allocator.abi3.so",
                             "vllm/spinloop.abi3.so",
                             "vllm/fs_io_C.abi3.so",
-                            # ROCm-specific libraries
-                            "vllm/_rocm_C.abi3.so",
                         }
                     )
                 if extract_rust_frontend:
@@ -1567,16 +1569,9 @@ if not _is_xpu():
     ext_modules.append(CMakeExtension(name="vllm.spinloop"))
     ext_modules.append(CMakeExtension(name="vllm.fs_io_C"))
 
-if _is_hip():
-    ext_modules.append(CMakeExtension(name="vllm._rocm_C"))
-
 if _is_cuda():
     ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
-    if USE_PRECOMPILED_EXTENSIONS or (
-        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
-    ):
-        # FA3 requires CUDA 12.3 or later
-        ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C"))
+    ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C"))
     # FA4 CuteDSL - Python-only component for FA4's cute DSL support
     # Optional since this doesn't produce a .so file, just copies Python files
     ext_modules.append(
@@ -1585,26 +1580,14 @@ if _is_cuda():
     if USE_PRECOMPILED_EXTENSIONS or (
         CUDA_HOME and get_nvcc_cuda_version() >= Version("12.9")
     ):
-        # FlashMLA requires CUDA 12.9 or later
-        # Optional since this doesn't get built (produce an .so file) when
-        # not targeting a hopper system
+        # These extensions are optional on unsupported GPU architectures.
         ext_modules.append(CMakeExtension(name="vllm._flashmla_C", optional=True))
         ext_modules.append(
             CMakeExtension(name="vllm._flashmla_extension_C", optional=True)
         )
-        # DeepSelect requires CUDA 12.9 or later (SM100a/SM103a only)
-        # Optional since it won't build on unsupported architectures
         ext_modules.append(CMakeExtension(name="vllm._deepselect_C", optional=True))
-    if USE_PRECOMPILED_EXTENSIONS or (
-        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.0")
-    ):
-        ext_modules.append(CMakeExtension(name="vllm._flashkda_C", optional=True))
-    if envs.VLLM_USE_PRECOMPILED or (
-        CUDA_HOME and get_nvcc_cuda_version() >= Version("12.3")
-    ):
-        # DeepGEMM requires CUDA 12.3+ (SM90/SM100)
-        # Optional since it won't build on unsupported architectures
         ext_modules.append(CMakeExtension(name="vllm._deep_gemm_C", optional=True))
+    ext_modules.append(CMakeExtension(name="vllm._flashkda_C", optional=True))
     # fmha_sm100 is a Python/CuTe-DSL package installed into vllm.third_party.
     ext_modules.append(CMakeExtension(name="vllm.fmha_sm100", optional=True))
     # tml-fa4 is copied into an isolated vllm.third_party package.
@@ -1620,12 +1603,17 @@ if _is_cpu():
     else:
         ext_modules.append(CMakeExtension(name="vllm._C"))
 
-if _build_custom_ops():
-    if _is_hip():
-        ext_modules.append(CMakeExtension(name="vllm._C"))
-    if _is_cuda() or _is_hip():
-        ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
-        ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
+    if (
+        platform.machine() in ("aarch64",)
+        and torch.cpu.get_capabilities().get("sve", False)
+        and torch.cpu.get_capabilities().get("bf16", False)
+    ):
+        ext_modules.append(CMakeExtension(name="vllm._C_SVE256"))
+        ext_modules.append(CMakeExtension(name="vllm._C_SVE128"))
+
+if _build_custom_ops() and (_is_cuda() or _is_hip()):
+    ext_modules.append(CMakeExtension(name="vllm._C_stable_libtorch"))
+    ext_modules.append(CMakeExtension(name="vllm._moe_C_stable_libtorch"))
 
 package_data = {
     "vllm": [
@@ -1637,15 +1625,26 @@ package_data = {
         # (e.g. tarball/sdist builds), which silently drops them from
         # the wheel and forces fallback to default launch configs.
         "model_executor/layers/mamba/ops/configs/selective_state_update/*.json",
+        # The ROCm Mamba stochastic-rounding kernels link this LLVM IR.
+        "model_executor/layers/mamba/ops/*.ll",
         "kernels/helion/configs/*/*.json",
+        "model_executor/layers/fused_moe/experts/flashinfer_cutedsl_configs/*.json",
+        # Expert placement plans (EPLB initial_placement)
+        "distributed/eplb/plans/*.npz",
         "model_executor/layers/quantization/utils/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",
         "entrypoints/serve/instrumentator/static/*.css",
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
+        "models/deepseek_v41/nvidia/specialized_decode/attention/*.cu",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # ZAYA1 gfx950 kernels, compiled at first use
+        "models/zaya/amd/*.hip",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
+        # numa_utils.py execs NUMA-bound workers through this wrapper (default
+        # best-effort binding and --numa-bind); .git-less builds need it listed.
+        "utils/numa_wrapper.sh",
         "third_party/flash_linear_attention/LICENSE",
         # DeepGEMM JIT include headers (vendored via cmake)
         "third_party/deep_gemm/include/**/*.cuh",
@@ -1727,10 +1726,10 @@ setup(
     install_requires=get_requirements(),
     extras_require={
         # AMD Zen CPU optimizations via zentorch
-        "zen": ["zentorch==2.14.0.2"],
+        "zen": ["zentorch==2.14.0.4"],
         "bench": ["pandas", "matplotlib", "seaborn", "datasets", "scipy", "plotly"],
         "tensorizer": ["tensorizer==2.12.1"],
-        "fastsafetensors": ["fastsafetensors >= 0.3.3"],
+        "fastsafetensors": ["fastsafetensors >= 0.5"],
         "instanttensor": ["instanttensor >= 0.2.2"],
         "runai": ["runai-model-streamer[s3,gcs,azure] >= 0.17.1"],
         "audio": [

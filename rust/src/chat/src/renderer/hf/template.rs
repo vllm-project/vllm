@@ -7,10 +7,10 @@
 //! - thinking-related detection/state is removed
 //! - special tokens are wired to `vllm_text::backends::hf::HfSpecialTokens`
 
+use fs_err as fs;
 use std::collections::HashMap;
 use std::error::Error as _;
 use std::ffi::OsStr;
-use std::fs;
 use std::iter;
 use std::path::Path;
 
@@ -25,11 +25,12 @@ use super::developer::DeveloperRole;
 use super::error::TemplateError;
 use super::format::{
     ChatTemplateContentFormat, ChatTemplateContentFormatOption, ContentCapabilities, ProbeContext,
+    renders_tool_references,
 };
 use super::generation::{render_generation, rewrite_generation_blocks};
 use super::tojson::hf_tojson_filter;
 use crate::renderer::hf::{TemplateMessage, TemplateTool};
-use crate::request::ChatMessage;
+use crate::request::{ChatDocument, ChatMessage};
 
 type Result<T> = std::result::Result<T, TemplateError>;
 
@@ -76,7 +77,16 @@ fn build_environment(template: String) -> Result<Environment<'static>> {
     env.add_filter("count", length);
     env.add_function("__hf_generation", render_generation);
     env.add_function("strftime_now", |format: String| {
-        chrono::Local::now().format(&format).to_string()
+        // Like Python on glibc, keep unknown directives and a trailing '%' literal.
+        let items = chrono::format::StrftimeItems::new_lenient(&format);
+        let mut output = String::new();
+        chrono::Local::now()
+            .format_with_items(items)
+            .write_to(&mut output)
+            .map_err(|_| {
+                MinijinjaError::new(ErrorKind::InvalidOperation, "invalid strftime format")
+            })?;
+        Ok::<_, MinijinjaError>(output)
     });
     env.add_function("raise_exception", raise_exception);
 
@@ -126,18 +136,21 @@ impl TemplateError {
     }
 }
 
+/// The variables a chat template renders with. A later field wins over an
+/// earlier one of the same name: template kwargs override special tokens, and
+/// the request's own fields override template kwargs, as in Python.
 #[serde_with::skip_serializing_none]
 #[derive(Default, Serialize)]
 pub(super) struct TemplateContext<'a> {
-    pub(super) messages: &'a [TemplateMessage<'a>],
-    pub(super) add_generation_prompt: bool,
-    pub(super) continue_final_message: bool,
-    pub(super) tools: Option<&'a [TemplateTool]>,
-    pub(super) documents: Option<&'a [serde_json::Value]>,
     #[serde(flatten)]
     pub(super) special_tokens: Option<&'a HfSpecialTokens>,
     #[serde(flatten)]
     pub(super) template_kwargs: Option<&'a HashMap<String, serde_json::Value>>,
+    pub(super) messages: &'a [TemplateMessage<'a>],
+    pub(super) add_generation_prompt: bool,
+    pub(super) continue_final_message: bool,
+    pub(super) tools: Option<&'a [TemplateTool]>,
+    pub(super) documents: Option<&'a [ChatDocument]>,
 }
 
 /// Load chat template from a file (`.jinja` or `.json` containing Jinja).
@@ -153,9 +166,12 @@ pub fn load_chat_template(template_path: &Path) -> Result<Option<String>> {
         }
 
         let json_value =
-            parse_checkpoint_json(&content).map_err(TemplateError::ParseTemplateJson)?;
-        let json_template =
-            serde_json::from_value(json_value).map_err(|_| TemplateError::InvalidTemplateJson)?;
+            parse_checkpoint_json(&content).map_err(|source| TemplateError::ParseTemplateJson {
+                path: template_path.to_owned(),
+                source,
+            })?;
+        let json_template = serde_json::from_value(json_value)
+            .map_err(|_| TemplateError::InvalidTemplateJson(template_path.to_owned()))?;
 
         return Ok(Some(match json_template {
             ChatTemplateFile::String(template) => template,
@@ -179,7 +195,7 @@ pub fn resolve_chat_template(chat_template: &str) -> Result<String> {
         return Ok(chat_template.to_string());
     }
 
-    Err(TemplateError::MissingTemplatePath)
+    Err(TemplateError::MissingTemplatePath(chat_template.to_owned()))
 }
 
 /// One compiled chat template with its Jinja environment and content format
@@ -189,6 +205,8 @@ pub(super) struct CompiledChatTemplate {
     env: Environment<'static>,
     content_format: ContentFormatSelection,
     developer_role: DeveloperRole,
+    /// Whether the template renders `tool_reference` parts.
+    renders_tool_references: bool,
 }
 
 /// How a template's content format is chosen.
@@ -231,10 +249,12 @@ impl CompiledChatTemplate {
             &|ctx| render(&env, ctx),
             probe,
         );
+        let renders_tool_references = renders_tool_references(&|ctx| render(&env, ctx), probe);
         Ok(Self {
             env,
             content_format,
             developer_role,
+            renders_tool_references,
         })
     }
 
@@ -255,6 +275,12 @@ impl CompiledChatTemplate {
     /// How developer messages reach this template.
     pub fn developer_role(&self) -> DeveloperRole {
         self.developer_role
+    }
+
+    /// Whether this template renders `tool_reference` parts of messages in
+    /// `content_format`: they reach it only as parts, in the `openai` format.
+    pub fn renders_tool_references(&self, content_format: ChatTemplateContentFormat) -> bool {
+        self.renders_tool_references && content_format == ChatTemplateContentFormat::OpenAi
     }
 }
 
@@ -351,6 +377,17 @@ mod tests {
             date.len() == 10 && is_digit_at(0..4) && is_digit_at(5..7) && is_digit_at(8..10),
             "expected %Y-%m-%d date, got: {date}"
         );
+    }
+
+    #[test]
+    fn test_strftime_now_preserves_unknown_directives_and_trailing_percent() {
+        let template = compile(
+            "{{ strftime_now('literal %Q %% %') }}".to_string(),
+            ChatTemplateContentFormatOption::Auto,
+        )
+        .unwrap();
+        let result = template.apply(TemplateContext::default()).unwrap();
+        assert_eq!(result, "literal %Q % %");
     }
 
     #[test]
@@ -585,7 +622,28 @@ mod tests {
     fn test_resolve_chat_template_rejects_missing_path_like_value() {
         let error = resolve_chat_template("missing_template.jinja").unwrap_err();
 
-        assert!(matches!(error, TemplateError::MissingTemplatePath));
+        expect![[
+            r#"chat template "missing_template.jinja" looks like a file path but does not exist"#
+        ]]
+        .assert_eq(&error.to_report_string());
+    }
+
+    #[test]
+    fn test_load_chat_template_errors_name_the_file() {
+        let dir = TempDir::new().unwrap();
+        let invalid_json = dir.path().join("custom.json");
+        fs::write(&invalid_json, "{").unwrap();
+        let invalid_shape = dir.path().join("template.json");
+        fs::write(&invalid_shape, "[]").unwrap();
+        let missing = dir.path().join("missing.jinja");
+
+        let errors = [&invalid_json, &invalid_shape, &missing]
+            .map(|path| load_chat_template(path).unwrap_err().to_report_string() + "\n");
+        expect![[r#"
+            failed to parse chat template file <dir>/custom.json: EOF parsing object at line 1 column 1
+            chat template file <dir>/template.json does not contain a valid template
+            failed to read chat template file: failed to open file `<dir>/missing.jinja`: No such file or directory (os error 2)
+        "#]].assert_eq(&errors.concat().replace(dir.path().to_str().unwrap(), "<dir>"));
     }
 
     #[test]

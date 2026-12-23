@@ -446,6 +446,3 @@ def _load_inkling_mtp_weights(
         if not loaded_weight:
             raise ValueError(f"Unexpected Inkling MTP weight: {original_name}")
     return loaded
-
-
-EntryClass = [InklingMTP]

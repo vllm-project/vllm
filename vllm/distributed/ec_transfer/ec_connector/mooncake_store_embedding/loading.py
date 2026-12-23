@@ -81,6 +81,9 @@ class StoreLoadReservation:
         hold = copy_request(request)
         hold.request_id = f"ec-store-load:{uuid.uuid4()}"
         for i in new:
+            size = request.get_num_encoder_embeds(i)
+            if not manager.can_allocate(request, i, size, 0):
+                raise RuntimeError("Core-selected Store input no longer fits")
             manager.reserve(hold, i)
 
         self._active_requests.add(request.request_id)

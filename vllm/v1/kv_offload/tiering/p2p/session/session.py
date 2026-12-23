@@ -207,6 +207,9 @@ class P2PSession:
         return (
             self._pending_registration is not None
             or self._client.has_active_loads
+            or self._client.has_pending_results
+            or self._server.has_pending_fetches
+            or self._server.has_pending_results
             or self._server.has_inflight_transfers
         )
 
@@ -286,15 +289,16 @@ class P2PSession:
         """Withdraw queued stores, optionally for fetches arriving during drain."""
         return self._server.drain_stores(kv_request_ids)
 
-    def finish_request(self, kv_request_id: str) -> None:
+    def finish_request(self, kv_request_id: str, *, notify_peer: bool = False) -> None:
         """Called when the request is finishing locally.
 
         Finishes the client role (aborts any inbound load and drops any
         pending symmetric-P2P lookup state) and finalizes any outbound
         serving (server role) for this id. Roles that aren't active for
-        this id are silent no-ops.
+        this id are silent no-ops. A PD consumer that needed no fetch can
+        still notify the prefiller to release its already parked stores.
         """
-        self._client.finish(kv_request_id)
+        self._client.finish(kv_request_id, notify_peer=notify_peer)
         self._server.finish(kv_request_id)
 
     def abort_loads(self) -> None:
@@ -318,6 +322,10 @@ class P2PSession:
         """
         self._client.flush_pending_lookups(send_ready=self._send_ready)
 
+    def take_resolved_lookups(self) -> list[str]:
+        """Drain kv_request_ids whose outbound probes just resolved."""
+        return self._client.take_resolved_lookups()
+
     def serve_external_requests(self, parent: ParentManager) -> None:
         """Resolve inbound peer lookups against the tiering manager.
 
@@ -325,6 +333,9 @@ class P2PSession:
         only for the duration of this call.
         """
         self._server.serve_external_requests(parent)
+
+    def report_demand(self, parent: ParentManager) -> None:
+        self._server.report_demand(parent)
 
     def poll(self) -> SessionPollResult:
         """Process incoming messages, drive transfers, apply timeouts."""
@@ -679,6 +690,18 @@ class P2PSession:
                     f"local={self._local_hash_seed!r}. Ensure PYTHONHASHSEED "
                     "(if set) matches on all P2P peers."
                 )
+            # Values the transport requires peers to agree on. A key the
+            # peer omits is assumed to run its absent_default.
+            remote_compat = msg.get(ConnectMsg.TRANSPORT_COMPAT, {})
+            for key, field in self._transport.connect_compat_fields.items():
+                remote_value = remote_compat.get(key, field.absent_default)
+                if remote_value != field.value:
+                    raise ValueError(
+                        f"connect compatibility mismatch from "
+                        f"{self.peer_id}: {key}: remote={remote_value!r}, "
+                        f"local={field.value!r}. Configure the same value "
+                        "on all P2P peers, or remove the key everywhere."
+                    )
             registration = self._transport.add_remote_peer_async(
                 self.peer_id,
                 agent_metadata=msg[ConnectMsg.AGENT_METADATA],
@@ -750,18 +773,23 @@ class P2PSession:
     def _send_connect(self) -> None:
         """Send our ConnectMsg announcing local NIXL metadata."""
         assert self._conn is not None
-        self._conn.send(
-            {
-                TYPE_KEY: ConnectMsg.TYPE,
-                ConnectMsg.PEER_ID: self._local_id,
-                ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
-                ConnectMsg.BASE_ADDR: self._transport.base_addr,
-                ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
-                ConnectMsg.BLOCK_LEN: self._transport.block_len,
-                ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
-                ConnectMsg.HASH_SEED: self._local_hash_seed,
-            }
-        )
+        connect_msg = {
+            TYPE_KEY: ConnectMsg.TYPE,
+            ConnectMsg.PEER_ID: self._local_id,
+            ConnectMsg.AGENT_METADATA: self._transport.get_agent_metadata(),
+            ConnectMsg.BASE_ADDR: self._transport.base_addr,
+            ConnectMsg.NUM_BLOCKS: self._transport.num_blocks,
+            ConnectMsg.BLOCK_LEN: self._transport.block_len,
+            ConnectMsg.CONFIG_FINGERPRINT: self._transport.config_fingerprint,
+            ConnectMsg.HASH_SEED: self._local_hash_seed,
+        }
+        compat = {
+            key: field.value
+            for key, field in self._transport.connect_compat_fields.items()
+        }
+        if compat:
+            connect_msg[ConnectMsg.TRANSPORT_COMPAT] = compat
+        self._conn.send(connect_msg)
 
     def _send(self, msg: dict) -> None:
         if self._conn is None or not self._send_ready:
@@ -790,6 +818,11 @@ class P2PSession:
             and not msg[FetchMsg.BLOCK_INDEXES]
             and not self._client.can_send_terminal_fetch(msg[FetchMsg.KV_REQUEST_ID])
         ):
+            logger.debug(
+                "P2PSession %s: dropping terminal fetch for %s: newer round active",
+                self.peer_id,
+                msg[FetchMsg.KV_REQUEST_ID],
+            )
             return
         try:
             self._conn.send(msg)

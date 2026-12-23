@@ -3,7 +3,7 @@
 
 import os
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from functools import cache
 from typing import TYPE_CHECKING, Any, Literal, Self, overload
@@ -44,8 +44,8 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default"]
-DCPCommBackend = Literal["ag_rs", "a2a"]
+EPLBPolicyOption = Literal["default", "lpt_2d"]
+DCPCommBackend = Literal["ag_rs", "a2a", "flashinfer_a2a_fused"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
     "torch_nccl", "torch_gloo", "torch_xccl", "nixl", "pynccl", "symm_mem"
@@ -61,6 +61,7 @@ All2AllBackend = Literal[
     "moonep",
     "mori",
     "nixl_ep",
+    "mooncake_ep",
     "allgather_reducescatter",
     "alltoall_batched",
     "flashinfer_all2allv",  # temporary alias for flashinfer_nvlink_two_sided
@@ -69,6 +70,12 @@ All2AllBackend = Literal[
     "passthrough",
     "auto",
 ]
+# Backends whose dispatch and combine kernels take `all2all_timeout_seconds`.
+ALL2ALL_TIMEOUT_BACKENDS: tuple[All2AllBackend, ...] = (
+    "nixl_ep",
+    "deepep_v2",
+    "flashinfer_nvlink_one_sided",
+)
 
 
 @cache
@@ -209,13 +216,16 @@ class EPLBConfig:
     Interval for logging the balancedness.
     """
     use_async: bool = True
-    """
-    Whether to use non-blocking EPLB.
-    """
+    """Whether to use non-blocking EPLB. Async policy computation runs in a
+    persistent CPU subprocess per worker. The policy and its CPU inputs must
+    be serializable. Synchronous and profiling calls stay in the worker."""
 
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
-    ("default" on built-in platforms). Validated by the platform.
+    ("default" on built-in platforms). Validated by the platform. "lpt_2d"
+    balances the expert load of decode steps and of prefill-carrying steps as
+    two objectives and, once a layer is close to balanced, moves only a few
+    replicas per rearrangement.
     """
 
     communicator: EPLBCommunicatorBackend | str | None = None
@@ -231,6 +241,19 @@ class EPLBConfig:
     - None: Auto-select backend ("torch_xccl" on XPU, prefers "nixl" 
       on CUDA, falls back to "torch_gloo")
     """
+
+    initial_placement: str | None = None
+    """Expert placement the MoE layers start from: a `.npz` plan holding the
+    logical expert of every physical slot per layer (`phys2log`, `layer_ids`,
+    `world_size`). Its slot count sets `num_redundant_experts` (an explicit
+    value must match). A bare file name that is not an existing file finds the
+    plans vLLM ships. Only models that load their weights in a given placement
+    accept it. None: the default placement."""
+
+    rebalance: bool = True
+    """Rearrange experts from the recorded load every `step_interval` steps.
+    False keeps the initial placement for the whole run (a static placement):
+    no load is recorded and no expert moves."""
 
     enable_migration_batching: bool = False
     """Schedule expert migrations in batches where each rank communicates with
@@ -249,9 +272,9 @@ class ParallelConfig:
     """Configuration for the distributed execution."""
 
     pipeline_parallel_size: int = Field(default=1, ge=1)
-    """Number of pipeline parallel groups."""
+    """Number of pipeline stages per model replica. Set to 1 to disable PP."""
     tensor_parallel_size: int = Field(default=1, ge=1)
-    """Number of tensor parallel groups."""
+    """Number of ranks in each tensor parallel group."""
     prefill_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that split prefill sequence computation. PCP expands
     the process world size but does not increase the KV-cache shard count."""
@@ -271,6 +294,12 @@ class ParallelConfig:
     """IP of the data parallel master."""
     data_parallel_rpc_port: int = Field(default=29550, ge=1, le=65535)
     """Fixed port for data parallel messaging, shared by all nodes."""
+    data_parallel_coordinator_startup_timeout_seconds: int = Field(
+        default=120, gt=0, le=2_147_483
+    )
+    """Seconds the frontend waits for the DP coordinator to report its ZMQ
+    socket addresses at startup. The wait must fit in a signed 32-bit
+    millisecond count."""
     dp_sync_interval: int = Field(default=16, ge=1)
     """Steps between DP finish-sync all-reduces; must match across DP ranks."""
     data_parallel_master_port: int = 29500
@@ -352,6 +381,7 @@ class ParallelConfig:
       EPv1 otherwise, picking the EPv1 inter-node kernel from the token budget
       (see `VLLM_MORI_DISPATCH_INTER_KERNEL_SWITCH_THRESHOLD`)
     - "nixl_ep": Use nixl-ep kernels
+    - "mooncake_ep": Use Mooncake EP low-latency kernels with elastic buffers
     - "flashinfer_nvlink_one_sided": Use flashinfer high-throughput a2a kernels
     - "flashinfer_nvlink_two_sided": Use flashinfer two-sided kernels for mnnvl
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
@@ -360,6 +390,24 @@ class ParallelConfig:
     _all2all_backend_auto_one_sided: bool = Field(default=False, repr=False)
     """Whether "auto" picked "flashinfer_nvlink_one_sided"; VllmConfig falls
     back to "allgather_reducescatter" for models it does not support."""
+    all2all_timeout_seconds: int | None = Field(default=None, gt=0, le=24 * 60 * 60)
+    """GPU kernel timeout (in seconds) for all2all dispatch and combine.
+
+    If a rank waits longer than this duration for a peer during dispatch or
+    combine:
+
+    - `nixl_ep` marks the peer as invalid and masks it out. Its built-in
+      timeout is 30 s.
+    - `deepep_v2` and `flashinfer_nvlink_one_sided` trap, which crashes the
+      process. Their built-in timeouts are 100 s and 300 s, respectively.
+
+    A value that is too short can treat a peer that is only slow, for example one
+    compiling kernels on its first step, as failed: the engine reports a fault
+    on `nixl_ep` and crashes on `deepep_v2` and `flashinfer_nvlink_one_sided`.
+
+    Defaults to each backend's built-in timeout if `None`. Setting it with any
+    other all2all backend is an error.
+    """
 
     mori_ep_v2: bool | None = None
     """Whether the "mori" all2all backend runs MoRI EPv2. Resolved from
@@ -407,9 +455,9 @@ class ParallelConfig:
     dbo_schedule: DBOSchedule | None = None
     """What one microbatch overlaps with the other's compute:
     `dispatch-combine-overlap` its expert all-to-all, `all-reduce-overlap` its
-    TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank
-    without expert parallelism and is the default there; everywhere else the
-    default is `dispatch-combine-overlap`."""
+    TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank;
+    it is the default without expert parallelism and opt-in with expert
+    parallelism. Everywhere else the default is `dispatch-combine-overlap`."""
 
     disable_nccl_for_dp_synchronization: bool | None = None
     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
@@ -431,12 +479,14 @@ class ParallelConfig:
         str | DistributedExecutorBackend | type[Executor] | None
     ) = None
     """
-    Backend to use for distributed model workers, either "ray" or "mp"
-    (multiprocessing). If the product of pipeline_parallel_size and tensor_parallel_size
-    is less than or equal to the number of GPUs available, "mp" will be used to
-    keep processing on a single host. Otherwise, an error will be raised. To use "mp"
-    you must also set nnodes, and to use "ray" you must manually set
-    distributed_executor_backend to "ray".
+    Backend for model workers. A single GPU worker defaults to `uni`. For multiple
+    GPU workers, vLLM applies the following rules in order when the backend is unset.
+
+    - On CUDA with `nnodes > 1`, use multiprocessing (`mp`).
+    - On CUDA with `nnodes=1`, raise an error if the requested world size exceeds
+      the local GPU count. To use a Ray cluster, explicitly select `ray`.
+    - Use `ray` inside a Ray placement group or when `data_parallel_backend` is `ray`.
+    - Otherwise, use `mp`.
 
     Note:
         [TPU](https://docs.vllm.ai/projects/tpu/en/latest/) platform only supports Ray
@@ -520,6 +570,9 @@ class ParallelConfig:
     at platform/topology boundaries such as NVML, NIC affinity, P2P
     checks, and final CUDA device selection when needed. When None,
     logical IDs map to visible device IDs in order."""
+    assigned_visible_device_ids: list[int] | None = None
+    """Visible device ordinal of each entry in `assigned_physical_gpu_ids`, or
+    None if unknown. MIG devices can share a physical ID, but not an ordinal."""
 
     distributed_timeout_seconds: int | None = None
     """Timeout in seconds for distributed operations (e.g., init_process_group).
@@ -549,7 +602,9 @@ class ParallelConfig:
     decode_context_parallel_size: int = Field(default=1, ge=1)
     """Number of ranks that shard the decode KV cache. DCP does not expand
     the process world size. Without PCP, DCP reuses TP ranks. With PCP, DCP
-    either spans the PCP axis or the full TP x PCP block."""
+    either spans the PCP axis or the full TP x PCP block. GQA models whose
+    attention kernels and KV cache layout support groups spanning whole KV
+    heads can declare `supports_multi_kv_head_dcp = True` on the model class."""
 
     dcp_kv_cache_interleave_size: int = 1
     """
@@ -564,6 +619,11 @@ class ParallelConfig:
     - "a2a": All-to-All exchange of partial outputs + LSE, then
       combine with Triton kernel. Reduces NCCL calls from 3 to 2
       per layer for MLA models.
+    - "flashinfer_a2a_fused": FlashInfer's fused A2A exchange + LSE reduce in one
+      kernel. Requires FlashInfer >= 0.7.6, an MLA model, DCP ranks in one
+      NVLink domain, and no PCP. Switches the worker's PyTorch symmetric-memory
+      backend to NCCL. Batches larger than the DCP workspace use the "a2a"
+      combine.
 
     `None` selects the model default, which is "ag_rs" unless the model
     overrides it via [`set_dcp_defaults`][vllm.config.ParallelConfig.set_dcp_defaults].
@@ -593,12 +653,12 @@ class ParallelConfig:
     Block_size should be divisible by cp_kv_cache_interleave_size.
 
     When --cp-kv-cache-interleave-size is omitted (None), the interleave size
-    is resolved automatically based on NIXL transfer requirements.
+    is resolved automatically based on NIXL or MoRIIO transfer requirements.
     Explicit settings take priority.
     """
 
     _allow_auto_resolve_cp_interleave_size: bool = True
-    """Whether NIXL may select the interleave size automatically."""
+    """Whether NIXL or MoRIIO may select the interleave size automatically."""
 
     data_parallel_index: int = Field(init=False)
     """Equal to the data parallel rank but not used for torch process groups
@@ -741,6 +801,15 @@ class ParallelConfig:
                     f"PCP={self.prefill_context_parallel_size}, "
                     f"DP={self.data_parallel_size}."
                 )
+            if (
+                self.eplb_config.initial_placement is not None
+                and self.expert_placement_strategy != "linear"
+            ):
+                raise ValueError(
+                    "EPLB initial_placement sets the expert placement; it "
+                    "cannot be combined with expert_placement_strategy="
+                    f"{self.expert_placement_strategy!r}."
+                )
 
         if not self.enable_eplb:
             if self.eplb_config.num_redundant_experts not in (None, 0):
@@ -749,6 +818,11 @@ class ParallelConfig:
                     f"{self.eplb_config.num_redundant_experts} but EPLB is not "
                     "enabled. Either enable EPLB or unset "
                     "num_redundant_experts."
+                )
+            if self.eplb_config.initial_placement is not None:
+                raise ValueError(
+                    "EPLB initial_placement is set but EPLB is not enabled; "
+                    "enable EPLB (with rebalance=False for a static placement)."
                 )
             # Only EPLB needs the model's expert count to pick a default.
             self.eplb_config.num_redundant_experts = 0
@@ -768,29 +842,59 @@ class ParallelConfig:
                 f"{sorted({1, pcp, tp * pcp})}."
             )
 
+        if self.dcp_comm_backend == "flashinfer_a2a_fused" and dcp > 1:
+            # Deferred so the FlashInfer import stays off other DCP paths.
+            from vllm.utils.flashinfer import has_flashinfer_dcp_a2a_lse_reduce
+
+            if not (current_platform.is_cuda() and has_flashinfer_dcp_a2a_lse_reduce()):
+                raise ValueError(
+                    "dcp_comm_backend='flashinfer_a2a_fused' requires CUDA and "
+                    "FlashInfer >= 0.7.6."
+                )
+
         return self
 
     def compute_eplb_num_redundant_experts(self, num_logical_experts: int) -> None:
         """Compute and set num_redundant_experts if not explicitly specified.
 
         This method should be called after ParallelConfig is initialized and
-        when the number of logical experts is known (from ModelConfig).
+        when the number of logical experts is known (from ModelConfig). With an
+        `initial_placement` plan, the plan is checked here and its slot count
+        sets (or must match) num_redundant_experts.
 
         Args:
             num_logical_experts: The number of logical experts from the model.
 
         """
+        # The EP group spans the TP x PCP x DP ranks.
+        ep_size = (
+            self.tensor_parallel_size
+            * self.prefill_context_parallel_size
+            * self.data_parallel_size
+        )
+        if self.enable_eplb and self.eplb_config.initial_placement is not None:
+            from vllm.distributed.eplb import initial_placement
+
+            plan = initial_placement.load(
+                initial_placement.resolve(self.eplb_config.initial_placement)
+            )
+            redundant = plan.num_redundant_experts(num_logical_experts, ep_size)
+            if self.eplb_config.num_redundant_experts is None:
+                self.eplb_config.num_redundant_experts = redundant
+            elif self.eplb_config.num_redundant_experts != redundant:
+                raise ValueError(
+                    f"EPLB initial_placement {plan.path} needs "
+                    f"num_redundant_experts={redundant}, got "
+                    f"{self.eplb_config.num_redundant_experts}; leave it unset or "
+                    f"set it to {redundant}."
+                )
+            return
+
         if self.eplb_config.num_redundant_experts is not None:
             # Already explicitly set, don't override
             return
 
         if self.enable_eplb:
-            # The EP group spans the TP x PCP x DP ranks.
-            ep_size = (
-                self.tensor_parallel_size
-                * self.prefill_context_parallel_size
-                * self.data_parallel_size
-            )
             # Ensure (num_logical_experts + num_redundant_experts) is
             # divisible by ep_size, supporting non-standard ep_size values
             min_redundant = get_min_num_redundant_experts(num_logical_experts, ep_size)
@@ -923,15 +1027,6 @@ class ParallelConfig:
     def stateless_init_dp_group(
         self, return_store: bool = False
     ) -> ProcessGroup | tuple[ProcessGroup, Store]:
-        # NOTE: In high-concurrency scenarios multiple processes
-        # can pick the same (currently free) port through a race
-        # condition when calling `get_open_port()`. When the first
-        # process binds the port the others will subsequently fail
-        # with `torch.distributed.DistNetworkError: EADDRINUSE`.
-        # To make the initialization more robust we retry a few times
-        # with a fresh port whenever this specific error is observed.
-        from torch.distributed import DistNetworkError
-
         from vllm.distributed.utils import (
             stateless_init_torch_distributed_process_group,
         )
@@ -940,33 +1035,21 @@ class ParallelConfig:
         # rank startup would trip it. The sentinel applies it after startup.
         timeout = self.effective_cpu_distributed_timeout
 
-        max_retries = 5
-        last_exc: Exception | None = None
-        for _ in range(max_retries):
-            try:
-                port, listen_socket = self._pick_stateless_dp_port()
-                # use gloo since the engine process might not have cuda device
-                return stateless_init_torch_distributed_process_group(
-                    self.data_parallel_master_ip,
-                    port,
-                    self.data_parallel_rank,
-                    self.data_parallel_size,
-                    backend="gloo",
-                    return_store=return_store,
-                    listen_socket=listen_socket,
-                    timeout=timeout,
-                )
-            except DistNetworkError as e:
-                # We only want to retry when the root cause is EADDRINUSE.
-                if "EADDRINUSE" in str(e):
-                    logger.warning("Address already in use. Retrying with a new port.")
-                    last_exc = e
-                    continue  # try again with a new port
-                raise e
-
-        # If we get here all retries have failed.
-        assert last_exc is not None
-        raise last_exc
+        # Without a coordination store every rank derives the same initial
+        # port. Rebinding on the leader would leave peers waiting on the stale
+        # port, so fail fast rather than allowing a leader-only retry.
+        port, listen_socket = self._pick_stateless_dp_port()
+        # use gloo since the engine process might not have cuda device
+        return stateless_init_torch_distributed_process_group(
+            self.data_parallel_master_ip,
+            port,
+            self.data_parallel_rank,
+            self.data_parallel_size,
+            backend="gloo",
+            return_store=return_store,
+            listen_socket=listen_socket,
+            timeout=timeout,
+        )
 
     # The all_reduce at the end of attention (during o_proj) means that
     # inputs are replicated across each rank of the tensor parallel group.
@@ -991,6 +1074,7 @@ class ParallelConfig:
                 "mori_low_latency",
                 "mori",
                 "nixl_ep",
+                "mooncake_ep",
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
@@ -1013,6 +1097,7 @@ class ParallelConfig:
             in (
                 "deepep_low_latency",
                 "nixl_ep",
+                "mooncake_ep",
                 "alltoall_batched",
             )
             and self.enable_expert_parallel
@@ -1082,31 +1167,56 @@ class ParallelConfig:
         return aggregated_has_unfinished
 
     def sync_dp_state(
-        self, dp_group: ProcessGroup, has_unfinished: bool, pending_pause: bool
-    ) -> tuple[bool, bool]:
+        self,
+        dp_group: ProcessGroup,
+        has_unfinished: bool,
+        pending_pause: bool,
+        scheduler_state: Sequence[float] | None = None,
+    ) -> tuple[bool, bool, list[list[float]] | None]:
         """Combined all-reduce for DP state synchronization.
 
         Uses a single SUM all-reduce on a 2-element tensor:
-          [0] = 1 if this rank has unfinished work, else 0.
-                SUM > 0 ≡ logical OR across ranks → any rank has work.
-          [1] = 1 if this rank has a pending pause request, else 0.
+          `[0]` = 1 if this rank has unfinished work, else 0.
+                SUM > 0 ≡ logical OR across ranks -> any rank has work.
+          `[1]` = 1 if this rank has a pending pause request, else 0.
                 SUM == dp_size ≡ all ranks reached pause consensus.
 
         has_unfinished_global is true if any rank has unfinished work,
         or if some ranks are waiting for a pause consensus.
 
+        `scheduler_state`, if given, is all-gathered in the same all-reduce:
+        each rank writes it into its own slot of a zeroed
+        `[dp_size, len(scheduler_state)]` block appended to the tensor. Every
+        rank must pass a sequence of the same length.
+
         Returns:
-            (has_unfinished_global, pause_consensus)
+            (has_unfinished_global, pause_consensus, scheduler_states), where
+            scheduler_states holds every rank's `scheduler_state` in rank
+            order, or is None when not given.
 
         """
-        tensor = torch.tensor(
-            [int(has_unfinished), int(pending_pause)], dtype=torch.int32, device="cpu"
-        )
-        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
         dp_size = dp_group.size()
-        pause_count = tensor[1].item()
+        if scheduler_state is None:
+            tensor = torch.tensor(
+                [int(has_unfinished), int(pending_pause)],
+                dtype=torch.int32,
+                device="cpu",
+            )
+        else:
+            n = len(scheduler_state)
+            buf = [0.0] * (2 + dp_size * n)
+            buf[0] = float(has_unfinished)
+            buf[1] = float(pending_pause)
+            start = 2 + dp_group.rank() * n
+            buf[start : start + n] = scheduler_state
+            tensor = torch.tensor(buf, dtype=torch.float64, device="cpu")
+        cpu_all_reduce_(tensor, dp_group, timeout=self.cpu_distributed_timeout)
+        scheduler_states = (
+            None if scheduler_state is None else tensor[2:].view(dp_size, n).tolist()
+        )
+        pause_count = int(tensor[1].item())
         has_unfinished_global = tensor[0].item() > 0 or pause_count % dp_size != 0
-        return has_unfinished_global, pause_count == dp_size
+        return has_unfinished_global, pause_count == dp_size, scheduler_states
 
     @staticmethod
     def sync_kv_cache_memory_size(dp_group: ProcessGroup, kv_cache_memory: int) -> int:
@@ -1145,6 +1255,7 @@ class ParallelConfig:
             "_data_parallel_master_port_list",
             "_coord_store_port",
             "data_parallel_rpc_port",
+            "data_parallel_coordinator_startup_timeout_seconds",
             "rank",
             "master_addr",
             "master_port",
@@ -1153,6 +1264,7 @@ class ParallelConfig:
             "max_parallel_loading_workers",
             "distributed_timeout_seconds",
             "cpu_distributed_timeout_seconds",
+            "all2all_timeout_seconds",
             "disable_custom_all_reduce",
             "enable_shm_tensor_arena",
             "ray_workers_use_nsight",
@@ -1175,6 +1287,7 @@ class ParallelConfig:
             "numa_bind_nodes",
             "numa_bind_cpus",
             "assigned_physical_gpu_ids",
+            "assigned_visible_device_ids",
         }
 
         return get_compile_factors(self, ignored_factors)
@@ -1205,7 +1318,9 @@ class ParallelConfig:
                     "Elastic EP supports a single API server/core client path "
                     "or data_parallel_external_lb, but not hybrid load balancing."
                 )
-            if self.eplb_config.use_async:
+            # NIXL is only required by the CUDA async-EPLB path; other
+            # platforms route elastic EP to their own communicators.
+            if self.eplb_config.use_async and not current_platform.is_out_of_tree():
                 from vllm.distributed.nixl_utils import is_nixl_available
 
                 if not is_nixl_available():
@@ -1389,19 +1504,26 @@ class ParallelConfig:
                 f"be at least the number of microbatches ({self.num_ubatches})."
             )
 
-        pure_tp = (
-            self.tensor_parallel_size > 1
-            and self.data_parallel_size == 1
-            and not self.enable_expert_parallel
+        # VllmConfig checks for model and MoE backend exceptions once the
+        # communication backend has been resolved.
+        single_dp_rank_tp = (
+            self.tensor_parallel_size > 1 and self.data_parallel_size == 1
         )
         if self.dbo_schedule is None:
+            # TODO: Tune dbo_prefill_token_threshold and
+            # dbo_decode_token_threshold before enabling all-reduce-overlap by
+            # default for TP+EP on one DP rank. Keep the existing default
+            # (dispatch-combine-overlap) for TP+EP until threshold tuning avoids
+            # decode and short-prompt prefill regressions.
             self.dbo_schedule = (
-                "all-reduce-overlap" if pure_tp else "dispatch-combine-overlap"
+                "all-reduce-overlap"
+                if single_dp_rank_tp and not self.enable_expert_parallel
+                else "dispatch-combine-overlap"
             )
-        elif self.dbo_schedule == "all-reduce-overlap" and not pure_tp:
+        elif self.dbo_schedule == "all-reduce-overlap" and not single_dp_rank_tp:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
-                "DP rank without expert parallelism."
+                "DP rank."
             )
 
         return self

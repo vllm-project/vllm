@@ -139,6 +139,7 @@ def _prefill_scheduler(pp_size: int, tp_size: int, host: str, notify_port: int):
     """The prefill-side state request_finished reads."""
     scheduler = SimpleNamespace(
         is_producer=True,
+        _unfinished_write_sends=set(),
         _is_hma_required=False,
         _has_mamba=False,
         blocks_per_sw=[0],
@@ -462,20 +463,25 @@ def test_decode_rank_waits_for_every_distinct_stage():
 
 
 @pytest.mark.usefixtures("consumer_role")
-def test_first_stage_failure_fails_the_transfer_once():
+def test_stage_failure_fails_the_transfer_once_every_stage_reported():
     wrapper = MoRIIOWrapper()
 
     wrapper._handle_structured_message(_write_done("t", 0))
-    wrapper._handle_structured_message({"type": "write_failed", "transfer_id": "t"})
-    assert wrapper.pop_failed_write_req_ids() == {"t"}
-
-    # The other stages report later; none of it reaches the scheduler again.
+    wrapper._handle_structured_message({**_write_done("t", 1), "type": "write_failed"})
     wrapper._handle_structured_message(_write_done("t", 2))
+    assert wrapper.pop_failed_write_req_ids() == set()
+    assert wrapper.pop_finished_write_req_ids() == set()
+
+    wrapper._handle_structured_message(_write_done("t", 3))
+    assert wrapper.pop_failed_write_req_ids() == {"t"}
+    assert wrapper.pop_finished_write_req_ids() == set()
+    assert wrapper._write_done_senders == {}
+
+    # Late duplicates do not reach the scheduler again.
     wrapper._handle_structured_message(_write_done("t", 3))
     wrapper._handle_structured_message({"type": "write_failed", "transfer_id": "t"})
     assert wrapper.pop_failed_write_req_ids() == set()
     assert wrapper.pop_finished_write_req_ids() == set()
-    assert wrapper._write_done_senders == {}
 
 
 def _write_done_fields(pp_rank: int, pp_size: int) -> list:

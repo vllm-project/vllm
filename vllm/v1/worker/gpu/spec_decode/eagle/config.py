@@ -18,23 +18,13 @@ def wrap_eagle_hf_config(spec: SpeculativeConfig, method: str) -> None:
     spec.update_arch_()
 
 
-def check_draft_lm_head_quantization(spec: SpeculativeConfig) -> None:
-    draft = spec.draft_model_config
-    if (
-        spec.draft_lm_head_quantization is not None
-        and draft is not None
-        and draft.head_dtype != draft.dtype
-    ):
-        raise ValueError(
-            "draft_lm_head_quantization needs the lm_head to run in the "
-            f"model dtype, got head_dtype={draft.head_dtype}."
-        )
-
-
 class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
     base_method = "eagle"
     speculator_class = "vllm.v1.worker.gpu.spec_decode.eagle.speculator.EagleSpeculator"
-    supported_options = frozenset({"draft_lm_head_quantization"})
+    supported_options = DraftModelSpeculatorConfig.supported_options | {
+        "draft_early_exit",
+        "draft_lm_head_quantization",
+    }
     uses_target_hidden_states = True
     one_token_draft_decodes = True
     supports_watermarking = True
@@ -50,10 +40,6 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
     def adapt_draft_model_config(cls, spec: SpeculativeConfig) -> None:
         assert cls.base_method is not None
         wrap_eagle_hf_config(spec, cls.base_method)
-
-    @classmethod
-    def apply_options(cls, spec: SpeculativeConfig) -> None:
-        check_draft_lm_head_quantization(spec)
 
     @classmethod
     def supports_draft_eplb(cls, draft_model_config: ModelConfig) -> bool:

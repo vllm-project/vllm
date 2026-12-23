@@ -72,7 +72,7 @@ class AudioSpec:
         target_channels: Number of output channels. None means passthrough
             (no normalization). 1 = mono, 2 = stereo, etc.
         channel_reduction: Method to reduce channels when input has more
-            channels than target. Only used when reducing channels.
+            channels than target. Only used when reducing to mono.
 
     """
 
@@ -120,8 +120,9 @@ def normalize_audio(
         For mono output (target_channels=1), returns 1D array/tensor.
 
     Raises:
-        ValueError: If audio has unsupported dimensions or channel expansion
-            is requested (e.g., mono to stereo).
+        ValueError: If audio has unsupported dimensions, channel expansion
+            is requested (e.g., mono to stereo), or multi-channel audio would
+            be reduced to more than one channel (e.g., 5.1 to stereo).
 
     """
     if not spec.needs_normalization:
@@ -172,9 +173,10 @@ def normalize_audio(
             raise ValueError(f"Unknown reduction method: {spec.channel_reduction}")
         return result
     else:
-        # Reduce to N channels (take first N and apply reduction if needed)
-        # For now, just take first N channels
-        return audio[: spec.target_channels]
+        raise ValueError(
+            f"Cannot reduce {num_channels} channels to {spec.target_channels}; "
+            "only reduction to mono (target_channels=1) is supported"
+        )
 
 
 # ============================================================
@@ -540,15 +542,18 @@ def find_split_point(
     """
     segment = wav[start_idx:end_idx]
 
-    # Calculate RMS energy in small windows
-    min_energy = math.inf
-    quietest_idx = start_idx
-
-    for i in range(0, len(segment) - min_energy_window, min_energy_window):
-        window = segment[i : i + min_energy_window]
-        energy = (window**2).mean() ** 0.5
-        if not math.isnan(energy) and energy < min_energy:
-            quietest_idx = i + start_idx
-            min_energy = energy
-
-    return quietest_idx
+    # RMS energy of consecutive windows starting at multiples of
+    # `min_energy_window`, as many as fit before the last window's length.
+    num_windows = len(range(0, len(segment) - min_energy_window, min_energy_window))
+    if num_windows == 0:
+        return start_idx
+    windows = segment[: num_windows * min_energy_window].reshape(
+        num_windows, min_energy_window
+    )
+    energy = np.sqrt((windows**2).mean(axis=1))
+    valid = ~np.isnan(energy)
+    if not valid.any():
+        return start_idx
+    # The first window with the lowest energy, skipping NaN windows.
+    quietest = int(np.argmin(np.where(valid, energy, np.inf)))
+    return start_idx + quietest * min_energy_window

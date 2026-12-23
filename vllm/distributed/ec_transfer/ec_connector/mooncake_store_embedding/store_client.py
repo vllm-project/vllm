@@ -108,7 +108,7 @@ def create_mooncake_embedding_store_client(
     preferred_segment: str | None = None,
 ) -> MooncakeEmbeddingStoreClient:
     try:
-        from mooncake.store import (  # type: ignore
+        from mooncake.store import (
             MooncakeDistributedStore,
             ObjectDataType,
             ReplicateConfig,
@@ -600,12 +600,10 @@ class MooncakeEmbeddingStoreClient:
             )
             confirm(result)
             if result < 0:
-                error = EmbeddingStoreOperationError(
+                raise EmbeddingStoreOperationError(
                     f"failed to put embedding tensor for {pool_key}; "
                     f"native_code={result}"
                 )
-                error.native_code = result
-                raise error
 
     def register_put_pool(self, pool: torch.Tensor) -> None:
         """Register the entire P2P slab once with this independent Store engine."""

@@ -16,6 +16,7 @@
                 "excludes": [
                   "<|close|>think<|sep|>",
                   "<|open|>response<|sep|>",
+                  "<|close|>response<|sep|>",
                   "<|end_of_msg|>"
                 ],
                 "max_tokens": null,
@@ -448,6 +449,7 @@
                 "excludes": [
                   "<|close|>think<|sep|>",
                   "<|open|>response<|sep|>",
+                  "<|close|>response<|sep|>",
                   "<|end_of_msg|>"
                 ],
                 "max_tokens": null,
@@ -692,6 +694,7 @@
                 "excludes": [
                   "<|close|>think<|sep|>",
                   "<|open|>response<|sep|>",
+                  "<|close|>response<|sep|>",
                   "<|end_of_msg|>"
                 ],
                 "max_tokens": null,
@@ -826,6 +829,7 @@
                 "excludes": [
                   "<|close|>think<|sep|>",
                   "<|open|>response<|sep|>",
+                  "<|close|>response<|sep|>",
                   "<|end_of_msg|>"
                 ],
                 "max_tokens": null,
@@ -887,6 +891,7 @@
                 "excludes": [
                   "<|close|>think<|sep|>",
                   "<|open|>response<|sep|>",
+                  "<|close|>response<|sep|>",
                   "<|end_of_msg|>"
                 ],
                 "max_tokens": null,

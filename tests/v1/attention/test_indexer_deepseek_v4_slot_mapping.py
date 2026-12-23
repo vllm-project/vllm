@@ -65,7 +65,7 @@ def test_adaptive_indexer_uses_configured_max_decode_len():
         dtype=torch.bfloat16,
     )
     vllm_config = create_vllm_config(
-        model_name="vllm-project/tiny-random-LlamaForCausalLM",
+        model_name="vllm/tiny-random-LlamaForCausalLM",
         max_model_len=1024,
     )
     vllm_config.speculative_config = SpeculativeConfig(
@@ -204,7 +204,6 @@ def test_indexer_draft_decode_metadata_update_is_capture_safe():
     builder = object.__new__(DeepseekV32IndexerMetadataBuilder)
     builder.dcp_world_size = 1
     builder.compress_ratio = 16
-    builder.num_sms = num_sms
     builder.arange_buffer = torch.arange(num_reqs + 1, dtype=torch.int32, device=device)
     builder.kv_cache_spec = SimpleNamespace(num_states=64)
     metadata = DeepseekV32IndexerMetadata(
@@ -617,6 +616,7 @@ def test_zero_token_pcp_rank_participates_in_compressed_mapping_gather(monkeypat
         block_table_tensor=torch.tensor([[0]], dtype=torch.int32),
         slot_mapping=torch.tensor([11, 22, 33, 44], dtype=torch.int64),
         causal=True,
+        pcp_partitioned=True,
     )
 
     metadata = builder.build(common_prefix_len=0, common_attn_metadata=common)

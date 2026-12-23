@@ -40,6 +40,7 @@ from vllm.v1.attention.ops.flashmla import (
     flash_mla_with_kvcache,
     get_mla_metadata,
 )
+from vllm.v1.attention.ops.shardq import gather_full_sinks_
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if TYPE_CHECKING:
@@ -144,14 +145,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
         super().process_weights_after_loading(act_dtype)
         if self.sinks is None or not self.use_shardq:
             return
-        from vllm.distributed import get_tp_group
-
-        tp_group = get_tp_group()
-        full = tp_group.all_gather(self.sinks.to(tp_group.device), dim=0)
-        # Reload in place to preserve pointers held by captured CUDA graphs.
-        if self._sinks_full is None:
-            self._sinks_full = torch.empty_like(full)
-        self._sinks_full.copy_(full)
+        self._sinks_full = gather_full_sinks_(self.sinks, self._sinks_full)
 
     def reserve_workspace(self) -> None:
         super().reserve_workspace()
@@ -271,7 +265,6 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
         padded_num_heads = self._compute_fp8_decode_padded_heads(actual_num_heads)
         attn_sink = self._sinks_for_query(q, head_dim=2, kernel_heads=padded_num_heads)
 
-        # Pad query if needed (kernel only supports h_q = 64 or 128)
         if actual_num_heads < padded_num_heads:
             logger.warning_once(
                 f"Padding num_heads from {actual_num_heads} to "
@@ -423,9 +416,7 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
             // self.prefill_padding
             * self.prefill_padding
         )
-        use_small_heads = self._should_use_bf16_small_head_kernel(
-            num_tokens, actual_num_heads
-        )
+        use_small_heads = self._should_use_bf16_small_head_kernel(actual_num_heads)
         kernel_heads = actual_num_heads if use_small_heads else padded_num_heads
         # q_concat_buffer may already include the kernel-required padding.
         # The sink remains defined only for the real query heads.
@@ -451,7 +442,9 @@ class HYV4FlashMLASparseImpl(FlashMLASparseImpl):
                 *_, q_padded, _, _ = current_workspace_manager().get_simultaneous(
                     *self.workspace_specs
                 )
-                q_padded = q_padded[:num_tokens]
+                q_padded = q_padded[: num_tokens * padded_num_heads * q.shape[2]].view(
+                    num_tokens, padded_num_heads, q.shape[2]
+                )
                 q_padded[:, actual_num_heads:].zero_()
             q_padded[:, :actual_num_heads, :] = q
             q = q_padded
