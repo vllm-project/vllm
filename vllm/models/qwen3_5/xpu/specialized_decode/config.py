@@ -9,19 +9,21 @@ from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tp_group
 from vllm.platforms import current_platform
 
-from . import is_requested
 
-
-def agree(reasons: list[str]) -> None:
+def _collect_reasons(reasons: list[str]) -> list[str]:
     """Collect initialization failures before any TP rank starts execution."""
     group = get_tp_group()
     failures: list[list[str] | None] = [None] * group.world_size
     dist.all_gather_object(failures, reasons, group=group.cpu_group)
-    missing = [
+    return [
         f"TP rank {rank}: {reason}"
         for rank, errors in enumerate(failures)
         for reason in errors or ()
     ]
+
+
+def agree(reasons: list[str]) -> None:
+    missing = _collect_reasons(reasons)
     if missing:
         raise ValueError(
             "Qwen3.5 decode_backend=latency_specialized is unsupported:\n"
@@ -30,10 +32,8 @@ def agree(reasons: list[str]) -> None:
         )
 
 
-def validate_deployment(config: VllmConfig) -> None:
-    """Qualify the measured deployment before constructing model weights."""
-    if not is_requested(config):
-        return
+def deployment_reasons(config: VllmConfig) -> list[str]:
+    """Return the same admission verdict on every TP rank before selection."""
     model, parallel, cache = (
         config.model_config,
         config.parallel_config,
@@ -150,4 +150,4 @@ def validate_deployment(config: VllmConfig) -> None:
                 reasons.append(
                     "the installed fused provider does not support this device"
                 )
-    agree(reasons)
+    return _collect_reasons(reasons)

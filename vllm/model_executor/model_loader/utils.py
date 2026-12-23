@@ -97,6 +97,13 @@ def initialize_model(
     )
     from vllm.model_executor.models.utils import build_target_embed_for_drafter
 
+    # Opt in per concrete architecture, not via inheritance (e.g. VL models
+    # that reuse a text backbone). Check before applying model wrappers.
+    use_provider = (
+        model_config is vllm_config.model_config
+        and "supports_decode_provider" in vars(model_class)
+        and getattr(model_class, "supports_decode_provider", False)
+    )
     model_class = as_expert_substitution_model(model_class, model_config)
 
     if vllm_config.quant_config is not None:
@@ -107,7 +114,18 @@ def initialize_model(
     if "vllm_config" in all_params and "prefix" in all_params:
         # new-style model class
         with set_current_vllm_config(vllm_config, check_compile=True, prefix=prefix):
+            provider = None
+            if use_provider:
+                from vllm.model_executor.specialized_decode import (
+                    resolve_decode_provider,
+                )
+
+                # before any weight is allocated: refuses unsupported
+                # deployments of a requested specialized decode
+                provider = resolve_decode_provider(vllm_config)
             model = model_class(vllm_config=vllm_config, prefix=prefix)
+            if provider is not None:
+                model.decode_provider = provider
             build_target_embed_for_drafter(model, vllm_config, prefix)
             maybe_offload_embeddings(model, prefix)
             record_metadata_for_reloading(model)

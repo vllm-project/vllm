@@ -25,7 +25,6 @@
 """XPU Qwen3.5 implementation adapted from the NVIDIA eager model."""
 
 from collections.abc import Iterable
-from itertools import islice
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
@@ -108,6 +107,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
     sequence_parallel_chunk,
 )
+from vllm.model_executor.specialized_decode import specialized_decode_layers
 from vllm.models.common.ops.sequence_parallel import (
     is_sequence_parallel_active,
     sp_all_gather,
@@ -119,6 +119,7 @@ from vllm.tokenizers.registry import cached_tokenizer_from_config
 
 from .ops.ag_gemm import get_ag_gemm
 from .ops.gemm_rs import get_gemm_rs
+from .specialized_decode import register_fused_moe, uses_fused_moe
 from .specialized_decode.hooks import initialize_specialized_decode
 
 if TYPE_CHECKING:
@@ -463,9 +464,8 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
             hidden_states = sequence_parallel_chunk(hidden_states)
 
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
-        for layer_idx, layer in enumerate(
-            islice(self.layers, self.start_layer, self.end_layer),
-            start=self.start_layer,
+        for layer_idx, layer in specialized_decode_layers(
+            self, positions, intermediate_tensors
         ):
             hidden_states, residual = layer(
                 positions=positions,
@@ -502,6 +502,16 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
 
+def _model_state_cls(model: nn.Module) -> type:
+    if uses_fused_moe(model):
+        from .specialized_decode.model_state import Qwen3_5XPUModelState
+
+        return Qwen3_5XPUModelState
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    return MambaHybridModelState
+
+
 class Qwen3_5ForCausalLMBase(
     nn.Module,
     HasInnerState,
@@ -515,15 +525,7 @@ class Qwen3_5ForCausalLMBase(
         initialize_specialized_decode(self)
 
     def get_model_state_cls(self) -> type:
-        from .specialized_decode import is_requested
-
-        if is_requested(self.vllm_config):
-            from .specialized_decode.model_state import Qwen3_5XPUModelState
-
-            return Qwen3_5XPUModelState
-        from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
-
-        return MambaHybridModelState
+        return _model_state_cls(self)
 
     packed_modules_mapping = {
         "qkv_proj": [
@@ -558,9 +560,6 @@ class Qwen3_5ForCausalLMBase(
     )
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
-        from .specialized_decode.config import validate_deployment
-
-        validate_deployment(vllm_config)
         config = vllm_config.model_config.hf_text_config
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -678,10 +677,17 @@ class Qwen3_5ForCausalLMBase(
 
 
 class Qwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
-    pass
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+        from vllm.model_executor.specialized_decode import decode_backend
+
+        if decode_backend(vllm_config) != "auto":
+            raise ValueError("Qwen3.5 XPU specialized decode requires an MoE model")
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
 
 
 class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
+    supports_decode_provider = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
@@ -701,10 +707,10 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLMBase, QwenNextMixtureOfExperts):
 )
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration, IsHybrid):
     def get_model_state_cls(self) -> type:
-        return self.language_model.get_model_state_cls()
+        return _model_state_cls(self)
 
     def process_weights_after_loading(self) -> None:
-        initialize_specialized_decode(self.language_model)
+        initialize_specialized_decode(self)
 
     supports_multimodal_pruning = True
 
@@ -919,6 +925,8 @@ class Qwen3_5_MoeMixtureOfExperts(MixtureOfExperts):
 class Qwen3_5MoeForConditionalGeneration(
     Qwen3_5ForConditionalGeneration, Qwen3_5_MoeMixtureOfExperts
 ):
+    supports_decode_provider = True
+
     # For MoE LoRA weights loading
     is_3d_moe_weight: ClassVar[bool] = True
 
@@ -969,3 +977,7 @@ class Qwen3_5MoeForConditionalGeneration(
 
         # set MoE hyperparameters
         self.set_moe_parameters()
+
+
+# Register before the loader resolves providers for the selected architecture.
+register_fused_moe()
