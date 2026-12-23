@@ -49,10 +49,6 @@ QWEN3_VL = {
     "video patches_per_video: only in Rust": RUST_SIZES,
     "video video_second_per_grid: only in Rust": RUST_SIZES,
     "video timestamps: only in Python": PROMPT_ONLY,
-    "video token IDs": (
-        "Transformers 5.25 drops the vision markers around the whole video"
-    ),
-    "video placeholders": "see token IDs",
 }
 NEMOTRON_VIDEO = {
     "video pixel_values_flat_video: layout": "the model joins the frames either way",
@@ -218,14 +214,7 @@ CHECKPOINTS = [
         ("image",),
         # vllm-rs does not support the Mistral format.
         ("--config-format", "hf", "--tokenizer-mode", "hf"),
-        known={
-            "image pixel_values: shape": (
-                "Rust pads the images of a request, the model does not remove it"
-            ),
-            "image image_sizes: only in Rust": (
-                "the sizes before padding, which the model does not read"
-            ),
-        },
+        known={"image image_sizes: only in Rust": RUST_SIZES},
     ),
     Checkpoint(
         "LiquidAI/LFM2-VL-450M",
