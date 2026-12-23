@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for prefetch hints: what to commit, and which key owns each chunk."""
+"""Tests for prefetch hints: what keys and positions a hint names."""
 
 import pytest
 
@@ -9,7 +9,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
     PREFETCH_ACTION_VERSION,
     decode_prefetch_hashes,
     plan_prefetch,
-    truncate_plan,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import get_offload_block_hash, get_offload_group_idx
@@ -43,13 +42,19 @@ def other_action() -> KvHintAction:
     )
 
 
-def make_plan(hashes=HASHES, hashes_per_chunk=None, tokens_per_hash=TOKENS_PER_HASH):
+def make_plan(
+    hashes=HASHES,
+    hashes_per_chunk=None,
+    tokens_per_hash=TOKENS_PER_HASH,
+    load_window=None,
+):
     if hashes_per_chunk is None:
         hashes_per_chunk = {0: 8}
     return plan_prefetch(
         hashes,
         tokens_per_hash=tokens_per_hash,
         hashes_per_chunk=hashes_per_chunk,
+        load_window=load_window,
     )
 
 
@@ -143,6 +148,38 @@ def test_plan_follows_each_groups_stride():
     assert plan.positions_by_group[1] == (128, 256)
 
 
+def test_plan_keys_a_windowed_group_only_over_what_it_loads():
+    asked = []
+
+    def load_window(group_idx, num_tokens):
+        asked.append((group_idx, num_tokens))
+        return 2 if group_idx == 1 else None
+
+    plan = make_plan(
+        HASHES[:18], hashes_per_chunk={0: 2, 1: 3}, load_window=load_window
+    )
+    assert plan is not None
+    # Each group is asked about the length of the whole planned prefix.
+    assert asked == [(0, 18 * TOKENS_PER_HASH), (1, 18 * TOKENS_PER_HASH)]
+    # Full attention keys every chunk of the prefix.
+    assert plan.positions_by_group[0] == tuple(range(32, 289, 32))
+    # A two-chunk window keys only the last two chunks, the ones a load to
+    # the prefix end reads: its first chunk was never stored.
+    assert [get_offload_block_hash(k) for k in plan.keys_by_group[1]] == [
+        HASHES[14],
+        HASHES[17],
+    ]
+    assert plan.positions_by_group[1] == (240, 288)
+
+
+def test_plan_keys_every_chunk_when_the_window_covers_the_prefix():
+    plan = make_plan(
+        hashes_per_chunk={0: 8}, load_window=lambda group_idx, num_tokens: 5
+    )
+    assert plan is not None
+    assert plan.positions_by_group[0] == (128, 256)
+
+
 def test_plan_commits_keys_and_positions_in_the_same_order():
     plan = make_plan(hashes_per_chunk={0: 8, 1: 8})
     assert plan is not None
@@ -160,34 +197,6 @@ def test_plan_declines_without_a_whole_chunk():
 
 def test_plan_declines_without_hashes():
     assert make_plan(()) is None
-
-
-# -------------------------------------------------------------- truncation
-
-
-def test_truncate_keeps_the_leading_chunks_of_every_group():
-    plan = make_plan(hashes_per_chunk={0: 4, 1: 8})
-    assert plan is not None
-    shorter = truncate_plan(plan, 10)
-    assert shorter is not None
-    # Eight hashes: two chunks for the stride-4 group, one for the stride-8 one.
-    assert shorter.num_hashes == 8
-    assert shorter.block_hashes == HASHES[:8]
-    assert len(shorter.keys_by_group[0]) == 2
-    assert len(shorter.keys_by_group[1]) == 1
-
-
-def test_truncate_to_nothing_declines():
-    plan = make_plan()
-    assert plan is not None
-    assert truncate_plan(plan, 0) is None
-
-
-def test_truncate_beyond_the_plan_is_a_no_op():
-    plan = make_plan()
-    assert plan is not None
-    assert truncate_plan(plan, 16) is plan
-    assert truncate_plan(plan, 64) is plan
 
 
 if __name__ == "__main__":
