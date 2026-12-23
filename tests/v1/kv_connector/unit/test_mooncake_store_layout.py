@@ -812,3 +812,154 @@ def test_tp_shared_layout_handles_kernel_blocked_compressed_states():
 
     assert sizes == [[8, 8, 8, 8]]
     assert _read_segments(addrs[0], sizes[0]) == bytes(range(32))
+
+
+def _make_multi_component_attention_spec(
+    *,
+    num_kv_heads: int = 4,
+    num_head_slots: int | None = 8,
+    state_content_bytes: int | None = 72,
+):
+    from dataclasses import dataclass, fields
+
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheSpec,
+        KVQuantMode,
+        MultiComponentSpec,
+    )
+
+    @dataclass(frozen=True, kw_only=True)
+    class _MultiComponentAttentionSpec(AttentionSpec, MultiComponentSpec):
+        @property
+        def components(self) -> dict[str, KVCacheSpec]:
+            plain = {
+                f.name: getattr(self, f.name) for f in fields(AttentionSpec) if f.init
+            }
+            plain |= {"num_head_slots": None, "page_size_padded": None}
+            return {
+                f"{side}_{part}": AttentionSpec(**plain | {"state_content_bytes": size})
+                for side, head_size in (("k", self.head_size), ("v", self.head_size_v))
+                for part, size in (("data", head_size // 2), ("scale", head_size // 16))
+            }
+
+    return _MultiComponentAttentionSpec(
+        block_size=16,
+        num_kv_heads=num_kv_heads,
+        head_size=128,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
+        num_head_slots=num_head_slots,
+        state_content_bytes=state_content_bytes,
+    )
+
+
+@pytest.mark.parametrize(
+    "spec_kind",
+    [
+        "nvfp4_multi_component",
+        "multi_component_no_head_slots",
+        "b12x_separate_kv_planes",
+        "custom_head_slots_opaque",
+        "custom_head_slots_head_major",
+        "custom_head_slots_slot_major",
+    ],
+)
+@pytest.mark.parametrize("layout_cls", [HeadMajorStoreLayout, TokenMajorStoreLayout])
+def test_attention_store_layout_rejects_multi_component_and_custom_head_slot_specs(
+    spec_kind: str, layout_cls
+):
+    from vllm.v1.attention.backends.b12x import B12xPagedAttentionBackend
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVHeadSlotLayout,
+        KVQuantMode,
+    )
+
+    if spec_kind == "nvfp4_multi_component":
+        spec = _make_multi_component_attention_spec(
+            num_kv_heads=4, num_head_slots=8, state_content_bytes=72
+        )
+    elif spec_kind == "multi_component_no_head_slots":
+        spec = _make_multi_component_attention_spec(
+            num_kv_heads=4, num_head_slots=None, state_content_bytes=72
+        )
+    elif spec_kind == "b12x_separate_kv_planes":
+        spec = B12xPagedAttentionBackend.customize_spec(
+            AttentionSpec(
+                block_size=16,
+                num_kv_heads=4,
+                head_size=128,
+                dtype=torch.bfloat16,
+            )
+        )
+    elif spec_kind == "custom_head_slots_opaque":
+        spec = AttentionSpec(
+            block_size=16,
+            num_kv_heads=4,
+            head_size=128,
+            dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.NVFP4,
+            num_head_slots=8,
+            state_content_bytes=72,
+            head_slot_layout=KVHeadSlotLayout.OPAQUE,
+        )
+    elif spec_kind == "custom_head_slots_head_major":
+        spec = AttentionSpec(
+            block_size=16,
+            num_kv_heads=4,
+            head_size=128,
+            dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.NVFP4,
+            num_head_slots=8,
+            state_content_bytes=72,
+            head_slot_layout=KVHeadSlotLayout.HEAD_MAJOR,
+        )
+    else:
+        spec = AttentionSpec(
+            block_size=16,
+            num_kv_heads=4,
+            head_size=128,
+            dtype=torch.uint8,
+            kv_quant_mode=KVQuantMode.NVFP4,
+            num_head_slots=8,
+            state_content_bytes=72,
+            head_slot_layout=KVHeadSlotLayout.SLOT_MAJOR,
+        )
+
+    assert AttentionStoreLayout.resolve_store_shard_count((spec,), 1, 2) is None
+    metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
+    with pytest.raises(ValueError, match="multi-component or custom head-slot"):
+        layout_cls(
+            metadata,
+            block_size=16,
+            hash_block_size=16,
+            local_tp_size=1,
+            store_tp_size=2,
+            tp_rank=0,
+            layer_specs=(spec,),
+        )
+
+
+def test_attention_store_layout_accepts_packed_per_head_state_content_bytes():
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    spec = AttentionSpec(
+        block_size=16,
+        num_kv_heads=4,
+        head_size=128,
+        dtype=torch.uint8,
+        state_content_bytes=144,
+    )
+    assert AttentionStoreLayout.resolve_store_shard_count((spec,), 1, 2) == 2
+    metadata = KeyMetadata("test-model", 0, 0, 0, (0, 1))
+    layout = HeadMajorStoreLayout(
+        metadata,
+        block_size=16,
+        hash_block_size=16,
+        local_tp_size=1,
+        store_tp_size=2,
+        tp_rank=0,
+        layer_specs=(spec,),
+    )
+    assert layout.heads_per_store_shard == 2
