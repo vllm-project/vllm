@@ -9,7 +9,6 @@ R8c4/R128c4 layout and its four-or-six quantization and outer row scales.
 import torch
 
 import vllm.envs as envs
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 from .block_scales import _scale_offsets
@@ -176,15 +175,15 @@ def bmm(
     if weight.dtype == torch.float8_e4m3fn:
         n, k = weight.shape[1:]
         assert k % 128 == 0
+        # The tile depends on batch size. Keep rounding fixed in invariant mode.
         native_mxfp8 = (
-            plan.tile == 128
+            plan.tile >= 32
             and n == 2304
             and k in (1152, 2304)
-            and current_platform.is_device_capability_family(120)
             and not envs.VLLM_BATCH_INVARIANT
         )
         if native_mxfp8:
-            block_n, block_t, num_warps = 128, 64, 4
+            block_n, block_t, num_warps = 128, min(plan.tile, 64), 4
         elif plan.tile <= 16:
             block_n, block_t, num_warps = 128, 16, 4
         elif plan.tile <= 64:

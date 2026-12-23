@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Inkling2 MoE kernels vs. dequantized torch references."""
 
+from itertools import product
 from types import ModuleType, SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -9,7 +10,9 @@ import pytest
 import torch
 
 from vllm.models.inkling2.amd import is_supported_rocm_arch
+from vllm.models.inkling2.configs import Inkling2ModelConfig
 from vllm.platforms import current_platform
+from vllm.utils.system_utils import set_env_var
 
 _cuda_sm12x = (
     current_platform.is_cuda() and current_platform.is_device_capability_family(120)
@@ -292,31 +295,42 @@ requires_packed_experts = pytest.mark.skipif(
     not (_is_rocm or use_sm100_kernels() or _cuda_sm12x),
     reason="Packed activation expert GEMMs (SM100, SM12x or ROCm)",
 )
+requires_sm12x = pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MXFP8")
 
 
 @requires_packed_experts
 @pytest.mark.parametrize("a16", A16)
-@pytest.mark.parametrize("fmt", FORMATS)
-@pytest.mark.parametrize("tile", TILES)
-@pytest.mark.parametrize("n,k", [(256, 1024), (2304, 1152), (1152, 2304)])
-@pytest.mark.parametrize("counts", COUNTS)
+@pytest.mark.parametrize(
+    "counts,shape,tile,fmt",
+    [
+        *product(COUNTS, [(256, 1024), (2304, 1152), (1152, 2304)], TILES, FORMATS),
+        # Row 65 exercises the second 64-row subtile of each Mini projection.
+        pytest.param(
+            [65, 0, 1],
+            (2304, 2304),
+            128,
+            "mxfp8",
+            marks=requires_sm12x,
+            id="sm12x-mini-w13",
+        ),
+        pytest.param(
+            [65, 0, 1],
+            (2304, 1152),
+            128,
+            "mxfp8",
+            marks=requires_sm12x,
+            id="sm12x-mini-w2",
+        ),
+    ],
+)
 def test_bmm_matches_dequantized_matmul(
-    fmt: str, tile: int, n: int, k: int, counts: list[int], a16: bool
+    fmt: str, tile: int, shape: tuple[int, int], counts: list[int], a16: bool
 ):
     """Expert GEMM over tile-padded expert segments equals an fp64 matmul of
     the dequantized operands, scaled per row (NVFP4) and rounded to bf16.
     With `a16` (ROCm), of bf16 activations and the dequantized weights
     scaled per expert (NVFP4)."""
-    _check_bmm(fmt, tile, n, k, counts, a16)
-
-
-@pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MXFP8")
-def test_mini_mxfp8_gate_up_prefill_sm12x():
-    # Row 65 exercises the second 64-row subtile of a 128-row routed tile.
-    _check_bmm("mxfp8", 128, 2304, 2304, counts=[65, 0, 1], a16=False)
-
-
-def _check_bmm(fmt: str, tile: int, n: int, k: int, counts: list[int], a16: bool):
+    n, k = shape
     torch.manual_seed(0)
     nvfp4 = fmt == "nvfp4"
     random_q = random_nvfp4 if nvfp4 else random_mxfp8
@@ -749,7 +763,7 @@ def _build_moe(
     fmt: str,
     weights: dict[str, torch.Tensor],
     a16: bool = False,
-    config: SimpleNamespace = MOE_CONFIG,
+    config: Inkling2ModelConfig | SimpleNamespace = MOE_CONFIG,
 ) -> "Inkling2MoE":
     """The MoE layer; on ROCm with bf16 activations (`a16`) or the quantized
     activations of the checkpoint."""
@@ -848,7 +862,6 @@ def test_humming_experts_reload_in_place(dist_init, monkeypatch, fmt: str):
 def test_humming_nvfp4_preserves_quantized_experts(dist_init, tokens: int):
     """Repacked W4A4 experts reuse checkpoint storage and preserve graph output."""
     from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
-    from vllm.models.inkling2.configs import Inkling2ModelConfig
 
     config = Inkling2ModelConfig(**vars(MOE_CONFIG))
     weights = _random_moe_weights("nvfp4")
@@ -913,12 +926,35 @@ def test_gemm_operands_span_128kib(dist_init, monkeypatch, fmt: str):
 
 
 @pytest.mark.parametrize("a16", A16)
-@pytest.mark.parametrize("fmt", FORMATS)
-@pytest.mark.parametrize("tokens", [5, 64])
-def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int, a16: bool):
-    """Every token tile (R8c4 and R128c4 scales, one or several tiles per
-    expert; on ROCm, 256 rows as two 128-row sub-tiles) gives bitwise the
-    same output."""
+@pytest.mark.parametrize(
+    "tokens,fmt,mini",
+    [
+        *product([5, 64], FORMATS, [False]),
+        pytest.param(
+            5000, "mxfp8", True, marks=requires_sm12x, id="sm12x-mini-batch-invariant"
+        ),
+    ],
+)
+def test_token_tiles_match(
+    dist_init, monkeypatch, fmt: str, tokens: int, a16: bool, mini: bool
+):
+    """Compare the same tokens across expert tiles, including Mini in invariant mode."""
+    if mini:
+        config = Inkling2ModelConfig(
+            **{**vars(MOE_CONFIG), "hidden_size": 2304, "intermediate_size": 1152}
+        )
+        weights = _random_moe_weights(fmt, config.hidden_size, config.intermediate_size)
+        weights["gate.bias"][:6] += 1.0
+        with set_env_var("VLLM_BATCH_INVARIANT", "1"):
+            moe = _build_moe(fmt, weights, config=config)
+            torch.manual_seed(1)
+            x = torch.randn(tokens, config.hidden_size, device="cuda").bfloat16()
+            expected = moe(x)
+            # 128 and 129 tokens straddle the switch from tile 16 to tile 32.
+            for n in (128, 129, 700, 1024, 4096):
+                torch.testing.assert_close(moe(x[:n]), expected[:n], atol=0, rtol=0)
+        return
+
     weights = _random_moe_weights(fmt)
     weights["gate.bias"][:6] += 1.0
     moe = _build_moe(fmt, weights, a16)
@@ -932,34 +968,6 @@ def test_token_tiles_match(dist_init, monkeypatch, fmt: str, tokens: int, a16: b
     expected = run(TILES[0])
     for tile in TILES[1:]:
         torch.testing.assert_close(run(tile), expected, atol=0, rtol=0)
-
-
-@pytest.mark.skipif(not _cuda_sm12x, reason="SM12x native MXFP8")
-def test_sm12x_mini_mxfp8_token_tiles_match_batch_invariant(dist_init, monkeypatch):
-    """At Mini's expert shapes, VLLM_BATCH_INVARIANT=1 keeps tile 128
-    bit-identical to the other token tiles."""
-    mini = SimpleNamespace(
-        **{**vars(MOE_CONFIG), "hidden_size": 2304, "intermediate_size": 1152}
-    )
-    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
-    weights = _random_moe_weights("mxfp8", hidden=2304, intermediate=1152)
-    weights["gate.bias"][:6] += 1.0
-    moe = _build_moe("mxfp8", weights, config=mini)
-    torch.manual_seed(1)
-    x = torch.randn(64, 2304, device="cuda").bfloat16()
-
-    def run(tile: int) -> torch.Tensor:
-        monkeypatch.setattr(bmm_module, "_TILES", ((1 << 31, tile),))
-        bmm_module.expert_plan.cache_clear()
-        return moe(x)
-
-    try:
-        expected = run(TILES[0])
-        for tile in (64, 128, 256):
-            torch.testing.assert_close(run(tile), expected, atol=0, rtol=0)
-    finally:
-        monkeypatch.undo()
-        bmm_module.expert_plan.cache_clear()
 
 
 @pytest.mark.skipif(not _is_rocm, reason="ROCm expert kernels")
