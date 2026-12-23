@@ -4236,7 +4236,19 @@ fn python_msgpack_fixtures_match_rust_encoding_and_record_nixl_metrics() {
                         num_nans_in_logits: 0,
                         mm_cache_miss_hashes: None,
                         new_sampling_mask: None,
-                        spec_decode_metrics: None,
+                        spec_decode_stats: Some(
+                            SpecDecodeOutputStats {
+                                num_spec_tokens: 3,
+                                detailed: true,
+                                steps: [
+                                    SpecDecodeStep {
+                                        drafted: 3,
+                                        accepted: 1,
+                                        verified: 2,
+                                    },
+                                ],
+                            },
+                        ),
                         prompt_token_id_logprobs: None,
                         error: Some(
                             RequestError {
