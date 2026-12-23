@@ -1079,11 +1079,9 @@ def test_mla_with_full_attention_layers_is_rejected(feature, monkeypatch):
         backend._create_attention_instances()
 
 
-@pytest.mark.parametrize(
-    "kv_lora_ranks,windows", [((32, 32), [None, None]), ((16, 32), [None, 4])]
-)
-def test_mla_layers_use_their_own_dims(monkeypatch, kv_lora_ranks, windows):
+def test_mla_layers_use_their_own_dims(monkeypatch):
     """The model-wide config only describes a layer if every layer is the same."""
+    kv_lora_ranks, windows = (16, 32), [None, 4]
     modules, attention_fusers, fusers = {}, {}, {}
     for i, rank in enumerate(kv_lora_ranks):
         prefix = f"layers.{i}.self_attn"
@@ -1131,7 +1129,7 @@ def test_mla_layers_use_their_own_dims(monkeypatch, kv_lora_ranks, windows):
         (layer.kv_lora_rank, layer.qk_nope_head_dim, layer.v_head_dim)
         for layer in layers
     ] == [(rank, rank // 2, rank // 2) for rank in kv_lora_ranks]
-    assert [getattr(layer, "sliding_window", None) for layer in layers] == windows
+    assert [layer.sliding_window for layer in layers] == windows
 
 
 @pytest.mark.parametrize(

@@ -1281,7 +1281,7 @@ class MockMLAAttentionLayer(MLAAttention):
     testing MLA backends without the full layer infrastructure.
 
     Subclasses MLAAttention so that backends that filter
-    `static_forward_context` by `isinstance(layer, MLAAttention)` see the
+    `static_forward_context` by `isinstance(layer, AttentionLayerBase)` see the
     mock as a real MLA layer. MLAAttention.__init__ is intentionally
     skipped — it would create its own impl/prefill_backend and self-register
     in static_forward_context, which fights what the test sets up below.
