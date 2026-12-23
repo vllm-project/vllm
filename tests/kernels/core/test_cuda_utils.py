@@ -13,6 +13,7 @@ import vllm._custom_ops as ops
 # https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html
 CUDA_DEV_ATTR_WARP_SIZE = 10
 CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT = 16
+CUDA_DEV_ATTR_PCI_BUS_ID = 33
 CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MAJOR = 75
 CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR = 76
 
@@ -33,7 +34,7 @@ def test_get_device_attribute_across_attributes():
     cc_minor = ops.get_device_attribute(CUDA_DEV_ATTR_COMPUTE_CAPABILITY_MINOR, 0)
     warp_size = ops.get_device_attribute(CUDA_DEV_ATTR_WARP_SIZE, 0)
 
-    assert max_smem >= props.shared_memory_per_block > 0
+    assert max_smem == props.shared_memory_per_block_optin > 0
     assert sm_count == props.multi_processor_count
     assert cc_major == props.major
     assert cc_minor == props.minor
@@ -67,7 +68,7 @@ elif mode == "cc_major_first":
     max_smem = ops.get_max_shared_memory_per_block_device_attribute(0)
     sm_count = ops.get_device_attribute({CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT}, 0)
 
-assert max_smem >= props.shared_memory_per_block > 0
+assert max_smem == props.shared_memory_per_block_optin > 0
 assert sm_count == props.multi_processor_count
 assert cc_major == props.major
 assert cc_minor == props.minor
@@ -83,13 +84,19 @@ assert cc_minor == props.minor
 @requires_nvidia_cuda
 def test_get_device_attribute_current_and_all_devices():
     """Verify explicit device IDs and device_id=-1 across all available GPUs."""
+    num_devices = torch.accelerator.device_count()
     original_device = torch.accelerator.current_device_index()
     try:
-        for dev in range(torch.accelerator.device_count()):
-            props = torch.cuda.get_device_properties(dev)
+        for dev in range(num_devices):
             torch.accelerator.set_device_index(dev)
+            other = (dev + 1) % num_devices
 
-            for device_arg in (dev, -1):
+            for device_arg, expected_dev in ((-1, dev), (other, other)):
+                props = torch.cuda.get_device_properties(expected_dev)
+                assert (
+                    ops.get_device_attribute(CUDA_DEV_ATTR_PCI_BUS_ID, device_arg)
+                    == props.pci_bus_id
+                )
                 assert (
                     ops.get_device_attribute(
                         CUDA_DEV_ATTR_MULTIPROCESSOR_COUNT, device_arg
@@ -110,7 +117,7 @@ def test_get_device_attribute_current_and_all_devices():
                 )
                 assert (
                     ops.get_max_shared_memory_per_block_device_attribute(device_arg)
-                    >= props.shared_memory_per_block
+                    == props.shared_memory_per_block_optin
                     > 0
                 )
     finally:
