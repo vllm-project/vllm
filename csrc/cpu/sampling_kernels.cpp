@@ -87,58 +87,6 @@ static void fused_gumbel_argmax_kernel(int64_t* __restrict__ output,
   }
 }
 
-static void greedy_argmax_kernel(int64_t* __restrict__ output,
-                                 const float* __restrict__ logits,
-                                 const int64_t batch_size,
-                                 const int64_t vocab_size) {
-  constexpr int VEC_ELEM_NUM = vec_op::FP32Vec16::VEC_ELEM_NUM;
-  const int64_t vec_end = vocab_size - (vocab_size % VEC_ELEM_NUM);
-
-#pragma omp parallel for schedule(static)
-  for (int64_t b = 0; b < batch_size; ++b) {
-    const float* row = logits + b * vocab_size;
-
-    // Vector max has no consistent NaN rule, so NaNs are caught via the sum:
-    // any NaN (or inf + -inf, a harmless false positive) makes it NaN.
-    vec_op::FP32Vec16 vmax(-std::numeric_limits<float>::infinity());
-    vec_op::FP32Vec16 vsum(0.0f);
-    for (int64_t i = 0; i < vec_end; i += VEC_ELEM_NUM) {
-      vec_op::FP32Vec16 v(row + i);
-      vmax = vmax.max(v);
-      vsum = vsum + v;
-    }
-    float best_val = vmax.reduce_max();
-    bool maybe_nan = std::isnan(vsum.reduce_sum());
-    for (int64_t i = vec_end; i < vocab_size; ++i) {
-      maybe_nan |= std::isnan(row[i]);
-      if (row[i] > best_val) {
-        best_val = row[i];
-      }
-    }
-
-    int64_t best_idx = -1;
-    if (maybe_nan) {
-      // torch.argmax treats NaN as the maximum: return the first NaN.
-      for (int64_t i = 0; i < vocab_size; ++i) {
-        if (std::isnan(row[i])) {
-          best_idx = i;
-          break;
-        }
-      }
-    }
-    if (best_idx < 0) {
-      best_idx = 0;
-      for (int64_t i = 0; i < vocab_size; ++i) {
-        if (row[i] == best_val) {
-          best_idx = i;
-          break;
-        }
-      }
-    }
-    output[b] = best_idx;
-  }
-}
-
 }  // namespace
 
 torch::Tensor fused_gumbel_argmax(const torch::Tensor& logits,
@@ -164,22 +112,19 @@ torch::Tensor fused_gumbel_argmax(const torch::Tensor& logits,
 }
 
 torch::Tensor greedy_argmax(const torch::Tensor& logits) {
-  TORCH_CHECK(logits.device().is_cpu(), "logits must be a CPU tensor");
-  TORCH_CHECK(logits.dim() == 2, "logits must be 2-D [batch, vocab]");
-  TORCH_CHECK(logits.scalar_type() == torch::kFloat32,
-              "logits must be float32");
+  TORCH_CHECK(logits.dim() == 2, "logits must be 2-D [num_tokens, vocab]");
+  const torch::Tensor rows =
+      logits.stride(1) == 1 ? logits : logits.contiguous();
 
-  // A single row is faster in ATen: OpenMP fork/join dominates the scan
-  // (~1 ms vs ~50 µs on s390x at vocab=32k).
-  if (logits.size(0) <= 1) {
-    return logits.argmax(/*dim=*/-1);
-  }
-
-  auto logits_contig = logits.contiguous();
-  auto output = torch::empty({logits_contig.size(0)}, torch::kInt64);
-  greedy_argmax_kernel(output.data_ptr<int64_t>(),
-                       logits_contig.data_ptr<float>(), logits_contig.size(0),
-                       logits_contig.size(1));
+  // NaNs never win, as in the GPU greedy_argmax; ties keep the first index.
+  auto output =
+      torch::empty({rows.size(0)}, rows.options().dtype(torch::kInt64));
+  VLLM_DISPATCH_FLOATING_TYPES(rows.scalar_type(), "greedy_argmax", [&] {
+    cpu_sampling::SamplingMainLoop<SelectedSamplingImpl<scalar_t>> mainloop;
+    mainloop(output.data_ptr<int64_t>(), rows.data_ptr<scalar_t>(),
+             rows.stride(0), nullptr, nullptr, nullptr, nullptr, rows.size(0),
+             rows.size(1), false, false, false);
+  });
   return output;
 }
 
