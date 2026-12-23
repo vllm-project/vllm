@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 import torch
-from transformers import OPTConfig
+from transformers import OPTConfig, Qwen3NextConfig
 
 from tests.v1.kv_connector.unit.utils import MockKVConnectorMetadata
 from vllm.config import (
@@ -113,8 +113,10 @@ from .utils import (
     EOS_TOKEN_ID,
     create_requests,
     create_scheduler,
+    mamba_layer,
     mock_kv,
     new_kv_cache_group,
+    new_mamba_spec,
     new_sliding_window_layer,
 )
 
@@ -2912,6 +2914,58 @@ def test_schedule_concurrent_batches(
         pooler_output=[],
     )
     scheduler.update_from_output(scheduler_output1, model_runner_output)
+
+
+@pytest.mark.parametrize("waiting_len", [4, 10])
+def test_hybrid_mtp_admission_reserves_later_block(tmp_path, waiting_len):
+    """Two decodes need the last two free blocks after the first MTP step."""
+    Qwen3NextConfig(
+        architectures=["Qwen3NextForCausalLM"], num_nextn_predict_layers=1
+    ).save_pretrained(tmp_path)
+    model = ModelConfig(str(tmp_path), max_model_len=64, skip_tokenizer_init=True)
+    scheduler = create_scheduler(
+        model=model.model,
+        skip_tokenizer_init=True,
+        max_model_len=64,
+        max_num_batched_tokens=64,
+        block_size=16,
+        num_blocks=15,
+        enable_prefix_caching=True,
+        mamba_layer_config=mamba_layer(
+            new_mamba_spec(),
+            enable_prefix_caching=True,
+            num_prefill_checkpoint_blocks=1,
+            prefill_checkpoint_alignment=4,
+        ),
+        speculative_config=SpeculativeConfig(
+            method="mtp",
+            num_speculative_tokens=2,
+            target_model_config=model,
+            target_parallel_config=ParallelConfig(),
+        ),
+    )
+    params = SamplingParams(temperature=0, max_tokens=8, ignore_eos=True)
+    requests = [
+        Request(str(i), [i + 3] * length, params, None)
+        for i, length in enumerate((8, 8, waiting_len))
+    ]
+    free = scheduler.kv_cache_manager.get_num_free_blocks()
+    for req in requests[:2]:
+        scheduler.add_request(req)
+    _model_output(scheduler, scheduler.schedule(), [[7], [7]])
+    scheduler.add_request(requests[2])
+    output = scheduler.schedule()
+    admitted = requests[2].request_id in output.num_scheduled_tokens
+    for _ in range(16):
+        _model_output(scheduler, output, [[7] for _ in output.num_scheduled_tokens])
+        if not scheduler.get_num_unfinished_requests():
+            break
+        output = scheduler.schedule()
+
+    assert [req.num_output_tokens for req in requests] == [8, 8, 8]
+    assert [req.num_preemptions for req in requests] == [0, 0, 0]
+    assert admitted == (waiting_len == 4)
+    assert scheduler.kv_cache_manager.get_num_free_blocks() == free
 
 
 def test_full_sequence_admission_covers_the_first_decode_step():

@@ -469,6 +469,19 @@ class Scheduler(SchedulerInterface):
             for group in kv_cache_config.kv_cache_groups
             if isinstance(group.manager_config.params, MambaManager.Params)
         ]
+        self._reserve_mtp_crossings = (
+            speculative_config is not None
+            and speculative_config.method == "mtp"
+            and self.scheduler_reserve_full_isl
+            and self.connector is None
+            and not self.is_encoder_decoder
+            and 0 < len(mamba_params) < len(kv_cache_config.kv_cache_groups)
+            and all(
+                group.block_size == self.block_size
+                for group in kv_cache_config.kv_cache_groups
+                if not issubclass(group.manager_cls, MambaManager)
+            )
+        )
         self.prefill_chunk_alignment = max(
             (p.prefill_chunk_alignment for p in mamba_params), default=1
         )
@@ -1201,6 +1214,8 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
+            crossing_blocks = 0
+            num_checked = 0
             num_async_kv_loads = 0
             max_async_kv_loads = (
                 self.scheduler_config.max_async_kv_loads_per_step or float("inf")
@@ -1651,6 +1666,8 @@ class Scheduler(SchedulerInterface):
                     self.kv_cache_manager.num_recyclable_hit_blocks(new_computed_blocks)
                 )
                 reserved_blocks = 0
+                future_decode_tokens = 0
+                decode_step_tokens = self._decode_step_tokens
                 if load_kv_async:
                     # An async load can't be preempted, so its full sequence
                     # must fit beside the other in-flight prefills' reservations.
@@ -1658,6 +1675,16 @@ class Scheduler(SchedulerInterface):
                         self._inflight_prefill_reserved_blocks()
                         + num_recyclable_hit_blocks
                     )
+                elif self._reserve_mtp_crossings and self.running:
+                    # Count each running request once, including new admissions.
+                    while num_checked < len(self.running):
+                        running = self.running[num_checked]
+                        num_checked += 1
+                        crossing_blocks += self._mtp_crossing_blocks(running)
+                    reserved_blocks = crossing_blocks
+                    future_decode_tokens = self._mtp_crossing_tokens(request)
+                    if future_decode_tokens:
+                        decode_step_tokens = self.num_lookahead_tokens
 
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
@@ -1682,7 +1709,8 @@ class Scheduler(SchedulerInterface):
                     or load_kv_async,
                     reserved_blocks=reserved_blocks,
                     has_scheduled_reqs=bool(self.running),
-                    num_decode_step_tokens=self._decode_step_tokens,
+                    num_decode_step_tokens=decode_step_tokens,
+                    future_decode_tokens=future_decode_tokens,
                 )
 
                 if new_blocks is None:
@@ -4062,6 +4090,24 @@ class Scheduler(SchedulerInterface):
         if self.kv_checksum is not None:
             self.kv_checksum.request_finished(request, kv_xfer_params)
         return delay_free or partial_tail_delay, kv_xfer_params
+
+    def _mtp_crossing_tokens(self, request: Request) -> int:
+        """Project at most one block of decode beyond the current sequence."""
+        remaining = request.max_tokens - request.num_output_tokens
+        growth = max(1 + self.num_spec_tokens, min(remaining, self.block_size))
+        end = min(
+            request.num_tokens + growth + self.num_lookahead_tokens, self.max_model_len
+        )
+        available = -request.num_tokens % self.block_size
+        return growth if end - request.num_tokens > available else 0
+
+    def _mtp_crossing_blocks(self, request: Request) -> int:
+        growth = self._mtp_crossing_tokens(request)
+        if not growth:
+            return 0
+        return self.kv_cache_manager.get_request_remaining_blocks(
+            request, self.num_lookahead_tokens, future_decode_tokens=growth
+        )
 
     def _request_remaining_blocks(self, request: Request) -> int:
         """Blocks `request` still needs to hold its full sequence and be promoted."""

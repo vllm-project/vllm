@@ -298,11 +298,16 @@ class KVCacheManager:
         return self.coordinator.group_block_sizes
 
     def get_request_remaining_blocks(
-        self, request: Request, num_extra_tokens: int = 0
+        self,
+        request: Request,
+        num_extra_tokens: int = 0,
+        *,
+        future_decode_tokens: int = 0,
     ) -> int:
-        """Return blocks `request` still needs to hold its full sequence plus
-        `num_extra_tokens`, within max_model_len."""
-        full_num_tokens = min(request.num_tokens, self.max_model_len)
+        """Count remaining blocks for the projected sequence plus lookahead."""
+        full_num_tokens = min(
+            request.num_tokens + future_decode_tokens, self.max_model_len
+        )
         return self.coordinator.get_num_blocks_to_allocate(
             request_id=request.request_id,
             num_tokens=min(full_num_tokens + num_extra_tokens, self.max_model_len),
@@ -544,6 +549,7 @@ class KVCacheManager:
         has_scheduled_reqs: bool = True,
         skip_zeroing_group_ids: tuple[int, ...] = (),
         num_decode_step_tokens: int = 0,
+        future_decode_tokens: int = 0,
     ) -> KVCacheBlocks | None:
         """Add slots for a request with new tokens to append.
 
@@ -577,8 +583,10 @@ class KVCacheManager:
                 this step, controls whether watermark is applied.
             skip_zeroing_group_ids: Groups whose external-token blocks will be
                 written by an async load and must not be zeroed concurrently.
-            num_decode_step_tokens: Slots the first decode step adds past the
-                full sequence (1 + spec + lookahead tokens with spec decoding).
+            num_decode_step_tokens: Extra slots beyond the projected sequence.
+                Includes the first decode step unless already projected.
+            future_decode_tokens: Main-model tokens projected for admission.
+                Unlike lookahead, these also advance the Mamba state.
 
         Blocks layout:
         ```
@@ -695,7 +703,9 @@ class KVCacheManager:
         full_sequence_shortfall = 0
         if full_sequence_must_fit:
             # First check whether the full request sequence fits.
-            full_num_tokens = min(request.num_tokens, self.max_model_len)
+            full_num_tokens = min(
+                request.num_tokens + future_decode_tokens, self.max_model_len
+            )
 
             num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
                 request_id=request.request_id,
