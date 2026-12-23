@@ -719,6 +719,18 @@ class TestFixArgTypes:
         result = engine._fix_arg_types('{"val": "null"}', "f")
         assert json.loads(result)["val"] == "null"
 
+    def test_text_null_coerced_for_optional_string(self):
+        # Text formats spell an unset nullable value as the bare word
+        # null, which the converter serialises as a JSON string; it
+        # must still become None, unlike a JSON "null" string.
+        tool = _make_tool(
+            "f", {"val": {"anyOf": [{"type": "string"}, {"type": "null"}]}}
+        )
+        config = dataclasses.replace(_combined_config(), tool_args_json=False)
+        engine = _make_engine(config=config, tools=[tool])
+        result = engine._fix_arg_types('{"val": "null"}', "f")
+        assert json.loads(result)["val"] is None
+
     def test_int_param_not_changed(self):
         tool = _make_tool("f", {"count": {"type": "integer"}})
         engine = _make_engine(tools=[tool])

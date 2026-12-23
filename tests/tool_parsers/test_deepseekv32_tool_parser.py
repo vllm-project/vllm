@@ -794,7 +794,7 @@ class TestExtractToolCallsStreaming:
             "union_value": "hello",
             "bad_int": "abc",
             "nullable_string": None,
-            "null_string": "null",
+            "null_string": None,
             "whole_number": 3,
         }
 
