@@ -117,6 +117,17 @@ class OffloadingParallelConfig:
     per_rank_engine: bool = False
 
 
+def count_engine_workers(tp_size: int, pp_size: int, pcp_size: int) -> int:
+    return tp_size * pp_size * pcp_size
+
+
+def count_host_engine_workers(
+    engine_workers: int, world_size: int, local_world_size: int
+) -> int:
+    """This engine's share of the workers on this host."""
+    return engine_workers * local_world_size // world_size
+
+
 @dataclass(frozen=True, slots=True)
 class OffloadingConfig:
     groups: tuple[OffloadingGroupConfig, ...]

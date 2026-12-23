@@ -67,6 +67,11 @@ def make_offloading_config(
     if groups is None:
         groups = (OffloadingGroupConfig(16, ("layer",), 0),)
 
+    resolved_local_world_size = (
+        world_size if local_world_size is None else local_world_size
+    )
+    resolved_tp_size = world_size if tp_size is None else tp_size
+
     return OffloadingConfig(
         groups=groups,
         worker_kv_bytes_per_block=worker_kv_bytes_per_block,
@@ -83,10 +88,8 @@ def make_offloading_config(
         parallel=OffloadingParallelConfig(
             rank=rank,
             world_size=world_size,
-            local_world_size=(
-                world_size if local_world_size is None else local_world_size
-            ),
-            tp_size=world_size if tp_size is None else tp_size,
+            local_world_size=resolved_local_world_size,
+            tp_size=resolved_tp_size,
             pp_size=pp_size,
             pcp_size=pcp_size,
             dcp_size=dcp_size,

@@ -623,6 +623,19 @@ def test_tiering_spec_cleanup_before_scheduler_mapping(
     assert not path.exists()
 
 
+def test_per_rank_shared_region_barrier_uses_tp_group(monkeypatch):
+    import vllm.distributed.parallel_state as parallel_state
+
+    spec = _create_spec(world_size=2, tp_size=2, per_rank_engine=True)
+    assert isinstance(spec, CPUOffloadingSpec)
+    tp_group = SimpleNamespace(barrier=MagicMock())
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp_group)
+
+    spec._shared_region_barrier()
+
+    tp_group.barrier.assert_called_once_with()
+
+
 def test_tiering_spec_scheduler_region_uses_startup_barrier(monkeypatch):
     import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
 

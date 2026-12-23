@@ -20,7 +20,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingWorker,
     StoreTrigger,
 )
-from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.config import (
+    OffloadingConfig,
+    count_engine_workers,
+    count_host_engine_workers,
+)
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
@@ -63,7 +67,6 @@ def _all_workers_barrier() -> None:
 class CPUOffloadingSpec(OffloadingSpec):
     BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
     SHARED_REGION_PER_RANK = True
-    _shared_region_barrier = staticmethod(_all_workers_barrier)
     STORE_TRIGGERS_ALLOWED = (
         StoreTrigger.ON_COMPUTE,
         StoreTrigger.ON_PREEMPTION,
@@ -325,10 +328,16 @@ class CPUOffloadingSpec(OffloadingSpec):
         per-rank tensor); replicated-layout dedup is gated on this being True."""
         return self._runtime.capabilities.shared_region
 
-    @property
-    def _workers_per_engine(self) -> int:
-        parallel = self.config.parallel
-        return parallel.tp_size * parallel.pp_size * parallel.pcp_size
+    def _shared_region_barrier(self) -> None:
+        """Wait for the workers sharing an offload region during startup."""
+        if self.config.parallel.per_rank_engine:
+            # Each rank owns a scheduler, and the world group can include
+            # other DP engines that do not share this mmap.
+            from vllm.distributed.parallel_state import get_tp_group
+
+            get_tp_group().barrier()
+            return
+        _all_workers_barrier()
 
     @property
     def worker_rank(self) -> int:
@@ -339,14 +348,20 @@ class CPUOffloadingSpec(OffloadingSpec):
             local_rank = get_world_group().local_rank
         except AssertionError:
             local_rank = self.config.parallel.rank
-        return local_rank % self._workers_per_engine
+        parallel = self.config.parallel
+        return local_rank % count_engine_workers(
+            parallel.tp_size, parallel.pp_size, parallel.pcp_size
+        )
 
     @property
     def _replicated_prefault_shard(self) -> tuple[int, int] | None:
         if not self.replicated_layout:
             return None
-        local_size = min(
-            self.config.parallel.local_world_size, self._workers_per_engine
+        parallel = self.config.parallel
+        local_size = count_host_engine_workers(
+            count_engine_workers(parallel.tp_size, parallel.pp_size, parallel.pcp_size),
+            parallel.world_size,
+            parallel.local_world_size,
         )
         return self.worker_rank % local_size, local_size
 
