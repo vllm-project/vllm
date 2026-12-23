@@ -272,6 +272,8 @@ When dynamically loading LoRA adapters, you may need to replace an existing adap
 
 When `load_inplace=True`, vLLM will replace the existing adapter with the new one.
 
+`load_inplace` only applies when loading an adapter, not on generation requests. Offline, reload with `llm.llm_engine.add_lora(LoRARequest(..., load_inplace=True))` (or `await engine.add_lora(...)` for `AsyncLLM`), then send requests with the same `lora_int_id` and `load_inplace=False`.
+
 Example request to load or replace a LoRA adapter with the same name:
 
 ```bash
@@ -300,6 +302,16 @@ Now, you can specify a base_model_name alongside the name and path using JSON fo
 ```
 
 To provide the backward compatibility support, you can still use the old key-value format (name=path), but the `base_model_name` will remain unspecified in that case.
+
+## MoE LoRA on Intel XPU
+
+The native XPU expert backends support LoRA with unquantized, per-tensor FP8,
+128-block FP8, symmetric INT4 W4A16 and MXFP4 expert weights. Enable adapters
+with `--enable-lora` and configure them as described above.
+
+This path applies routing weights to expert outputs. MXFP8 experts are not
+supported yet. Adapter checkpoint naming and 2D/3D layout requirements still
+apply.
 
 ## Mixing 2D and 3D MoE LoRA Adapters
 
@@ -404,7 +416,11 @@ The new format of `--lora-modules` is mainly to support the display of parent mo
 
 ## LoRA Support for Tower and Connector of Multi-Modal Model
 
-Currently, vLLM experimentally supports LoRA for the Tower and Connector components of multi-modal models. To enable this feature, you need to implement the corresponding token helper functions for the tower and connector. For more details on the rationale behind this approach, please refer to [PR 26674](https://github.com/vllm-project/vllm/pull/26674). We welcome contributions to extend LoRA support to additional models' tower and connector. Please refer to [Issue 31479](https://github.com/vllm-project/vllm/issues/31479) to check the current model support status.
+Currently, vLLM experimentally supports LoRA for the Tower and Connector components of multi-modal models. To enable this feature, you need to implement the corresponding token helper functions for the tower and connector. For more details on the rationale behind this approach, please refer to [PR 26674](https://github.com/vllm-project/vllm/pull/26674).
+
+For supported models, `--enable-tower-connector-lora` automatically enables LoRA, so you can omit `--enable-lora`.
+
+This feature does not support batch-level DP for the multi-modal encoder (`mm_encoder_tp_mode="data"`).
 
 ## Default LoRA Models For Multimodal Models
 
@@ -560,3 +576,34 @@ vllm serve model --enable-lora --enable-lora-embedding-modules
 If an adapter contains weights for an embedding module excluded by default, vLLM logs a warning, skips those weights, and applies the remaining enabled weights. Use an explicit `--lora-target-modules` list for finer control, such as enabling input embedding LoRA without `lm_head`.
 
 Enabling `lm_head` LoRA through either option disables prompt scoring for the deployment. Requests using `prompt_logprobs` (including `0`) or `prompt_logprob_token_ids` receive a validation error. This restriction also applies to base-model requests because they can be batched with LoRA requests. Input embedding LoRA supports prompt scoring when `lm_head` LoRA is disabled.
+
+### Data Parallel Compatibility
+
+These restrictions apply to MoE models with data parallel size greater than
+one, with or without expert parallelism. Dense models and single-DP-rank
+deployments retain the usual LoRA behavior.
+
+MoE data-parallel LoRA requires `vllm serve` or `AsyncLLM` with internal load
+balancing. External/hybrid load balancing and the synchronous `LLM` engine
+(offline SPMD, including `external_launcher`) are not supported.
+
+LoRA also requires `VLLM_ALLOW_RUNTIME_LORA_UPDATING=0` (the default) and
+`--max-cpu-loras` equal to `--max-loras`. All adapters must remain resident
+in the same GPU slots across ranks, and the number of registered adapters
+cannot exceed `--max-loras`.
+
+Declare all adapters using `--lora-modules` or `default_mm_loras`, with no
+more adapters in total than `--max-loras`. Before serving requests, every API
+process preloads the same adapter list in the same order, waiting for all DP
+ranks to finish each adapter before loading the next one. A failed preload
+prevents startup.
+
+HTTP inference requests may only use adapters preloaded at startup. In a
+standalone Python `AsyncLLM` instance without a startup adapter list, passing a
+`LoRARequest` automatically loads the adapter on all DP ranks before inference.
+The same capacity limit applies, and adapter IDs cannot be reassigned. Unloading
+and in-place replacement are not supported.
+
+### EPLB Compatibility
+
+LoRA is not supported with EPLB because LoRA adapter weights are not migrated with the experts.
