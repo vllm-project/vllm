@@ -302,6 +302,35 @@ vllm serve MODEL \
 SBW does not support speculative decoding; the combination is rejected at
 startup.
 
+#### Delta and quality
+
+`sbw_delta` trades detection strength against output quality: the bias
+pushes token selection away from the model distribution, and larger
+values push harder. The trade is task-dependent and not free even at the
+default. Measured on Qwen3-8B English-to-Hindi translation (FLORES
+devtest, last 756 sentences, greedy, thinking disabled, up to 512 new
+tokens, 8 keys per cell; sentence chrF averaged over keys, stock
+baseline 44.63):
+
+| Scheme | `sbw_delta` | Sentence chrF | Keys below stock |
+| --- | --- | --- | --- |
+| `lefthash` (default) | 1.0 | 44.73 | 2/8 |
+| `lefthash` (default) | 2.0 | 44.34 | 7/8 |
+| `selfhash` | 1.0 | 44.54 | 5/8 |
+| `selfhash` | 2.0 | 43.96 | 8/8 |
+
+Lower delta recovers quality in both schemes, and the default
+`lefthash` costs about a third of what `selfhash` costs at the same
+delta. Quality loss concentrates on positions where the model is
+uncertain - the same positions where the bias can flip the decision,
+and therefore where the watermark signal lives. On sharply-peaked,
+constrained decoding both effects are small: at delta 2.0 only 2-3% of
+the watermarked translations detect at p <= 0.01 (mean z ~ +0.4,
+against a 0.6% false-positive rate on stock text), while open-ended
+generation embeds the same setting strongly (91-97% detection; see the
+calibration notes in Limitations). Evaluate quality and detection on
+the served task before choosing a delta.
+
 ### SynthID-Text
 
 [SynthID-Text](https://www.nature.com/articles/s41586-024-08025-4) is planned but
@@ -411,8 +440,8 @@ watermarked output or to modify watermarked text so it is no longer detected.
 - With probabilistic drafts, not all watermarking algorithms have native
   speculative-decoding support. Greedy drafts work with every algorithm.
 - High `sbw_delta` values bias token selection away from the model distribution,
-  which can reduce output quality. The default of 2.0 is a reasonable starting
-  point; lower values reduce the effect on quality at the cost of weaker signal.
+  which can reduce output quality; the measured trade-off against detection is in
+  [Delta and quality](#delta-and-quality).
 - Models that replace the vLLM sampler with a custom sampler cannot use
   configured watermarking.
 - Global custom logits processors are not supported.
