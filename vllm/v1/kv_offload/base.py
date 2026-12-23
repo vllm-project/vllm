@@ -515,11 +515,12 @@ class OffloadingManager(ABC):
         positions are parallel, as for commit_hits(), and may name a longer
         prefix than the tiers can serve.
 
-        The manager converges lookups that answer RETRY and then commits the
-        hint's whole key set or declines it; it never commits a subset. A
-        committed hint is promoted, and its job closes once its keys are
-        readable, once its promotion settles, or on cache reset. A manager
-        with nothing to promote may do nothing.
+        The manager converges lookups that answer RETRY, for a bounded wait,
+        and then commits the hint's whole key set or declines it; it never
+        commits a subset. A committed hint is promoted, and its job closes once
+        its keys are readable, once its promotion settles, when its lookups
+        stop settling, or on cache reset. A manager with nothing to promote
+        may do nothing.
 
         Args:
             keys: Keys to warm, in load order.

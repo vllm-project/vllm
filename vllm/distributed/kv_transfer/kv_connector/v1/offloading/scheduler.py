@@ -36,10 +36,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _ConnectorMetricName,
     _TransferMetricName,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.prefetch import (
-    decode_prefetch_hashes,
-    plan_prefetch,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     CommittedLoadPlan,
     GroupOffloadConfig,
@@ -48,6 +44,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestGroupState,
     RequestOffloadState,
     SchedulerOffloadConfig,
+    _ChunkKeys,
     parse_load_tier_filter,
     resolve_mamba_align_size,
 )
@@ -89,6 +86,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.cpu.hints import parse_cpu_actions
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -1500,7 +1498,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
-        prefetch_hashes = decode_prefetch_hashes(request.kv_hints)
         req_status = RequestOffloadState(
             config=self.config,
             req=request,
@@ -1512,14 +1509,45 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.offloading_context = self.manager.on_new_request(
                     req_status.make_req_context()
                 )
-                if prefetch_hashes and self._offloading_enabled:
-                    planned = self._plan_prefetch(prefetch_hashes)
-                    if planned is not None:
-                        self.manager.prefetch(*planned)
+                self._hand_over_prefetch_hints(request)
         except Exception:
             del self._req_status[request.request_id]
             raise
         self._events_tracker.on_new_request(request, self.config.kv_group_configs)
+
+    def _hand_over_prefetch_hints(self, request: Request) -> None:
+        """Hand every `cpu.prefetch` action the request carries to the manager.
+
+        A hint only warms the cache for a load still to come, so one that
+        cannot be parsed, planned or submitted is dropped without failing the
+        request that carried it.
+        """
+        if (
+            request.kv_hints is None
+            or not self._offloading_enabled
+            or not self.access_mode.can_read
+        ):
+            return
+        try:
+            prefetches = parse_cpu_actions(
+                request.kv_hints, request.session_id
+            ).prefetches
+        except Exception:
+            logger.warning(
+                "Ignoring kv_hints of request %s", request.request_id, exc_info=True
+            )
+            return
+        for hashes in prefetches:
+            try:
+                planned = self._plan_prefetch(hashes)
+                if planned is not None:
+                    self.manager.prefetch(*planned)
+            except Exception:
+                logger.warning(
+                    "Ignoring a prefetch hint of request %s",
+                    request.request_id,
+                    exc_info=True,
+                )
 
     def refresh_request(self, req_id: str) -> None:
         """Refresh one deferred lookup at the manager's safe point.
@@ -1875,7 +1903,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_context = req_status.make_req_context(probe.load_tier_filter)
         missing: list[tuple[GroupOffloadConfig, int, OffloadKey]] = []
         for group_config, group_state, start_chunk_idx in self._load_ranges(
-            req_status, num_cached_tokens
+            req_status.group_states,
+            req_status.req.num_tokens,
+            num_cached_tokens,
+            req_status.num_locally_computed_tokens,
         ):
             end_chunk_idx = num_cached_tokens // group_config.tokens_per_chunk
             for chunk_idx in range(start_chunk_idx, end_chunk_idx):
@@ -1907,16 +1938,30 @@ class OffloadingConnectorScheduler(OffloadingParent):
         return readable
 
     def _load_ranges(
-        self, req_status: RequestOffloadState, num_cached_tokens: int
+        self,
+        group_states: Sequence[RequestGroupState],
+        num_tokens: int,
+        num_cached_tokens: int,
+        num_locally_computed_tokens: int = 0,
     ) -> Iterator[tuple[GroupOffloadConfig, RequestGroupState, int]]:
         """Yield each group with the first chunk a load to `num_cached_tokens`
-        reads."""
-        local_tokens = req_status.num_locally_computed_tokens
+        reads.
+
+        Args:
+            group_states: One state per KV cache group, in config order.
+            num_tokens: Tokens the request holds; a DFlash group's anchor is
+                taken from it.
+            num_cached_tokens: The load's boundary.
+            num_locally_computed_tokens: Tokens the request holds on device.
+
+        """
         for group_config, group_state in zip(
-            self.config.kv_group_configs, req_status.group_states
+            self.config.kv_group_configs, group_states
         ):
-            start_chunk_idx = local_tokens // group_config.tokens_per_chunk
-            anchor_chunk = group_config.cache_hit_first_chunk(req_status.req.num_tokens)
+            start_chunk_idx = (
+                num_locally_computed_tokens // group_config.tokens_per_chunk
+            )
+            anchor_chunk = group_config.cache_hit_first_chunk(num_tokens)
             if anchor_chunk is not None:
                 # The generic window would include chunks that were never stored.
                 start_chunk_idx = max(start_chunk_idx, anchor_chunk)
@@ -1937,7 +1982,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         keys: list[OffloadKey] = []
         positions: list[int] = []
         for group_config, group_state, start_chunk_idx in self._load_ranges(
-            req_status, num_cached_tokens
+            req_status.group_states,
+            req_status.req.num_tokens,
+            num_cached_tokens,
+            req_status.num_locally_computed_tokens,
         ):
             group = self._group_load_keys(
                 req_status,
@@ -1949,6 +1997,27 @@ class OffloadingConnectorScheduler(OffloadingParent):
             keys.extend(group.keys)
             positions.extend(group.positions)
         return KeyBatch(keys, positions)
+
+    @staticmethod
+    def _chunk_keys(
+        group_config: GroupOffloadConfig,
+        offload_keys: Sequence[OffloadKey],
+        start_chunk_idx: int,
+        end_chunk_idx: int,
+    ) -> KeyBatch:
+        """Return one group's keys and end tokens for chunks in
+        [start_chunk_idx, end_chunk_idx)."""
+        stride = group_config.tokens_per_chunk
+        return KeyBatch(
+            list(offload_keys[start_chunk_idx:end_chunk_idx]),
+            list(
+                range(
+                    (start_chunk_idx + 1) * stride,
+                    (end_chunk_idx + 1) * stride,
+                    stride,
+                )
+            ),
+        )
 
     def _group_load_keys(
         self,
@@ -1968,17 +2037,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
             f"request {req_status.req.request_id} has "
             f"{len(offload_keys)} offload keys, needs {end_chunk_idx}"
         )
-        keys = list(offload_keys[start_chunk_idx:end_chunk_idx])
-        stride = group_config.tokens_per_chunk
-        positions = list(
-            range((start_chunk_idx + 1) * stride, (end_chunk_idx + 1) * stride, stride)
+        batch = self._chunk_keys(
+            group_config, offload_keys, start_chunk_idx, end_chunk_idx
         )
         if partial_tail_boundary is not None:
-            positions.append(partial_tail_boundary)
-            keys.append(
+            batch.positions.append(partial_tail_boundary)
+            batch.keys.append(
                 req_status.register_boundary_key(group_config, partial_tail_boundary)
             )
-        return KeyBatch(keys, positions)
+        return batch
 
     def _reserve_sync_load(
         self,
@@ -2807,24 +2874,53 @@ class OffloadingConnectorScheduler(OffloadingParent):
         with self._manager_locked():
             self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
-    def _prefetch_load_window(self, group_idx: int, num_tokens: int) -> int | None:
-        """Trailing chunks of the group a load ending at `num_tokens` reads."""
-        group_config = self._group_configs_by_id[group_idx]
-        return group_config.load_window_size_in_chunks(num_tokens)
-
     def _plan_prefetch(
-        self, hashes: tuple[bytes, ...]
+        self, hashes: Sequence[bytes]
     ) -> tuple[tuple[OffloadKey, ...], tuple[int, ...]] | None:
-        """Keys and positions a prefetch hint names, or None."""
-        return plan_prefetch(
-            hashes,
-            tokens_per_hash=self.config.tokens_per_hash,
-            hashes_per_chunk={
-                group_idx: config.hashes_per_chunk
-                for group_idx, config in self._group_configs_by_id.items()
-            },
-            load_window=self._prefetch_load_window,
+        """Return the keys and end tokens of the load a prefetch hint precedes.
+
+        The hint names the block-hash prefix of a request still on its way.
+        That load ends at the longest whole-chunk boundary every KV cache group
+        shares within the prefix, and reads the range the load path reads for
+        it. None when the prefix holds no such boundary or reads no key.
+        """
+        group_configs = self.config.kv_group_configs
+        tokens_per_hash = self.config.tokens_per_hash
+        if not group_configs or tokens_per_hash <= 0:
+            return None
+        boundary_hashes = math.lcm(
+            *(config.hashes_per_chunk for config in group_configs)
         )
+        if boundary_hashes <= 0:
+            return None
+        num_hashes = len(hashes) // boundary_hashes * boundary_hashes
+        if num_hashes == 0:
+            return None
+        num_cached_tokens = num_hashes * tokens_per_hash
+        group_states = tuple(
+            RequestGroupState(
+                _ChunkKeys(hashes, config.group_idx, config.hashes_per_chunk)
+            )
+            for config in group_configs
+        )
+        keys: list[OffloadKey] = []
+        positions: list[int] = []
+        for group_config, group_state, start_chunk_idx in self._load_ranges(
+            group_states,
+            len(hashes) * tokens_per_hash,
+            num_cached_tokens,
+        ):
+            batch = self._chunk_keys(
+                group_config,
+                group_state.offload_keys,
+                start_chunk_idx,
+                cdiv(num_cached_tokens, group_config.tokens_per_chunk),
+            )
+            keys.extend(batch.keys)
+            positions.extend(batch.positions)
+        if not keys:
+            return None
+        return tuple(keys), tuple(positions)
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None

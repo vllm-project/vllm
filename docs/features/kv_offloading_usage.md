@@ -73,21 +73,25 @@ the request that will read it is still on its way:
 }
 ```
 
-The payload lists prefix block hashes in token order. The connector names the
-keys and positions of the chunks a load to the hinted end reads, per KV cache
-group, and hands them to the offloading manager; a group that loads only its
-sliding window (hybrid models) is keyed over that window alone, so its first
-chunks are not asked for. The manager's `prefetch()` owns the job from then on,
-so it starts promoting the chunks from secondary tiers into the CPU primary tier
-ahead of the request. A hint that leaves no whole chunk opens no job. The job
-closes once its promotions have settled, or on cache reset. Nothing is loaded
-into GPU memory and no GPU block is reserved: the request later loads the
+The payload lists prefix block hashes in token order. A hint is expressed as
+the load it precedes: the connector names the chunks the load path itself would
+read for a load ending at the hinted prefix, per KV cache group, and hands them
+to the offloading manager. A group that loads only its sliding window (hybrid
+models) is keyed over that window alone, so its first chunks are not asked for;
+a DFlash group is keyed from its anchor chunk, as a real load is. Every
+`cpu.prefetch` action the request carries is handed over. A connector that does
+not read offloaded KV ignores prefetch hints. The manager's `prefetch()` owns
+the job from then on, so it starts promoting the chunks from secondary tiers
+into the CPU primary tier ahead of the request. A hint that leaves no whole
+chunk opens no job. The job closes once its promotions have settled, on cache
+reset, or when its lookups keep answering RETRY past a bounded wait. Nothing is
+loaded into GPU memory and no GPU block is reserved: the request later loads the
 chunks through the ordinary load path.
 
-The manager probes the tiers and commits that whole key set, retrying a lookup
-that has not settled yet instead of dropping the hint; a key that is gone
-declines the hint. A hint that arrives while the offloading workers are not
-ready yet is dropped.
+The manager probes the tiers and commits that whole key set, waiting a bounded
+time for a lookup that has not settled yet; a key that is gone declines the
+hint. A hint that arrives while the offloading workers are not ready yet is
+dropped.
 
 !!! warning
     Prefetch hints are experimental and subject to change.

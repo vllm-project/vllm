@@ -5033,6 +5033,23 @@ def test_prefetch_waits_out_a_retry_then_promotes_and_closes():
     assert [mgr.lookup(key, ctx) for key in keys] == [LookupResult.HIT] * 2
 
 
+def test_prefetch_drops_a_hint_that_keeps_answering_retry(monkeypatch):
+    from vllm.v1.kv_offload.tiering import manager as manager_module
+
+    monkeypatch.setattr(manager_module, "_PREFETCH_RETRY_TIMEOUT_S", 0.0)
+    mgr, sec = _make_hint_tiering(2)
+    sec.lookup_result = LookupResult.RETRY
+
+    mgr.prefetch(to_keys([1, 2]), [16, 32])
+    hint_id = next(iter(mgr._prefetch_jobs))
+    mgr.on_schedule_end(_PREFETCH_STEP)
+
+    assert sec.submitted_loads == []
+    assert mgr._prefetch_jobs == {}
+    assert hint_id not in mgr._req_state
+    assert not mgr.has_pending_work()
+
+
 def test_prefetch_promotes_a_windowed_group_with_the_full_attention_group():
     mgr, sec = _make_hint_tiering(6)
     full = [make_offload_key(bytes([i]), 0) for i in range(4)]

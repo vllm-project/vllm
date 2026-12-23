@@ -94,6 +94,10 @@ _TIER_POLL_BACKOFF_S = 1.0
 _TIER_POLL_ERROR_LOG_INTERVAL_S = 30.0
 # How long shutdown() waits for the thread to finish its round.
 _TIER_POLL_JOIN_TIMEOUT_S = 5.0
+# How long a hint's lookup may keep answering RETRY before the hint is dropped.
+# A hint only warms the cache; a tier that never settles must not keep the
+# hint's job (and its request state) open forever.
+_PREFETCH_RETRY_TIMEOUT_S = 10.0
 
 
 @dataclass(slots=True)
@@ -134,6 +138,8 @@ class PrefetchJob:
     keys: tuple[OffloadKey, ...]
     positions: tuple[int, ...]
     committed: bool = False
+    # Drop the hint if its lookups still answer RETRY at this monotonic time.
+    retry_deadline: float = 0.0
 
 
 PrimaryAllocFn = Callable[
@@ -1246,6 +1252,7 @@ class TieringOffloadingManager(OffloadingManager):
             req_context=req_context,
             keys=tuple(keys),
             positions=tuple(positions),
+            retry_deadline=time.monotonic() + _PREFETCH_RETRY_TIMEOUT_S,
         )
 
     def _advance_prefetch_jobs(self) -> None:
@@ -1262,7 +1269,8 @@ class TieringOffloadingManager(OffloadingManager):
         The hint names the key set one load to its end reads, load windows
         included, so that set is what the job promotes: a shorter prefix
         could need window chunks the hint never named. A RETRY keeps the job
-        open for a later step; a key that is gone closes it.
+        open for a later step, but not past the hint's retry deadline; a key
+        that is gone closes it.
         """
         ctx = job.req_context
         results = [self.lookup(key, ctx) for key in job.keys]
@@ -1270,6 +1278,9 @@ class TieringOffloadingManager(OffloadingManager):
             self._close_prefetch_job(req_id)
             return
         if any(result is LookupResult.RETRY for result in results):
+            if time.monotonic() < job.retry_deadline:
+                return
+            self._close_prefetch_job(req_id)
             return
         committed = self.commit_hits(job.keys, job.positions, ctx)
         if committed is None or committed.readable:

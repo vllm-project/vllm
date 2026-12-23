@@ -132,12 +132,14 @@ search for `from vllm` under the package and fix the one you touch.
 ## Prefetch hints
 
 `cpu.*` hint actions are decoded by the CPU tier's `parse_cpu_actions`
-(`cpu/hints.py`). The connector decodes `cpu.prefetch` through it, turns the
-block hashes into offload keys and positions (`offloading/prefetch.py`), and
-hands them to the manager. The tiering manager owns the hint's job (lookup,
-all-or-none commit, promotion, close) under a synthetic request id that no
-client request can mint; each tier sees the hint through the ordinary
-`on_new_request` / `on_request_finished` calls.
+(`cpu/hints.py`). For every `cpu.prefetch` action, the connector expresses the
+hint as the load it precedes: the keys are the chunks the load path reads for
+a load ending at the hinted prefix, named by that same chunk-range rule. A
+readable connector hands them to the manager. The tiering manager owns the
+hint's job (lookup, all-or-none commit, promotion, close) under a synthetic
+request id that no client request can mint; each tier sees the hint through the
+ordinary `on_new_request` / `on_request_finished` calls. A hint whose lookup
+keeps answering RETRY is dropped after a bounded wait.
 
 ## Where does my change go?
 
