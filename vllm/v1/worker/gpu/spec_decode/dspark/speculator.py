@@ -91,6 +91,15 @@ class DSparkSpeculator(DFlashSpeculator):
         # Whether the markov bias is fused into the Gumbel sample kernel.
         self._fuse_markov_bias: bool = False
 
+    def _use_narrow_draft_block(self, speculative_config) -> bool:
+        if speculative_config.narrow_dflash_draft_block:
+            logger.warning(
+                "narrow_dflash_draft_block is ignored for %s, which sets its "
+                "draft width through supports_scheduled_width.",
+                self._speculator_name,
+            )
+        return False
+
     def _get_decode_query_lens(self) -> dict[int, int]:
         """Maximum batch size for each physical draft query length."""
         if not self.supports_scheduled_width or not getattr(

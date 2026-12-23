@@ -45,6 +45,9 @@ class DFlashSpeculator(DraftModelSpeculator):
     # load_draft_model.
     shared_head_dtype: torch.dtype | None = None
     _speculator_name = "DFlash"  # For logging, so we can share methods with subclasses
+    # Whether SpeculativeConfig.narrow_dflash_draft_block may run this head's
+    # draft pass at the scheduled K.
+    _supports_narrow_draft_block = True
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         parallel_config = vllm_config.parallel_config
@@ -156,6 +159,15 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.num_speculative_steps, dtype=torch.int32, device=device
         ).repeat(self.max_num_reqs)
 
+        self.narrow_draft_block = self._use_narrow_draft_block(speculative_config)
+        # sample_col for each draft width, keyed by the number of draft steps.
+        self._sample_cols = {self.num_speculative_steps: self.sample_col}
+        if self.narrow_draft_block:
+            for k in range(1, self.num_speculative_steps):
+                self._sample_cols[k] = torch.arange(
+                    k, dtype=torch.int32, device=device
+                ).repeat(self.max_num_reqs)
+
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
 
@@ -170,8 +182,34 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Its KV cache is in the draft's dtype, as in load_dflash_model.
         return with_draft_dtype(config, self.dtype)
 
+    def _use_narrow_draft_block(self, speculative_config) -> bool:
+        if not speculative_config.narrow_dflash_draft_block:
+            return False
+        if not self._supports_narrow_draft_block:
+            raise ValueError(
+                f"narrow_dflash_draft_block is not supported for "
+                f"{self._speculator_name}."
+            )
+        if not speculative_config.uses_dynamic_speculative_decoding():
+            logger.warning(
+                "narrow_dflash_draft_block has no effect without "
+                "num_speculative_tokens_per_batch_size."
+            )
+            return False
+        return True
+
     def _get_decode_query_lens(self) -> dict[int, int]:
-        return {self.num_query_per_req: self.max_num_reqs}
+        if not self.narrow_draft_block:
+            return {self.num_query_per_req: self.max_num_reqs}
+        # One width per scheduled K, each up to the largest batch that drafts
+        # it, mirroring the target's verify widths (K + 1).
+        offset = int(self.sample_from_anchor)
+        target_lens = self.vllm_config.get_decode_cudagraph_query_lens(
+            self.num_speculative_steps + 1
+        )
+        return {
+            q - offset: max_reqs for q, max_reqs in target_lens.items() if q > 1
+        } or {self.num_query_per_req: self.max_num_reqs}
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         wants_full = (
@@ -439,7 +477,7 @@ class DFlashSpeculator(DraftModelSpeculator):
             num_tokens_across_dp,
             cudagraph_runtime_mode,
         )
-        num_sample = num_reqs * self.num_speculative_steps
+        num_sample = num_reqs * num_draft_steps
         sample_hidden_states = last_hidden_states[self.sample_indices[:num_sample]]
         # sample_pos is the predicted token's position P. Sampling keys a draw
         # by the position before the sampled token, P-1.
@@ -449,12 +487,12 @@ class DFlashSpeculator(DraftModelSpeculator):
             self.sample_idx_mapping[:num_sample],
             self.temperature,
             self.seeds,
-            self.sample_col[:num_sample],
+            self._sample_cols[num_draft_steps][:num_sample],
             self.draft_logits,
-            num_steps=self.num_speculative_steps,
+            num_steps=num_draft_steps,
         )
-        self.draft_tokens[:num_reqs] = draft_tokens.view(
-            num_reqs, self.num_speculative_steps
+        self.draft_tokens[:num_reqs, :num_draft_steps] = draft_tokens.view(
+            num_reqs, num_draft_steps
         )
 
     def _num_graph_context_tokens(self, num_reqs: int, num_draft_steps: int) -> int:
