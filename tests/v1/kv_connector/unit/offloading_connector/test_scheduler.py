@@ -111,7 +111,9 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
     ChunkedLocalAttentionManager,
+    DFlashSlidingWindowManager,
     HiSparseHostManager,
+    RSWAManager,
     SlidingWindowManager,
     SparseSlidingWindowManager,
 )
@@ -7036,7 +7038,9 @@ def test_async_load_fences_block_writes(
                 mamba_type=MambaAttentionBackendEnum.GDN_ATTN,
             ),
         )
-        prefix_tokens, producer_tokens = 8, 20
+        # The producer's prompt and first decode step (with MTP lookahead) fill
+        # the pool.
+        prefix_tokens, producer_tokens = 8, 17
     else:
         swa_spec = (
             replace(spec, dtype=torch.bfloat16) if layout == "mixed-swa" else spec
@@ -8622,6 +8626,132 @@ def test_stale_sliding_window_block_after_prepare_store_failure(
     )
 
 
+def _rswa_runner(request_runner, async_scheduling: bool, block_size: int):
+    return request_runner(
+        block_size=block_size,
+        # With 5 blocks, freed gap blocks are reused by the same request at once.
+        num_gpu_blocks=5,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer0"],
+                AttentionSpec(
+                    block_size=block_size,
+                    num_kv_heads=1,
+                    head_size=1,
+                    dtype=torch.float32,
+                ),
+                manager_cls=RSWAManager,
+                manager_config=RSWAManager.config(rswa_window=2 * block_size),
+            ),
+        ],
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_rswa_gap_block_after_prepare_store_failure(
+    request_runner, async_scheduling: bool
+):
+    """R-SWA frees decode blocks between the prompt and the window.
+    While stores are delayed, a freed and reused block must not be stored at
+    its old position.
+    """
+    block_size = 4
+    runner = _rswa_runner(request_runner, async_scheduling, block_size)
+    runner.new_request(token_ids=[0] * block_size)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: None
+    )
+    # Offsets 1 and 2 leave the window, and their blocks are reused.
+    runner.run(decoded_tokens=[0] * block_size * 5)
+
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    block_hashes = runner.scheduler.requests["0"].block_hashes
+    live = (0, 3, 4) if async_scheduling else (0, 3, 4, 5)
+    runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_stored=live)
+    for i in live:
+        key = make_offload_key(block_hashes[i], 0)
+        assert runner.offloaded[(key, 0)] == GPUBlock(0, i)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_rswa_gap_block_not_counted_as_dropped(request_runner, async_scheduling: bool):
+    """Gap blocks that left the R-SWA window before the drain are not dropped
+    stores.
+    """
+    block_size = 4
+    runner = _rswa_runner(request_runner, async_scheduling, block_size)
+    # Only the drain stores, so the gap chunks are still pending when it runs.
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, drain=False, **_: (
+            generate_store_output(keys) if drain else None
+        )
+    )
+    runner.new_request(token_ids=[0] * block_size)
+    runner.run(
+        decoded_tokens=[0] * block_size * 5 + [EOS_TOKEN_ID],
+        expected_stored=(0, 3, 4) if async_scheduling else (0, 3, 4, 5),
+    )
+    reduced = _reduce_kv_connector_stats(runner)
+    assert not reduced.get(_ConnectorMetricName.DROPPED_CHUNKS)
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_rswa_gap_block_fenced_while_stored(request_runner, async_scheduling: bool):
+    """A store of an R-SWA gap block that is still in flight when the block is
+    freed and reused must be flushed first.
+    """
+    block_size = 4
+    runner = _rswa_runner(request_runner, async_scheduling, block_size)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=[0] * block_size)
+    # The stores of offsets 1 and 2 are flushed when their blocks are reused
+    # for offsets 4 and 5.
+    runner.run(
+        decoded_tokens=[0] * block_size * 5,
+        complete_transfers=False,
+        expected_stored=(4, 5),
+        expected_flushed=(4, 5),
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+def test_rswa_gap_block_after_cache_reset(request_runner, async_scheduling: bool):
+    """A connector cache reset restarts stores from chunk 0 for running
+    requests.
+    The restarted store must skip the R-SWA gap blocks, which now hold other
+    offsets, and store the blocks the request still holds.
+    """
+    block_size = 4
+    runner = _rswa_runner(request_runner, async_scheduling, block_size)
+    runner.manager.prepare_store.side_effect = (
+        lambda keys, positions, req_context, trigger, **_: generate_store_output(keys)
+    )
+    runner.new_request(token_ids=[0] * block_size)
+    # Offsets 1 and 2 are stored, then leave the window, and their blocks are
+    # reused for offsets 4 and 5.
+    # Without async scheduling, the block of offset 3 is also reused, for offset 6.
+    runner.run(
+        decoded_tokens=[0] * (block_size * 5 + 2),
+        expected_stored=(0, 3, 4, 5) if async_scheduling else (0, 4, 5, 6),
+    )
+
+    # The GPU prefix cache is busy, but the connector cache is still reset.
+    runner.scheduler.reset_prefix_cache(reset_connector=True)
+    runner.offloaded.clear()
+
+    live = (0, 3, 4, 5) if async_scheduling else (0, 4, 5)
+    runner.run(decoded_tokens=[0, 0], expected_stored=live)
+    block_hashes = runner.scheduler.requests["0"].block_hashes
+    assert runner.offloaded == {
+        (make_offload_key(block_hashes[i], 0), 0): GPUBlock(0, i) for i in live
+    }
+
+
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_stale_sliding_window_block_after_cache_reset(
     request_runner, async_scheduling: bool
@@ -9785,6 +9915,110 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
         decoded_tokens=[EOS_TOKEN_ID],
         expected_loaded=(*((0, i) for i in range(6)), (1, 23)),
         expected_stored=((0, 6), (0, 7), (1, 31)),
+    )
+
+
+@pytest.mark.parametrize("async_scheduling", [True, False])
+@pytest.mark.parametrize(
+    (
+        "blocks_per_chunk",
+        "num_speculative_tokens",
+        "fa_block",
+        "draft_block",
+        "fa_stop",
+        "fa_loaded",
+        "draft_run1",
+        "draft_loaded",
+        "draft_run2",
+    ),
+    [
+        # Stored from chunk 69; a full window before the hit needs [68, 100).
+        pytest.param(
+            1, 1, 16, 4, 25, 25, (69, 101), (69, 100), ((100, 101),), id="bpc1-mixed"
+        ),
+        # The request reads from block 69, in the stored chunk 34.
+        pytest.param(
+            2, 7, 4, 4, 100, 100, (68, 100), (68, 100), (), id="bpc2-chunk-stored"
+        ),
+        # Block 68 is null, so chunk 34 is not stored and the hit ends below it.
+        pytest.param(
+            2,
+            1,
+            4,
+            4,
+            100,
+            68,
+            (70, 100),
+            (0, 0),
+            ((70, 100),),
+            id="bpc2-chunk-not-stored",
+        ),
+    ],
+)
+def test_dflash_tail_anchored_offload_lookup(
+    request_runner,
+    async_scheduling: bool,
+    blocks_per_chunk: int,
+    num_speculative_tokens: int,
+    fa_block: int,
+    draft_block: int,
+    fa_stop: int,
+    fa_loaded: int,
+    draft_run1: tuple[int, int],
+    draft_loaded: tuple[int, int],
+    draft_run2: tuple[tuple[int, int], ...],
+):
+    """A hit needs only the drafter's stored tail, not a full window before it."""
+
+    def grp_blocks(group: int, rng: tuple[int, int]) -> tuple:
+        return tuple((group, i) for i in range(*rng))
+
+    spec_kwargs: dict[str, Any] = dict(num_kv_heads=1, head_size=1, dtype=torch.float32)
+    # 5 past the hit boundary (400); up to 4 past, the full window is stored.
+    prompt = list(range(405))
+    runner = request_runner(
+        block_size=draft_block,
+        num_gpu_blocks=256,
+        blocks_per_chunk=blocks_per_chunk,
+        async_scheduling=async_scheduling,
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["full"], AttentionSpec(block_size=fa_block, **spec_kwargs)
+            ),
+            make_kv_cache_group(
+                ["draft"],
+                DFlashSlidingWindowManager.layer_config(
+                    AttentionSpec(block_size=draft_block, **spec_kwargs),
+                    sliding_window=128,
+                    num_speculative_tokens=num_speculative_tokens,
+                    max_in_flight_steps=1,
+                ),
+            ),
+        ],
+    )
+    stored_keys: set[OffloadKey] = set()
+
+    def store(keys, *_, **__):
+        stored_keys.update(keys)
+        return generate_store_output(keys)
+
+    runner.manager.prepare_store.side_effect = store
+    runner.new_request(token_ids=prompt)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_stored=grp_blocks(0, (0, fa_stop)) + grp_blocks(1, draft_run1),
+    )
+
+    runner.scheduler.reset_prefix_cache()
+    runner.manager.lookup.side_effect = lambda key, req_context, **_: (
+        LookupResult.HIT if key in stored_keys else LookupResult.MISS
+    )
+    runner.new_request(token_ids=prompt)
+    runner.run(
+        decoded_tokens=[EOS_TOKEN_ID],
+        expected_loaded=grp_blocks(0, (0, fa_loaded)) + grp_blocks(1, draft_loaded),
+        expected_stored=grp_blocks(0, (fa_loaded, fa_stop))
+        + tuple(b for rng in draft_run2 for b in grp_blocks(1, rng)),
     )
 
 
