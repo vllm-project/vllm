@@ -1,6 +1,6 @@
 {
   "title": "vLLM · UMBP transfers",
-  "description": "Worker transfer counters by operation, model, engine and scrape target. Rates require two samples. Raw values show the first report. Empty series stay empty.",
+  "description": "Totals across engines and replicas for each model and operation. Rates require two samples. Raw values show the first report. Empty series stay empty.",
   "schemaVersion": 39,
   "id": null,
   "uid": null,
@@ -69,8 +69,8 @@
           "editorMode": "code",
           "range": true,
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "legendFormat": "{{operation}} · {{model_name}} · engine {{engine}} · {{job}} / {{instance}}",
-          "expr": "rate(vllm:umbp_transfer_bytes_total{model_name=~\"$model_name\",operation=~\"$operation\"}[$__rate_interval])"
+          "legendFormat": "{{operation}} · {{model_name}}",
+          "expr": "sum by (model_name, operation) (rate(vllm:umbp_transfer_bytes_total{model_name=~\"$model_name\",operation=~\"$operation\"}[$__rate_interval]))"
         }
       ]
     },
@@ -124,8 +124,8 @@
           "editorMode": "code",
           "range": true,
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "legendFormat": "{{operation}} · {{model_name}} · engine {{engine}} · {{job}} / {{instance}}",
-          "expr": "rate(vllm:umbp_transfer_failed_total{model_name=~\"$model_name\",operation=~\"$operation\"}[$__rate_interval])"
+          "legendFormat": "{{operation}} · {{model_name}}",
+          "expr": "sum by (model_name, operation) (rate(vllm:umbp_transfer_failed_total{model_name=~\"$model_name\",operation=~\"$operation\"}[$__rate_interval]))"
         }
       ]
     },
@@ -179,8 +179,8 @@
           "editorMode": "code",
           "range": true,
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "legendFormat": "{{operation}} · {{model_name}} · engine {{engine}} · {{job}} / {{instance}}",
-          "expr": "rate(vllm:umbp_transfer_submitted_total{model_name=~\"$model_name\",operation=~\"$operation\"}[$__rate_interval])"
+          "legendFormat": "{{operation}} · {{model_name}}",
+          "expr": "sum by (model_name, operation) (rate(vllm:umbp_transfer_submitted_total{model_name=~\"$model_name\",operation=~\"$operation\"}[$__rate_interval]))"
         }
       ]
     },
@@ -234,14 +234,14 @@
           "editorMode": "code",
           "range": true,
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "legendFormat": "{{operation}} · {{model_name}} · engine {{engine}} · {{job}} / {{instance}}",
-          "expr": "rate(vllm:umbp_transfer_completed_total{model_name=~\"$model_name\",operation=~\"$operation\"}[$__rate_interval])"
+          "legendFormat": "{{operation}} · {{model_name}}",
+          "expr": "sum by (model_name, operation) (rate(vllm:umbp_transfer_completed_total{model_name=~\"$model_name\",operation=~\"$operation\"}[$__rate_interval]))"
         }
       ]
     },
     {
       "id": 5,
-      "title": "Completed bytes since reset",
+      "title": "Completed bytes across targets",
       "description": "Completed bytes. The raw value is visible as soon as the first sample arrives.",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
@@ -289,14 +289,14 @@
           "editorMode": "code",
           "range": true,
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "legendFormat": "{{operation}} · {{model_name}} · engine {{engine}} · {{job}} / {{instance}}",
-          "expr": "vllm:umbp_transfer_bytes_total{model_name=~\"$model_name\",operation=~\"$operation\"}"
+          "legendFormat": "{{operation}} · {{model_name}}",
+          "expr": "sum by (model_name, operation) (vllm:umbp_transfer_bytes_total{model_name=~\"$model_name\",operation=~\"$operation\"})"
         }
       ]
     },
     {
       "id": 6,
-      "title": "Failed objects since reset",
+      "title": "Failed objects across targets",
       "description": "Zero means the connector reported the operation. A missing series can mean it has never reported the operation.",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
@@ -344,8 +344,8 @@
           "editorMode": "code",
           "range": true,
           "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
-          "legendFormat": "{{operation}} · {{model_name}} · engine {{engine}} · {{job}} / {{instance}}",
-          "expr": "vllm:umbp_transfer_failed_total{model_name=~\"$model_name\",operation=~\"$operation\"}"
+          "legendFormat": "{{operation}} · {{model_name}}",
+          "expr": "sum by (model_name, operation) (vllm:umbp_transfer_failed_total{model_name=~\"$model_name\",operation=~\"$operation\"})"
         }
       ]
     }

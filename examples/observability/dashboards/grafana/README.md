@@ -17,17 +17,20 @@ vLLM performance and metrics.
   performance indicators for your vLLM service.
 - **umbp_transfers.json** shows submitted, completed and failed objects per
   second and throughput in bytes per second. Filter by model and operation.
-  Each line identifies the engine and scrape target.
+  Each line totals one model and operation across engines and replicas.
 
 ### UMBP transfers
 
 Choose the Prometheus data source that scrapes the Python or Rust frontend.
+Leave **Model** set to **All** if no models appear before the first transfer.
 Check for `vllm:umbp_transfer_submitted_total` after the first transfer report.
 If you use Ray, check the exported metric names and labels before using these
 queries. The Ray adapter replaces colons with underscores and skips zero increments.
 
-The raw byte and failure counters show the first report. A rate needs at least
-two samples in the selected window. A missing operation leaves a gap. A failed
+The dashboard computes rates per series before summing them so that each
+counter reset is handled independently. A rate needs at least two samples.
+The byte and failure totals include the first report and can drop when a
+target restarts or disappears. A missing operation leaves a gap. A failed
 store can still report bytes from the ranges that completed successfully.
 With `MultiConnector`, all UMBP children on an engine share counters.
 
