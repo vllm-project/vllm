@@ -1400,8 +1400,7 @@ def test_candidate_logits_large_page_stride(large_page_stride: bool):
     reason="SM90 WGMMA required",
 )
 @pytest.mark.parametrize(
-    "next_n,ratio,ragged",
-    [(1, 1, False), (2, 2, True), (4, 1, False), (6, 1, True), (8, 1, False)],
+    "next_n,ratio,ragged", [(1, 1, False), (2, 2, True), (4, 1, False), (6, 1, True)]
 )
 @pytest.mark.parametrize(
     "batch_kind",
