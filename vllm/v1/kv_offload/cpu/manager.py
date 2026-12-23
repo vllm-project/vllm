@@ -694,13 +694,12 @@ class CPUOffloadingManager(OffloadingManager):
 
         if stored_keys and self.events is not None:
             self.events.append(
-                OffloadingEvent(
-                    keys=stored_keys,
-                    medium=self.medium,
-                    removed=False,
+                OffloadingEvent.stored(
+                    stored_keys,
+                    stored_positions,
+                    req_context,
+                    self.medium,
                     removal_expected=True,
-                    req_id=req_context.req_id,
-                    positions=stored_positions,
                 )
             )
         return removed_keys
