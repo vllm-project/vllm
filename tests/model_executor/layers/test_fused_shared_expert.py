@@ -21,7 +21,16 @@ from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.quantization import QuantizationConfigArgs, QuantSpec
 from vllm.logger import _print_warning_once
 from vllm.model_executor.layers.fused_moe import utils as fused_moe_utils
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.config import (
+    FusedMoEConfig,
+    FusedMoEParallelConfig,
+    RoutingMethodType,
+)
 from vllm.model_executor.layers.fused_moe.layer import determine_expert_counts
+from vllm.model_executor.layers.fused_moe.modular_kernel import (
+    FusedMoEActivationFormat,
+)
 from vllm.model_executor.layers.fused_moe.router.aiter_shared_routed_fused_moe_router import (  # noqa: E501
     AiterSharedRoutedFusedMoERouter,
 )
@@ -33,6 +42,10 @@ from vllm.model_executor.layers.quantization.quark.quark import QuarkConfig
 from vllm.model_executor.layers.quantization.utils.config_utils import (
     get_quark_ocp_mx_group_size,
     is_shared_expert_quant_fse_compatible,
+)
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kMxfp4Dynamic,
+    kMxfp4Static,
 )
 from vllm.model_executor.models.qwen3_next import (
     _should_replicate_misaligned_shared_expert,
@@ -533,6 +546,91 @@ def test_resolve_layer_fused_shared_expert_logs_skip_reason(
         ExpertsInt8Config(), "model.layers.0.mlp", disable_under_ep=enable_ep
     )
     assert reason in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("gfx942", "weight_only", "expected"),
+    [(True, True, False), (True, False, True), (False, True, True)],
+)
+def test_weight_only_mxfp4_keeps_the_shared_expert_separate_on_gfx942(
+    monkeypatch: pytest.MonkeyPatch, gfx942: bool, weight_only: bool, expected: bool
+) -> None:
+    monkeypatch.setattr(
+        fused_moe_utils.rocm_aiter_ops,
+        "is_fusion_moe_shared_experts_enabled",
+        lambda: True,
+    )
+    monkeypatch.setattr("vllm.platforms.rocm.on_gfx942", lambda: gfx942)
+    config = deepcopy(_QUARK_FSE_CONFIG)
+    config["exclude"] = []
+    if weight_only:
+        config["global_quant_config"]["input_tensors"] = None
+
+    fused = fused_moe_utils.resolve_layer_fused_shared_expert(
+        QuarkConfig(config), "model.layers.0.mlp"
+    )
+    assert fused is expected
+
+
+@pytest.mark.parametrize("num_shared", [0, 1])
+@pytest.mark.parametrize(
+    ("module", "cls_name", "device", "activation_key"),
+    [
+        (
+            "aiter_mxfp4_w4a16_moe",
+            "AiterW4A16ExpertsMonolithic",
+            "on_gfx942",
+            None,
+        ),
+        (
+            "aiter_mxfp4_w4a4_moe",
+            "AiterW4A4ExpertsMonolithic",
+            "on_gfx1250",
+            kMxfp4Dynamic,
+        ),
+    ],
+)
+def test_monolithic_mxfp4_experts_reject_fused_shared_experts(
+    monkeypatch: pytest.MonkeyPatch,
+    num_shared: int,
+    module: str,
+    cls_name: str,
+    device: str,
+    activation_key: Any,
+) -> None:
+    """These kernels route themselves, so they never select an appended shared
+    expert and would drop its output."""
+    experts = importlib.import_module(
+        f"vllm.model_executor.layers.fused_moe.experts.{module}"
+    )
+    cls = getattr(experts, cls_name)
+    monkeypatch.setattr(experts.rocm_aiter_ops, "is_enabled", lambda: True)
+    for name in ("on_gfx942", "on_gfx950", "on_gfx1250"):
+        monkeypatch.setattr(f"vllm.platforms.rocm.{name}", lambda on=name == device: on)
+    config = FusedMoEConfig(
+        num_experts=256,
+        experts_per_token=8,
+        hidden_dim=6144,
+        intermediate_size=2048,
+        num_local_experts=256 + num_shared,
+        num_logical_experts=256,
+        num_fused_shared_experts=num_shared,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        activation=MoEActivation.SILU,
+        in_dtype=torch.bfloat16,
+        device="cpu",
+        routing_method=RoutingMethodType.DeepSeekV3,
+    )
+    supported, reason = cls.is_supported_config(
+        cls,
+        config,
+        kMxfp4Static,
+        activation_key,
+        FusedMoEActivationFormat.Standard,
+    )
+    assert supported is (num_shared == 0), reason
+    if num_shared:
+        assert reason is not None and "fused shared experts" in reason
 
 
 def test_deepseek_v4_shared_expert_fse_uses_mtp_quantization_config_prefix(
@@ -1565,6 +1663,7 @@ def test_models_fse_init(
                 assert moe.experts.expert_map_manager.num_fused_shared_experts == int(
                     fused
                 )
+                assert moe.experts.moe_config.num_fused_shared_experts == int(fused)
                 assert (
                     moe.experts.moe_config.is_fused_shared_expert_requested
                     is aiter_fse_enabled
