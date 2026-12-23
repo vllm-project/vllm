@@ -3,6 +3,7 @@
 
 import pytest
 
+from tests.utils import multi_gpu_only
 from vllm.platforms import current_platform
 
 from ..utils import run_acceptance_length_eval
@@ -17,6 +18,7 @@ GEMMA4_EXPECTED_ACCEPTANCE_LENGTHS = {
 
 
 # One case per dataset, so CI can run the datasets in different shards.
+@multi_gpu_only(num_gpus=2)
 @pytest.mark.parametrize("dataset", list(GEMMA4_EXPECTED_ACCEPTANCE_LENGTHS))
 def test_gemma4_mtp_acceptance_lengths(dataset: str, vllm_runner):
     run_acceptance_length_eval(

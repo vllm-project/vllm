@@ -5,11 +5,11 @@ from dataclasses import dataclass
 
 import pytest
 
-from tests.evals.gsm8k.gsm8k_eval import evaluate_gsm8k_offline
+from tests.utils import multi_gpu_only
 from vllm.config import CompilationConfig
 from vllm.platforms import current_platform
 
-from ...utils import compute_acceptance_len, compute_acceptance_rate
+from ...utils import assert_spec_decode_metrics, evaluate_llm_for_gsm8k
 
 pytestmark = pytest.mark.skipif(not current_platform.is_xpu(), reason="XPU only")
 
@@ -30,9 +30,7 @@ class DSparkCorrectnessConfig:
     max_tokens: int = 256
     use_chat_completions: bool = False
     chat_template_kwargs: dict[str, object] | None = None
-    attention_backend: str | None = None
     enforce_eager: bool = False
-    disable_flashinfer_sampler: bool = False
     language_model_only: bool = False
 
 
@@ -44,7 +42,6 @@ QWEN3_DSPARK_DEEPSPEC = DSparkCorrectnessConfig(
     reference_accuracy=0.801,
     reference_acceptance_rate=0.428,
     reference_acceptance_len=3.994,
-    attention_backend="FLASH_ATTN",
     max_num_seqs=16,
 )
 
@@ -64,6 +61,7 @@ QWEN3_6_DSPARK_SPECULATORS = DSparkCorrectnessConfig(
 )
 
 
+@multi_gpu_only(num_gpus=4)
 @pytest.mark.parametrize(
     "config",
     [
@@ -72,22 +70,16 @@ QWEN3_6_DSPARK_SPECULATORS = DSparkCorrectnessConfig(
     ],
 )
 def test_dspark_correctness_and_acceptance_rate(
-    monkeypatch: pytest.MonkeyPatch,
     config: DSparkCorrectnessConfig,
     vllm_runner,
 ):
     """Guard GSM8K accuracy and acceptance metrics for DSpark models."""
-    if config.disable_flashinfer_sampler:
-        monkeypatch.setenv("VLLM_USE_FLASHINFER_SAMPLER", "0")
-
     speculative_config = {
         "method": "dspark",
         "model": config.draft_model,
         "num_speculative_tokens": config.num_speculative_tokens,
         "draft_sample_method": "probabilistic",
     }
-    if config.attention_backend is not None and current_platform.is_cuda():
-        speculative_config["attention_backend"] = config.attention_backend
 
     runner_config = {
         "block_size": None,
@@ -108,32 +100,21 @@ def test_dspark_correctness_and_acceptance_rate(
 
     with vllm_runner(config.model, **runner_config) as spec_runner:
         spec_llm = spec_runner.llm
-        results = evaluate_gsm8k_offline(
+        evaluate_llm_for_gsm8k(
             spec_llm,
+            expected_accuracy_threshold=config.reference_accuracy
+            * REGRESSION_TOLERANCE,
             num_questions=config.num_questions,
             max_tokens=config.max_tokens,
             temperature=1.0,
             use_chat_completions=config.use_chat_completions,
             chat_template_kwargs=config.chat_template_kwargs,
         )
-        accuracy = results["accuracy"]
-        metrics = spec_llm.get_metrics()
-        acceptance_rate = compute_acceptance_rate(metrics)
-        acceptance_len = compute_acceptance_len(metrics)
-        context = f"DSpark target={config.model}, draft={config.draft_model}"
-        metrics_summary = (
-            f"gsm8k_accuracy={accuracy:.3f}, "
-            f"acceptance_rate={acceptance_rate:.3f}, "
-            f"acceptance_len={acceptance_len:.3f}"
+        assert_spec_decode_metrics(
+            spec_llm.get_metrics(),
+            expected_acceptance_rate=config.reference_acceptance_rate
+            * REGRESSION_TOLERANCE,
+            expected_acceptance_len=config.reference_acceptance_len
+            * REGRESSION_TOLERANCE,
+            context=f"DSpark target={config.model}, draft={config.draft_model}",
         )
-        print(f"{context}: {metrics_summary}")
-
-        assert accuracy >= config.reference_accuracy * REGRESSION_TOLERANCE, (
-            f"{context}: {metrics_summary}"
-        )
-        assert (
-            acceptance_rate >= config.reference_acceptance_rate * REGRESSION_TOLERANCE
-        ), f"{context}: {metrics_summary}"
-        assert (
-            acceptance_len >= config.reference_acceptance_len * REGRESSION_TOLERANCE
-        ), f"{context}: {metrics_summary}"
