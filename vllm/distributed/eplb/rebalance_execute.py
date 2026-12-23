@@ -760,15 +760,12 @@ def rearrange_expert_weights_inplace(
 
     if is_profile:
         if communicator.needs_profile_buffer_reservation:
-            # Reserve NCCL communication buffers via a dummy all_gather.
-            # Backends that pre-allocate their own transfer buffers
-            # skip this to avoid the extra memory spike during profiling.
-            profile_buffer: list[torch.Tensor] = [
-                torch.empty_like(w) for w in first_layer_weights
-            ]
-            for weight, buffer in zip(expert_weights[0], profile_buffer):
+            # Reserve NCCL communication buffers via a dummy all_gather, reusing
+            # the pre-allocated expert_buffer to avoid a duplicate full-layer
+            # allocation during profiling.
+            for weight, buffer in zip(first_layer_weights, expert_buffer):
                 dummy_recv_buffer = [buffer for _ in range(ep_size)]
-                torch.distributed.barrier()
+                torch.distributed.barrier(group=ep_group)
                 all_gather(
                     dummy_recv_buffer,
                     weight,
@@ -804,6 +801,8 @@ def rearrange_expert_weights_inplace(
             new_indices=new_global_expert_indices_cpu[layer_idx],
             ep_rank=ep_rank,
         )
+
+        communicator.record_buffer_consumed()
 
 
 def _map_old_expert_indices_with_rank_mapping(

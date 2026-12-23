@@ -6,11 +6,12 @@ steps:
   key: distributed-mooncakeconnector-pd-accuracy-4-gpus
   # Nightly only: 4-GPU B200 pods wait hours behind smaller jobs on per-PR runs.
   optional: true
-  timeout_in_minutes: 10
+  timeout_in_minutes: 45
   working_dir: "/vllm-workspace/"
   # Runs on b200-k8s because it is the only NVIDIA pool that can carry mooncake
   # transfers: its pods are the only ones granted IPC_LOCK, which RDMA needs to
-  # pin memory, and the only ones using host networking. Elsewhere topology
+  # pin memory. They run without host networking, so the test pins the
+  # InfiniBand HCA mlx5_0 (see run_accuracy_test.sh). Elsewhere topology
   # discovery finds no usable HCA and the tcp fallback then advertises the
   # docker bridge address, so every transfer fails to connect.
   device: b200-k8s
