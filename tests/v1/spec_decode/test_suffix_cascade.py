@@ -264,7 +264,8 @@ def test_mixed_batch_wide_suffix_and_neural_fallback():
     assert (confs[1, 15:] == 0.0).all()
 
     # Online acceptance stat isolation:
-    # - slot 0 used suffix -> neural acceptance_estimator.valid cleared, suffix last_bucket kept
+    # - slot 0 used suffix -> neural acceptance_estimator.valid cleared,
+    #   suffix last_bucket kept
     # - slots 1, 2 used neural -> suffix last_bucket cleared (-1), neural valid kept
     assert cascade.suffix.last_bucket[0].item() >= 0
     assert cascade.suffix.last_bucket[1].item() == -1
@@ -419,11 +420,14 @@ def test_init_speculator_wraps_draft_model_with_inner_k_neural(monkeypatch):
     assert len(captured_cfgs) == 1
     assert captured_cfgs[0].speculative_config.num_speculative_tokens == 15
     assert captured_cfgs[0].speculative_config.suffix_cascade_min_match == 0
-    assert captured_cfgs[0].speculative_config.num_speculative_tokens_per_batch_size == [
-        (1, 4, 15),
-        (5, 8, 15),
-        (9, 256, 0),
-    ]
+    assert (
+        captured_cfgs[0].speculative_config.num_speculative_tokens_per_batch_size
+        == [
+            (1, 4, 15),
+            (5, 8, 15),
+            (9, 256, 0),
+        ]
+    )
     assert captured_cfgs[0].compilation_config.cudagraph_capture_sizes is None
     assert captured_cfgs[0].compilation_config.max_cudagraph_capture_size is None
     # Outer config must remain unmodified.
@@ -456,8 +460,12 @@ def test_load_model_attaches_late_draft_logits_mm_inputs_and_eplb():
                 sharded=False,
             )
 
-        def load_model(self, target_model):
+        def load_draft_model(self, target_model, target_attn_layer_names):
             assert self.use_draft_logits is True
+            return SimpleNamespace()
+
+        def load_model(self, target_model):
+            self.load_draft_model(target_model, set())
             self.supports_mm_inputs = True
             if self.use_draft_logits:
                 self._init_draft_logits(target_model)
@@ -503,6 +511,7 @@ def test_load_model_attaches_late_draft_logits_mm_inputs_and_eplb():
     # Must have allocated directly at W=32 without allocating narrow K=15 first.
     assert neural.init_draft_logits_steps == [32]
     assert neural.num_speculative_steps == 15
+    assert "_init_draft_logits" not in vars(neural)
     assert cascade.supports_mm_inputs is True
 
     sentinel = object()
@@ -579,9 +588,13 @@ def test_speculative_config_cascade_validation():
     from vllm.config.speculative import SpeculativeConfig
 
     with pytest.raises(ValueError, match="suffix_cascade_min_match"):
-        SpeculativeConfig(method="suffix", num_speculative_tokens=8, suffix_cascade_min_match=-1)
+        SpeculativeConfig(
+            method="suffix", num_speculative_tokens=8, suffix_cascade_min_match=-1
+        )
     with pytest.raises(ValueError, match="suffix_cascade_min_valid"):
-        SpeculativeConfig(method="suffix", num_speculative_tokens=8, suffix_cascade_min_valid=0)
+        SpeculativeConfig(
+            method="suffix", num_speculative_tokens=8, suffix_cascade_min_valid=0
+        )
     with pytest.raises(ValueError, match="suffix_cascade_neural_tokens requires"):
         SpeculativeConfig(
             method="suffix",
@@ -620,8 +633,12 @@ def test_cascade_delegated_signatures_match_draft_model_speculator():
         "shutdown",
         "propose",
     ):
-        base_params = list(inspect.signature(getattr(DraftModelSpeculator, name)).parameters)
-        sub_params = list(inspect.signature(getattr(SuffixCascadeSpeculator, name)).parameters)
+        base_params = list(
+            inspect.signature(getattr(DraftModelSpeculator, name)).parameters
+        )
+        sub_params = list(
+            inspect.signature(getattr(SuffixCascadeSpeculator, name)).parameters
+        )
         assert len(sub_params) == len(base_params), (
             f"{name}: SuffixCascadeSpeculator has {sub_params}, "
             f"DraftModelSpeculator has {base_params}"

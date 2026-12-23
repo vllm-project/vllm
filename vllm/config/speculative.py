@@ -1769,8 +1769,10 @@ class SpeculativeConfig:
                 <= self.num_speculative_tokens
             ):
                 raise ValueError(
-                    f"suffix_cascade_neural_tokens={self.suffix_cascade_neural_tokens} "
-                    f"must be in [1, num_speculative_tokens={self.num_speculative_tokens}]"
+                    f"suffix_cascade_neural_tokens="
+                    f"{self.suffix_cascade_neural_tokens} "
+                    f"must be in [1, num_speculative_tokens="
+                    f"{self.num_speculative_tokens}]"
                 )
 
         return self
