@@ -4,11 +4,11 @@
 from dataclasses import dataclass, replace
 
 from vllm.config import VllmConfig
-from vllm.config.attention import HiSparseConfig
 from vllm.config.kv_transfer import hisparse_host_pool_gib
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_constants import GiB_bytes
+from vllm.v1.attention.backend import max_decode_query_len
 from vllm.v1.core.single_type_kv_cache_manager import (
     FullAttentionManager,
     HiSparseDeviceManager,
@@ -82,16 +82,23 @@ def plans_hisparse_layout(
     vllm_config: VllmConfig, layer_configs: dict[str, KVCacheLayerConfig]
 ) -> bool:
     """Whether this engine lays out its KV cache as HiSparse does: it runs
-    HiSparse, or it runs a sparse MLA + Mamba hybrid, so that its KV cache
-    pairs block by block with that of an engine of the model running
-    HiSparse."""
+    HiSparse, or it transfers the KV cache of a sparse MLA + Mamba hybrid
+    over NIXL, so that it pairs block by block with that of an engine of the
+    model running HiSparse."""
     attention_config = getattr(vllm_config, "attention_config", None)
     if attention_config is not None and attention_config.hisparse_config is not None:
         return True
     specs = [lc.spec for lc in layer_configs.values()]
-    return any(isinstance(spec, MambaSpec) for spec in specs) and any(
+    if not any(isinstance(spec, MambaSpec) for spec in specs) or not any(
         isinstance(spec, MLAAttentionSpec) and spec.cache_role is SparseCacheRole.SPARSE
         for spec in specs
+    ):
+        return False
+    kv_transfer_config = vllm_config.kv_transfer_config
+    return (
+        kv_transfer_config is not None
+        and kv_transfer_config.has_connector("NixlConnector")
+        and not vllm_config.model_config.supports_kv_cache_grouping
     )
 
 
@@ -222,21 +229,23 @@ def get_hisparse_page_layer_configs(
     if len(block_sizes) != 1:
         raise ValueError("HiSparse requires one resolved GPU block size.")
     gpu_block_size = block_sizes.pop()
-    config = ResolvedHiSparseConfig.from_vllm_config(
-        vllm_config,
-        max(
-            spec.topk_buffer_width
-            if spec.topk_buffer_width is not None
-            else vllm_config.model_config.hf_text_config.index_topk
-            for spec in host_specs.values()
-        ),
-        gpu_block_size,
-        vllm_config.attention_config.hisparse_config or HiSparseConfig(),
+    model_top_k = max(
+        spec.topk_buffer_width
+        if spec.topk_buffer_width is not None
+        else vllm_config.model_config.hf_text_config.index_topk
+        for spec in host_specs.values()
     )
-    assert config is not None
+    if vllm_config.attention_config.hisparse_config is not None:
+        config = ResolvedHiSparseConfig.from_vllm_config(
+            vllm_config, model_top_k, gpu_block_size
+        )
+        assert config is not None
+        device_buffer_size = config.device_buffer_size
+    else:
+        device_buffer_size = (max_decode_query_len(vllm_config) + 1) * model_top_k
     device_manager = HiSparseDeviceManager.config()
     hot_manager = HiSparseHotManager.config(
-        blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
+        blocks_per_request=cdiv(device_buffer_size, gpu_block_size)
     )
     layer_configs: dict[str, KVCacheLayerConfig] = {}
     for name, spec in host_specs.items():

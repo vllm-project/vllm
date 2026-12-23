@@ -293,16 +293,15 @@ def test_hisparse_sparse_full_attention_owns_rank_local_complete_kv(monkeypatch)
 @pytest.mark.parametrize(
     "kv_transfer_config",
     [
-        None,
         KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
         KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_consumer"),
     ],
-    ids=["no-connector", "producer", "consumer"],
+    ids=["producer", "consumer"],
 )
 def test_sparse_mamba_hybrid_without_hisparse_plans_hisparse_transfer_groups(
     monkeypatch, kv_transfer_config
 ):
-    """An engine of a sparse MLA + Mamba hybrid without HiSparse plans the
+    """A NIXL engine of a sparse MLA + Mamba hybrid without HiSparse plans the
     groups a HiSparse engine of the model transfers, with the same block sizes
     and specs, so their KV caches pair block by block: on the GPU, with its
     layers' own managers and no HiSparse device or hot caches."""
@@ -358,6 +357,7 @@ def test_sparse_mamba_hybrid_without_hisparse_plans_hisparse_transfer_groups(
             attention_config=AttentionConfig(hisparse_config=hisparse_config),
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(index_topk=32),
+                supports_kv_cache_grouping=False,
                 max_model_len=128,
                 get_total_num_kv_heads=lambda: 1,
             ),
@@ -415,9 +415,13 @@ def test_sparse_mamba_hybrid_without_hisparse_plans_hisparse_transfer_groups(
     assert not any(
         isinstance(lc.spec, HiSparsePageSpec) for lc in plain_layers.values()
     )
-    # Without Mamba layers, the model keeps its own plan.
+    # Without Mamba layers or a NIXL connector, or when the model groups its
+    # own KV cache, the engine keeps its own plan.
     no_mamba = {name: lc for name, lc in layer_configs.items() if name != "kda"}
     assert not plans_hisparse_layout(config, no_mamba)
+    assert not plans_hisparse_layout(make_config(None, None), layer_configs)
+    config.model_config.supports_kv_cache_grouping = True
+    assert not plans_hisparse_layout(config, layer_configs)
 
 
 @pytest.mark.parametrize(
@@ -502,6 +506,7 @@ def test_resolve_hisparse_specs_odd_multiple_hybrid_block_size(
             compilation_config=SimpleNamespace(static_forward_context={}),
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(index_topk=32),
+                supports_kv_cache_grouping=False,
                 max_model_len=16384,
                 get_total_num_kv_heads=lambda: 1,
             ),
@@ -561,7 +566,11 @@ def test_resolve_hisparse_specs_odd_multiple_hybrid_block_size(
     assert cfg.cache_config.mamba_block_size == 256
 
     # Plain and HiSparse plans must produce identical transferred groups.
-    plain_cfg = make_config(None, None, hybrid_block_size)
+    plain_cfg = make_config(
+        None,
+        KVTransferConfig(kv_connector="NixlConnector", kv_role="kv_producer"),
+        hybrid_block_size,
+    )
     plain_resolved = resolve_hisparse_specs(
         plain_cfg, make_layer_configs(hybrid_block_size), layers
     )
