@@ -632,9 +632,10 @@ def test_responses_endpoint(tmp_path):
     """Responses lines run beside chat lines, and one that a batch cannot serve
     fails alone, even with the response store enabled."""
     tool_output = {"type": "function_call_output", "call_id": "c1", "output": "42"}
+    text_format = {"type": "json_schema", "name": "n", "schema": {"type": "object"}}
     lines = [
         INPUT_REASONING_BATCH.split("\n")[0],
-        _responses_line("text", input="Hello world!"),
+        _responses_line("text", input="Hello world!", text={"format": text_format}),
         _responses_line("items", input=[tool_output]),
         _responses_line("background", input="Hello world!", background=True),
         _responses_line("stream", input="Hello world!", stream=True),
@@ -674,6 +675,9 @@ def test_responses_endpoint(tmp_path):
         assert output["error"] is None
         assert output["response"]["body"]["object"] == "response"
         assert output["response"]["body"]["usage"]["output_tokens"] > 0
+    # Fields keep their API names, as over HTTP.
+    body_format = outputs[1]["response"]["body"]["text"]["format"]
+    assert body_format["schema"] == text_format["schema"]
     assert outputs[3]["error"]["error"]["param"] == "background"
 
 

@@ -273,7 +273,7 @@ class BatchRequestOutput(OpenAIBaseModel):
 
     def to_json_line(self) -> str:
         if self._raw_body is None:
-            return self.model_dump_json()
+            return self.model_dump_json(by_alias=True)
         line = self.model_dump(mode="json")
         line["response"]["body"] = meteorjson.Fragment(self._raw_body)
         return meteorjson.dumps(line).decode()
