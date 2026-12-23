@@ -1007,6 +1007,34 @@ def _block_copy_runs(blocks: torch.Tensor, block_ids: np.ndarray) -> np.ndarray:
     return np.concatenate([addresses, sizes])
 
 
+def _plan_copy_runs(
+    runs: np.ndarray, word_bytes: int, block: int
+) -> tuple[np.ndarray, int]:
+    """Return copy descriptors and the number of tiles per grid row."""
+    num_runs = runs.shape[1]
+    tiles = triton.cdiv(int(runs[2].max()), block)
+    # Keep small grids compact. Splitting can save at most this many programs.
+    potential = num_runs * (tiles - 1)
+    if potential < 32768:
+        return runs, tiles
+
+    # Bound descriptor growth even for multi-GiB contiguous copies.
+    long_runs = np.flatnonzero(runs[2] > block)
+    extra = (runs[2, long_runs] - 1) // block
+    num_extra = int(extra.sum())
+    if potential - num_extra < 32768 or num_extra > 2 * num_runs:
+        return runs, tiles
+
+    # Keep the first tile of each run in place and append the remaining tiles.
+    starts = extra.cumsum() - extra
+    offsets = (np.arange(1, num_extra + 1) - np.repeat(starts, extra)) * block
+    tails = runs[:, np.repeat(long_runs, extra)]
+    tails[:2] += offsets * word_bytes
+    tails[2] = np.minimum(tails[2] - offsets, block)
+    runs[2, long_runs] = block
+    return np.concatenate([runs, tails], axis=1), 1
+
+
 @triton.jit(do_not_specialize=["num_runs"])
 def _copy_runs_kernel(runs_ptr, num_runs, WORD: tl.constexpr, BLOCK: tl.constexpr):
     # runs_ptr holds `[3, num_runs]` source addresses, destination addresses
@@ -1089,7 +1117,8 @@ def copy_kv_cache_blocks_inplace(
         word_bytes = min(8, bits & -bits)
         runs[2] //= word_bytes
         block = 4096
-        _copy_runs_kernel[(runs.shape[1], triton.cdiv(int(runs[2].max()), block))](
+        runs, tiles = _plan_copy_runs(runs, word_bytes, block)
+        _copy_runs_kernel[(runs.shape[1], tiles)](
             async_tensor_h2d(runs, device=device),
             runs.shape[1],
             WORD={8: tl.int64, 4: tl.int32, 2: tl.int16, 1: tl.int8}[word_bytes],
