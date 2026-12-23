@@ -585,3 +585,122 @@ def test_fused_ep_prefill_matches_staged(vllm_runner, tmp_path: Path, monkeypatc
             assert all((n > 0) is fused for n in calls), calls
             outputs[fused] = _prompt_logprobs(outs)
     _assert_close(outputs[False], outputs[True])
+
+
+class _FirstLayer(Exception):
+    """Carries what a forward feeds layer 0."""
+
+
+def _first_layer_inputs(model, ids: torch.Tensor) -> list[torch.Tensor]:
+    def stop(_, args):
+        # args: positions, residual, attention input, ...
+        raise _FirstLayer(args[1].clone(), args[2].clone())
+
+    hook = model.layers[0].register_forward_pre_hook(stop)
+    try:
+        model(ids, torch.arange(len(ids), device=ids.device))
+    except _FirstLayer as inputs:
+        return list(inputs.args)
+    finally:
+        hook.remove()
+    raise AssertionError("no layer ran")
+
+
+def _vocab_embed_errors(worker) -> list[str]:
+    """Reloads the embedding with rows this function knows, then compares every
+    lookup with them, whole and token-sharded steps: from the ranks' shards, from
+    the replicated table, and from neither after one rank could not map a shard."""
+    from amd_kernels.embedding.vocab_embed_rmsnorm_f32_h8192 import ipc
+
+    from vllm.distributed import get_tensor_model_parallel_rank, get_tp_group
+    from vllm.models.common.ops.sequence_parallel import sp_shard
+
+    runner = worker.model_runner
+    model = runner.get_model().model
+    embed = model.embed_tokens
+    rank, device = get_tensor_model_parallel_rank(), embed.weight.device
+    vocab, hidden = embed.num_embeddings, embed.embedding_dim
+    errors: list[str] = []
+
+    def check(form: str, ranks: int, table: torch.Tensor) -> None:
+        if (0 if model.vocab_table is None else model.vocab_table.ranks) != ranks:
+            errors.append(f"{form}: table {model.vocab_table}")
+        # 7 tokens run whole; the 1029 end in three padding rows.
+        for num_tokens in (7, 1029):
+            ids = torch.arange(num_tokens, device=device).flip(0) % vocab
+            rows = table[ids]
+            if num_tokens > 7:
+                rows = sp_shard(rows)
+            normed = model.layers[0].attention_norm(rows).to(model.dtype)
+            residual, hidden_states = _first_layer_inputs(model, ids)
+            if not torch.equal(residual, rows):
+                errors.append(f"{form}: rows of {num_tokens} tokens")
+            bits = [t.view(torch.int16).int() for t in (hidden_states, normed)]
+            # The kernel's norm rounds in another order.
+            if (bits[0] - bits[1]).abs().max() > 1:
+                errors.append(f"{form}: normed rows of {num_tokens} tokens")
+
+    def reload(seed: int) -> torch.Tensor:
+        g = torch.Generator(device).manual_seed(seed)
+        table = torch.randn(vocab, hidden, generator=g, device=device)
+        (name,) = [
+            n for n, p in runner.get_model().named_parameters() if p is embed.weight
+        ]
+        shard = table.chunk(worker.vllm_config.parallel_config.tensor_parallel_size)
+        # Every rank is done reading: an engine's steps end in a collective, the
+        # lookups here do not.
+        torch.accelerator.synchronize()
+        get_tp_group().barrier()
+        worker.reload_weights([(name, shard[rank])], is_checkpoint_format=False)
+        return table
+
+    with torch.inference_mode():
+        for seed in (1, 2):
+            check("shards", 8, reload(seed))
+        model.replicate_vocab_table, model.vocab_table = True, None
+        model._prepare_vocab_table()
+        for seed in (3, 4):
+            check("replicated", 1, reload(seed))
+
+        def refuse(raw: bytes) -> int:
+            raise RuntimeError("no peer access")
+
+        model.replicate_vocab_table, model.vocab_table = False, None
+        if rank == 3:
+            ipc.open_handle = refuse
+        model._prepare_vocab_table()
+        check("all-reduce", 0, reload(5))
+    return errors
+
+
+@gfx950_only
+@_spawned_multi_gpu_test(num_gpus=8)
+def test_vocab_embed_reads_every_row(vllm_runner, tmp_path: Path, monkeypatch):
+    """`ergo_vocab_embed` at TP8 returns the rows of the last weight reload, and
+    all ranks keep the all-reduce when one of them cannot map a shard."""
+    import json
+
+    from tests.models.ergo.amd import mono_reference as M
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    monkeypatch.setenv("VLLM_ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
+    monkeypatch.setenv("VLLM_RESIDUAL_SP_MIN_TOKENS", "64")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    config = M.CONFIG | {"num_hidden_layers": 2}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    with vllm_runner(
+        str(tmp_path),
+        tensor_parallel_size=8,
+        enable_expert_parallel=True,
+        load_format="dummy",
+        skip_tokenizer_init=True,
+        moe_backend="aiter",
+        # These experts refuse a weight reload.
+        kernel_config={"amd_kernels": {"disabled_routes": ["moe_experts"]}},
+        max_model_len=1088,
+        max_num_batched_tokens=1088,
+        enforce_eager=True,
+        gpu_memory_utilization=0.5,
+    ) as llm:
+        errors = llm.llm.collective_rpc(_vocab_embed_errors)
+        assert not any(errors), errors

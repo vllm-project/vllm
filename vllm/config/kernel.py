@@ -355,8 +355,10 @@ class AmdKernelsConfig:
 
     ergo_replicated_vocab_table: bool = False
     """Ergo `ergo_vocab_embed` route: keep the whole fp32 vocabulary table on
-    every rank (+7.5 GiB per GPU at TP8) so that the embedding lookup and the
-    first input norm run in one launch, without the all-reduce."""
+    every rank (+7.5 GiB per GPU at TP8), so that the route's one launch (the
+    lookup and the first input norm, without the all-reduce) reads local memory.
+    Off: at TP8 on one node it reads every token's row from the GPU that holds
+    it."""
 
     prefill_warmup: bool = True
     """DeepSeek-V4.1: before CUDA graph capture, run every linear layer at each
