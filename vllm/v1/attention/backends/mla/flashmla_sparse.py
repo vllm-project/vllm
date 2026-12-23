@@ -1012,59 +1012,28 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         index_group = self.index_group
         if isinstance(index_group, HiSparseMLAIndexGroup):
-            cache = index_group.cache(self.index_group_index)
-        else:
-            cache = None
+            outputs = []
+            for batch in index_group.mqa_inputs(
+                self.index_group_index, kv_c_and_k_pe_cache, topk_indices, attn_metadata
+            ):
+                out, lse = self._bf16_flash_mla_kernel(
+                    batch.select_query(q),
+                    batch.kv_cache,
+                    batch.topk,
+                    batch.valid_counts,
+                    actual_num_heads,
+                )
+                if batch.topk.shape[0] == q.shape[0]:
+                    if q.shape[0] == attn_metadata.num_decode_tokens:
+                        return out, None
+                    return out, lse
+                outputs.append(out)
+            return torch.cat(outputs), None
+
         block_table = attn_metadata.block_table
         # req_id_per_token covers the whole batch; slice it to the MQA tokens
         # (q may exclude prefill tokens routed to dense MHA).
         req_id_per_token = attn_metadata.req_id_per_token[: topk_indices.shape[0]]
-        decode_out: torch.Tensor | None = None
-        if cache is not None:
-            assert isinstance(index_group, HiSparseMLAIndexGroup)
-            num_decode_tokens = attn_metadata.num_decode_tokens
-            if num_decode_tokens < q.shape[0] and cache.all_context_pages_on_device:
-                physical_topk, lengths = index_group.convert_logical_to_physical_topk(
-                    self.index_group_index,
-                    topk_indices,
-                    attn_metadata,
-                    block_stride_rows=None,
-                    return_valid_counts=True,
-                )
-                return self._bf16_flash_mla_kernel(
-                    q,
-                    index_group.physical_kv_cache(self.index_group_index),
-                    physical_topk,
-                    lengths,
-                    actual_num_heads,
-                )
-            if num_decode_tokens > 0:
-                decode_topk, decode_lengths = (
-                    index_group.convert_logical_to_physical_topk(
-                        self.index_group_index,
-                        topk_indices[:num_decode_tokens],
-                        attn_metadata,
-                        block_stride_rows=None,
-                        return_valid_counts=True,
-                    )
-                )
-                decode_out, _ = self._bf16_flash_mla_kernel(
-                    q[:num_decode_tokens],
-                    index_group.physical_kv_cache(self.index_group_index),
-                    decode_topk,
-                    decode_lengths,
-                    actual_num_heads,
-                )
-                if num_decode_tokens == q.shape[0]:
-                    return decode_out, None
-                q = q[num_decode_tokens:]
-                topk_indices = topk_indices[num_decode_tokens:]
-            kv_c_and_k_pe_cache, block_table, req_id_per_token = (
-                index_group.stage_prefill_rows(
-                    self.index_group_index, kv_c_and_k_pe_cache, attn_metadata
-                )
-            )
-        # Convert per-request indices to global slots (decode) or workspace offsets.
         kv_rows, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size
         )
@@ -1073,7 +1042,6 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             == attn_metadata.num_actual_tokens
             == topk_indices.shape[0]
         )
-        uses_host_cache = isinstance(index_group, HiSparseMLAIndexGroup)
         if self.dcp_world_size > 1:
             # The indexer emits global token ids; keep this rank's shard and
             # pack its local slots to the front of each row for topk_length.
@@ -1089,7 +1057,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
                 NUM_TOPK_TOKENS=topk_indices.shape[1],
                 return_valid_counts=True,
             )
-        elif not uses_host_cache and decode_only:
+        elif decode_only:
             topk_indices, topk_length = self._convert_logical_to_physical_topk(
                 topk_indices,
                 attn_metadata,
@@ -1122,9 +1090,7 @@ class FlashMLASparseImpl(SparseMLACommonImpl[FlashMLASparseMetadata]):
             # The head-padding slice leaves `attn_out` non-contiguous, and the
             # DCP combines (reduce_scatter, direct A2A) need packed heads.
             return attn_out.contiguous(), lse
-        if decode_out is None:
-            return attn_out, lse
-        return torch.cat([decode_out, attn_out], dim=0), None
+        return attn_out, lse
 
     def _gather_prefill_chunk(
         self,

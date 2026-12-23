@@ -19,6 +19,7 @@ import vllm.utils.gpu_sync_debug as gsd
 
 # isort: off
 import vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90 as sm90_mod
+from vllm.v1.attention.backends.mla import index_group as index_group_module
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
 from vllm.v1.attention.backends.mla.flashinfer_mla_sparse_sm90 import (
     FlashInferMLASparseSM90Backend,
@@ -237,7 +238,7 @@ def test_hisparse_forward_reads_physical_caches(
     each through the state planned for those rows."""
     impl, _ = make_impl(0, "auto")
     monkeypatch.setattr(
-        sm90_mod, "triton_convert_req_index_to_global_index", ref_convert
+        index_group_module, "triton_convert_req_index_to_global_index", ref_convert
     )
     num_prefill = num_tokens - num_decodes
     hot = torch.zeros(2, BLOCK_SIZE, HEAD, dtype=torch.bfloat16)

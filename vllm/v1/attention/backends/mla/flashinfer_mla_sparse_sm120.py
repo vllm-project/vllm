@@ -133,70 +133,17 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         topk_indices = self.topk_indices_buffer[:num_actual_toks]
         index_group = self.index_group
         if isinstance(index_group, HiSparseMLAIndexGroup):
-            num_decode_tokens = attn_metadata.num_decode_tokens
-            physical_kv_cache = index_group.physical_kv_cache(self.index_group_index)
-            if (
-                num_decode_tokens == num_actual_toks
-                or index_group.cache(self.index_group_index).all_context_pages_on_device
-            ):
-                topk_indices_physical = cast(
-                    torch.Tensor,
-                    index_group.convert_logical_to_physical_topk(
-                        self.index_group_index,
-                        topk_indices,
-                        attn_metadata,
-                        block_stride_rows=None,
-                        return_valid_counts=False,
-                    ),
+            outputs = [
+                self._run_mqa_kernel(batch.select_query(q), batch.kv_cache, batch.topk)
+                for batch in index_group.mqa_inputs(
+                    self.index_group_index,
+                    kv_c_and_k_pe_cache,
+                    topk_indices,
+                    attn_metadata,
+                    return_valid_counts=False,
                 )
-                return (
-                    self._run_mqa_kernel(q, physical_kv_cache, topk_indices_physical),
-                    None,
-                )
-
-            outputs = []
-            if num_decode_tokens:
-                topk_indices_physical = cast(
-                    torch.Tensor,
-                    index_group.convert_logical_to_physical_topk(
-                        self.index_group_index,
-                        topk_indices[:num_decode_tokens],
-                        attn_metadata,
-                        block_stride_rows=None,
-                        return_valid_counts=False,
-                    ),
-                )
-                outputs.append(
-                    self._run_mqa_kernel(
-                        q[:num_decode_tokens],
-                        physical_kv_cache,
-                        topk_indices_physical,
-                    )
-                )
-            prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
-                self.index_group_index,
-                kv_c_and_k_pe_cache,
-                attn_metadata,
-            )
-            topk_indices_physical = cast(
-                torch.Tensor,
-                triton_convert_req_index_to_global_index(
-                    req_ids,
-                    block_table,
-                    topk_indices[num_decode_tokens:],
-                    BLOCK_SIZE=attn_metadata.block_size,
-                    NUM_TOPK_TOKENS=topk_indices.shape[1],
-                ),
-            )
-            outputs.append(
-                self._run_mqa_kernel(
-                    q[num_decode_tokens:],
-                    prefill_cache,
-                    topk_indices_physical,
-                )
-            )
-            output = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
-            return output, None
+            ]
+            return torch.cat(outputs) if len(outputs) > 1 else outputs[0], None
 
         kv_rows, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size

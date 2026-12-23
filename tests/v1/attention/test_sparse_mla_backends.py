@@ -4827,34 +4827,41 @@ def test_hisparse_mixed_batch_bf16_row_split(
     cache_handle.host_block_table = metadata.block_table
     cache_handle.all_context_pages_on_device = False
 
-    staging_calls = []
-    original_gather = cache_handle.runtime.gather_prefill_cache
-
-    def spy_gather(self, kv, plan, device_cache=None):
-        staged = original_gather(kv, plan, device_cache)
-        staging_calls.append((plan, staged.shape))
-        return staged
-
-    monkeypatch.setattr(
-        cache_handle.runtime,
-        "gather_prefill_cache",
-        MethodType(spy_gather, cache_handle.runtime),
-    )
-
     backend_output, _ = impl._forward_bf16_kv(
         q, kv_pool, sparse_indices, metadata, q.shape[1]
     )
-    torch.accelerator.synchronize()
-
-    # Only the prefill rows' blocks were staged: the decode rows' 2048-token
-    # contexts (32 blocks each) must stay off the staging gather.
-    assert len(staging_calls) == 1
-    plan, staged_shape = staging_calls[0]
-    assert plan is metadata.prefill.host_staging_plan
-    prefill_blocks = cdiv(batch_spec.seq_lens[-1], block_size)
-    assert staged_shape[0] <= prefill_blocks + 1  # +1: block-0 tail padding
-
     torch.testing.assert_close(backend_output, reference, rtol=0.01, atol=0.01)
+
+    # The SM120 kernel consumes padded indices without a separate length tensor.
+    # Check the actual KV selected by each row, independently of that kernel.
+    impl.prepare_for_batch(metadata)
+    expected_rows = kv_cache.view(-1, head_size)
+    slices = []
+    for batch in impl.index_group.mqa_inputs(
+        impl.index_group_index,
+        kv_pool,
+        sparse_indices,
+        metadata,
+        return_valid_counts=False,
+    ):
+        slices.append(batch.rows)
+        assert batch.valid_counts is None
+        expected = ref_topk[batch.rows]
+        valid = expected >= 0
+        torch.testing.assert_close(batch.topk >= 0, valid)
+        actual_rows = batch.kv_cache.view(-1, head_size)
+        torch.testing.assert_close(
+            actual_rows[batch.topk[valid]], expected_rows[expected[valid]]
+        )
+        if batch.rows.start == metadata.num_decode_tokens:
+            # Only prefill blocks and the block-0 scratch page need staging.
+            assert (
+                batch.kv_cache.shape[0] <= cdiv(batch_spec.seq_lens[-1], block_size) + 1
+            )
+    assert slices == [
+        slice(0, metadata.num_decode_tokens),
+        slice(metadata.num_decode_tokens, total_tokens),
+    ]
 
 
 def test_hisparse_prefill_staging_remap():
@@ -5416,8 +5423,6 @@ def test_sparse_mqa_plain_lane_wiring(monkeypatch):
 def test_sparse_mqa_hisparse_lanes(monkeypatch, num_decode_tokens, all_device, split_q):
     """HiSparse runs fully on-device and decode-only batches in one call against the
     hot cache, and otherwise splits into one decode and one staged-prefill call."""
-    import vllm.model_executor.layers.attention.sparse_mla_attention as sparse_mla
-
     num_tokens, topk_tokens, block_size, head_dim = 5, 8, 4, 6
     num_prefill = num_tokens - num_decode_tokens
     # Distinct block counts, so the KV tensor a call is handed names its lane.
@@ -5465,7 +5470,7 @@ def test_sparse_mqa_hisparse_lanes(monkeypatch, num_decode_tokens, all_device, s
         return converted(num_prefill, 3)
 
     monkeypatch.setattr(
-        sparse_mla,
+        index_group_module,
         "triton_convert_req_index_to_global_index",
         MagicMock(side_effect=convert_staged),
     )

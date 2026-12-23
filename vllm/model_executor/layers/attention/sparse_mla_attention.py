@@ -1179,87 +1179,33 @@ class SparseMLACommonImpl(MLACommonBaseImpl[T], SharedTopkIndicesBuffer, Generic
             )
 
         assert self.dcp_world_size == 1
-        layer_index = self.index_group_index
-        hot_cache = index_group.physical_kv_cache(layer_index).view(
-            kv_c_and_k_pe_cache.dtype
-        )
-        if (
-            num_decode_tokens >= num_tokens
-            or index_group.cache(layer_index).all_context_pages_on_device
+        outputs = []
+        lses = []
+        for batch in index_group.mqa_inputs(
+            self.index_group_index, kv_c_and_k_pe_cache, topk, attn_metadata
         ):
-            physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
-                layer_index,
-                topk,
-                attn_metadata,
-                block_stride_rows=None,
-                return_valid_counts=True,
-            )
-            return self._forward_mqa_kernel(
-                q,
-                hot_cache,
-                physical_topk,
-                valid_counts,
-                layer=layer,
-                block_size=block_size,
-                is_decode=num_decode_tokens >= num_tokens,
-            )
-
-        decode_out = decode_lse = None
-        if num_decode_tokens:
-            physical_topk, valid_counts = index_group.convert_logical_to_physical_topk(
-                layer_index,
-                topk[:num_decode_tokens],
-                attn_metadata,
-                block_stride_rows=None,
-                return_valid_counts=True,
-            )
-            q_decode = (
-                (q[0][:num_decode_tokens], q[1][:num_decode_tokens])
+            assert batch.valid_counts is not None
+            query = (
+                (batch.select_query(q[0]), batch.select_query(q[1]))
                 if isinstance(q, tuple)
-                else q[:num_decode_tokens]
+                else batch.select_query(q)
             )
-            decode_out, decode_lse = self._forward_mqa_kernel(
-                q_decode,
-                hot_cache,
-                physical_topk,
-                valid_counts,
+            out, lse = self._forward_mqa_kernel(
+                query,
+                batch.kv_cache.view(kv_c_and_k_pe_cache.dtype),
+                batch.topk,
+                batch.valid_counts,
                 layer=layer,
                 block_size=block_size,
-                is_decode=True,
+                is_decode=batch.rows.stop <= num_decode_tokens,
             )
-
-        prefill_cache, block_table, req_ids = index_group.stage_prefill_rows(
-            layer_index, kv_c_and_k_pe_cache, attn_metadata
-        )
-        physical_topk, valid_counts = triton_convert_req_index_to_global_index(
-            req_ids,
-            block_table,
-            topk[num_decode_tokens:],
-            BLOCK_SIZE=block_size,
-            NUM_TOPK_TOKENS=topk.shape[1],
-            return_valid_counts=True,
-        )
-        q_prefill = (
-            (q[0][num_decode_tokens:], q[1][num_decode_tokens:])
-            if isinstance(q, tuple)
-            else q[num_decode_tokens:]
-        )
-        prefill_out, prefill_lse = self._forward_mqa_kernel(
-            q_prefill,
-            prefill_cache,
-            physical_topk,
-            valid_counts,
-            layer=layer,
-            block_size=block_size,
-            is_decode=False,
-        )
-        if decode_out is None:
-            return prefill_out, prefill_lse
-        out = torch.cat((decode_out, prefill_out))
-        if decode_lse is None:
-            return out, None
-        assert prefill_lse is not None
-        return out, torch.cat((decode_lse, prefill_lse))
+            if batch.topk.shape[0] == num_tokens:
+                return out, lse
+            outputs.append(out)
+            if lse is not None:
+                lses.append(lse)
+        assert not lses or len(lses) == len(outputs)
+        return torch.cat(outputs), torch.cat(lses) if lses else None
 
     def _forward_mqa_kernel(
         self,

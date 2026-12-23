@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -19,9 +20,31 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparsePrefillStagingPlan,
+    HiSparseTopKResult,
     create_hisparse_cache_handle,
 )
 from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.attention.sparse_mla_attention import (
+        SparseMLACommonMetadata,
+    )
+
+
+class SparseMQAInput:
+    """Query rows whose physical top-k indices address the same KV tensor."""
+
+    def __init__(
+        self, rows: slice, kv_cache: torch.Tensor, physical: HiSparseTopKResult
+    ) -> None:
+        self.rows = rows
+        self.kv_cache = kv_cache
+        self.topk, self.valid_counts = (
+            physical if isinstance(physical, tuple) else (physical, None)
+        )
+
+    def select_query(self, q: torch.Tensor) -> torch.Tensor:
+        return q if self.topk.shape[0] == q.shape[0] else q[self.rows]
 
 
 @dataclass
@@ -271,6 +294,49 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
             return_valid_counts=return_valid_counts,
             num_valid_rows=attn_metadata.query_start_loc[-1:],
         )
+
+    def mqa_inputs(
+        self,
+        layer_index: int,
+        kv_cache: torch.Tensor,
+        topk: torch.Tensor,
+        attn_metadata: SparseMLACommonMetadata,
+        *,
+        return_valid_counts: bool = True,
+    ) -> Iterator[SparseMQAInput]:
+        """Consume each result before the next conversion can reuse its storage."""
+        num_tokens = topk.shape[0]
+        num_decode = attn_metadata.num_decode_tokens
+        stage_prefill = (
+            num_decode < num_tokens
+            and not self.cache(layer_index).all_context_pages_on_device
+        )
+        if num_decode or not stage_prefill:
+            device_topk = topk[:num_decode] if stage_prefill else topk
+            physical = self.convert_logical_to_physical_topk(
+                layer_index,
+                device_topk,
+                attn_metadata,
+                block_stride_rows=None,
+                return_valid_counts=return_valid_counts,
+            )
+            cache = self.physical_kv_cache(layer_index)
+            rows = slice(0, device_topk.shape[0])
+            yield SparseMQAInput(rows, cache, physical)
+
+        if stage_prefill:
+            staged, block_table, req_ids = self.stage_prefill_rows(
+                layer_index, kv_cache, attn_metadata
+            )
+            physical = triton_convert_req_index_to_global_index(
+                req_ids,
+                block_table,
+                topk[num_decode:],
+                BLOCK_SIZE=attn_metadata.block_size,
+                NUM_TOPK_TOKENS=topk.shape[1],
+                return_valid_counts=return_valid_counts,
+            )
+            yield SparseMQAInput(slice(num_decode, num_tokens), staged, physical)
 
     def stage_prefill_rows(
         self, layer_index: int, kv_cache: torch.Tensor, attn_metadata: Any
