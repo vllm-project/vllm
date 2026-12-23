@@ -16,12 +16,13 @@ pub struct WeightVersionSpan {
 /// Weight-version labels of output tokens, as runs of consecutive tokens that
 /// share a label (`None` where the engine reported no label).
 ///
-/// Outputs normally label their own tokens. A worker that reports labels only
-/// at the end supplies the whole sequence, including previously unlabelled tokens.
+/// Each output carries the labels of its own tokens, so a consumer appends the
+/// labels of every output it keeps and builds the spans once, when the request
+/// finishes, like [`AuxOutputRows`](crate::AuxOutputRows). Text decoding drops the labels of tokens
+/// cut off by a stop string the same way.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WeightVersions {
     runs: Vec<(Option<Arc<str>>, usize)>,
-    is_cumulative: bool,
 }
 
 impl WeightVersions {
@@ -29,12 +30,11 @@ impl WeightVersions {
     pub fn new(version: Option<Arc<str>>, num_tokens: usize) -> Self {
         Self {
             runs: (num_tokens > 0).then_some((version, num_tokens)).into_iter().collect(),
-            is_cumulative: false,
         }
     }
 
-    /// Recover the whole sequence from contiguous spans, allowing an unlabelled prefix.
-    pub fn from_final_spans(
+    /// Recover one output's labels from contiguous spans, allowing an unlabelled prefix.
+    pub fn from_spans(
         spans: impl IntoIterator<Item = WeightVersionSpan>,
         num_tokens: usize,
     ) -> Option<Self> {
@@ -48,20 +48,15 @@ impl WeightVersions {
             labels.runs.push((Some(span.version), span.end - span.start));
             end = span.end;
         }
-        labels.is_cumulative = true;
         (end == num_tokens).then_some(labels)
     }
 
-    /// Append a delta or replace the accumulated labels with the final sequence.
-    pub fn append(&mut self, later: Self) {
-        if later.is_cumulative {
-            *self = later;
-            return;
-        }
-        for (version, num_tokens) in later.runs {
+    /// Append a later output's labels, leaving them available for the delta.
+    pub fn append(&mut self, later: &Self) {
+        for (version, num_tokens) in &later.runs {
             match self.runs.last_mut() {
-                Some((last, count)) if *last == version => *count += num_tokens,
-                _ => self.runs.push((version, num_tokens)),
+                Some((last, count)) if last == version => *count += num_tokens,
+                _ => self.runs.push((version.clone(), *num_tokens)),
             }
         }
     }
@@ -84,18 +79,18 @@ impl WeightVersions {
     /// Spans over the tokens, like Python's `_weight_version_spans()`: a span
     /// starts where the label changes and an unlabelled token belongs to the
     /// span before it. `[]` for no tokens, `None` if no label was reported.
-    pub fn spans(self) -> Option<Vec<WeightVersionSpan>> {
+    pub fn spans(&self) -> Option<Vec<WeightVersionSpan>> {
         let mut spans: Vec<WeightVersionSpan> = Vec::new();
         let mut num_tokens = 0;
-        for (version, count) in self.runs {
+        for (version, count) in &self.runs {
             if let Some(version) = version
-                && spans.last().is_none_or(|last| last.version != version)
+                && spans.last().is_none_or(|last| &last.version != version)
             {
                 if let Some(last) = spans.last_mut() {
                     last.end = num_tokens;
                 }
                 spans.push(WeightVersionSpan {
-                    version,
+                    version: Arc::clone(version),
                     start: num_tokens,
                     end: num_tokens,
                 });
@@ -119,7 +114,7 @@ mod tests {
     fn labels(runs: &[(Option<&str>, usize)]) -> WeightVersions {
         let mut labels = WeightVersions::default();
         for &(version, num_tokens) in runs {
-            labels.append(WeightVersions::new(version.map(Arc::from), num_tokens));
+            labels.append(&WeightVersions::new(version.map(Arc::from), num_tokens));
         }
         labels
     }
@@ -151,24 +146,23 @@ mod tests {
     }
 
     #[test]
-    fn final_spans_preserve_unlabelled_prefix_and_stop_truncation() {
+    fn chunk_spans_preserve_unlabelled_prefix_and_stop_truncation() {
         let mut all = WeightVersions::new(None, 2);
-        let mut last =
-            WeightVersions::from_final_spans([span("v7", 1, 3), span("v8", 3, 4)], 4).unwrap();
+        let mut last = WeightVersions::from_spans([span("v7", 1, 3), span("v8", 3, 4)], 4).unwrap();
         last.drop_trailing(1);
-        all.append(last);
-        assert_eq!(all.spans(), Some(vec![span("v7", 1, 3)]));
+        all.append(&last);
+        assert_eq!(all.spans(), Some(vec![span("v7", 3, 5)]));
     }
 
     #[test]
-    fn final_spans_must_be_contiguous_and_end_at_the_token_count() {
+    fn chunk_spans_must_be_contiguous_and_end_at_the_token_count() {
         for spans in [
             vec![span("v7", 0, 1), span("v8", 2, 3)],
             vec![span("v7", 0, 2), span("v8", 1, 3)],
             vec![span("v7", 0, 2)],
             vec![span("v7", 0, 3), span("v8", 3, 3)],
         ] {
-            assert!(WeightVersions::from_final_spans(spans, 3).is_none());
+            assert!(WeightVersions::from_spans(spans, 3).is_none());
         }
     }
 
@@ -176,12 +170,9 @@ mod tests {
     fn drop_trailing_cuts_labels_across_outputs() {
         let mut all = labels(&[(Some("v1"), 2), (Some("v2"), 3)]);
         all.drop_trailing(2);
-        assert_eq!(
-            all.clone().spans(),
-            Some(vec![span("v1", 0, 2), span("v2", 2, 3)])
-        );
+        assert_eq!(all.spans(), Some(vec![span("v1", 0, 2), span("v2", 2, 3)]));
         all.drop_trailing(2);
-        assert_eq!(all.clone().spans(), Some(vec![span("v1", 0, 1)]));
+        assert_eq!(all.spans(), Some(vec![span("v1", 0, 1)]));
         all.drop_trailing(5);
         assert_eq!(all.spans(), Some(vec![]));
     }

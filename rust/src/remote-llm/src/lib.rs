@@ -306,14 +306,14 @@ async fn generate_outputs_from_proto(
                 )));
             }
         }
-        let weight_versions = match terminal.and_then(|info| info.weight_versions.as_ref()) {
-            Some(versions) => WeightVersions::from_final_spans(
-                versions.spans.iter().map(|span| WeightVersionSpan {
-                    version: Arc::from(span.version.as_str()),
+        let weight_versions = match out.weight_versions {
+            Some(versions) => WeightVersions::from_spans(
+                versions.spans.into_iter().map(|span| WeightVersionSpan {
+                    version: span.version.into(),
                     start: span.start as usize,
                     end: span.end as usize,
                 }),
-                output_tokens as usize,
+                out.token_ids.len(),
             )
             .ok_or_else(|| remote_error("invalid worker weight-version spans"))?,
             None => WeightVersions::new(None, out.token_ids.len()),

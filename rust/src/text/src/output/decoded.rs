@@ -141,6 +141,8 @@ pub struct SampledDelta {
     pub timestamp: f64,
     /// Token IDs produced by this engine update, after stop-string truncation.
     pub token_ids: Vec<u32>,
+    /// Weight labels for these token IDs, after the same truncation.
+    pub weight_versions: WeightVersions,
     /// Per-position logprobs aligned with `token_ids`, when requested.
     pub logprobs: Option<DecodedLogprobs>,
     /// Sampling support sets aligned with `token_ids`, when requested.
@@ -375,7 +377,7 @@ pub async fn decoded_text_event_stream(
         }
 
         output_token_count += new_token_ids.len();
-        weight_versions.append(new_weight_versions);
+        weight_versions.append(&new_weight_versions);
         routed_experts.append(new_routed_experts);
         if let Some(mask) = &new_sampling_mask {
             *sampling_mask_row_count.get_or_insert_default() += mask.rows.len();
@@ -405,7 +407,7 @@ pub async fn decoded_text_event_stream(
                 }
                 .into());
             }
-            let weight_versions = std::mem::take(&mut weight_versions).spans();
+            let weight_version_spans = weight_versions.spans();
             let routed_experts = std::mem::take(&mut routed_experts).concat()?;
             // Flush any remaining buffered text.
             let (last_chunk, full_decoded) = decoder.flush(truncate_output_to)?;
@@ -445,6 +447,11 @@ pub async fn decoded_text_event_stream(
                 sampled: SampledDelta {
                     timestamp: output.timestamps.last_token_ts,
                     token_ids: sampled_token_ids,
+                    weight_versions: if intermediate {
+                        new_weight_versions
+                    } else {
+                        weight_versions
+                    },
                     logprobs: sampled_logprobs,
                     sampling_mask: sampled_sampling_mask,
                 },
@@ -458,7 +465,7 @@ pub async fn decoded_text_event_stream(
                     kv_transfer_params,
                     ec_transfer_params,
                     spec_decode_metrics,
-                    weight_versions,
+                    weight_versions: weight_version_spans,
                     routed_experts: routed_experts.map(Box::new),
                     aux_objects,
                     timestamps: output.timestamps,
@@ -474,6 +481,7 @@ pub async fn decoded_text_event_stream(
                 sampled: SampledDelta {
                     timestamp: output.timestamps.last_token_ts,
                     token_ids: new_token_ids,
+                    weight_versions: new_weight_versions,
                     logprobs: decoded_logprobs,
                     sampling_mask: new_sampling_mask,
                 },
@@ -717,6 +725,7 @@ mod tests {
             },
             sampled: SampledDelta {
                 timestamp: finished.as_ref().map_or(0.0, |value| value.timestamps.last_token_ts),
+                weight_versions: WeightVersions::new(None, sampled_token_ids.len()),
                 token_ids: sampled_token_ids,
                 logprobs: None,
                 sampling_mask: None,
@@ -1304,7 +1313,7 @@ mod tests {
         // stop string ends inside the `v2` span.
         let mut second = GenerateOutput::for_test(None, ascii_tokens("cxyz"), None);
         second.weight_versions = WeightVersions::new(Some("v2".into()), 3);
-        second.weight_versions.append(WeightVersions::new(Some("v3".into()), 1));
+        second.weight_versions.append(&WeightVersions::new(Some("v3".into()), 1));
         let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
 
         let output = decoded_text_event_stream(
@@ -1331,7 +1340,7 @@ mod tests {
         // The label arrives after the stop string, so no kept token has one.
         let mut second = GenerateOutput::for_test(None, ascii_tokens("cxyz"), None);
         second.weight_versions = WeightVersions::new(None, 1);
-        second.weight_versions.append(WeightVersions::new(Some("v1".into()), 3));
+        second.weight_versions.append(&WeightVersions::new(Some("v1".into()), 3));
         let tokenizer: DynTokenizer = Arc::new(TestTokenizer::new());
 
         let output = decoded_text_event_stream(

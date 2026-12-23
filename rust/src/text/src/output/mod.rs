@@ -193,6 +193,7 @@ mod tests {
                         ],
                     }),
                     sampling_mask: None,
+                    weight_versions: Default::default(),
                 },
                 finished: Some(Box::new(Finished {
                     usage: vllm_llm::TokenUsage {
@@ -264,6 +265,7 @@ mod tests {
                         ],
                     }),
                     sampling_mask: None,
+                    weight_versions: Default::default(),
                 },
                 finished: None,
             }),
@@ -286,6 +288,7 @@ mod tests {
                         ],
                     }),
                     sampling_mask: None,
+                    weight_versions: Default::default(),
                 },
                 finished: Some(Box::new(Finished {
                     usage: vllm_llm::TokenUsage {

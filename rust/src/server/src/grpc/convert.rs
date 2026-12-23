@@ -16,7 +16,7 @@ use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
 use vllm_engine_core_client::protocol::sampling::RepetitionDetectionParams;
 use vllm_engine_core_client::protocol::sampling_mask::SamplingMask;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
-use vllm_llm::PromptCacheUsage;
+use vllm_llm::{PromptCacheUsage, WeightVersionSpan};
 use vllm_text::{
     DecodedLogprobs, DecodedPromptLogprobs, FinishReason, Finished, Prompt, PromptTruncation,
     PromptTruncationLimit, SamplingParams, TextDecodeOptions, TextRequest, TruncationSide,
@@ -380,6 +380,7 @@ pub fn to_sequence_output(
     logprobs: Option<&DecodedLogprobs>,
     finished: Option<&Finished>,
     sampling_mask: Option<&SamplingMask>,
+    weight_versions: Option<&[WeightVersionSpan]>,
     opts: &ResponseOpts,
 ) -> Result<pb::SequenceOutput, Status> {
     let finish_info = finished.map(|f| to_finish_info(f, token_ids)).transpose()?;
@@ -410,7 +411,21 @@ pub fn to_sequence_output(
         candidate_tokens: candidates,
         finish_info,
         sampling_mask,
+        weight_versions: weight_versions.map(to_weight_version_spans),
     })
+}
+
+fn to_weight_version_spans(spans: &[WeightVersionSpan]) -> pb::WeightVersionSpans {
+    pb::WeightVersionSpans {
+        spans: spans
+            .iter()
+            .map(|span| pb::WeightVersionSpan {
+                version: span.version.to_string(),
+                start: span.start as u32,
+                end: span.end as u32,
+            })
+            .collect(),
+    }
 }
 
 fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishInfo, Status> {
@@ -451,16 +466,7 @@ fn to_finish_info(finished: &Finished, token_ids: &[u32]) -> Result<pb::FinishIn
         kv_transfer_params_json: finished.kv_transfer_params.as_deref().and_then(json_object_text),
         ec_transfer_params_json: finished.ec_transfer_params.as_deref().and_then(json_object_text),
         num_cached_tokens: Some(finished.usage.prompt_cache_usage.cached_token_count as u32),
-        weight_versions: finished.weight_versions.as_ref().map(|spans| pb::WeightVersionSpans {
-            spans: spans
-                .iter()
-                .map(|span| pb::WeightVersionSpan {
-                    version: span.version.to_string(),
-                    start: span.start as u32,
-                    end: span.end as u32,
-                })
-                .collect(),
-        }),
+        weight_versions: finished.weight_versions.as_deref().map(to_weight_version_spans),
     })
 }
 
@@ -1467,7 +1473,7 @@ mod tests {
             ..Default::default()
         };
 
-        let out = to_sequence_output("hello", &[10, 20, 30], None, Some(&fin), None, &opts)
+        let out = to_sequence_output("hello", &[10, 20, 30], None, Some(&fin), None, None, &opts)
             .expect("sequence output");
         let out = pb::SequenceOutput::decode(out.encode_to_vec().as_slice()).unwrap();
 
@@ -1490,11 +1496,13 @@ mod tests {
             None,
             Some(&fin),
             Some(&mask),
+            None,
             &ResponseOpts::default(),
         )
         .expect("terminal output");
-        let intermediate = to_sequence_output("", &[9], None, None, None, &ResponseOpts::default())
-            .expect("intermediate output");
+        let intermediate =
+            to_sequence_output("", &[9], None, None, None, None, &ResponseOpts::default())
+                .expect("intermediate output");
 
         assert_eq!(
             terminal.sampling_mask,

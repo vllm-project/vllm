@@ -205,8 +205,9 @@ pub struct GenerateOutput {
     pub sampling_mask: Option<SamplingMask>,
     /// Per-request speculative-decoding metrics, present on terminal outputs.
     pub spec_decode_metrics: Option<Box<RequestSpecDecodeMetrics>>,
-    /// Weight-version labels for this delta or the whole sequence at finish.
-    /// Consumers combine them with [`WeightVersions::append`].
+    /// Weight-version labels of `token_ids`. Consumers append the labels of
+    /// every output they keep and build the spans when the request finishes,
+    /// so text decoding can drop the labels of tokens cut off by a stop string.
     pub weight_versions: WeightVersions,
     /// Routed-expert rows the engine sent with this output. Consumers append
     /// the rows of every output they keep and concatenate them when the
@@ -275,7 +276,7 @@ impl GenerateOutput {
         self.kv_transfer_params = next.kv_transfer_params;
         self.ec_transfer_params = next.ec_transfer_params;
         self.spec_decode_metrics = next.spec_decode_metrics;
-        self.weight_versions.append(next.weight_versions);
+        self.weight_versions.append(&next.weight_versions);
         self.routed_experts.append(next.routed_experts);
         self.aux_objects = next.aux_objects;
         self.timestamps = next.timestamps;
@@ -513,7 +514,7 @@ impl<T: Stream<Item = Result<GenerateOutput>> + Send> T {
 
             while let Some(output) = stream.next().await.transpose()? {
                 prompt_cache_usage.merge(output.prompt_cache_usage);
-                weight_versions.append(output.weight_versions);
+                weight_versions.append(&output.weight_versions);
                 routed_experts.append(output.routed_experts);
                 let sampling_mask = output.sampling_mask;
                 if let Some(info) = output.prompt_info {

@@ -1004,6 +1004,49 @@ async fn remote_llm_weight_versions_cover_the_whole_choice() {
     server_task.abort();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn remote_llm_weight_versions_survive_a_frontend_stop() {
+    let worker = FakeTextBackend {
+        skip_tokenizer_init: true,
+        ..Default::default()
+    };
+    let (app, server_task, engine_task) = remote_llm_app(worker, |dealer, push| {
+        boxed_test_future(async move {
+            let id = recv_add_request(dealer).await.request_id;
+            // The second chunk contains both 'b' and 'c'. Only 'b' survives the stop.
+            for (version, token) in [("v6", b'a'), ("v7", b'b'), ("v8", b'c')] {
+                let batch = RequestBatchOutputs {
+                    outputs: vec![request_output(&id, vec![u32::from(token)], None)],
+                    weight_version: Some(version.into()),
+                    ..Default::default()
+                };
+                send_outputs(push, batch.into()).await;
+            }
+            expect_abort(dealer, id).await;
+        })
+    })
+    .await;
+    let body = json!({
+        "model": "test-model", "prompt": "hello", "max_tokens": 8, "stop": ["b"],
+        "stream_interval": 2, "return_weight_versions": true, "return_token_ids": true
+    });
+    let (status, response) = post_json(app, "/v1/completions", &body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let choice = &response["choices"][0];
+    assert_eq!(choice["finish_reason"], "stop");
+    assert_eq!(choice["token_ids"], json!([97, 98]));
+    assert_eq!(
+        choice["weight_versions"],
+        json!([
+            {"version": "v6", "start": 0, "end": 1},
+            {"version": "v7", "start": 1, "end": 2}
+        ])
+    );
+    finish_engine(engine_task).await;
+    server_task.abort();
+}
+
 /// Prompt and sample logprobs (including candidate token entries, ranks, and
 /// `logprob_token_ids` selection) round-trip identically over `GrpcLlm` and a
 /// local `EngineCoreLlm`.
