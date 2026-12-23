@@ -1253,6 +1253,8 @@ class ECCPUScheduler:
                     self._poll_step()
                 self._promote_completed_reads()
             meta.loads = self._pending_loads
+            # EmbeddingCache.alloc sorts the unique block IDs of each entry.
+            meta.load_blocks_sorted = True
             self._pending_loads = {}
         if self._nixl_enabled:
             self._first_in_batch = True
