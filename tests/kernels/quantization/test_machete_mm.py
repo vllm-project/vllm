@@ -23,23 +23,13 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType, scalar_types
 
-if current_platform.is_rocm():
-    pytest.skip(
-        "These tests require machete_prepack_B, not supported on ROCm.",
-        allow_module_level=True,
-    )
+# Machete uses SM90a instructions and only runs on Hopper.
+if not (current_platform.is_cuda() and current_platform.is_device_capability(90)):
+    pytest.skip("Machete requires SM90 (Hopper).", allow_module_level=True)
 
 CUDA_DEVICES = [
     f"cuda:{i}" for i in range(1 if torch.accelerator.device_count() == 1 else 2)
 ]
-
-# TODO: in future PR refactor this and `is_quant_method_supported` in the kernel
-#  unit tests to a common utility function. Currently the use of
-#  `is_quant_method_supported` conflates kernels with quantization methods
-#  an assumption which is breaking down as quantizations methods can have
-#  have kernels and some kernels support multiple quantization methods.
-capability = current_platform.get_device_capability()
-IS_SUPPORTED_BY_GPU = capability is not None and capability[0] >= 9
 
 MNK_SHAPES = [
     (1, 128, 128),
@@ -131,13 +121,6 @@ TEST_TYPES = [
     #              token_scale_type=torch.float)
     #   for group_scale_type in [None, torch.float16]),
 ]
-
-# TODO: in future PR refactor this and `is_quant_method_supported` in the kernel
-#  unit tests to a common utility function. Currently the use of
-#  `is_quant_method_supported` conflates kernels with quantization methods
-#  an assumption which is breaking down as quantizations methods can have
-#  have kernels and some kernels support multiple quantization methods.
-IS_SUPPORTED_BY_GPU = current_platform.has_device_capability(90)
 
 
 def rand_data(shape, dtype=torch.float16, scale=1, offset=0):
@@ -296,9 +279,6 @@ def machete_mm_test_helper(
     )
 
 
-@pytest.mark.skipif(
-    not IS_SUPPORTED_BY_GPU, reason="Machete is not supported on this GPU type."
-)
 @pytest.mark.parametrize("shape", MNK_SHAPES, ids=lambda x: "x".join(str(v) for v in x))
 @pytest.mark.parametrize("types", TEST_TYPES)
 def test_machete_all_schedules(shape, types: TypeConfig):
@@ -325,9 +305,6 @@ def test_machete_all_schedules(shape, types: TypeConfig):
             machete_mm_test_helper(types, tensors, group_size, schedule)
 
 
-@pytest.mark.skipif(
-    not IS_SUPPORTED_BY_GPU, reason="Machete is not supported on this GPU type."
-)
 @pytest.mark.parametrize("shape", MNK_SHAPES, ids=lambda x: "x".join(str(v) for v in x))
 @pytest.mark.parametrize("types", TEST_TYPES)
 def test_machete_heuristic(shape, types: TypeConfig):
@@ -346,9 +323,6 @@ def test_machete_heuristic(shape, types: TypeConfig):
 
 
 # Test working on other devices
-@pytest.mark.skipif(
-    not IS_SUPPORTED_BY_GPU, reason="Machete is not supported on this GPU type."
-)
 @pytest.mark.parametrize("device", CUDA_DEVICES)
 def test_machete_devices(device: str):
     group_size = 128
@@ -374,9 +348,6 @@ def test_machete_devices(device: str):
 
 
 # Test working with a subset of A and B
-@pytest.mark.skipif(
-    not IS_SUPPORTED_BY_GPU, reason="Machete is not supported on this GPU type."
-)
 def test_machete_subset():
     group_size = 128
 
@@ -406,9 +377,6 @@ class MacheteLayer(torch.nn.Module):
         return ops.machete_mm(a=a, **self.kwargs)
 
 
-@pytest.mark.skipif(
-    not IS_SUPPORTED_BY_GPU, reason="Machete is not supported on this GPU type."
-)
 def test_machete_cuda_graph():
     m, n, k = 512, 4096, 4096
 

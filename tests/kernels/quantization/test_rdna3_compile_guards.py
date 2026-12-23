@@ -264,15 +264,23 @@ class TestCMakeGuards:
     def test_sources_and_define_inside_arch_conditional(
         self, pattern, cu_files, define
     ):
-        cmake = _read_source_or_skip("cmake", "kernels", "rocm", "misc.cmake")
+        assert REPO_ROOT is not None
+        kernels = REPO_ROOT / "cmake" / "kernels"
+        registration = kernels / "rocm" / "misc.cmake"
+        cmake = registration.read_text()
         marker = f'if(VLLM_GPU_ARCHES MATCHES "{pattern}")'
         assert marker in cmake
         before, _, rest = cmake.partition(marker)
         guarded, _, after = rest.partition("endif()")
+        other_files = [REPO_ROOT / "CMakeLists.txt", *kernels.rglob("*.cmake")]
+        outside = "\n".join(
+            [before, after]
+            + [path.read_text() for path in other_files if path != registration]
+        )
         for entry in [*cu_files, define]:
             token = rf"\b{re.escape(entry)}\b"
             assert re.search(token, guarded), f"{entry} missing from {marker}"
-            assert not re.search(token, before + after), f"{entry} outside {marker}"
+            assert not re.search(token, outside), f"{entry} outside {marker}"
 
 
 @needs_source
