@@ -262,7 +262,7 @@ impl HarmonyChatRenderer {
             // rendered as system model-identity additions to match Python. Later
             // system messages use Harmony's default reasoning effort.
             // Like Python, a message without instruction text writes nothing.
-            ChatMessage::System { content } => {
+            ChatMessage::System { content, .. } => {
                 let Some(instructions) = instruction_text(tool_context, content)? else {
                     return Ok(());
                 };
@@ -340,6 +340,7 @@ impl ChatRenderer for HarmonyChatRenderer {
     /// Render a chat request as [`Prompt::TokenIds`] with template kwargs echoed
     /// for downstream accounting/debugging.
     fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
+        super::reject_system_tools(request)?;
         let reasoning = ReasoningControl::resolve(request, &self.default_template_kwargs)?
             .fallback(ReasoningControl::enabled("medium"));
         let reasoning_effort = harmony_reasoning_effort(reasoning.effort())?;
@@ -467,7 +468,7 @@ fn peel_leading_instructions<'a>(
     };
 
     match first {
-        ChatMessage::System { content } => Ok((
+        ChatMessage::System { content, .. } => Ok((
             instruction_text(tool_context, content)?,
             None,
             &messages[1..],
