@@ -33,14 +33,12 @@ def test_namespace_is_deterministic_and_compatibility_scoped() -> None:
 
 
 @pytest.fixture
-def model_namespace(tmp_path, monkeypatch):
+def model_namespace(tmp_path):
     from vllm.config import ModelConfig, VllmConfig
     from vllm.config.ec_transfer import ECTransferConfig
     from vllm.distributed.ec_transfer.ec_connector.tiering.scheduler import (
         ECTieringScheduler,
     )
-
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
 
     def namespace(*, dtype="float16", output_width=32, config_options=None, **options):
         model = ModelConfig(
@@ -51,7 +49,11 @@ def model_namespace(tmp_path, monkeypatch):
             max_model_len=128,
             **options,
         )
-        ec = ECTransferConfig(ec_connector="ECTieringConnector", ec_role="ec_both")
+        ec = ECTransferConfig(
+            ec_connector="ECTieringConnector",
+            ec_role="ec_both",
+            ec_connector_extra_config={"ec_cpu_bytes": 1 << 20},
+        )
         ec.mm_encoder_output_widths = {"image": output_width}
         config = VllmConfig(
             model_config=model, ec_transfer_config=ec, **(config_options or {})
@@ -198,7 +200,12 @@ def test_namespace_isolates_processing_and_kernel_config(tmp_path, model_namespa
     assert (
         base
         == model_namespace(
-            config_options={"parallel_config": ParallelConfig(tensor_parallel_size=2)}
+            config_options={
+                "parallel_config": ParallelConfig(
+                    tensor_parallel_size=2,
+                    distributed_executor_backend="mp",
+                )
+            }
         ).digest()
     )
 
@@ -257,9 +264,7 @@ def test_entry_path_is_versioned_and_hash_prefix_sharded() -> None:
 
 
 @pytest.mark.parametrize("tower", [False, True])
-def test_request_adapter_name_and_path_isolate_all_encoder_cache_keys(
-    tmp_path, monkeypatch, tower
-):
+def test_request_adapter_name_and_path_isolate_all_encoder_cache_keys(tmp_path, tower):
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from transformers import (
@@ -279,7 +284,6 @@ def test_request_adapter_name_and_path_isolate_all_encoder_cache_keys(
     from vllm.sampling_params import SamplingParams
     from vllm.v1.engine.input_processor import InputProcessor
 
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
     model_path = tmp_path / "model"
     text = LlamaConfig(
         hidden_size=32,
@@ -330,7 +334,9 @@ def test_request_adapter_name_and_path_isolate_all_encoder_cache_keys(
             max_model_len=128,
         ),
         ec_transfer_config=ECTransferConfig(
-            ec_connector="ECTieringConnector", ec_role="ec_both"
+            ec_connector="ECTieringConnector",
+            ec_role="ec_both",
+            ec_connector_extra_config={"ec_cpu_bytes": 1 << 20},
         ),
         lora_config=LoRAConfig(enable_tower_connector_lora=tower, max_lora_rank=8),
     )

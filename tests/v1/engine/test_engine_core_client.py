@@ -32,6 +32,7 @@ from vllm.v1.engine import (
     EngineCoreOutputs,
     EngineCoreReadyResponse,
     EngineCoreRequest,
+    KVCacheGroupMetadata,
 )
 from vllm.v1.engine.core import EngineCore
 from vllm.v1.engine.core_client import (
@@ -103,18 +104,27 @@ def _reload_core_client_module():
     return importlib.reload(module)
 
 
-def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
-    timeout_value = 654
-    monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", str(timeout_value))
+# The launcher aborts startup if an engine exits, so engine startup has no
+# deadline unless VLLM_ENGINE_READY_TIMEOUT_S is set.
+@pytest.mark.parametrize(
+    ("timeout_value", "expected_poll_timeout"), [(654, 654_000), (None, None)]
+)
+def test_mp_client_uses_env_timeout(
+    monkeypatch: pytest.MonkeyPatch, timeout_value, expected_poll_timeout
+):
+    if timeout_value is None:
+        monkeypatch.delenv("VLLM_ENGINE_READY_TIMEOUT_S", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_ENGINE_READY_TIMEOUT_S", str(timeout_value))
 
     # Ensure that the environment variable is loaded if caching is enabled
     _reload_envs_module()
     core_client_mod = _reload_core_client_module()
 
-    poll_timeouts: list[int] = []
+    poll_timeouts: list[int | None] = []
 
     class ShadowSocket:
-        def poll(self, timeout: int) -> int:
+        def poll(self, timeout: int | None) -> int:
             # Capture the timeout value for each poll call
             poll_timeouts.append(timeout)
             return 1
@@ -177,8 +187,7 @@ def test_mp_client_uses_env_timeout(monkeypatch: pytest.MonkeyPatch):
         },
     )
     try:
-        # timeout_value is in seconds, but poll receives milliseconds
-        assert poll_timeouts == [timeout_value * 1000]
+        assert poll_timeouts == [expected_poll_timeout]
     finally:
         client.shutdown()
 
@@ -230,17 +239,34 @@ def test_dplb_weight_checksums_gather_every_engine():
     client = _make_dplb_client(num_engines=2)
 
     async def call_utility(method, *args, engine):
-        assert (method, args) == ("compute_weight_checksums", ())
+        assert (method, args) == ("compute_weight_checksums", ("both",))
         return [{f"dp{engine[0]}:tp{tp}:w": "x"} for tp in (0, 1)]
 
     client._call_utility_async = call_utility  # type: ignore[method-assign]
-    workers = asyncio.run(client.compute_weight_checksums_async())
+    workers = asyncio.run(client.compute_weight_checksums_async("both"))
     assert [key for worker in workers for key in worker] == [
         "dp0:tp0:w",
         "dp0:tp1:w",
         "dp1:tp0:w",
         "dp1:tp1:w",
     ]
+
+
+def test_dplb_collective_rpc_gathers_every_engine():
+    client = _make_dplb_client(num_engines=2)
+
+    async def call_utility(method, *args, engine):
+        assert (method, args) == (
+            "collective_rpc",
+            ("weight_checker_conflict", None, ("both", True), None),
+        )
+        return [None] if engine == client.core_engines[0] else ["conflict"]
+
+    client._call_utility_async = call_utility  # type: ignore[method-assign]
+    results = asyncio.run(
+        client.collective_rpc_async("weight_checker_conflict", args=("both", True))
+    )
+    assert results == [None, "conflict"]
 
 
 def test_dplb_late_interaction_sticky_routing():
@@ -457,6 +483,7 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
 
     client = object.__new__(MPClient)
     client._effective_attention_block_sizes = set()
+    client._kv_cache_groups = []
     client.vllm_config = SimpleNamespace(
         cache_config=SimpleNamespace(block_size=16, num_gpu_blocks=0),
         model_config=SimpleNamespace(max_model_len=8192),
@@ -465,6 +492,12 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
     client.stats_update_address = None
     client.coordinator_input_address = None
     client.coordinator_output_address = None
+    groups = [
+        KVCacheGroupMetadata(group_idx=0, kind="full_attention", block_size=4224),
+        KVCacheGroupMetadata(
+            group_idx=1, kind="sliding_window", block_size=1056, sliding_window=4096
+        ),
+    ]
 
     payload = msgspec.msgpack.encode(
         EngineCoreReadyResponse(
@@ -488,6 +521,7 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
             coord_store_port=1234,
             coordinator_input_address="tcp://127.0.0.1:1235",
             coordinator_output_address="tcp://127.0.0.1:1236",
+            kv_cache_groups=groups,
         )
     )
     fields = msgspec.msgpack.decode(payload)
@@ -497,6 +531,7 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
         fields["effective_attention_block_size"] = effective_size
     client._apply_ready_response(msgspec.msgpack.encode(fields))
     assert client.vllm_config.cache_config.block_size == 1056
+    assert client.get_kv_cache_group_metadata() == groups
     cache_config = client.vllm_config.cache_config
     assert cache_config.effective_attention_block_size == effective_size
 
@@ -511,6 +546,11 @@ def test_apply_ready_response_syncs_engine_metadata(effective_size, other_size):
     assert client.vllm_config.parallel_config._coord_store_port == 1234
     assert client.coordinator_input_address == "tcp://127.0.0.1:1235"
     assert client.coordinator_output_address == "tcp://127.0.0.1:1236"
+
+    # DP engines must agree on the group layout.
+    fields["kv_cache_groups"] = fields["kv_cache_groups"][:1]
+    with pytest.raises(AssertionError, match="different KV cache groups"):
+        client._apply_ready_response(msgspec.msgpack.encode(fields))
 
 
 def test_apply_ready_response_syncs_mamba_block_size():
@@ -1508,6 +1548,7 @@ def test_engine_core_proc_instantiation_cuda_empty(monkeypatch: pytest.MonkeyPat
         mock_executor.determine_available_memory.return_value = [1024 * 1024 * 1024]
         mock_executor.initialize_from_config.return_value = None
         mock_executor.supports_draft_weight_updates.return_value = False
+        mock_executor.supported_tasks = ("generate",)
 
         return mock_executor
 

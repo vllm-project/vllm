@@ -10,8 +10,8 @@ use vllm_engine_core_client::protocol::output::{
 };
 use vllm_engine_core_client::protocol::stats::PrefillStats;
 use vllm_metrics::{
-    EngineLabels, FinishedReasonLabels, HistogramMetric, METRICS, PromptTokenSourceLabels,
-    U64Counter, WatermarkStatusLabels,
+    AdmissionRejectionLabels, EngineLabels, FinishedReasonLabels, HistogramMetric, METRICS,
+    PromptTokenSourceLabels, U64Counter, WatermarkStatusLabels,
 };
 
 use crate::FinishReason;
@@ -233,6 +233,35 @@ impl WatermarkRequestCounters {
     }
 }
 
+/// `vllm:admission_rejections` counters, one per queue limit.
+#[derive(Debug)]
+pub(crate) struct AdmissionRejectionCounters {
+    /// Rejections by `--max-num-queued-reqs`.
+    pub(crate) queued_reqs: U64Counter,
+    /// Rejections by `--max-num-queued-tokens`.
+    pub(crate) queued_tokens: U64Counter,
+}
+
+impl AdmissionRejectionCounters {
+    /// Create the series for both limits, whether or not they are set, like
+    /// Python's `PrometheusStatLogger`.
+    pub(crate) fn resolve(model_name: &str) -> Self {
+        let counter = |reason| {
+            METRICS
+                .request
+                .admission_rejections
+                .get_or_create_owned(&AdmissionRejectionLabels {
+                    model_name: model_name.to_string(),
+                    reason,
+                })
+        };
+        Self {
+            queued_reqs: counter("max_num_queued_reqs"),
+            queued_tokens: counter("max_num_queued_tokens"),
+        }
+    }
+}
+
 /// Cached handles for request metrics derived from engine-core lifecycle
 /// events (`QUEUED`, `SCHEDULED`, `PREEMPTED`), which engines only emit when
 /// they record stats.
@@ -302,11 +331,11 @@ impl RequestMetricsTracker {
             self.observe_events(events);
         }
 
-        // Only outputs that actually carry tokens drive token-timing metrics.
-        // A terminal output with no new tokens (e.g. the synthesized abort
-        // output) must not log a stray time-to-first-token or inter-token
-        // sample.
-        if !output.new_token_ids.is_empty() {
+        // Only outputs that carry tokens or a pooling tensor drive
+        // output-timing metrics. A terminal output with neither (e.g. the
+        // synthesized abort output) must not log a stray time-to-first-token
+        // or inter-token sample.
+        if !output.new_token_ids.is_empty() || output.pooling_output.is_some() {
             if self.is_prefilling {
                 if let Some(prefill_stats) = &output.prefill_stats {
                     self.record_prompt_tokens(prefill_stats);

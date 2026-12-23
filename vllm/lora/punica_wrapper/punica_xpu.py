@@ -13,6 +13,7 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
 from vllm.lora.layers import LoRAMapping
+from vllm.lora.ops.torch_ops import lora_grouped_linear
 from vllm.lora.ops.xpu_ops import (
     bgmv_expand,
     bgmv_expand_slice,
@@ -106,7 +107,7 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         **kwargs,
     ):
         self.is_prefill = mapping.is_prefill
-        self._update_base_metadata(mapping, lora_index_to_id, max_loras, vocab_size)
+        self._update_base_metadata(mapping, lora_index_to_id, max_loras)
 
         # Use the per-token mapping: a chunked-prefill step need not sample, so
         # the prompt mapping can miss a request's adapter.
@@ -330,6 +331,17 @@ class PunicaWrapperXPU(PunicaWrapperBase):
             add_inputs,
             allow_gemm,
             gemm_min_tokens,
+        )
+
+    def add_lora_grouped_linear(
+        self,
+        y: torch.Tensor,
+        x: torch.Tensor,
+        lora_a_stacked: torch.Tensor,
+        lora_b_stacked: torch.Tensor,
+    ) -> None:
+        lora_grouped_linear(
+            y, x, lora_a_stacked, lora_b_stacked, self.token_lora_indices
         )
 
     @property
@@ -578,8 +590,6 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
         expert_map: torch.Tensor | None,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
         num_tokens: int,
         top_k_num: int,
         max_loras: int,
@@ -637,12 +647,15 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         else:
             get_config = functools.partial(
                 try_get_optimal_moe_lora_config,
-                w1_shape=w1.shape,
-                w2_shape=w2.shape,
+                num_experts=lora_a_stacked[0].shape[1],
+                hidden_size=x.shape[-1],
+                moe_intermediate_size=lora_b_stacked[0].shape[-2],
                 rank=max_lora_rank,
                 top_k=top_k,
                 dtype=config_dtype,
                 M=num_tokens,
+                num_slices=num_slices,
+                max_loras=max_loras,
             )
             shrink_config = get_config(op_type="fused_moe_lora_w13_shrink")
             expand_config = get_config(op_type="fused_moe_lora_w13_expand")
@@ -719,8 +732,6 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         num_tokens_post_padded_lora: torch.Tensor | None,
         token_lora_mapping: torch.Tensor | None,
         num_tokens: int,
-        w1: torch.Tensor,
-        w2: torch.Tensor,
         top_k_num: int,
         max_loras: int,
         adapter_enabled: torch.Tensor,
@@ -770,12 +781,14 @@ class PunicaWrapperXPU(PunicaWrapperBase):
         else:
             get_config = functools.partial(
                 try_get_optimal_moe_lora_config,
-                w1_shape=w1.shape,
-                w2_shape=w2.shape,
+                num_experts=lora_a_stacked[0].shape[1],
+                hidden_size=y.shape[-1],
+                moe_intermediate_size=lora_a_stacked[0].shape[-1],
                 rank=max_lora_rank,
                 top_k=top_k,
                 dtype=config_dtype,
                 M=num_tokens,
+                max_loras=max_loras,
             )
             shrink_config = get_config(op_type="fused_moe_lora_w2_shrink")
             expand_config = get_config(op_type="fused_moe_lora_w2_expand")

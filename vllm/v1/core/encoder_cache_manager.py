@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Generator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
@@ -116,14 +117,15 @@ class EncoderCacheManager:
         if self.enable_events:
             self.events.append(event)
 
-    def try_rollback_allocations(self, request: Request, input_ids: list[int]) -> bool:
+    def _has_other_references(self, request: Request, mm_hash: str) -> bool:
+        return any(req_id != request.request_id for req_id in self.cached[mm_hash])
+
+    def try_rollback_allocations(
+        self, request: Request, input_ids: list[int], *, invalidate: bool = True
+    ) -> bool:
         """Undo unexecuted allocations if no other request depends on them."""
         cancelled = dict.fromkeys(request.mm_features[i].identifier for i in input_ids)
-        if any(
-            req_id != request.request_id
-            for mm_hash in cancelled
-            for req_id in self.cached[mm_hash]
-        ):
+        if any(self._has_other_references(request, mm_hash) for mm_hash in cancelled):
             return False
 
         for input_id in list(self.get_cached_input_ids(request)):
@@ -135,21 +137,43 @@ class EncoderCacheManager:
             del self.num_embeds_by_hash[mm_hash]
             self._pending.discard(mm_hash)
             # Also invalidate any connector state created by the allocation.
-            if mm_hash not in self.freed:
+            if invalidate and mm_hash not in self.freed:
                 self.freed.append(mm_hash)
 
+        self._discard_events(ECStored, cancelled.keys())
+        return True
+
+    def rollback_pending_loads(
+        self, request: Request, cancel_pending_load: Callable[[str], bool]
+    ) -> None:
+        """Cancel this step's connector loads that have no surviving references."""
+        cancelled = []
+        for input_id in self.get_cached_input_ids(request):
+            mm_hash = request.mm_features[input_id].identifier
+            if not self._has_other_references(request, mm_hash) and cancel_pending_load(
+                mm_hash
+            ):
+                cancelled.append(input_id)
+        if cancelled:
+            rolled_back = self.try_rollback_allocations(
+                request, cancelled, invalidate=False
+            )
+            assert rolled_back
+
+    def _discard_events(
+        self, event_type: type[ECStored] | type[ECRemoved], hashes: Collection[str]
+    ) -> None:
         if self.enable_events:
             self.events = [
                 event
                 for event in self.events
                 if not (
-                    isinstance(event, ECStored)
+                    isinstance(event, event_type)
                     and event.medium == MEDIUM_GPU
                     and len(event.mm_hashes) == 1
-                    and event.mm_hashes[0] in cancelled
+                    and event.mm_hashes[0] in hashes
                 )
             ]
-        return True
 
     def take_events(self) -> list[ECCacheEvent]:
         """Take the encoder cache events collected since the last call.
@@ -225,6 +249,8 @@ class EncoderCacheManager:
         input_id: int,
         encoder_compute_budget: int,
         num_embeds_to_schedule: int,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
     ) -> bool:
         """Check if there's sufficient cache space for a multimodal input.
         If there is, return True and update EncoderCacheManager state.
@@ -245,6 +271,8 @@ class EncoderCacheManager:
                 computed when this method is invoked.
             num_embeds_to_schedule: Number of encoder embeddings already scheduled to be
                 allocated with cache space when this method is invoked.
+            pending_evictions: If provided by `plan_evictions`, stage evictions
+                without reporting them to the runner.
 
         Returns:
             True if there's enough capacity to hold the encoder output for this
@@ -274,14 +302,63 @@ class EncoderCacheManager:
             return False
 
         while num_embeds > self.num_free_slots:
-            mm_hash, num_free_embeds = self.freeable.popitem(last=False)
-            del self.cached[mm_hash]
-            del self.num_embeds_by_hash[mm_hash]
-            self._pending.discard(mm_hash)
-            self.num_free_slots += num_free_embeds
+            mm_hash = next(iter(self.freeable))
+            num_free_embeds = self._evict(mm_hash, report=pending_evictions is None)
+            if pending_evictions is not None:
+                pending_evictions.append((mm_hash, num_free_embeds))
+        return True
+
+    def _evict(self, mm_hash: str, *, report: bool) -> int:
+        num_embeds = self.freeable.pop(mm_hash)
+        del self.cached[mm_hash]
+        del self.num_embeds_by_hash[mm_hash]
+        self._pending.discard(mm_hash)
+        self.num_free_slots += num_embeds
+        if report:
             self.freed.append(mm_hash)
             self._record_event(ECRemoved([mm_hash], MEDIUM_GPU))
-        return True
+        return num_embeds
+
+    @contextmanager
+    def plan_evictions(self) -> Generator[list[tuple[str, int]]]:
+        """Temporarily hide eviction candidates during encoder input planning."""
+        evictions: list[tuple[str, int]] = []
+        try:
+            yield evictions
+        finally:
+            # Put the speculative victims back at the head in FIFO order.
+            for mm_hash, num_embeds in reversed(evictions):
+                self._restore_evicted_entry(mm_hash, num_embeds)
+
+    def _restore_evicted_entry(self, mm_hash: str, num_embeds: int) -> None:
+        self.freeable[mm_hash] = num_embeds
+        self.freeable.move_to_end(mm_hash, last=False)
+        self.cached[mm_hash] = set()
+        self.num_embeds_by_hash[mm_hash] = num_embeds
+        self.num_free_slots -= num_embeds
+
+    def commit_evictions(self, evictions: list[tuple[str, int]]) -> None:
+        """Evict the planned entries when the encoder allocations are committed."""
+        for mm_hash, _ in evictions:
+            self._evict(mm_hash, report=True)
+
+    def restore_unused_evictions(self, evictions: dict[str, int]) -> None:
+        """Restore victims of rolled-back allocations if the final batch has room."""
+        if not evictions:
+            return
+        restored: set[str] = set()
+        for mm_hash in reversed(self.freed):
+            num_embeds = evictions.get(mm_hash)
+            if (
+                num_embeds is not None
+                and mm_hash not in self.cached
+                and num_embeds <= self.num_free_slots
+            ):
+                self._restore_evicted_entry(mm_hash, num_embeds)
+                restored.add(mm_hash)
+        if restored:
+            self.freed = [mm_hash for mm_hash in self.freed if mm_hash not in restored]
+            self._discard_events(ECRemoved, restored)
 
     def allocate(self, request: Request, input_id: int) -> None:
         """Allocate cache space for a multimodal input's encoder output.
@@ -519,6 +596,8 @@ class EncoderDecoderCacheManager(EncoderCacheManager):
         input_id: int,
         encoder_compute_budget: int,
         num_embeds_to_schedule: int,
+        *,
+        pending_evictions: list[tuple[str, int]] | None = None,
     ) -> bool:
         num_encoder_embeds = request.get_num_encoder_embeds(input_id)
         # Not enough compute budget

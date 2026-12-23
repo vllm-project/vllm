@@ -55,7 +55,12 @@ def _packed_a2a_reference(
         .contiguous()
         .float()
     )
-    lses = cp_attn_lse.view(B, world_size, h_per_rank).permute(1, 0, 2).contiguous()
+    lses = (
+        cp_attn_lse.view(B, world_size, h_per_rank)
+        .permute(1, 0, 2)
+        .contiguous()
+        .float()
+    )
     return _lse_weighted_combine(
         outputs,
         lses,
@@ -163,6 +168,7 @@ class TestLSEWeightedCombine:
         lses = torch.randn(1, 2, 4)
 
         result = _lse_weighted_combine(outputs, lses)
+        assert isinstance(result, torch.Tensor)
 
         assert result.shape == (2, 4, 8)
         torch.testing.assert_close(result, outputs.squeeze(0), rtol=1e-5, atol=1e-5)
@@ -186,6 +192,7 @@ class TestLSEWeightedCombine:
         )
 
         result = _lse_weighted_combine(outputs, lses)
+        assert isinstance(result, torch.Tensor)
 
         expected = (outputs[0] + outputs[1]) / 2
         assert result.shape == (B, H, D)
@@ -210,6 +217,7 @@ class TestLSEWeightedCombine:
         )
 
         result = _lse_weighted_combine(outputs, lses)
+        assert isinstance(result, torch.Tensor)
 
         assert result.shape == (B, H, D)
         torch.testing.assert_close(result, outputs[1], atol=1e-5, rtol=1e-5)
@@ -573,7 +581,7 @@ def _distributed_packed_a2a_worker(env: dict[str, str]) -> None:
         lses = torch.stack(
             [t[:, rank * h_per_rank : (rank + 1) * h_per_rank] for t in gathered_lse],
             dim=0,
-        )
+        ).float()
         from vllm.v1.attention.ops.dcp import _lse_weighted_combine
 
         expected_out, expected_lse = _lse_weighted_combine(

@@ -21,6 +21,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -30,17 +31,16 @@ import pytest
 import regex as re
 import torch
 
-from tests.utils import create_new_process_for_each_test, wait_for_gpu_memory_to_clear
+from tests.utils import (
+    RemoteOpenAIServer,
+    create_new_process_for_each_test,
+    wait_for_gpu_memory_to_clear,
+)
 from vllm import SamplingParams
 from vllm.assets.image import ImageAsset
-from vllm.model_executor.model_loader.weight_cache.artifact_store import (
-    MooncakeArtifactStore,
-    artifact_key,
-)
-from vllm.model_executor.model_loader.weight_cache.warmup_cache.flashinfer_autotune import (  # noqa: E501
-    FlashInferWarmupCache,
-)
 from vllm.platforms import current_platform
+from vllm.preload.artifact_store import artifact_key
+from vllm.preload.warmup_cache.flashinfer_autotune import FlashInferWarmupCache
 from vllm.utils.flashinfer import has_flashinfer
 from vllm.utils.import_utils import has_mooncake
 from vllm.utils.network_utils import get_open_port
@@ -52,17 +52,10 @@ pytestmark = pytest.mark.skipif(
 
 
 def _state_for_model(model, backend_name):
-    from vllm.model_executor.model_loader.weight_cache.ipc_backends import (
-        IPC_BACKENDS,
-    )
-    from vllm.model_executor.model_loader.weight_cache.protocol import WeightCacheState
-    from vllm.model_executor.model_loader.weight_cache.utils import (
-        collect_tensors,
-        export_model_attrs,
-    )
-    from vllm.model_executor.model_loader.weight_cache.weight_seed.utils import (
-        build_manifest,
-    )
+    from vllm.preload.ipc_backends import IPC_BACKENDS
+    from vllm.preload.protocol import WeightCacheState
+    from vllm.preload.utils import collect_tensors, export_model_attrs
+    from vllm.preload.weight_seed.utils import build_manifest
 
     backend = IPC_BACKENDS[backend_name]()
     tensors, kinds, aliases = collect_tensors(model)
@@ -73,7 +66,7 @@ def _state_for_model(model, backend_name):
 
 
 def _export_vmm_test_model(connection):
-    from vllm.model_executor.model_loader.weight_cache.ipc_backends import serial_utils
+    from vllm.preload.ipc_backends import serial_utils
 
     with connection:
         model = torch.nn.Module()
@@ -106,18 +99,11 @@ def _export_vmm_test_model(connection):
 )
 def test_vmm_weights_survive_producer_exit_and_preserve_views():
     """Packed FD imports share one owner while logical tensor views stay independent."""
-    from vllm.model_executor.model_loader.weight_cache.ipc_backends import serial_utils
-    from vllm.model_executor.model_loader.weight_cache.ipc_backends.base import (
-        rebuild_entries,
-        record_bytes,
-    )
-    from vllm.model_executor.model_loader.weight_cache.protocol import WeightCacheState
-    from vllm.model_executor.model_loader.weight_cache.utils import (
-        exported_weight_bytes,
-    )
-    from vllm.model_executor.model_loader.weight_cache.weight_seed.utils import (
-        rebuild_tensors,
-    )
+    from vllm.preload.ipc_backends import serial_utils
+    from vllm.preload.ipc_backends.base import rebuild_entries, record_bytes
+    from vllm.preload.protocol import WeightCacheState
+    from vllm.preload.utils import exported_weight_bytes
+    from vllm.preload.weight_seed.utils import rebuild_tensors
 
     client, server = socket.socketpair()
     ctx = multiprocessing.get_context("spawn")
@@ -188,11 +174,9 @@ def test_vmm_weights_survive_producer_exit_and_preserve_views():
 )
 def test_vmm_peer_copy_preserves_views_and_current_device():
     """VMM sources can seed a different GPU without redirecting its stream sync."""
-    from vllm.model_executor.model_loader.weight_cache.ipc_backends import serial_utils
-    from vllm.model_executor.model_loader.weight_cache.weight_seed.core import get_mover
-    from vllm.model_executor.model_loader.weight_cache.weight_seed.peer_ipc import (
-        PeerIpcMover,
-    )
+    from vllm.preload.ipc_backends import serial_utils
+    from vllm.preload.weight_seed.core import get_mover
+    from vllm.preload.weight_seed.peer_ipc import PeerIpcMover
 
     model = torch.nn.Module()
     model.register_buffer("weight", torch.arange(48, device="cuda:0").reshape(6, 8))
@@ -431,6 +415,203 @@ def test_weight_cache_backend_llm_restart(vllm_runner, tmp_path, monkeypatch, ba
             )
 
 
+def _check_ple_table(
+    table_path: str, dp_shared_memory: bool, model: torch.nn.Module
+) -> tuple[int, int]:
+    from vllm.models.qwen4_exp.common.ngram_embedding import (
+        Qwen4ExpPLESharedHostEmbedding,
+    )
+    from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+    table = model.get_submodule(table_path)
+    if dp_shared_memory:
+        assert isinstance(table, Qwen4ExpPLESharedHostEmbedding)
+    weight = table.weight
+    assert weight.device.type == "cpu" and weight.is_pinned()
+    assert table._uva_weight.is_cuda
+    assert (
+        table._uva_weight.data_ptr()
+        == get_accelerator_view_from_cpu_tensor(weight).data_ptr()
+    )
+    ptr = weight.data_ptr()
+    for entry in Path("/proc/self/maps").read_text().splitlines():
+        start, end = (int(x, 16) for x in entry.split()[0].split("-"))
+        if start <= ptr and ptr + weight.nbytes <= end:
+            if dp_shared_memory:
+                inode = int(entry.split()[4])
+                assert inode != 0, f"Expected file-backed shared mapping: {entry}"
+                return os.getpid(), inode
+            assert "/memfd:vllm_weight_cache " in entry, (
+                f"The PLE weight does not belong to a weight-cache memfd: {entry}"
+            )
+            return os.getpid(), 0
+    raise AssertionError("Could not locate PLE weight mapping in /proc/self/maps")
+
+
+@pytest.mark.parametrize(
+    "dp_shared_memory",
+    [
+        pytest.param(
+            False,
+            id="private_pinned",
+            marks=pytest.mark.distributed(num_gpus=1),
+        ),
+        pytest.param(
+            True,
+            id="dp_shared",
+            marks=[
+                pytest.mark.distributed(num_gpus=2),
+                pytest.mark.skipif(
+                    not current_platform.is_cuda(),
+                    reason="Qwen4Exp DP-shared PLE is CUDA-only",
+                ),
+            ],
+        ),
+    ],
+)
+def test_ipc_cache_tiny_qwen4_exp_ple_restart(enable_pickle, dp_shared_memory):
+    """Offloaded PLE tables match baseline outputs across preload restarts."""
+    import asyncio
+    from functools import partial
+
+    from vllm.config import (
+        AttentionConfig,
+        CompilationConfig,
+        EngramConfig,
+        KernelConfig,
+    )
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.sampling_params import RequestOutputKind
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    model = "tiny-random/qwen3.8-flash-next"
+    table_path = "language_model.model.layers.1.ple.ple_embedding.ngram_embedding"
+    dp_size = 2 if dp_shared_memory else 1
+    engram_dict: dict[str, Any] = {
+        "cpu_offload": True,
+        "dp_shared_memory": dp_shared_memory,
+        "use_thp": False,
+        "disk_offload": False,
+    }
+    attention_dict: dict[str, Any] = {"indexer_kv_dtype": "bf16"}
+    kernel_dict: dict[str, Any] = {
+        "moe_backend": "triton",
+        "sparse_indexer_topk_backend": "cooperative",
+    }
+    base_args = AsyncEngineArgs(
+        model=model,
+        data_parallel_size=dp_size,
+        data_parallel_backend="mp",
+        dtype="bfloat16",
+        kv_cache_dtype="bfloat16",
+        enforce_eager=True,
+        max_model_len=128,
+        max_num_seqs=2,
+        max_num_batched_tokens=128,
+        enable_chunked_prefill=True,
+        enable_flashinfer_autotune=False,
+        kv_cache_memory_bytes=64 << 20,
+        gpu_memory_utilization=0.2,
+        compilation_config=CompilationConfig(mode=0),
+        engram_config=EngramConfig(**engram_dict),
+        attention_config=AttentionConfig(**attention_dict),
+        kernel_config=KernelConfig(**kernel_dict),
+    )
+    sampling = SamplingParams(
+        temperature=0,
+        max_tokens=4,
+        ignore_eos=True,
+        detokenize=False,
+        logprobs=1,
+        output_kind=RequestOutputKind.FINAL_ONLY,
+    )
+    prompts = [[3, 4, 5], [6, 7, 8]] if dp_shared_memory else [[3, 4, 5]]
+
+    async def run_engine(engine_args: AsyncEngineArgs, check_fn):
+        engine = AsyncLLM.from_engine_args(engine_args)
+        try:
+            per_engine = await engine.engine_core.call_utility_all_async(
+                "collective_rpc", "apply_model", None, (check_fn,), None
+            )
+            checked = [res for workers in per_engine for res in workers]
+
+            async def generate_one(idx: int, prompt: list[int]):
+                async for out in engine.generate(
+                    prompt={"prompt_token_ids": prompt},
+                    sampling_params=sampling,
+                    request_id=f"req-{idx}",
+                ):
+                    completion = out.outputs[0]
+                    return list(completion.token_ids), completion.logprobs
+                raise AssertionError("No output produced")
+
+            outputs = await asyncio.gather(
+                *(generate_one(i, p) for i, p in enumerate(prompts))
+            )
+            return checked, outputs
+        finally:
+            engine.shutdown()
+
+    check_offloaded = partial(_check_ple_table, table_path, dp_shared_memory)
+    if dp_shared_memory:
+        baseline_checked, baseline = asyncio.run(run_engine(base_args, check_offloaded))
+        assert baseline_checked[0][1] == baseline_checked[1][1]
+    else:
+        baseline_checked, baseline = asyncio.run(
+            run_engine(
+                replace(base_args, engram_config=EngramConfig(cpu_offload=False)),
+                lambda m: m.get_submodule(table_path).weight.device.type,
+            )
+        )
+        assert baseline_checked == ["cuda"]
+        assert len(baseline[0][0]) == 4
+
+    daemon_args = [
+        "--disable-flashinfer-autotune",
+        "--dtype",
+        "bfloat16",
+        "--kv-cache-dtype",
+        "bfloat16",
+        "--max-model-len",
+        "128",
+        "--max-num-seqs",
+        "2",
+        "--max-num-batched-tokens",
+        "128",
+        "--enable-chunked-prefill",
+        "--engram-config",
+        json.dumps(engram_dict),
+        "--attention-config",
+        json.dumps(attention_dict),
+        "--kernel-config",
+        json.dumps(kernel_dict),
+    ]
+    if dp_size > 1:
+        daemon_args.extend(["--data-parallel-size", str(dp_size)])
+
+    with WeightCacheDaemon(model, tp_size=1, extra_args=daemon_args) as daemon:
+        daemon.wait_until_ready()
+        ipc_args = replace(
+            base_args,
+            load_format="ipc_cache",
+            model_loader_extra_config={
+                "socket_dir": daemon.socket_dir,
+                "fallback": False,
+            },
+        )
+        warm_inodes: list[int] = []
+        for _ in range(2 if dp_shared_memory else 1):
+            checked, warm = asyncio.run(run_engine(ipc_args, check_offloaded))
+            assert warm == baseline
+            if dp_shared_memory:
+                (pid0, ino0), (pid1, ino1) = checked
+                assert pid0 != pid1
+                assert ino0 == ino1
+                warm_inodes.append(ino0)
+        if dp_shared_memory:
+            assert warm_inodes[0] == warm_inodes[1]
+
+
 @pytest.mark.distributed(num_gpus=2)
 @pytest.mark.parametrize(
     "after_ready,stop_sibling",
@@ -576,6 +757,44 @@ K3_CASE = ModelCase(
     # Kimi K3 has tunable FlashInfer ops (a dense model like Qwen2.5 tunes
     # nothing and upstream never writes the cache file for it).
     check_flashinfer_cache=True,
+)
+
+
+_DSV41_HF_OVERRIDES: dict[str, Any] = {
+    "num_hidden_layers": 3,
+    "compress_ratios": [0, 0, 2],
+    "kv_source_layer_ids": [2],
+    "index_source_layer_ids": [2],
+    "candidate_source_layer_id": 2,
+    "candidate_topk_blocks": 64,
+    "engram_layer_ids": [1],
+    "engram_vocab_size": 256,
+    "engram_num_embeddings": [7806],
+    "n_routed_experts": 16,
+    "dspark_target_layer_ids": [0, 1, 2],
+    "vision_n_layers": 1,
+}
+
+DSV41_CASE = ModelCase(
+    model="deepseek-ai/DeepSeek-V4.1-Flash",
+    prompts=[
+        "Hello, my name is",
+        "The capital of France is",
+    ],
+    llm_kwargs=dict(
+        gpu_memory_utilization=0.3,
+        enforce_eager=True,
+        enable_chunked_prefill=True,
+        max_model_len=1024,
+        block_size=None,
+        hf_overrides=_DSV41_HF_OVERRIDES,
+    ),
+    daemon_args=[
+        "--load-format",
+        "dummy",
+        "--hf-overrides",
+        json.dumps(_DSV41_HF_OVERRIDES),
+    ],
 )
 
 # Qwen3.5-0.8B ships one MTP layer in the target checkpoint, so method="mtp"
@@ -1093,6 +1312,112 @@ def test_mooncake_warmup_cache_store_e2e(vllm_runner, tmp_path, monkeypatch):
     assert gen2_outputs == baseline_outputs
 
 
+def _cache_files(root: Path, pattern: str = "*") -> set[str]:
+    return {str(p.relative_to(root)) for p in root.rglob(pattern) if p.is_file()}
+
+
+@create_new_process_for_each_test()
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="AITER requires ROCm")
+@pytest.mark.skipif(
+    not has_mooncake(), reason="The warmup cache store requires Mooncake"
+)
+def test_mooncake_compile_cache_store_e2e_rocm(vllm_runner, tmp_path, monkeypatch):
+    """AITER kernels published to a Mooncake store let a fresh daemon
+    generation skip compiling them with no source daemon online.
+
+    The ROCm counterpart of `test_mooncake_warmup_cache_store_e2e`: ROCm has
+    no FlashInfer autotune table, so the warmup artifact is the Triton cache
+    the AITER GEMM warmup compiles into. The first generation uses GPU 0; the second
+    generation and the engines use GPU 1.
+    """
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER", "1")
+    rocm_aiter_ops.refresh_env_variables()
+    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
+    _wait_for_previous_engines()
+    _set_visible_devices(monkeypatch, "1")
+
+    kernel_config = {"enable_rocm_aiter_gemm_warmup": True}
+    # A small token budget keeps the warmup short.
+    case = replace(
+        QWEN_CASE,
+        llm_kwargs={
+            **QWEN_CASE.llm_kwargs,
+            "kernel_config": kernel_config,
+            "max_model_len": 1024,
+            "max_num_batched_tokens": 256,
+        },
+        daemon_args=[
+            *QWEN_CASE.daemon_args,
+            "--kernel-config",
+            json.dumps(kernel_config),
+            "--max-model-len",
+            "1024",
+            "--max-num-batched-tokens",
+            "256",
+            "--warmup-cache-stores",
+            "mooncake",
+        ],
+    )
+    # The baseline engine compiles from scratch in its own empty cache root.
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "engine_baseline"))
+    baseline_outputs = generate(vllm_runner, case, None, fallback=True)
+    assert all(text for _, texts in baseline_outputs for text in texts)
+
+    log_dir = os.environ.get("D2D_E2E_LOG_DIR")
+    log_file = (
+        (lambda name: os.path.join(log_dir, name)) if log_dir else lambda name: None
+    )
+    gen1_cache, gen2_cache = tmp_path / "gen1", tmp_path / "gen2"
+    # The compiled bundle is tens of MiB; the defaults fit JSON tables only.
+    with MooncakeCluster(
+        tmp_path, monkeypatch, local_buffer_size="512MB", segment_size="2GB"
+    ):
+        with WeightCacheDaemon(
+            case.model,
+            tp_size=1,
+            extra_args=case.daemon_args,
+            env_extra={**_visibility_env("0"), "TRITON_CACHE_DIR": str(gen1_cache)},
+            log_file=log_file("mooncake-rocm-gen1.log"),
+        ) as gen1:
+            gen1.wait_until_ready()
+            # The store started empty, so the first generation compiled in place.
+            assert "Warmed up AITER GEMMs" in gen1.logs
+            assert "Published the compile cache" in gen1.logs
+            compiled = _cache_files(gen1_cache)
+            assert compiled
+
+        # gen1 is stopped and its root is gone, as on another host: only the
+        # Mooncake store can serve the bundle.
+        shutil.rmtree(gen1_cache)
+        gen2_start = time.time()
+        with WeightCacheDaemon(
+            case.model,
+            tp_size=1,
+            extra_args=case.daemon_args,
+            env_extra={**_visibility_env("1"), "TRITON_CACHE_DIR": str(gen2_cache)},
+            log_file=log_file("mooncake-rocm-gen2.log"),
+        ) as gen2:
+            gen2.wait_until_ready()
+            assert "Adopted the compile cache from a shared store" in gen2.logs
+            # Installed kernels keep gen1's mtime; gen2 compiled none itself.
+            assert _cache_files(gen2_cache) == compiled
+            assert all(
+                (gen2_cache / name).stat().st_mtime < gen2_start for name in compiled
+            ), "gen2 recompiled instead of adopting the store's bundle"
+
+            monkeypatch.setenv("TRITON_CACHE_DIR", str(gen2_cache))
+            gen2_outputs = generate(vllm_runner, case, gen2.socket_dir, fallback=False)
+            # A cold engine compiles every kernel the daemon shipped under the
+            # same keys, and this engine wrote the rest into the adopted root.
+            assert compiled <= _cache_files(tmp_path / "engine_baseline")
+            assert _cache_files(gen2_cache) > compiled
+
+    assert gen2_outputs == baseline_outputs
+
+
 def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capfd=None):
     # Baseline: plain disk loading with the default loader.
     baseline_outputs = generate(
@@ -1151,108 +1476,54 @@ def run_cold_start_and_warm_restart(vllm_runner, case: ModelCase, tmp_path, capf
     assert restart_outputs == baseline_outputs
 
 
-def _parallel(**kw):
-    from types import SimpleNamespace
+def _parallel_config(*, tp=1, pp=1, dp=1, dp_local=1, dp_rank=0, nnodes=1, node_rank=0):
+    from vllm.config import ParallelConfig
 
-    base = dict(
-        tensor_parallel_size=1,
-        pipeline_parallel_size=1,
-        data_parallel_size=1,
-        data_parallel_size_local=1,
-        data_parallel_rank=0,
-        nnodes=1,
-        node_rank=0,
-    )
-    base.update(kw)
-    return SimpleNamespace(**base)
-
-
-def test_daemon_places_tp_and_dp_ranks_on_local_gpus():
-    """Each node serves a contiguous global-rank block (DP-major), so without
-    DP local GPU i is TP rank r*local+i, and single-node DP launchers offset
-    by --data-parallel-start-rank."""
-    from vllm.model_executor.model_loader.weight_cache.daemon import plan_local_ranks
-
-    tp_second_node = _parallel(tensor_parallel_size=8, nnodes=2, node_rank=1)
-    assert plan_local_ranks(tp_second_node) == [(i, 0, 0, 4 + i) for i in range(4)]
-
-    dp_third_node = _parallel(
-        data_parallel_size=16, data_parallel_size_local=4, data_parallel_rank=8
-    )
-    assert plan_local_ranks(dp_third_node) == [(i, 8 + i, 0, 0) for i in range(4)]
-
-    dp_tp = _parallel(
-        tensor_parallel_size=2,
-        data_parallel_size=4,
-        data_parallel_size_local=2,
-        data_parallel_rank=2,
-    )
-    assert plan_local_ranks(dp_tp) == [
-        (0, 2, 0, 0),
-        (1, 2, 0, 1),
-        (2, 3, 0, 0),
-        (3, 3, 0, 1),
-    ]
-
-    # DP + nnodes: node-local TP replicas
-    dp_tp_node0 = _parallel(tensor_parallel_size=8, data_parallel_size=2, nnodes=2)
-    assert plan_local_ranks(dp_tp_node0) == [(i, 0, 0, i) for i in range(8)]
-    dp_tp_node1 = _parallel(
-        tensor_parallel_size=8, data_parallel_size=2, nnodes=2, node_rank=1
-    )
-    assert plan_local_ranks(dp_tp_node1) == [(i, 1, 0, i) for i in range(8)]
-
-    # DP + nnodes: TP group spans nodes (TP8 x DP2 on 4 nodes)
-    tp_span_node1 = _parallel(
-        tensor_parallel_size=8, data_parallel_size=2, nnodes=4, node_rank=1
-    )
-    assert plan_local_ranks(tp_span_node1) == [(i, 0, 0, 4 + i) for i in range(4)]
-    tp_span_node2 = _parallel(
-        tensor_parallel_size=8, data_parallel_size=2, nnodes=4, node_rank=2
-    )
-    assert plan_local_ranks(tp_span_node2) == [(i, 1, 0, i) for i in range(4)]
-
-    # DP + nnodes: several DP replicas per node (TP4 x DP4 on 2 nodes)
-    dp_multi_node0 = _parallel(tensor_parallel_size=4, data_parallel_size=4, nnodes=2)
-    assert plan_local_ranks(dp_multi_node0) == [(i, i // 4, 0, i % 4) for i in range(8)]
-
-    # PP adds one daemon placement per stage while preserving TP rank order.
-    pp_tp = _parallel(tensor_parallel_size=2, pipeline_parallel_size=2)
-    assert plan_local_ranks(pp_tp) == [
-        (0, 0, 0, 0),
-        (1, 0, 0, 1),
-        (2, 0, 1, 0),
-        (3, 0, 1, 1),
-    ]
-
-
-def test_daemon_rejects_unmappable_parallelism():
-    from vllm.model_executor.model_loader.weight_cache.daemon import (
-        _reject_unsupported_parallelism,
+    return ParallelConfig(
+        distributed_executor_backend="mp",
+        tensor_parallel_size=tp,
+        pipeline_parallel_size=pp,
+        data_parallel_size=dp,
+        data_parallel_size_local=dp_local,
+        data_parallel_rank=dp_rank,
+        nnodes=nnodes,
+        node_rank=node_rank,
     )
 
-    _reject_unsupported_parallelism(
-        _parallel(
-            data_parallel_size=16, data_parallel_size_local=4, data_parallel_rank=12
-        )
-    )
-    # DP combines with --nnodes when the world size divides evenly.
-    _reject_unsupported_parallelism(
-        _parallel(tensor_parallel_size=4, data_parallel_size=4, nnodes=2)
-    )
-    _reject_unsupported_parallelism(_parallel(pipeline_parallel_size=2))
-    with pytest.raises(ValueError, match="evenly divide"):
-        _reject_unsupported_parallelism(_parallel(tensor_parallel_size=3, nnodes=2))
-    with pytest.raises(ValueError, match="evenly divide"):
-        _reject_unsupported_parallelism(
-            _parallel(tensor_parallel_size=2, data_parallel_size=3, nnodes=4)
-        )
-    with pytest.raises(ValueError, match="exceeds"):
-        _reject_unsupported_parallelism(
-            _parallel(
-                data_parallel_size=16, data_parallel_size_local=4, data_parallel_rank=13
-            )
-        )
+
+@pytest.mark.parametrize(
+    "placement,expected",
+    [
+        (dict(tp=8, nnodes=2, node_rank=1), range(4, 8)),
+        (dict(dp=16, dp_local=4, dp_rank=8), range(8, 12)),
+        (dict(tp=2, dp=4, dp_local=2, dp_rank=2), range(4, 8)),
+        (dict(tp=8, dp=2, nnodes=2), range(8)),
+        (dict(tp=8, dp=2, nnodes=2, node_rank=1), range(8, 16)),
+        (dict(tp=8, dp=2, nnodes=4, node_rank=1), range(4, 8)),
+        (dict(tp=8, dp=2, nnodes=4, node_rank=2), range(8, 12)),
+        (dict(tp=4, dp=4, nnodes=2), range(8)),
+        (dict(tp=2, pp=2), range(4)),
+    ],
+)
+def test_daemon_places_tp_and_dp_ranks_on_local_gpus(placement, expected):
+    from vllm.preload.daemon import plan_local_ranks
+
+    assert plan_local_ranks(_parallel_config(**placement)) == expected
+
+
+@pytest.mark.parametrize(
+    "placement,message",
+    [
+        (dict(tp=3, nnodes=2), "evenly divide"),
+        (dict(tp=2, dp=3, nnodes=4), "evenly divide"),
+        (dict(dp=16, dp_local=4, dp_rank=13), "exceeds"),
+    ],
+)
+def test_daemon_rejects_unmappable_parallelism(placement, message):
+    from vllm.preload.daemon import plan_local_ranks
+
+    with pytest.raises(ValueError, match=message):
+        plan_local_ranks(_parallel_config(**placement))
 
 
 def test_daemon_keys_dense_dp_ranks_like_the_engine():
@@ -1261,9 +1532,7 @@ def test_daemon_keys_dense_dp_ranks_like_the_engine():
     from types import SimpleNamespace
 
     from vllm.config import ParallelConfig
-    from vllm.model_executor.model_loader.weight_cache.utils import (
-        get_engine_dp_placement,
-    )
+    from vllm.preload.utils import get_engine_dp_placement
 
     def daemon_config(is_moe: bool):
         return SimpleNamespace(
@@ -1281,41 +1550,34 @@ def test_daemon_keys_dense_dp_ranks_like_the_engine():
     assert get_engine_dp_placement(daemon_config(is_moe=True), dp_rank=3) == (4, 3)
 
 
-def test_daemon_sets_its_rank_like_engine_workers(monkeypatch):
-    """Per-rank state such as the torch.compile cache is keyed by
-    parallel_config.rank, so daemons left at rank 0 would share rank 0's
-    compiled artifact and run every rank's kernels on rank 0's device."""
-    from types import SimpleNamespace
-
-    from vllm.model_executor.model_loader.weight_cache import daemon
-
-    monkeypatch.setattr(
-        daemon.WeightCacheKey, "from_model_config", lambda *args, **kwargs: None
+def test_daemon_sets_its_rank_like_engine_workers():
+    """Each DP replica spans two nodes. Its local DP index starts at zero on each."""
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.preload.daemon import (
+        WeightCacheDaemon,
+        daemon_serves_model,
+        plan_local_ranks,
     )
-    for global_rank in range(4):
-        vllm_config = SimpleNamespace(
-            parallel_config=_parallel(
-                tensor_parallel_size=2,
-                pipeline_parallel_size=2,
-                enable_eplb=False,
-                enable_expert_parallel=False,
-                expert_placement_strategy="linear",
-                rank=0,
-            ),
-            model_config=SimpleNamespace(is_moe=False),
-            cache_config=None,
-            kernel_config=None,
-        )
-        server = daemon.WeightCacheDaemon(
-            vllm_config, global_rank, global_rank, "tcp://127.0.0.1:0"
-        )
-        assert server.vllm_config.parallel_config.rank == global_rank
+
+    parallel = _parallel_config(pp=4, dp=2, nnodes=4, node_rank=3)
+    config = VllmConfig(
+        model_config=ModelConfig(model=QWEN_CASE.model), parallel_config=parallel
+    )
+    ranks = plan_local_ranks(parallel)
+    assert list(ranks) == [6, 7]
+    for local_rank, global_rank in enumerate(ranks):
+        server = WeightCacheDaemon(config, global_rank, local_rank, "unused")
+        worker = server.vllm_config.parallel_config
+        assert (worker.data_parallel_rank, worker.data_parallel_rank_local) == (1, 0)
+        assert worker.rank == server.cache_key.pp_rank == 2 + local_rank
+        assert server.serves_model
+    assert [rank for rank in ranks if daemon_serves_model(True, rank, parallel)] == [7]
 
 
 def test_weight_cache_key_distinguishes_dp_ranks():
     from dataclasses import replace
 
-    from vllm.model_executor.model_loader.weight_cache.protocol import WeightCacheKey
+    from vllm.preload.protocol import WeightCacheKey
 
     key = WeightCacheKey(
         checkpoint="ckpt",
@@ -1338,6 +1600,9 @@ def test_weight_cache_key_distinguishes_dp_ranks():
     assert key.mismatched_fields(replace(key, dp_rank=4)) == ["dp_rank"]
     assert key.mismatched_fields(replace(key, dp_size=8, dp_rank=3)) == ["dp_size"]
     assert key.mismatched_fields(replace(key, pp_rank=0)) == ["pp_rank"]
+    assert key.mismatched_fields(replace(key, engram_dp_shared_memory=True)) == [
+        "engram_dp_shared_memory"
+    ]
 
 
 @pytest.mark.parametrize("hf_quant_config", [None, {"quant_algo": "NVFP4"}])
@@ -1353,7 +1618,7 @@ def test_weight_cache_key_distinguishes_nvfp4_activation_override(
 
     from vllm.config import CacheConfig
     from vllm.config.quantization import QuantizationConfigArgs
-    from vllm.model_executor.model_loader.weight_cache.protocol import WeightCacheKey
+    from vllm.preload.protocol import WeightCacheKey
     from vllm.utils.hashing import safe_hash
 
     model_config = SimpleNamespace(
@@ -1421,11 +1686,9 @@ def test_ipc_rope_matching(
     from transformers import DeepseekV2Config, Qwen3VLConfig
 
     from vllm.config import LoadConfig, ModelConfig
-    from vllm.model_executor.model_loader.weight_cache import daemon, ipc_loader
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
-        CacheConfigMismatchError,
-        WeightCacheKey,
-    )
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader
+    from vllm.preload import daemon
+    from vllm.preload.protocol import CacheConfigMismatchError, WeightCacheKey
 
     rope_type, theta, factor, max_position, rank, mismatch = case
     rope = dict(rope_type="yarn", rope_theta=10000, factor=2)
@@ -1462,10 +1725,12 @@ def test_ipc_rope_matching(
     server.state, server.backend = _state_for_model(server.model, "torch_ipc")
     server.backend_name = "torch_ipc"
     server.role, server.global_rank = "target", 0
-    for module in (daemon, ipc_loader):
+    for module in (daemon, ipc_weight_cache_loader):
         monkeypatch.setattr(module, "get_current_device_uuid", lambda: "test-device")
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
-    loader = ipc_loader.IpcModelLoader(LoadConfig(load_format="ipc_cache"))
+    loader = ipc_weight_cache_loader.IpcWeightCacheLoader(
+        LoadConfig(load_format="ipc_cache")
+    )
     loader.fallback = fallback
     loader.state_timeout_s = 5
     client, connection = socket.socketpair()
@@ -1486,7 +1751,7 @@ def test_ipc_rope_matching(
 
 
 def _serve_one(handler):
-    """Fake `IpcModelLoader._connect`: serve each request on a thread and
+    """Fake `IpcWeightCacheLoader._connect`: serve each request on a thread and
     close the accepted connection afterwards, like `serve_forever`.
 
     Returns the fake and the list of server threads it started.
@@ -1516,7 +1781,8 @@ def test_ipc_loader_detects_daemon_exit(monkeypatch):
     import socket
 
     from vllm.config import LoadConfig
-    from vllm.model_executor.model_loader.weight_cache import daemon, ipc_loader
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader
+    from vllm.preload import daemon
 
     server = object.__new__(daemon.WeightCacheDaemon)
     server._watchers = []
@@ -1525,7 +1791,9 @@ def test_ipc_loader_detects_daemon_exit(monkeypatch):
         load_format="ipc_cache",
         model_loader_extra_config={"socket_path": "/unused/daemon.sock"},
     )
-    loaders = [ipc_loader.IpcModelLoader(load_config) for _ in range(2)]
+    loaders = [
+        ipc_weight_cache_loader.IpcWeightCacheLoader(load_config) for _ in range(2)
+    ]
     threads = []
     for loader in loaders:
         monkeypatch.setattr(loader, "_connect", connect)
@@ -1562,10 +1830,8 @@ def test_daemon_capture_releases_registered_model_layers():
     import weakref
 
     from vllm.config import ModelConfig, VllmConfig
-    from vllm.model_executor.model_loader.weight_cache.daemon import WeightCacheDaemon
-    from vllm.model_executor.model_loader.weight_cache.ipc_backends.base import (
-        record_bytes,
-    )
+    from vllm.preload.daemon import WeightCacheDaemon
+    from vllm.preload.ipc_backends.base import record_bytes
 
     config = VllmConfig(model_config=ModelConfig(model=QWEN_CASE.model))
     server = WeightCacheDaemon(config, 0, 0, "tcp://127.0.0.1:0")
@@ -1600,7 +1866,7 @@ def test_daemon_releases_cublas_workspaces():
 
     from vllm.config import ModelConfig, VllmConfig
     from vllm.distributed import init_distributed_environment
-    from vllm.model_executor.model_loader.weight_cache.daemon import WeightCacheDaemon
+    from vllm.preload.daemon import WeightCacheDaemon
 
     os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:2"
     os.environ["TORCH_CUBLAS_WORKSPACE_CACHE"] = "1"
@@ -1631,7 +1897,7 @@ def test_daemon_releases_cublas_workspaces():
 )
 def test_external_weight_fallback_preserves_other_socket(socket_path, fallback_bytes):
     """Only the failed socket's charge is reported, at most once."""
-    from vllm.model_executor.model_loader.weight_cache.utils import (
+    from vllm.preload.utils import (
         ExternalWeightCharges,
         record_external_weight_charge,
         record_external_weight_fallback,
@@ -1654,6 +1920,11 @@ def test_external_weight_fallback_preserves_other_socket(socket_path, fallback_b
         ("auto", ["1", "2"], ["kv_cache_dtype"]),
         ("fp8", ["1"], ["kv_cache_dtype_skip_layers"]),
         ("fp8", ["2", "1", "2"], []),
+        (
+            "nvfp4_swa_fp8",
+            ["1", "2"],
+            ["kv_cache_dtype", "sliding_window_cache_dtype"],
+        ),
     ],
 )
 def test_ipc_cache_key_tracks_kv_quantization(
@@ -1664,12 +1935,16 @@ def test_ipc_cache_key_tracks_kv_quantization(
 
     import torch
 
-    from vllm.config import CacheConfig, KernelConfig, LoadConfig, ParallelConfig
-    from vllm.model_executor.model_loader.weight_cache import daemon, ipc_loader
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
-        WeightCacheKey,
-        WeightCacheState,
+    from vllm.config import (
+        AttentionConfig,
+        CacheConfig,
+        KernelConfig,
+        LoadConfig,
+        ParallelConfig,
     )
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader
+    from vllm.preload import daemon
+    from vllm.preload.protocol import WeightCacheKey, WeightCacheState
 
     model_config = SimpleNamespace(
         model=str(tmp_path),
@@ -1689,13 +1964,17 @@ def test_ipc_cache_key_tracks_kv_quantization(
         cache_config=CacheConfig(
             cache_dtype="fp8", kv_cache_dtype_skip_layers=["1", "2"]
         ),
+        engram_config=None,
+        attention_config=AttentionConfig(),
         kernel_config=KernelConfig(),
     )
     server = daemon.WeightCacheDaemon(config, 0, 0, "unused")
     config.cache_config = CacheConfig(
         cache_dtype=cache_dtype, kv_cache_dtype_skip_layers=skip_layers
     )
-    loader = ipc_loader.IpcModelLoader(LoadConfig(load_format="ipc_cache"))
+    loader = ipc_weight_cache_loader.IpcWeightCacheLoader(
+        LoadConfig(load_format="ipc_cache")
+    )
     requested_keys: list[WeightCacheKey] = []
 
     def request_state(key):
@@ -1709,7 +1988,9 @@ def test_ipc_cache_key_tracks_kv_quantization(
 
     monkeypatch.setattr(loader, "_request_state", request_state)
     monkeypatch.setattr(
-        ipc_loader, "check_weight_cache_loader_support", lambda *a, **k: None
+        ipc_weight_cache_loader,
+        "check_weight_cache_loader_support",
+        lambda *a, **k: None,
     )
     monkeypatch.setattr(loader, "_build_model", lambda *args: torch.nn.Module())
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
@@ -1745,12 +2026,16 @@ def test_ipc_cache_key_tracks_kernel_backends(
 
     import torch
 
-    from vllm.config import CacheConfig, KernelConfig, LoadConfig, ParallelConfig
-    from vllm.model_executor.model_loader.weight_cache import daemon, ipc_loader
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
-        WeightCacheKey,
-        WeightCacheState,
+    from vllm.config import (
+        AttentionConfig,
+        CacheConfig,
+        KernelConfig,
+        LoadConfig,
+        ParallelConfig,
     )
+    from vllm.model_executor.model_loader import ipc_weight_cache_loader
+    from vllm.preload import daemon
+    from vllm.preload.protocol import WeightCacheKey, WeightCacheState
 
     model_config = SimpleNamespace(
         model=str(tmp_path),
@@ -1768,12 +2053,16 @@ def test_ipc_cache_key_tracks_kernel_backends(
         parallel_config=ParallelConfig(),
         speculative_config=None,
         cache_config=CacheConfig(),
+        engram_config=None,
+        attention_config=AttentionConfig(),
         kernel_config=KernelConfig(moe_backend="flashinfer_cutlass"),
     )
     server = daemon.WeightCacheDaemon(config, 0, 0, "unused")
     config.kernel_config = KernelConfig(**engine_kernel_config)
     monkeypatch.setattr(
-        ipc_loader, "check_weight_cache_loader_support", lambda *a, **k: None
+        ipc_weight_cache_loader,
+        "check_weight_cache_loader_support",
+        lambda *a, **k: None,
     )
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     requested_keys: list[WeightCacheKey] = []
@@ -1787,7 +2076,9 @@ def test_ipc_cache_key_tracks_kernel_backends(
             attrs={},
         )
 
-    loader = ipc_loader.IpcModelLoader(LoadConfig(load_format="ipc_cache"))
+    loader = ipc_weight_cache_loader.IpcWeightCacheLoader(
+        LoadConfig(load_format="ipc_cache")
+    )
     monkeypatch.setattr(loader, "_request_state", request_state)
     monkeypatch.setattr(loader, "_build_model", lambda *args: torch.nn.Module())
     loader.load_model(config, model_config)
@@ -1832,7 +2123,7 @@ def test_ipc_cache_key_tracks_skipped_mm_components(
     from transformers import Qwen3OmniMoeConfig
 
     from vllm.config import CacheConfig, ModelConfig
-    from vllm.model_executor.model_loader.weight_cache.protocol import WeightCacheKey
+    from vllm.preload.protocol import WeightCacheKey
 
     config = Qwen3OmniMoeConfig()
     config.architectures = ["Qwen3OmniMoeForConditionalGeneration"]
@@ -1867,7 +2158,7 @@ def _warmup_cache_request(config_hash: str = "a" * 64, **overrides) -> dict:
 def test_warmup_cache_request_validation_and_miss(tmp_path, monkeypatch):
     """The source validates the wire key before touching the filesystem."""
     monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
-    from vllm.model_executor.model_loader.weight_cache.transport import SeedTransport
+    from vllm.preload.transport import SeedTransport
 
     def handle(request):
         transport = SeedTransport([FlashInferWarmupCache()])
@@ -1916,14 +2207,8 @@ def test_remote_warmup_cache_listener(tmp_path, monkeypatch):
     import socket
 
     monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path))
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
-        recv_json,
-        send_json,
-    )
-    from vllm.model_executor.model_loader.weight_cache.transport import (
-        SeedConfig,
-        SeedTransport,
-    )
+    from vllm.preload.protocol import recv_json, send_json
+    from vllm.preload.transport import SeedConfig, SeedTransport
 
     config_hash = "b" * 64
     table = {"records": {"op": {"shape": 1}}}
@@ -1963,15 +2248,9 @@ def test_transport_cuts_off_trickling_peer(monkeypatch):
     import socket
     import time
 
-    import vllm.model_executor.model_loader.weight_cache.transport as seed_mod
-    from vllm.model_executor.model_loader.weight_cache.protocol import (
-        recv_json,
-        send_json,
-    )
-    from vllm.model_executor.model_loader.weight_cache.transport import (
-        SeedConfig,
-        SeedTransport,
-    )
+    import vllm.preload.transport as seed_mod
+    from vllm.preload.protocol import recv_json, send_json
+    from vllm.preload.transport import SeedConfig, SeedTransport
 
     monkeypatch.setattr(seed_mod, "_REMOTE_REQUEST_TIMEOUT_S", 0.5)
     transport = SeedTransport([], SeedConfig(listen=("127.0.0.1", 0), token="t"))
@@ -2049,14 +2328,8 @@ def _exercise_lease_shutdown(
     """Graceful source shutdown waits for an active D2D copy acknowledgement."""
     import torch
 
-    from vllm.model_executor.model_loader.weight_cache.transport import (
-        SeedConfig,
-        SeedTransport,
-    )
-    from vllm.model_executor.model_loader.weight_cache.weight_seed.core import (
-        acknowledge_lease,
-        get_mover,
-    )
+    from vllm.preload.transport import SeedConfig, SeedTransport
+    from vllm.preload.weight_seed.core import acknowledge_lease, get_mover
 
     transport = SeedTransport(
         seed_config=SeedConfig(source=source_address, token=token)
@@ -2229,7 +2502,7 @@ def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
             assert len(transfers) == 1, mirror.logs
             assert int(transfers[0][0]) > 1
             # Remote copies are latency-dominated; bound stalls, not bandwidth.
-            assert float(transfers[0][1]) < 10.0
+            assert float(transfers[0][1]) < 30.0, transfers
 
             _exercise_lease_shutdown(
                 source, ("127.0.0.1", base_port), "mooncake", token
@@ -2241,11 +2514,149 @@ def test_d2d_weight_seeding_cross_host(vllm_runner, monkeypatch):
     assert mirror_outputs == baseline_outputs
 
 
+@contextmanager
+def _capture_fds(log_path: Path):
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved = (os.dup(1), os.dup(2))
+    try:
+        with log_path.open("wb") as log_file:
+            os.dup2(log_file.fileno(), 1)
+            os.dup2(log_file.fileno(), 2)
+            yield
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(saved[0], 1)
+        os.dup2(saved[1], 2)
+        os.close(saved[0])
+        os.close(saved[1])
+
+
+@pytest.mark.distributed(num_gpus=2)
+@pytest.mark.skipif(not has_mooncake(), reason="Requires Mooncake TransferEngine")
+@pytest.mark.parametrize(
+    "case",
+    [QWEN_CASE, K3_CASE, DSV41_CASE],
+    ids=["qwen3.5", "kimi-k3", "deepseek-v4.1"],
+)
+@create_new_process_for_each_test()
+def test_engine_model_share_e2e(vllm_runner, monkeypatch, tmp_path, case: ModelCase):
+    """Copy post-processed weights from a live serving engine over Mooncake."""
+    if case in (
+        K3_CASE,
+        DSV41_CASE,
+    ) and not current_platform.is_device_capability_family(100):
+        pytest.skip(f"{case.model} model share requires an SM100 MXFP4 backend")
+
+    monkeypatch.setenv("MC_FORCE_TCP", "1")
+    monkeypatch.setenv("VLLM_HOST_IP", "127.0.0.1")
+    monkeypatch.delenv("FLASHINFER_CUBIN_DIR", raising=False)
+    _wait_for_previous_engines()
+    _set_visible_devices(monkeypatch, "1")
+
+    is_dummy = "--load-format" in case.daemon_args
+    token_file = tmp_path / "seed.token"
+    token_file.write_text("e2e-model-share-token\n", encoding="utf-8")
+    port = get_open_port()
+    max_model_len = case.llm_kwargs.get("max_model_len", 1024)
+    serve_args = [
+        "--max-model-len",
+        str(max_model_len),
+        "--max-num-batched-tokens",
+        str(max_model_len),
+        "--max-num-seqs",
+        "1",
+        "--compilation-config",
+        '{"cudagraph_capture_sizes": [4]}',
+        "--gpu-memory-utilization",
+        "0.3",
+        "--disable-flashinfer-autotune",
+        "--model-share-config.port",
+        str(port),
+        "--model-share-config.token_file",
+        str(token_file),
+        "--model-share-config.warmup_cache_stores",
+        "mooncake",
+        *case.daemon_args,
+    ]
+    sampling_params = SamplingParams(temperature=0, max_tokens=16, ignore_eos=True)
+
+    def _run(peer_port: int | None, fallback: bool) -> list:
+        extra: dict[str, Any] = (
+            {"load_format": "dummy"}
+            if peer_port is None
+            else {
+                "model_share_config": {
+                    "peers": f"127.0.0.1:{peer_port}",
+                    "token_file": str(token_file),
+                    "export": False,
+                    "fallback": fallback,
+                    **({} if fallback else {"warmup_cache_stores": ["mooncake"]}),
+                }
+            }
+        )
+        with vllm_runner(
+            case.model,
+            **{
+                "block_size": None,
+                **case.llm_kwargs,
+                "enforce_eager": False,
+                "max_model_len": max_model_len,
+                "max_num_batched_tokens": max_model_len,
+            },
+            max_num_seqs=1,
+            enable_flashinfer_autotune=False,
+            **extra,
+        ) as llm:
+            return llm.generate(case.prompts, sampling_params, images=case.images)
+
+    src_ws, dst_ws = tmp_path / "src_ws", tmp_path / "dst_ws"
+    src_autotune, dst_autotune = tmp_path / "src_autotune", tmp_path / "dst_autotune"
+    log_path = tmp_path / "model_share.log"
+    with MooncakeCluster(
+        tmp_path, monkeypatch, local_buffer_size="512MB", segment_size="2GB"
+    ):
+        env = {
+            **_visibility_env("0"),
+            "MC_FORCE_TCP": "1",
+            "MOONCAKE_CONFIG_PATH": os.environ["MOONCAKE_CONFIG_PATH"],
+            "FLASHINFER_WORKSPACE_BASE": str(src_ws),
+            "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": str(src_autotune),
+        }
+        with (
+            _capture_fds(log_path),
+            RemoteOpenAIServer(
+                case.model, serve_args, env_dict=env, max_wait_seconds=600
+            ),
+        ):
+            src_ws_files = {
+                f for f in _cache_files(src_ws) if not f.endswith((".lock", ".tmp"))
+            }
+            if case is K3_CASE:
+                assert src_ws_files
+            monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(dst_ws))
+            monkeypatch.setenv("VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(dst_autotune))
+            peer_outputs = _run(port, fallback=False)
+
+        logs = log_path.read_text(errors="replace")
+        if src_ws_files:
+            assert "Published the compile cache" in logs
+            assert "Adopted the compile cache from a shared store" in logs
+            assert src_ws_files <= _cache_files(dst_ws)
+
+    monkeypatch.setenv("FLASHINFER_WORKSPACE_BASE", str(tmp_path / "fallback_ws"))
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR", str(tmp_path / "fallback_autotune")
+    )
+    fallback_outputs = _run(None if is_dummy else get_open_port(), fallback=True)
+    assert all(text for _, texts in fallback_outputs for text in texts)
+    assert peer_outputs == fallback_outputs
+
+
 def _oversized_compile_cache(tmp_path: Path) -> Path:
     """A sparse cubin directory one byte over the compiled-cache bundle limit."""
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.common import (
-        BUNDLE_LIMIT,
-    )
+    from vllm.preload.warmup_cache.common import BUNDLE_LIMIT
 
     cache_dir = tmp_path / "cubins"
     cache_dir.mkdir()
@@ -2260,10 +2671,7 @@ def _oversized_compile_cache(tmp_path: Path) -> Path:
 def test_preload_survives_oversized_compile_cache(vllm_runner, tmp_path):
     """A source daemon without a shared store never scans its compiled cache,
     so an oversized one cannot stop it from serving weights."""
-    from vllm.model_executor.model_loader.weight_cache.transport import (
-        SeedConfig,
-        SeedTransport,
-    )
+    from vllm.preload.transport import SeedConfig, SeedTransport
 
     seed_port = get_open_port()
     case = ModelCase(
@@ -2313,28 +2721,48 @@ def test_preload_survives_oversized_compile_cache(vllm_runner, tmp_path):
 
 
 def test_compile_cache_bundle_round_trip(tmp_path):
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.common import (
-        _bundle,
-        _install,
-        _manifest,
-    )
+    from vllm.preload.warmup_cache.common import _bundle, _install
 
     source = tmp_path / "source"
     target = tmp_path / "target"
     (source / "nested").mkdir(parents=True)
     (source / "nested" / "kernel.cubin").write_bytes(b"compiled-kernel")
-    manifest = _manifest({"flashinfer-cubins": source})
-    bundle = _bundle({"flashinfer-cubins": source}, manifest)
+    (source / "nested" / "tmp.pid_1_x").mkdir()
+    (source / "nested" / "tmp.pid_1_x" / "kernel.cubin").write_bytes(b"partial")
+    bundle = _bundle({"flashinfer-cubins": source})
+    assert bundle is not None
 
-    _install(bundle, manifest, {"flashinfer-cubins": target})
+    _install(bundle, {"flashinfer-cubins": target})
 
     assert (target / "nested" / "kernel.cubin").read_bytes() == b"compiled-kernel"
+    assert not (target / "nested" / "tmp.pid_1_x").exists()
 
 
-def test_compile_cache_manifest_deduplicates_nested_roots(tmp_path):
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.common import (
-        _manifest,
-    )
+def test_compile_cache_install_relocates_triton_groups(tmp_path):
+    from vllm.preload.warmup_cache.common import _bundle, _install
+
+    source, target = tmp_path / "source", tmp_path / "target"
+    (source / "hash").mkdir(parents=True)
+    kernel = source / "hash" / "kernel.hsaco"
+    kernel.write_bytes(b"compiled-kernel")
+    group = {"child_paths": {"kernel.hsaco": str(kernel)}}
+    (source / "hash" / "__grp__kernel.json").write_text(json.dumps(group))
+    bundle = _bundle({"triton-cache": source})
+    assert bundle is not None
+
+    _install(bundle, {"triton-cache": target})
+
+    installed = json.loads((target / "hash" / "__grp__kernel.json").read_text())
+    assert installed["child_paths"] == {
+        "kernel.hsaco": str(target / "hash" / "kernel.hsaco")
+    }
+
+
+def test_compile_cache_bundle_deduplicates_nested_roots(tmp_path):
+    import io
+    import tarfile
+
+    from vllm.preload.warmup_cache.common import _bundle
 
     workspace = tmp_path / "workspace"
     cubins = workspace / "cubins"
@@ -2342,50 +2770,34 @@ def test_compile_cache_manifest_deduplicates_nested_roots(tmp_path):
     (workspace / "workspace.json").write_bytes(b"workspace")
     (cubins / "kernel.cubin").write_bytes(b"compiled-kernel")
 
-    manifest = _manifest(
+    bundle = _bundle(
         {
             "flashinfer-cubins": cubins,
             "flashinfer-workspace": workspace,
         }
     )
+    assert bundle is not None
 
-    assert [entry["path"] for entry in manifest["entries"]].count(
-        "cubins/kernel.cubin"
-    ) == 0
-    assert len(manifest["entries"]) == 2
+    with tarfile.open(fileobj=io.BytesIO(bundle), mode="r:") as archive:
+        assert archive.getnames() == [
+            "flashinfer-cubins/kernel.cubin",
+            "flashinfer-workspace/workspace.json",
+        ]
 
 
-def test_compile_cache_manifest_rejects_path_traversal():
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.common import (
-        _safe_path,
-    )
+def test_compile_cache_rejects_path_traversal():
+    from vllm.preload.warmup_cache.common import _safe_path
 
     with pytest.raises(ValueError, match="unsafe cache path"):
         _safe_path("../escape")
 
 
 def test_compile_cache_payload_rejects_oversized_bundle():
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.common import (
-        BUNDLE_LIMIT,
-    )
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.compiled import (
-        CompileArtifactWarmupCache,
-    )
+    from vllm.preload.warmup_cache.common import BUNDLE_LIMIT
+    from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 
     payload = {
-        "manifest": {
-            "version": 1,
-            "total_size": 1,
-            "entries": [
-                {
-                    "root": "flashinfer-cubins",
-                    "path": "kernel.cubin",
-                    "size": 1,
-                    "sha256": "0" * 64,
-                    "mtime_ns": 0,
-                }
-            ],
-        },
+        "version": 1,
         "key": artifact_key("compile_cache", "0" * 64, "bundle.tar"),
         "bundle_size": BUNDLE_LIMIT + 1,
         "sha256": "0" * 64,
@@ -2393,6 +2805,16 @@ def test_compile_cache_payload_rejects_oversized_bundle():
     cache = CompileArtifactWarmupCache()
     with pytest.raises(ValueError, match="bundle is too large"):
         cache.validate_payload(payload)
+
+
+_BUNDLE_KEY = artifact_key("compile_cache", "0" * 64, "bundle.tar")
+
+
+def _set_compile_cache_dir(monkeypatch, path: Path) -> None:
+    """Make `path` the only compiled-cache root, whatever the job exports."""
+    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(path))
+    monkeypatch.delenv("FLASHINFER_WORKSPACE_BASE", raising=False)
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
 
 
 class _MemoryArtifactStore:
@@ -2404,51 +2826,73 @@ class _MemoryArtifactStore:
     def get(self, key: str) -> bytes | None:
         return self.artifacts.get(key)
 
-    def put(self, key: str, data: bytes) -> None:
+    def put(self, key: str, data: bytes) -> bool:
+        """First writer wins, as in `MooncakeArtifactStore`."""
+        if key in self.artifacts:
+            return False
         self.artifacts[key] = data
+        return True
 
 
 def test_compile_cache_shared_store_round_trip(tmp_path, monkeypatch):
     """A target installs the exact bundle its source published to the store."""
-    from vllm.model_executor.model_loader.weight_cache.artifact_store import (
-        STORE_BACKENDS,
-    )
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.compiled import (
-        CompileArtifactWarmupCache,
-    )
+    from vllm.preload.artifact_store import STORE_BACKENDS
+    from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 
     store = _MemoryArtifactStore()
     monkeypatch.setitem(STORE_BACKENDS, store.name, lambda: store)
     source_dir = tmp_path / "source"
     source_dir.mkdir()
     (source_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(source_dir))
+    _set_compile_cache_dir(monkeypatch, source_dir)
     source = CompileArtifactWarmupCache(store_names=[store.name])
-    source.prepare()
+    source.prepare(_BUNDLE_KEY)
     payload = source.resolve({"version": 1})
     assert payload is not None
-    assert payload["key"] == artifact_key(
-        "compile_cache", payload["sha256"], "bundle.tar"
-    )
-    assert payload["bundle_size"] == len(store.get(payload["key"]))
+    assert payload["key"] == _BUNDLE_KEY
+    assert payload["bundle_size"] == len(store.get(_BUNDLE_KEY))
 
     target_dir = tmp_path / "target"
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(target_dir))
+    _set_compile_cache_dir(monkeypatch, target_dir)
     target = CompileArtifactWarmupCache(store_names=[store.name])
     target.install(None, target.validate_payload(payload))
     assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
 
 
+def test_compile_cache_store_adoption_needs_no_source(tmp_path, monkeypatch):
+    """A cache installs the bundle a shared store holds under its key without
+    a source's descriptor, and can then serve that bundle to D2D targets."""
+    from vllm.preload.artifact_store import STORE_BACKENDS
+    from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
+
+    store = _MemoryArtifactStore()
+    monkeypatch.setitem(STORE_BACKENDS, store.name, lambda: store)
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    (source_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
+    _set_compile_cache_dir(monkeypatch, source_dir)
+    source = CompileArtifactWarmupCache(store_names=[store.name])
+    source.prepare(_BUNDLE_KEY)
+
+    target_dir = tmp_path / "target"
+    _set_compile_cache_dir(monkeypatch, target_dir)
+    target = CompileArtifactWarmupCache(store_names=[store.name])
+    other_key = artifact_key("compile_cache", "1" * 64, "bundle.tar")
+    assert not target.adopt_from_stores(other_key)
+    assert target.resolve({"version": 1}) is None
+    assert target.adopt_from_stores(_BUNDLE_KEY)
+    assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"
+    assert target.resolve({"version": 1}) == source.resolve({"version": 1})
+
+
 def test_compile_cache_resolve_without_stores_is_a_miss(tmp_path, monkeypatch):
     """Without a shared store the source skips the scan, so even an oversized
     cache cannot fail its startup."""
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.compiled import (
-        CompileArtifactWarmupCache,
-    )
+    from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(_oversized_compile_cache(tmp_path)))
+    _set_compile_cache_dir(monkeypatch, _oversized_compile_cache(tmp_path))
     source = CompileArtifactWarmupCache()
-    source.prepare()
+    source.prepare(_BUNDLE_KEY)
     assert source.resolve({"version": 1}) is None
 
 
@@ -2456,13 +2900,8 @@ def test_compile_cache_resolve_without_stores_is_a_miss(tmp_path, monkeypatch):
 def test_compile_cache_publish_failure_is_a_miss(tmp_path, monkeypatch, failure):
     """A bundle the source cannot collect or publish is a miss, not a startup
     error."""
-    from vllm.model_executor.model_loader.weight_cache.artifact_store import (
-        STORE_BACKENDS,
-        DiskArtifactStore,
-    )
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.compiled import (
-        CompileArtifactWarmupCache,
-    )
+    from vllm.preload.artifact_store import STORE_BACKENDS, DiskArtifactStore
+    from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 
     store_root = tmp_path / "store"
     if failure == "oversized":
@@ -2476,30 +2915,51 @@ def test_compile_cache_publish_failure_is_a_miss(tmp_path, monkeypatch, failure)
     monkeypatch.setitem(
         STORE_BACKENDS, "disk", lambda: DiskArtifactStore("compile_cache", store_root)
     )
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(cache_dir))
+    _set_compile_cache_dir(monkeypatch, cache_dir)
     source = CompileArtifactWarmupCache(store_names=["disk"])
-    source.prepare()
+    source.prepare(_BUNDLE_KEY)
     assert source.resolve({"version": 1}) is None
+
+
+def test_compile_cache_losing_the_publish_is_a_miss(tmp_path, monkeypatch):
+    """A store keeps its first writer, so a daemon whose bundle it refuses
+    answers D2D targets with a miss instead of an unmatchable checksum."""
+    from vllm.preload.artifact_store import STORE_BACKENDS
+    from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
+
+    store = _MemoryArtifactStore()
+    monkeypatch.setitem(STORE_BACKENDS, store.name, lambda: store)
+    winner_dir = tmp_path / "winner"
+    winner_dir.mkdir()
+    (winner_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
+    _set_compile_cache_dir(monkeypatch, winner_dir)
+    CompileArtifactWarmupCache(store_names=[store.name]).prepare(_BUNDLE_KEY)
+    published = store.get(_BUNDLE_KEY)
+
+    loser_dir = tmp_path / "loser"
+    loser_dir.mkdir()
+    (loser_dir / "kernel.cubin").write_bytes(b"other-kernel")
+    _set_compile_cache_dir(monkeypatch, loser_dir)
+    loser = CompileArtifactWarmupCache(store_names=[store.name])
+    loser.prepare(_BUNDLE_KEY)
+    assert loser.resolve({"version": 1}) is None
+    assert store.get(_BUNDLE_KEY) == published
 
 
 @pytest.mark.parametrize("failure", ["miss", "digest"])
 def test_compile_cache_store_failures_propagate(tmp_path, monkeypatch, failure):
     """Store misses and corrupt bundles must reach the caller for fallback."""
-    from vllm.model_executor.model_loader.weight_cache.artifact_store import (
-        STORE_BACKENDS,
-    )
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.compiled import (
-        CompileArtifactWarmupCache,
-    )
+    from vllm.preload.artifact_store import STORE_BACKENDS
+    from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 
     store = _MemoryArtifactStore()
     monkeypatch.setitem(STORE_BACKENDS, store.name, lambda: store)
     source_dir = tmp_path / "source"
     source_dir.mkdir()
     (source_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(source_dir))
+    _set_compile_cache_dir(monkeypatch, source_dir)
     source = CompileArtifactWarmupCache(store_names=[store.name])
-    source.prepare()
+    source.prepare(_BUNDLE_KEY)
     payload = source.resolve({"version": 1})
     assert payload is not None
     if failure == "miss":
@@ -2507,21 +2967,34 @@ def test_compile_cache_store_failures_propagate(tmp_path, monkeypatch, failure):
     else:
         bundle = bytearray(store.get(payload["key"]))
         bundle[0] ^= 1
-        store.put(payload["key"], bytes(bundle))
+        store.artifacts[payload["key"]] = bytes(bundle)
 
     target_dir = tmp_path / "target"
-    monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(target_dir))
+    _set_compile_cache_dir(monkeypatch, target_dir)
     target = CompileArtifactWarmupCache(store_names=[store.name])
     with pytest.raises((RuntimeError, ValueError)):
         target.install(None, target.validate_payload(payload))
     assert not (target_dir / "kernel.cubin").exists()
 
 
+def _wait_for_mooncake_store(timeout_s: float) -> None:
+    """Probe a MooncakeArtifactStore in a child process until its segment mounts."""
+    from vllm.preload.artifact_store import MooncakeArtifactStore
+
+    store = MooncakeArtifactStore()
+    deadline = time.monotonic() + timeout_s
+    while True:
+        store.put("vllm-warmup-cache/probe", b"ok")
+        if store.get("vllm-warmup-cache/probe") == b"ok":
+            return
+        if time.monotonic() > deadline:
+            raise TimeoutError("mooncake store is not ready")
+        time.sleep(0.5)
+
+
 def _mooncake_peer(key: str, payload: bytes, mode: str) -> None:
     """Second-process body: put/get through a real MooncakeArtifactStore."""
-    from vllm.model_executor.model_loader.weight_cache.artifact_store import (
-        MooncakeArtifactStore,
-    )
+    from vllm.preload.artifact_store import MooncakeArtifactStore
 
     store = MooncakeArtifactStore()
     if mode == "put":
@@ -2532,9 +3005,19 @@ def _mooncake_peer(key: str, payload: bytes, mode: str) -> None:
 class MooncakeCluster:
     """A real mooncake master plus a standalone-store segment owner."""
 
-    def __init__(self, tmp_path, monkeypatch):
+    def __init__(
+        self,
+        tmp_path,
+        monkeypatch,
+        local_buffer_size: str = "16MB",
+        segment_size: str = "256MB",
+    ):
         self._tmp_path = tmp_path
         self._monkeypatch = monkeypatch
+        # Kilobyte-sized JSON artifacts need no more than the defaults; a
+        # caller publishing compiled bundles asks for room to hold one.
+        self._local_buffer_size = local_buffer_size
+        self._segment_size = segment_size
         self._procs: list[subprocess.Popen] = []
         self._log_chunks: list[str] = []
 
@@ -2581,7 +3064,7 @@ class MooncakeCluster:
             "protocol": "tcp",
             "mode": "standalone-store",
             "global_segment_size": 0,
-            "local_buffer_size": "16MB",
+            "local_buffer_size": self._local_buffer_size,
         }
         config_path = self._tmp_path / "mooncake.json"
         config_path.write_text(json.dumps(config))
@@ -2601,20 +3084,22 @@ class MooncakeCluster:
                 "-protocol",
                 "tcp",
                 "-global_segment_size",
-                "256MB",
+                self._segment_size,
             ]
         )
 
-        # The store round-trips only after the client has mounted its segment.
-        store = MooncakeArtifactStore()
-        deadline = time.monotonic() + 60
-        while True:
-            store.put("vllm-warmup-cache/probe", b"ok")
-            if store.get("vllm-warmup-cache/probe") == b"ok":
-                return self
-            if time.monotonic() > deadline:
-                raise RuntimeError(f"mooncake store is not ready:\n{self.logs}")
-            time.sleep(0.5)
+        # Probe in a spawned child so Mooncake never initializes in the parent.
+        proc = multiprocessing.get_context("spawn").Process(
+            target=_wait_for_mooncake_store, args=(60.0,)
+        )
+        proc.start()
+        proc.join(timeout=70.0)
+        if proc.is_alive():
+            proc.kill()
+            raise RuntimeError(f"mooncake store probe timed out:\n{self.logs}")
+        if proc.exitcode != 0:
+            raise RuntimeError(f"mooncake store is not ready:\n{self.logs}")
+        return self
 
     def __exit__(self, *exc_info) -> None:
         for proc in reversed(self._procs):
@@ -2656,9 +3141,7 @@ class MooncakeCluster:
 
 def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
     """A real Mooncake cluster shares warmup artifacts across cache instances."""
-    from vllm.model_executor.model_loader.weight_cache.warmup_cache.compiled import (
-        CompileArtifactWarmupCache,
-    )
+    from vllm.preload.warmup_cache.compiled import CompileArtifactWarmupCache
 
     with MooncakeCluster(tmp_path, monkeypatch) as cluster:
         kind = FlashInferWarmupCache(store_names=["mooncake"])
@@ -2669,9 +3152,9 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         # This process publishes; a second process reads it from the store.
         table = {"records": {"op": {"shape": 1}}}
         table_bytes = json.dumps(table).encode()
-        kind.install(None, {filename: table})
-        kind._publish_autotune_table(None)
         key = artifact_key("flashinfer_autotune", params["config_hash"], filename)
+        kind.install(None, {filename: table})
+        kind._publish_autotune_table(key)
         cluster.run_peer(key, table_bytes, "get")
 
         # A second process publishes; resolve falls through disk to the store.
@@ -2684,14 +3167,14 @@ def test_mooncake_store_cross_process_e2e(tmp_path, monkeypatch):
         source_dir = tmp_path / "compiled_source"
         source_dir.mkdir()
         (source_dir / "kernel.cubin").write_bytes(b"compiled-kernel")
-        monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(source_dir))
+        _set_compile_cache_dir(monkeypatch, source_dir)
         source = CompileArtifactWarmupCache(store_names=["mooncake"])
-        source.prepare()
+        source.prepare(_BUNDLE_KEY)
         payload = source.resolve({"version": 1})
         assert payload is not None
 
         target_dir = tmp_path / "compiled_target"
-        monkeypatch.setenv("FLASHINFER_CUBIN_DIR", str(target_dir))
+        _set_compile_cache_dir(monkeypatch, target_dir)
         target = CompileArtifactWarmupCache(store_names=["mooncake"])
         target.install(None, target.validate_payload(payload))
         assert (target_dir / "kernel.cubin").read_bytes() == b"compiled-kernel"

@@ -10,7 +10,9 @@ use winnow::prelude::*;
 use winnow::stream::{Partial, Stream};
 use winnow::token::{literal, take_till, take_until};
 
-use super::{Result, UnifiedParser, UnifiedParserError, UnifiedParserOutput, token_id};
+use super::{
+    Result, UnifiedParser, UnifiedParserContext, UnifiedParserError, UnifiedParserOutput, token_id,
+};
 use crate::reasoning::last_reasoning_boundary;
 use crate::tool::{JsonStyle, Tool, ToolCallDelta};
 use crate::unified::parsing_failed;
@@ -61,13 +63,6 @@ enum Gemma4CallBody {
 }
 
 impl Gemma4CallBody {
-    fn opener(self) -> char {
-        match self {
-            Self::Braced => '{',
-            Self::Parenthesized => '(',
-        }
-    }
-
     fn closer(self) -> char {
         match self {
             Self::Braced => '}',
@@ -112,6 +107,9 @@ enum Gemma4Mode {
 /// Arguments are emitted only after a full Gemma4 tool call is parsed.
 pub struct Gemma4UnifiedParser {
     buffer: DecodedText,
+    /// Opener and header of the open tool call, returned by `reset` if the call
+    /// fails to parse.
+    open_call: DecodedText,
     mode: Gemma4Mode,
     emitted_tool_count: usize,
     tokenizer: DynTokenizer,
@@ -127,6 +125,7 @@ impl Gemma4UnifiedParser {
 
         Ok(Self {
             buffer: DecodedText::default(),
+            open_call: DecodedText::default(),
             mode: Gemma4Mode::default(),
             emitted_tool_count: 0,
             channel_start_token_id,
@@ -142,13 +141,17 @@ impl Gemma4UnifiedParser {
         output: &mut UnifiedParserOutput,
     ) -> Result<()> {
         match event {
-            Gemma4Event::Text => output.push_text(piece.text),
+            Gemma4Event::Text => output.push_text(piece),
             Gemma4Event::Reasoning => output.push_reasoning(piece),
-            // Marker and tool-syntax spans are drained and dropped with their tokens.
+            // Reasoning markers are drained and dropped with their tokens.
             Gemma4Event::ReasoningStart => self.mode = Gemma4Mode::Reasoning,
             Gemma4Event::ReasoningEnd => self.mode = Gemma4Mode::Text,
-            Gemma4Event::ToolCallStart => self.mode = Gemma4Mode::Header,
+            Gemma4Event::ToolCallStart => {
+                self.open_call = piece;
+                self.mode = Gemma4Mode::Header;
+            }
             Gemma4Event::ToolCallHeader { name, body } => {
+                self.open_call.append(piece);
                 self.mode = Gemma4Mode::ToolCall {
                     name,
                     body,
@@ -178,6 +181,7 @@ impl Gemma4UnifiedParser {
         args: &Map<String, Value>,
         output: &mut UnifiedParserOutput,
     ) -> Result<()> {
+        self.open_call.clear();
         // The template renders its own object literal, not JSON, so the no-JSON default applies.
         let arguments = JsonStyle::Spaced
             .to_string(args)
@@ -204,37 +208,26 @@ impl Gemma4UnifiedParser {
         };
     }
 
-    fn reset(&mut self) -> String {
-        let buffer = self.buffer.take().text;
-        let raw = match std::mem::replace(&mut self.mode, Gemma4Mode::Text) {
-            Gemma4Mode::Text => buffer,
-            Gemma4Mode::Reasoning => {
-                format!("{REASONING_START}{buffer}")
-            }
-            Gemma4Mode::Header => {
-                format!("{TOOL_CALL_START}{buffer}")
-            }
-            Gemma4Mode::ToolCall { name, body, .. } => {
-                let opener = body.opener();
-                format!("{TOOL_CALL_START}{CALL_PREFIX}{name}{opener}{buffer}")
-            }
+    fn reset(&mut self) -> DecodedText {
+        let mut raw = match std::mem::take(&mut self.mode) {
+            Gemma4Mode::Text => DecodedText::default(),
+            Gemma4Mode::Reasoning => DecodedText::unattributed(REASONING_START),
+            Gemma4Mode::Header | Gemma4Mode::ToolCall { .. } => self.open_call.take(),
         };
-        self.mode = Gemma4Mode::Text;
+        raw.append(self.buffer.take());
         self.emitted_tool_count = 0;
         raw
+    }
+
+    pub fn create(ctx: UnifiedParserContext<'_>) -> Result<Box<dyn UnifiedParser>> {
+        Ok(Box::new(Self::new(ctx.tools, ctx.tokenizer)?))
     }
 }
 
 impl UnifiedParser for Gemma4UnifiedParser {
-    fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
-    where
-        Self: Sized + 'static,
-    {
-        Self::new(tools, tokenizer).map(|parser| Box::new(parser) as Box<dyn UnifiedParser>)
-    }
-
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.buffer.clear();
+        self.open_call.clear();
         self.emitted_tool_count = 0;
         self.initialize_mode(prompt_token_ids);
         Ok(())
@@ -252,7 +245,15 @@ impl UnifiedParser for Gemma4UnifiedParser {
                 parse_next_gemma4_event(input, &mut self.mode)
             })?
         } {
-            let piece = self.buffer.drain_prefix(consumed_len);
+            // A completed call's text is dropped with its tokens, so it is not
+            // copied out of the buffer.
+            let piece = match event {
+                Gemma4Event::ToolCall { .. } | Gemma4Event::NameOnlyToolCall { .. } => {
+                    self.buffer.discard_prefix(consumed_len);
+                    DecodedText::default()
+                }
+                _ => self.buffer.drain_prefix(consumed_len),
+            };
             self.apply_event(event, piece, output)?;
         }
 
@@ -263,7 +264,7 @@ impl UnifiedParser for Gemma4UnifiedParser {
         let mut output = UnifiedParserOutput::default();
 
         match &self.mode {
-            Gemma4Mode::Text => output.push_text(self.buffer.take().text),
+            Gemma4Mode::Text => output.push_text(self.buffer.take()),
             Gemma4Mode::Reasoning => output.push_reasoning(self.buffer.take()),
             Gemma4Mode::Header | Gemma4Mode::ToolCall { .. } => {
                 return Err(UnifiedParserError::IncompleteToolCall { parser: "Gemma4" });
@@ -274,7 +275,7 @@ impl UnifiedParser for Gemma4UnifiedParser {
         Ok(output)
     }
 
-    fn reset(&mut self) -> String {
+    fn reset(&mut self) -> DecodedText {
         Gemma4UnifiedParser::reset(self)
     }
 }
@@ -562,7 +563,7 @@ fn parse_gemma4_scalar(value: &str) -> Value {
     if matches!(value, "null" | "none" | "nil" | "NULL" | "None" | "NIL") {
         return Value::Null;
     }
-    if value.contains('.') {
+    if value.contains(['.', 'e', 'E']) {
         if let Ok(parsed) = value.parse::<f64>()
             && let Some(number) = Number::from_f64(parsed)
         {
@@ -581,7 +582,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use thiserror_ext::AsReport;
-    use vllm_tokenizer::test_utils::TestTokenizer;
+    use vllm_tokenizer::test_utils::{TestTokenizer, decode_chunks};
     use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
     use winnow::combinator::{eof, terminated};
     use winnow::error::ErrMode;
@@ -637,7 +638,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Text(text) => Some(text.as_str()),
+                    UnifiedParserEvent::Text(piece) => Some(piece.text.as_str()),
                     UnifiedParserEvent::Reasoning(_) | UnifiedParserEvent::ToolCall(_) => None,
                 })
                 .collect()
@@ -647,7 +648,7 @@ mod tests {
             self.events
                 .iter()
                 .filter_map(|event| match event {
-                    UnifiedParserEvent::Reasoning(text) => Some(text.text.as_str()),
+                    UnifiedParserEvent::Reasoning(piece) => Some(piece.text.as_str()),
                     UnifiedParserEvent::Text(_) | UnifiedParserEvent::ToolCall(_) => None,
                 })
                 .collect()
@@ -824,7 +825,7 @@ mod tests {
 
         let error = parser.parse_chunk(&input).unwrap_err();
         assert!(error.to_report_string().contains("parser recursion limit exceeded"));
-        assert_eq!(parser.reset(), input);
+        assert_eq!(parser.reset().text, input);
     }
 
     #[test]
@@ -928,7 +929,7 @@ mod tests {
         let input = "<|tool_call>call:set(flag:true}<tool_call|>";
 
         let _error = parser.parse_chunk(input).unwrap_err();
-        assert_eq!(parser.reset(), input);
+        assert_eq!(parser.reset().text, input);
     }
 
     #[test]
@@ -1039,6 +1040,20 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
             json!({ "count": 42 })
+        );
+    }
+
+    #[test]
+    fn gemma4_parses_numbers_with_an_exponent() {
+        let output = collect_stream(&[
+            "<|tool_call>",
+            "call:set{small:1e-05,large:[1e+21,2E3],name:eel}",
+            "<tool_call|>",
+        ]);
+
+        assert_eq!(
+            serde_json::from_str::<Value>(&first_call(&output).arguments).unwrap(),
+            json!({ "small": 1e-5, "large": [1e21, 2000.0], "name": "eel" })
         );
     }
 
@@ -1278,7 +1293,7 @@ mod tests {
         let raw = parser.reset();
 
         assert_eq!(
-            raw,
+            raw.text,
             "<|tool_call>call:write_file{content:<|\"|>hello world<|\"|>"
         );
     }
@@ -1291,7 +1306,34 @@ mod tests {
         let _error = parser.parse_chunk(input).unwrap_err();
         let raw = parser.reset();
 
-        assert_eq!(raw, input);
+        assert_eq!(raw.text, input);
+    }
+
+    /// A failed call returns its original pieces, so the recovered text keeps
+    /// the tokens of the opener and header it had already consumed.
+    #[test]
+    fn gemma4_reset_keeps_the_attributions_of_a_failed_call() {
+        let mut parser = test_parser();
+        let chunks = [
+            "before<|tool_call>call:ok{}<tool_call|>",
+            "<|tool_call>:set",
+            "{bro",
+            "ken}<tool_call|>",
+        ];
+        let mut decoded = decode_chunks(&tokenizer(), &chunks);
+        let mut expected = DecodedText::default();
+        for piece in &decoded[1..] {
+            expected.append(piece.clone());
+        }
+        let last = decoded.pop().unwrap();
+        let mut output = UnifiedParserOutput::default();
+        for chunk in decoded {
+            parser.parse_into(chunk, &mut output).unwrap();
+        }
+        let _error = parser.parse_into(last, &mut output).unwrap_err();
+
+        // The completed call before it is not returned.
+        assert_eq!(parser.reset(), expected);
     }
 
     #[test]
@@ -1302,6 +1344,7 @@ mod tests {
             text: text.to_string(),
             attributions: [TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::Visible { byte_offset: 0 },
             }]
             .into_iter()
@@ -1313,6 +1356,7 @@ mod tests {
             text: String::new(),
             attributions: [TokenAttribution {
                 token_id,
+                position: 0,
                 anchor: TokenAnchor::ZeroWidth { byte_offset: 0 },
             }]
             .into_iter()

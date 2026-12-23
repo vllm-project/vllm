@@ -112,7 +112,7 @@ class FSDPTrainWorker:
             init_info=M2NTrainerInitInfo(
                 master_address=metadata_address,
                 master_port=metadata_port,
-                nccl_unique_id_b64=nccl_unique_id_b64,
+                nccl_unique_ids_b64=[nccl_unique_id_b64],
                 world_size=world_size,
                 num_trainer_ranks=FSDP_WORLD_SIZE,
                 # One DP group of TP=2 workers; declared so both sides
