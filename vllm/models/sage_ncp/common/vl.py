@@ -464,9 +464,13 @@ class SageNCPVLMultiModalProcessor(Qwen3VLMultiModalProcessor):
                             target_frames = int(vid_kwargs["num_frames"])
                         else:
                             fps = vid_kwargs.get("fps") or video_processor.fps
-                            target_frames = int(
-                                total_frames / metadata_dict["fps"] * fps
-                            )
+                            src_fps = metadata_dict.get("fps")
+                            if not src_fps or src_fps <= 0:
+                                raise ValueError(
+                                    f"do_sample_frames requires positive video "
+                                    f"metadata fps, got {src_fps!r}"
+                                )
+                            target_frames = int(total_frames / src_fps * fps)
                         target_frames = min(
                             min(
                                 max(target_frames, video_processor.min_frames),

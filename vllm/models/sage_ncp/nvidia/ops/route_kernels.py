@@ -107,7 +107,7 @@ def _norm_scale_add_kernel(
     streams: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     row = pid // streams
     stream = pid % streams
     offs = tl.arange(0, BLOCK)
@@ -190,7 +190,7 @@ def _norm_scale_add_with_scale_kernel(
     hidden: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK)
     mask = offs < hidden
     x = tl.load(x_ptr + row * x_row + offs, mask=mask, other=0.0).to(tl.float32)
@@ -250,7 +250,7 @@ def _norm_add_norm_kernel(
     hidden: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK)
     mask = offs < hidden
     x = tl.load(x_ptr + row * x_row + offs, mask=mask, other=0.0).to(tl.float32)
@@ -311,7 +311,7 @@ def _concept_fusion_kernel(
     hidden: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK)
     mask = offs < hidden
     enc = tl.load(enc_ptr + row * enc_row + offs, mask=mask, other=0.0).to(
@@ -386,7 +386,7 @@ def _router_kernel(
     SOURCES: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     wide = tl.arange(0, WIDTH)
     wide_mask = wide < width
     acc = tl.zeros([WIDTH], dtype=tl.float32)
@@ -450,7 +450,7 @@ def _router_splitk_stage1(
     WIDTH: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     split = tl.program_id(1)
     wide = tl.arange(0, WIDTH)
     wide_mask = wide < width
@@ -498,7 +498,7 @@ def _router_splitk_stage2(
     STREAMS: tl.constexpr,
     SOURCES: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     s = tl.arange(0, SPLITS)
     wide = tl.arange(0, WIDTH)
     wide_mask = wide < width
@@ -646,7 +646,7 @@ def _router_tail_kernel(
     STREAMS: tl.constexpr,
     SOURCES: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     wide = tl.arange(0, WIDTH)
     wide_mask = wide < width
     inner = tl.load(
@@ -718,7 +718,7 @@ def _mean_sq_kernel(
     hidden: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK)
     mask = offs < hidden
     x = tl.load(x_ptr + row * x_row + offs, mask=mask, other=0.0).to(tl.float32)
@@ -768,7 +768,7 @@ def _packed_router_stage2(
     STREAMS_MAX: tl.constexpr,
     SOURCES_MAX: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     route = tl.program_id(1)
     is0 = route == 0
     is1 = route == 1
@@ -1001,7 +1001,7 @@ def _scales_kernel(
     sources: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     row = pid // sources
     source = pid % sources
     offs = tl.arange(0, BLOCK)
@@ -1064,7 +1064,7 @@ def _mix_norm_scale_add_stream_kernel(
     streams: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     row = pid // streams
     stream = pid % streams
     offs = tl.arange(0, BLOCK)
@@ -1135,7 +1135,7 @@ def _mix_norm_scale_add_row_kernel(
     sources: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK)
     mask = offs < hidden
     acc0 = tl.zeros([BLOCK], dtype=tl.float32)
@@ -1408,7 +1408,7 @@ def _self_mix_stream_kernel(
     hidden: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     row = pid // streams
     stream = pid % streams
     offs = tl.arange(0, BLOCK)
@@ -1487,7 +1487,7 @@ def _self_mix_row_kernel(
     hidden: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK)
     mask = offs < hidden
     w_base = weight_ptr + row * weight_row_stride

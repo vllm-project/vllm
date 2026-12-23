@@ -318,6 +318,8 @@ def _image_to_rgb_hwc(
     image: Any, scaled_w: int, scaled_h: int
 ) -> np.ndarray:
     if isinstance(image, np.ndarray):
+        if image.ndim == 3 and image.shape[2] == 1:
+            image = image[:, :, 0]
         if (
             image.ndim == 3
             and image.shape[2] == 3
@@ -325,6 +327,8 @@ def _image_to_rgb_hwc(
             and (image.shape[1], image.shape[0]) == (scaled_w, scaled_h)
         ):
             return np.ascontiguousarray(image)
+        if image.dtype != np.uint8:
+            image = np.clip(image, 0, 255).astype(np.uint8)
         pil = Image.fromarray(image)
     elif isinstance(image, Image.Image):
         pil = image

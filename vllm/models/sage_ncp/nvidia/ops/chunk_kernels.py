@@ -46,27 +46,28 @@ def _advance_kernel(
     sums_row: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     row = pid // sources
     source = pid % sources
     offs = tl.arange(0, BLOCK)
     mask = offs < hidden
     slot = tl.load(slots_ptr + row).to(tl.int64)
-    at = slot * sums_row + source * hidden + offs
-    coming = tl.load(
-        source_ptr + pid * hidden + offs, mask=mask, other=0.0
-    ).to(tl.float32)
-    if STARTING:
-        total = coming
-    else:
-        held = tl.load(sums_ptr + at, mask=mask, other=0.0)
-        total = held + coming
-    tl.store(sums_ptr + at, total, mask=mask)
-    tl.store(
-        out_ptr + pid * hidden + offs,
-        (total * scale).to(out_ptr.dtype.element_ty),
-        mask=mask,
-    )
+    if slot >= 0:
+        at = slot * sums_row + source * hidden + offs
+        coming = tl.load(
+            source_ptr + pid * hidden + offs, mask=mask, other=0.0
+        ).to(tl.float32)
+        if STARTING:
+            total = coming
+        else:
+            held = tl.load(sums_ptr + at, mask=mask, other=0.0)
+            total = held + coming
+        tl.store(sums_ptr + at, total, mask=mask)
+        tl.store(
+            out_ptr + pid * hidden + offs,
+            (total * scale).to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
 
 
 def advance(
@@ -87,6 +88,8 @@ def advance(
         raise ValueError(
             f"sums shape {tuple(sums.shape[1:])} does not match ({count}, {hidden})"
         )
+    if rows == 0:
+        return
     if rows > sums.shape[0]:
         raise ValueError(
             f"step rows {rows} exceed accumulator capacity {sums.shape[0]}"
