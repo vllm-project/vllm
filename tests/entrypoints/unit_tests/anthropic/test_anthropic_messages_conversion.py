@@ -53,7 +53,11 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionStreamResponse,
     ChatMessage,
 )
-from vllm.entrypoints.serve.engine.protocol import PromptTokenUsageInfo, UsageInfo
+from vllm.entrypoints.serve.engine.protocol import (
+    CompletionTokenUsageInfo,
+    PromptTokenUsageInfo,
+    UsageInfo,
+)
 from vllm.entrypoints.serve.exception_handling.error_response import (
     create_error_response,
 )
@@ -838,6 +842,20 @@ class TestBuildAnthropicUsage:
         assert result.input_tokens == 100
         assert result.cache_read_input_tokens is None
         assert result.cache_creation_input_tokens is None
+        assert result.output_tokens_details is None
+
+    def test_thinking_tokens_passthrough(self):
+        """Reasoning tokens map to upstream's thinking_tokens, inside
+        output_tokens."""
+        usage = UsageInfo(
+            prompt_tokens=100,
+            completion_tokens=10,
+            completion_tokens_details=CompletionTokenUsageInfo(reasoning_tokens=7),
+        )
+        result = _build_anthropic_usage(usage)
+        assert result.output_tokens == 10
+        assert result.output_tokens_details is not None
+        assert result.output_tokens_details.thinking_tokens == 7
 
 
 class TestInlineSystemMessageInMessagesArray:

@@ -30,6 +30,7 @@ from vllm.entrypoints.anthropic.protocol import (
     AnthropicMessagesRequest,
     AnthropicMessagesResponse,
     AnthropicOutputConfig,
+    AnthropicOutputTokensDetails,
     AnthropicStreamEvent,
     AnthropicThinkingConfig,
     AnthropicTool,
@@ -112,7 +113,8 @@ def _build_anthropic_usage(
     When cache info is absent (e.g. `--enable-prompt-tokens-details`
     off, or a streaming chunk that hasn't carried it yet), cache fields
     are left **unset** so `exclude_unset=True` serialization omits them
-    entirely.
+    entirely. `output_tokens_details.thinking_tokens` is taken from
+    `completion_tokens_details.reasoning_tokens`.
 
     `completion_tokens` follows `UsageInfo` and may be `None` on
     intermediate stream chunks; we coerce to `0` for the wire format.
@@ -135,6 +137,12 @@ def _build_anthropic_usage(
                 kwargs["cache_creation_input_tokens"] = cache_creation
 
         kwargs["input_tokens"] = max(0, input_tokens)
+
+        if (output_details := usage.completion_tokens_details) is not None:
+            kwargs["output_tokens_details"] = AnthropicOutputTokensDetails(
+                thinking_tokens=output_details.reasoning_tokens
+            )
+
     return AnthropicUsage(**kwargs)
 
 
