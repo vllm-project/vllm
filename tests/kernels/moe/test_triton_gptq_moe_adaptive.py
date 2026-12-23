@@ -165,6 +165,19 @@ def test_invoke_wna16_dispatches_adaptive_on_gfx12x(
 
     monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: True)
 
+    kernel = fm_mod.fused_moe_kernel_gptq_int4_adaptive
+    launched_tiles: list[tuple[int, int]] = []
+
+    class Spy:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launched_tiles.append((kwargs["BLOCK_SIZE_N"], kwargs["BLOCK_SIZE_K"]))
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(fm_mod, "fused_moe_kernel_gptq_int4_adaptive", Spy())
+
     torch.manual_seed(1)
     m, n, k, num_experts, topk, gs = 16, 192, 1024, 8, 2, 128
     a = torch.randn((m, k), device="cuda", dtype=torch.bfloat16) * 0.25
@@ -216,6 +229,8 @@ def test_invoke_wna16_dispatches_adaptive_on_gfx12x(
         a_dec, b_u8, scales, topk_ids_dec, topk_weights_dec, gs, True
     )
     torch.testing.assert_close(c_dec, ref_dec, atol=5e-2, rtol=5e-2)
+    assert launched_tiles == [(64, 256)]
+    launched_tiles.clear()
 
     # 1b. Default config (no BLOCK_SIZE_N) dispatches to the adaptive kernel.
     c_out = torch.empty((m, topk, n), device="cuda", dtype=torch.bfloat16)
@@ -239,17 +254,10 @@ def test_invoke_wna16_dispatches_adaptive_on_gfx12x(
     )
     ref = _ref_sym_gptq_moe(a, b_u8, scales, topk_ids, topk_weights, gs, True)
     torch.testing.assert_close(c_out, ref, atol=5e-2, rtol=5e-2)
+    assert launched_tiles == [(128, 128)]
+    launched_tiles.clear()
 
     # 2. Explicit tuned config (BLOCK_SIZE_N set) must bypass the adaptive path.
-    adaptive_called = False
-    orig_adaptive = fm_mod.fused_moe_kernel_gptq_int4_adaptive
-
-    def _fail_if_called(*args, **kwargs):
-        nonlocal adaptive_called
-        adaptive_called = True
-        return orig_adaptive(*args, **kwargs)
-
-    monkeypatch.setattr(fm_mod, "fused_moe_kernel_gptq_int4_adaptive", _fail_if_called)
     c_tuned = torch.empty((m, topk, n), device="cuda", dtype=torch.bfloat16)
     invoke_fused_moe_wna16_triton_kernel(
         a,
@@ -277,5 +285,5 @@ def test_invoke_wna16_dispatches_adaptive_on_gfx12x(
         use_int4_w4a16=True,
         block_shape=[0, gs],
     )
-    assert not adaptive_called
+    assert launched_tiles == []
     torch.testing.assert_close(c_tuned, ref, atol=5e-2, rtol=5e-2)
