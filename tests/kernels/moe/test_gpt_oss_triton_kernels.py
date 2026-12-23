@@ -671,3 +671,133 @@ def test_masked_moe_sum_without_topk_ids():
     out = torch.empty((M, K), dtype=torch.bfloat16, device="cuda")
     masked_moe_sum(inp, None, out)
     torch.testing.assert_close(out, inp.float().sum(dim=1).to(torch.bfloat16))
+
+
+_GFX12X_EXP_DEC = {"block_m": 16, "block_n": 64, "block_k": 256, "num_warps": 4}
+_GFX12X_EXP_BATCH = {"block_m": 64, "block_n": 256, "block_k": 64, "num_warps": 8}
+_GFX12X_EXP_32E_DEC = {"block_m": 16, "block_n": 64, "block_k": 128, "num_warps": 4}
+_GFX12X_EXP_32E_MID = {"block_m": 32, "block_n": 64, "block_k": 128, "num_warps": 4}
+
+
+@pytest.mark.parametrize(
+    (
+        "num_rows",
+        "num_experts",
+        "hidden_dim",
+        "inter_dim",
+        "dtype",
+        "has_expert_map",
+        "expected",
+    ),
+    [
+        (64, 128, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_DEC),
+        (512, 128, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_DEC),
+        (513, 128, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_BATCH),
+        (4, 32, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_32E_DEC),
+        (512, 32, 2880, 2880, torch.bfloat16, False, _GFX12X_EXP_32E_DEC),
+        (516, 32, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_32E_MID),
+        (768, 32, 2880, 2880, torch.bfloat16, False, _GFX12X_EXP_32E_MID),
+        (772, 32, 3072, 3072, torch.bfloat16, False, _GFX12X_EXP_BATCH),
+        (640, 32, 3072, 3072, torch.float16, False, _GFX12X_EXP_BATCH),
+        (640, 32, 3072, 3072, torch.bfloat16, True, _GFX12X_EXP_BATCH),
+        (640, 32, 4096, 3072, torch.bfloat16, False, _GFX12X_EXP_BATCH),
+    ],
+)
+def test_select_gfx12x_tiles_table(
+    num_rows: int,
+    num_experts: int,
+    hidden_dim: int,
+    inter_dim: int,
+    dtype: torch.dtype,
+    has_expert_map: bool,
+    expected: dict[str, int],
+) -> None:
+    import vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe as gptoss_moe  # noqa: E501
+
+    assert (
+        gptoss_moe._select_gfx12x_tiles(
+            num_rows,
+            num_experts=num_experts,
+            hidden_dim=hidden_dim,
+            inter_dim=inter_dim,
+            dtype=dtype,
+            has_expert_map=has_expert_map,
+        )
+        == expected
+    )
+
+
+def test_constrain_gfx12x_tiles_noop_off_gfx12x(monkeypatch) -> None:
+    import vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe as gptoss_moe  # noqa: E501
+    import vllm.platforms.rocm as rocm_plat
+
+    recorded: list[dict[str, int]] = []
+    monkeypatch.setattr(rocm_plat, "on_gfx12x", lambda: False)
+    monkeypatch.setattr(
+        gptoss_moe,
+        "update_opt_flags_constraints",
+        lambda cfg: recorded.append(dict(cfg)),
+        raising=False,
+    )
+    gptoss_moe._constrain_gfx12x_tiles(
+        64,
+        num_experts=32,
+        hidden_dim=3072,
+        inter_dim=3072,
+        dtype=torch.bfloat16,
+        has_expert_map=False,
+    )
+    assert recorded == []
+
+
+def test_oai_triton_experts_apply_forwards_has_expert_map(monkeypatch) -> None:
+    """OAITritonExperts.apply must forward has_expert_map=True when expert_map
+    is provided so EP ranks do not take the non-EP 32-expert tier."""
+    import types
+
+    import vllm.model_executor.layers.fused_moe.experts.gpt_oss_triton_kernels_moe as gptoss_moe  # noqa: E501
+
+    seen_kwargs: list[dict] = []
+
+    def _spy_fused_experts(*args, **kwargs):
+        seen_kwargs.append(kwargs)
+        return args[0]
+
+    monkeypatch.setattr(gptoss_moe, "triton_kernel_fused_experts", _spy_fused_experts)
+    monkeypatch.setattr(
+        gptoss_moe, "remap_topk_to_local", lambda topk_ids, expert_map: topk_ids
+    )
+
+    experts = object.__new__(gptoss_moe.OAITritonExperts)
+    experts.quant_config = gptoss_moe.FUSED_MOE_UNQUANTIZED_CONFIG
+    monkeypatch.setattr(
+        experts, "_make_routing_data", lambda *a, **kw: (None, None, None)
+    )
+
+    m, k, e, topk = 4, 16, 4, 2
+    x = torch.zeros((m, k), dtype=torch.bfloat16)
+    out = torch.zeros_like(x)
+    w1 = torch.zeros((e, k, k), dtype=torch.bfloat16)
+    w2 = torch.zeros((e, k, k), dtype=torch.bfloat16)
+    topk_w = torch.ones((m, topk), dtype=torch.float32)
+    topk_ids = torch.zeros((m, topk), dtype=torch.int32)
+    ep_map = torch.arange(e, dtype=torch.int32)
+
+    experts.apply(
+        out,
+        x,
+        w1,
+        w2,
+        topk_w,
+        topk_ids,
+        gptoss_moe.MoEActivation.SWIGLUOAI,
+        e,
+        ep_map,
+        None,
+        None,
+        types.SimpleNamespace(),
+        types.SimpleNamespace(),
+        None,
+        False,
+    )
+    assert seen_kwargs and seen_kwargs[-1]["has_expert_map"] is True
