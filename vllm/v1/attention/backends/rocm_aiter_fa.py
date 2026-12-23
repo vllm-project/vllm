@@ -360,12 +360,16 @@ if current_platform.is_rocm():
 @dataclass(slots=True)
 class AiterFlashAttentionDecodeMetadata:
     max_query_len: int
+    # Tokens of the shortest sequence, from `seq_lens_cpu_upper_bound` (0: unknown)
+    min_seq_len: int = 0
     # Sliding-window decode: window-trimmed block table and rebased seq lens.
     swa_block_table: torch.Tensor | None = None
     swa_seq_lens: torch.Tensor | None = None
     swa_max_seq_len: int = 0
     # Speculative-decode verify: the full-attention layers' work map for this step.
     verify_map: tuple[torch.Tensor, torch.Tensor] | None = None
+    # `padded_rows` of the Ergo amd_kernels route, for all layers of the step
+    padded_rows: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 @dataclass(slots=True)
@@ -927,8 +931,14 @@ class AiterFlashAttentionMetadataBuilder(
                     self._verify_kv_heads,
                     self._verify_map_buffers,
                 )
+            decode_seq_lens = common_attn_metadata.seq_lens_cpu_upper_bound
             decode_metadata = AiterFlashAttentionDecodeMetadata(
                 max_query_len=decode_max_query_len,
+                min_seq_len=(
+                    0
+                    if decode_seq_lens is None
+                    else decode_seq_lens[:num_decodes].min().item()
+                ),
                 swa_block_table=swa_block_table,
                 swa_seq_lens=swa_seq_lens,
                 swa_max_seq_len=swa_max_seq_len,

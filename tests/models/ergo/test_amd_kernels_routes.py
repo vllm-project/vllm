@@ -10,7 +10,13 @@ import pytest
 import torch
 
 from tests.single_rank_group import SingleRankGroup, override_parallel_groups
-from vllm.config import ModelConfig
+from vllm.config import (
+    DeviceConfig,
+    ModelConfig,
+    SchedulerConfig,
+    SpeculativeConfig,
+    VllmConfig,
+)
 from vllm.models.ergo.amd import akr_attention
 from vllm.models.ergo.amd.ops import moe as ops_moe
 from vllm.platforms import current_platform
@@ -270,3 +276,38 @@ def test_key_norm_limit_covers_cached_keys():
         cached = key.to(torch.float8_e4m3fn).float()
         largest = max(key.float().norm(dim=-1).max(), cached.norm(dim=-1).max())
         assert largest <= akr_attention.key_norm_limit(weight)
+
+
+@pytest.mark.parametrize(
+    "speculative, rows",
+    [
+        (None, {1}),
+        ({}, {9}),
+        (
+            {"num_speculative_tokens_per_batch_size": [(1, 8, 8), (9, 32, 4)]},
+            {9, 5},
+        ),
+        ({"prefill_skip_draft_verification": True}, {1, 9}),
+    ],
+    ids=["no_drafts", "drafts", "dynamic_drafts", "prefill_instance"],
+)
+def test_planned_decode_rows(speculative, rows):
+    """A prefill instance verifies no drafts, but runs up to 9 prompt tokens of
+    a request as a decode."""
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=32,
+            max_num_batched_tokens=8192,
+            max_model_len=8192,
+            is_encoder_decoder=False,
+        ),
+    )
+    if speculative is not None:
+        # ngram needs no draft model
+        config.speculative_config = SpeculativeConfig(
+            method="ngram", num_speculative_tokens=8
+        )
+        for name, value in speculative.items():
+            setattr(config.speculative_config, name, value)
+    assert akr_attention.planned_decode_rows(config) == rows
